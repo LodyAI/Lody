@@ -14,12 +14,12 @@ import {
 } from '@lody/e2ee-core';
 import {
   exportVerifiedState,
-  extendLedger,
+  extendLedgerEffect,
   hashRecordBytes,
   hasVerifiedTip,
   requireLedgerContinuation,
   restoreVerifiedState,
-  verifyLedger,
+  verifyLedgerEffect,
   wipeRecoveryPackage,
 } from '@lody/e2ee-core/protocol';
 import { fromHex, toHex } from './bytes';
@@ -565,10 +565,14 @@ export const persistedRecoveryLedgerWithOffset =
                 head: hashRecordBytes(records.at(-1)!),
                 length: nextLength,
               };
-              const candidate = yield* Effect.fromResult(
+              const candidate = yield* (
                 view
-                  ? extendLedger(view, records, nextCheckpoint)
-                  : verifyLedger({ anchor: input.genesis, records, checkpoint: nextCheckpoint })
+                  ? extendLedgerEffect(view, records, nextCheckpoint)
+                  : verifyLedgerEffect({
+                      anchor: input.genesis,
+                      records,
+                      checkpoint: nextCheckpoint,
+                    })
               ).pipe(Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' })));
               if (
                 page.nextCursor === null &&
@@ -653,7 +657,7 @@ export const recoveryLedger =
         },
         catch: () => new RecoveryVaultError({ code: 'authentication' }),
       });
-      return yield* Effect.fromResult(verifyLedger({ anchor: input.genesis, records, checkpoint }));
+      return yield* verifyLedgerEffect({ anchor: input.genesis, records, checkpoint });
     }) as Effect.Effect<LedgerView, unknown>;
 
 const restoreProgressKey = (workspaceId: string) => `restore-progress/${workspaceId}`;

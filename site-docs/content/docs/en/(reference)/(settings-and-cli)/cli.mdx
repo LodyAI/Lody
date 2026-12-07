@@ -43,6 +43,7 @@ Use this pattern for any command:
 | `project`                             | Manage local project registrations                                | `lody project --help`      | [Project commands](#project-commands)           |
 | `app`                                 | Open the desktop app, or reset its local cache when it is stuck   | `lody app --help`          | [Desktop app commands](#desktop-app-commands)   |
 | `session`                             | Create, chat with, inspect, archive, restore, and delete sessions | `lody session --help`      | [Session commands](#session-commands)           |
+| `today`                               | Read, search, export, open, and edit Today outline notes          | `lody today --help`        | [Today commands](#today-commands)               |
 | `machine`                             | Inspect machines registered in a workspace                        | `lody machine --help`      | [Machine commands](#machine-commands)           |
 | `agent-config`                        | Manage agent configs and refresh runtime capabilities             | `lody agent-config --help` | [Agent config commands](#agent-config-commands) |
 
@@ -168,18 +169,20 @@ manager instead. A desktop app or foreground `lody start` keeps its version unti
 
 Use workspace commands when you need an exact workspace ID or slug for later commands.
 
-| Command               | What it does                   | Help command                 |
-| --------------------- | ------------------------------ | ---------------------------- |
-| `lody workspace list` | List workspaces you can access | `lody workspace list --help` |
+| Command                  | What it does                                      | Help command                    |
+| ------------------------ | ------------------------------------------------- | ------------------------------- |
+| `lody workspace list`    | List workspaces you can access                    | `lody workspace list --help`    |
+| `lody workspace use`     | Set, show, or clear your default CLI workspace    | `lody workspace use --help`     |
+| `lody workspace members` | List known workspace members for Today `--member` | `lody workspace members --help` |
 
 ### workspace list
 
-`lody workspace list` prints a table with `ID`, `Name`, and `Slug`. Use it before commands that
-accept `--workspace <idOrSlug>`.
+`lody workspace list` prints a table with `ID`, `Name`, and `Slug` (marking the default workspace with `*`). Use `lody workspace use <idOrSlug>` to persist a per-account default workspace for one-shot CLI commands, or pass `--workspace <idOrSlug>`.
 
 ```bash
 lody workspace list
-lody workspace list --json
+lody workspace use my-team
+lody workspace members --workspace my-team
 ```
 
 ## GitHub Commands
@@ -558,6 +561,8 @@ lody session list --help
 Read the visible transcript for one session. This command intentionally hides internal reasoning,
 tool calls, and other non-user-facing items.
 
+For encrypted Roost sessions, run this command on the machine that owns the session.
+
 ```bash
 lody session history <sessionId> --limit 20
 lody session history <sessionId> --all --reverse
@@ -863,6 +868,32 @@ Exact flags:
 ```bash
 lody agent-config refresh-capabilities --help
 ```
+
+## Today Commands
+
+Use `lody today` to read, search, export, open, and edit daily Today outline notes. Nodes use canonical `lody://today/<userId>/<YYYY-MM-DD>?workspace=<workspaceId>&focus=<treeId>` links (or bare Loro `TreeID`s within one page).
+
+| Command             | What it does                                           | Help command              |
+| ------------------- | ------------------------------------------------------ | ------------------------- |
+| `lody today [date]` | Read a Today page (`today`, `yesterday`, `YYYY-MM-DD`) | `lody today read --help`  |
+| `lody today list`   | List non-empty Today pages in a date range             | `lody today list --help`  |
+| `lody today search` | Search Today nodes by text, todo state, or mention     | `lody today search --help`|
+| `lody today add`    | Append or insert a node (`--outline` for nested lists) | `lody today add --help`   |
+| `lody today edit`   | Replace node text (`--expect-text` / mention guard)    | `lody today edit --help`  |
+| `lody today todo`   | Set todo state (`done`, `open`, `clear`)               | `lody today todo --help`  |
+| `lody today move`   | Reorder or reparent nodes within the same Today page   | `lody today move --help`  |
+| `lody today rm`     | Delete nodes (`--recursive` for subtrees)              | `lody today rm --help`    |
+| `lody today export` | Export Today pages as Markdown or JSON                 | `lody today export --help`|
+| `lody today open`   | Open a Today page or focused node in the desktop app   | `lody today open --help`  |
+
+```bash
+lody today
+lody today add --todo "Review release checklist"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+```
+
+`lody export` also includes workspace Today notes under `<workspace>/today/` unless `--no-today` is passed. Inside a Lody conversation, agents can read and edit Today directly through the built-in `lody_today` and `lody_today_edit` MCP tools.
 
 ## Common Examples
 

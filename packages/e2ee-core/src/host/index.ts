@@ -42,7 +42,7 @@ export {
   getCommittedEpochStagingKey,
   type EpochStagedGroup,
   type EpochStagedGroupKey,
-} from '../internal/keys/staging';
+} from '../internal/keys/staging-core';
 export {
   mailboxDigest,
   slotId,
@@ -54,7 +54,7 @@ export {
   type MailboxSlot,
   type InstallationContext,
 } from '../internal/keys/reports';
-export { authenticateEpochEnvelope } from '../internal/keys/envelope';
+export { authenticateEpochEnvelope } from '../internal/keys/envelope-auth';
 export type { KeyMailboxStatus } from '../services/keys';
 export type { EpochStagingStore, KeyMailbox } from '../services/keys';
 export { buildSnapshotArchive, type SnapshotArchive } from '../internal/ledger/snapshot-archive';

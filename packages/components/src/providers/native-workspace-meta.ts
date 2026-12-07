@@ -224,11 +224,17 @@ function rendererNativeDocs(
 ): ExternalDocsAdapter {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
+  // Once a document's legacy migration check succeeds in this runtime, skip
+  // repeating the `needsLegacyDoc` IPC on subsequent opens / date switches.
+  const migratedDocs = new Set<string>();
   return {
     capability: EXTERNAL_DOCS_CAPABILITY,
     owns,
     async open(docId, onUpdate, known) {
-      await migrate(docId);
+      if (!migratedDocs.has(docId)) {
+        await migrate(docId);
+        migratedDocs.add(docId);
+      }
       const observationId = crypto.randomUUID();
       let first: Uint8Array | undefined;
       let loaded!: () => void;

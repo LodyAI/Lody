@@ -122,6 +122,11 @@ Metadata idle/Presence loss is not completion; sequence is local.
   Explicit selections, including `[]`, bypass default resolution.
 - `--agent-role` uses shared `../lib/agent-role-create.ts`: clear manual target/run-config
   flags with a stderr warning; freeze Role id/revision/snapshot. Preserve work context/parent.
+- `CreateOptions` encodes `standalone`, `parentConversationId`, and
+  `useCurrentSessionAsParent` through the mutually exclusive `SessionCreatePlacement`
+  union. Delegated `createSessionResult` and `sendSessionChatResult` pass
+  `{ skipReadReceipt: true, alertUser: false }` so Agent-driven writes advance
+  `lastMessageAt` without overwriting `lastReadAt` or wiping prior human unread.
 - Local daemon IPC sends the real control request once; do not restore a health preflight. Native
   `LocalDaemonAvailabilityError` must be thrown outside the Effect runtime boundary so MCP can
   preserve `DAEMON_NOT_RUNNING` versus retryable `DAEMON_BUSY`: a connection refusal means not

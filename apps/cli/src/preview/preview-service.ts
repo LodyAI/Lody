@@ -37,7 +37,11 @@ type Deps = {
   stopTargetProcess?: (t: S.PreviewTarget) => Promise<unknown>;
 };
 type Fail = { code: S.PreviewErrorCode; message: string; retryable: boolean };
-type AccessOpts = { accessRequesterUserId?: string; skipAccessCheck?: boolean };
+type AccessOpts = {
+  accessRequesterUserId?: string;
+  skipAccessCheck?: boolean;
+  includeLegacyToken?: boolean;
+};
 type ScopeReq = { machineId: S.MachineId; workspaceId: S.WorkspaceId; sessionId: S.SessionId };
 
 const slotsByMachine = new Map<S.MachineId, Set<string>>();
@@ -91,6 +95,27 @@ const closeConn = (
   error: undefined,
   ...(at !== undefined && { updatedAt: at }),
 });
+const withLegacyPreviewToken = <T extends { success: boolean; connection?: S.PreviewConnection }>(
+  res: T,
+  includeLegacyToken?: boolean
+): T => {
+  if (!includeLegacyToken || !res.success || res.connection?.status !== 'active') return res;
+  const rawUrl = res.connection.publicUrl;
+  if (!rawUrl) return res;
+  const url = new URL(rawUrl);
+  if (url.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)) return res;
+  return {
+    ...res,
+    connection: {
+      ...res.connection,
+      publicUrl: S.setPreviewQueryParamInUrl(
+        url,
+        S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM,
+        res.connection.endpointId || 'compat'
+      ).toString(),
+    },
+  };
+};
 async function settleAll(ps: Promise<unknown>[], msg: string) {
   const rs = await Promise.allSettled(ps);
   const errs = rs.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
@@ -250,7 +275,11 @@ export class PreviewService {
       return bad(base, fail('preview_already_active', 'Operation in progress.'));
     const ac = new AbortController();
     this.cancelled.set(sid, ac);
-    const run = () => this.createExclusive(req, ac.signal, 'user', opts);
+    const run = async () =>
+      withLegacyPreviewToken(
+        await this.createExclusive(req, ac.signal, 'user', opts),
+        opts?.includeLegacyToken
+      );
     return this.serialize(sid, run).finally(() => this.cancelled.delete(sid));
   }
   private async createExclusive(
@@ -549,7 +578,10 @@ export class PreviewService {
     if (cur?.status === 'creating') return { ...base, success: true, connection: cur };
     if (req.renewEndpointId && req.renewEndpointId === cur?.endpointId) handle.activity(true);
     if (handle.active)
-      return { ...base, success: true, connection: cur, expiresAt: handle.expiresAt };
+      return withLegacyPreviewToken(
+        { ...base, success: true, connection: cur, expiresAt: handle.expiresAt },
+        opts?.includeLegacyToken
+      );
     const out = await handle.closed;
     if (!out.error) return { ...base, success: true, connection: closeConn(cur, out.reason) };
     const f = fail('tunnel_creation_failed', out.error.message, true);

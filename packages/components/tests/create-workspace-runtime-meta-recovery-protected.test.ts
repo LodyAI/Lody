@@ -2398,4 +2398,162 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       await runtime.dispose();
     }
   });
+
+  it('refreshes active encrypted Roost replicas only on promotion to write, never on demotion, access loss, or teardown', async () => {
+    vi.useRealTimers();
+    const { PersonalHostError } = await import('@lody/e2ee-client');
+    const { IDBFactory, IDBKeyRange } = await import('fake-indexeddb');
+    const { E2EE_ROOST_STREAMS_PROTOCOL_VERSION, MACHINE_PROTOCOL_CAPABILITIES, getMachineRoomId } =
+      await import('@lody/shared');
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    mocks.realTokenProvider = true;
+    let mode: 'ok' | 'revoked' = 'ok';
+    let fetchCalls = 0;
+    let onNextFetch: (() => void) | undefined;
+    const waitNextFetch = () =>
+      new Promise<void>((resolve) => {
+        onNextFetch = resolve;
+      });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetchCalls += 1;
+      const notify = onNextFetch;
+      onNextFetch = undefined;
+      notify?.();
+      return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 });
+    });
+    const access = createE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => {
+          if (mode === 'revoked') {
+            throw new PersonalHostError({ code: 'revoked' });
+          }
+          return {
+            token: 'e2ee-tok-1',
+            bucketId: 'lody-ec',
+            gatewayBaseUrl: 'https://streams.example.test',
+            expiresIn: 600,
+            expiresAt: 1_900_000_000_000,
+          };
+        },
+        seal: async () => ({ header: Uint8Array.of(3), sealed: Uint8Array.of(1) }),
+        openContent: async () => new Uint8Array(),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-roost-role-guard',
+      genesisHash: '55'.repeat(32),
+      epoch: 0,
+      authToken: () => 'synthetic-account-token',
+    });
+    access.updateStatus({
+      epoch: 0,
+      rotationRequired: false,
+      hasCurrentKey: true,
+      memberRole: 'member',
+    });
+
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({
+      metaDebounceCommitMs: 0,
+      resolveRoomTransports: () => ({ transportIds: ['cloud'] }),
+    });
+    const addTransport = repo.addTransport.bind(repo);
+    vi.spyOn(repo, 'addTransport').mockImplementation((id, _adapter, options) =>
+      addTransport(
+        id,
+        {
+          connect: async () => {},
+          close: async () => {},
+          isConnected: () => true,
+          getStatus: () => 'connected',
+          onStatusChange: () => () => {},
+          reconnect: async () => {},
+          syncMeta: async () => ({ ok: true }),
+          syncDoc: async () => ({ ok: true }),
+          joinMetaRoom: () => ({
+            status: 'joined',
+            firstSyncedWithRemote: Promise.resolve(),
+            onStatusChange: () => () => {},
+            unsubscribe: () => {},
+            waitUntilSynced: async () => {},
+            rejoin: async () => {},
+          }),
+        } as TransportAdapter,
+        options
+      )
+    );
+    const machineId = 'remote-machine' as MachineId;
+    await repo.upsertDocMeta(getMachineRoomId(machineId), {
+      id: machineId,
+      protocolCapabilities: {
+        [MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostStreams]: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
+      },
+    });
+    const sessionId = 'sess-roost-role-guard' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    await repo.upsertDocMeta(roomId, {
+      id: sessionId,
+      historyBackend: 'roost',
+      machineId,
+    });
+    mocks.repoOverride = repo;
+
+    const runtime = await createWorkspaceRuntime({
+      content: access.content,
+      e2ee: access.e2ee,
+      e2eeLocalIdentity: {
+        accountId: 'acct-roost-role',
+        workspaceId: 'ws-roost-role-guard',
+        genesisHash: '55'.repeat(32),
+        signingPublicKey: '66'.repeat(32),
+      },
+      accountId: 'acct-roost-role',
+      workspaceSlug: 'ws-roost-role-guard',
+      workspaceId: 'ws-roost-role-guard' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+    try {
+      await runtime.setAuthToken('synthetic-account-token');
+      const firstFetch = waitNextFetch();
+      const store = await runtime.acquireSessionStore(sessionId);
+      const obs = store.sessionData.history.observe(() => {});
+      const initialSettled = obs.initial.catch(() => undefined);
+      await firstFetch;
+      await initialSettled;
+      const settledAfterOpen = fetchCalls;
+
+      access.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'guest',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchCalls).toBe(settledAfterOpen);
+
+      const promoteFetch = waitNextFetch();
+      access.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'member',
+      });
+      await promoteFetch;
+      await vi.waitFor(() => expect(store.getHistorySync?.()?.phase).toBe('retrying'));
+      const settledAfterPromote = fetchCalls;
+
+      mode = 'revoked';
+      await expect(access.e2ee.attachmentToken()).rejects.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchCalls).toBe(settledAfterPromote);
+
+      obs.unsubscribe();
+      runtime.releaseSessionStoreRef(sessionId);
+    } finally {
+      await runtime.dispose();
+      await access.close();
+      fetchSpy.mockRestore();
+    }
+  });
 });

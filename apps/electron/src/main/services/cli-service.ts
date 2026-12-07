@@ -93,7 +93,7 @@ import {
   type DesktopExecutionHost
 } from './desktop-execution-host'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
-import { applyProxyEnvFallback, resolveSystemProxyEnv } from './system-proxy-env'
+import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
 import { resolveLocalSessionControlTimeoutMs } from './local-session-control-budget'
 
@@ -246,6 +246,8 @@ type CliRunOptions = {
   envOverrides?: NodeJS.ProcessEnv
   maxOldSpaceMiB?: number
   signal?: AbortSignal
+  preResolvedShellEnv?: NodeJS.ProcessEnv | null
+  preResolvedProxyEnv?: NodeJS.ProcessEnv
   supervisorControl?: {
     instanceId: string
     token: string
@@ -346,7 +348,10 @@ export async function bundledNativeRepoHostLauncher(): Promise<NativeRepoHostLau
   const entry = resolveBundledCliEntry()
   if (!entry) throw new Error(`Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE})`)
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
-  applyProxyEnvFallback(env, await resolveSystemProxyEnv(buildSystemProxyProbeUrls()))
+  const proxyEnv = hasProxyEnv(env)
+    ? {}
+    : await resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+  applyProxyEnvFallback(env, proxyEnv)
   return {
     command: resolveBundledCliRuntime(),
     args: [join(dirname(entry), 'native-repo-host.js')],
@@ -633,6 +638,7 @@ export class CliService {
       },
       isWorkerAlive: async ({ timeoutMs }) =>
         await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
+      startupProbeIntervalMs: 75,
       decideExit: (result) => traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result)),
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:
@@ -711,6 +717,15 @@ export class CliService {
     this.recordCliMeta('[electron] Preparing CLI autostart\n')
     throwIfAborted(signal)
 
+    // Overlap cloud session bootstrap with the login-shell and system-proxy probes
+    // instead of waiting sequentially behind auth HTTP.
+    const shellEnvPromise = getUserShellEnvCachedLegacy()
+    void shellEnvPromise.catch(() => {})
+    const proxyEnvPromise = hasProxyEnv(process.env)
+      ? Promise.resolve<NodeJS.ProcessEnv>({})
+      : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+    void proxyEnvPromise.catch(() => {})
+
     let bootstrapSession: BootstrapSession | null
     try {
       bootstrapSession = await this.resolveBootstrapSessionForAutoStart()
@@ -738,10 +753,14 @@ export class CliService {
       envOverrides[CLI_ELECTRON_SESSION_USER_ID_ENV] = bootstrapSession.userId
     }
 
+    const [shellEnv, proxyEnv] = await Promise.all([shellEnvPromise, proxyEnvPromise])
+    throwIfAborted(signal)
     const prepared = await this.prepareBundledCli(finalArgs, {
       envOverrides,
       maxOldSpaceMiB: calculateWorkerMaxOldSpaceMiB(totalmem()),
       signal,
+      preResolvedShellEnv: shellEnv,
+      preResolvedProxyEnv: proxyEnv,
       supervisorControl: {
         instanceId: this.supervisorInstanceId,
         token: this.supervisorToken
@@ -1291,7 +1310,17 @@ export class CliService {
       )
     }
 
-    const shellEnv = await getUserShellEnvCachedLegacy()
+    const shellEnvPromise =
+      options?.preResolvedShellEnv !== undefined
+        ? Promise.resolve(options.preResolvedShellEnv)
+        : getUserShellEnvCachedLegacy()
+    const proxyEnvPromise =
+      options?.preResolvedProxyEnv !== undefined
+        ? Promise.resolve(options.preResolvedProxyEnv)
+        : hasProxyEnv(process.env)
+          ? Promise.resolve<NodeJS.ProcessEnv>({})
+          : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+    const [shellEnv, proxyEnv] = await Promise.all([shellEnvPromise, proxyEnvPromise])
     throwIfAborted(options?.signal)
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -1300,8 +1329,13 @@ export class CliService {
       ...(options?.envOverrides ?? {}),
       ELECTRON_RUN_AS_NODE: '1'
     }
+    if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
+      // Electron already resolved and merged the user's login-shell environment;
+      // avoid spawning a redundant second interactive shell inside the embedded CLI.
+      env.LODY_DISABLE_SHELL_ENV = '1'
+    }
     delete env.LODY_DAEMON_SUPERVISED
-    applyProxyEnvFallback(env, await resolveSystemProxyEnv(buildSystemProxyProbeUrls()))
+    applyProxyEnvFallback(env, proxyEnv)
     throwIfAborted(options?.signal)
 
     return {

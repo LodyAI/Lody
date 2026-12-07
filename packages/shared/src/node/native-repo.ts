@@ -419,6 +419,7 @@ export const REQUIRED_NATIVE_ENGINE_CAPABILITIES: readonly string[] = [
     'room_expiry',
     'sync_rooms_pull_only',
     'keyring_hold_receiving',
+    'text_index',
   ]),
 ];
 
@@ -549,16 +550,33 @@ export function connectNativeRepo(options: {
       }
     };
     const clientOptions = { reconnect, queueWhileReconnecting: false };
-    await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
-    const running = await readEngineEndpoint(dataDir).catch(() => undefined);
-    if (running && engineIsOlder(running)) {
-      recordNativeEvent('hostTakeover');
-      await launchHost(dataDir, options.launcher);
-    }
-    const client = await connectEngine(dataDir, clientOptions).catch(async () => {
+    const existingEndpoint = await readEngineEndpoint(dataDir).catch(() => undefined);
+    let client: RepoClient;
+    if (
+      existingEndpoint &&
+      engineSatisfies(existingEndpoint, REQUIRED_NATIVE_ENGINE_CAPABILITIES) &&
+      !engineIsOlder(existingEndpoint)
+    ) {
+      client = await connectEngine(dataDir, clientOptions).catch(async () => {
+        await connectOrLaunch(dataDir, options.launcher, wait).then((transport) =>
+          transport.close()
+        );
+        return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
+      });
+    } else {
       await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
-      return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
-    });
+      const running = await readEngineEndpoint(dataDir).catch(() => undefined);
+      if (running && engineIsOlder(running)) {
+        recordNativeEvent('hostTakeover');
+        await launchHost(dataDir, options.launcher);
+      }
+      client = await connectEngine(dataDir, clientOptions).catch(async () => {
+        await connectOrLaunch(dataDir, options.launcher, wait).then((transport) =>
+          transport.close()
+        );
+        return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
+      });
+    }
     let lost = false;
     client.onConnectionStateChange((state) => {
       if (state === 'reconnecting' && !lost) recordNativeEvent('hostDisconnect');

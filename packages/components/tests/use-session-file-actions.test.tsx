@@ -406,6 +406,7 @@ describe('local-host actions vs a resolvable host path', () => {
   );
 
   it('offers only Copy Path for Markdown links outside the local Electron boundary', async () => {
+    probePathLaunchers.mockClear();
     localMachineId = 'another-machine';
     const actions = await resolveActions();
     const items = actions.buildMarkdownLinkMenuItems('/tmp/build/Lody.zip:366');
@@ -419,6 +420,7 @@ describe('local-host actions vs a resolvable host path', () => {
     expect(openLocalPath).not.toHaveBeenCalled();
     expect(revealLocalPath).not.toHaveBeenCalled();
     expect(launchLocalPath).not.toHaveBeenCalled();
+    expect(probePathLaunchers).not.toHaveBeenCalled();
   });
 
   it('passes a local parent-relative DMG to Finder and the selected editor', async () => {

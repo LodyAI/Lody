@@ -14,6 +14,15 @@ export function bindUserShellEnvCacheLegacy(
   application = owner
 }
 
+/** @deprecated Starts the application-owned login-shell probe in the background. */
+export function warmupUserShellEnvCacheLegacy(): void {
+  if (process.platform === 'win32' || process.env.LODY_ELECTRON_DISABLE_SHELL_ENV === '1') return
+  if (!application || application.isClosing()) return
+  void application.runtime
+    .runPromise(Effect.flatMap(LoginShellCache, (cache) => cache.warmup))
+    .catch(() => {})
+}
+
 /** @deprecated Promise boundary over the application-owned native cache. */
 export async function getUserShellEnvCachedLegacy(): Promise<NodeJS.ProcessEnv | null> {
   if (process.platform === 'win32' || process.env.LODY_ELECTRON_DISABLE_SHELL_ENV === '1')

@@ -30,5 +30,5 @@ export const xwingHpkeWasmActive = (): boolean => activeXWingHpke();
 /** Whether the post-quantum signature-key module (ML-DSA-65, P-384 derivation) runs in this isolate (false: those operations fail closed). */
 export const pqSignatureWasmActive = (): boolean => activePqSignature();
 
-/** Whether WebAssembly private-key cryptography (X-Wing HPKE) is available in this isolate. */
+/** Whether WebAssembly private-key cryptography (X-Wing HPKE and PQ signature) is available in this isolate. */
 export const isWebAssemblyCryptoAvailable = (): boolean => webAssemblyCryptoAvailable();

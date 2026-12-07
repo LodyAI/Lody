@@ -15,6 +15,7 @@ import type {
   RepoDocMeta,
   RepoFlockDocMeta,
 } from 'loro-repo';
+import { isNativeSessionDocId } from '../native-workspace-meta-ipc';
 import {
   nativeRoomEncryption,
   nativeWriteOptions,
@@ -233,6 +234,8 @@ export type NotCommitted = (reason: string) => Error;
 export interface NativeWorkspaceMeta extends IncrementalExternalMetadataAdapter<JsonObject> {
   /** One document's current row from the live projection (main's per-request read checks). */
   readDoc(docId: string): Promise<RepoDocMeta<JsonObject> | undefined>;
+  /** All document rows from the live projection (main's workspace search allow-list). */
+  listDocs(): Promise<readonly RepoDocMeta<JsonObject>[]>;
   /** The whole Meta room as a Flock file, tombstones and clocks included (workspace bundles). */
   exportFile(): Promise<Uint8Array>;
   /** Merges a complete Meta Flock file by clock; resolves once this projection shows it. */
@@ -299,6 +302,9 @@ export function createNativeWorkspaceMeta(
           const row = projection.docRow(id);
           if (row) docs.push(row);
           else removedDocIds.push(id);
+          if (isNativeSessionDocId(id) && (!row || row.deleted)) {
+            void client.deleteRoom(namespace, { kind: 'loro_doc', id }).catch(() => {});
+          }
         }
         const flockDocs: RepoFlockDocMeta[] = [];
         const removedFlockDocIds: string[] = [];
@@ -376,6 +382,12 @@ export function createNativeWorkspaceMeta(
         throw error;
       }
       await whenCommitVisible(txId);
+      if (
+        (command.kind === 'delete-doc' || command.kind === 'purge-doc') &&
+        isNativeSessionDocId(command.docId)
+      ) {
+        await client.deleteRoom(namespace, { kind: 'loro_doc', id: command.docId }).catch(() => {});
+      }
       return { outcome: 'committed' as const, revision };
     }
     throw notCommitted('native_meta_conflict');
@@ -397,6 +409,11 @@ export function createNativeWorkspaceMeta(
       await start();
       await observation!.ready;
       return projection.docRow(docId);
+    },
+    async listDocs() {
+      await start();
+      await observation!.ready;
+      return projection.snapshot(revision).docs;
     },
     async exportFile() {
       await start();

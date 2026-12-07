@@ -47,6 +47,9 @@ files:
   - '!node_modules/mysql2/**'
   - '!node_modules/postgres/**'
   - '!node_modules/typescript/**'
+  # Main and preload inline @lody/shared; keep its bundled WASM runtime out of app.asar/node_modules.
+  - '!node_modules/@loro-dev/streams-crdt/**'
+  - '!node_modules/@bokuweb/zstd-wasm/**'
   # Keep runtime-required better-auth adapter entrypoints; trim only non-runtime test utilities.
   - '!node_modules/better-auth/dist/test-utils/**'
 asarUnpack:

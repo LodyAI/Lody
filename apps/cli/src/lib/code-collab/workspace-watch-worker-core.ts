@@ -39,6 +39,8 @@ export function startWorkspaceWatchWorker(options: {
 }): { close: () => void } {
   /** One entry per watched ROOT; each holds the handles its plan produced. */
   const watchers = new Map<string, FSWatcher[]>();
+  /** Exact planned target directories per root so top-level file edits skip unnecessary watcher rebuilds. */
+  const plannedTargetKeys = new Map<string, string>();
   const watchFactory = options.watchFactory ?? watch;
   const readDirectory = options.readDirectory ?? defaultReadDirectory;
   const startedAtMs = Date.now();
@@ -49,6 +51,7 @@ export function startWorkspaceWatchWorker(options: {
   const closeRoot = (root: string): void => {
     for (const watcher of watchers.get(root) ?? []) watcher.close();
     watchers.delete(root);
+    plannedTargetKeys.delete(root);
   };
 
   const close = (): void => {
@@ -109,10 +112,13 @@ export function startWorkspaceWatchWorker(options: {
       if (current !== undefined && current !== handles) return;
       for (const handle of handles) handle.close();
       watchers.delete(root);
+      plannedTargetKeys.delete(root);
       reportRootError(root, error);
     };
 
-    for (const target of planWorkspaceWatchTargets(root, entries)) {
+    const plan = planWorkspaceWatchTargets(root, entries);
+    const installedTargets: typeof plan = [];
+    for (const target of plan) {
       const isRootWatch = target.directory === root;
       const targetPrefix = isRootWatch
         ? ''
@@ -121,15 +127,15 @@ export function startWorkspaceWatchWorker(options: {
         const watcher = watchFactory(
           target.directory,
           { recursive: target.recursive, persistent: false },
-          (_, filename) => {
+          (eventType, filename) => {
             if (closed) return;
             const normalized = filename === null ? null : normalizeWorkspaceWatchFilename(filename);
             if (normalized !== null && shouldIgnoreWorkspaceWatchFilename(normalized)) return;
             if (isRootWatch && rootEventMayChangeWatchPlan(normalized)) {
-              // A new top-level directory has no watch yet, and a removed one leaves
-              // a dead handle. Re-plan OUT of this callback: it would otherwise close
-              // the very handle currently dispatching it.
-              scheduleReplan(root);
+              // A new top-level directory has no watch yet, and a removed/replaced one
+              // can leave a dead handle. Re-plan OUT of this callback so we never close
+              // the handle currently dispatching it.
+              scheduleReplan(root, eventType !== 'change');
             }
             options.send({
               type: 'code-collab-watch/dirty',
@@ -143,6 +149,7 @@ export function startWorkspaceWatchWorker(options: {
         );
         watcher.on('error', (error: NodeJS.ErrnoException) => failRoot(error));
         handles.push(watcher);
+        installedTargets.push(target);
       } catch (error) {
         // A top-level directory can disappear between readdir and watch. Only the
         // root watch failing is fatal for this root.
@@ -153,18 +160,40 @@ export function startWorkspaceWatchWorker(options: {
       }
     }
     watchers.set(root, handles);
+    plannedTargetKeys.set(
+      root,
+      installedTargets
+        .map((target) => `${target.recursive ? 'r' : 'n'}:${target.directory}`)
+        .join('\0')
+    );
   };
 
-  const replanScheduled = new Set<string>();
+  const replanScheduled = new Map<string, boolean>();
 
-  /** Rebuild a root's watch plan once, after the current callback unwinds. */
-  const scheduleReplan = (root: string): void => {
-    if (replanScheduled.has(root)) return;
-    replanScheduled.add(root);
+  /** Rebuild a root's watch plan once; skip rebuild on content-only `'change'` events when unchanged. */
+  const scheduleReplan = (root: string, forceRebuild: boolean): void => {
+    const existingForce = replanScheduled.get(root);
+    if (existingForce !== undefined) {
+      if (forceRebuild && !existingForce) replanScheduled.set(root, true);
+      return;
+    }
+    replanScheduled.set(root, forceRebuild);
     const timer = setTimeout(() => {
+      const mustRebuild = replanScheduled.get(root) ?? true;
       replanScheduled.delete(root);
       // The root may have been dropped by a reconfiguration in the meantime.
       if (closed || !watchers.has(root)) return;
+      if (!mustRebuild) {
+        try {
+          const nextEntries = readDirectory(root);
+          const nextPlanKey = planWorkspaceWatchTargets(root, nextEntries)
+            .map((target) => `${target.recursive ? 'r' : 'n'}:${target.directory}`)
+            .join('\0');
+          if (plannedTargetKeys.get(root) === nextPlanKey) return;
+        } catch {
+          // Let installRoot report the read error uniformly.
+        }
+      }
       closeRoot(root);
       installRoot(root);
     }, 0);

@@ -615,6 +615,7 @@ export class TodayEditorController {
           ? siblings.length
           : siblings.indexOf(target.after as TodayNodeId) + 1;
     if (ids && source !== store) {
+      if (this.days.get(store.date) !== store) return;
       this.moveAcross(source, ids, store, { parentId, index }, target.expandParent);
       return;
     }

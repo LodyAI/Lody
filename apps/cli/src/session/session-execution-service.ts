@@ -29,14 +29,26 @@ import {
   resolveOperationBatchDeliveryStatus,
   type PromptHandoffRun,
 } from './turn-prompt-lifecycle';
-import { isLoroRepoDocDeleted, normalizeSessionTurnInputConfig } from '@lody/shared';
+import {
+  isLoroRepoDocDeleted,
+  normalizeSessionTurnInputConfig,
+  redactFailureDetail,
+} from '@lody/shared';
 import {
   isSubscriptionQuotaEligible,
   type MachineProviderRateLimitsRefreshResponse,
 } from '@lody/shared';
+import {
+  PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS,
+  PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS,
+} from '@lody/shared/acp-startup-budget';
 import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
+import {
+  isStandaloneCreateInputConfig,
+  resolveEffectiveTurnAudience,
+} from '@/lib/notifications/turn-notification-audience';
 import {
   AcpAuthenticationManager,
   type AcpAuthenticationProgressEvent,
@@ -446,7 +458,10 @@ type TurnInvocation = {
   sourceTurnId: string;
   requesterUserId?: string;
   inputConfig: SessionTurnInputConfig;
+  /** Strictly author-derived causal sender (never overridden by `_lodyStandaloneCreate`). */
   notificationAudience?: TurnResultAudience;
+  /** True when the persisted turn carries `_lodyStandaloneCreate: true`. */
+  standaloneCreate?: boolean;
 };
 
 type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
@@ -1094,6 +1109,8 @@ export class SessionExecutionService {
   }
 
   private readonly ownedWork = new Set<Promise<unknown>>();
+  /** Tracks post-release completion publications so late `settle` calls still arm `settleIfLatest`. */
+  private readonly pendingCompletionSettles = new Map<SessionId, { settleOnCompletion: boolean }>();
   private ownBookkeeping<T>(sessionId: SessionId, work: Promise<T>): Promise<T | undefined> {
     const observed = work.catch((error: unknown) => {
       this.deps.logger.warn(`[${sessionId}] Turn bookkeeping failed: ${formatErrorMessage(error)}`);
@@ -1589,7 +1606,7 @@ export class SessionExecutionService {
     const fingerprint = JSON.stringify(config);
     response.success = await this.providerQuotaRefresh.run(configId, fingerprint, async () => {
       const revision = this.providerQuotaUpdates.get(configId) ?? 0;
-      const signal = AbortSignal.timeout(45_000);
+      const signal = AbortSignal.timeout(PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS);
       let codexProfile: ResolvedCodexProfile | undefined;
       if (config.codexAuth) {
         // API-key profiles do not have a subscription quota.
@@ -1647,16 +1664,20 @@ export class SessionExecutionService {
       if (!latest || JSON.stringify(latest) !== fingerprint) return false;
       const unchanged = () =>
         (this.providerQuotaUpdates.get(configId) ?? 0) === revision && !signal.aborted;
-      for (const limit of snapshot.rateLimits) {
-        await this.deps.workspaceDocument.updateRateLimits(
-          this.deps.machineId,
-          configId,
-          config.agentType,
-          limit,
-          unchanged,
-          config
-        );
-      }
+      await this.deps.workspaceDocument.updateRateLimits(
+        this.deps.machineId,
+        configId,
+        config.agentType,
+        snapshot.rateLimits,
+        unchanged,
+        config,
+        {
+          awaitSync: {
+            reason: 'rate-limit-refresh',
+            timeoutMs: PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS,
+          },
+        }
+      );
       if (unchanged() && this.automationObservations) {
         await this.automationObservations
           .capacity(
@@ -4803,10 +4824,21 @@ export class SessionExecutionService {
       void this.deps.syncSessionBranchName(options.sessionId, options.runtime.session);
     }
     this.deps.logger.error(options.describe(options.error), options.error);
-    if (options.userTurnId) {
+    let markedFailed = false;
+    const markFailedOnce = async () => {
+      if (!options.userTurnId || markedFailed) return;
+      markedFailed = true;
       await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+    };
+    try {
+      await this.handleTurnError(options.sessionId, options.sessionDoc, options.error, {
+        recordFallbackFailure:
+          !options.runtime.prePromptFailureRecorded && !options.runtime.cancelRequested,
+        afterNoticeRecorded: markFailedOnce,
+      });
+    } finally {
+      await markFailedOnce();
     }
-    await this.handleTurnError(options.sessionId, options.sessionDoc, options.error);
     options.runtime.failureFinalized = true;
     await options.onUnhandledError?.(options.error);
   }
@@ -4834,18 +4866,32 @@ export class SessionExecutionService {
   }): Promise<{ executionBranch: string; baseRef: string }> {
     const { project, workdir, branch } = options;
 
-    const gitState = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(workdir);
-    if (!gitState.git) {
-      throw new Error(`Local project is not a git repository: ${project.localProjectId}`);
-    }
-
-    const resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
-      workdir,
-      branch,
-      {
-        preferLocalOnCollision: true,
+    // Resolve the target branch directly instead of calling
+    // `getLocalProjectGitStateAtRootPath`, which enumerates every branch in the
+    // repository and probes GitHub remotes only to discard them.
+    let resolvedBranch: Awaited<
+      ReturnType<typeof localProjectsLegacy.resolveLocalProjectBranchAtRootPath>
+    >;
+    try {
+      resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
+        workdir,
+        branch,
+        {
+          preferLocalOnCollision: true,
+        }
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.name === 'LocalProjectNotGitRepositoryError' ||
+          error.message.includes('not a git repository'))
+      ) {
+        throw new Error(`Local project is not a git repository: ${project.localProjectId}`, {
+          cause: error,
+        });
       }
-    );
+      throw error;
+    }
 
     // Persist the namespace decision before checkout can create a same-named
     // local tracking branch. A process exit after checkout must not make the
@@ -4858,8 +4904,12 @@ export class SessionExecutionService {
         baseRef: resolvedBranch.refName,
       };
     }
-    if (resolvedBranch.kind === 'local' && gitState.currentBranch === resolvedBranch.branchName) {
-      return { executionBranch: resolvedBranch.branchName, baseRef: resolvedBranch.refName };
+    if (resolvedBranch.kind === 'local') {
+      const currentBranch =
+        await localProjectsLegacy.getLocalProjectCurrentBranchNameAtRootPath(workdir);
+      if (currentBranch === resolvedBranch.branchName) {
+        return { executionBranch: resolvedBranch.branchName, baseRef: resolvedBranch.refName };
+      }
     }
 
     return {
@@ -4915,23 +4965,25 @@ export class SessionExecutionService {
   private async handleTurnError(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
-    error?: unknown
+    error?: unknown,
+    options?: {
+      readonly recordFallbackFailure?: boolean;
+      readonly afterNoticeRecorded?: () => Promise<void>;
+    }
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
-    try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
-    } catch (finalizationError) {
-      // The normal path fails on unfinished history. Error settlement must still
-      // run independent status, failure attention and release bookkeeping.
-      this.deps.logger.warn(
-        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
-      );
-    }
-    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
-      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
-    );
+    const tryRecordChatFailure = async (reason: ChatFailedReason, message: string) => {
+      try {
+        await this.deps.recordChatFailure(sessionDoc, reason, message);
+      } catch (noticeError) {
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`
+        );
+      }
+    };
+    let terminateAfterFinalize: { readonly force: boolean; readonly label: string } | null = null;
 
     if (error) {
       if (acpError) {
@@ -4946,13 +4998,8 @@ export class SessionExecutionService {
           `[${sessionId}] ACP error occurred (code=${acpError.code} reason=${failureReason}): ${userMessage}`
         );
 
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          failureReason,
-          true
-        );
-        await this.deps.recordChatFailure(sessionDoc, failureReason, recordedMessage);
+        this.captureTurnFailed(sessionId, turnId, failureReason, true);
+        await tryRecordChatFailure(failureReason, recordedMessage);
 
         if (shouldTerminateOnACPError(acpError, failureReason)) {
           // Expired credentials leave a healthy agent process behind, so close
@@ -4962,45 +5009,63 @@ export class SessionExecutionService {
           // in — would have nothing left to resume into. Every other
           // terminating error means a wedged or disposed connection, where a
           // graceful close only stalls the teardown, so those stay forced.
-          const force = failureReason !== 'acp_auth_required';
-          this.deps.logger.debug(
-            `[${sessionId}] Terminating session due to ACP error (code=${acpError.code} force=${force})`
-          );
-          try {
-            await this.deps.sessionManager.terminateSession(sessionId, force);
-          } catch (terminateError) {
-            this.deps.logger.debug(
-              `[${sessionId}] Failed to terminate session after ACP error: ${formatErrorMessage(terminateError)}`
-            );
-          }
+          terminateAfterFinalize = {
+            force: failureReason !== 'acp_auth_required',
+            label: `ACP error (code=${acpError.code})`,
+          };
         }
       } else if (providerDisconnected) {
         this.deps.logger.warn(
           `[${sessionId}] Agent disconnected during chat, terminating session for clean restart`
         );
 
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          'agent_disconnected',
-          true
-        );
-        await this.deps.recordChatFailure(
-          sessionDoc,
+        this.captureTurnFailed(sessionId, turnId, 'agent_disconnected', true);
+        await tryRecordChatFailure(
           'agent_disconnected',
           'The agent process disconnected unexpectedly. Please try again.'
         );
-
-        try {
-          await this.deps.sessionManager.terminateSession(sessionId, true);
-        } catch (terminateError) {
-          this.deps.logger.debug(
-            `[${sessionId}] Failed to terminate disconnected session: ${formatErrorMessage(terminateError)}`
-          );
-        }
+        terminateAfterFinalize = { force: true, label: 'disconnected session' };
+      } else if (options?.recordFallbackFailure) {
+        const rawText =
+          error instanceof Error
+            ? error.message.trim() || error.name
+            : typeof error === 'string'
+              ? error
+              : '';
+        const fallbackMessage = redactFailureDetail(rawText) || 'Turn execution failed.';
+        this.captureTurnFailed(sessionId, turnId, 'acp_unknown_error', false);
+        await tryRecordChatFailure('acp_unknown_error', fallbackMessage);
       } else {
         this.deps.logger.debug(
           `[${sessionId}] Turn error was not an ACP or disconnection error, not recording to history`
+        );
+      }
+    }
+
+    await options?.afterNoticeRecorded?.();
+
+    try {
+      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
+    } catch (finalizationError) {
+      // The normal path fails on unfinished history. Error settlement must still
+      // run independent status, failure attention and release bookkeeping.
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
+      );
+    }
+    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
+      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
+    );
+
+    if (terminateAfterFinalize) {
+      this.deps.logger.debug(
+        `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
+      );
+      try {
+        await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
+      } catch (terminateError) {
+        this.deps.logger.debug(
+          `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
         );
       }
     }
@@ -5163,6 +5228,8 @@ export class SessionExecutionService {
 
   private async finalizeTurn(ctx: FinalizeTurnContext): Promise<void> {
     const { sessionId, sessionDoc, turnId } = ctx;
+    const completedConfigId = ctx.session.getAgentIdentity?.()?.agentConfigId;
+    if (completedConfigId) this.providerQuotaRefresh.invalidate(completedConfigId);
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', () =>
       this.deps.turnFinalization.finalizeACPState(sessionId, turnId, ctx.stopReason)
     );
@@ -6527,6 +6594,18 @@ export class SessionExecutionService {
       // Freeze the outcome before waking a successor; delivery owns no prompt slot.
       const fact = this.resolveTurnOutcomeFact(runtime, !!inboxInput);
       const completedAt = getServerNow();
+      // Register before freeTurnSlot so an MCP `settle` arriving during `await inbox.wake()`
+      // never falls into a gap between `turnControl` and `pendingCompletionSettles`.
+      const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
+      const pendingSettle = { settleOnCompletion: runtime.handle.settleOnCompletion };
+      const clearPendingSettle = () => {
+        if (this.pendingCompletionSettles.get(sessionId) === pendingSettle) {
+          this.pendingCompletionSettles.delete(sessionId);
+        }
+      };
+      if (completion) {
+        this.pendingCompletionSettles.set(sessionId, pendingSettle);
+      }
       try {
         if (runtime.releaseFailure) {
           if (runtime.session) this.deps.sessionManager.detachSession(runtime.session);
@@ -6584,11 +6663,15 @@ export class SessionExecutionService {
           });
         };
         // Failure attention is independent of successful delivery. Never delay it on sync.
-        const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
+        const effectiveAudience = this.effectiveTurnAudience(runtime);
+        const alertUser = effectiveAudience.kind !== 'agent';
         const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) =>
           publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
+            alertUser,
+            shouldSettleOnCompletion: () =>
+              runtime.handle.settleOnCompletion || pendingSettle.settleOnCompletion,
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
             notify:
@@ -6601,11 +6684,13 @@ export class SessionExecutionService {
                         outcome: { kind: 'unknown', code: 'native_work_interrupted' },
                       })
                   : notify,
-          }).catch((error: unknown) => {
-            this.deps.logger.warn(
-              `[${sessionId}] Turn completion publication incomplete (turnId=${runtime.turnId}): ${formatErrorMessage(error)}`
-            );
-          });
+          })
+            .catch((error: unknown) => {
+              this.deps.logger.warn(
+                `[${sessionId}] Turn completion publication incomplete (turnId=${runtime.turnId}): ${formatErrorMessage(error)}`
+              );
+            })
+            .finally(clearPendingSettle);
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.
         const nativeWork = completion ? this.watchNativeWork(sessionId) : undefined;
@@ -6613,6 +6698,7 @@ export class SessionExecutionService {
           let withdrawn = false;
           const unregisterWithdraw = this.registerNativeWorkWithdraw(sessionId, () => {
             withdrawn = true;
+            clearPendingSettle();
           });
           void awaitNativeWorkSettlementLegacy(nativeWork, this.completionPublicationAbort.signal)
             .then((settlement) => {
@@ -6622,6 +6708,7 @@ export class SessionExecutionService {
                 this.completionPublicationAbort.signal.aborted
               ) {
                 unregisterWithdraw();
+                clearPendingSettle();
                 return;
               }
               own(
@@ -6634,6 +6721,7 @@ export class SessionExecutionService {
                     await publishCompletion(settlement, Math.max(completedAt, getServerNow()));
                   } finally {
                     unregisterWithdraw();
+                    clearPendingSettle();
                   }
                 })()
               );
@@ -6641,6 +6729,7 @@ export class SessionExecutionService {
             .catch(() => {
               // Shutdown withdrew the wait; nothing was published or written.
               unregisterWithdraw();
+              clearPendingSettle();
             });
         } else if (completion) own(publishCompletion('settled', completedAt));
         if (fact?.outcome.kind !== 'succeeded') own(notify());
@@ -6661,26 +6750,60 @@ export class SessionExecutionService {
     );
   }
 
-  /** Freeze provenance once the exact input is available; never changes authorization. */
+  /** Re-stamp `settledAt` at turn completion so an in-turn (or post-release) settle stays settled. */
+  markTurnSettleOnCompletion(sessionId: SessionId): void {
+    const handle = this.turnControl.get(sessionId);
+    if (handle && Effect.runSync(handle.markSettleOnCompletion())) {
+      return;
+    }
+    const pending = this.pendingCompletionSettles.get(sessionId);
+    if (pending) {
+      pending.settleOnCompletion = true;
+    }
+  }
+
+  /** True when the active turn (if any) should alert the human unread watermark on activity writes. */
+  shouldAlertUserForActiveTurn(sessionId: SessionId): boolean {
+    const runtime = this.turnControl.get(sessionId)?.data;
+    if (!runtime) return true;
+    return this.effectiveTurnAudience(runtime).kind !== 'agent';
+  }
+
+  /** Freeze causal sender provenance once the exact input is available; never changes authorization. */
   setTurnNotificationAudience(
     sessionId: SessionId,
     sourceTurnId: string,
-    audience: TurnResultAudience
+    audience: TurnResultAudience,
+    options?: { standaloneCreate?: boolean }
   ): void {
     const invocation = this.turnControl.get(sessionId)?.data.invocation;
-    if (
-      invocation?.sourceTurnId === sourceTurnId &&
-      (!invocation.notificationAudience || invocation.notificationAudience.kind === 'unknown')
-    ) {
+    if (invocation?.sourceTurnId !== sourceTurnId) return;
+    if (options?.standaloneCreate === true) {
+      invocation.standaloneCreate = true;
+    }
+    if (!invocation.notificationAudience || invocation.notificationAudience.kind === 'unknown') {
       invocation.notificationAudience = { ...audience };
     }
   }
 
+  private effectiveTurnAudience(runtime: TurnRuntimeState): TurnResultAudience {
+    return resolveEffectiveTurnAudience({
+      senderAudience: runtime.invocation?.notificationAudience,
+      inputConfig: runtime.invocation?.inputConfig,
+      standaloneCreate: runtime.invocation?.standaloneCreate,
+      notificationOrigins: this.notificationOrigins(runtime),
+    });
+  }
+
   private notificationOrigins(runtime: TurnRuntimeState): string[] {
     const invocation = runtime.invocation;
+    const isHumanOriginated =
+      invocation?.notificationAudience?.kind === 'user' ||
+      invocation?.standaloneCreate === true ||
+      isStandaloneCreateInputConfig(invocation?.inputConfig);
     return [
       ...new Set([
-        ...(invocation?.notificationAudience?.kind === 'user' ? [invocation.sourceTurnId] : []),
+        ...(isHumanOriginated && invocation ? [invocation.sourceTurnId] : []),
         ...(runtime.inboxNotificationWork?.userId === invocation?.requesterUserId
           ? (runtime.inboxNotificationWork?.originTurnIds ?? [])
           : []),
@@ -6731,9 +6854,7 @@ export class SessionExecutionService {
       sessionId: runtime.sessionId,
       turnId: invocation.sourceTurnId,
       assistantTurnId: runtime.turnId,
-      audience: origins.length
-        ? { kind: 'user' }
-        : (invocation.notificationAudience ?? { kind: 'unknown' }),
+      audience: this.effectiveTurnAudience(runtime),
       outcome: { ...runtime.notificationOutcome },
       originTurnIds: completedOrigins,
     };

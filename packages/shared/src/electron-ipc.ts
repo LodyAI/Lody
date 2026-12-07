@@ -95,12 +95,17 @@ export const ElectronPublicBrowserBoundsSchema = z
 
 export type ElectronPublicBrowserBounds = z.infer<typeof ElectronPublicBrowserBoundsSchema>;
 
-export const ElectronPublicBrowserCreateInputSchema = z
-  .object({
-    browserId: z.string().trim().min(1).max(200),
-    bounds: ElectronPublicBrowserBoundsSchema,
-  })
+export const ElectronPublicBrowserIdInputSchema = z
+  .object({ browserId: z.string().trim().min(1).max(200) })
   .strict();
+
+export const ElectronPublicBrowserBoundsInputSchema = ElectronPublicBrowserIdInputSchema.extend({
+  bounds: ElectronPublicBrowserBoundsSchema,
+  /** Optional detached companion window name; defaults to the caller window. */
+  targetWindowName: z.string().trim().min(1).max(200).optional(),
+}).strict();
+
+export const ElectronPublicBrowserCreateInputSchema = ElectronPublicBrowserBoundsInputSchema;
 
 export const ElectronPublicBrowserNavigateInputSchema = z
   .object({
@@ -108,14 +113,6 @@ export const ElectronPublicBrowserNavigateInputSchema = z
     url: z.string().trim().min(1).max(16_384),
   })
   .strict();
-
-export const ElectronPublicBrowserIdInputSchema = z
-  .object({ browserId: z.string().trim().min(1).max(200) })
-  .strict();
-
-export const ElectronPublicBrowserBoundsInputSchema = ElectronPublicBrowserIdInputSchema.extend({
-  bounds: ElectronPublicBrowserBoundsSchema,
-}).strict();
 
 export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserIdInputSchema.extend(
   { visible: z.boolean(), trackInteraction: z.boolean().optional() }
@@ -153,6 +150,34 @@ export type ElectronPublicBrowserResult =
   | { ok: false; error: string };
 
 export const ELECTRON_PUBLIC_BROWSER_STATE_CHANNEL = 'publicBrowser.state';
+
+export const DetachedPanelWindowOptionsSchema = z
+  .object({
+    title: z.string().max(240).optional(),
+    width: z.number().finite().int().min(280).max(3840),
+    height: z.number().finite().int().min(240).max(2160),
+    minWidth: z.number().finite().int().min(240).max(1920).optional(),
+    minHeight: z.number().finite().int().min(200).max(1440).optional(),
+    /** Optional cursor screen coordinates where the detached window should open. */
+    screenX: z.number().finite().optional(),
+    screenY: z.number().finite().optional(),
+  })
+  .strict()
+  .refine((value) => value.minWidth === undefined || value.minWidth <= value.width, {
+    message: 'minWidth must not exceed width',
+  })
+  .refine((value) => value.minHeight === undefined || value.minHeight <= value.height, {
+    message: 'minHeight must not exceed height',
+  });
+
+export type DetachedPanelWindowOptions = z.infer<typeof DetachedPanelWindowOptionsSchema>;
+
+export const DetachedPanelWindowActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('show') }).strict(),
+  z.object({ type: z.literal('pin'), pinned: z.boolean() }).strict(),
+]);
+
+export type DetachedPanelWindowAction = z.infer<typeof DetachedPanelWindowActionSchema>;
 
 export type ElectronPublicBrowserInteraction = {
   browserId: string;

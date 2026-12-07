@@ -1291,6 +1291,138 @@ describe('Today day section opening', () => {
     container.remove();
     store.dispose();
   });
+
+  it('drops and unregisters a day when it leaves the viewport so an evicted store cannot take drops or mask reopen failure', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+
+    let observerCallback: IntersectionObserverCallback | undefined;
+    const previousObserver = globalThis.IntersectionObserver;
+    class FakeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        observerCallback = callback;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+      readonly root = null;
+      readonly rootMargin = '';
+      readonly thresholds = [];
+    }
+    globalThis.IntersectionObserver =
+      FakeIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    const date = '2026-11-19' as never;
+    const firstDoc = new LoroDoc();
+    openTodayOutline(firstDoc).insertFirst('first version');
+    const reopenedDoc = new LoroDoc();
+    openTodayOutline(reopenedDoc).insertFirst('reopened version');
+
+    let openCount = 0;
+    let rejectReopen: ((error: Error) => void) | null = null;
+    const unloaded: string[] = [];
+    const cache = createTodayPageStoreCache({
+      repo: {
+        openDoc: async () => {
+          openCount += 1;
+          if (openCount === 1) {
+            return { doc: firstDoc, joinRoom: async () => null };
+          }
+          if (openCount === 2) {
+            await new Promise<void>((_, reject) => {
+              rejectReopen = reject;
+            });
+          }
+          return { doc: reopenedDoc, joinRoom: async () => null };
+        },
+        isRegistered: async () => false,
+        upsertDocMeta: async () => {},
+        unloadDoc: async (id) => {
+          unloaded.push(id);
+        },
+        observeDocs: () => ({ docIds: [], unsubscribe: () => {} }),
+      },
+      releaseDelayMs: 60_000,
+      idleCap: 10,
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+    });
+
+    const controller = new TodayEditorController(cache);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const i18n = createTestI18n();
+    const setIntersecting = (isIntersecting: boolean) =>
+      act(async () => {
+        observerCallback?.(
+          [{ isIntersecting } as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        );
+      });
+
+    try {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(
+              TodayEditorContext.Provider,
+              { value: controller },
+              createElement(TodayDaySection, {
+                cache,
+                userId: 'u1',
+                date,
+                today: '2026-11-20' as never,
+                isTop: false,
+                onEmptyChange: () => {},
+              })
+            ),
+            i18n
+          )
+        )
+      );
+      expect(container.textContent).not.toContain('first version');
+
+      await setIntersecting(true);
+      expect(container.textContent).toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(true);
+
+      await setIntersecting(false);
+      expect(container.textContent).not.toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(false);
+
+      await cache.releaseIdle();
+      expect(unloaded).toEqual(['today-u1-2026-11-19']);
+
+      await setIntersecting(true);
+      expect(container.textContent).not.toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(false);
+
+      await act(async () => {
+        rejectReopen?.(new Error('storage offline'));
+      });
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain("Couldn't open this day.");
+      expect(container.textContent).not.toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(false);
+
+      await act(async () => alert!.querySelector('button')!.click());
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain('reopened version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(true);
+    } finally {
+      act(() => root.unmount());
+      controller.dispose();
+      await cache.disposeAll();
+      container.remove();
+      globalThis.IntersectionObserver = previousObserver;
+    }
+  });
 });
 
 async function renderTodayDay(lines: string) {

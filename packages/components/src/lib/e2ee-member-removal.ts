@@ -1,5 +1,6 @@
 import { promptShortcutDatabaseName, closePromptShortcutDatabase } from './prompt-shortcut-storage';
 import { roostHistoryDatabase } from './roost-history-cache';
+import { encryptedRoostReplicaDbName } from './roost-replica/db-names';
 import { createSessionInputStorage } from './session-input-storage';
 import { personalHostFailureCode } from './e2ee-control-failure';
 import { removeEagerSyncHighWaterNamespace } from './eager-sync-high-water-cache';
@@ -72,6 +73,7 @@ export async function removeEncryptedWorkspaceLocalData(input: E2eeLocalDataScop
     removeShortcuts(),
     removeInputs(),
     remove(roostHistoryDatabase(encryptedLocalInstance(input))),
+    remove(encryptedRoostReplicaDbName(encryptedLocalInstance(input))),
     remove(`lody:roost-history-v3:${encryptedLocalInstance(input)}`),
     remove('lody-plugin-releases:' + encryptedLocalInstance(input)),
     remove('lody-plugin-storage:' + encryptedLocalInstance(input)),

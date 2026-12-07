@@ -1175,4 +1175,25 @@ describe('static publication client lifecycle', () => {
     await act(async () => control.onPublish());
     expect(cloud.mutation).not.toHaveBeenCalled();
   });
+  it('blocks outbound share delivery when the encrypted workspace is halted for upgrade-required', async () => {
+    store.set(activeWorkspaceRuntimeAtom, {
+      workspaceId: 'workspace',
+      contentMode: 'e2ee',
+      admitSend: async () => {
+        throw new Error('e2ee_upgrade-required');
+      },
+    } as never);
+    confirmation = {
+      requestId: 'request',
+      sessionIds: ['root'],
+      deliveryPublicKey: recipient.publicKey,
+    };
+    await render();
+    await act(async () => control.onPublish());
+    await act(async () => control.onConfirmPlaintextPublish());
+    expect(control.result).toBeNull();
+    expect(control.error).toContain('newer version of Lody');
+    expect(cloud.mutation).not.toHaveBeenCalled();
+    expect(cloud.upload).not.toHaveBeenCalled();
+  });
 });

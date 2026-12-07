@@ -78,7 +78,8 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   Roost's client, Worker, and binding retain relative paths; stage only the target prebuild,
   from the main package or its exact-version optional platform package.
 - `@sorbetai/acp` is bundled via esbuild in `scripts/cli-native-deps.mjs` (`typescript` excluded)
-  with only minified `effect` (`dist/` without `http-api/`), `@anthropic-ai/sandbox-runtime`
+  with CJS dynamic-import ESM interop, single-instance `pi-ai`/`openai`/`undici` guards,
+  only minified `effect` (`dist/` without `http-api/`), `@anthropic-ai/sandbox-runtime`
   (bundled JS plus target-only `vendor/`), `@silvia-odwyer/photon-node`, `quickjs-wasi`, and
   target `@sorbetai/acp-<platform>-<arch>` kept external, and `installSorbetTargetBinaries`
   swaps target binaries across `--arm64 --x64` passes.

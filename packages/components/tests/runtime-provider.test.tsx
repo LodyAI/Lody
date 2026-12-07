@@ -7,11 +7,13 @@ import {
 } from '../src/lib/attachment-workspace-access';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import {
+  encryptedLocalInstance,
   encryptedLocalNamespace,
   retainEncryptedLocalIdentity,
   readEncryptedLocalIdentity,
 } from '../src/lib/e2ee-local-data';
 import { resumeEncryptedWorkspaceCleanup } from '../src/lib/e2ee-member-removal';
+import { encryptedRoostReplicaDbName } from '../src/lib/roost-replica/db-names';
 import { notifyE2eeLedgerChanged } from '../src/providers/e2ee-runtime-notifications';
 
 import { useWorkspaceClientPlugins } from '../src/plugins/client-host-provider';
@@ -680,8 +682,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
   it.each(['genesisHash', 'signingPublicKey'] as const)(
     'retires built-in extension registrations when native %s changes under the same workspace id',
     async (field) => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
 
       ordinaryCloud();
       listEncrypted();
@@ -898,8 +900,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
     async (code) => {
       vi.stubGlobal('indexedDB', new IDBFactory());
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       listEncrypted();
       const status = {
@@ -1008,9 +1010,14 @@ describe('RuntimeProvider warm workspace preparation', () => {
     }
   );
 
-  it.each([true, false])(
-    'cold native removal uses only a saved exact locator: %s',
-    async (saved) => {
+  it.each([
+    { boundary: 'open', saved: true, code: 'e2ee_member_removed' },
+    { boundary: 'open', saved: false, code: 'e2ee_member_removed' },
+    { boundary: 'prefetch', saved: true, code: 'e2ee_device_revoked' },
+    { boundary: 'refresh status', saved: true, code: 'e2ee_device_revoked' },
+  ])(
+    'uses the exact device locator on access loss at $boundary (saved: $saved)',
+    async ({ boundary, saved, code }) => {
       const factory = new IDBFactory();
       vi.stubGlobal('indexedDB', factory);
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
@@ -1021,10 +1028,10 @@ describe('RuntimeProvider warm workspace preparation', () => {
         signingPublicKey: '22'.repeat(32),
       };
       const scope = { ...identity, windowId: 'test-window' };
-      const original = 'lody-loro-repo-db-' + encryptedLocalNamespace(scope);
-      const replacement =
-        'lody-loro-repo-db-' +
-        encryptedLocalNamespace({ ...scope, signingPublicKey: '33'.repeat(32) });
+      const original = encryptedRoostReplicaDbName(encryptedLocalInstance(scope));
+      const replacement = encryptedRoostReplicaDbName(
+        encryptedLocalInstance({ ...scope, signingPublicKey: '33'.repeat(32) })
+      );
       for (const name of [original, replacement]) {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
           const request = factory.open(name, 1);
@@ -1045,16 +1052,34 @@ describe('RuntimeProvider warm workspace preparation', () => {
       ordinaryCloud();
       listEncrypted();
       environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+      const status = {
+        ...identity,
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
       environment.e2eeWorkspaces!.runtime = {
         open: async () => {
-          throw new Error('e2ee_member_removed');
+          if (boundary === 'open') throw new Error(code);
+          return status;
+        },
+        close: async () => {},
+        contentStreamsToken: async () => {
+          throw new Error(boundary === 'prefetch' ? code : 'temporarily unavailable');
+        },
+        refresh: async () => {
+          throw new Error('temporarily unavailable');
+        },
+        status: async () => {
+          if (boundary === 'refresh status') throw new Error(code);
+          return status;
         },
       } as unknown as E2eeWorkspaceRuntime;
       await render();
       if (saved) await deleted.promise;
       expect(store.get(runtimeAtom)).toBeNull();
       expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
-        errorType: 'e2ee_member_removed',
+        errorType: code,
       });
       const names = (await factory.databases()).map((row) => row.name);
       expect(names).toContain(replacement);
@@ -1671,7 +1696,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(store.get(runtimeInitializingAtom)).toBe(true);
     await advanceFirstKeyPoll(1_000);
     expect(store.get(runtimeAtom)).toBeNull();
-    await advanceFirstKeyPoll(1_999);
+    await advanceFirstKeyPoll(1_499);
     expect(counter.fullRefreshes).toBe(2);
     await advanceFirstKeyPoll(1);
     expect(store.get(runtimeAtom)).toBe(prepared);
@@ -1680,25 +1705,25 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(counter.fullRefreshes).toBe(3);
   });
 
-  it('stops after three automatic rechecks and opens through the manual check', async () => {
+  it('continues bounded backoff polling past 7s and recovers automatically when the key arrives late', async () => {
     const counter = lateKeyRuntime(Infinity);
     await render();
     for (let i = 0; i < 6; i++) await counter.ledgerHint();
     expect(counter.fullRefreshes).toBe(7);
-    for (const delay of [1_000, 2_000, 4_000, 60_000]) await advanceFirstKeyPoll(delay);
-    expect(counter.fullRefreshes).toBe(10);
+    // Walk through the entire initial backoff ramp (20.5s total) plus one steady 10s interval.
+    for (const delay of [1_000, 1_500, 2_000, 3_000, 5_000, 8_000, 10_000]) {
+      await advanceFirstKeyPoll(delay);
+    }
+    expect(counter.fullRefreshes).toBe(14);
     expect(store.get(runtimeAtom)).toBeNull();
     expect(container.querySelector('[role="status"]')).not.toBeNull();
-    const checkAgain = container.querySelector<HTMLButtonElement>(
-      '[data-testid="e2ee-waiting-key-check"]'
-    );
-    expect(checkAgain).not.toBeNull();
+    // Key arrives after >30s; the next steady 10s poll opens automatically without manual refresh.
     counter.installKey();
-    await act(async () => checkAgain!.click());
+    await advanceFirstKeyPoll(10_000);
     expect(store.get(runtimeAtom)).toBe(prepared);
     expect(container.querySelector('[role="status"]')).toBeNull();
     await advanceFirstKeyPoll(60_000);
-    expect(counter.fullRefreshes).toBe(11);
+    expect(counter.fullRefreshes).toBe(15);
   });
 
   it('tracks the real refresh promise on manual key check and surfaces transient failures inline', async () => {
@@ -1707,7 +1732,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       refresh === 5 ? firstManual.promise : null
     );
     await render();
-    for (const delay of [1_000, 2_000, 4_000]) await advanceFirstKeyPoll(delay);
+    for (const delay of [1_000, 1_500, 2_000]) await advanceFirstKeyPoll(delay);
     expect(counter.fullRefreshes).toBe(4);
     const checkAgain = container.querySelector<HTMLButtonElement>(
       '[data-testid="e2ee-waiting-key-check"]'
@@ -2211,4 +2236,63 @@ describe('RuntimeProvider warm workspace preparation', () => {
       setItem.call(this, key, value);
     });
   }
+
+  it('starts workspaceRuntime.dispose before encryptedAccess.close drops codeCollabRole and preserves runtime close failure stage', async () => {
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+      memberRole: 'member' as const,
+    };
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => status,
+      status: async () => status,
+      refresh: async () => status,
+      close: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+
+    const events: string[] = [];
+    let unsubRole: (() => void) | undefined;
+    let shouldFailDispose = false;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reports = vi.spyOn(clientLog, 'recordClientLog');
+    vi.mocked(createWorkspaceRuntime).mockImplementation(async (deps) => {
+      unsubRole = deps.e2ee?.codeCollabRole?.subscribe(() => {
+        events.push(`role:${deps.e2ee?.codeCollabRole?.get()}`);
+      });
+      const baseDispose = prepared.dispose.bind(prepared);
+      prepared.dispose = async () => {
+        events.push('runtime.dispose');
+        if (shouldFailDispose) throw new Error('runtime dispose boom');
+        await baseDispose();
+      };
+      return prepared;
+    });
+
+    try {
+      await render();
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      events.length = 0;
+
+      shouldFailDispose = true;
+      await act(async () => store.set(currentWorkspaceSlugAtom, null));
+      expect(events).toEqual(['runtime.dispose', 'role:read']);
+      expect(reports).toHaveBeenCalledWith(
+        'error',
+        'runtime.close_failed',
+        'Workspace close failed',
+        expect.objectContaining({ stage: 'runtime' })
+      );
+      shouldFailDispose = false;
+    } finally {
+      unsubRole?.();
+      errors.mockRestore();
+      reports.mockRestore();
+    }
+  });
 });

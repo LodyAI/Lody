@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   AGENT_ROLE_VERSION,
+  getMachineFlockDocId,
   getProjectMcpKey,
+  machineFlockKeys,
   normalizeAgentRole,
   workspaceFlockKeys,
   type AgentConfigId,
@@ -14,10 +16,13 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import {
+  McpDefaultWriteError,
   ProjectMcpDefaultWriteError,
   deleteWorkspaceMemberGitIdentity,
   deleteWorkspacePinSection,
+  putMachineMcpDefault,
   putProjectMcpDefault,
+  resolveMachineMcpDefaultManagement,
   writeWorkspaceAgentRole,
   writeWorkspaceMemberGitIdentity,
   writeWorkspacePinSection,
@@ -300,5 +305,64 @@ describe('project default MCP writes', () => {
 
     await deleteWorkspaceMemberGitIdentity(deps, 'user-alice');
     expect(flock.get(workspaceFlockKeys.gitId('user-alice'))).toBeUndefined();
+  });
+});
+
+describe('machine default MCP writes', () => {
+  const machineId = 'machine-1' as MachineId;
+  const target = { workspaceId, machineId };
+  const owner = { currentUserId: 'user-1', machineOwnerUserId: 'user-1' };
+  const ids = ['server-1'] as McpServerId[];
+
+  it('resolves on local durability while best-effort upload is still in flight and preserves explicit empty lists', async () => {
+    const { calls, deps, releaseUpload } = createDeps({ syncError: new Error('offline') });
+    await putMachineMcpDefault(deps, target, owner, []);
+    expect(deps.writer.flockRowPut).toHaveBeenCalledWith(
+      getMachineFlockDocId(workspaceId, machineId),
+      machineFlockKeys.mcpDefault(),
+      { ids: [] }
+    );
+    expect(calls[0]).toBe('flockRowPut');
+    releaseUpload();
+    for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
+  });
+
+  it('allows local-only unowned machine writes, while refusing unauthorized, signed-out, or blank targets', async () => {
+    const { deps } = createDeps();
+    await putMachineMcpDefault(
+      deps,
+      target,
+      { currentUserId: null, machineOwnerUserId: null, isLocalMachine: true },
+      ids
+    );
+    expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
+
+    const refused = [
+      { currentUserId: 'user-2', machineOwnerUserId: 'user-1' },
+      { currentUserId: null, machineOwnerUserId: 'user-1', isLocalMachine: true },
+      { currentUserId: 'user-1', machineOwnerUserId: null, isLocalMachine: false },
+      { currentUserId: null, machineOwnerUserId: null, isLocalMachine: false },
+    ];
+    for (const access of refused) {
+      await expect(putMachineMcpDefault(deps, target, access, ids)).rejects.toMatchObject({
+        code: 'forbidden',
+      });
+    }
+    expect(resolveMachineMcpDefaultManagement({ machineId: '   ' }, owner)).toEqual({
+      kind: 'read_only',
+      reason: 'no_machine',
+    });
+    await expect(
+      putMachineMcpDefault(
+        deps,
+        { workspaceId: 'workspace-2' as typeof workspaceId, machineId },
+        owner,
+        ids
+      )
+    ).rejects.toBeInstanceOf(McpDefaultWriteError);
+    await expect(
+      putMachineMcpDefault(deps, target, owner, [' '] as McpServerId[])
+    ).rejects.toMatchObject({ code: 'invalid_selection' });
+    expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
   });
 });

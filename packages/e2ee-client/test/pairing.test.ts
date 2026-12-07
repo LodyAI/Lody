@@ -18,11 +18,15 @@ import {
 } from '../src/pairing';
 import {
   MemberOfferSchema,
+  computeMemberJoinRequestMac,
+  generateMemberLinkSecret,
   memberOfferCheckpoint,
   memberCheckpointHolds,
   memberOfferWithGenesis,
   memberPairingOffer,
+  parseMemberLinkSecret,
   signMemberOffer,
+  verifyMemberJoinRequestMac,
   verifyMemberOffer,
 } from '../src/member';
 
@@ -244,4 +248,46 @@ describe('member invitation v2 (formats-v1 §18.1)', () => {
     expect(memberCheckpointHolds(view, { ...signed, checkpointHash: other })).toBe(false);
     expect(memberCheckpointHolds(view, { ...signed, checkpointPosition: 258 })).toBe(false);
   }, 30_000);
+
+  it('computes and verifies domain-separated invitation-link requestMac in constant time', () => {
+    const linkSecret = generateMemberLinkSecret();
+    expect(linkSecret).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(parseMemberLinkSecret(linkSecret)?.byteLength).toBe(16);
+    expect(parseMemberLinkSecret('too-short')).toBeNull();
+    expect(parseMemberLinkSecret('A'.repeat(21) + 'B')).toBeNull();
+
+    const base = {
+      linkSecret,
+      workspaceId: 'workspace-A',
+      genesisHash: '11'.repeat(32),
+      token: '22'.repeat(32),
+      keyPackageHex: JSON.stringify({ version: 2, evidenceHex: 'aa'.repeat(32) }),
+    };
+    const requestMac = computeMemberJoinRequestMac(base);
+    expect(requestMac).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyMemberJoinRequestMac({ ...base, requestMac })).toBe(true);
+    expect(verifyMemberJoinRequestMac({ ...base, requestMac: undefined })).toBe(false);
+    expect(verifyMemberJoinRequestMac({ ...base, requestMac: '00'.repeat(32) })).toBe(false);
+    expect(
+      verifyMemberJoinRequestMac({
+        ...base,
+        keyPackageHex: JSON.stringify({ version: 2, evidenceHex: 'bb'.repeat(32) }),
+        requestMac,
+      })
+    ).toBe(false);
+    expect(verifyMemberJoinRequestMac({ ...base, token: '33'.repeat(32), requestMac })).toBe(false);
+    expect(verifyMemberJoinRequestMac({ ...base, workspaceId: 'workspace-B', requestMac })).toBe(
+      false
+    );
+    expect(verifyMemberJoinRequestMac({ ...base, genesisHash: '44'.repeat(32), requestMac })).toBe(
+      false
+    );
+    expect(
+      verifyMemberJoinRequestMac({
+        ...base,
+        linkSecret: generateMemberLinkSecret(),
+        requestMac,
+      })
+    ).toBe(false);
+  });
 });

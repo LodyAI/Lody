@@ -9,6 +9,7 @@ import { toast } from '@/lib/toast';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { verifyRemotePreviewStatus } from '@/lib/preview-health-probe';
@@ -20,16 +21,26 @@ import * as Resume from './session-browser-resume-state';
 import * as Cache from './managed-preview-frame-cache';
 import { SessionBrowserPanelView, type ManagedNavigationPhase } from './session-browser-panel-view';
 
+export const toBrowserInstanceKey = (sessionId: S.SessionId, instanceId?: string): string =>
+  !instanceId || instanceId === 'browser' ? sessionId : `${sessionId}:${instanceId}`;
+
+export const toPublicBrowserId = (sessionId: S.SessionId, instanceId?: string): string =>
+  !instanceId || instanceId === 'browser'
+    ? `session-browser-${sessionId}`
+    : `session-browser-${sessionId}-${instanceId}`;
+
 type PanelProps = Pick<
   React.ComponentProps<typeof ManagedPreviewSurface>,
   'visualAnnotationReferenceKeys' | 'onAddVisualAnnotationToChat' | 'onToggleVisualAnnotationInChat'
 > & {
   session: S.SessionMeta;
+  instanceId?: string;
   active?: boolean;
   className?: string;
   leadingSlot?: React.ReactNode;
   candidateNavigationRequestId?: number;
   onCandidateNavigationRequestHandled?: (id: number) => void;
+  onTabLabelChange?: (label: string | null) => void;
 };
 type ManagedAddr = S.BrowserAddress & { engine: 'managed-preview'; target: S.PreviewTarget };
 type PubReq = { id: number; url: string };
@@ -63,7 +74,7 @@ const sameOrg = Url.samePreviewTargetOrigin;
 const hasUrl = Url.hasUsableManagedPreviewUrl;
 const activeRem = (c?: S.PreviewConnection, exp?: number, t?: S.PreviewTarget) =>
   t && hasUrl(c) && (!exp || exp > Date.now()) && sameOrg(c.target, t) ? c.publicUrl : undefined;
-const resolveViewer = (id: S.SessionId, base: string, t: S.PreviewTarget, url?: string) => {
+const resolveViewer = (id: string, base: string, t: S.PreviewTarget, url?: string) => {
   const c = Cache.getCachedManagedPreviewFrameUrl(id);
   if (c && Url.sameManagedCapabilityEndpoint(c, base)) return c;
   try {
@@ -82,7 +93,7 @@ const pushHist = (h: Resume.SessionBrowserNavigationHistory, url: string, idx?: 
   const entries = [...h.entries.slice(0, i + 1), url].slice(-50);
   return { entries, index: entries.length - 1 };
 };
-const hydrateInitial = (id: S.SessionId, suggested: string) => {
+const hydrateInitial = (id: string, suggested: string) => {
   const {
     currentAddress: sv,
     history = { entries: [], index: -1 },
@@ -124,13 +135,29 @@ const hydrateInitial = (id: S.SessionId, suggested: string) => {
 };
 
 export function SessionBrowserPanel(props: PanelProps) {
-  return <SessionBrowserPanelController key={props.session.id} {...props} />;
+  return (
+    <SessionBrowserPanelController
+      key={toBrowserInstanceKey(props.session.id, props.instanceId)}
+      {...props}
+    />
+  );
 }
 
 function SessionBrowserPanelController(props: PanelProps) {
-  const { session, active = true, candidateNavigationRequestId: candReqId = 0 } = props;
+  const {
+    session,
+    instanceId,
+    active = true,
+    candidateNavigationRequestId: candReqId = 0,
+    onTabLabelChange,
+  } = props;
   const onCand = props.onCandidateNavigationRequestHandled;
   const { id: sid, machineId: mid } = session;
+  const browserKey = toBrowserInstanceKey(sid, instanceId);
+  const publicBrowserId = toPublicBrowserId(sid, instanceId);
+  const popupWindow = usePopupWindow();
+  const ownerDocument =
+    popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const { t } = useTranslation();
   const rt = useAtomValue(activeWorkspaceRuntimeAtom);
   const roleSrc = rt?.contentMode === 'e2ee' ? rt.protectedCodeCollabRole : undefined;
@@ -149,7 +176,7 @@ function SessionBrowserPanelController(props: PanelProps) {
   const suggested = candTgt ? S.formatPreviewTargetUrl(candTgt) : '';
   const metaCand = session.previewCandidate?.status === 'available';
   const initRef = useRef<ReturnType<typeof hydrateInitial> | null>(null);
-  const init = (initRef.current ??= hydrateInitial(sid, suggested));
+  const init = (initRef.current ??= hydrateInitial(browserKey, suggested));
   const [s, setS] = useState(init.state);
   const patch = (p: Partial<State>) => setS((c) => ({ ...c, ...p }));
   const setErr = (error?: string | null) => patch({ error: error ?? undefined });
@@ -217,19 +244,19 @@ function SessionBrowserPanelController(props: PanelProps) {
     }
   };
   const clearViewer = () => (
-    Cache.clearManagedPreviewFrame(sid),
+    Cache.clearManagedPreviewFrame(browserKey),
     patch({ viewerUrl: undefined, annotOn: false, annotAvail: false })
   );
   const clearLocalState = () => (
     (ctrl.localEp = undefined),
     patch({ localEp: undefined }),
-    Resume.rememberSessionBrowserResumeState(sid, { localEndpoint: undefined })
+    Resume.rememberSessionBrowserResumeState(browserKey, { localEndpoint: undefined })
   );
   const relEp = (id: string) => rt?.requestSessionPreviewEndpointRelease(mid, sid, id);
   const syncViewer = (base: string, cur: ManagedAddr) => {
     const vu = liveRef.current.s.viewerUrl;
     if (!vu || !Url.sameManagedCapabilityEndpoint(vu, base))
-      patch({ viewerUrl: resolveViewer(sid, base, cur.target, cur.logicalUrl) });
+      patch({ viewerUrl: resolveViewer(browserKey, base, cur.target, cur.logicalUrl) });
   };
   const releaseLocal = async () => {
     const ep = ctrl.localEp;
@@ -270,7 +297,7 @@ function SessionBrowserPanelController(props: PanelProps) {
     let activeAbort: AbortController | undefined;
     const stop = () => (clearTimeout(timer), activeAbort?.abort());
     const refresh = async (renew: boolean) => {
-      if (dead || document.hidden) return;
+      if (dead || ownerDocument?.hidden) return;
       if (ctrl.inFlight) return void (timer = setTimeout(() => void refresh(true), 60_000));
       const seq = ++reqSeq;
       const epoch = ctrl.epoch;
@@ -296,7 +323,7 @@ function SessionBrowserPanelController(props: PanelProps) {
         const expiresAt =
           conn && pubUrl ? Resume.resolveRemotePreviewExpiresAt(conn, res.expiresAt) : undefined;
         (patch({ conn, expiresAt, statusErr: undefined }),
-          Resume.rememberSessionRemotePreview(sid, conn, expiresAt ?? res.expiresAt));
+          Resume.rememberSessionRemotePreview(browserKey, conn, expiresAt ?? res.expiresAt));
         const cur = liveRef.current.s.cur;
         if (ctrl.localEp || cur?.engine !== 'managed-preview') return;
         if (cur.target && conn && pubUrl && sameOrg(conn.target, cur.target))
@@ -306,26 +333,49 @@ function SessionBrowserPanelController(props: PanelProps) {
         if (activeAbort === ac) activeAbort = undefined;
         if (!dead && seq === reqSeq)
           (patch({ checking: false }),
-            !document.hidden && (timer = setTimeout(() => void refresh(true), 60_000)));
+            !ownerDocument?.hidden && (timer = setTimeout(() => void refresh(true), 60_000)));
       }
     };
-    const onVis = () => (stop(), (reqSeq += 1), !document.hidden && void refresh(false));
-    document.addEventListener('visibilitychange', onVis);
+    const onVis = () => (stop(), (reqSeq += 1), !ownerDocument?.hidden && void refresh(false));
+    ownerDocument?.addEventListener('visibilitychange', onVis);
     void refresh(false);
-    return () => ((dead = true), stop(), document.removeEventListener('visibilitychange', onVis));
+    return () => (
+      (dead = true),
+      stop(),
+      ownerDocument?.removeEventListener('visibilitychange', onVis)
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, docConn?.updatedAt, E.timeout, online, readyToRefresh, rt, sid, mid, uid]);
+  }, [active, browserKey, docConn?.updatedAt, E.timeout, online, ownerDocument, readyToRefresh, rt, sid, mid, uid]);
   useEffect(() => {
-    if (s.cur && !s.viewerUrl) Cache.clearManagedPreviewFrame(sid);
+    if (s.cur && !s.viewerUrl) Cache.clearManagedPreviewFrame(browserKey);
     if (s.cur)
-      Resume.rememberSessionBrowserResumeState(sid, {
+      Resume.rememberSessionBrowserResumeState(browserKey, {
         currentAddress: s.cur,
         history: s.history,
         ...(s.plane ? { machinePlane: s.plane } : {}),
         ...(s.localEp ? { localEndpoint: s.localEp } : {}),
       });
     else if (suggested && !s.address) patch({ address: suggested });
-  }, [s, sid, suggested]);
+  }, [browserKey, s, suggested]);
+  useEffect(() => {
+    if (!onTabLabelChange) return;
+    const rawTitle = (isPub ? s.pubSt?.title : isMgd ? s.mgdSt?.title : undefined)?.trim();
+    if (rawTitle) {
+      onTabLabelChange(rawTitle);
+      return;
+    }
+    if (s.cur?.logicalUrl) {
+      try {
+        const parsed = new URL(s.cur.logicalUrl);
+        onTabLabelChange(parsed.host || s.cur.logicalUrl);
+        return;
+      } catch {
+        onTabLabelChange(s.cur.logicalUrl);
+        return;
+      }
+    }
+    onTabLabelChange(null);
+  }, [isMgd, isPub, onTabLabelChange, s.cur?.logicalUrl, s.mgdSt?.title, s.pubSt?.title]);
   useEffect(() => {
     if (!isElectronRenderer()) return patch({ plane: 'cloud' });
     if (!rt) return patch({ plane: undefined });
@@ -333,11 +383,12 @@ function SessionBrowserPanelController(props: PanelProps) {
     void rt.resolveMachineTargetPlane(mid).then(
       (plane) =>
         !dead &&
-        (patch({ plane }), Resume.rememberSessionBrowserResumeState(sid, { machinePlane: plane })),
+        (patch({ plane }),
+        Resume.rememberSessionBrowserResumeState(browserKey, { machinePlane: plane })),
       () => !dead && patch({ plane: undefined })
     );
     return () => void (dead = true);
-  }, [rt, sid, mid]);
+  }, [browserKey, rt, mid]);
 
   const commitOpened = (cur: S.BrowserAddress, viewerUrl?: string, idx?: number) =>
     setS((c) => ({
@@ -359,7 +410,7 @@ function SessionBrowserPanelController(props: PanelProps) {
         : undefined
       : activeRem(liveRef.current.s.conn, liveRef.current.s.expiresAt, t);
     if (!base) return;
-    if (restore) return resolveViewer(sid, base, t, url);
+    if (restore) return resolveViewer(browserKey, base, t, url);
     return local
       ? Url.buildManagedViewerUrlForLogicalUrl(base, url)
       : Url.buildManagedViewerUrl(base, t);
@@ -390,7 +441,7 @@ function SessionBrowserPanelController(props: PanelProps) {
           ? { conn: res.connection, expiresAt: undefined, statusErr: msg, error: msg }
           : { error: msg }
       );
-      if (res) Resume.rememberSessionRemotePreview(sid, undefined);
+      if (res) Resume.rememberSessionRemotePreview(browserKey, undefined);
       return null;
     }
     if (!hasUrl(res.connection) || !sameOrg(res.connection.target, next.target))
@@ -398,7 +449,7 @@ function SessionBrowserPanelController(props: PanelProps) {
     const expiresAt = Resume.resolveRemotePreviewExpiresAt(res.connection);
     const viewerUrl = Url.buildManagedViewerUrl(res.connection.publicUrl, next.target);
     (patch({ conn: res.connection, expiresAt }),
-      Resume.rememberSessionRemotePreview(sid, res.connection, expiresAt));
+      Resume.rememberSessionRemotePreview(browserKey, res.connection, expiresAt));
     if (opts.activate !== false) commitOpened(next, viewerUrl, opts.idx);
     return { publicUrl: res.connection.publicUrl, viewerUrl };
   };
@@ -541,7 +592,7 @@ function SessionBrowserPanelController(props: PanelProps) {
   const runPub = (m: 'back' | 'forward' | 'reload' | 'stop') => {
     const b = getPublicBrowserBridge();
     if (!b) return false;
-    void b[m](`session-browser-${sid}`).then(
+    void b[m](publicBrowserId).then(
       (r) => !r.ok && setErr(r.error),
       (e: unknown) => setErr(errMsg(e))
     );
@@ -608,7 +659,7 @@ function SessionBrowserPanelController(props: PanelProps) {
         const res = await rt.requestSessionPreviewRevoke(mid, sid, uid, opts);
         if (!res?.success) return setErr(res?.message ?? (stopProcess ? E.stop : E.revoke));
         (patch({ conn: res.connection, expiresAt: undefined }),
-          Resume.rememberSessionRemotePreview(sid, undefined));
+          Resume.rememberSessionRemotePreview(browserKey, undefined));
         if (!stopProcess && s.localEp)
           return patch({ localEp: (ctrl.localEp = { ...s.localEp, shareUrl: undefined }) });
         if (stopProcess) clearLocalState();
@@ -730,7 +781,7 @@ function SessionBrowserPanelController(props: PanelProps) {
     >
       {isPub ? (
         <PublicBrowserSurface
-          browserId={`session-browser-${sid}`}
+          browserId={publicBrowserId}
           navigationRequest={s.pubReq ?? null}
           active={active && !s.error}
           onStateChange={onPubState}
@@ -739,6 +790,7 @@ function SessionBrowserPanelController(props: PanelProps) {
       ) : isMgd && s.viewerUrl ? (
         <ManagedPreviewSurface
           session={session}
+          cacheKey={browserKey}
           viewerUrl={s.viewerUrl}
           annotationEnabled={Boolean(s.annotOn)}
           logicalUrl={s.cur!.logicalUrl}

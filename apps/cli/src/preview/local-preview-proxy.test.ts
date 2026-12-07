@@ -445,6 +445,34 @@ describe('LocalPreviewProxyManager', () => {
     expect(reused.endpointId).toBe(ep.endpointId);
     expect(new URL(reused.viewerUrl).hash).toBe('#members');
 
+    const secondServer = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' }).end('<html><body>second</body></html>');
+    });
+    const secondEp = await local.acquire({
+      sessionId: sid,
+      target: { ...secondServer.target, path: '/second' },
+    });
+    expect(secondEp.endpointId).not.toBe(ep.endpointId);
+    expect((await fetch(secondEp.viewerUrl)).status).toBe(200);
+    expect((await fetch(ep.viewerUrl)).status).toBe(200);
+    await local.release(sid, secondEp.endpointId);
+    await expect(fetch(secondEp.viewerUrl)).rejects.toThrow();
+    expect((await fetch(ep.viewerUrl)).status).toBe(200);
+
+    const [concurrentA, concurrentB] = await Promise.all([
+      local.acquire({
+        sessionId: 'concurrent-origin' as SessionId,
+        target: { ...target, path: '/1' },
+      }),
+      local.acquire({
+        sessionId: 'concurrent-origin' as SessionId,
+        target: { ...target, path: '/2' },
+      }),
+    ]);
+    expect(concurrentA.endpointId).toBe(concurrentB.endpointId);
+    await local.release('concurrent-origin' as SessionId, concurrentA.endpointId);
+    await expect(fetch(concurrentA.viewerUrl)).rejects.toThrow();
+
     const rEp = await remote.acquire({
       sessionId: sid,
       target: { ...target, path: '/build/import.js' },

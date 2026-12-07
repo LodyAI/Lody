@@ -1,6 +1,10 @@
 import { createContext, useContext } from 'react';
 import * as shared from '@lody/shared';
 import { LRUCache } from '@/lib/lru-cache';
+import {
+  moveNodePreservingState,
+  supportsStatePreservingMove,
+} from '@/lib/state-preserving-iframe-host';
 
 export const DevicePreviewPlatformContext = createContext<'ios' | 'android'>('ios');
 export const useDevicePreviewPlatform = () => useContext(DevicePreviewPlatformContext);
@@ -17,8 +21,7 @@ export type DevicePreviewFrameEntry = {
   exterior?: DevicePreviewExterior;
 };
 
-type Movable = HTMLElement & { moveBefore?: (n: Node, c: Node | null) => void };
-const canMove = () => typeof HTMLElement !== 'undefined' && typeof (HTMLElement.prototype as Movable).moveBefore === 'function';
+const canMove = supportsStatePreservingMove;
 
 export function parseExteriorObjectUrl(geom: unknown, png: unknown): DevicePreviewExterior | null {
   const p = shared.IosSimulatorExteriorSchema.safeParse(geom);
@@ -40,14 +43,7 @@ const frames = new LRUCache<string, DevicePreviewFrameEntry>(4, { onEvict: (_k, 
 let parking: HTMLDivElement | null = null;
 
 const moveFrame = (parent: HTMLElement, e: DevicePreviewFrameEntry) => {
-  const t = parent as Movable;
-  if (e.iframe.isConnected && parent.isConnected && typeof t.moveBefore === 'function') {
-    try {
-      t.moveBefore(e.iframe, null);
-      return true;
-    } catch {}
-  }
-  parent.appendChild(e.iframe);
+  if (moveNodePreservingState(parent, e.iframe)) return true;
   e.parentPort?.close();
   Object.assign(e, { loaded: false, parentPort: null });
   return false;
@@ -70,6 +66,18 @@ export const clearAllDevicePreviewCaches = () => {
 export function acquireDevicePreviewFrame(
   o: { key?: string; host: HTMLElement; viewerUrl: string; viewerOrigin: string; operationId: string; title: string; cls?: string }
 ) {
+  const ownerDocument = o.host.ownerDocument ?? document;
+  const isForeignDocument = ownerDocument !== document;
+  if (isForeignDocument) {
+    if (o.key) clearDevicePreviewFrame(o.key);
+    const iframe = ownerDocument.createElement('iframe');
+    if (o.cls) iframe.className = o.cls;
+    Object.assign(iframe, { title: o.title, draggable: false, referrerPolicy: 'no-referrer', src: o.viewerUrl });
+    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    const entry: DevicePreviewFrameEntry = { iframe, viewerUrl: o.viewerUrl, viewerOrigin: o.viewerOrigin, operationId: o.operationId, loaded: false, parentPort: null, sentVisible: null, screenAspect: null };
+    o.host.appendChild(iframe);
+    return { entry, reused: false };
+  }
   const useCache = Boolean(o.key) && canMove();
   const prev = useCache ? frames.get(o.key!) : undefined;
   if (prev && prev.viewerUrl === o.viewerUrl && prev.viewerOrigin === o.viewerOrigin && prev.operationId === o.operationId) {

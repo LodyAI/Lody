@@ -27,10 +27,6 @@ with ledger checkpoints anchored by each entry path.
 
 ## Integration still unfinished
 
-After [loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) is released,
-upgrade Lab's SQLite dependency and remove `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`.
-The temporary patch modifies the published dist artifact; it is not a permanent fork.
-
 The [manifest](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/.agents/docs/e2ee-migration-manifest.json) owns detailed disposition.
 Remaining work is production freshness/qualification sourcing, authorized retained-history access, machine execution and other product consumers, actual OS-keychain/platform acceptance and product assembly. The desktop main protector is implemented but not enabled. Current creation/host recovery, staged publication, model-driven finite action plans and original-input replay are implemented, with missing measurements explicitly unavailable.
 The tutorial has a Spec but no migrated application source. These gaps are not all

@@ -79,8 +79,13 @@ would still leak an invalid ID during clear. All invalid IDs are dropped without
 throwing; ordinary ID rules stay unchanged.
 
 The allowed fields are machine/instance/session/user IDs, `kind`, the fixed status
-`type`/`activity`/`phase`/`stage` enums, and `since`/`updatedAt` timestamps. Text such as
-initialization `detail` stays out even if ordinary presence supports it. Metadata is
+`type`/`activity`/`phase`/`stage` enums, `since`/`updatedAt` timestamps, and the
+session entry's optional `o` (non-negative whole seconds elapsed since the daemon's
+last visible output, relative to `updatedAt`). `SessionActivePresence.noteOutput`
+records server-clock timestamps (`getServerNow()`) in memory only and piggybacks
+`o` onto existing heartbeats and phase transitions without adding ephemeral writes;
+`PresenceReplica.republish` recomputes `o` from the retained server-clock timestamp.
+Text such as initialization `detail` stays out even if ordinary presence supports it. Metadata is
 visible to the presence service and is not cryptographic authorization. Document
 protection and the other unavailable side channels retain their own boundaries.
 Ordinary workspace publication and parsing are unchanged. The

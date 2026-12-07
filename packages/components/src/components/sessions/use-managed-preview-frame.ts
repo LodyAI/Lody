@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import type { SessionId } from '@lody/shared';
 import * as VA from '@lody/shared/visual-annotation-types';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import { buildManagedViewerUrlForLogicalUrl, toManagedLogicalUrl } from '@/lib/session-browser-url';
 import * as Cache from './managed-preview-frame-cache';
 
@@ -13,7 +13,7 @@ const isState = (v: unknown): v is VA.ManagedBrowserStateMessage['payload'] =>
 
 export type ManagedPreviewFrameOptions = {
   hostRef: RefObject<HTMLDivElement | null>;
-  sessionId: SessionId | null;
+  sessionId: string | null;
   viewerUrl: string;
   logicalUrl: string;
   documentHtml?: string;
@@ -32,6 +32,9 @@ export type ManagedPreviewFrameOptions = {
 type StaticPhase = 'pending' | 'reloading' | 'ready' | 'loaded' | 'retired';
 
 export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
+  const popupWindow = usePopupWindow();
+  const ownerWindow =
+    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const handledCmdRef = useRef(0);
   const staticPhaseRef = useRef<StaticPhase>('pending');
@@ -174,8 +177,9 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
         return c.onNavigationRequest?.(d!.payload.url);
       c.onRuntimeMessage?.(ev.data);
     };
-    window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
-  }, [h]);
+    if (!ownerWindow) return undefined;
+    ownerWindow.addEventListener('message', onMsg);
+    return () => ownerWindow.removeEventListener('message', onMsg);
+  }, [h, ownerWindow]);
   return { iframeRef, iframeLoaded, postToPreview, mapRuntimeUrl };
 }

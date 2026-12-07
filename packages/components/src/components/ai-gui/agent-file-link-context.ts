@@ -29,7 +29,7 @@ export function useAgentFileLinkMatch(href: string) {
     getSnapshot
   );
   useEffect(() => {
-    if (relativePath !== null) index?.request();
+    if (relativePath !== null) index?.request(relativePath);
   }, [index, relativePath]);
   return {
     matched,

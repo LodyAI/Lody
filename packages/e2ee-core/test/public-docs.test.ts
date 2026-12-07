@@ -1,4 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import { build } from 'esbuild';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { inspectPublicEntries, inspectPublicSurface } from '../scripts/check-public-docs';
@@ -87,5 +91,165 @@ describe('public surface documentation', () => {
     expect(inspect().missing).toEqual([]);
     files['/entry.ts'] = files['/entry.ts']!.replace('/** Protocol helpers. */', '');
     expect(inspect().missing).toEqual(['.: Bytes']);
+  });
+});
+
+describe('package bundling and sideEffects', () => {
+  const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+  it.each([
+    [
+      'protocol pure decode/view/verify exports',
+      `import {
+        Bytes,
+        accountUserId,
+        checkAdmissionEvidence,
+        decodeMemberEvidence,
+        decodeRecord,
+        deviceIdOf,
+        evidenceKeyBundle,
+        exportVerifiedState,
+        hashRecordBytes,
+        possessionDigestOf,
+        restoreVerifiedState,
+        sameVaultCiphertext,
+        vaultCiphertextDigest,
+        verifyDeviceEvidence,
+        verifyLedger,
+      } from '@lody/e2ee-core/protocol';
+      globalThis.__exports = {
+        Bytes,
+        accountUserId,
+        checkAdmissionEvidence,
+        decodeMemberEvidence,
+        decodeRecord,
+        deviceIdOf,
+        evidenceKeyBundle,
+        exportVerifiedState,
+        hashRecordBytes,
+        possessionDigestOf,
+        restoreVerifiedState,
+        sameVaultCiphertext,
+        vaultCiphertextDigest,
+        verifyDeviceEvidence,
+        verifyLedger,
+      };`,
+    ],
+    [
+      'host pure validation/routing exports',
+      `import {
+        SELF_SERVICE_QUOTA,
+        authenticateEpochEnvelope,
+        authenticateInstallationReport,
+        buildSnapshotArchive,
+        checkEpochStageRequest,
+        decodeRecoveryVaultCiphertext,
+        envelopeRouting,
+        obsoleteEpochStagedGroup,
+        selfServiceChargeBytes,
+        selfServiceRetryAt,
+        verifyAppendEvidence,
+      } from '@lody/e2ee-core/host';
+      globalThis.__exports = {
+        SELF_SERVICE_QUOTA,
+        authenticateEpochEnvelope,
+        authenticateInstallationReport,
+        buildSnapshotArchive,
+        checkEpochStageRequest,
+        decodeRecoveryVaultCiphertext,
+        envelopeRouting,
+        obsoleteEpochStagedGroup,
+        selfServiceChargeBytes,
+        selfServiceRetryAt,
+        verifyAppendEvidence,
+      };`,
+    ],
+  ])('evaluates bundled %s without reading Error.stack at module init', async (_label, code) => {
+    const bundled = await build({
+      stdin: { contents: code, resolveDir: packageRoot, loader: 'ts' },
+      bundle: true,
+      format: 'iife',
+      platform: 'neutral',
+      mainFields: ['module', 'main'],
+      write: false,
+      treeShaking: true,
+      logLevel: 'silent',
+    });
+    let stackFormats = 0;
+    const context = vm.createContext({
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      atob,
+      btoa,
+      crypto: globalThis.crypto,
+    });
+    vm.runInContext(
+      `Error.prepareStackTrace = function(_err, frames) { __onStack(); return String(frames.length); };`,
+      Object.assign(context, {
+        __onStack: () => {
+          stackFormats += 1;
+        },
+      })
+    );
+    vm.runInContext(bundled.outputFiles[0]!.text, context);
+    expect(stackFormats).toBe(0);
+    expect(
+      Object.keys((context as { __exports?: Record<string, unknown> }).__exports ?? {}).length
+    ).toBeGreaterThan(0);
+  });
+
+  it('preserves side effects for bare @lody/e2ee-core/cloudflare imports', async () => {
+    const provided: string[] = [];
+    const bundled = await build({
+      stdin: {
+        contents: `import '@lody/e2ee-core/cloudflare';`,
+        resolveDir: packageRoot,
+        loader: 'ts',
+      },
+      bundle: true,
+      format: 'iife',
+      platform: 'neutral',
+      mainFields: ['module', 'main'],
+      write: false,
+      treeShaking: true,
+      logLevel: 'silent',
+      plugins: [
+        {
+          name: 'stub-wasm',
+          setup(builder) {
+            builder.onResolve({ filter: /\.wasm$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub-wasm',
+            }));
+            builder.onLoad({ filter: /.*/, namespace: 'stub-wasm' }, (args) => ({
+              contents: `export default { __wasm: ${JSON.stringify(args.path)} };`,
+              loader: 'js',
+            }));
+          },
+        },
+        {
+          name: 'spy-providers',
+          setup(builder) {
+            builder.onLoad({ filter: /(?:pq-signature|xwing-hpke)-wasm\.ts$/ }, () => ({
+              contents: `
+                export const providePqSignatureWasmModule = (m) => globalThis.__provided.push('pq:' + m.__wasm);
+                export const provideXWingHpkeWasmModule = (m) => globalThis.__provided.push('xwing:' + m.__wasm);
+                export const pqSignatureWasmActive = () => true;
+                export const xwingHpkeWasmActive = () => true;
+                export const isWebAssemblyCryptoAvailable = () => true;
+              `,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const context = vm.createContext({ __provided: provided });
+    vm.runInContext(bundled.outputFiles[0]!.text, context);
+    expect(provided.sort()).toEqual([
+      'pq:../../wasm/pq-signature/pq_signature.wasm',
+      'xwing:../../wasm/xwing-hpke/xwing_hpke.wasm',
+    ]);
   });
 });

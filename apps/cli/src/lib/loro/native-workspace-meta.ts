@@ -52,6 +52,7 @@ import {
   type NativeRepoHostLauncher,
 } from '@lody/shared/node/native-repo';
 import { isNativeWorkspaceMetaEnabled } from '@lody/shared/node/installation-profile';
+import { finishPendingConversationSearchDrops } from '@lody/shared/node/native-conversation-search';
 import { createNativeFlockDocs } from '@lody/shared/node/native-flock-docs';
 import {
   finishNativeWipe,
@@ -202,12 +203,28 @@ export async function nativeEngineBugReportPart(workspaceId: string) {
   };
 }
 
+let cliSearchDropSwept: Promise<void> | undefined;
+
 /** This installation's engine: one per platform, shared with the desktop. */
-const connectCliNativeRepo = () =>
-  connectNativeRepo({
+const connectCliNativeRepo = async () => {
+  const connection = await connectNativeRepo({
     launcher: cliNativeRepoHostLauncher,
     dataDir: nativeRepoDataDir(getCliPlatformKind()),
   });
+  const sweep = (cliSearchDropSwept ??= finishPendingConversationSearchDrops(
+    connection.client,
+    connection.dataDir
+  ).then(
+    (allSucceeded) => {
+      if (!allSucceeded && cliSearchDropSwept === sweep) cliSearchDropSwept = undefined;
+    },
+    () => {
+      if (cliSearchDropSwept === sweep) cliSearchDropSwept = undefined;
+    }
+  ));
+  await sweep;
+  return connection;
+};
 
 /**
  * Finishes the native wipe of a member-removed workspace, which never attaches
@@ -343,14 +360,23 @@ async function openNativeWorkspaceMetaOnce(
     `[${workspaceId}] Native Workspace Meta${remoteLabel}: ` +
       `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported`
   );
-  return nativeAdapters(client, workspaceId, { source: CLI_SOURCE, load: loadLegacyDoc });
+  return nativeAdapters(
+    client,
+    workspaceId,
+    { source: CLI_SOURCE, load: loadLegacyDoc },
+    importsToday
+  );
 }
 
 function nativeAdapters(
   client: RepoClient,
   workspaceId: string,
-  legacy?: Parameters<typeof createNativeDocs>[3]
+  legacy?: Parameters<typeof createNativeDocs>[3],
+  includeToday = true
 ) {
+  const isOwnedDocId = includeToday
+    ? isNativeDocId
+    : (docId: string) => isNativeDocId(docId) && !isNativeTodayDocId(docId);
   return {
     meta: createNativeWorkspaceMeta(
       client,
@@ -367,7 +393,7 @@ function nativeAdapters(
           ? CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS
           : undefined
     ),
-    docs: createNativeDocs(client, workspaceId, isNativeDocId, legacy),
+    docs: createNativeDocs(client, workspaceId, isOwnedDocId, legacy),
   };
 }
 

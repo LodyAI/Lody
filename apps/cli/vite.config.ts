@@ -92,6 +92,7 @@ const explicitlyExternal = new Set([
   '@loro-dev/loro-repo-engine',
   '@napi-rs/keyring',
   'better-sqlite3',
+  'loro-crdt',
   '@lydell/node-pty',
   '@sqlite.org/sqlite-wasm',
   'broadcast-channel',
@@ -160,20 +161,13 @@ export default defineConfig(({ mode }) => ({
   define: inlineEnv,
   resolve: {
     alias: [
-      // loro-crdt >=1.13 routes the `node` condition to its CJS nodejs entry,
-      // which locates loro_wasm_bg.wasm via __dirname + fs and cannot be inlined
-      // into this ESM bundle (rejected: externalizing — the electron-embedded CLI
-      // ships dist/ only, with no node_modules to resolve loro-crdt from).
-      // Pin the ESM bundler entry so vite-plugin-wasm embeds the wasm like 1.12.x.
-      // Exact match: `loro-crdt/bundler/*` subpaths must resolve unchanged.
-      { find: /^loro-crdt$/, replacement: 'loro-crdt/bundler' },
       { find: '@/pkg', replacement: path.resolve(__dirname, 'package.json') },
       { find: '@', replacement: path.resolve(__dirname, 'src') },
       { find: 'src', replacement: path.resolve(__dirname, 'src') },
     ],
   },
   ssr: {
-    external: ['bufferutil', 'utf-8-validate', 'typescript', '@loro-dev/roost-node'],
+    external: ['bufferutil', 'utf-8-validate', 'typescript', '@loro-dev/roost-node', 'loro-crdt'],
     noExternal: true,
   },
   build: {

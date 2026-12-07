@@ -189,7 +189,7 @@ export function Settings({
               </Section>
             ) : page === 'plugins' ? (
               <Section title="Plugins" hint="MCP servers and plugins new conversations start with.">
-                <PluginsPanel />
+                <PluginsPanel scope={scope} />
               </Section>
             ) : page === 'support' ? (
               <SupportPanel key={device?.id} />

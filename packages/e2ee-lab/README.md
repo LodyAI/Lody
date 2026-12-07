@@ -174,8 +174,6 @@ genuine read result rather than replaying the same history twice.
 
 ## Remaining boundaries
 
-- After [loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) is released,
-  upgrade the SQLite dependency and delete `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`.
 - Production checkpoint qualification acquisition; the current synthetic host now persists verified originals/checkpoints and resumes creation or lost-ACK gaps.
 - Production qualification and retention policy for content snapshots; the current content-v1 field authenticates the exact continuation position.
 - Recovery vault and production/native candidate protection.
@@ -348,7 +346,10 @@ cannot delete its group even when providing a genuine occupied tuple.
 
 Every action records an independent pre-action prediction and measured comparison. Transport/storage failures are not permission-refusal proofs; missing observations remain unavailable. `explore <directory> <goal-and-actors.json>` is optional and manual, using `OPENAI_API_KEY` and `E2EE_LAB_MODEL`. It sends only the explicit synthetic goal, actor configuration and action schema, and never runs in CI. Model expectations are discarded; actual property violations count only after fresh deterministic replay. Tests use recorded replies and no model network. See [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs).
 
-Snapshot admission uses the backend `record-boundary` HTTP extension rather than internal tables. The exact SQLite 0.3.0 dependency patch carries the matching upstream change; this is not claimed as an unmodified published capability.
+Snapshot admission uses the native Riverrun 0.5.0 backward read with a one-byte limit.
+The last frame establishes alignment at the requested offset. At the retention floor,
+the native snapshot's stored position supplies the evidence. Exact accepted originals
+retain their receipts after fresh authentication, including after retention advances.
 
 ## Synthetic exit canary
 
@@ -367,7 +368,7 @@ field/source/offset, and exits 0 for no findings, 2 for a leak or missing exit,
 and 64 for invalid input. Empty observations cannot pass. This is a bounded
 canary check, not a proof against compression, arbitrary encodings, or an
 unobserved route. `test/canary.test.ts` runs real protected Loro/Flock peers over
-local HTTP, captures request bodies, scans native Riverrun entries, and proves
+local HTTP, captures request bodies, scans native entries and file-backed snapshots, and proves
 that an injected plaintext regression fails. Full product acceptance still needs
 all Convex/Worker/Streams requests captured while using the actual application.
 

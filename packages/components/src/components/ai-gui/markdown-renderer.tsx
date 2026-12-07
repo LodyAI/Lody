@@ -25,7 +25,7 @@ import {
   Suspense,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { SessionId } from '@lody/shared';
+import { buildTodayLink, type SessionId } from '@lody/shared';
 import { useAtomValue, useStore } from 'jotai';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { parseAppSessionUrl } from '@/lib/session-app-url';
@@ -42,7 +42,14 @@ import rehypeSanitize from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import remarkMath from 'remark-math';
-import { CalendarClock, Check, Copy, MessagesSquare, SlidersHorizontal } from 'lucide-react';
+import {
+  CalendarClock,
+  Check,
+  Copy,
+  MessagesSquare,
+  NotebookPen,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
@@ -76,12 +83,15 @@ import {
   parseSessionLinkHref,
   useAppActionLinkNavigator,
   useSessionLinkNavigator,
+  useTodayLinkNavigator,
 } from './session-link-context';
 import {
   buildAppActionLink,
   parseSessionLink,
+  parseTodayLink,
   type AppActionLink,
   type SessionLink,
+  type TodayLink,
 } from '@lody/shared/session-link';
 import {
   SEARCH_HIGHLIGHT_ACTIVE_MARK_CLASS_NAME,
@@ -671,6 +681,59 @@ const SESSION_LINK_CHIP_CLASS_NAME = 'markdown-reference-chip';
  * instead of sending the URI to the OS. Without navigation (read-only surfaces) the
  * chip still names the conversation but does nothing.
  */
+function MarkdownResourceChip({
+  icon: Icon,
+  title,
+  dataAttr,
+  xstyle,
+  onClick,
+}: {
+  icon: ComponentType<ComponentPropsWithoutRef<'svg'>>;
+  title: string;
+  dataAttr: Record<string, string>;
+  xstyle?: stylex.StyleXStyles;
+  onClick: (() => void) | null;
+}) {
+  const body = (
+    <>
+      <Icon {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
+      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
+    </>
+  );
+  const inlineStyle = xstyle ? stylex.props(xstyle).style : undefined;
+  if (!onClick) {
+    return (
+      <span
+        {...dataAttr}
+        style={inlineStyle}
+        title={title}
+        className={cn(
+          SESSION_LINK_CHIP_CLASS_NAME,
+          stylex.props(markdownStyles.sessionChip, xstyle).className
+        )}
+      >
+        {body}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      {...dataAttr}
+      style={inlineStyle}
+      title={title}
+      className={cn(
+        SESSION_LINK_CHIP_CLASS_NAME,
+        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive, xstyle)
+          .className
+      )}
+      onClick={onClick}
+    >
+      {body}
+    </button>
+  );
+}
+
 function MarkdownSessionLink({
   target,
   children,
@@ -686,48 +749,23 @@ function MarkdownSessionLink({
   const sessionId = target.sessionId;
   // Composer mentions label the link `@Title`; the glyph already says "session".
   const title = markdownLinkText(children).trim().replace(/^@/u, '') || sessionId;
-  const body = (
-    <>
-      <MessagesSquare {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
-      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
-    </>
-  );
-  if (!navigate || inert) {
-    return (
-      <span
-        data-session-link={sessionId}
-        style={stylex.props(xstyle).style}
-        title={title}
-        className={cn(
-          SESSION_LINK_CHIP_CLASS_NAME,
-          stylex.props(markdownStyles.sessionChip, xstyle).className
-        )}
-      >
-        {body}
-      </span>
-    );
-  }
   return (
-    <button
-      type="button"
-      data-session-link={sessionId}
-      style={stylex.props(xstyle).style}
+    <MarkdownResourceChip
+      icon={MessagesSquare}
       title={title}
-      className={cn(
-        SESSION_LINK_CHIP_CLASS_NAME,
-        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive, xstyle)
-          .className
-      )}
-      onClick={() =>
-        navigate({
-          ...target,
-          sessionId: sessionId as SessionId,
-          tabSessionId: target.tabSessionId as SessionId | undefined,
-        })
+      dataAttr={{ 'data-session-link': sessionId }}
+      xstyle={xstyle}
+      onClick={
+        !navigate || inert
+          ? null
+          : () =>
+              navigate({
+                ...target,
+                sessionId: sessionId as SessionId,
+                tabSessionId: target.tabSessionId as SessionId | undefined,
+              })
       }
-    >
-      {body}
-    </button>
+    />
   );
 }
 
@@ -743,40 +781,40 @@ function MarkdownActionLink({
   const navigate = useAppActionLinkNavigator();
   const canonicalHref = buildAppActionLink(target);
   const title = markdownLinkText(children).trim() || canonicalHref;
-  const Icon = target.kind === 'schedules' ? CalendarClock : SlidersHorizontal;
-  const body = (
-    <>
-      <Icon {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
-      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
-    </>
-  );
-  if (!navigate || inert) {
-    return (
-      <span
-        data-action-link={canonicalHref}
-        title={title}
-        className={cn(
-          SESSION_LINK_CHIP_CLASS_NAME,
-          stylex.props(markdownStyles.sessionChip).className
-        )}
-      >
-        {body}
-      </span>
-    );
-  }
   return (
-    <button
-      type="button"
-      data-action-link={canonicalHref}
+    <MarkdownResourceChip
+      icon={target.kind === 'schedules' ? CalendarClock : SlidersHorizontal}
       title={title}
-      className={cn(
-        SESSION_LINK_CHIP_CLASS_NAME,
-        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive).className
-      )}
-      onClick={() => navigate(target)}
-    >
-      {body}
-    </button>
+      dataAttr={{ 'data-action-link': canonicalHref }}
+      onClick={!navigate || inert ? null : () => navigate(target)}
+    />
+  );
+}
+
+function MarkdownTodayLink({
+  target,
+  children,
+  inert,
+}: {
+  target: TodayLink;
+  children: ReactNode;
+  inert: boolean;
+}) {
+  const navigate = useTodayLinkNavigator();
+  const canonicalHref = buildTodayLink(
+    target.workspaceId,
+    target.userId,
+    target.date,
+    target.focus
+  );
+  const title = markdownLinkText(children).trim() || target.date;
+  return (
+    <MarkdownResourceChip
+      icon={NotebookPen}
+      title={title}
+      dataAttr={{ 'data-today-link': canonicalHref }}
+      onClick={!navigate || inert ? null : () => navigate(target)}
+    />
   );
 }
 
@@ -1263,6 +1301,7 @@ const MERMAID_FENCE_PATTERN = /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/mu;
 const markdownUrlTransform: UrlTransform = (value) =>
   isMarkdownAgentFileHref(value) ||
   parseSessionLinkHref(value) ||
+  parseTodayLink(value) !== null ||
   parseAppActionLinkHref(value) !== null
     ? value
     : defaultUrlTransform(value);
@@ -1711,6 +1750,14 @@ const createMarkdownComponents = ({
         >
           {children}
         </MarkdownSessionLink>
+      );
+    }
+    const linkedToday = parseTodayLink(href);
+    if (linkedToday) {
+      return (
+        <MarkdownTodayLink target={linkedToday} inert={readonly}>
+          {children}
+        </MarkdownTodayLink>
       );
     }
     const linkedAction = parseAppActionLinkHref(href);

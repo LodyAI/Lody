@@ -24,7 +24,10 @@ import { pendingSessionLinkAtom } from '@/lib/session-deep-link';
 import { windowPreparationAtom } from '@/lib/window-preparation';
 import { useEmptySessionDraft } from '@/hooks/use-empty-session-draft';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
-import { getEffectiveSessionActivitySummary } from './session-list-rows';
+import {
+  getEffectiveSessionActivitySummary,
+  resolveSidebarLogicalParentRowId,
+} from './session-list-rows';
 import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
 import {
   useCanManageSessionStatus,
@@ -41,6 +44,7 @@ import {
   FileText,
   Folder,
   GitBranch,
+  GitBranchPlus,
   GitFork,
   Github,
   Image,
@@ -50,6 +54,7 @@ import {
   Pencil,
   Search,
   Trash2,
+  Unlink,
   Users,
   SquareArrowOutUpRight,
 } from 'lucide-react';
@@ -106,6 +111,7 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import { useOpenParentConversationPicker } from '@/components/sessions/parent-conversation-picker-dialog';
 import { ChatShareImageDialog } from '@/components/sessions/chat-share-image-dialog';
 import {
   DraftSessionChatInterface,
@@ -162,6 +168,7 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { useNativeSideRail } from '../mobile/native-side-rail';
 import * as stylex from '@stylexjs/stylex';
@@ -190,19 +197,44 @@ import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
-  getSidePanelTabSelection,
-  getSidePanelTabCloseFallback,
-  getSidePanelTabStateAfterClose,
-  getEffectiveSidePanelTabSplit,
-  getSideSessionPanelTabId,
-  isViewerTabId,
-  parseSideSessionPanelTabId,
   SessionSidePanelEmptyState,
   SessionSidePanelTabBar,
+  SidePanelTabIcon,
   type SessionSidePanelOption,
   type SessionSidePanelTabItem,
-  type SidePanelTabSplit,
 } from './session-side-panel-tab-bar';
+import {
+  alignSplitPairInTabOrder,
+  createSidePanelInstance,
+  DetachedPanelWindowPortal,
+  formatDetachedPanelWindowTitle,
+  getEffectiveSidePanelTabSplit,
+  getSidePanelTabCloseFallback,
+  getSidePanelTabSelection,
+  getSidePanelTabStateAfterClose,
+  getSideSessionPanelTabId,
+  isMultiInstanceSidePanelKind,
+  isPersistablePanelInstanceKind,
+  isPersistableSidePanelSelection,
+  isSingletonSidePanelKind,
+  isViewerTabId,
+  orderSidePanelTabs,
+  parseSidePanelKindFromId,
+  parseSideSessionPanelTabId,
+  reconcileSidePanelTabOrder,
+  renameSidePanelTabIdInOrder,
+  reorderSidePanelTabIds,
+  SIDE_PANEL_REGISTRY,
+  useDetachedPanelWindows,
+  type DetachedPanelWindowEntry,
+  type PersistablePanelInstanceKind,
+  type SidePanelInstance,
+  type SidePanelKind,
+  type SidePanelTabSplit,
+  type SingletonSidePanelKind,
+  type SplittableSidePanelKind,
+} from './side-panel';
+import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { getSessionTabCloseTarget, type SessionTabFocusRegion } from './session-tab-close-target';
 import {
   SIDE_PANEL_SPLIT_RATIO_DEFAULT,
@@ -235,7 +267,7 @@ import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
 import { matchesPrTabUrl, resolveActivePrTab } from './pr-tab-target';
 import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
-import { SessionBrowserPanel } from './session-browser-panel';
+import { SessionBrowserPanel, toPublicBrowserId } from './session-browser-panel';
 import {
   MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
   MAX_MANAGED_PREVIEW_FRAMES,
@@ -313,7 +345,6 @@ import {
   writeStoredLastActiveTabState,
   writeStoredTabOrder,
   type DraftSessionTab,
-  type PersistedSidePanelTab,
 } from '@/lib/session-draft-tabs';
 import {
   getPullRequestNumber,
@@ -415,7 +446,199 @@ import {
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
 import { SessionChangesSidebar } from './session-changes-sidebar';
 
-type SidebarTab = PersistedSidePanelTab;
+type ViewerOpenDestination =
+  | { readonly kind: 'sidebar' }
+  | { readonly kind: 'detached'; readonly windowTabId: string };
+
+type DetachedPanelBodyHandlers = {
+  readonly openInThisWindow: (filePath: string, options?: SessionDetailOpenFileOptions) => void;
+  readonly openCanonicalInThisWindow: (filePath: string) => void;
+  readonly openHtmlInThisWindow: (filePath: string) => void;
+  readonly openChangesDiffInThisWindow: (filePath: string, filePaths: string[]) => void;
+  readonly openTurnDiffInThisWindow: (turnId: string, filePath: string) => void;
+};
+
+type DetachedPanelWindowBridge = {
+  openFile: (
+    destination: ViewerOpenDestination,
+    filePath: string,
+    options?: SessionDetailOpenFileOptions
+  ) => void;
+  openChangesDiff: (
+    destination: ViewerOpenDestination,
+    filePath: string,
+    filePaths: string[]
+  ) => void;
+  openTurnDiff: (destination: ViewerOpenDestination, turnId: string, filePath: string) => void;
+  popDrill: (windowTabId: string) => void;
+  dockBack: (tabId: string) => void;
+  renderBody: (
+    entry: DetachedPanelWindowEntry,
+    kind: SidePanelKind,
+    displayedViewerTab: ViewerTab | null,
+    handlers: DetachedPanelBodyHandlers
+  ) => ReactNode;
+};
+
+type DetachedSidePanelItemProps = {
+  entry: DetachedPanelWindowEntry;
+  kind: SidePanelKind;
+  displayedViewerTab: ViewerTab | null;
+  headerTitle: string;
+  windowTitle: string;
+  headerSubtitle?: string;
+  iconKind: SidePanelKind;
+  iconFilePath?: string;
+  iconPending?: boolean;
+  dirty?: boolean;
+  saving?: boolean;
+  conflict?: boolean;
+  hasBack: boolean;
+  moreFilePath: string | null;
+  fileMenuItems?: ReturnType<typeof useSessionFileActions>['menuItems'];
+  contentDeps: readonly unknown[];
+  bridgeRef: RefObject<DetachedPanelWindowBridge | null>;
+};
+
+function areDetachedSidePanelItemPropsEqual(
+  prev: DetachedSidePanelItemProps,
+  next: DetachedSidePanelItemProps
+): boolean {
+  if (
+    prev.entry !== next.entry ||
+    prev.kind !== next.kind ||
+    prev.displayedViewerTab !== next.displayedViewerTab ||
+    prev.headerTitle !== next.headerTitle ||
+    prev.windowTitle !== next.windowTitle ||
+    prev.headerSubtitle !== next.headerSubtitle ||
+    prev.iconKind !== next.iconKind ||
+    prev.iconFilePath !== next.iconFilePath ||
+    prev.iconPending !== next.iconPending ||
+    prev.dirty !== next.dirty ||
+    prev.saving !== next.saving ||
+    prev.conflict !== next.conflict ||
+    prev.hasBack !== next.hasBack ||
+    prev.moreFilePath !== next.moreFilePath ||
+    prev.fileMenuItems !== next.fileMenuItems ||
+    prev.bridgeRef !== next.bridgeRef ||
+    prev.contentDeps.length !== next.contentDeps.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.contentDeps.length; i += 1) {
+    if (!Object.is(prev.contentDeps[i], next.contentDeps[i])) return false;
+  }
+  return true;
+}
+
+const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
+  entry,
+  kind,
+  displayedViewerTab,
+  headerTitle,
+  windowTitle,
+  headerSubtitle,
+  iconKind,
+  iconFilePath,
+  iconPending,
+  dirty,
+  saving,
+  conflict,
+  hasBack,
+  moreFilePath,
+  fileMenuItems,
+  bridgeRef,
+}: DetachedSidePanelItemProps) {
+  const { tabId } = entry;
+  const openInThisWindow = useCallback(
+    (filePath: string, options?: SessionDetailOpenFileOptions) => {
+      bridgeRef.current?.openFile({ kind: 'detached', windowTabId: tabId }, filePath, options);
+    },
+    [bridgeRef, tabId]
+  );
+  const openCanonicalInThisWindow = useCallback(
+    (filePath: string) => {
+      bridgeRef.current?.openFile({ kind: 'detached', windowTabId: tabId }, filePath, {
+        pathKind: 'canonical',
+      });
+    },
+    [bridgeRef, tabId]
+  );
+  const openHtmlInThisWindow = useCallback(
+    (filePath: string) => {
+      bridgeRef.current?.openFile({ kind: 'detached', windowTabId: tabId }, filePath, {
+        pathKind: 'canonical',
+        source: 'html_attachment',
+        previewHtml: true,
+      });
+    },
+    [bridgeRef, tabId]
+  );
+  const openChangesDiffInThisWindow = useCallback(
+    (filePath: string, filePaths: string[]) => {
+      bridgeRef.current?.openChangesDiff(
+        { kind: 'detached', windowTabId: tabId },
+        filePath,
+        filePaths
+      );
+    },
+    [bridgeRef, tabId]
+  );
+  const openTurnDiffInThisWindow = useCallback(
+    (turnId: string, filePath: string) => {
+      bridgeRef.current?.openTurnDiff({ kind: 'detached', windowTabId: tabId }, turnId, filePath);
+    },
+    [bridgeRef, tabId]
+  );
+  const handleBack = useCallback(() => {
+    bridgeRef.current?.popDrill(tabId);
+  }, [bridgeRef, tabId]);
+  const handleDockBack = useCallback(() => {
+    bridgeRef.current?.dockBack(tabId);
+  }, [bridgeRef, tabId]);
+
+  const handlers = useMemo<DetachedPanelBodyHandlers>(
+    () => ({
+      openInThisWindow,
+      openCanonicalInThisWindow,
+      openHtmlInThisWindow,
+      openChangesDiffInThisWindow,
+      openTurnDiffInThisWindow,
+    }),
+    [
+      openCanonicalInThisWindow,
+      openChangesDiffInThisWindow,
+      openHtmlInThisWindow,
+      openInThisWindow,
+      openTurnDiffInThisWindow,
+    ]
+  );
+
+  const body = bridgeRef.current?.renderBody(entry, kind, displayedViewerTab, handlers) ?? null;
+  if (!body) return null;
+
+  return (
+    <DetachedPanelWindowPortal
+      target={entry}
+      title={headerTitle}
+      windowTitle={windowTitle}
+      subtitle={headerSubtitle}
+      icon={<SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />}
+      dirty={dirty}
+      saving={saving}
+      conflict={conflict}
+      moreSlot={
+        moreFilePath && fileMenuItems ? (
+          <SessionFileActionsMenu filePath={moreFilePath} items={fileMenuItems} />
+        ) : undefined
+      }
+      onBack={hasBack ? handleBack : undefined}
+      onDockBack={handleDockBack}
+    >
+      {body}
+    </DetachedPanelWindowPortal>
+  );
+}, areDetachedSidePanelItemPropsEqual);
 
 type ViewerTab =
   | {
@@ -704,7 +927,7 @@ const detailStyles = stylex.create({
       position: 'absolute',
       insetBlock: 0,
       left: 0,
-      zIndex: 100,
+      zIndex: 21,
       width: '1px',
       pointerEvents: 'none',
       backgroundColor: 'hsl(var(--border) / 0.7)',
@@ -1197,10 +1420,18 @@ const SessionDetail = ({
   const desktopActionRootRef = useRef<HTMLDivElement>(null);
   const semanticRouterRef = useRef<SemanticActionRouter | null>(null);
   const semanticShortcutsEnabled = useAtomValue(semanticShortcutsFeatureEnabledAtom);
-  const initialTabState = getSessionDetailInitialTabState(sessionId, urlTab, {
-    oneActiveSurface: isMobile,
-  });
-  const [isSidebarOpen, setIsSidebarOpen] = useState(() => initialTabState.sidePanel.open);
+  const initialTabStateRef = useRef<ReturnType<typeof getSessionDetailInitialTabState> | null>(
+    null
+  );
+  const getInitialTabState = () => {
+    if (initialTabStateRef.current === null) {
+      initialTabStateRef.current = getSessionDetailInitialTabState(sessionId, urlTab, {
+        oneActiveSurface: isMobile,
+      });
+    }
+    return initialTabStateRef.current;
+  };
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() => getInitialTabState().sidePanel.open);
   const isSidebarVisible = isSidebarOpen && !isZenLayoutMode;
   const revealRightSidebar = useCallback(() => {
     setZenLayoutMode(false);
@@ -1220,19 +1451,26 @@ const SessionDetail = ({
     prNumber: number;
     repoFullName?: string;
   } | null>(null);
-  const [activeSidebarTab, setActiveSidebarTab] = useState<SidebarTab | null>(
-    () => initialTabState.sidePanel.tab
+  const [activeSidebarTab, setActiveSidebarTab] = useState<SidePanelInstance['id'] | null>(
+    () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSidebarTab
   );
   const [activeSideSessionId, setActiveSideSessionId] = useState<SessionId | null>(
-    () => initialTabState.sidePanel.sideSessionId
+    () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSideSessionId
   );
-  const [openedSidebarTabs, setOpenedSidebarTabs] = useState<SidebarTab[]>(
-    () => initialTabState.sidePanel.tabs
+  const [openedPanelInstances, setOpenedPanelInstances] = useState<SidePanelInstance[]>(
+    () => getInitialTabState().sidePanel.instances
   );
-  /* Two fixed panels the user dragged together; both render side by side
-     whenever either is selected. Closing either dissolves it. */
-  const [sidePanelSplit, setSidePanelSplit] = useState<readonly [SidebarTab, SidebarTab] | null>(
-    () => initialTabState.sidePanel.split
+  const openedPanelInstancesRef = useRef<SidePanelInstance[]>(openedPanelInstances);
+  openedPanelInstancesRef.current = openedPanelInstances;
+  const [sidePanelTabOrder, setSidePanelTabOrder] = useState<string[]>(
+    () => getInitialTabState().sidePanel.tabOrder
+  );
+  const [dynamicSidePanelLabels, setDynamicSidePanelLabels] = useState<Record<string, string>>({});
+  const [detachedDrillStacks, setDetachedDrillStacks] = useState<Record<string, ViewerTab[]>>({});
+  /* Two splittable panels the user dragged together; both render side by side
+     whenever either is selected. Closing or detaching either dissolves it. */
+  const [sidePanelSplit, setSidePanelSplit] = useState<SidePanelTabSplit | null>(
+    () => getInitialTabState().sidePanel.split
   );
   /** The start half's share of a split; kept per member pair, not persisted. */
   const [sidePanelSplitRatio, setSidePanelSplitRatio] = useState(SIDE_PANEL_SPLIT_RATIO_DEFAULT);
@@ -1246,31 +1484,123 @@ const SessionDetail = ({
   } | null>(null);
   const [browserCandidateNavigationRequest, setBrowserCandidateNavigationRequest] = useState<{
     sessionId: SessionId;
+    tabId: string | null;
     id: number;
   } | null>(null);
   const browserCandidateNavigationSequenceRef = useRef(0);
   const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
     BackgroundBrowserSessionEntry<SessionMeta>[]
   >([]);
-  const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => initialTabState.viewerTabs);
+  const cachedBrowserInstanceIdsRef = useRef(new Map<SessionId, readonly string[]>());
+  const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => getInitialTabState().viewerTabs);
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
-    () => initialTabState.activeViewerTabId
+    () => getInitialTabState().activeViewerTabId
   );
+  const activeSidebarTabKind = activeSidebarTab
+    ? parseSidePanelKindFromId(activeSidebarTab)
+    : null;
+  const detachedCloseHandlerRef = useRef<(tabId: string, kind: SidePanelKind) => void>(() => {});
+  const detachedPanels = useDetachedPanelWindows({
+    resetKey: sessionId,
+    onUserClosedDetachedWindow: (tabId, kind) => detachedCloseHandlerRef.current(tabId, kind),
+  });
+  const setDynamicSidePanelLabel = useCallback((tabId: string, label: string | null) => {
+    setDynamicSidePanelLabels((current) => {
+      const normalized = label?.trim() || null;
+      if (normalized === null) {
+        if (!(tabId in current)) return current;
+        const next = { ...current };
+        delete next[tabId];
+        return next;
+      }
+      if (current[tabId] === normalized) return current;
+      return { ...current, [tabId]: normalized };
+    });
+  }, []);
   const selectSidePanelTab = useCallback((tabId: string | null) => {
     if (tabId !== null) {
       desktopTabFocusRegionRef.current = 'side-panel';
     }
     const selection = getSidePanelTabSelection(tabId);
-    setActiveSidebarTab(selection.activeSidebarTabId as SidebarTab | null);
-    setActiveSideSessionId(selection.activeSideSessionId as SessionId | null);
+    setActiveSidebarTab(selection.activeSidebarTab);
+    setActiveSideSessionId(selection.activeSideSessionId);
     setActiveViewerTabId(selection.activeViewerTabId);
   }, []);
+  const ensureSidePanelTabOrderIncludes = useCallback((tabId: string) => {
+    setSidePanelTabOrder((current) => (current.includes(tabId) ? current : [...current, tabId]));
+  }, []);
   const activateSidebarTab = useCallback(
-    (tabId: SidebarTab) => {
-      setOpenedSidebarTabs((current) => (current.includes(tabId) ? current : [...current, tabId]));
-      selectSidePanelTab(tabId);
+    (
+      target: string,
+      options?: { createNew?: boolean; reveal?: boolean }
+    ): { tabId: string; detached: boolean } => {
+      const reveal = options?.reveal ?? true;
+      const commitTarget = (tabId: string): { tabId: string; detached: boolean } => {
+        if (detachedPanels.detachedTabIds.has(tabId)) {
+          detachedPanels.focusDetachedTab(tabId);
+          return { tabId, detached: true };
+        }
+        ensureSidePanelTabOrderIncludes(tabId);
+        selectSidePanelTab(tabId);
+        if (reveal) {
+          revealRightSidebar();
+          semanticRouterRef.current?.activate('side-panel');
+        }
+        return { tabId, detached: false };
+      };
+
+      const existingById = openedPanelInstancesRef.current.find((item) => item.id === target);
+      if (existingById && !options?.createNew) {
+        return commitTarget(existingById.id);
+      }
+
+      if (isPersistablePanelInstanceKind(target)) {
+        const kind: PersistablePanelInstanceKind = target;
+        if (isSingletonSidePanelKind(kind)) {
+          if (detachedPanels.detachedTabIds.has(kind)) {
+            return commitTarget(kind);
+          }
+          const singletonInstance = createSidePanelInstance(kind);
+          if (!openedPanelInstancesRef.current.some((item) => item.id === kind)) {
+            openedPanelInstancesRef.current = [
+              ...openedPanelInstancesRef.current,
+              singletonInstance,
+            ];
+          }
+          setOpenedPanelInstances((current) =>
+            current.some((item) => item.id === kind) ? current : [...current, singletonInstance]
+          );
+          return commitTarget(kind);
+        }
+
+        if (!options?.createNew) {
+          const matching = openedPanelInstancesRef.current.filter((item) => item.kind === kind);
+          const activeMatch = matching.find((item) => item.id === activeSidebarTab);
+          const dockedMatch = matching.find((item) => !detachedPanels.detachedTabIds.has(item.id));
+          const reusable = activeMatch ?? dockedMatch ?? matching[0];
+          if (reusable) {
+            return commitTarget(reusable.id);
+          }
+        }
+
+        const existingIds = new Set(openedPanelInstancesRef.current.map((item) => item.id));
+        const nextInstance = createSidePanelInstance(kind, existingIds);
+        openedPanelInstancesRef.current = [...openedPanelInstancesRef.current, nextInstance];
+        setOpenedPanelInstances((current) =>
+          current.some((item) => item.id === nextInstance.id) ? current : [...current, nextInstance]
+        );
+        return commitTarget(nextInstance.id);
+      }
+
+      return commitTarget(target);
     },
-    [selectSidePanelTab]
+    [
+      activeSidebarTab,
+      detachedPanels,
+      ensureSidePanelTabOrderIncludes,
+      revealRightSidebar,
+      selectSidePanelTab,
+    ]
   );
   const [viewerTabSaveStates, setViewerTabSaveStates] = useState<
     Record<string, ViewerTabSaveState>
@@ -1411,19 +1741,27 @@ const SessionDetail = ({
   );
   const codeCollabRequestedRole = useCodeCollabRequestedRole();
   const hasFileProviderViewerTabs = useMemo(
-    () => viewerTabs.some((tab) => tab.type === 'file' || tab.type === 'diff'),
-    [viewerTabs]
+    () =>
+      viewerTabs.some(
+        (tab) =>
+          (tab.type === 'file' || tab.type === 'diff') &&
+          (!isMobile || tab.id === activeViewerTabId)
+      ),
+    [activeViewerTabId, isMobile, viewerTabs]
   );
+  const hasDiffViewerTabs = useMemo(
+    () =>
+      viewerTabs.some((tab) => tab.type === 'diff' && (!isMobile || tab.id === activeViewerTabId)),
+    [activeViewerTabId, isMobile, viewerTabs]
+  );
+  const isChangesDetached = detachedPanels.detachedTabIds.has('changes');
+  const isFilesDetached = detachedPanels.detachedTabIds.has('files');
   const isChangesSidebarActive =
-    isSidebarVisible &&
-    (activeSidebarTab === 'changes' ||
-      Boolean(
-        activeSidebarTab &&
-        sidePanelSplit?.includes('changes') &&
-        sidePanelSplit.includes(activeSidebarTab)
-      ));
+    isChangesDetached || (isSidebarVisible && activeSidebarTabKind === 'changes');
   const isFileProviderSidebarActive =
-    isChangesSidebarActive || (isSidebarVisible && activeSidebarTab === 'files');
+    isChangesSidebarActive ||
+    isFilesDetached ||
+    (isSidebarVisible && activeSidebarTabKind === 'files');
   const isSessionStateCurrent = localStateSessionId === sessionId;
   const activeSessionFileProviderRequested = Boolean(
     activeSession &&
@@ -1439,6 +1777,12 @@ const SessionDetail = ({
       isFileProviderSidebarActive ||
       fileProviderRequestedByInteraction)
   );
+  const activeSessionNeedsFileIndex = Boolean(
+    isFileProviderSidebarActive ||
+    mobileDiffState !== null ||
+    mobileFilesBrowserOpen ||
+    hasDiffViewerTabs
+  );
   const activeSessionFileProviderEnabled = Boolean(
     activeSessionFileProviderRequested && effectiveCodeCollabWorkspaceId
   );
@@ -1446,6 +1790,7 @@ const SessionDetail = ({
     workspaceId: effectiveCodeCollabWorkspaceId,
     sessionId: activeSession?.id ?? sessionId,
     enabled: activeSessionFileProviderEnabled,
+    acquireFileIndex: activeSessionNeedsFileIndex,
     requestedRole: codeCollabRequestedRole,
     machineId: activeSession?.machineId,
     requestedByUserId: user?.id ?? activeSession?.userId,
@@ -1561,11 +1906,18 @@ const SessionDetail = ({
     sendingDraftIdsRef.current.clear();
     desktopTabFocusRegionRef.current = 'conversation';
     setLocalStateSessionId(sessionId);
-    setSidebarRestoreSeq((seq) => seq + 1);
-    setIsSidebarOpen(nextInitialTabState.sidePanel.open);
-    setActiveSidebarTab(nextInitialTabState.sidePanel.tab);
-    setActiveSideSessionId(nextInitialTabState.sidePanel.sideSessionId);
-    setOpenedSidebarTabs(nextInitialTabState.sidePanel.tabs);
+    if (isSidebarOpen !== nextInitialTabState.sidePanel.open) {
+      setSidebarRestoreSeq((seq) => seq + 1);
+      setIsSidebarOpen(nextInitialTabState.sidePanel.open);
+    }
+    const nextSelection = getSidePanelTabSelection(nextInitialTabState.sidePanel.activeTabId);
+    setActiveSidebarTab(nextSelection.activeSidebarTab);
+    setActiveSideSessionId(nextSelection.activeSideSessionId);
+    openedPanelInstancesRef.current = nextInitialTabState.sidePanel.instances;
+    setOpenedPanelInstances(nextInitialTabState.sidePanel.instances);
+    setSidePanelTabOrder(nextInitialTabState.sidePanel.tabOrder);
+    setDynamicSidePanelLabels({});
+    setDetachedDrillStacks({});
     setSidePanelSplit(nextInitialTabState.sidePanel.split);
     setSidePanelSplitRatio(SIDE_PANEL_SPLIT_RATIO_DEFAULT);
     setDraftTabsState(readPersistedDraftTabs(sessionId));
@@ -1968,7 +2320,6 @@ const SessionDetail = ({
     !isMobile,
     () => {
       activateSidebarTab('android-emulator');
-      revealRightSidebar();
     },
     'device'
   );
@@ -2445,6 +2796,7 @@ const SessionDetail = ({
     deleteSessions,
     deleteArchivedSession,
     setSessionPinned,
+    setSessionParentConversation,
     transferSessionOwner,
   } = useSessionActions();
   const getOwnerAccessReason = useSessionOwnerAccess();
@@ -3281,6 +3633,7 @@ const SessionDetail = ({
   const [renameDialogTarget, setRenameDialogTarget] = useState<RenameSessionDialogTarget | null>(
     null
   );
+  const openParentPicker = useOpenParentConversationPicker();
 
   // Share-as-image preview target: the selected tab's session plus the plain-text
   // conversation snapshot pulled from its chat surface when the menu item fires.
@@ -3524,15 +3877,25 @@ const SessionDetail = ({
   }, [activeDraftTab, activeTabSessionId]);
 
   useEffect(() => {
-    if (activeSidebarTab === 'pr' && !activePrTab) {
+    if (activeSidebarTabKind === 'pr' && !activePrTab) {
       setActiveSidebarTab(null);
     }
-  }, [activePrTab, activeSidebarTab]);
+  }, [activePrTab, activeSidebarTabKind]);
 
+  const openedBrowserInstances = useMemo(
+    () => openedPanelInstances.filter((item) => item.kind === 'browser'),
+    [openedPanelInstances]
+  );
   const openDesktopBrowserSession =
-    !isMobile && previewAllowed && activeBrowserSession && openedSidebarTabs.includes('browser')
+    !isMobile && previewAllowed && activeBrowserSession && openedBrowserInstances.length > 0
       ? activeBrowserSession
       : null;
+  if (openDesktopBrowserSession) {
+    cachedBrowserInstanceIdsRef.current.set(
+      openDesktopBrowserSession.id,
+      openedBrowserInstances.map((item) => item.id)
+    );
+  }
   const browserCacheWorkspaceKey = runtime?.workspaceId ?? currentWorkspaceId ?? null;
   const browserCacheWorkspaceRef = useRef(browserCacheWorkspaceKey);
 
@@ -3601,21 +3964,21 @@ const SessionDetail = ({
   ]);
 
   useEffect(() => {
-    if (activeSidebarTab === 'browser' && activeDraftTab) {
+    if (activeSidebarTabKind === 'browser' && activeDraftTab) {
       setActiveSidebarTab(null);
     }
-  }, [activeDraftTab, activeSidebarTab]);
+  }, [activeDraftTab, activeSidebarTabKind]);
 
   // Wait for the machine's metadata before deciding it is not a Mac, so a
   // restored iOS Simulator selection survives the first render.
   useEffect(() => {
     if (
-      activeSidebarTab === 'ios-simulator' &&
+      activeSidebarTabKind === 'ios-simulator' &&
       (!activeBrowserSession || (iosSimulatorMachine && !activeIosSimulatorSession))
     ) {
       setActiveSidebarTab(null);
     }
-  }, [activeBrowserSession, activeIosSimulatorSession, activeSidebarTab, iosSimulatorMachine]);
+  }, [activeBrowserSession, activeIosSimulatorSession, activeSidebarTabKind, iosSimulatorMachine]);
 
   // The ?browser=1 URL param is only meaningful for the mobile full-screen
   // drawer. On desktop the browser lives in the resizable sidebar (no URL
@@ -3666,7 +4029,15 @@ const SessionDetail = ({
       });
       setSidebarRestoreSeq((seq) => seq + 1);
       setIsSidebarOpen(true);
-      activateSidebarTab('pr');
+      setOpenedPanelInstances((current) =>
+        current.some((item) => item.id === 'pr')
+          ? current
+          : [...current, createSidePanelInstance('pr')]
+      );
+      setSidePanelTabOrder((current) => (current.includes('pr') ? current : [...current, 'pr']));
+      setActiveSidebarTab('pr');
+      setActiveSideSessionId(null);
+      setActiveViewerTabId(null);
     }
   } else if (restoredPrSidebar !== null) {
     setRestoredPrSidebar(null);
@@ -3687,13 +4058,17 @@ const SessionDetail = ({
     if (isMobile) return;
     if (urlPrNumber === undefined) return;
     if (!activePrTab || !matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)) return;
-    if (!isSidebarOpen || activeSidebarTab !== 'pr' || activeViewerTabId !== null) {
+    if (
+      (!isSidebarOpen || activeSidebarTabKind !== 'pr' || activeViewerTabId !== null) &&
+      !detachedPanels.detachedTabIds.has('pr')
+    ) {
       replaceSessionUrlPr(undefined);
     }
   }, [
     activePrTab,
-    activeSidebarTab,
+    activeSidebarTabKind,
     activeViewerTabId,
+    detachedPanels.detachedTabIds,
     isMobile,
     isSidebarOpen,
     replaceSessionUrlPr,
@@ -3791,13 +4166,22 @@ const SessionDetail = ({
         setMobileFileViewerOpen(true);
       } else if (isMobile) {
         setActiveViewerTabId((prevActiveId) => (prevActiveId === tab.id ? prevActiveId : tab.id));
+      } else if (detachedPanels.detachedTabIds.has(tab.id)) {
+        detachedPanels.focusDetachedTab(tab.id);
       } else {
+        ensureSidePanelTabOrderIncludes(tab.id);
         selectSidePanelTab(tab.id);
         revealRightSidebar();
         claimCloseTarget();
       }
     },
-    [isMobile, revealRightSidebar, selectSidePanelTab]
+    [
+      detachedPanels,
+      ensureSidePanelTabOrderIncludes,
+      isMobile,
+      revealRightSidebar,
+      selectSidePanelTab,
+    ]
   );
 
   const nextFocusRequestSeq = useCallback(() => {
@@ -3805,13 +4189,71 @@ const SessionDetail = ({
     return focusRequestSeqRef.current;
   }, []);
 
-  const handleOpenFileDiff = useCallback(
-    (turnId: string, filePath: string) => {
+  // Per-destination sequence guards (keyed by `'sidebar'` or detached `windowTabId`)
+  // so slow file-link resolutions cancel stale clicks without cross-cancelling sibling windows.
+  const fileLinkRequestSeqsRef = useRef(new Map<string, number>());
+  const bumpFileLinkRequestSeq = useCallback((destinationKey: string): number => {
+    const next = (fileLinkRequestSeqsRef.current.get(destinationKey) ?? 0) + 1;
+    fileLinkRequestSeqsRef.current.set(destinationKey, next);
+    return next;
+  }, []);
+
+  const clearDetachedDrillStack = useCallback(
+    (tabId: string) => {
+      bumpFileLinkRequestSeq(tabId);
+      setDetachedDrillStacks((current) => {
+        if (!(tabId in current)) return current;
+        const next = { ...current };
+        delete next[tabId];
+        return next;
+      });
+    },
+    [bumpFileLinkRequestSeq]
+  );
+
+  const pushDetachedDrillTab = useCallback((windowTabId: string, nextTab: ViewerTab) => {
+    setFileProviderRequestedByInteraction(true);
+    setDetachedDrillStacks((current) => {
+      const stack = current[windowTabId] ?? [];
+      const top = stack[stack.length - 1];
+      if (top && top.id === nextTab.id) {
+        return { ...current, [windowTabId]: [...stack.slice(0, -1), nextTab] };
+      }
+      return { ...current, [windowTabId]: [...stack, nextTab] };
+    });
+  }, []);
+
+  const popDetachedDrillTab = useCallback((windowTabId: string) => {
+    setDetachedDrillStacks((current) => {
+      const stack = current[windowTabId];
+      if (!stack || stack.length === 0) return current;
+      if (stack.length === 1) {
+        const next = { ...current };
+        delete next[windowTabId];
+        return next;
+      }
+      return { ...current, [windowTabId]: stack.slice(0, -1) };
+    });
+  }, []);
+
+  const deliverViewerTab = useCallback(
+    (destination: ViewerOpenDestination, tab: ViewerTab, claimCloseTarget?: () => void) => {
+      if (destination.kind === 'detached') {
+        pushDetachedDrillTab(destination.windowTabId, tab);
+        return;
+      }
+      upsertViewerTab(tab, claimCloseTarget);
+    },
+    [pushDetachedDrillTab, upsertViewerTab]
+  );
+
+  const openTurnDiffWithDestination = useCallback(
+    (destination: ViewerOpenDestination, turnId: string, filePath: string) => {
       setFileProviderRequestedByInteraction(true);
       const turnFilePaths = resolveDiffFilePaths(turnId);
       const filePaths = turnFilePaths.length > 0 ? turnFilePaths : [filePath];
 
-      upsertViewerTab({
+      deliverViewerTab(destination, {
         id: `diff:${turnId}`,
         type: 'diff',
         turnId,
@@ -3822,15 +4264,24 @@ const SessionDetail = ({
         mode: 'conversation',
         label: t('sessions.diffTab'),
       });
-      captureSessionDetailEvent('session/viewer_diff_opened', {
-        source: 'conversation_file_diff',
-        turn_id: turnId,
-        file_count: filePaths.length,
-        focus_file_extension: getFileExtension(filePath),
-        surface: 'desktop',
-      });
+      if (destination.kind === 'sidebar') {
+        captureSessionDetailEvent('session/viewer_diff_opened', {
+          source: 'conversation_file_diff',
+          turn_id: turnId,
+          file_count: filePaths.length,
+          focus_file_extension: getFileExtension(filePath),
+          surface: 'desktop',
+        });
+      }
     },
-    [captureSessionDetailEvent, nextFocusRequestSeq, resolveDiffFilePaths, t, upsertViewerTab]
+    [captureSessionDetailEvent, deliverViewerTab, nextFocusRequestSeq, resolveDiffFilePaths, t]
+  );
+
+  const handleOpenFileDiff = useCallback(
+    (turnId: string, filePath: string) => {
+      openTurnDiffWithDestination({ kind: 'sidebar' }, turnId, filePath);
+    },
+    [openTurnDiffWithDestination]
   );
 
   const handleOpenFileDiffMobile = useCallback(
@@ -4036,11 +4487,11 @@ const SessionDetail = ({
     });
   }, [changeFilePaths, diffFilePathsByTurn, mobileDiffState]);
 
-  const handleOpenChangesDiff = useCallback(
-    (filePath: string, filePaths: string[]) => {
+  const openChangesDiffWithDestination = useCallback(
+    (destination: ViewerOpenDestination, filePath: string, filePaths: string[]) => {
       setFileProviderRequestedByInteraction(true);
       const mergedFilePaths = getSortedUniqueDiffFilePaths(filePaths);
-      upsertViewerTab({
+      deliverViewerTab(destination, {
         id: 'diff:all-changes',
         type: 'diff',
         turnId: 'all-changes',
@@ -4051,15 +4502,24 @@ const SessionDetail = ({
         mode: 'base',
         label: t('sessions.diffTabAllChanges'),
       });
-      captureSessionDetailEvent('session/viewer_diff_opened', {
-        source: 'changes_sidebar',
-        turn_id: 'all-changes',
-        mode: 'base',
-        file_count: mergedFilePaths.length,
-        focus_file_extension: getFileExtension(filePath),
-      });
+      if (destination.kind === 'sidebar') {
+        captureSessionDetailEvent('session/viewer_diff_opened', {
+          source: 'changes_sidebar',
+          turn_id: 'all-changes',
+          mode: 'base',
+          file_count: mergedFilePaths.length,
+          focus_file_extension: getFileExtension(filePath),
+        });
+      }
     },
-    [captureSessionDetailEvent, nextFocusRequestSeq, t, upsertViewerTab]
+    [captureSessionDetailEvent, deliverViewerTab, nextFocusRequestSeq, t]
+  );
+
+  const handleOpenChangesDiff = useCallback(
+    (filePath: string, filePaths: string[]) => {
+      openChangesDiffWithDestination({ kind: 'sidebar' }, filePath, filePaths);
+    },
+    [openChangesDiffWithDestination]
   );
 
   const handleOpenAllChanges = useCallback(() => {
@@ -4082,23 +4542,14 @@ const SessionDetail = ({
         surface: 'mobile_sheet',
       });
     } else {
-      revealRightSidebar();
       activateSidebarTab('changes');
-      semanticRouterRef.current?.activate('side-panel');
       captureSessionDetailEvent('session/sidebar_tab_selected', {
         source: 'info_bar_diff_stat',
         sidebar_tab: 'changes',
         change_file_count: filePaths.length,
       });
     }
-  }, [
-    activateSidebarTab,
-    captureSessionDetailEvent,
-    changeFilePaths,
-    isMobile,
-    nextFocusRequestSeq,
-    revealRightSidebar,
-  ]);
+  }, [activateSidebarTab, captureSessionDetailEvent, changeFilePaths, isMobile, nextFocusRequestSeq]);
 
   const handleOpenPrTab = useCallback(
     (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => {
@@ -4117,15 +4568,13 @@ const SessionDetail = ({
            keeps the user's chosen size. */
         const sidebarEmpty =
           activeSidebarTab === null && activeSideSessionId === null && activeViewerTabId === null;
-        if (!isSidebarOpen || sidebarEmpty) {
+        const { detached } = activateSidebarTab('pr');
+        if (!detached && (!isSidebarOpen || sidebarEmpty)) {
           setSidebarWidthRequest((current) => ({
             seq: (current?.seq ?? 0) + 1,
             minWidthPx: PR_SIDEBAR_MIN_WIDTH_PX,
           }));
         }
-        revealRightSidebar();
-        activateSidebarTab('pr');
-        semanticRouterRef.current?.activate('side-panel');
       }
       captureSessionDetailEvent('session/pr_tab_opened', {
         pr_number: args.prNumber,
@@ -4141,7 +4590,6 @@ const SessionDetail = ({
       isMobile,
       isSidebarOpen,
       replaceSessionUrlPr,
-      revealRightSidebar,
       sessionId,
     ]
   );
@@ -4163,18 +4611,18 @@ const SessionDetail = ({
       if (tabSessionId) {
         navigateToSessionTab(tabSessionId, { push: true });
       }
-      if (browserSessionId && navigateCandidate) {
-        setBrowserCandidateNavigationRequest({
-          sessionId: browserSessionId,
-          id: ++browserCandidateNavigationSequenceRef.current,
-        });
-      }
+      let targetBrowserTabId: string | null = null;
       if (isMobile) {
         replaceSessionUrlBrowser(true, { push: true });
       } else {
-        revealRightSidebar();
-        activateSidebarTab('browser');
-        semanticRouterRef.current?.activate('side-panel');
+        targetBrowserTabId = activateSidebarTab('browser').tabId;
+      }
+      if (browserSessionId && navigateCandidate) {
+        setBrowserCandidateNavigationRequest({
+          sessionId: browserSessionId,
+          tabId: targetBrowserTabId,
+          id: ++browserCandidateNavigationSequenceRef.current,
+        });
       }
       captureSessionDetailEvent('session/browser_tab_opened', {
         tab_session_id: tabSessionId ?? activeTabSessionId,
@@ -4188,7 +4636,6 @@ const SessionDetail = ({
       captureSessionDetailEvent,
       isMobile,
       navigateToSessionTab,
-      revealRightSidebar,
       replaceSessionUrlBrowser,
     ]
   );
@@ -4205,28 +4652,22 @@ const SessionDetail = ({
     if (isMobile) {
       replaceSessionUrlSimulator(true, { push: true });
     } else {
-      revealRightSidebar();
       activateSidebarTab('ios-simulator');
-      semanticRouterRef.current?.activate('side-panel');
     }
-  }, [activateSidebarTab, isMobile, replaceSessionUrlSimulator, revealRightSidebar]);
+  }, [activateSidebarTab, isMobile, replaceSessionUrlSimulator]);
 
   const handleOpenAndroidEmulator = useCallback(() => {
     if (isMobile) {
       setAndroidEmulatorOpen(true);
     } else {
-      revealRightSidebar();
       activateSidebarTab('android-emulator');
-      semanticRouterRef.current?.activate('side-panel');
     }
-  }, [isMobile, revealRightSidebar, activateSidebarTab]);
+  }, [activateSidebarTab, isMobile]);
 
   const handleCloseIosSimulator = useCallback(() => {
     replaceSessionUrlSimulator(false);
   }, [replaceSessionUrlSimulator]);
 
-  // A newer open or a session change supersedes an in-flight link resolution.
-  const fileLinkRequestRef = useRef(0);
   const fileLinkSessionKey = JSON.stringify([
     currentWorkspaceId,
     activeSessionMachineId,
@@ -4235,13 +4676,20 @@ const SessionDetail = ({
   ]);
   useEffect(
     () => () => {
-      fileLinkRequestRef.current += 1;
+      for (const [key, seq] of fileLinkRequestSeqsRef.current) {
+        fileLinkRequestSeqsRef.current.set(key, seq + 1);
+      }
     },
     [fileLinkSessionKey, runtime]
   );
-  const handleOpenFile = useStableCallback(
-    (filePath: string, options: SessionDetailOpenFileOptions = {}) => {
-      const request = ++fileLinkRequestRef.current;
+  const openFileWithDestination = useStableCallback(
+    (
+      destination: ViewerOpenDestination,
+      filePath: string,
+      options: SessionDetailOpenFileOptions = {}
+    ) => {
+      const destinationKey = destination.kind === 'detached' ? destination.windowTabId : 'sidebar';
+      const request = bumpFileLinkRequestSeq(destinationKey);
       const target =
         options.pathKind === 'canonical'
           ? resolveSessionFileOpenTarget({
@@ -4253,13 +4701,16 @@ const SessionDetail = ({
           : resolveDirectMarkdownFileOpenTarget(filePath);
       if (!target) {
         void writeTextToClipboard(filePath).then((copied) => {
-          if (request !== fileLinkRequestRef.current) return;
+          if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
           if (copied) toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
           else toast.error(t('sessions.fileViewer.pathCopyFailed', 'Failed to copy file path'));
         });
         return;
       }
-      const claimCloseTarget = semanticRouterRef.current?.deferActivation('side-panel');
+      const claimCloseTarget =
+        destination.kind === 'sidebar'
+          ? semanticRouterRef.current?.deferActivation('side-panel')
+          : undefined;
       setFileProviderRequestedByInteraction(true);
       void (async () => {
         const openingPath = target.filePath;
@@ -4270,11 +4721,12 @@ const SessionDetail = ({
           path: openingPath,
           redirected: false,
         }));
-        if (request !== fileLinkRequestRef.current) return;
+        if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
         const resolvedFilePath = resolution.path;
 
         const requestSeq = nextFocusRequestSeq();
-        upsertViewerTab(
+        deliverViewerTab(
+          destination,
           {
             id: getFileViewerTabId(resolvedFilePath, resolution.fileId),
             type: 'file',
@@ -4286,16 +4738,23 @@ const SessionDetail = ({
             focusRequestSeq: requestSeq,
             ...(options.previewHtml ? { htmlPreviewRequestSeq: requestSeq } : {}),
           },
-          () => claimCloseTarget?.()
+          claimCloseTarget ? () => claimCloseTarget() : undefined
         );
-        captureSessionDetailEvent('session/viewer_file_opened', {
-          source: target.fromMarkdownLink ? 'markdown_link' : (options.source ?? 'file_tree'),
-          file_extension: getFileExtension(resolvedFilePath),
-          has_line_anchor: target.startLine != null,
-          line_suffix_format: target.lineSuffixFormat ?? null,
-          symlink_redirected: resolution.redirected,
-        });
+        if (destination.kind === 'sidebar') {
+          captureSessionDetailEvent('session/viewer_file_opened', {
+            source: target.fromMarkdownLink ? 'markdown_link' : (options.source ?? 'file_tree'),
+            file_extension: getFileExtension(resolvedFilePath),
+            has_line_anchor: target.startLine != null,
+            line_suffix_format: target.lineSuffixFormat ?? null,
+            symlink_redirected: resolution.redirected,
+          });
+        }
       })();
+    }
+  );
+  const handleOpenFile = useStableCallback(
+    (filePath: string, options: SessionDetailOpenFileOptions = {}) => {
+      openFileWithDestination({ kind: 'sidebar' }, filePath, options);
     }
   );
 
@@ -4419,6 +4878,46 @@ const SessionDetail = ({
       setActiveViewerTabId((current) =>
         current == null ? current : (nextIdByPreviousId.get(current) ?? current)
       );
+      if (nextIdByPreviousId.size > 0) {
+        setSidePanelTabOrder((current) => {
+          let next = current;
+          for (const [fromId, toId] of nextIdByPreviousId) {
+            next = renameSidePanelTabIdInOrder(next, fromId, toId);
+          }
+          return next;
+        });
+        setDynamicSidePanelLabels((current) => {
+          let mutated = false;
+          const next = { ...current };
+          for (const [fromId, toId] of nextIdByPreviousId) {
+            if (fromId in next) {
+              next[toId] = next[fromId]!;
+              delete next[fromId];
+              mutated = true;
+            }
+          }
+          return mutated ? next : current;
+        });
+        setDetachedDrillStacks((current) => {
+          let mutated = false;
+          const next: Record<string, ViewerTab[]> = {};
+          for (const [windowTabId, stack] of Object.entries(current)) {
+            const renamedKey = nextIdByPreviousId.get(windowTabId) ?? windowTabId;
+            if (renamedKey !== windowTabId) mutated = true;
+            const mappedStack = stack.map((item) => {
+              const replacement = nextTabByPreviousId.get(item.id);
+              if (!replacement || areViewerTabsEquivalent(item, replacement)) return item;
+              mutated = true;
+              return replacement;
+            });
+            next[renamedKey] = mappedStack;
+          }
+          return mutated ? next : current;
+        });
+        for (const [fromId, toId] of nextIdByPreviousId) {
+          detachedPanels.renameDetachedTabId(fromId, toId);
+        }
+      }
     })();
 
     return () => {
@@ -4549,7 +5048,11 @@ const SessionDetail = ({
   // into a top tab, the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
     (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
-      if (!canForkActiveTab || !activeTabSession || forkController.getForkingTurnId(activeTabSession.id)) {
+      if (
+        !canForkActiveTab ||
+        !activeTabSession ||
+        forkController.getForkingTurnId(activeTabSession.id)
+      ) {
         return;
       }
       const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
@@ -4690,17 +5193,17 @@ const SessionDetail = ({
   );
 
   const handleSidebarTabSelect = useCallback(
-    (tabId: SidebarTab) => {
+    (tabId: string, options?: { createNew?: boolean }) => {
       if (!isMobile) {
         desktopTabFocusRegionRef.current = 'side-panel';
       }
-      activateSidebarTab(tabId);
-      semanticRouterRef.current?.activate('side-panel');
-      if (tabId === 'pr' && activePrTab) {
+      const { tabId: activatedId } = activateSidebarTab(tabId, options);
+      const kind = parseSidePanelKindFromId(activatedId);
+      if (kind === 'pr' && activePrTab) {
         replaceSessionUrlPr(activePrTab.prNumber, activePrTab.repoFullName, { push: true });
       }
       captureSessionDetailEvent('session/sidebar_tab_selected', {
-        sidebar_tab: tabId,
+        sidebar_tab: kind ?? activatedId,
         change_file_count: changeEntries.length,
       });
     },
@@ -4717,8 +5220,10 @@ const SessionDetail = ({
   // Fixed panels are persistable side-panel tabs; Side Chat is an action that
   // creates a new durable session instead, so the two lists stay separate and
   // only merge for display.
-  const sidePanelFixedOptions = useMemo<(SessionSidePanelOption & { id: SidebarTab })[]>(() => {
-    const options: (SessionSidePanelOption & { id: SidebarTab })[] = [
+  const sidePanelFixedOptions = useMemo<
+    Extract<SessionSidePanelOption, { id: PersistablePanelInstanceKind }>[]
+  >(() => {
+    const options: Extract<SessionSidePanelOption, { id: PersistablePanelInstanceKind }>[] = [
       {
         id: 'files',
         label: t('sessions.detailTabs.files', 'Files'),
@@ -4779,12 +5284,7 @@ const SessionDetail = ({
       pending: isCreatingSideSession,
       disabled: launcherState === 'disabled' || isCreatingSideSession,
     };
-  }, [
-    activeTabSessionMachineOnlineStatus,
-    canForkActiveTab,
-    isCreatingSideSession,
-    t,
-  ]);
+  }, [activeTabSessionMachineOnlineStatus, canForkActiveTab, isCreatingSideSession, t]);
   const sidePanelOptions = useMemo<SessionSidePanelOption[]>(
     () => (sideChatOption ? [sideChatOption, ...sidePanelFixedOptions] : sidePanelFixedOptions),
     [sideChatOption, sidePanelFixedOptions]
@@ -4796,15 +5296,17 @@ const SessionDetail = ({
         handleCreateSideSession();
         return;
       }
-      handleSidebarTabSelect(panelId);
+      handleSidebarTabSelect(panelId, {
+        createNew: isMultiInstanceSidePanelKind(panelId),
+      });
     },
     [handleCreateSideSession, handleSidebarTabSelect]
   );
 
-  const visibleOpenedSidebarTabs = useMemo(() => {
-    const availableTabIds = new Set(sidePanelFixedOptions.map((option) => option.id));
-    return openedSidebarTabs.filter((tabId) => availableTabIds.has(tabId));
-  }, [openedSidebarTabs, sidePanelFixedOptions]);
+  const visibleOpenedPanelInstances = useMemo(() => {
+    const availableKinds = new Set(sidePanelFixedOptions.map((option) => option.id));
+    return openedPanelInstances.filter((instance) => availableKinds.has(instance.kind));
+  }, [openedPanelInstances, sidePanelFixedOptions]);
 
   // Shared viewer metadata powers the mobile switcher and desktop side-panel tabs.
   const viewerTabItems: ViewerTabItem[] = useMemo(
@@ -4831,18 +5333,37 @@ const SessionDetail = ({
     [viewerTabSaveStates, viewerTabs]
   );
 
-  // The rendered side-panel tab strip, in strip order: fixed panels, then side
-  // chats, then viewers. This is the ONLY statement of that order — every close
-  // handler picks its fallback neighbour from `sidePanelTabIds`, so a new tab
-  // kind cannot silently fall out of the "select the previous sibling" rule.
-  const sidePanelTabs = useMemo<SessionSidePanelTabItem[]>(() => {
-    const optionById = new Map(sidePanelFixedOptions.map((option) => [option.id, option]));
-    const fixedTabs = visibleOpenedSidebarTabs.flatMap((tabId) => {
-      const option = optionById.get(tabId);
-      return option ? [{ ...option, closeable: true }] : [];
+  // Full catalog of currently open tabs (docked + detached) so labels, icons,
+  // and metadata stay consistent across the strip and detached floating windows.
+  const allSidePanelTabs = useMemo<SessionSidePanelTabItem[]>(() => {
+    const optionByKind = new Map(sidePanelFixedOptions.map((option) => [option.id, option]));
+    const countByKind = new Map<PersistablePanelInstanceKind, number>();
+    for (const instance of visibleOpenedPanelInstances) {
+      countByKind.set(instance.kind, (countByKind.get(instance.kind) ?? 0) + 1);
+    }
+    const indexByKind = new Map<PersistablePanelInstanceKind, number>();
+    const instanceTabs = visibleOpenedPanelInstances.flatMap((instance) => {
+      const option = optionByKind.get(instance.kind);
+      if (!option) return [];
+      const nextIndex = (indexByKind.get(instance.kind) ?? 0) + 1;
+      indexByKind.set(instance.kind, nextIndex);
+      const dynamicLabel = dynamicSidePanelLabels[instance.id];
+      const baseLabel =
+        dynamicLabel ??
+        ((countByKind.get(instance.kind) ?? 0) > 1
+          ? `${option.label} ${nextIndex}`
+          : option.label);
+      return [
+        {
+          id: instance.id,
+          label: baseLabel,
+          kind: instance.kind,
+          closeable: true,
+        } satisfies SessionSidePanelTabItem,
+      ];
     });
-    return [
-      ...fixedTabs,
+    const combined: SessionSidePanelTabItem[] = [
+      ...instanceTabs,
       ...visibleSideSessions.map((sideSession): SessionSidePanelTabItem => ({
         id: getSideSessionPanelTabId(sideSession.id),
         label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
@@ -4856,22 +5377,62 @@ const SessionDetail = ({
         closeable: true,
       })),
     ];
+    return orderSidePanelTabs(combined, sidePanelTabOrder);
   }, [
     closingSideSessionIds,
+    dynamicSidePanelLabels,
     sidePanelFixedOptions,
+    sidePanelTabOrder,
     t,
     viewerTabItems,
-    visibleOpenedSidebarTabs,
+    visibleOpenedPanelInstances,
     visibleSideSessions,
   ]);
+  const allSidePanelTabById = useMemo(
+    () => new Map(allSidePanelTabs.map((tab) => [tab.id, tab])),
+    [allSidePanelTabs]
+  );
+
+  // The rendered docked side-panel tab strip in the user's unified custom order
+  // (detached floating tabs leave the strip until docked back). Every close
+  // handler picks its fallback neighbour from `sidePanelTabIds`.
+  const sidePanelTabs = useMemo<SessionSidePanelTabItem[]>(
+    () => allSidePanelTabs.filter((tab) => !detachedPanels.detachedTabIds.has(tab.id)),
+    [allSidePanelTabs, detachedPanels.detachedTabIds]
+  );
   const sidePanelTabIds = useMemo(() => sidePanelTabs.map((tab) => tab.id), [sidePanelTabs]);
   sidePanelTabIdsRef.current = sidePanelTabIds;
-  const effectiveSidePanelSplit = useMemo(
+  const dockedOpenedPanelInstanceIds = useMemo(
     () =>
-      getEffectiveSidePanelTabSplit(sidePanelSplit, visibleOpenedSidebarTabs) as
-        | readonly [SidebarTab, SidebarTab]
-        | null,
-    [sidePanelSplit, visibleOpenedSidebarTabs]
+      visibleOpenedPanelInstances
+        .filter((instance) => !detachedPanels.detachedTabIds.has(instance.id))
+        .map((instance) => instance.id),
+    [detachedPanels.detachedTabIds, visibleOpenedPanelInstances]
+  );
+  const effectiveSidePanelSplit = useMemo(
+    () => getEffectiveSidePanelTabSplit(sidePanelSplit, dockedOpenedPanelInstanceIds),
+    [dockedOpenedPanelInstanceIds, sidePanelSplit]
+  );
+  const commitDockedTabOrder = useCallback(
+    (nextDockedOrder: readonly string[]) => {
+      setSidePanelTabOrder((current) =>
+        reconcileSidePanelTabOrder(nextDockedOrder, current, detachedPanels.detachedTabIds)
+      );
+    },
+    [detachedPanels.detachedTabIds]
+  );
+  const handleSidePanelTabReorder = useCallback(
+    (draggedTabId: string, targetSlotIndex: number) => {
+      commitDockedTabOrder(
+        reorderSidePanelTabIds({
+          tabIds: sidePanelTabIds,
+          draggedTabId,
+          targetSlotIndex,
+          split: effectiveSidePanelSplit,
+        })
+      );
+    },
+    [commitDockedTabOrder, effectiveSidePanelSplit, sidePanelTabIds]
   );
   const handleSidePanelTabsSplit = useCallback(
     (split: SidePanelTabSplit, draggedTabId: string) => {
@@ -4879,67 +5440,158 @@ const SessionDetail = ({
       const swapped =
         effectiveSidePanelSplit?.[0] === split[1] && effectiveSidePanelSplit[1] === split[0];
       setSidePanelSplitRatio((ratio) => (swapped ? 1 - ratio : SIDE_PANEL_SPLIT_RATIO_DEFAULT));
-      setSidePanelSplit(split as readonly [SidebarTab, SidebarTab]);
-      handleSidebarTabSelect(draggedTabId as SidebarTab);
+      setSidePanelSplit(split);
+      setSidePanelTabOrder((current) => {
+        const reconciled = reconcileSidePanelTabOrder(
+          current,
+          sidePanelTabIds,
+          detachedPanels.detachedTabIds
+        );
+        return alignSplitPairInTabOrder(reconciled, split);
+      });
+      handleSidebarTabSelect(draggedTabId);
       setSidebarWidthRequest((current) => ({
         seq: (current?.seq ?? 0) + 1,
         minWidthPx: DEVICE_SPLIT_SIDEBAR_MIN_WIDTH_PX,
       }));
     },
-    [effectiveSidePanelSplit, handleSidebarTabSelect]
+    [
+      detachedPanels.detachedTabIds,
+      effectiveSidePanelSplit,
+      handleSidebarTabSelect,
+      sidePanelTabIds,
+    ]
   );
   const handleSidePanelTabUnsplit = useCallback(
-    (tabId: string) => {
+    (tabId: string, targetSlotIndex?: number) => {
+      if (targetSlotIndex !== undefined) {
+        commitDockedTabOrder(
+          reorderSidePanelTabIds({
+            tabIds: sidePanelTabIds,
+            draggedTabId: tabId,
+            targetSlotIndex,
+            split: effectiveSidePanelSplit,
+            unsplit: true,
+          })
+        );
+      }
       setSidePanelSplit(null);
-      handleSidebarTabSelect(tabId as SidebarTab);
+      handleSidebarTabSelect(tabId);
     },
-    [handleSidebarTabSelect]
+    [commitDockedTabOrder, effectiveSidePanelSplit, handleSidebarTabSelect, sidePanelTabIds]
   );
 
-  const handleCloseSidebarTab = useCallback(
-    (tabId: SidebarTab) => {
-      const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(sidePanelTabIds, tabId);
-      const fallbackSidebarTabId = getSidePanelTabCloseFallback(
-        visibleOpenedSidebarTabs,
-        tabId
-      ) as SidebarTab | null;
-      setOpenedSidebarTabs((current) => current.filter((candidate) => candidate !== tabId));
-      // Reopening a closed member must not silently re-form its old split.
-      setSidePanelSplit((current) => (current?.includes(tabId) ? null : current));
-      if (!sidebarOpen) {
-        setIsSidebarOpen(false);
-      }
-      if (activeSidebarTab === tabId) {
-        if (activeViewerTabId === null) {
-          selectSidePanelTab(fallbackTabId);
-        } else {
-          setActiveSidebarTab(fallbackSidebarTabId);
+  const confirmCloseDirtyViewerTab = useCallback(
+    (tabId: string, label: string): boolean => {
+      if (!viewerTabSaveStates[tabId]?.dirty || typeof window === 'undefined') return true;
+      return window.confirm(
+        t(
+          'sessions.fileViewer.closeDirtyConfirm',
+          'Close {{fileName}} without saving your changes?',
+          { fileName: label }
+        )
+      );
+    },
+    [t, viewerTabSaveStates]
+  );
+
+  const teardownClosedSidePanelTabs = useCallback(
+    (closingIds: ReadonlySet<string>) => {
+      if (closingIds.size === 0) return;
+      for (const id of closingIds) {
+        if (detachedPanels.detachedTabIds.has(id)) detachedPanels.dockTab(id);
+        clearDetachedDrillStack(id);
+        setDynamicSidePanelLabel(id, null);
+        if (parseSidePanelKindFromId(id) === 'browser' && activeBrowserSession) {
+          void getPublicBrowserBridge()
+            ?.destroy(toPublicBrowserId(activeBrowserSession.id, id))
+            .catch(() => {});
         }
       }
-      if (tabId === 'pr') {
+      if (closingIds.has('pr')) {
         replaceSessionUrlPr(undefined);
-        if (!activePrTab?.isAssociated) {
-          setSelectedPrTab(null);
-        }
+        if (!activePrTab?.isAssociated) setSelectedPrTab(null);
       }
-      if (tabId === 'browser') {
-        setBrowserCandidateNavigationRequest(null);
-        if (activeBrowserSession) {
-          setCachedBrowserSessions((current) =>
-            removeBackgroundBrowserSession(current, activeBrowserSession.id)
-          );
+      const nextInstances = openedPanelInstancesRef.current.filter(
+        (candidate) => !closingIds.has(candidate.id)
+      );
+      if (nextInstances.length !== openedPanelInstancesRef.current.length) {
+        openedPanelInstancesRef.current = nextInstances;
+        setOpenedPanelInstances(nextInstances);
+      }
+      if (activeBrowserSession && !nextInstances.some((item) => item.kind === 'browser')) {
+        cachedBrowserInstanceIdsRef.current.delete(activeBrowserSession.id);
+        setCachedBrowserSessions((current) =>
+          removeBackgroundBrowserSession(current, activeBrowserSession.id)
+        );
+      }
+      setBrowserCandidateNavigationRequest((current) =>
+        current?.tabId && closingIds.has(current.tabId) ? null : current
+      );
+      setSidePanelSplit((current) =>
+        current && (closingIds.has(current[0]) || closingIds.has(current[1])) ? null : current
+      );
+      setSidePanelTabOrder((current) => current.filter((id) => !closingIds.has(id)));
+      setViewerTabs((current) => current.filter((tab) => !closingIds.has(tab.id)));
+      setViewerTabSaveStates((prev) => {
+        const next = { ...prev };
+        let mutated = false;
+        for (const id of closingIds) {
+          if (Object.prototype.hasOwnProperty.call(next, id)) {
+            delete next[id];
+            mutated = true;
+          }
         }
+        return mutated ? next : prev;
+      });
+      setTabOrderState((prev) => prev.filter((id) => !closingIds.has(id)));
+      if (mobileFileViewerTabId && closingIds.has(mobileFileViewerTabId)) {
+        setMobileFileViewerOpen(false);
+        setMobileFileViewerTabId(null);
       }
     },
     [
       activeBrowserSession,
       activePrTab?.isAssociated,
+      clearDetachedDrillStack,
+      detachedPanels,
+      mobileFileViewerTabId,
+      replaceSessionUrlPr,
+      setDynamicSidePanelLabel,
+    ]
+  );
+
+  const handleCloseSidebarTab = useCallback(
+    (tabId: string) => {
+      if (sidePanelTabIds.includes(tabId)) {
+        const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
+          sidePanelTabIds,
+          tabId
+        );
+        const fallbackSidebarTabId = getSidePanelTabCloseFallback(
+          dockedOpenedPanelInstanceIds,
+          tabId
+        );
+        if (!sidebarOpen) {
+          setIsSidebarOpen(false);
+        }
+        if (activeSidebarTab === tabId) {
+          if (activeViewerTabId === null) {
+            selectSidePanelTab(fallbackTabId);
+          } else {
+            setActiveSidebarTab(fallbackSidebarTabId as SidePanelInstance['id'] | null);
+          }
+        }
+      }
+      teardownClosedSidePanelTabs(new Set([tabId]));
+    },
+    [
       activeSidebarTab,
       activeViewerTabId,
-      replaceSessionUrlPr,
+      dockedOpenedPanelInstanceIds,
       selectSidePanelTab,
       sidePanelTabIds,
-      visibleOpenedSidebarTabs,
+      teardownClosedSidePanelTabs,
     ]
   );
 
@@ -4995,20 +5647,8 @@ const SessionDetail = ({
 
   const handleCloseViewerTab = useCallback(
     (tabId: string) => {
-      const saveState = viewerTabSaveStates[tabId];
-      if (saveState?.dirty && typeof window !== 'undefined') {
-        const tabLabel = viewerTabs.find((tab) => tab.id === tabId)?.label ?? tabId;
-        const shouldClose = window.confirm(
-          t(
-            'sessions.fileViewer.closeDirtyConfirm',
-            'Close {{fileName}} without saving your changes?',
-            { fileName: tabLabel }
-          )
-        );
-        if (!shouldClose) {
-          return;
-        }
-      }
+      const tabLabel = viewerTabs.find((tab) => tab.id === tabId)?.label ?? tabId;
+      if (!confirmCloseDirtyViewerTab(tabId, tabLabel)) return;
       const existingIndex = viewerTabs.findIndex((tab) => tab.id === tabId);
       if (existingIndex >= 0) {
         const { sidebarOpen } = getSidePanelTabStateAfterClose(sidePanelTabIds, tabId);
@@ -5020,37 +5660,18 @@ const SessionDetail = ({
           remaining_viewer_tab_count: Math.max(0, viewerTabs.length - 1),
         });
       }
-      setViewerTabSaveStates((prev) => {
-        if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setTabOrderState((prev) => removeTabOrderId(prev, tabId));
-      if (mobileFileViewerTabId === tabId) {
-        setMobileFileViewerOpen(false);
-        setMobileFileViewerTabId(null);
+      if (activeViewerTabId === tabId) {
+        selectSidePanelTab(getSidePanelTabCloseFallback(sidePanelTabIds, tabId));
       }
-      setViewerTabs((prev) => {
-        const idx = prev.findIndex((tab) => tab.id === tabId);
-        if (idx === -1) {
-          return prev;
-        }
-        const next = prev.filter((tab) => tab.id !== tabId);
-        if (activeViewerTabId === tabId) {
-          selectSidePanelTab(getSidePanelTabCloseFallback(sidePanelTabIds, tabId));
-        }
-        return next;
-      });
+      teardownClosedSidePanelTabs(new Set([tabId]));
     },
     [
       activeViewerTabId,
       captureSessionDetailEvent,
-      mobileFileViewerTabId,
+      confirmCloseDirtyViewerTab,
       selectSidePanelTab,
       sidePanelTabIds,
-      t,
-      viewerTabSaveStates,
+      teardownClosedSidePanelTabs,
       viewerTabs,
     ]
   );
@@ -5336,16 +5957,29 @@ const SessionDetail = ({
       !docMetaCacheReady || activeTabIsPendingChild
         ? (readStoredLastActiveTabState(sessionId)?.sessionTabId ?? sessionId)
         : activeTabSessionId;
+    const isPersistableViewerTab = (
+      tab: ViewerTab
+    ): tab is Exclude<ViewerTab, { type: 'attachment' }> =>
+      isPersistableSidePanelSelection(tab.type);
+    const persistableViewerTabs = viewerTabs.filter(isPersistableViewerTab);
+    const persistableActiveViewerTab =
+      activeViewerTab && isPersistableViewerTab(activeViewerTab) ? activeViewerTab : null;
+    const persistedActiveTabId = persistableActiveViewerTab
+      ? persistableActiveViewerTab.id
+      : activeSideSessionId
+        ? getSideSessionPanelTabId(activeSideSessionId)
+        : activeSidebarTab;
     writeStoredLastActiveTabState(sessionId, {
       sessionTabId: persistedSessionTabId,
       // Attachment tabs are not restored: their payload is message data, not a path.
-      viewerTab: activeViewerTab?.type === 'attachment' ? null : activeViewerTab,
+      viewerTab: persistableActiveViewerTab,
+      viewerTabs: persistableViewerTabs,
       sidePanel: {
         open: isSidebarOpen,
-        tab: activeSidebarTab,
-        tabs: openedSidebarTabs,
-        sideSessionId: activeSideSessionId,
-        split: sidePanelSplit,
+        instances: openedPanelInstances,
+        tabOrder: sidePanelTabOrder,
+        activeTabId: persistedActiveTabId,
+        split: sidePanelSplit ? [sidePanelSplit[0], sidePanelSplit[1]] : null,
       },
     });
   }, [
@@ -5356,18 +5990,27 @@ const SessionDetail = ({
     activeTabSessionId,
     activeViewerTab,
     isSidebarOpen,
-    openedSidebarTabs,
+    openedPanelInstances,
     sessionId,
     sidePanelSplit,
+    sidePanelTabOrder,
+    viewerTabs,
   ]);
 
-  // Side Chat always stays available: it launches another session rather than
-  // toggling an already-open panel.
+  // Multi-instance panels (Browser, iOS Simulator, Android Emulator) and Side Chat
+  // always remain in the `+` menu so users can open as many instances as needed.
+  // Singleton panels (Files, All Changes, PR) hide while already open.
   const availableSidePanelOptions = useMemo(() => {
-    const opened = new Set(openedSidebarTabs);
-    const unopened = sidePanelFixedOptions.filter((option) => !opened.has(option.id));
-    return sideChatOption ? [sideChatOption, ...unopened] : unopened;
-  }, [openedSidebarTabs, sideChatOption, sidePanelFixedOptions]);
+    const openedSingletons = new Set<string>(
+      openedPanelInstances
+        .filter((instance) => isSingletonSidePanelKind(instance.kind))
+        .map((instance) => instance.kind)
+    );
+    const launchable = sidePanelFixedOptions.filter(
+      (option) => isMultiInstanceSidePanelKind(option.kind) || !openedSingletons.has(option.id)
+    );
+    return sideChatOption ? [sideChatOption, ...launchable] : launchable;
+  }, [openedPanelInstances, sideChatOption, sidePanelFixedOptions]);
 
   const effectiveActiveSideSessionId = useMemo(
     () =>
@@ -5423,9 +6066,15 @@ const SessionDetail = ({
           throw new Error(termination?.error ?? 'Side session termination failed');
         }
         await deleteSessions([sideSessionId]);
+        const sideTabId = getSideSessionPanelTabId(sideSessionId);
+        clearDetachedDrillStack(sideTabId);
+        if (detachedPanels.detachedTabIds.has(sideTabId)) {
+          detachedPanels.dockTab(sideTabId);
+        }
+        setSidePanelTabOrder((current) => current.filter((candidate) => candidate !== sideTabId));
         const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
           sidePanelTabIds,
-          getSideSessionPanelTabId(sideSessionId)
+          sideTabId
         );
         if (!sidebarOpen) {
           setIsSidebarOpen(false);
@@ -5446,8 +6095,10 @@ const SessionDetail = ({
     },
     [
       activeSideSessionId,
+      clearDetachedDrillStack,
       closingSideSessionIds,
       deleteSessions,
+      detachedPanels,
       forkController.dismissFork,
       forkController.isOptimisticFork,
       runtime,
@@ -5470,14 +6121,14 @@ const SessionDetail = ({
         selectSidePanelTab(tabId);
         return;
       }
-      handleSidebarTabSelect(tabId as SidebarTab);
+      handleSidebarTabSelect(tabId);
     },
     [handleSidebarTabSelect, handleViewerTabSelect, selectSidePanelTab]
   );
 
   const handleSidePanelTabClose = useCallback(
     (tabId: string) => {
-      const sideSessionId = parseSideSessionPanelTabId(tabId) as SessionId | null;
+      const sideSessionId = parseSideSessionPanelTabId(tabId);
       if (sideSessionId) {
         void handleCloseSideSession(sideSessionId);
         return;
@@ -5486,9 +6137,52 @@ const SessionDetail = ({
         handleCloseViewerTab(tabId);
         return;
       }
-      handleCloseSidebarTab(tabId as SidebarTab);
+      handleCloseSidebarTab(tabId);
     },
     [handleCloseSideSession, handleCloseSidebarTab, handleCloseViewerTab]
+  );
+
+  const handleCloseOtherSidePanelTabs = useCallback(
+    (keepTabId: string) => {
+      const closingIds = new Set<string>();
+      for (const tab of sidePanelTabs) {
+        if (tab.id === keepTabId || tab.kind === 'session') continue;
+        if (isViewerTabId(tab.id) && !confirmCloseDirtyViewerTab(tab.id, tab.label)) {
+          continue;
+        }
+        closingIds.add(tab.id);
+      }
+      teardownClosedSidePanelTabs(closingIds);
+      handleSidePanelTabSelect(keepTabId);
+    },
+    [
+      confirmCloseDirtyViewerTab,
+      handleSidePanelTabSelect,
+      sidePanelTabs,
+      teardownClosedSidePanelTabs,
+    ]
+  );
+
+  const sessionWindowContextTitle =
+    activeSession?.title?.trim() || t('sessions.untitled', 'Untitled session');
+  const sessionWindowRepoName =
+    (resolveProjectGitHubRepo(activeSession?.project) ?? activeSession?.repoFullName)?.trim() ||
+    null;
+
+  const resolveDetachedWindowTitle = useCallback(
+    (kind: SidePanelKind, panelTitle: string, detail?: string | null): string => {
+      const resolvedDetail =
+        detail ?? (kind === 'pr' && activePrTab ? `#${activePrTab.prNumber}` : null);
+      const resolvedRepo =
+        kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName;
+      return formatDetachedPanelWindowTitle({
+        panelTitle,
+        detail: resolvedDetail,
+        sessionTitle: sessionWindowContextTitle,
+        repoName: resolvedRepo,
+      });
+    },
+    [activePrTab, sessionWindowContextTitle, sessionWindowRepoName]
   );
 
   const activeSidePanelTabId =
@@ -5496,6 +6190,99 @@ const SessionDetail = ({
     (effectiveActiveSideSessionId
       ? getSideSessionPanelTabId(effectiveActiveSideSessionId)
       : activeSidebarTab);
+  const activeSidePanelTabIdRef = useRef(activeSidePanelTabId);
+  activeSidePanelTabIdRef.current = activeSidePanelTabId;
+
+  const handleSidePanelTabDetach = useCallback(
+    (tabId: string, coords?: { screenX?: number; screenY?: number }) => {
+      const tab = allSidePanelTabById.get(tabId);
+      const kind = tab?.kind ?? parseSidePanelKindFromId(tabId);
+      if (!kind) return;
+      const title = resolveDetachedWindowTitle(kind, tab?.label ?? tabId);
+      void detachedPanels.detachTab(tabId, kind, title, coords).then((opened) => {
+        if (!opened) return;
+        const sideSessionId = parseSideSessionPanelTabId(tabId);
+        if (sideSessionId) {
+          setMountedSideSessionIds((current) =>
+            current.has(sideSessionId) ? current : new Set(current).add(sideSessionId)
+          );
+        }
+        setSidePanelSplit((current) =>
+          current && (current[0] === tabId || current[1] === tabId) ? null : current
+        );
+        const latestTabIds = sidePanelTabIdsRef.current;
+        const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(latestTabIds, tabId);
+        if (!sidebarOpen) {
+          setIsSidebarOpen(false);
+        }
+        if (activeSidePanelTabIdRef.current === tabId) {
+          selectSidePanelTab(fallbackTabId);
+        }
+      });
+    },
+    [allSidePanelTabById, detachedPanels, resolveDetachedWindowTitle, selectSidePanelTab]
+  );
+
+  // Promote any dirty file drilled inside a detached window into docked viewerTabs
+  // before clearing the drill stack so unsaved edits are never silently discarded.
+  const promoteDirtyDrillFiles = useCallback(
+    (windowTabId: string): string | null => {
+      const drillStack = detachedDrillStacks[windowTabId] ?? [];
+      const dirtyFiles = drillStack.filter(
+        (drillTab) => drillTab.type === 'file' && viewerTabSaveStates[drillTab.id]?.dirty === true
+      );
+      clearDetachedDrillStack(windowTabId);
+      if (dirtyFiles.length === 0) return null;
+      setViewerTabs((current) => {
+        const next = [...current];
+        for (const dirtyFile of dirtyFiles) {
+          const idx = next.findIndex((existing) => existing.id === dirtyFile.id);
+          if (idx >= 0) next[idx] = dirtyFile;
+          else next.push(dirtyFile);
+        }
+        return next;
+      });
+      setSidePanelTabOrder((current) => {
+        const next = [...current];
+        for (const dirtyFile of dirtyFiles) {
+          if (!next.includes(dirtyFile.id)) next.push(dirtyFile.id);
+        }
+        return next;
+      });
+      return dirtyFiles[dirtyFiles.length - 1]!.id;
+    },
+    [clearDetachedDrillStack, detachedDrillStacks, viewerTabSaveStates]
+  );
+
+  const handleSidePanelTabDockBack = useCallback(
+    (tabId: string) => {
+      const promotedDirtyId = promoteDirtyDrillFiles(tabId);
+      detachedPanels.dockTab(tabId);
+      ensureSidePanelTabOrderIncludes(tabId);
+      revealRightSidebar();
+      selectSidePanelTab(promotedDirtyId ?? tabId);
+      semanticRouterRef.current?.activate('side-panel');
+    },
+    [
+      detachedPanels,
+      ensureSidePanelTabOrderIncludes,
+      promoteDirtyDrillFiles,
+      revealRightSidebar,
+      selectSidePanelTab,
+    ]
+  );
+
+  detachedCloseHandlerRef.current = (tabId, kind) => {
+    const promotedDirtyId = promoteDirtyDrillFiles(tabId);
+    const isDirtyFile = kind === 'file' && viewerTabSaveStates[tabId]?.dirty === true;
+    if (SIDE_PANEL_REGISTRY[kind].redockOnDetachedClose || isDirtyFile || promotedDirtyId) {
+      ensureSidePanelTabOrderIncludes(tabId);
+      revealRightSidebar();
+      selectSidePanelTab(promotedDirtyId ?? tabId);
+      return;
+    }
+    handleSidePanelTabClose(tabId);
+  };
   const resolveFocusedTabCloseTarget = useCallback(
     () =>
       getSessionTabCloseTarget({
@@ -6177,7 +6964,10 @@ const SessionDetail = ({
   const renderViewerTabContent = (
     tab: ViewerTab,
     className = stylex.props(detailStyles.rootFill).className,
-    active = true
+    active = true,
+    overrides?: {
+      onOpenFile?: (filePath: string, options?: SessionDetailOpenFileOptions) => void;
+    }
   ) =>
     tab.type === 'attachment' ? (
       <SessionFileAttachmentPane
@@ -6235,18 +7025,16 @@ const SessionDetail = ({
           handleTogglePreviewAnnotationInChat(activeSession.id, reference)
         }
         onOpenFile={(target) => {
-          // The LSP locator travels as structured fields, never encoded into
-          // the path. Round-tripping it through a `:L<line>` suffix meant the
-          // path had to be re-parsed, and a filename that legitimately ends in
-          // `:<digits>` lost its tail. The viewer scrolls by line, so the
-          // column has nowhere to go and is dropped here rather than encoded.
-          handleOpenFile(target.filePath, {
+          const openOptions: SessionDetailOpenFileOptions = {
             pathKind: 'canonical',
-            // Was reported as `markdown_link` only because the locator used to
-            // ride in the path as a `:L<n>` suffix; name the real source now.
             source: 'lsp',
             ...(target.line === undefined ? {} : { startLine: target.line + 1 }),
-          });
+          };
+          if (overrides?.onOpenFile) {
+            overrides.onOpenFile(target.filePath, openOptions);
+            return;
+          }
+          handleOpenFile(target.filePath, openOptions);
         }}
         className={className}
       />
@@ -6282,7 +7070,15 @@ const SessionDetail = ({
             ? activeSessionFileProviderPending
             : false
         }
-        onOpenFile={handleOpenFileFromDiff}
+        onOpenFile={
+          overrides?.onOpenFile
+            ? (filePath) =>
+                overrides.onOpenFile!(filePath, {
+                  pathKind: 'canonical',
+                  source: 'diff_header',
+                })
+            : handleOpenFileFromDiff
+        }
         className={className}
       />
     );
@@ -6551,6 +7347,43 @@ const SessionDetail = ({
           activeSessionSharing.privateReason === 'machine-not-registered' ||
           (activeSessionSharing.visibility === 'private' && !activeSessionSharing.canManage),
       });
+    }
+    if (
+      activeTabSession &&
+      !activeDraftTab &&
+      !hasActiveViewerTab &&
+      !activeTabSession.parentSessionId &&
+      !activeTabSession.isArchived &&
+      activeSessionSharing?.access !== 'read'
+    ) {
+      const currentParentId = resolveSidebarLogicalParentRowId(
+        activeTabSession
+      ) as SessionId | null;
+      mobileMenuActions.push({
+        id: 'set-parent-conversation',
+        icon: <GitBranchPlus {...stylex.props(detailStyles.icon14)} />,
+        label: currentParentId
+          ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+          : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
+        onClick: () => {
+          openParentPicker({
+            sessionId: activeTabSession.id,
+            sessionTitle: activeTabSession.title ?? '',
+          });
+        },
+      });
+      if (currentParentId) {
+        mobileMenuActions.push({
+          id: 'detach-parent-conversation',
+          icon: <Unlink {...stylex.props(detailStyles.icon14)} />,
+          label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
+          onClick: () => {
+            void setSessionParentConversation(activeTabSession.id, null).catch((error: unknown) =>
+              toast.error(error instanceof Error ? error.message : String(error))
+            );
+          },
+        });
+      }
     }
     if (activeSession?.isArchived) {
       mobileMenuActions.push(
@@ -7253,58 +8086,85 @@ const SessionDetail = ({
   const showFixedSidePanelBody =
     effectiveActiveViewerTabId === null && effectiveActiveSideSessionId === null;
 
-  const nonBrowserSidebarContent =
-    activeSidebarTab === 'files' ? (
-      <FileTreeView
-        session={activeSession}
-        handleOpenFile={handleOpenIndexedFile}
-        fileProvider={activeSessionFileProvider}
-        fileProviderPending={activeSessionFileProviderPending}
-        fileProviderMessage={activeSessionFileProviderMessage}
-        autoCodeCollab={false}
-        fileMenuItems={activeSessionFileActions.menuItems}
-        changedFilePaths={changeFilePaths}
-        // Opening a file selects its viewer tab, which unmounts this tree. Key
-        // its expanded folders per session so returning to Files restores them.
-        viewStateKey={`session-files:${activeSession.id}`}
-      />
-    ) : activeSidebarTab === 'pr' && activePrTab ? (
-      <PrTabContainer
-        key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
-        sessionId={activePrTab.isAssociated ? prSessionId : undefined}
-        actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
-        repoFullName={activePrTab.repoFullName}
-        prNumber={activePrTab.prNumber}
-        headCommitSha={activePrTab.headCommitSha}
-        className={stylex.props(detailStyles.background).className}
-        // The side panel stays mounted while collapsed, so GitHub polling has
-        // to be paused explicitly — same signal SessionBrowserPanel takes.
-        visible={showFixedSidePanelBody && isSidebarVisible}
-      />
-    ) : activeSidebarTab === 'changes' ? (
-      <SessionChangesSidebar
-        ready={changesReady}
-        synced={changesSynced}
-        unavailableMessage={changesUnavailableMessage}
-        changeEntries={changeEntries}
-        changeFilePaths={changeFilePaths}
-        onOpenChangesDiff={handleOpenChangesDiff}
-      />
-    ) : null;
+  const renderSingletonPanelContent = (
+    kind: SingletonSidePanelKind,
+    visible: boolean,
+    overrides?: {
+      onOpenFile?: (filePath: string) => void;
+      onOpenChangesDiff?: (filePath: string, filePaths: string[]) => void;
+    }
+  ): ReactNode => {
+    if (kind === 'files') {
+      return (
+        <FileTreeView
+          session={activeSession}
+          handleOpenFile={overrides?.onOpenFile ?? handleOpenIndexedFile}
+          fileProvider={activeSessionFileProvider}
+          fileProviderPending={activeSessionFileProviderPending}
+          fileProviderMessage={activeSessionFileProviderMessage}
+          autoCodeCollab={false}
+          fileMenuItems={activeSessionFileActions.menuItems}
+          changedFilePaths={changeFilePaths}
+          // Opening a file selects its viewer tab, which unmounts this tree. Key
+          // its expanded folders per session so returning to Files restores them.
+          viewStateKey={`session-files:${activeSession.id}`}
+        />
+      );
+    }
+    if (kind === 'pr' && activePrTab) {
+      return (
+        <PrTabContainer
+          key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
+          sessionId={activePrTab.isAssociated ? prSessionId : undefined}
+          actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
+          repoFullName={activePrTab.repoFullName}
+          prNumber={activePrTab.prNumber}
+          headCommitSha={activePrTab.headCommitSha}
+          className={stylex.props(detailStyles.background).className}
+          // The side panel stays mounted while collapsed, so GitHub polling has
+          // to be paused explicitly — same signal SessionBrowserPanel takes.
+          visible={visible}
+        />
+      );
+    }
+    if (kind === 'changes') {
+      return (
+        <SessionChangesSidebar
+          ready={changesReady}
+          synced={changesSynced}
+          unavailableMessage={changesUnavailableMessage}
+          changeEntries={changeEntries}
+          changeFilePaths={changeFilePaths}
+          onOpenChangesDiff={overrides?.onOpenChangesDiff ?? handleOpenChangesDiff}
+        />
+      );
+    }
+    return null;
+  };
 
-  // A split shows both of its panels whenever either one is selected.
+  const nonBrowserSidebarContent =
+    activeSidebarTabKind && isSingletonSidePanelKind(activeSidebarTabKind)
+      ? renderSingletonPanelContent(
+          activeSidebarTabKind,
+          showFixedSidePanelBody && isSidebarVisible
+        )
+      : null;
+
   const fixedPanelSplitVisible =
     effectiveSidePanelSplit !== null &&
     activeSidebarTab !== null &&
-    effectiveSidePanelSplit.includes(activeSidebarTab);
-  const getFixedPanelPlacement = (tabId: SidebarTab): 'full' | 'start' | 'end' | 'hidden' => {
-    if (fixedPanelSplitVisible && effectiveSidePanelSplit?.includes(tabId)) {
+    (effectiveSidePanelSplit[0] === activeSidebarTab ||
+      effectiveSidePanelSplit[1] === activeSidebarTab);
+  const getFixedPanelPlacement = (tabId: string): 'full' | 'start' | 'end' | 'hidden' => {
+    if (
+      fixedPanelSplitVisible &&
+      effectiveSidePanelSplit !== null &&
+      (effectiveSidePanelSplit[0] === tabId || effectiveSidePanelSplit[1] === tabId)
+    ) {
       return effectiveSidePanelSplit[0] === tabId ? 'start' : 'end';
     }
     return activeSidebarTab === tabId ? 'full' : 'hidden';
   };
-  const iosSimulatorPlacement = getFixedPanelPlacement('ios-simulator');
-  const androidEmulatorPlacement = getFixedPanelPlacement('android-emulator');
   const getFixedPanelFillClassName = (placement: ReturnType<typeof getFixedPanelPlacement>) =>
     stylex.props(
       detailStyles.absoluteFill,
@@ -7314,9 +8174,83 @@ const SessionDetail = ({
       placement === 'hidden' && detailStyles.invisibleFill
     ).className;
 
-  // Keep device previews mounted while another sidebar tab, file viewer, or side
-  // chat is selected. Browser panels render in `desktopBrowserSurfaces` below so
-  // they also stay alive in the background across conversation switches.
+  const openedDeviceInstances = useMemo(
+    () =>
+      openedPanelInstances.filter(
+        (instance) => instance.kind === 'ios-simulator' || instance.kind === 'android-emulator'
+      ),
+    [openedPanelInstances]
+  );
+  const primaryIosSimulatorTabId = useMemo(
+    () => openedDeviceInstances.find((instance) => instance.kind === 'ios-simulator')?.id ?? null,
+    [openedDeviceInstances]
+  );
+  const primaryAndroidEmulatorTabId = useMemo(
+    () =>
+      openedDeviceInstances.find((instance) => instance.kind === 'android-emulator')?.id ?? null,
+    [openedDeviceInstances]
+  );
+
+  const renderDevicePreviewSurface = (
+    kind: SplittableSidePanelKind,
+    instanceId: string,
+    active: boolean
+  ): ReactNode => {
+    const isIos = kind === 'ios-simulator';
+    const deviceSession = isIos ? activeIosSimulatorSession : activeAndroidEmulatorSession;
+    if (!deviceSession) return null;
+    const isPrimary = isIos
+      ? instanceId === primaryIosSimulatorTabId
+      : instanceId === primaryAndroidEmulatorTabId;
+    return (
+      <SessionDevicePreviewPanel
+        platform={isIos ? 'ios' : 'android'}
+        session={deviceSession}
+        instanceId={instanceId}
+        autoAttachExisting={isPrimary}
+        onTabLabelChange={(label) => setDynamicSidePanelLabel(instanceId, label)}
+        active={active}
+        onAttachScreenshot={(file) => handleAttachSimulatorScreenshot(deviceSession.id, file)}
+      />
+    );
+  };
+
+  const renderBrowserSurface = (
+    browserSession: SessionMeta,
+    instanceId: string,
+    active: boolean,
+    reportLabel: boolean
+  ): ReactNode => {
+    const matchesCandidateRequest =
+      browserCandidateNavigationRequest?.sessionId === browserSession.id &&
+      (browserCandidateNavigationRequest.tabId === null ||
+        browserCandidateNavigationRequest.tabId === instanceId);
+    return (
+      <SessionBrowserPanel
+        session={browserSession}
+        instanceId={instanceId}
+        active={active}
+        candidateNavigationRequestId={
+          matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0
+        }
+        onCandidateNavigationRequestHandled={handleBrowserCandidateNavigationRequestHandled}
+        onTabLabelChange={
+          reportLabel ? (label) => setDynamicSidePanelLabel(instanceId, label) : undefined
+        }
+        visualAnnotationReferenceKeys={
+          visualAnnotationReferenceKeysBySession[browserSession.id] ??
+          EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS
+        }
+        onAddVisualAnnotationToChat={(reference) =>
+          handleAddPreviewAnnotationToChat(browserSession.id, reference)
+        }
+        onToggleVisualAnnotationInChat={(reference) =>
+          handleTogglePreviewAnnotationInChat(browserSession.id, reference)
+        }
+      />
+    );
+  };
+
   const sidebarContent = (
     <div
       {...stylex.props(detailStyles.sidebarContentRoot)}
@@ -7330,43 +8264,28 @@ const SessionDetail = ({
           onDraggingChange={setSidePanelSplitResizing}
         />
       ) : null}
-      {activeIosSimulatorSession && openedSidebarTabs.includes('ios-simulator') ? (
-        <div
-          className={getFixedPanelFillClassName(iosSimulatorPlacement)}
-          aria-hidden={iosSimulatorPlacement === 'hidden'}
-        >
-          <SessionIosSimulatorPanel
-            session={activeIosSimulatorSession}
-            active={
-              showFixedSidePanelBody && iosSimulatorPlacement !== 'hidden' && isSidebarVisible
-            }
-            onAttachScreenshot={(file) =>
-              handleAttachSimulatorScreenshot(activeIosSimulatorSession.id, file)
-            }
-          />
-        </div>
-      ) : null}
-      {activeAndroidEmulatorSession && openedSidebarTabs.includes('android-emulator') ? (
-        <div
-          className={getFixedPanelFillClassName(androidEmulatorPlacement)}
-          aria-hidden={androidEmulatorPlacement === 'hidden'}
-        >
-          <SessionDevicePreviewPanel
-            platform="android"
-            session={activeAndroidEmulatorSession}
-            active={
-              showFixedSidePanelBody && androidEmulatorPlacement !== 'hidden' && isSidebarVisible
-            }
-            onAttachScreenshot={(file) =>
-              handleAttachSimulatorScreenshot(activeAndroidEmulatorSession.id, file)
-            }
-          />
-        </div>
-      ) : null}
+      {openedDeviceInstances.map((instance) => {
+        if (detachedPanels.detachedTabIds.has(instance.id)) return null;
+        const placement = getFixedPanelPlacement(instance.id);
+        const surface = renderDevicePreviewSurface(
+          instance.kind,
+          instance.id,
+          showFixedSidePanelBody && placement !== 'hidden' && isSidebarVisible
+        );
+        if (!surface) return null;
+        return (
+          <div
+            key={instance.id}
+            className={getFixedPanelFillClassName(placement)}
+            aria-hidden={placement === 'hidden'}
+          >
+            {surface}
+          </div>
+        );
+      })}
       {showFixedSidePanelBody &&
-      activeSidebarTab !== 'browser' &&
-      activeSidebarTab !== 'ios-simulator' &&
-      activeSidebarTab !== 'android-emulator' ? (
+      activeSidebarTabKind !== null &&
+      !isMultiInstanceSidePanelKind(activeSidebarTabKind) ? (
         <div {...stylex.props(detailStyles.absoluteFill)}>{nonBrowserSidebarContent}</div>
       ) : null}
     </div>
@@ -7567,6 +8486,7 @@ const SessionDetail = ({
   );
 
   const desktopViewerSurfaces = viewerTabs.map((tab) => {
+    if (detachedPanels.detachedTabIds.has(tab.id)) return null;
     const isActive = tab.id === effectiveActiveViewerTabId;
     return (
       <div
@@ -7589,7 +8509,9 @@ const SessionDetail = ({
   const desktopSideSessionSurfaces = visibleSideSessions
     .filter(
       (sideSession) =>
-        mountedSideSessionIds.has(sideSession.id) || forkController.isOptimisticFork(sideSession.id)
+        !detachedPanels.detachedTabIds.has(getSideSessionPanelTabId(sideSession.id)) &&
+        (mountedSideSessionIds.has(sideSession.id) ||
+          forkController.isOptimisticFork(sideSession.id))
     )
     .map((sideSession) => {
       const isActive = sideSession.id === effectiveActiveSideSessionId;
@@ -7613,44 +8535,259 @@ const SessionDetail = ({
       );
     });
 
-  const desktopBrowserSurfaces = renderedDesktopBrowserSessions.map((browserSession) => {
-    const isCurrentBrowserActive =
-      showFixedSidePanelBody &&
-      activeSidebarTab === 'browser' &&
-      openDesktopBrowserSession?.id === browserSession.id;
-    return (
-      <div
-        key={browserSession.id}
-        className={
-          stylex.props(
-            detailStyles.absoluteFill,
-            !isCurrentBrowserActive && detailStyles.invisibleFill
-          ).className
+  const desktopBrowserSurfaces = renderedDesktopBrowserSessions.flatMap((browserSession) => {
+    const isCurrentSession = openDesktopBrowserSession?.id === browserSession.id;
+    const instanceIdsToRender = isCurrentSession
+      ? openedBrowserInstances.map((instance) => instance.id)
+      : (cachedBrowserInstanceIdsRef.current.get(browserSession.id) ?? ['browser']);
+    return instanceIdsToRender.map((instanceId) => {
+      if (isCurrentSession && detachedPanels.detachedTabIds.has(instanceId)) {
+        return null;
+      }
+      const isCurrentBrowserActive =
+        isCurrentSession && showFixedSidePanelBody && activeSidebarTab === instanceId;
+      return (
+        <div
+          key={`${browserSession.id}:${instanceId}`}
+          className={
+            stylex.props(
+              detailStyles.absoluteFill,
+              !isCurrentBrowserActive && detailStyles.invisibleFill
+            ).className
+          }
+          inert={!isCurrentBrowserActive}
+          aria-hidden={!isCurrentBrowserActive}
+        >
+          {renderBrowserSurface(
+            browserSession,
+            instanceId,
+            isCurrentBrowserActive && isSidebarVisible,
+            isCurrentSession
+          )}
+        </div>
+      );
+    });
+  });
+
+  const detachedPanelBridgeRef = useRef<DetachedPanelWindowBridge | null>(null);
+  detachedPanelBridgeRef.current = {
+    openFile: openFileWithDestination,
+    openChangesDiff: openChangesDiffWithDestination,
+    openTurnDiff: openTurnDiffWithDestination,
+    popDrill: popDetachedDrillTab,
+    dockBack: handleSidePanelTabDockBack,
+    renderBody: (entry, kind, displayedViewerTab, handlers) => {
+      if (displayedViewerTab) {
+        return renderViewerTabContent(
+          displayedViewerTab,
+          stylex.props(detailStyles.rootFill).className,
+          true,
+          { onOpenFile: handlers.openInThisWindow }
+        );
+      }
+      switch (kind) {
+        case 'files':
+          return renderSingletonPanelContent('files', true, {
+            onOpenFile: handlers.openCanonicalInThisWindow,
+          });
+        case 'changes':
+          return renderSingletonPanelContent('changes', true, {
+            onOpenChangesDiff: handlers.openChangesDiffInThisWindow,
+          });
+        case 'pr':
+          return renderSingletonPanelContent('pr', true);
+        case 'browser':
+          return activeBrowserSession && previewAllowed
+            ? renderBrowserSurface(activeBrowserSession, entry.tabId, true, true)
+            : null;
+        case 'ios-simulator':
+        case 'android-emulator':
+          return renderDevicePreviewSurface(kind, entry.tabId, true);
+        case 'session': {
+          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+          const sideSession = sideSessionId
+            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+            : undefined;
+          if (!sideSession) return null;
+          return (
+            <SessionChatSurface
+              {...getSharedChatSurfaceProps(sideSession, true, true)}
+              onFilePathClick={handlers.openInThisWindow}
+              onOpenHtmlFile={handlers.openHtmlInThisWindow}
+              onFileDiffClick={handlers.openTurnDiffInThisWindow}
+              isChildTab
+            />
+          );
         }
-        inert={!isCurrentBrowserActive}
-        aria-hidden={!isCurrentBrowserActive}
-      >
-        <SessionBrowserPanel
-          session={browserSession}
-          active={isCurrentBrowserActive && isSidebarVisible}
-          candidateNavigationRequestId={
-            browserCandidateNavigationRequest?.sessionId === browserSession.id
-              ? browserCandidateNavigationRequest.id
-              : 0
-          }
-          onCandidateNavigationRequestHandled={handleBrowserCandidateNavigationRequestHandled}
-          visualAnnotationReferenceKeys={
-            visualAnnotationReferenceKeysBySession[browserSession.id] ??
-            EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS
-          }
-          onAddVisualAnnotationToChat={(reference) =>
-            handleAddPreviewAnnotationToChat(browserSession.id, reference)
-          }
-          onToggleVisualAnnotationInChat={(reference) =>
-            handleTogglePreviewAnnotationInChat(browserSession.id, reference)
-          }
-        />
-      </div>
+        default:
+          return null;
+      }
+    },
+  };
+
+  const detachedPanelPortals = detachedPanels.detachedWindows.map((entry) => {
+    const tabMeta = allSidePanelTabById.get(entry.tabId);
+    const kind = tabMeta?.kind ?? entry.kind;
+    const drillStack = detachedDrillStacks[entry.tabId] ?? [];
+    const activeDrillTab = drillStack[drillStack.length - 1] ?? null;
+    const displayedViewerTab =
+      activeDrillTab ??
+      (kind === 'file' || kind === 'diff' || kind === 'attachment'
+        ? (viewerTabs.find((candidate) => candidate.id === entry.tabId) ?? null)
+        : null);
+
+    let contentDeps: readonly unknown[];
+    if (displayedViewerTab) {
+      if (displayedViewerTab.type === 'attachment') {
+        contentDeps = [displayedViewerTab, activeSession.id];
+      } else if (displayedViewerTab.type === 'file') {
+        contentDeps = [
+          displayedViewerTab,
+          activeSession,
+          viewerTabSaveStates[displayedViewerTab.id],
+          activeSessionFileProvider,
+          activeSessionFileProviderPending,
+          activeSessionFileProviderMessage,
+          activeSessionCodeCollabFiles.role,
+          visualAnnotationReferenceKeysBySession[activeSession.id],
+          closedConversationIds.has(activeSession.id),
+        ];
+      } else {
+        const isBaseDiff = (displayedViewerTab.mode ?? 'conversation') === 'base';
+        const needsFileProvider =
+          isBaseDiff || canOpenHistoricalDiffs || activeSessionFileProviderRequested;
+        contentDeps = [
+          displayedViewerTab,
+          activeSession,
+          workspaceOwnerSession,
+          allChangesScopeSupported,
+          isBaseDiff ? allChangesRefreshToken : resolveTurnFileDiffs(displayedViewerTab.turnId),
+          sessionDiffReady,
+          activeCommentReferenceKeys,
+          needsFileProvider ? activeSessionFileProvider : null,
+          needsFileProvider ? activeSessionFileProviderPending : false,
+        ];
+      }
+    } else {
+      switch (kind) {
+        case 'files':
+          contentDeps = [
+            activeSession,
+            activeSessionFileProvider,
+            activeSessionFileProviderPending,
+            activeSessionFileProviderMessage,
+            activeSessionFileActions.menuItems,
+            changeFilePaths,
+          ];
+          break;
+        case 'changes':
+          contentDeps = [
+            changesReady,
+            changesSynced,
+            changesUnavailableMessage,
+            changeEntries,
+            changeFilePaths,
+          ];
+          break;
+        case 'pr':
+          contentDeps = [activePrTab, prSessionId, activeSessionTabId];
+          break;
+        case 'browser': {
+          const matchesCandidateRequest =
+            activeBrowserSession &&
+            browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id &&
+            (browserCandidateNavigationRequest.tabId === null ||
+              browserCandidateNavigationRequest.tabId === entry.tabId);
+          contentDeps = [
+            activeBrowserSession,
+            previewAllowed,
+            matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0,
+            activeBrowserSession
+              ? visualAnnotationReferenceKeysBySession[activeBrowserSession.id]
+              : undefined,
+          ];
+          break;
+        }
+        case 'ios-simulator':
+        case 'android-emulator': {
+          const isIos = kind === 'ios-simulator';
+          contentDeps = [
+            isIos ? activeIosSimulatorSession : activeAndroidEmulatorSession,
+            isIos
+              ? entry.tabId === primaryIosSimulatorTabId
+              : entry.tabId === primaryAndroidEmulatorTabId,
+          ];
+          break;
+        }
+        case 'session': {
+          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+          const sideSession = sideSessionId
+            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+            : undefined;
+          contentDeps = [
+            sideSession,
+            activeSession,
+            sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
+            sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
+            previewAllowed,
+          ];
+          break;
+        }
+        default:
+          contentDeps = [];
+      }
+    }
+
+    const rootLabel = tabMeta?.label ?? entry.tabId;
+    const drillSaveState =
+      activeDrillTab?.type === 'file' ? viewerTabSaveStates[activeDrillTab.id] : undefined;
+    const headerTitle = activeDrillTab
+      ? activeDrillTab.type === 'diff' && activeDrillTab.focusFilePath
+        ? getBasename(activeDrillTab.focusFilePath)
+        : activeDrillTab.label
+      : kind === 'pr' && activePrTab
+        ? `${rootLabel} #${activePrTab.prNumber}`
+        : rootLabel;
+    const windowTitle = resolveDetachedWindowTitle(
+      kind,
+      rootLabel,
+      activeDrillTab ? headerTitle : null
+    );
+    const headerSubtitle =
+      sessionWindowContextTitle !== headerTitle ? sessionWindowContextTitle : undefined;
+    const moreFilePath = displayedViewerTab?.type === 'file' ? displayedViewerTab.filePath : null;
+
+    return (
+      <DetachedSidePanelItem
+        key={entry.tabId}
+        entry={entry}
+        kind={kind}
+        displayedViewerTab={displayedViewerTab}
+        headerTitle={headerTitle}
+        windowTitle={windowTitle}
+        headerSubtitle={headerSubtitle}
+        iconKind={activeDrillTab ? (activeDrillTab.type === 'diff' ? 'diff' : 'file') : kind}
+        iconFilePath={
+          activeDrillTab
+            ? activeDrillTab.type === 'file'
+              ? activeDrillTab.filePath
+              : undefined
+            : tabMeta?.filePath
+        }
+        iconPending={activeDrillTab ? undefined : tabMeta?.pending}
+        dirty={activeDrillTab ? drillSaveState?.dirty : tabMeta?.dirty}
+        saving={activeDrillTab ? drillSaveState?.saving : tabMeta?.saving}
+        conflict={
+          activeDrillTab
+            ? Boolean(drillSaveState?.conflict || drillSaveState?.error)
+            : tabMeta?.conflict
+        }
+        hasBack={activeDrillTab !== null}
+        moreFilePath={moreFilePath}
+        fileMenuItems={moreFilePath ? activeSessionFileActions.menuItems : undefined}
+        contentDeps={contentDeps}
+        bridgeRef={detachedPanelBridgeRef}
+      />
     );
   });
 
@@ -7673,9 +8810,18 @@ const SessionDetail = ({
         onTabSelect={handleSidePanelTabSelect}
         onTabClose={handleSidePanelTabClose}
         onPanelOpen={handleSidePanelOptionOpen}
+        onTabReorder={handleSidePanelTabReorder}
+        onTabDetach={handleSidePanelTabDetach}
+        onCloseOtherTabs={handleCloseOtherSidePanelTabs}
         addPanelLabel={t('sessions.sidebar.addPanel', 'Add panel')}
         closeTabLabel={(tabLabel) =>
           t('sessions.fileViewer.closeTab', 'Close {{fileName}}', { fileName: tabLabel })
+        }
+        detachHintLabel={t('sessions.sidebar.releaseToOpenWindow', 'Release to open in new window')}
+        openInNewWindowLabel={t('sessions.sidebar.openInNewWindow', 'Open in new window')}
+        closeOtherTabsLabel={t('sessions.sidebar.closeOtherTabs', 'Close other tabs')}
+        duplicatePanelLabel={(panelLabel) =>
+          t('sessions.sidebar.newPanelInstance', 'New {{panel}}', { panel: panelLabel })
         }
         split={effectiveSidePanelSplit}
         onTabsSplit={handleSidePanelTabsSplit}
@@ -7698,22 +8844,26 @@ const SessionDetail = ({
         ]}
       />
       <div {...stylex.props(detailStyles.sidebarBody)}>
-        {openedSidebarTabs.length > 0 ? (
+        {openedPanelInstances.length > 0 ? (
           <div
             className={
               stylex.props(
                 detailStyles.absoluteFill,
                 (!showFixedSidePanelBody ||
                   activeSidebarTab === null ||
-                  activeSidebarTab === 'browser') &&
+                  activeSidebarTabKind === 'browser') &&
                   detailStyles.invisibleFill
               ).className
             }
             inert={
-              !showFixedSidePanelBody || activeSidebarTab === null || activeSidebarTab === 'browser'
+              !showFixedSidePanelBody ||
+              activeSidebarTab === null ||
+              activeSidebarTabKind === 'browser'
             }
             aria-hidden={
-              !showFixedSidePanelBody || activeSidebarTab === null || activeSidebarTab === 'browser'
+              !showFixedSidePanelBody ||
+              activeSidebarTab === null ||
+              activeSidebarTabKind === 'browser'
             }
           >
             {sidebarContent}
@@ -7775,6 +8925,7 @@ const SessionDetail = ({
           sidebarMinWidthRequest={sidebarWidthRequest}
           sidebarRestoreSeq={sidebarRestoreSeq}
         />
+        {detachedPanelPortals}
         {/* These dialogs live at the desktop root too (the mobile branch renders its own
           copies) so keyboard shortcuts such as `session.renameCurrent` have a mounted
           target on desktop. They portal out, so tree position

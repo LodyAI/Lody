@@ -594,13 +594,14 @@ describe('execution intent v2', () => {
       })
     );
   });
-  it('rejects any altered field, ledger claim, or malformed input (including deleted kind 4)', async () => {
+  it('rejects any altered field, ledger claim, or malformed input', async () => {
     await withSigner((signer) =>
       Effect.gen(function* () {
         const signature = yield* signExecutionIntent({ ...intent, signer });
         for (const altered of [
           { ...intent, kind: 2 },
           { ...intent, kind: 3 },
+          { ...intent, kind: 4 },
           { ...intent, scope: 'other-session' },
           { ...intent, messageId: 'other-turn' },
           { ...intent, targetMachineId: 'other-machine' },
@@ -621,10 +622,10 @@ describe('execution intent v2', () => {
     );
     for (const malformed of [
       { ...intent, kind: 0 },
-      { ...intent, kind: 4 },
       { ...intent, kind: 5 },
       { ...intent, kind: 1, targetMachineId: '' },
       { ...intent, kind: 2, targetMachineId: '' },
+      { ...intent, kind: 4, targetMachineId: '' },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
       { ...intent, ledgerPosition: -1 },
@@ -648,6 +649,105 @@ describe('execution intent v2', () => {
         }
       })
     );
+  });
+  it('cross-verifies all cryptographic cases in execution-intent-v2-vector.json', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vector = JSON.parse(
+      readFileSync(new URL('./execution-intent-v2-vector.json', import.meta.url), 'utf8')
+    ) as {
+      domain: string;
+      genesis: string;
+      validCases: ReadonlyArray<{
+        name: string;
+        kind: 1 | 2 | 3;
+        signerSigningPublicKey: string;
+        workspaceId: string;
+        targetMachineId: string;
+        scope: string;
+        messageId: string;
+        contentDigest: string;
+        ledgerPosition: number;
+        ledgerHead: string;
+        signingBytesHex: string;
+        signature: string;
+      }>;
+      invalidCases: ReadonlyArray<{
+        name: string;
+        kind?: number;
+        scope?: string;
+        expectedMessageId?: string;
+        recordHex?: string;
+      }>;
+    };
+    const genesis = ok(Bytes.genesisHash(new Uint8Array(Buffer.from(vector.genesis, 'hex'))));
+    const byKind = new Map(vector.validCases.map((c) => [c.kind, c]));
+
+    for (const c of vector.validCases) {
+      const candidate = {
+        kind: c.kind,
+        genesis,
+        workspaceId: c.workspaceId,
+        targetMachineId: c.targetMachineId,
+        scope: c.scope,
+        messageId: c.messageId,
+        contentDigest: new Uint8Array(Buffer.from(c.contentDigest, 'hex')),
+        ledgerPosition: c.ledgerPosition,
+        ledgerHead: ok(Bytes.recordHash(new Uint8Array(Buffer.from(c.ledgerHead, 'hex')))),
+      };
+      expect(Buffer.from(ok(executionIntentBytes(candidate))).toString('hex'), c.name).toBe(
+        c.signingBytesHex
+      );
+      expect(
+        Result.isSuccess(
+          verifyExecutionIntent(
+            candidate,
+            new Uint8Array(Buffer.from(c.signerSigningPublicKey, 'hex')),
+            new Uint8Array(Buffer.from(c.signature, 'hex'))
+          )
+        ),
+        c.name
+      ).toBe(true);
+    }
+
+    const cryptoInvalidNames = new Set([
+      'kind-1-tampered-ledger-position',
+      'kind-2-tampered-ledger-head',
+      'kind-3-mismatched-message-id',
+      'wrong-domain-v1',
+      'high-s-signature',
+    ]);
+    for (const c of vector.invalidCases) {
+      if (!cryptoInvalidNames.has(c.name) || !c.recordHex || !c.kind) continue;
+      const base =
+        c.name === 'kind-3-mismatched-message-id'
+          ? vector.validCases.find((v) => v.name === 'schedule-declaration-kind-3-definition')!
+          : byKind.get(c.kind as 1 | 2 | 3)!;
+      const raw = Buffer.from(c.recordHex, 'hex');
+      const ledgerPosition = Number(raw.readBigUInt64BE(34));
+      const ledgerHead = ok(Bytes.recordHash(new Uint8Array(raw.subarray(42, 74))));
+      const signature = new Uint8Array(raw.subarray(74, 170));
+      const candidate = {
+        kind: c.kind,
+        genesis,
+        workspaceId: base.workspaceId,
+        targetMachineId: base.targetMachineId,
+        scope: c.scope ?? base.scope,
+        messageId: c.expectedMessageId ?? base.messageId,
+        contentDigest: new Uint8Array(Buffer.from(base.contentDigest, 'hex')),
+        ledgerPosition,
+        ledgerHead,
+      };
+      expect(
+        Result.isFailure(
+          verifyExecutionIntent(
+            candidate,
+            new Uint8Array(Buffer.from(base.signerSigningPublicKey, 'hex')),
+            signature
+          )
+        ),
+        c.name
+      ).toBe(true);
+    }
   });
 });
 

@@ -225,7 +225,7 @@ const boundCompletionFreeText = (
           error: boundError(item.error),
         };
       }
-      if (item.status === 'succeeded' && item.output) {
+      if (item.status === 'succeeded' && !item.standalone && item.output) {
         const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
           sessionId: item.target.sessionId,
           turnId: item.assistantTurnId,
@@ -692,6 +692,11 @@ export class LodyOperationStore {
       if (current.state !== 'active') return current;
       const merged = items.map((item, index) => {
         const existing = current.items[index];
+        // Never regress an already-terminal item written by concurrent reconciliation
+        // (e.g. a fast tracked sibling in a mixed batch finishing during MCP create).
+        if (item.status === 'active' && existing && existing.status !== 'active') {
+          return existing;
+        }
         if (
           item.status === 'active' &&
           !item.inputDurable &&
@@ -850,13 +855,29 @@ export class LodyOperationStore {
 
       if (!durableCompletion) throw new Error('Finished Operation is missing its completion.');
       if (current.state === 'active') {
-        this.db
-          .prepare(
-            `UPDATE operations
-             SET state = 'finished', completion_json = ?, finished_at = ?
-             WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-          )
-          .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        if (terminal.type === 'result') {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', items_json = ?, completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(
+              JSON.stringify(terminal.value.items),
+              JSON.stringify(terminal),
+              finishedAt,
+              requesterSessionId,
+              operationId
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        }
       }
       this.inbox.indexCompletion({
         ...current,

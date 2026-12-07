@@ -4,18 +4,16 @@ import { decodeCbor, encodeCbor, bytesEqual, type CborValue } from '../foundatio
 import { deviceId, epochNumber, genesisHash, type DeviceId } from '../foundation/bytes';
 import { ContentError, ValidationError } from '../foundation/errors';
 import { keyId } from '../foundation/identifiers';
+import { isEpochPublication, hashRecordBytes, decodeRecord } from '../ledger/records';
 import {
-  isEpochPublication,
-  hashRecordBytes,
-  decodeRecord,
-  hasVerifiedRecordHash,
   epochHistoryPacket,
+  hasVerifiedRecordHash,
+  internalViewState,
   type LedgerView,
-} from '../ledger';
-import { internalViewState } from '../ledger/replay';
+} from '../ledger/replay-view';
 import { activeDevice } from '../ledger/policy';
 import { P384_SIGNATURE_BYTES, verifyDeviceSignature } from '../crypto/p384';
-import { ENVELOPE_OVERHEAD } from './envelope';
+import { ENVELOPE_OVERHEAD } from './envelope-auth';
 
 /** SHA-256 hex digest used to name envelope frames and reports. */
 export const mailboxDigest = (bytes: Uint8Array) => keyId(sha256(bytes));

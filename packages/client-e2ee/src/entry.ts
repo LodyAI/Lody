@@ -834,6 +834,8 @@ export function personalEntry(options: PersonalEntryOptions) {
       prepareDispatch: (id, ...args) => call(id, 'prepareDispatch', [id, ...args]),
       // Encrypted schedules saved from this host carry its own signed declaration.
       signScheduleDeclaration: (id, ...args) => call(id, 'signScheduleDeclaration', [id, ...args]),
+      signForkClaimResolution: (id, ...args) => call(id, 'signForkClaimResolution', [id, ...args]),
+      signPermissionResponse: (id, ...args) => call(id, 'signPermissionResponse', [id, ...args]),
       acceptDispatchResponse: (id, ...args) => call(id, 'acceptDispatchResponse', [id, ...args]),
       prepareFeatureRpc: (id, ...args) => call(id, 'prepareFeatureRpc', [id, ...args]),
       // Machine sharing is the shared host every Web/mobile runtime carries; the facade
@@ -846,6 +848,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       updateKeys: (id) => call(id, 'updateKeys', [id]),
       revokeDevice: (id, device, confirmation) =>
         call(id, 'revokeDevice', [id, device, confirmation]),
+      revokeDeviceAndRotate: (id, device) => call(id, 'revokeDeviceAndRotate', [id, device]),
       removeMember: (id, member) => call(id, 'removeMember', [id, member]),
       setMemberRole: (id, member, role) => call(id, 'setMemberRole', [id, member, role]),
       // Team management on the portable runtime (admin side). The member relay port is
@@ -893,14 +896,14 @@ export function personalEntry(options: PersonalEntryOptions) {
       },
       // Joining a team: the identity offer derives from the invitation and is pinned as a
       // member join, so personal pairing never shows it; the portable host verifies admission.
-      prepareMemberJoin: async (invitation) => {
+      prepareMemberJoin: async (invitation, options) => {
         await settleEndedMemberJoin(invitation);
         const { runtime, accountId, entry } = await get(invitation.workspaceId, {
           kind: 'reconcile-pin',
           source: (account) => memberPairingOffer(account, invitation),
           pinKind: 'member',
         });
-        const value = await runtime.prepareMemberJoin!(invitation);
+        const value = await runtime.prepareMemberJoin!(invitation, options);
         check(accountId);
         if (entry.retired) throw fail('closed');
         return value;

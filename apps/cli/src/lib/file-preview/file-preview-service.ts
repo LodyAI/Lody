@@ -507,20 +507,32 @@ export class FilePreviewService {
 async function readFileWithinLimit(absolutePath: string, limitBytes: number): Promise<Uint8Array> {
   const handle = await open(absolutePath, 'r');
   try {
-    const buffer = Buffer.alloc(limitBytes + 1);
+    const readLimit = limitBytes + 1;
+    const stat = await handle.stat();
+    if (stat.size > limitBytes) {
+      const error = new Error('File exceeds the preview limit.') as NodeJS.ErrnoException;
+      error.code = 'EFBIG';
+      throw error;
+    }
+    let buffer = Buffer.allocUnsafe(Math.max(1, Math.min(readLimit, stat.size + 1)));
     let offset = 0;
     for (;;) {
+      if (offset >= readLimit) break;
+      if (offset === buffer.byteLength) {
+        const grown = Buffer.allocUnsafe(Math.min(readLimit, buffer.byteLength * 2));
+        buffer.copy(grown, 0, 0, offset);
+        buffer = grown;
+      }
       const { bytesRead } = await handle.read(buffer, offset, buffer.byteLength - offset, null);
       if (bytesRead === 0) break;
       offset += bytesRead;
-      if (offset >= buffer.byteLength) break;
     }
     if (offset > limitBytes) {
       const error = new Error('File exceeds the preview limit.') as NodeJS.ErrnoException;
       error.code = 'EFBIG';
       throw error;
     }
-    return new Uint8Array(buffer.subarray(0, offset));
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, offset);
   } finally {
     await handle.close();
   }
@@ -542,13 +554,24 @@ function detectTextFormat(bytes: Uint8Array, text: string): FilePreviewV3TextFor
 }
 
 function detectEol(text: string): FilePreviewV3TextFormat['eol'] {
-  const crlfCount = text.match(/\r\n/gu)?.length ?? 0;
-  const withoutCrlf = text.replace(/\r\n/gu, '');
-  const lfCount = withoutCrlf.match(/\n/gu)?.length ?? 0;
-  const crCount = withoutCrlf.match(/\r/gu)?.length ?? 0;
-  if (crCount > 0 || (crlfCount > 0 && lfCount > 0)) return 'mixed';
-  if (crlfCount > 0) return 'crlf';
-  if (lfCount > 0) return 'lf';
+  let hasCrlf = false;
+  let hasLf = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 13) {
+      if (text.charCodeAt(index + 1) === 10) {
+        hasCrlf = true;
+        index += 1;
+      } else {
+        return 'mixed';
+      }
+    } else if (code === 10) {
+      hasLf = true;
+    }
+    if (hasCrlf && hasLf) return 'mixed';
+  }
+  if (hasCrlf) return 'crlf';
+  if (hasLf) return 'lf';
   return 'unknown';
 }
 

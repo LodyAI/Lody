@@ -1,6 +1,10 @@
 import { promptShortcutDatabaseName } from '../src/lib/prompt-shortcut-storage';
 import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
 import { createRoostHistoryCache, roostHistoryDatabase } from '../src/lib/roost-history-cache';
+import {
+  encryptedRoostReplicaDbName,
+  ROOST_HISTORY_REPLICA_DB_PREFIX,
+} from '../src/lib/roost-replica/db-names';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
@@ -234,7 +238,10 @@ async function workspaceHarness(options: {
       userId: 'source-user',
     });
   await repo.upsertDocMeta(getMachineRoomId(input.targetMachineId!), {
-    protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    protocolCapabilities: {
+      ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      e2eeRoostStreams: 1,
+    },
   });
   const handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
   const conversation = createConversationSession(handle.doc, {
@@ -348,7 +355,7 @@ describe('locally accepted Roost input', () => {
       },
     });
     await fixture.repo.upsertDocMeta(getMachineRoomId(fixture.input.targetMachineId!), {
-      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostHistory: 1 },
+      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostStreams: 1 },
     });
     const signer = encryptedDispatchSigner();
     const { runtime, pending } = fixture.makeRuntime(signer);
@@ -577,8 +584,14 @@ describe('locally accepted Roost input', () => {
         return fixture.owner.history.readTurn(id);
       };
       const { runtime, pending } = fixture.makeRuntime();
+      const cancelOptions: unknown[] = [];
+      runtime.requestSessionCancel = async (_machine, _session, _turn, options) => {
+        cancelOptions.push(options);
+        return { success: true };
+      };
       await acceptSessionUserTurn(runtime, fixture.sessionId, fixture.input.entry, {
         kind: 'dispatch',
+        interruptTurnId: 'assistant-active',
       });
       await when(pending, () => pending.getSnapshot()[0]?.inputState === 'unknown');
       expect(await fixture.owner.history.count()).toBe(1);
@@ -610,6 +623,11 @@ describe('locally accepted Roost input', () => {
       ).toBe(outcome === 'activate' ? fixture.input.id : undefined);
       expect(pending.getSnapshot()).toEqual([]);
       expect(fixture.delivered).toEqual(outcome === 'activate' ? [fixture.input.id] : []);
+      expect(cancelOptions).toEqual(
+        outcome === 'activate'
+          ? [{ timeoutMs: 2_000, cancelId: expect.any(String), pauseInbox: false }]
+          : []
+      );
       releaseRead.resolve();
     }
   );
@@ -940,6 +958,21 @@ describe('locally accepted Roost input', () => {
     expect((await storage.get(input.id))?.send.entry.items).toEqual([
       { type: 'text', text: input.id },
     ]);
+    await storage.close();
+  });
+
+  it('persists interruptTurnId for recovered Roost inputs', async () => {
+    const storage = createSessionInputStorage('input-account', 'input-workspace', new IDBFactory());
+    await storage.save(
+      send('interrupt', {
+        delivery: { kind: 'dispatch', interruptTurnId: 'assistant-interrupt' },
+      })
+    );
+
+    expect((await storage.get('interrupt'))?.send.delivery).toEqual({
+      kind: 'dispatch',
+      interruptTurnId: 'assistant-interrupt',
+    });
     await storage.close();
   });
 
@@ -1459,7 +1492,16 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
       current.windowId,
       current
     );
-    for (const name of [identity.repoDbName, identity.remoteCursorDbName]) {
+    const originalRoostReplicaDb = encryptedRoostReplicaDbName(encryptedLocalInstance(original));
+    const currentRoostReplicaDb = encryptedRoostReplicaDbName(encryptedLocalInstance(current));
+    const plaintextRoostReplicaDb = `${ROOST_HISTORY_REPLICA_DB_PREFIX}${current.accountId}:${current.workspaceId}`;
+    for (const name of [
+      identity.repoDbName,
+      identity.remoteCursorDbName,
+      originalRoostReplicaDb,
+      currentRoostReplicaDb,
+      plaintextRoostReplicaDb,
+    ]) {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = factory.open(name, 1);
         request.onupgradeneeded = () => request.result.createObjectStore('content');
@@ -1490,6 +1532,9 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
       await reopened.resumeEncryptedWorkspaceCleanup(original);
     else await reopened.removeEncryptedWorkspaceLocalData(original);
     const names = (await factory.databases()).map((row) => row.name);
+    expect(names).not.toContain(originalRoostReplicaDb);
+    expect(names).toContain(currentRoostReplicaDb);
+    expect(names).toContain(plaintextRoostReplicaDb);
     expect(names).toContain(identity.repoDbName);
     expect(names).toContain(identity.remoteCursorDbName);
     for (const name of [identity.repoDbName, identity.remoteCursorDbName]) {
@@ -1514,3 +1559,23 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
     expect((await inputs.list()).map((row) => row.id)).toEqual(['new-incarnation']);
   }
 );
+
+it('refuses encrypted Roost input admission before draft consumption when owner lacks e2eeRoostStreams', async () => {
+  const harness = await workspaceHarness({
+    accept: async (entry) => ({ status: 'accepted', turnId: entry.id, active: true }),
+  });
+  const signer = encryptedDispatchSigner();
+  const { runtime } = harness.makeRuntime(signer);
+  await harness.repo.upsertDocMeta(getMachineRoomId(harness.input.targetMachineId!), {
+    protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES },
+  });
+  await expect(
+    acceptSessionUserTurn(
+      runtime,
+      harness.input.sessionId,
+      harness.input.entry,
+      harness.input.delivery
+    )
+  ).rejects.toThrow(/encrypted Roost|Update Lody/i);
+  expect(runtime.pendingSends?.getSnapshot()).toEqual([]);
+});

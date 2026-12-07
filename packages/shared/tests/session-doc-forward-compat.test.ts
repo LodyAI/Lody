@@ -179,6 +179,44 @@ describe('session doc forward compatibility', () => {
   });
 });
 
+it('preserves a newer cancellation policy when a pre-policy client edits control state', () => {
+  const prePolicyDocSchema = schema({
+    ...sessionDocSchema.definition,
+    cancelRequest: schema.LoroMap(
+      { id: schema.String(), turnId: schema.String() },
+      { required: false }
+    ),
+  });
+  const newer = new LoroDoc();
+  const current = createSessionControlPlaneMirror({
+    doc: newer,
+    initialState: { session: { id: sessionId }, mq: [] },
+  });
+  current.setState((draft) => {
+    draft.cancelRequest = { id: 'cancel-1', turnId: 'turn-1', pauseInbox: false };
+  });
+
+  const older = new LoroDoc();
+  older.import(newer.export({ mode: 'snapshot' }));
+  const oldMirror = new Mirror({
+    doc: older,
+    schema: prePolicyDocSchema,
+    ignoreUnknownProperties: true,
+  });
+  oldMirror.setState((state) => ({
+    ...state,
+    externalHistoryCursor: { importedTurnHashes: ['legacy-write'] },
+  }));
+
+  expect(older.toJSON().cancelRequest).toEqual({
+    id: 'cancel-1',
+    turnId: 'turn-1',
+    pauseInbox: false,
+  });
+  oldMirror.dispose();
+  current.dispose();
+});
+
 it('preserves a terminal projection when a pre-notification client edits the session', () => {
   const { notification: _notification, ...oldDefinition } = sessionDocSchema.definition;
   const newer = new Loro();

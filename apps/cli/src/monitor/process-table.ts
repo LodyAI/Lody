@@ -43,11 +43,22 @@ const WindowsProcessListSchema = z.union([
   z.array(WindowsProcessSchema),
 ]);
 
+export type ReadProcessTableOptions = {
+  /**
+   * macOS only: run `top -l 1` to replace RSS with physical footprint (default: true).
+   * Pass `false` when only PID ancestry and CPU time are needed.
+   */
+  includeMemoryFootprint?: boolean;
+};
+
 export async function readProcessTable(
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  options: ReadProcessTableOptions = {}
 ): Promise<ProcessTableSnapshot> {
   if (platform === 'win32') return await readWindowsProcessTable();
-  if (platform === 'darwin') return await readDarwinProcessTable();
+  if (platform === 'darwin' && options.includeMemoryFootprint !== false) {
+    return await readDarwinProcessTable();
+  }
   return await readPosixProcessTable();
 }
 

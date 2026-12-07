@@ -1,4 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
+import { pqSignatureWasmActive } from './pq-signature-wasm';
 import { XWING_HPKE_WASM_BASE64 } from './xwing-hpke-wasm.generated';
 
 /**
@@ -277,15 +278,15 @@ export function xwingHpkeWasmActive(): boolean {
 }
 
 /**
- * Capability check for whether WebAssembly private-key cryptography (X-Wing HPKE)
- * is available in this runtime. Returns `false` when WebAssembly is absent or
- * disallowed (for example iOS Lockdown Mode or a CSP without WASM execution) and
- * no precompiled module was provided via `@lody/e2ee-core/cloudflare`.
+ * Capability check for whether WebAssembly private-key cryptography (X-Wing HPKE
+ * and PQ signature) is available in this runtime. Returns `false` when WebAssembly
+ * is absent or disallowed (for example iOS Lockdown Mode or a CSP without WASM
+ * execution) and no precompiled module was provided via `@lody/e2ee-core/cloudflare`.
  * Encrypted workspaces fail closed when false; callers with a versioned v1
  * transition (such as `rpc-secret` in ordinary workspaces) use this to negotiate.
  */
 export function isWebAssemblyCryptoAvailable(): boolean {
-  return xwingHpkeWasmActive();
+  return xwingHpkeWasmActive() && pqSignatureWasmActive();
 }
 
 /** Derive a 1216-byte X-Wing public key from a 32-byte seed, or undefined without WASM. */

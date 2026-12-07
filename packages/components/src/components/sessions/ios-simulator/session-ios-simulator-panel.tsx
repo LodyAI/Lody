@@ -38,6 +38,7 @@ import { machineOnlineStatusAtomFamily } from '@/atoms/presence';
 import { readTextFromClipboard, writeTextToClipboard } from '@/lib/clipboard';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { toast } from '@/lib/toast';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import * as M from '@/lib/ios-simulator/ios-simulator-model';
 import { PreviewDisconnectButton } from '../preview-disconnect-button';
 import * as cache from './device-preview-cache';
@@ -106,10 +107,13 @@ export type IosSimulatorPanelViewProps = {
 type PanelProps = {
   platform?: 'ios' | 'android';
   session: Pick<shared.SessionMeta, 'id' | 'machineId'>;
+  instanceId?: string;
+  autoAttachExisting?: boolean;
   active?: boolean;
   leadingSlot?: ReactNode;
   controlsLayout?: 'toolbar' | 'menu';
   onAttachScreenshot?: (file: File) => boolean;
+  onTabLabelChange?: (label: string | null) => void;
 };
 type Icon = ComponentType<{ size?: number | string; className?: string; 'aria-hidden'?: boolean }>;
 type StatusKind = 'idle' | 'preparing' | 'direct' | 'remote' | 'interrupted' | 'failed';
@@ -1205,7 +1209,8 @@ export function SessionDevicePreviewPanel(props: PanelProps) {
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const platform = props.platform ?? 'ios';
-  const key = `${platform}:${user?.id}:${runtime?.workspaceId}:${props.session.id}:${props.session.machineId}`;
+  const instanceSuffix = props.instanceId ? `:${props.instanceId}` : '';
+  const key = `${platform}:${user?.id}:${runtime?.workspaceId}:${props.session.id}${instanceSuffix}:${props.session.machineId}`;
   return (
     <cache.DevicePreviewPlatformContext.Provider value={platform}>
       <PanelController key={key} {...props} />
@@ -1221,11 +1226,17 @@ function PanelController(p: PanelProps) {
   const {
     session,
     platform = 'ios',
+    instanceId,
+    autoAttachExisting = true,
     active = true,
     leadingSlot,
     controlsLayout = 'toolbar',
     onAttachScreenshot,
+    onTabLabelChange,
   } = p;
+  const popupWindow = usePopupWindow();
+  const ownerDocument =
+    popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const { t } = useTranslation();
   const ts = (k: string, v?: Record<string, string>) => t(`sessions.iosSimulator.${k}`, v);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -1253,15 +1264,16 @@ function PanelController(p: PanelProps) {
       : machineOnline === 'offline' && !isLocal
         ? ('offline' as const)
         : null;
+  const scopedSessionId = instanceId ? `${session.id}:${instanceId}` : session.id;
   const prefScope: M.SimScope | null = runtime
     ? {
         accountId: user?.id,
         workspaceId: runtime.workspaceId,
         machineId: session.machineId,
-        sessionId: isAndroid ? `android:${session.id}` : session.id,
+        sessionId: isAndroid ? `android:${scopedSessionId}` : scopedSessionId,
       }
     : null;
-  const cacheKey = `${platform}:${user?.id ?? ''}:${runtime?.workspaceId ?? ''}:${session.id}:${session.machineId}`;
+  const cacheKey = `${platform}:${user?.id ?? ''}:${runtime?.workspaceId ?? ''}:${scopedSessionId}:${session.machineId}`;
   const defaultQuality: shared.AndroidEmulatorQuality = isLocal ? 'clear' : 'balanced';
 
   const [initial] = useState(() => cache.readDevicePreviewSnapshot<Partial<PanelState>>(cacheKey));
@@ -1344,8 +1356,13 @@ function PanelController(p: PanelProps) {
       loadedRef.current = true;
       void refs.current.refreshCatalog();
     }
-    void refs.current.refreshStatus();
-  }, [live]);
+    if (autoAttachExisting) {
+      void refs.current.refreshStatus();
+    } else {
+      const curOpId = M.statusOpId(refs.current.status);
+      if (curOpId) void refs.current.refreshStatus(curOpId);
+    }
+  }, [autoAttachExisting, live]);
 
   const operationId = M.statusOpId(st.status);
   const polling =
@@ -1452,6 +1469,14 @@ function PanelController(p: PanelProps) {
 
   const statusUdid = M.statusUdid(st.status) ?? undefined;
   const statusDevice = statusUdid ? (devices.find((d) => d.udid === statusUdid) ?? null) : null;
+  useEffect(() => {
+    if (!onTabLabelChange) return;
+    onTabLabelChange(
+      st.status.phase === 'ready' || st.status.phase === 'preparing'
+        ? (statusDevice?.name ?? null)
+        : null
+    );
+  }, [onTabLabelChange, st.status.phase, statusDevice?.name]);
   const machineName = machine?.name ?? t('sessions.devicePreview.thisMachine');
   const selectDevice = (udid: string) => {
     patch({ chosenUdid: udid });
@@ -1582,7 +1607,7 @@ function PanelController(p: PanelProps) {
       viewerDiagnostics: st.viewerDiagnostics,
       client: {
         online: navigator.onLine,
-        visible: document.visibilityState === 'visible',
+        visible: (ownerDocument?.visibilityState ?? 'visible') === 'visible',
         webRtc: typeof RTCPeerConnection !== 'undefined',
         webCodecs: typeof VideoDecoder !== 'undefined',
       },
@@ -1607,7 +1632,8 @@ function PanelController(p: PanelProps) {
   const showing = st.status.phase === 'ready' && statusUdid === selectedUdid;
   const refreshAll = () => {
     void refreshCatalog();
-    void refreshStatus();
+    if (autoAttachExisting) void refreshStatus();
+    else if (operationId) void refreshStatus(operationId);
   };
   return (
     <IosSimulatorPanelView
@@ -1648,7 +1674,7 @@ function PanelController(p: PanelProps) {
               canAttach: Boolean(onAttachScreenshot),
               viewMode: st.viewMode,
               fullscreen: st.fullscreen,
-              canFullscreen: typeof document !== 'undefined' && document.fullscreenEnabled === true,
+              canFullscreen: ownerDocument?.fullscreenEnabled === true,
               onControl: sendControl,
               onScreenshot: (target) => void takeScreenshot(target),
               onViewModeChange: (viewMode) => patch({ viewMode }),
@@ -1672,14 +1698,15 @@ function PanelController(p: PanelProps) {
               viewerDiagnostics: null,
               viewerReloadKey: s.viewerReloadKey + 1,
             }));
-            void refreshStatus();
+            void refreshStatus(autoAttachExisting ? undefined : (operationId ?? undefined));
           } else if (statusUdid) startDevice(statusUdid);
         },
         onRetry: () => (statusUdid ? startDevice(statusUdid) : refreshAll()),
         onCopyDiagnostics: () => void copyDiagnostics(),
         onViewerStateChange: (viewerState, d) => {
           patch({ viewerState, ...(d !== undefined ? { viewerDiagnostics: d } : {}) });
-          if (viewerState === 'disconnected' || viewerState === 'error') void refreshStatus();
+          if (viewerState === 'disconnected' || viewerState === 'error')
+            void refreshStatus(autoAttachExisting ? undefined : (operationId ?? undefined));
         },
         onRotationChange: (turns) => patch({ turns }),
         onFullscreenChange: (fullscreen) => patch({ fullscreen }),

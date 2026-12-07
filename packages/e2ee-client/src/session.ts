@@ -44,6 +44,7 @@ import {
   possessionDigestOf,
   verifyDeviceEvidence,
   signExecutionIntent,
+  signForkClaimResolution,
   verifyDeviceCredentialBinding,
   type LedgerCommand,
   type DeviceIdHex,
@@ -103,6 +104,7 @@ import { fromHex, toHex } from './bytes';
 // The subpath, never the package index: this host runs in browsers.
 import {
   encodeE2eeIntentRecord,
+  permissionResponseSubject,
   scheduleDeclarationSubject,
 } from '@lody/shared/e2ee-execution-intent';
 import type { ScheduleDocument } from '@lody/shared';
@@ -661,7 +663,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })
         )
       );
-    const updateKeys = () =>
+    const runKeyRotation = (revokeTransportKey?: string) =>
       run(
         serialRound(
           Effect.gen(function* () {
@@ -730,7 +732,19 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                     if (pending.outcome !== 'Committed') return yield* fail('conflict');
                   }
                 }
-                if ((yield* admitted()).inspectState().epoch.rotationRequired) {
+                const state = (yield* admitted()).inspectState();
+                const revokeEntry = revokeTransportKey
+                  ? deviceByTransportKey(state, revokeTransportKey)
+                  : undefined;
+                if (revokeEntry) {
+                  const result = yield* publisher.publishRevokingDevice(revokeEntry.deviceId);
+                  if (result.outcome === 'Conflict')
+                    yield* Effect.ignore(publisher.cleanupStaged());
+                  yield* publisher.acknowledge(result);
+                  if (result.outcome !== 'Committed') return yield* fail('conflict');
+                  return undefined;
+                }
+                if (state.epoch.rotationRequired) {
                   const result = yield* publisher.publish();
                   if (result.outcome === 'Conflict')
                     yield* Effect.ignore(publisher.cleanupStaged());
@@ -743,6 +757,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })
         )
       );
+    const updateKeys = () => runKeyRotation();
+    const revokeDeviceAndRotate = (transportKey: string) => runKeyRotation(transportKey);
     /** Positive evidence only, as on the desktop: 'delivered' when the mailbox holds an
      * envelope for `recipient` at the current epoch, else a public retryable code. A
      * finished key round is not evidence: a refused store or a blocked target also ends. */
@@ -946,7 +962,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     clearDocuments = () => documents.clear();
     const document = Effect.fnUntraced(function* (
       resource: string,
-      model: 'loro' | 'flock',
+      model: 'loro' | 'flock' | 'roost',
       epoch: number | 'current' = 'current'
     ) {
       if (closed) return yield* fail('closed');
@@ -1134,11 +1150,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             personalCounts.set(membership, (personalCounts.get(membership) ?? 0) + 1);
           if (device.kind === 'recovery') recoveryMembers.add(membership);
         }
+        const mayRotate =
+          self?.kind === 'personal' && (member?.role === 'owner' || member?.role === 'admin');
         return {
           epoch: state.epoch.number,
           rotationRequired: state.epoch.rotationRequired,
-          mayRotate:
-            self?.kind === 'personal' && (member?.role === 'owner' || member?.role === 'admin'),
+          mayRotate,
           updatePending: Result.isFailure(pending) || pending.success,
           ...(Result.isFailure(pending) ? { recoveryIssue: 'candidate-unavailable' as const } : {}),
           devices: [...state.devices.values()].map((entry) => ({
@@ -1153,6 +1170,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               personalCounts.get(toHex(entry.membershipId.toBytes())) === 1,
             machineId: entry.machineId ?? null,
             self: entry.deviceId.equals(selfDeviceId),
+            mayRevokeAndRotate:
+              mayRotate &&
+              entry.kind !== 'recovery' &&
+              !!self &&
+              !entry.deviceId.equals(selfDeviceId) &&
+              entry.membershipId.equals(self.membershipId),
             mayRevoke: Result.isSuccess(
               checkLedgerCommand(view, selfDeviceId, {
                 _tag: 'RevokeDevice',
@@ -1873,7 +1896,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       status: () => run(status()),
       document: (
         resource: string,
-        model: 'loro' | 'flock',
+        model: 'loro' | 'flock' | 'roost',
         writeEpoch: number | 'current' = 'current'
       ) =>
         Effect.suspend(() => {
@@ -1932,6 +1955,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
       updateKeys,
+      revokeDeviceAndRotate,
       recoverHistory: () =>
         run(withKeys((ctx) => Context.get(ctx, InstalledEpochHistory).recover())),
       resumeRotation: () =>
@@ -1976,6 +2000,104 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             const view = yield* admitted();
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
+              catch: () => fail('invalid-input'),
+            });
+            const ledgerPosition = view.length - 1;
+            const signature = yield* signExecutionIntent({
+              ...subject,
+              genesis: prepared.binding.genesis,
+              workspaceId: prepared.binding.workspaceId,
+              contentDigest: fromHex(subject.contentDigest),
+              ledgerPosition,
+              ledgerHead: view.head,
+              signer: ledgerSigner,
+            });
+            return encodeE2eeIntentRecord({
+              kind: subject.kind,
+              signerDeviceId: ledgerSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature,
+            });
+          })
+        ),
+      signForkClaimResolution: (input: {
+        readonly targetMachineDeviceIdHex: string;
+        readonly conflictSignerDeviceIdHex: string;
+        readonly conflictPosition: number;
+        readonly localHeadHex: string;
+        readonly claimedHeadHex: string;
+        readonly requestIdHex?: string;
+      }) =>
+        run(
+          Effect.gen(function* () {
+            if ((yield* rawVerified.upgradeRequired()) !== null)
+              return yield* fail('upgrade-required');
+            yield* admitted();
+            const parseHex = (value: string, expectedBytes: number) =>
+              Effect.try({
+                try: () => {
+                  if (
+                    typeof value !== 'string' ||
+                    value.length !== expectedBytes * 2 ||
+                    !/^[0-9a-f]+$/i.test(value)
+                  )
+                    throw new Error('hex');
+                  return fromHex(value);
+                },
+                catch: () => fail('invalid-input'),
+              });
+            const targetMachineDeviceId = yield* Effect.fromResult(
+              Bytes.deviceId(yield* parseHex(input.targetMachineDeviceIdHex, 32))
+            );
+            const conflictSignerDeviceId = yield* Effect.fromResult(
+              Bytes.deviceId(yield* parseHex(input.conflictSignerDeviceIdHex, 32))
+            );
+            const localHead = yield* Effect.fromResult(
+              Bytes.recordHash(yield* parseHex(input.localHeadHex, 32))
+            );
+            const claimedHead = yield* Effect.fromResult(
+              Bytes.recordHash(yield* parseHex(input.claimedHeadHex, 32))
+            );
+            const requestId = yield* Effect.fromResult(
+              Bytes.requestId(
+                input.requestIdHex !== undefined
+                  ? yield* parseHex(input.requestIdHex, 16)
+                  : crypto.getRandomValues(new Uint8Array(16))
+              )
+            );
+            const envelope = yield* signForkClaimResolution({
+              workspaceId: prepared.binding.workspaceId,
+              genesis: prepared.binding.genesis,
+              targetMachineDeviceId,
+              conflictSignerDeviceId,
+              conflictPosition: input.conflictPosition,
+              localHead,
+              claimedHead,
+              requestId,
+              signer: ledgerSigner,
+            });
+            return { envelopeHex: toHex(envelope) };
+          })
+        ),
+      /** Sign one permission prompt response with this admitted non-guest device. The host
+       * computes the canonical prompt+outcome digest; callers never supply a digest or signer. */
+      signPermissionResponse: (input: Parameters<typeof permissionResponseSubject>[0]) =>
+        run(
+          Effect.gen(function* () {
+            const view = yield* admitted();
+            const state = view.inspectState();
+            const own = state.devices.get(deviceIdHex(ledgerSigner.deviceId));
+            const member = own ? state.members.get(toHex(own.membershipId.toBytes())) : undefined;
+            if (
+              (own?.kind !== 'personal' && own?.kind !== 'machine') ||
+              !member ||
+              member.role === 'guest'
+            ) {
+              return yield* fail('unauthorized');
+            }
+            const subject = yield* Effect.try({
+              try: () => permissionResponseSubject(input),
               catch: () => fail('invalid-input'),
             });
             const ledgerPosition = view.length - 1;

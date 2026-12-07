@@ -195,10 +195,9 @@ export {
 export {
   authenticateEpochEnvelope,
   authenticateEpochEnvelopeSignature,
-  prepareEpochEnvelope,
-  openEpochEnvelope,
   type EpochEnvelopeContext,
-} from '../internal/keys/envelope';
+} from '../internal/keys/envelope-auth';
+export { prepareEpochEnvelope, openEpochEnvelope } from '../internal/keys/envelope';
 export {
   EpochStagingError,
   ownEpochStagedGroup,
@@ -209,7 +208,7 @@ export {
   getCommittedEpochStagingKey,
   type EpochStagedGroup,
   type EpochStagedGroupKey,
-} from '../internal/keys/staging';
+} from '../internal/keys/staging-core';
 export {
   mailboxDigest,
   slotId,

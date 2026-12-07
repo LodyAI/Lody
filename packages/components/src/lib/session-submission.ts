@@ -1,5 +1,4 @@
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
-import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { acceptSessionUserTurn } from './session-send-admission';
 import { dispatchUserTurn, steerUserTurn } from './session-send-delivery';
 import type {
@@ -16,12 +15,14 @@ import {
   getMachineRoomId,
   getServerNow,
   LEGACY_SESSION_HISTORY_BACKEND,
+  machineSupportsE2eeRoostStreams,
   normalizeSessionTurnInputConfig,
   resolveNewSessionHistoryBackend,
   type MachineMeta,
   type SessionHistoryBackendKind,
   SessionStatusFactory,
 } from '@lody/shared';
+import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { v4 as uuidv4 } from 'uuid';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { resolveSessionCreateRepoFullName } from './session-repo';
@@ -139,7 +140,6 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   } = ports;
 
   const prepareCreate = async (payload: SessionToCreate): Promise<CreateSessionResult> => {
-    const encrypted = runtime?.contentMode === 'e2ee';
     const wanted = payload.historyBackend ?? defaultHistoryBackend;
     const machine =
       wanted === 'roost'
@@ -147,13 +147,18 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
             | MachineMeta
             | undefined)
         : undefined;
-    if (encrypted && wanted === 'roost') requireEncryptedRoostOwner(machine);
-    const backend = encrypted
-      ? wanted
-      : resolveNewSessionHistoryBackend(machine, {
-          requested: payload.historyBackend,
-          preferred: defaultHistoryBackend,
-        });
+    const backend =
+      runtime!.contentMode === 'e2ee' &&
+      wanted === 'roost' &&
+      !machineSupportsE2eeRoostStreams(machine)
+        ? (() => {
+            if (payload.historyBackend === 'roost') requireEncryptedRoostStreamsOwner(machine);
+            return 'loro' as const;
+          })()
+        : resolveNewSessionHistoryBackend(machine, {
+            requested: payload.historyBackend,
+            preferred: defaultHistoryBackend,
+          });
     const result = buildSessionCreateResult({ ...payload, historyBackend: backend }, backend);
     // A new top-level conversation lands at the top of Status Focus. Sessions
     // opened by another conversation and child Tabs render nested under their
@@ -322,7 +327,12 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   const requestSessionDispatch = async (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => {
     if (!runtime) {
       throw new Error('Runtime not ready');

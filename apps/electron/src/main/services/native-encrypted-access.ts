@@ -18,7 +18,9 @@ import type { DesktopEngineKeyringSink } from './e2ee-runtime.mjs'
 import {
   attachedNativeWorkspace,
   catchUpNativeWorkspace,
+  isNativeWorkspaceHalted,
   rememberNativeWorkspace,
+  setNativeWorkspaceHalted,
   takeNativeWorkspace
 } from './native-encrypted-workspaces'
 
@@ -67,6 +69,7 @@ export async function admitNativeEncryptedReader(
   )
   const accountId = cloud.accountId
   if (!status.signingPublicKey) throw denied()
+  setNativeWorkspaceHalted(workspaceId, status.upgradeRequiredAt !== undefined)
   let handle = attachedNativeWorkspace(workspaceId, accountId)
   if (!handle) {
     handle = attach(accountId, workspaceId, status, connection)
@@ -77,13 +80,16 @@ export async function admitNativeEncryptedReader(
     accountId,
     membershipId: status.membershipId ?? null,
     mayWrite:
-      !!status.memberRole && status.memberRole !== 'guest' && status.deviceKind !== 'recovery',
+      status.upgradeRequiredAt === undefined &&
+      !!status.memberRole &&
+      status.memberRole !== 'guest' &&
+      status.deviceKind !== 'recovery',
     readMachineSharing: async (machineId) => {
       const work = await withDesktopE2eeAccount(
         (owner) =>
           owner.accountId === accountId && owner.readers.get(workspaceId)?.size
             ? Effect.succeed(
-                owner.host.readMachineSharing(
+                owner.host.readMachineSessionAccess(
                   workspaceId,
                   machineId,
                   cloud.client.machineSharing(),
@@ -187,7 +193,8 @@ function attach(
     // The same switch value cli-service hands the embedded daemon, which shares this engine.
     webSocket: isNativeLoroStreamsWebSocketEnabled(
       import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
-    )
+    ),
+    isHalted: () => isNativeWorkspaceHalted(workspaceId)
   })
 }
 

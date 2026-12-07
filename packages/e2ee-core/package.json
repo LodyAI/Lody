@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "./src/cloudflare/index.ts"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./services": "./src/services/index.ts",

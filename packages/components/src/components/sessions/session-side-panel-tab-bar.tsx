@@ -1,18 +1,33 @@
 import {
   memo,
-  useEffect,
+  useCallback,
   useId,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
-import { LayoutGroup, MotionConfig, motion, useDragControls } from 'framer-motion';
+import { LayoutGroup, MotionConfig, motion } from 'framer-motion';
+import {
+  DndContext,
+  PointerSensor,
+  useDraggable,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragMoveEvent,
+  type DragStartEvent,
+  type PointerSensorOptions,
+} from '@dnd-kit/core';
 import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
 import { space, radius, control } from '@lody/ui/tokens/scales.stylex';
+import { ContextMenu } from '@lody/ui/context-menu';
 import { tabPillStyles } from '../shared/tab-pill-strip';
 import {
+  ExternalLink,
   FileDiff,
   Files,
   GitPullRequest,
@@ -27,22 +42,28 @@ import { FileIcon } from '@/components/icons/file-icons';
 import { useHorizontalWheelScroll } from '@/hooks/use-horizontal-wheel-scroll';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Menu } from '@/ui/menu';
+import { dndPointerPoint } from '@/lib/dnd-pointer';
 import { cn } from '@/lib/utils';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
+import {
+  getEffectiveSidePanelTabSplit,
+  groupSidePanelVisualSlots,
+  isDetachableSidePanelKind,
+  isMultiInstanceSidePanelKind,
+  isSameDropIntent,
+  isSplittableSidePanelKind,
+  resolveSidePanelDropIntent,
+  type PersistablePanelInstanceKind,
+  type SidePanelKind,
+  type SidePanelTabDropIntent,
+  type SidePanelTabSlotSpan,
+  type SidePanelTabSplit,
+} from './side-panel';
 
 export type SessionSidePanelTabItem = {
   id: string;
   label: string;
-  kind:
-    | 'files'
-    | 'changes'
-    | 'pr'
-    | 'browser'
-    | 'ios-simulator'
-    | 'android-emulator'
-    | 'session'
-    | 'file'
-    | 'diff';
+  kind: SidePanelKind;
   filePath?: string;
   closeable?: boolean;
   dirty?: boolean;
@@ -52,66 +73,11 @@ export type SessionSidePanelTabItem = {
   disabled?: boolean;
 };
 
-export type SessionSidePanelOption = Omit<SessionSidePanelTabItem, 'id' | 'kind'> & {
-  id:
-    | 'files'
-    | 'changes'
-    | 'pr'
-    | 'browser'
-    | 'ios-simulator'
-    | 'android-emulator'
-    | 'side-session';
-  kind: 'files' | 'changes' | 'pr' | 'browser' | 'ios-simulator' | 'android-emulator' | 'session';
-};
-
-const SIDE_SESSION_PANEL_PREFIX = 'side-session:';
-
-export const getSideSessionPanelTabId = (sessionId: string): string =>
-  `${SIDE_SESSION_PANEL_PREFIX}${sessionId}`;
-
-export const parseSideSessionPanelTabId = (tabId: string): string | null =>
-  tabId.startsWith(SIDE_SESSION_PANEL_PREFIX)
-    ? tabId.slice(SIDE_SESSION_PANEL_PREFIX.length)
-    : null;
-
-export const isViewerTabId = (tabId: string): boolean =>
-  tabId.startsWith('file:') || tabId.startsWith('diff:') || tabId.startsWith('attachment:');
-
-export type SidePanelTabSelection = {
-  activeSidebarTabId: string | null;
-  activeSideSessionId: string | null;
-  activeViewerTabId: string | null;
-};
-
-/**
- * Resolves the complete right-panel selection in one step. Fixed panels, side
- * chats, and viewers share one surface, so activating one must clear the other
- * two even when the activation came from content rather than the tab strip.
- */
-export function getSidePanelTabSelection(tabId: string | null): SidePanelTabSelection {
-  if (tabId !== null && isViewerTabId(tabId)) {
-    return {
-      activeSidebarTabId: null,
-      activeSideSessionId: null,
-      activeViewerTabId: tabId,
-    };
-  }
-
-  const sideSessionId = tabId === null ? null : parseSideSessionPanelTabId(tabId);
-  if (sideSessionId) {
-    return {
-      activeSidebarTabId: null,
-      activeSideSessionId: sideSessionId,
-      activeViewerTabId: null,
-    };
-  }
-
-  return {
-    activeSidebarTabId: tabId,
-    activeSideSessionId: null,
-    activeViewerTabId: null,
-  };
-}
+export type SessionSidePanelOption = Omit<SessionSidePanelTabItem, 'id' | 'kind'> &
+  (
+    | { [K in PersistablePanelInstanceKind]: { id: K; kind: K } }[PersistablePanelInstanceKind]
+    | { id: 'side-session'; kind: 'session' }
+  );
 
 export function getSideChatLauncherState(args: {
   providerSupportsFork: boolean;
@@ -122,122 +88,42 @@ export function getSideChatLauncherState(args: {
   return 'enabled';
 }
 
-export function getSidePanelTabCloseFallback(
-  tabIds: readonly string[],
-  closingTabId: string
-): string | null {
-  const closingIndex = tabIds.indexOf(closingTabId);
-  if (closingIndex === -1) {
-    return null;
-  }
-  return tabIds[closingIndex - 1] ?? tabIds[closingIndex + 1] ?? null;
-}
-
-export function getSidePanelTabStateAfterClose(
-  tabIds: readonly string[],
-  closingTabId: string
-): { fallbackTabId: string | null; sidebarOpen: boolean } {
-  if (!tabIds.includes(closingTabId)) {
-    return { fallbackTabId: null, sidebarOpen: true };
-  }
-  const fallbackTabId = getSidePanelTabCloseFallback(tabIds, closingTabId);
-  return { fallbackTabId, sidebarOpen: fallbackTabId !== null };
-}
-
-/** Two tab ids drawn as one group and shown side by side, in display order. */
-export type SidePanelTabSplit = readonly [string, string];
-
-/**
- * Only device previews pair up: each is a fixed-aspect screen that wastes most
- * of a wide panel on its own, and comparing iOS with Android is the use case.
- */
-export const isSplittableSidePanelTabKind = (kind: SessionSidePanelTabItem['kind']): boolean =>
-  kind === 'ios-simulator' || kind === 'android-emulator';
-
-/** How far past its group a dragged member must travel before it detaches. */
-const SPLIT_DETACH_MARGIN_PX = 16;
-
-type TabSpan = { id: string; left: number; right: number };
-
-export type SidePanelTabDropIntent =
-  | { kind: 'split'; split: SidePanelTabSplit }
-  | { kind: 'unsplit'; tabId: string }
-  | null;
-
-/**
- * What releasing a dragged tab at `pointerX` would do. A standalone tab dropped
- * onto a splittable tab joins it on the side it was dropped on; a group member
- * dragged across its partner swaps sides, and one dragged clear of the group
- * leaves it. Anywhere else the drop is a no-op and the tab snaps back.
- */
-export function resolveSidePanelTabDropIntent(args: {
-  draggedTabId: string;
-  pointerX: number;
-  split: SidePanelTabSplit | null;
-  /** Splittable standalone tabs, excluding the dragged one. */
-  targets: readonly TabSpan[];
-  /** The group's span; required when the dragged tab is a member. */
-  group: { left: number; right: number } | null;
-}): SidePanelTabDropIntent {
-  const { draggedTabId, pointerX, split, targets, group } = args;
-  if (split?.includes(draggedTabId)) {
-    if (!group) return null;
-    if (
-      pointerX < group.left - SPLIT_DETACH_MARGIN_PX ||
-      pointerX > group.right + SPLIT_DETACH_MARGIN_PX
-    ) {
-      return { kind: 'unsplit', tabId: draggedTabId };
-    }
-    const partnerId = split[0] === draggedTabId ? split[1] : split[0];
-    const middle = (group.left + group.right) / 2;
-    const next: SidePanelTabSplit =
-      pointerX < middle ? [draggedTabId, partnerId] : [partnerId, draggedTabId];
-    return next[0] === split[0] ? null : { kind: 'split', split: next };
-  }
-  const target = targets.find(
-    (span) => span.id !== draggedTabId && pointerX >= span.left && pointerX <= span.right
-  );
-  if (!target) return null;
-  return {
-    kind: 'split',
-    split:
-      pointerX < (target.left + target.right) / 2
-        ? [draggedTabId, target.id]
-        : [target.id, draggedTabId],
-  };
-}
-
-/** The split only stands while both of its tabs are still in the strip. */
-export function getEffectiveSidePanelTabSplit(
-  split: SidePanelTabSplit | null,
-  tabIds: readonly string[]
-): SidePanelTabSplit | null {
-  if (!split || split[0] === split[1]) return null;
-  return tabIds.includes(split[0]) && tabIds.includes(split[1]) ? split : null;
-}
-
 type SessionSidePanelTabBarProps = {
   tabs: SessionSidePanelTabItem[];
   activeTabId: string | null;
-  /** Panels not yet open; omit/empty disables the + menu (e.g. landing preview). */
+  /** Panels available in the `+` menu; omit/empty disables the menu (e.g. landing preview). */
   availablePanels?: SessionSidePanelOption[];
   onTabSelect: (tabId: string) => void;
   onTabClose: (tabId: string) => void;
   onPanelOpen?: (panelId: SessionSidePanelOption['id']) => void;
   addPanelLabel?: string;
   closeTabLabel: (tabLabel: string) => string;
+  /** Reorder any tab to a visual slot index (`0..visualSlotCount`). */
+  onTabReorder?: (draggedTabId: string, targetSlotIndex: number) => void;
+  /** Pop a tab out into an independent floating window at optional screen coordinates. */
+  onTabDetach?: (tabId: string, coords?: { screenX?: number; screenY?: number }) => void;
+  /** Close every tab in the strip except `tabId`. */
+  onCloseOtherTabs?: (tabId: string) => void;
   /** Tabs drawn as one group; omit to disable drag-to-split entirely. */
   split?: SidePanelTabSplit | null;
   /** A drop paired two tabs (or swapped a pair); `draggedTabId` moved. */
   onTabsSplit?: (split: SidePanelTabSplit, draggedTabId: string) => void;
-  /** A group member was dragged out of its group. */
-  onTabUnsplit?: (tabId: string) => void;
+  /** A group member was dragged out of its group, optionally onto a new slot. */
+  onTabUnsplit?: (tabId: string, targetSlotIndex?: number) => void;
+  /** Label shown on the floating tear-off ghost preview. */
+  detachHintLabel?: string;
+  openInNewWindowLabel?: string;
+  closeOtherTabsLabel?: string;
+  duplicatePanelLabel?: (panelLabel: string) => string;
   /** Sits immediately left of the + button; empty for tabs with no actions. */
   moreSlot?: ReactNode;
   endSlot?: ReactNode;
   className?: string;
   xstyle?: stylex.StyleXStyles;
 };
+
+const DRAG_ACTIVATION_DISTANCE_PX = 8;
+const LONG_PRESS_DETACH_MS = 220;
 
 const pulse = stylex.keyframes({ '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.5 } });
 
@@ -354,6 +240,7 @@ const styles = stylex.create({
     flex: 1,
   },
   tabList: {
+    position: 'relative',
     display: 'flex',
     width: '100%',
     minWidth: 0,
@@ -377,7 +264,7 @@ const styles = stylex.create({
     cursor: 'default',
     fontSize: '0.9em',
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, opacity, transform, box-shadow',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
@@ -395,15 +282,73 @@ const styles = stylex.create({
     opacity: 0.7,
   },
   tabDraggable: {
-    touchAction: 'pan-y',
+    touchAction: 'none',
     userSelect: 'none',
   },
   tabDragging: {
-    boxShadow: '0 4px 14px -4px rgb(0 0 0 / 0.28)',
+    opacity: 0.55,
+    zIndex: 2,
+  },
+  tabDetaching: {
+    opacity: 0.28,
   },
   tabDropTarget: {
     boxShadow: 'inset 0 0 0 1.5px hsl(var(--ring) / 0.75)',
     backgroundColor: 'color-mix(in oklab, hsl(var(--ring)) 14%, transparent)',
+  },
+  dropIndicator: {
+    position: 'fixed',
+    width: '2px',
+    borderRadius: radius.full,
+    backgroundColor: 'hsl(var(--primary))',
+    pointerEvents: 'none',
+    zIndex: 9999,
+  },
+  dragGhost: {
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    zIndex: 10000,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    height: '32px',
+    maxWidth: '280px',
+    paddingInline: '10px',
+    borderRadius: 'var(--radius-md)',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--border))',
+    backgroundColor: 'hsl(var(--popover))',
+    color: 'hsl(var(--popover-foreground))',
+    fontSize: '0.8125rem',
+    fontWeight: 500,
+    boxShadow: '0 10px 28px -6px rgb(0 0 0 / 0.32)',
+    pointerEvents: 'none',
+    userSelect: 'none',
+  },
+  dragGhostDetaching: {
+    borderColor: 'hsl(var(--primary) / 0.7)',
+    boxShadow: '0 14px 36px -8px rgb(0 0 0 / 0.4)',
+  },
+  dragGhostHint: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    marginInlineStart: '4px',
+    paddingInline: '6px',
+    paddingBlock: '2px',
+    borderRadius: 'var(--radius-sm)',
+    backgroundColor: 'hsl(var(--primary) / 0.14)',
+    color: 'hsl(var(--primary))',
+    fontSize: '0.72rem',
+    fontWeight: 500,
+    whiteSpace: 'nowrap',
+  },
+  dragGhostHintIcon: {
+    width: '11px',
+    height: '11px',
+    flexShrink: 0,
   },
   // A split pair reads as one tab holding two: `@lody/ui`'s tab-strip tray
   // with the focused member as its one raised key. The minimum includes two
@@ -612,7 +557,11 @@ const styles = stylex.create({
   },
 });
 
-function SidePanelTabIcon({ tab }: { tab: SessionSidePanelTabItem }) {
+export function SidePanelTabIcon({
+  tab,
+}: {
+  tab: Pick<SessionSidePanelTabItem, 'kind' | 'filePath' | 'pending'>;
+}) {
   if (tab.pending) {
     return <Spinner className={stylex.props(styles.busySpinner).className} />;
   }
@@ -632,14 +581,13 @@ function SidePanelTabIcon({ tab }: { tab: SessionSidePanelTabItem }) {
     case 'session':
       return <MessageSquare {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'file':
+    case 'attachment':
       return tab.filePath ? (
         <FileIcon filePath={tab.filePath} {...stylex.props(styles.tabGlyph)} />
       ) : (
         <Files {...stylex.props(styles.tabGlyphDimmed)} />
       );
   }
-
-  return null;
 }
 
 const TAB_LAYOUT_TRANSITION = {
@@ -647,11 +595,47 @@ const TAB_LAYOUT_TRANSITION = {
   default: { duration: 0.18, ease: [0.4, 0, 0.2, 1] },
 } as const;
 
-const isSameDropIntent = (a: SidePanelTabDropIntent, b: SidePanelTabDropIntent): boolean => {
-  if (a === null || b === null) return a === b;
-  if (a.kind === 'unsplit') return b.kind === 'unsplit' && a.tabId === b.tabId;
-  if (b.kind === 'unsplit') return false;
-  return a.split[0] === b.split[0] && a.split[1] === b.split[1];
+class SidePanelPointerSensor extends PointerSensor {
+  static override activators = [
+    {
+      eventName: 'onPointerDown' as const,
+      handler: (
+        { nativeEvent: event }: ReactPointerEvent,
+        { onActivation }: PointerSensorOptions
+      ) => {
+        if (!event.isPrimary || event.button !== 0) return false;
+        if (event.target instanceof Element && event.target.closest('button')) return false;
+        onActivation?.({ event });
+        return true;
+      },
+    },
+  ];
+}
+
+function dndPointerScreenPoint(event: {
+  activatorEvent: Event | null;
+  delta: { x: number; y: number };
+}): { screenX: number; screenY: number } | undefined {
+  const source = event.activatorEvent;
+  if (!source || !('screenX' in source) || !('screenY' in source)) return undefined;
+  const { screenX, screenY } = source as { screenX: unknown; screenY: unknown };
+  if (typeof screenX !== 'number' || typeof screenY !== 'number') return undefined;
+  return { screenX: screenX + event.delta.x, screenY: screenY + event.delta.y };
+}
+
+type ActiveDragState = {
+  tabId: string;
+  tab: SessionSidePanelTabItem;
+  detachArmed: boolean;
+  intent: SidePanelTabDropIntent;
+  indicatorRect: { left: number; top: number; height: number } | null;
+};
+
+type CachedDragGeometry = {
+  barRect: { top: number; bottom: number; height: number };
+  groupRect: { left: number; right: number } | null;
+  slots: SidePanelTabSlotSpan[];
+  scrollLeft: number;
 };
 
 type SidePanelTabProps = {
@@ -661,13 +645,20 @@ type SidePanelTabProps = {
   groupRole: 'focused' | 'background' | 'idle' | null;
   draggable: boolean;
   dragging: boolean;
+  detaching: boolean;
   dropTarget: boolean;
   closeTabLabel: (tabLabel: string) => string;
-  registerElement: (element: HTMLDivElement | null) => void;
+  openInNewWindowLabel: string;
+  closeOtherTabsLabel: string;
+  duplicatePanelLabel?: string;
+  canDetach: boolean;
+  canCloseOthers: boolean;
+  registerElement: (tabId: string, element: HTMLDivElement | null, active: boolean) => void;
   onSelect: (tabId: string) => void;
   onClose: (tabId: string) => void;
-  onDragMove: (pointerX: number) => void;
-  onDragEnd: (pointerX: number) => void;
+  onDetach?: () => void;
+  onDuplicate?: () => void;
+  onCloseOthers?: () => void;
 };
 
 function SidePanelTab({
@@ -676,20 +667,33 @@ function SidePanelTab({
   groupRole,
   draggable,
   dragging,
+  detaching,
   dropTarget,
   closeTabLabel,
+  openInNewWindowLabel,
+  closeOtherTabsLabel,
+  duplicatePanelLabel,
+  canDetach,
+  canCloseOthers,
   registerElement,
   onSelect,
   onClose,
-  onDragMove,
-  onDragEnd,
+  onDetach,
+  onDuplicate,
+  onCloseOthers,
 }: SidePanelTabProps) {
-  const dragControls = useDragControls();
-  // A drag ends with a click on the same element; swallow that one.
-  const suppressClickRef = useRef(false);
-  // A tab busy with its own lifecycle work (e.g. a side chat being closed) is
-  // non-interactive until that work settles.
   const busy = tab.pending || tab.disabled;
+  const { listeners, setNodeRef } = useDraggable({
+    id: tab.id,
+    disabled: !draggable || busy,
+  });
+  const setTabRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      setNodeRef(element);
+      registerElement(tab.id, element, active);
+    },
+    [active, registerElement, setNodeRef, tab.id]
+  );
   const saveStateLabel = tab.saving
     ? 'saving'
     : tab.conflict
@@ -708,9 +712,13 @@ function SidePanelTab({
             ? tabPillStyles.active
             : tabPillStyles.inactive;
 
-  return (
+  const hasContextMenu = Boolean(
+    !busy && (canDetach || duplicatePanelLabel || tab.closeable || canCloseOthers)
+  );
+
+  const tabNode = (
     <motion.div
-      ref={registerElement}
+      ref={setTabRef}
       layout="position"
       layoutId={tab.id}
       role="tab"
@@ -718,27 +726,7 @@ function SidePanelTab({
       aria-selected={active}
       aria-label={tab.label}
       title={tab.label}
-      drag={draggable ? 'x' : false}
-      dragControls={dragControls}
-      dragListener={false}
-      dragSnapToOrigin
-      dragMomentum={false}
-      whileDrag={{ scale: 1.04, zIndex: 2 }}
-      onPointerDown={(event: ReactPointerEvent<HTMLDivElement>) => {
-        if (!draggable || busy || event.button !== 0) return;
-        if (event.target instanceof Element && event.target.closest('button')) return;
-        dragControls.start(event);
-      }}
-      onDrag={(event) => {
-        if ('clientX' in event) onDragMove(event.clientX);
-      }}
-      onDragEnd={(event) => {
-        suppressClickRef.current = true;
-        requestAnimationFrame(() => {
-          suppressClickRef.current = false;
-        });
-        if ('clientX' in event) onDragEnd(event.clientX);
-      }}
+      {...listeners}
       className={cn(
         stylex.props(
           stylex.defaultMarker(),
@@ -749,13 +737,13 @@ function SidePanelTab({
           groupRole !== null && styles.groupMember,
           draggable && styles.tabDraggable,
           dragging && styles.tabDragging,
+          detaching && styles.tabDetaching,
           dropTarget && styles.tabDropTarget,
           busy && styles.tabBusy
         ).className,
         WINDOW_DRAG_EXEMPT_CLASS
       )}
       onClick={() => {
-        if (suppressClickRef.current) return;
         if (!busy) onSelect(tab.id);
       }}
       onKeyDown={(event) => {
@@ -795,6 +783,9 @@ function SidePanelTab({
           disabled={busy}
           {...stylex.props(styles.closeButton, active ? styles.closeVisible : styles.closeInactive)}
           aria-label={closeTabLabel(tab.label)}
+          onPointerDown={(event) => {
+            event.stopPropagation();
+          }}
           onClick={(event) => {
             event.stopPropagation();
             if (!busy) onClose(tab.id);
@@ -804,6 +795,39 @@ function SidePanelTab({
         </button>
       ) : null}
     </motion.div>
+  );
+
+  if (!hasContextMenu) {
+    return tabNode;
+  }
+
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger render={tabNode} />
+      <ContextMenu.Content minWidth={180}>
+        {canDetach && onDetach ? (
+          <ContextMenu.Item icon={<ExternalLink size={14} />} onClick={onDetach}>
+            {openInNewWindowLabel}
+          </ContextMenu.Item>
+        ) : null}
+        {duplicatePanelLabel && onDuplicate ? (
+          <ContextMenu.Item icon={<Plus size={14} />} onClick={onDuplicate}>
+            {duplicatePanelLabel}
+          </ContextMenu.Item>
+        ) : null}
+        {(canDetach || duplicatePanelLabel) && (tab.closeable || canCloseOthers) ? (
+          <ContextMenu.Separator />
+        ) : null}
+        {tab.closeable ? (
+          <ContextMenu.Item icon={<X size={14} />} onClick={() => onClose(tab.id)}>
+            {closeTabLabel(tab.label)}
+          </ContextMenu.Item>
+        ) : null}
+        {canCloseOthers && onCloseOthers ? (
+          <ContextMenu.Item onClick={onCloseOthers}>{closeOtherTabsLabel}</ContextMenu.Item>
+        ) : null}
+      </ContextMenu.Content>
+    </ContextMenu.Root>
   );
 }
 
@@ -848,9 +872,16 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   onPanelOpen = () => undefined,
   addPanelLabel = 'Add panel',
   closeTabLabel,
+  onTabReorder,
+  onTabDetach,
+  onCloseOtherTabs,
   split = null,
   onTabsSplit,
   onTabUnsplit,
+  detachHintLabel = 'Release to open in new window',
+  openInNewWindowLabel = 'Open in new window',
+  closeOtherTabsLabel = 'Close other tabs',
+  duplicatePanelLabel,
   moreSlot,
   endSlot,
   className,
@@ -858,78 +889,314 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
 }: SessionSidePanelTabBarProps) {
   const windowDragStyle = useWindowDragRegionStyle();
   const layoutGroupId = useId();
-  const activeTabRef = useRef<HTMLDivElement | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
   const tabElementsRef = useRef(new Map<string, HTMLDivElement>());
+  const lastScrolledActiveTabIdRef = useRef<string | null>(null);
   const groupRef = useRef<HTMLDivElement>(null);
   const viewportRef = useHorizontalWheelScroll();
-  const [drag, setDrag] = useState<{
-    tabId: string;
-    intent: SidePanelTabDropIntent;
-  } | null>(null);
+  const scrollViewportElementRef = useRef<HTMLDivElement | null>(null);
+  const setScrollViewportRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      scrollViewportElementRef.current = element;
+      viewportRef(element);
+    },
+    [viewportRef]
+  );
+  const pressStartTimeRef = useRef(0);
+  const dragPointerRef = useRef({ x: 0, y: 0 });
+  const dragGhostRef = useRef<HTMLDivElement | null>(null);
+  const dragGeometryRef = useRef<CachedDragGeometry | null>(null);
+  const [drag, setDrag] = useState<ActiveDragState | null>(null);
+
+  if (activeTabId === null) {
+    lastScrolledActiveTabIdRef.current = null;
+  }
 
   const effectiveSplit = getEffectiveSidePanelTabSplit(
     split,
     tabs.map((tab) => tab.id)
   );
-  const splittableTabCount = tabs.filter((tab) => isSplittableSidePanelTabKind(tab.kind)).length;
+  const splittableTabCount = tabs.filter((tab) => isSplittableSidePanelKind(tab.kind)).length;
   const splitEnabled = Boolean(onTabsSplit && onTabUnsplit) && splittableTabCount >= 2;
-  const dropIntent = drag?.intent ?? null;
-  const dropTargetId =
-    drag && dropIntent?.kind === 'split' && !effectiveSplit?.includes(drag.tabId)
-      ? dropIntent.split.find((id) => id !== drag.tabId)
-      : undefined;
+  const reorderEnabled = Boolean(onTabReorder) && tabs.length > 1;
+  const detachEnabled = Boolean(onTabDetach);
+  const canDragAnyTab = reorderEnabled || detachEnabled;
 
-  useEffect(() => {
-    activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activeTabId]);
+  // Map visual slots in display order (each split group counts as one visual slot).
+  const visualSlots = useMemo(
+    () => groupSidePanelVisualSlots(tabs, (tab) => tab.id, effectiveSplit),
+    [effectiveSplit, tabs]
+  );
 
-  const resolveIntent = (tabId: string, pointerX: number): SidePanelTabDropIntent => {
-    const targets: { id: string; left: number; right: number }[] = [];
-    for (const tab of tabs) {
-      if (!isSplittableSidePanelTabKind(tab.kind) || effectiveSplit?.includes(tab.id)) continue;
-      const rect = tabElementsRef.current.get(tab.id)?.getBoundingClientRect();
-      if (rect) targets.push({ id: tab.id, left: rect.left, right: rect.right });
+  const registerElement = useCallback(
+    (tabId: string, element: HTMLDivElement | null, active: boolean) => {
+      if (element) tabElementsRef.current.set(tabId, element);
+      else tabElementsRef.current.delete(tabId);
+      if (active && element && lastScrolledActiveTabIdRef.current !== tabId) {
+        lastScrolledActiveTabIdRef.current = tabId;
+        element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    },
+    []
+  );
+
+  const measureSlots = (): SidePanelTabSlotSpan[] => {
+    const spans: SidePanelTabSlotSpan[] = [];
+    for (const slot of visualSlots) {
+      if (slot.kind === 'split') {
+        const rect = groupRef.current?.getBoundingClientRect();
+        if (rect) {
+          spans.push({
+            slotKind: 'split-group',
+            id: slot.split[0],
+            split: slot.split,
+            left: rect.left,
+            right: rect.right,
+          });
+        }
+      } else {
+        const rect = tabElementsRef.current.get(slot.item.id)?.getBoundingClientRect();
+        if (rect) {
+          spans.push({
+            slotKind: 'single',
+            id: slot.item.id,
+            kind: slot.item.kind,
+            left: rect.left,
+            right: rect.right,
+          });
+        }
+      }
     }
-    const groupRect = groupRef.current?.getBoundingClientRect() ?? null;
-    return resolveSidePanelTabDropIntent({
-      draggedTabId: tabId,
+    return spans;
+  };
+
+  const captureDragGeometry = (): CachedDragGeometry => {
+    const rawBar = barRef.current?.getBoundingClientRect();
+    const rawGroup = groupRef.current?.getBoundingClientRect();
+    return {
+      barRect: rawBar
+        ? { top: rawBar.top, bottom: rawBar.bottom, height: rawBar.height }
+        : { top: 0, bottom: 40, height: 40 },
+      groupRect: rawGroup ? { left: rawGroup.left, right: rawGroup.right } : null,
+      slots: measureSlots(),
+      scrollLeft: scrollViewportElementRef.current?.scrollLeft ?? 0,
+    };
+  };
+
+  const computeDropIndicator = (
+    intent: SidePanelTabDropIntent,
+    geometry: CachedDragGeometry
+  ): { left: number; top: number; height: number } | null => {
+    if (
+      !intent ||
+      (intent.kind !== 'reorder' && (intent.kind !== 'unsplit' || intent.targetSlotIndex === undefined))
+    ) {
+      return null;
+    }
+    const { slots, barRect } = geometry;
+    if (slots.length === 0) return null;
+    const targetIndex = intent.targetSlotIndex!;
+    let x: number;
+    if (targetIndex <= 0) {
+      x = slots[0]!.left - 3;
+    } else if (targetIndex >= slots.length) {
+      x = slots[slots.length - 1]!.right + 2;
+    } else {
+      x = (slots[targetIndex - 1]!.right + slots[targetIndex]!.left) / 2;
+    }
+    return {
+      left: Math.round(x),
+      top: Math.round(barRect.top + 8),
+      height: Math.max(16, Math.round(barRect.height - 16)),
+    };
+  };
+
+  const resolveIntentAt = (
+    tab: SessionSidePanelTabItem,
+    pointerX: number,
+    pointerY: number,
+    detachArmed: boolean,
+    geometry: CachedDragGeometry
+  ): {
+    intent: SidePanelTabDropIntent;
+    indicatorRect: { left: number; top: number; height: number } | null;
+  } => {
+    const intent = resolveSidePanelDropIntent({
+      draggedTabId: tab.id,
+      draggedKind: tab.kind,
       pointerX,
+      pointerY,
+      barRect: { top: geometry.barRect.top, bottom: geometry.barRect.bottom },
+      viewport: {
+        width: typeof window !== 'undefined' ? window.innerWidth : 100_000,
+        height: typeof window !== 'undefined' ? window.innerHeight : 100_000,
+      },
+      detachable: detachEnabled && isDetachableSidePanelKind(tab.kind),
+      detachArmed,
+      splitEnabled,
+      reorderEnabled,
       split: effectiveSplit,
-      targets,
-      group: groupRect ? { left: groupRect.left, right: groupRect.right } : null,
+      slots: geometry.slots,
+      group: geometry.groupRect,
+    });
+    return {
+      intent,
+      indicatorRect: computeDropIndicator(intent, geometry),
+    };
+  };
+
+  const getActiveDragGeometry = (): CachedDragGeometry => {
+    const currentScrollLeft = scrollViewportElementRef.current?.scrollLeft ?? 0;
+    const cached = dragGeometryRef.current;
+    if (cached && cached.scrollLeft === currentScrollLeft) return cached;
+    const fresh = captureDragGeometry();
+    dragGeometryRef.current = fresh;
+    return fresh;
+  };
+
+  const sensors = useSensors(
+    useSensor(SidePanelPointerSensor, {
+      activationConstraint: { distance: DRAG_ACTIVATION_DISTANCE_PX },
+      onActivation: () => {
+        pressStartTimeRef.current = performance.now();
+      },
+    })
+  );
+
+  const handleDragStart = (event: DragStartEvent) => {
+    const tabId = String(event.active.id);
+    const tab = tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return;
+    const point = dndPointerPoint({ activatorEvent: event.activatorEvent, delta: { x: 0, y: 0 } });
+    const clientX = point?.x ?? 0;
+    const clientY = point?.y ?? 0;
+    dragPointerRef.current = { x: clientX, y: clientY };
+    const geometry = captureDragGeometry();
+    dragGeometryRef.current = geometry;
+    const detachArmed =
+      detachEnabled &&
+      isDetachableSidePanelKind(tab.kind) &&
+      performance.now() - pressStartTimeRef.current >= LONG_PRESS_DETACH_MS;
+    const { intent, indicatorRect } = resolveIntentAt(tab, clientX, clientY, detachArmed, geometry);
+    setDrag({
+      tabId: tab.id,
+      tab,
+      detachArmed,
+      intent,
+      indicatorRect,
     });
   };
 
+  const handleDragMove = (event: DragMoveEvent) => {
+    const tabId = String(event.active.id);
+    const tab = drag?.tabId === tabId ? drag.tab : tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return;
+    const point = dndPointerPoint(event);
+    if (!point) return;
+    dragPointerRef.current = point;
+    if (dragGhostRef.current) {
+      dragGhostRef.current.style.transform = `translate3d(${Math.round(point.x + 12)}px, ${Math.round(point.y - 16)}px, 0)`;
+    }
+    const detachArmed = drag?.tabId === tabId ? drag.detachArmed : false;
+    const geometry = getActiveDragGeometry();
+    const { intent, indicatorRect } = resolveIntentAt(tab, point.x, point.y, detachArmed, geometry);
+    setDrag((prev) => {
+      if (
+        prev &&
+        prev.tabId === tab.id &&
+        prev.detachArmed === detachArmed &&
+        isSameDropIntent(prev.intent, intent)
+      ) {
+        return prev;
+      }
+      return {
+        tabId: tab.id,
+        tab,
+        detachArmed,
+        intent,
+        indicatorRect,
+      };
+    });
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const tabId = String(event.active.id);
+    const tab = drag?.tabId === tabId ? drag.tab : tabs.find((candidate) => candidate.id === tabId);
+    const detachArmed = drag?.tabId === tabId ? drag.detachArmed : false;
+    const geometry = getActiveDragGeometry();
+    dragGeometryRef.current = null;
+    setDrag(null);
+    if (!tab) return;
+    const point = dndPointerPoint(event);
+    if (!point) return;
+    const { intent } = resolveIntentAt(tab, point.x, point.y, detachArmed, geometry);
+    if (!intent) return;
+    switch (intent.kind) {
+      case 'detach':
+        onTabDetach?.(intent.tabId, dndPointerScreenPoint(event));
+        break;
+      case 'split':
+        onTabsSplit?.(intent.split, tab.id);
+        break;
+      case 'unsplit':
+        onTabUnsplit?.(intent.tabId, intent.targetSlotIndex);
+        break;
+      case 'reorder':
+        onTabReorder?.(intent.tabId, intent.targetSlotIndex);
+        break;
+    }
+  };
+
+  const handleDragCancel = () => {
+    dragGeometryRef.current = null;
+    setDrag(null);
+  };
+
+  const dropIntent = drag?.intent ?? null;
+  const dropTargetId =
+    drag &&
+    dropIntent?.kind === 'split' &&
+    (!effectiveSplit ||
+      (effectiveSplit[0] !== drag.tabId && effectiveSplit[1] !== drag.tabId))
+      ? dropIntent.split.find((id) => id !== drag.tabId)
+      : undefined;
+
   const getTabProps = (tab: SessionSidePanelTabItem): Omit<SidePanelTabProps, 'groupRole'> => {
     const active = tab.id === activeTabId;
+    const isDraggable =
+      !tab.pending &&
+      !tab.disabled &&
+      (canDragAnyTab || (splitEnabled && isSplittableSidePanelKind(tab.kind)));
+    const isThisDragging = drag?.tabId === tab.id;
+    const isThisDetaching = isThisDragging && dropIntent?.kind === 'detach';
+    const optionForKind = availablePanels.find((panel) => panel.kind === tab.kind);
+    const canDuplicate =
+      isMultiInstanceSidePanelKind(tab.kind) && Boolean(optionForKind && onPanelOpen);
     return {
       tab,
       active,
-      draggable: splitEnabled && isSplittableSidePanelTabKind(tab.kind) && !tab.pending,
-      dragging: drag?.tabId === tab.id,
+      draggable: isDraggable,
+      dragging: isThisDragging,
+      detaching: isThisDetaching,
       dropTarget: dropTargetId === tab.id,
       closeTabLabel,
-      registerElement: (element) => {
-        if (element) tabElementsRef.current.set(tab.id, element);
-        else tabElementsRef.current.delete(tab.id);
-        if (active) activeTabRef.current = element;
-      },
+      openInNewWindowLabel,
+      closeOtherTabsLabel,
+      duplicatePanelLabel:
+        canDuplicate && optionForKind
+          ? duplicatePanelLabel
+            ? duplicatePanelLabel(optionForKind.label)
+            : `New ${optionForKind.label}`
+          : undefined,
+      canDetach: detachEnabled && isDetachableSidePanelKind(tab.kind),
+      canCloseOthers: Boolean(onCloseOtherTabs) && tabs.length > 1,
+      registerElement,
       onSelect: onTabSelect,
       onClose: onTabClose,
-      onDragMove: (pointerX) => {
-        const intent = resolveIntent(tab.id, pointerX);
-        setDrag((current) =>
-          current?.tabId === tab.id && isSameDropIntent(current.intent, intent)
-            ? current
-            : { tabId: tab.id, intent }
-        );
-      },
-      onDragEnd: (pointerX) => {
-        const intent = resolveIntent(tab.id, pointerX);
-        setDrag(null);
-        if (intent?.kind === 'split') onTabsSplit?.(intent.split, tab.id);
-        else if (intent?.kind === 'unsplit') onTabUnsplit?.(intent.tabId);
-      },
+      onDetach: onTabDetach ? () => onTabDetach(tab.id) : undefined,
+      onDuplicate:
+        canDuplicate && optionForKind ? () => onPanelOpen(optionForKind.id) : undefined,
+      onCloseOthers: onCloseOtherTabs ? () => onCloseOtherTabs(tab.id) : undefined,
     };
   };
 
@@ -937,13 +1204,14 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
 
   return (
     <div
+      ref={barRef}
       className={cn(containerStyleProps.className, className)}
       style={containerStyleProps.style}
     >
       <ScrollArea
         axis="horizontal"
         compact
-        viewportRef={viewportRef}
+        viewportRef={setScrollViewportRef}
         contentStyle={{ minWidth: 0, width: '100%' }}
         className={stylex.props(styles.viewport).className}
         // The strip sits in the window drag region; Electron hands pointer
@@ -951,36 +1219,35 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
         // hover or a press and could not be dragged.
         scrollbarClassName={WINDOW_DRAG_EXEMPT_CLASS}
       >
-        <MotionConfig reducedMotion="user" transition={TAB_LAYOUT_TRANSITION}>
-          <LayoutGroup id={layoutGroupId}>
-            <div role="tablist" {...stylex.props(styles.tabList)}>
-              {tabs.map((tab) => {
-                if (effectiveSplit?.includes(tab.id)) {
-                  // The group renders where its first member sits in strip order.
-                  if (
-                    tab.id !== tabs.find((candidate) => effectiveSplit.includes(candidate.id))?.id
-                  )
-                    return null;
-                  const groupActive = effectiveSplit.includes(activeTabId ?? '');
-                  return (
-                    <motion.div
-                      key="split-group"
-                      ref={groupRef}
-                      role="group"
-                      layout="position"
-                      initial={{ opacity: 0.6, scale: 0.96 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      data-side-panel-tab-split=""
-                      {...stylex.props(
-                        styles.group,
-                        groupActive ? styles.groupActive : styles.groupInactive,
-                        dropIntent?.kind === 'unsplit' && styles.groupDetaching
-                      )}
-                    >
-                      {effectiveSplit.map((memberId) => {
-                        const member = tabs.find((candidate) => candidate.id === memberId);
-                        if (!member) return null;
-                        return (
+        <DndContext
+          sensors={sensors}
+          onDragStart={handleDragStart}
+          onDragMove={handleDragMove}
+          onDragEnd={handleDragEnd}
+          onDragCancel={handleDragCancel}
+        >
+          <MotionConfig reducedMotion="user" transition={TAB_LAYOUT_TRANSITION}>
+            <LayoutGroup id={layoutGroupId}>
+              <div role="tablist" {...stylex.props(styles.tabList)}>
+                {visualSlots.map((slot) => {
+                  if (slot.kind === 'split') {
+                    const groupActive = slot.items.some((member) => member.id === activeTabId);
+                    return (
+                      <motion.div
+                        key="split-group"
+                        ref={groupRef}
+                        role="group"
+                        layout="position"
+                        initial={{ opacity: 0.6, scale: 0.96 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        data-side-panel-tab-split=""
+                        {...stylex.props(
+                          styles.group,
+                          groupActive ? styles.groupActive : styles.groupInactive,
+                          dropIntent?.kind === 'unsplit' && styles.groupDetaching
+                        )}
+                      >
+                        {slot.items.map((member) => (
                           <SidePanelTab
                             key={member.id}
                             {...getTabProps(member)}
@@ -992,16 +1259,22 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                                   : 'background'
                             }
                           />
-                        );
-                      })}
-                    </motion.div>
+                        ))}
+                      </motion.div>
+                    );
+                  }
+                  return (
+                    <SidePanelTab
+                      key={slot.item.id}
+                      {...getTabProps(slot.item)}
+                      groupRole={null}
+                    />
                   );
-                }
-                return <SidePanelTab key={tab.id} {...getTabProps(tab)} groupRole={null} />;
-              })}
-            </div>
-          </LayoutGroup>
-        </MotionConfig>
+                })}
+              </div>
+            </LayoutGroup>
+          </MotionConfig>
+        </DndContext>
       </ScrollArea>
       {moreSlot ? (
         <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
@@ -1016,19 +1289,10 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
               disabled={availablePanels.length === 0}
               aria-label={addPanelLabel}
               className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
-            >
-              <Plus {...stylex.props(styles.addGlyph)} />
-            </button>
+            />
           }
         >
-          <button
-            type="button"
-            disabled={availablePanels.length === 0}
-            aria-label={addPanelLabel}
-            className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
-          >
-            <Plus {...stylex.props(styles.addGlyph)} />
-          </button>
+          <Plus {...stylex.props(styles.addGlyph)} />
         </Menu.Trigger>
         <Menu.Content align="end" xstyle={styles.addMenu}>
           {availablePanels.map((panel) => (
@@ -1048,6 +1312,47 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
           {endSlot}
         </div>
       ) : null}
+      {drag && drag.indicatorRect && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              data-side-panel-drop-indicator=""
+              {...stylex.props(styles.dropIndicator)}
+              style={{
+                left: drag.indicatorRect.left,
+                top: drag.indicatorRect.top,
+                height: drag.indicatorRect.height,
+              }}
+            />,
+            document.body
+          )
+        : null}
+      {drag && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              ref={dragGhostRef}
+              data-side-panel-drag-ghost=""
+              {...stylex.props(
+                styles.dragGhost,
+                dropIntent?.kind === 'detach' && styles.dragGhostDetaching
+              )}
+              style={{
+                transform: `translate3d(${Math.round(dragPointerRef.current.x + 12)}px, ${Math.round(dragPointerRef.current.y - 16)}px, 0)`,
+              }}
+            >
+              <span {...stylex.props(styles.iconSlot)}>
+                <SidePanelTabIcon tab={drag.tab} />
+              </span>
+              <span {...stylex.props(styles.tabLabel)}>{drag.tab.label}</span>
+              {dropIntent?.kind === 'detach' ? (
+                <span {...stylex.props(styles.dragGhostHint)}>
+                  <ExternalLink {...stylex.props(styles.dragGhostHintIcon)} />
+                  {detachHintLabel}
+                </span>
+              ) : null}
+            </div>,
+            document.body
+          )
+        : null}
     </div>
   );
 });

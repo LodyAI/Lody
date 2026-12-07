@@ -1,4 +1,5 @@
 import { allowTodayCompanion } from './today-windows'
+import { allowDetachedPanelWindow } from './detached-panel-windows'
 import { installRendererUnloadConfirmation } from './renderer-unload'
 import { isAppResourceLink } from '@lody/shared/session-link'
 import { getWindowTargetPath, presentWindowTarget } from './window-target'
@@ -25,9 +26,8 @@ import {
 } from './window-persistence'
 import {
   applyResolvedWindowTheme,
-  getInitialMainWindowThemeSource,
-  getMainWindowBackgroundColor,
-  getMainWindowTitleBarOverlay
+  getBaseWindowChromeOptions,
+  getInitialMainWindowThemeSource
 } from './window-theme'
 import { readStartupThemeSource } from './theme-settings'
 import { formatUnknownError, normalizeExternalHttpUrl } from './utils'
@@ -412,23 +412,8 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
           ...getMainWindowConstructorOptions(),
           ...(options.auxiliary ? { width: 1000, height: 760 } : {})
         }),
-    show: false,
-    backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
-    autoHideMenuBar: true,
+    ...getBaseWindowChromeOptions(resolvedTheme, process.platform),
     ...(process.platform === 'linux' ? { icon: productWindowIcon } : {}),
-    // Keep equal 16px window insets and the first light's 23px centre on the
-    // sidebar navigation icons' 23px centreline (15px start + 8px half-width).
-    ...(process.platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
-      : {}),
-    // Windows: hide the native title bar and retain OS-drawn caption buttons
-    // over a transparent background, with glyphs tinted to match the theme.
-    ...(process.platform === 'win32'
-      ? {
-          titleBarStyle: 'hidden',
-          titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme)
-        }
-      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       backgroundThrottling: runtimePolicy.backgroundThrottling,
@@ -500,19 +485,10 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   })
 
   window.webContents.setWindowOpenHandler((details) => {
-    const today = allowTodayCompanion(window, details, {
-      show: false,
-      backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
-      autoHideMenuBar: true,
-      ...(process.platform === 'darwin'
-        ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
-        : {}),
-      ...(process.platform === 'win32'
-        ? { titleBarStyle: 'hidden', titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme) }
-        : {}),
-      webPreferences: { sandbox: false, nodeIntegration: false, contextIsolation: true }
-    })
+    const today = allowTodayCompanion(window, details)
     if (today) return today
+    const detachedPanel = allowDetachedPanelWindow(window, details)
+    if (detachedPanel) return detachedPanel
     if (isAppResourceLink(details.url)) {
       window.webContents.send('app.deepLink', details.url)
       return { action: 'deny' }

@@ -5,7 +5,7 @@ import type {
   E2eeContentRoom,
   E2eeMemberKeyDelivery,
 } from '@lody/platform';
-import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content';
+import { encryptedContentRoom } from '@lody/shared/workspace-streams-content';
 import {
   Bytes,
   decodeRecord,
@@ -209,20 +209,23 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
    */
   const keyPending = Effect.fnUntraced(function* (
     session: Session,
-    model: 'loro' | 'flock',
+    model: 'loro' | 'flock' | 'roost',
     input: { readonly sealed: Uint8Array; readonly context?: { readonly kind?: string } },
     original: ContentError
   ) {
     const snapshot = input.context?.kind === 'snapshot';
+    if (model === 'roost' && snapshot) return yield* original;
     const metadata = inspectContentFrame(
       input.sealed,
       model === 'loro'
         ? snapshot
           ? 'doc-snapshot'
           : 'doc-update'
-        : snapshot
-          ? 'flock-snapshot'
-          : 'flock-update'
+        : model === 'roost'
+          ? 'roost-update'
+          : snapshot
+            ? 'flock-snapshot'
+            : 'flock-update'
     );
     if (Result.isFailure(metadata)) return yield* original;
     return (yield* session.keyPending(metadata.success.epoch, original.code === 'unauthorized'))
@@ -346,7 +349,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
   });
   const room = (input: E2eeContentRoom) =>
     Effect.try({
-      try: () => encryptedWorkspaceRoom(workspaceId, input),
+      try: () => encryptedContentRoom(workspaceId, input),
       catch: () => fail('invalid-input'),
     });
   const isConflict = (error: unknown) =>
@@ -541,12 +544,12 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
    * same identity; a personal pairing identity never reads as a member join. */
   const joinRuntime = host.capabilities.memberJoin
     ? ({
-        prepareMemberJoin: (supplied) =>
+        prepareMemberJoin: (supplied, options) =>
           run(
             Effect.gen(function* () {
               yield* guard(supplied.workspaceId);
               if (supplied.genesisHash !== genesisHash) return yield* fail('scope-mismatch');
-              const { request } = yield* host.prepareMember(supplied);
+              const { request } = yield* host.prepareMember(supplied, options);
               yield* guard(supplied.workspaceId);
               return request;
             })
@@ -1275,6 +1278,20 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           'governance'
         )
       ),
+    revokeDeviceAndRotate: (id, key) =>
+      run(
+        withSession(id, (session) =>
+          Effect.gen(function* () {
+            if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
+            yield* session.revokeDeviceAndRotate(key);
+            return undefined;
+          })
+        )
+      ).then(() => {
+        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
+          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
+        );
+      }),
     removeMember: (id, membership) =>
       run(
         withSession(id, (session) =>
@@ -1318,6 +1335,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     // schedule saved from any host carries its setter's signature.
     signScheduleDeclaration: (id, document, manualRunKey) =>
       run(withSession(id, (session) => session.signScheduleDeclaration(document, manualRunKey))),
+    signForkClaimResolution: (id, input) =>
+      run(withSession(id, (session) => session.signForkClaimResolution(input))),
+    signPermissionResponse: (id, input) =>
+      run(withSession(id, (session) => session.signPermissionResponse(input))),
     /** Owner only, as on desktop: hands ownership to an existing non-guest member and
      * this owner becomes an admin. Core authorizes the signed record again. */
     transferOwnership: (id, membership) =>

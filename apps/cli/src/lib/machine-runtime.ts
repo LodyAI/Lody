@@ -19,6 +19,7 @@ import {
 } from '@/lib/message-handler';
 import { MessageProcessor } from '@/lib/message-processor';
 import { SessionGCManager, loadGCConfig } from '@/lib/session-gc-manager';
+import { SessionChildProcessActivityTracker } from '@/lib/session-child-process-activity';
 import { SessionManager } from '@/session/session-manager';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { Logger } from '@/utils/logger';
@@ -129,10 +130,6 @@ export class MachineRuntime {
         request.params,
         requester.executionUserId
       );
-    }
-    if (request.method === 'session/history-write') {
-      if (!context?.authority || !context.requester) throw new Error('e2ee_feature_requester');
-      return this.requireHandler().handleLocalMachineRpc(request, context.signal, context);
     }
     const target = e2eeFeatureTarget(request).kind;
     if (target === 'session' || target === 'project') {
@@ -537,16 +534,28 @@ export class MachineRuntime {
 
     const handler = this.handler;
     const gcConfig = loadGCConfig();
+    const childProcessActivity = new SessionChildProcessActivityTracker({
+      readAccounting: async (sessionId) => {
+        const session = this.sessionManager?.getSession(sessionId);
+        if (!session || session.hasLiveAgentProcess?.() === false) return null;
+        return (await session.readResourceAccounting?.()) ?? null;
+      },
+      logger: this.options.logger,
+    });
 
     this.gcManager = new SessionGCManager(gcConfig, {
       ...handler.getGCSessionSources(),
       getNativeWork: (sessionId) => handler.getNativeWork(sessionId),
+      probeActiveChildProcesses: (targets) => childProcessActivity.probeSessions(targets),
       hasActiveTurn: (sessionId) => handler.hasActiveTurn(sessionId),
       hasActiveGoal: async (sessionId) => await handler.hasActiveGoal(sessionId),
       hasPendingUpdates: (sessionId) => handler.hasPendingUpdates(sessionId),
       hasPendingUserWork: async (sessionId) => await handler.hasPendingUserWork(sessionId),
       isArchiveInFlight: (sessionId) => handler.isArchiveInFlight(sessionId),
-      cleanSession: (sessionId) => handler.cleanSessionForGC(sessionId),
+      cleanSession: async (sessionId) => {
+        await handler.cleanSessionForGC(sessionId);
+        childProcessActivity.forgetSession(sessionId);
+      },
       memoryPressure: this.options.memoryPressure,
       readWasmMemory: readLoroWasmMemoryStats,
       requestWasmRecovery: (trigger) => loroWasmMemoryRecovery.recover(trigger),

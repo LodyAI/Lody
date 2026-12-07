@@ -89,11 +89,15 @@ const REWRITTEN_SPAN_KINDS = [
 ] satisfies MessageTextSpanKind[];
 
 /** Kinds whose composer text is already what the agent should read. */
-const VERBATIM_SPAN_KINDS: ReadonlySet<string> = new Set(
-  MESSAGE_TEXT_SPAN_KINDS.filter(
-    (kind) => !(REWRITTEN_SPAN_KINDS as readonly MessageTextSpanKind[]).includes(kind)
-  )
-);
+let verbatimSpanKinds: ReadonlySet<string> | undefined;
+const getVerbatimSpanKinds = (): ReadonlySet<string> => {
+  verbatimSpanKinds ??= new Set(
+    MESSAGE_TEXT_SPAN_KINDS.filter(
+      (kind) => !(REWRITTEN_SPAN_KINDS as readonly MessageTextSpanKind[]).includes(kind)
+    )
+  );
+  return verbatimSpanKinds;
+};
 
 /**
  * Identity rewrites for the mentions that need no text change. They contribute
@@ -107,7 +111,7 @@ export function buildVerbatimMentionRewrites(
   const rewrites: TextRewrite[] = [];
   for (const mention of mentions) {
     const kind = mention.kind;
-    if (!kind || !VERBATIM_SPAN_KINDS.has(kind)) continue;
+    if (!kind || !getVerbatimSpanKinds().has(kind)) continue;
     const label = text.slice(mention.start, mention.end);
     if (!label) continue;
     rewrites.push({
