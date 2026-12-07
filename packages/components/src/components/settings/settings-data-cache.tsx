@@ -339,7 +339,8 @@ export function useSettingsUsageTimeline(
 ): SettingsUsageTimelineData | undefined {
   const context = useOptionalSettingsDataCache();
   const usageAvailable = usePlatformCapability('usageAnalytics');
-  const workspaceId = usageAvailable ? (context?.workspaceId ?? null) : null;
+  const hasLiveCache = typeof context?.rememberUsageTimeline === 'function';
+  const workspaceId = usageAvailable && hasLiveCache ? (context?.workspaceId ?? null) : null;
   const args =
     workspaceId && range
       ? range === 'day' || range === 'week'
@@ -351,7 +352,7 @@ export function useSettingsUsageTimeline(
     | undefined;
 
   useEffect(() => {
-    if (live && range && context) {
+    if (live && range && context?.rememberUsageTimeline) {
       context.rememberUsageTimeline(range, live);
     }
   }, [context, live, range]);
@@ -366,14 +367,16 @@ export function useSettingsUsageTimeline(
 export function useSettingsUsageCalendar(enabled = true): SettingsUsageCalendarData | undefined {
   const context = useOptionalSettingsDataCache();
   const usageAvailable = usePlatformCapability('usageAnalytics');
-  const workspaceId = usageAvailable && enabled ? (context?.workspaceId ?? null) : null;
+  const hasLiveCache = typeof context?.rememberUsageCalendar === 'function';
+  const workspaceId =
+    usageAvailable && enabled && hasLiveCache ? (context?.workspaceId ?? null) : null;
   const live = useCloudQuery(
     cloudOperations.usage.getWorkspaceUsageCalendar,
     workspaceId ? { workspaceId } : 'skip'
   ) as SettingsUsageCalendarData | undefined;
 
   useEffect(() => {
-    if (live && context) {
+    if (live && context?.rememberUsageCalendar) {
       context.rememberUsageCalendar(live);
     }
   }, [context, live]);

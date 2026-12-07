@@ -134,22 +134,30 @@ export function useLocalSessionContinuation(requestedTarget: Target | null, visi
     if (!effectiveVisible) return undefined;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // Fetch settings once per mount/focus/refresh rather than on every poll tick,
-    // and only schedule background list polling while at least one wait is active.
+    let settingsLoaded = false;
+    // Fetch settings once per mount/focus/refresh (or retry after failure) rather than
+    // on every active-wait poll tick, and stop background polling when no waits are active.
+    const schedule = (delayMs: number, includeSettings: boolean) => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => void read(includeSettings), delayMs);
+    };
     const read = async (includeSettings: boolean) => {
+      const fetchSettings = includeSettings || !settingsLoaded;
       const [waits, settings] = await Promise.allSettled([
         execute({ type: 'list' }),
-        includeSettings ? execute({ type: 'settings' }) : Promise.resolve(null),
+        fetchSettings ? execute({ type: 'settings' }) : Promise.resolve(null),
       ]);
       if (!active) return;
       const list = waits.status === 'fulfilled' && waits.value.type === 'list' ? waits.value : null;
       const loadedSettings =
-        includeSettings &&
+        fetchSettings &&
         settings.status === 'fulfilled' &&
         settings.value !== null &&
         settings.value.type === 'settings'
           ? settings.value.settings
           : null;
+      if (loadedSettings) settingsLoaded = true;
+      const settingsFailed = fetchSettings && !loadedSettings;
       setSnapshot((previous) => {
         const sameTarget = previous?.key === key ? previous : null;
         return {
@@ -157,12 +165,16 @@ export function useLocalSessionContinuation(requestedTarget: Target | null, visi
           views: list ? list.waits.map(toView) : (sameTarget?.views ?? []),
           settings: loadedSettings ?? sameTarget?.settings ?? null,
           listError: !list,
-          settingsUnavailable: includeSettings
+          settingsUnavailable: fetchSettings
             ? !loadedSettings
             : (sameTarget?.settingsUnavailable ?? false),
         };
       });
-      const activeWaits = (list?.waits ?? []).filter(
+      if (!list || settingsFailed) {
+        schedule(15_000, settingsFailed || !settingsLoaded);
+        return;
+      }
+      const activeWaits = list.waits.filter(
         (wait) => wait.state === 'waiting' || wait.state === 'checking'
       );
       if (activeWaits.length > 0) {
@@ -174,12 +186,17 @@ export function useLocalSessionContinuation(requestedTarget: Target | null, visi
         // Poll every 30–60s only while active waits exist; remote sessions with
         // no active waits stop polling until refreshed or focused again.
         const pollDelayMs = Math.max(30_000, Math.min(60_000, soonestMs + 2_000));
-        timer = setTimeout(() => void read(false), pollDelayMs);
+        schedule(pollDelayMs, false);
       }
     };
+    const onFocus = () => {
+      if (active) void read(true);
+    };
+    window.addEventListener('focus', onFocus);
     void read(true);
     return () => {
       active = false;
+      window.removeEventListener('focus', onFocus);
       if (timer !== undefined) clearTimeout(timer);
     };
   }, [effectiveVisible, workspaceId, machineId, sessionId, key, revision, execute]);
