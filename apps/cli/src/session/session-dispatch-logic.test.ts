@@ -560,7 +560,7 @@ describe('isImportFencedQueueItem', () => {
 });
 
 describe('SessionExecutionService failure notice ordering', () => {
-  const createFailureHarness = () => {
+  const createFailureHarness = (options?: { failNoticeWrite?: boolean }) => {
     const doc = new LoroDoc();
     const list = doc.getList('history');
     list.insert(0, {
@@ -569,6 +569,14 @@ describe('SessionExecutionService failure notice ordering', () => {
       status: 'processing',
       timestamp: '2026-12-07T00:00:00.000Z',
       items: [{ type: 'text', text: 'review the PR' }],
+    });
+    list.insert(1, {
+      id: 'assistant-1',
+      role: 'assistant',
+      userTurnId: 'user-turn-1',
+      finished: false,
+      timestamp: '2026-12-07T00:00:00.500Z',
+      items: [{ type: 'text', text: 'partial output' }],
     });
     doc.commit();
     const sessionId = 'session-fail-order' as SessionId;
@@ -580,9 +588,22 @@ describe('SessionExecutionService failure notice ordering', () => {
     });
     const events: string[] = [];
     let errorObservedAtFailedMark: ReturnType<typeof targetFailureError> | undefined;
+    let sawFinishedAssistantBeforeFailed = false;
     const unsubscribe = doc.subscribe(() => {
-      const entries = list.toJSON() as Array<{ id?: string; status?: string }>;
+      const entries = list.toJSON() as Array<{
+        id?: string;
+        role?: string;
+        status?: string;
+        finished?: boolean;
+        endedAt?: number;
+      }>;
       const userTurn = entries.find((entry) => entry.id === 'user-turn-1');
+      const assistantTurn = entries.find((entry) => entry.id === 'assistant-1');
+      const assistantFinished =
+        assistantTurn?.finished === true || typeof assistantTurn?.endedAt === 'number';
+      if (assistantFinished && userTurn?.status !== 'failed') {
+        sawFinishedAssistantBeforeFailed = true;
+      }
       if (userTurn?.status === 'failed' && !errorObservedAtFailedMark) {
         events.push('turn_status:failed');
         const output = sessionData.history.readTurnOutput('user-turn-1');
@@ -615,9 +636,25 @@ describe('SessionExecutionService failure notice ordering', () => {
         upsertSessionMeta: async () => undefined,
       },
       turnFinalization: {
-        finalizeACPState: async () => undefined,
+        finalizeACPState: async () => {
+          events.push('finalize_acp');
+          const entries = list.toJSON() as Array<Record<string, unknown>>;
+          const idx = entries.findIndex((entry) => entry.id === 'assistant-1');
+          if (idx >= 0) {
+            list.delete(idx, 1);
+            list.insert(idx, {
+              ...entries[idx],
+              finished: true,
+              endedAt: 1700000000000,
+            });
+            doc.commit();
+          }
+        },
       },
       recordChatFailure: async (_doc: unknown, reason: string, message: string) => {
+        if (options?.failNoticeWrite) {
+          throw new Error('synthetic notice persistence failure');
+        }
         events.push(`chat_failed:${reason}`);
         list.push({
           id: `notice-${events.length}`,
@@ -641,10 +678,11 @@ describe('SessionExecutionService failure notice ordering', () => {
         sessionData.dispose();
       },
       getObservedFailure: () => errorObservedAtFailedMark,
+      sawPrematureFinishedAssistant: () => sawFinishedAssistantBeforeFailed,
     };
   };
 
-  it('records classified ACP chat_failed notices before marking the user turn failed', async () => {
+  it('records classified ACP chat_failed notices and marks the user turn failed before finishing the assistant entry', async () => {
     const harness = createFailureHarness();
     try {
       await (
@@ -675,8 +713,12 @@ describe('SessionExecutionService failure notice ordering', () => {
       expect(noticeIndex).toBeGreaterThanOrEqual(0);
       expect(noticeIndex).toBeLessThan(harness.events.indexOf('turn_status:failed'));
       expect(harness.events.indexOf('turn_status:failed')).toBeLessThan(
+        harness.events.indexOf('finalize_acp')
+      );
+      expect(harness.events.indexOf('finalize_acp')).toBeLessThan(
         harness.events.indexOf('session_status:idle')
       );
+      expect(harness.sawPrematureFinishedAssistant()).toBe(false);
       expect(harness.getObservedFailure()).toMatchObject({
         code: 'TARGET_FAILED',
         reason: 'usage_limit',
@@ -687,7 +729,7 @@ describe('SessionExecutionService failure notice ordering', () => {
     }
   });
 
-  it('records a redacted fallback chat_failed notice for post-prompt non-ACP errors before marking failed', async () => {
+  it('records a redacted fallback notice for post-prompt errors and never dumps arbitrary thrown objects', async () => {
     const harness = createFailureHarness();
     try {
       await (
@@ -714,11 +756,83 @@ describe('SessionExecutionService failure notice ordering', () => {
       expect(harness.events.indexOf('chat_failed:acp_unknown_error')).toBeLessThan(
         harness.events.indexOf('turn_status:failed')
       );
+      expect(harness.sawPrematureFinishedAssistant()).toBe(false);
       expect(harness.getObservedFailure()).toMatchObject({
         code: 'TARGET_FAILED',
         reason: 'model_error',
         detail: 'Upstream gateway timeout with Authorization: Bearer [redacted]',
       });
+    } finally {
+      harness.dispose();
+    }
+
+    const objectHarness = createFailureHarness();
+    try {
+      await (
+        objectHarness.service as unknown as {
+          handleVisibleTurnUnhandledError: (options: Record<string, unknown>) => Promise<void>;
+        }
+      ).handleVisibleTurnUnhandledError({
+        sessionId: objectHarness.sessionId,
+        sessionDoc: objectHarness.sessionDoc,
+        userTurnId: 'user-turn-1',
+        runtime: {
+          turnId: 'assistant-1',
+          promptStarted: true,
+          cancelRequested: false,
+          prePromptFailureRecorded: false,
+          failureFinalized: false,
+        },
+        error: { headers: { cookie: 'raw-session-cookie-value' }, privatePath: '/secret/path' },
+        code: 'session_chat_failed',
+        describe: () => 'plain object error',
+      });
+
+      expect(objectHarness.getObservedFailure()).toMatchObject({
+        code: 'TARGET_FAILED',
+        reason: 'model_error',
+        detail: 'Turn execution failed.',
+      });
+      expect(JSON.stringify(objectHarness.getObservedFailure())).not.toContain(
+        'raw-session-cookie-value'
+      );
+    } finally {
+      objectHarness.dispose();
+    }
+  });
+
+  it('still completes turn failure settlement, idle status, and onUnhandledError when notice persistence rejects', async () => {
+    const harness = createFailureHarness({ failNoticeWrite: true });
+    let callbackCalled = false;
+    try {
+      await (
+        harness.service as unknown as {
+          handleVisibleTurnUnhandledError: (options: Record<string, unknown>) => Promise<void>;
+        }
+      ).handleVisibleTurnUnhandledError({
+        sessionId: harness.sessionId,
+        sessionDoc: harness.sessionDoc,
+        userTurnId: 'user-turn-1',
+        runtime: {
+          turnId: 'assistant-1',
+          promptStarted: true,
+          cancelRequested: false,
+          prePromptFailureRecorded: false,
+          failureFinalized: false,
+        },
+        error: new Error('runtime boom'),
+        code: 'session_chat_failed',
+        describe: () => 'notice write failure',
+        onUnhandledError: async () => {
+          callbackCalled = true;
+        },
+      });
+
+      expect(harness.events).toContain('turn_status:failed');
+      expect(harness.events).toContain('finalize_acp');
+      expect(harness.events).toContain('session_status:idle');
+      expect(harness.sawPrematureFinishedAssistant()).toBe(false);
+      expect(callbackCalled).toBe(true);
     } finally {
       harness.dispose();
     }

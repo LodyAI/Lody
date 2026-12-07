@@ -11636,6 +11636,15 @@ export class MessageHandler {
 
     const uploadedFiles: UploadedSessionFile[] = [];
     const failures: string[] = [];
+    const realFileRoots: SessionFileRoot[] = [];
+    for (const root of fileRoots) {
+      try {
+        realFileRoots.push({
+          ...root,
+          absolutePath: await fs.promises.realpath(root.absolutePath),
+        });
+      } catch {}
+    }
 
     for (const file of validatedFiles) {
       try {
@@ -11644,8 +11653,15 @@ export class MessageHandler {
           sessionId,
           file,
         });
-        const source =
-          fileRoots.length > 0 ? resolveSessionFilePath(fileRoots, file.absolutePath) : undefined;
+        let source: ReturnType<typeof resolveSessionFilePath> | undefined;
+        if (realFileRoots.length > 0) {
+          try {
+            source = resolveSessionFilePath(
+              realFileRoots,
+              await fs.promises.realpath(file.absolutePath)
+            );
+          } catch {}
+        }
         uploadedFiles.push(
           source ? { ...uploaded, sourcePath: encodeSessionFilePath(source) } : uploaded
         );

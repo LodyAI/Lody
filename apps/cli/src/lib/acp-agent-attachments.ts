@@ -411,9 +411,31 @@ const materializeACPResourceLinkContent = async (
     sessionId: options.sessionId,
     file,
   });
+  let verifiedTarget = target;
+  if (verifiedTarget && fileRoots.length > 0) {
+    try {
+      const realFile = await fs.promises.realpath(file.absolutePath);
+      const realRoots = (
+        await Promise.all(
+          fileRoots.map(async (root) => {
+            try {
+              return { ...root, absolutePath: await fs.promises.realpath(root.absolutePath) };
+            } catch {
+              return null;
+            }
+          })
+        )
+      ).filter((root): root is SessionFileRoot => root !== null);
+      if (!resolveProjectFileTarget(realRoots, realFile)) {
+        verifiedTarget = undefined;
+      }
+    } catch {
+      verifiedTarget = undefined;
+    }
+  }
   return [
     toFileMessageContent(
-      target ? { ...uploaded, sourcePath: encodeSessionFilePath(target) } : uploaded
+      verifiedTarget ? { ...uploaded, sourcePath: encodeSessionFilePath(verifiedTarget) } : uploaded
     ),
   ];
 };

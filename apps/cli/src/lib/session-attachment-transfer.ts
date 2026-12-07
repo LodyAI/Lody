@@ -146,7 +146,7 @@ export class SessionAttachmentTransfer {
     try {
       handle = await fs.promises.open(
         absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -289,7 +289,7 @@ export class SessionAttachmentTransfer {
     try {
       handle = await fs.promises.open(
         absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;

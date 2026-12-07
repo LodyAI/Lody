@@ -4966,18 +4966,16 @@ export class SessionExecutionService {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
-    try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
-    } catch (finalizationError) {
-      // The normal path fails on unfinished history. Error settlement must still
-      // run independent status, failure attention and release bookkeeping.
-      this.deps.logger.warn(
-        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
-      );
-    }
-    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
-      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
-    );
+    const tryRecordChatFailure = async (reason: ChatFailedReason, message: string) => {
+      try {
+        await this.deps.recordChatFailure(sessionDoc, reason, message);
+      } catch (noticeError) {
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`
+        );
+      }
+    };
+    let terminateAfterFinalize: { readonly force: boolean; readonly label: string } | null = null;
 
     if (error) {
       if (acpError) {
@@ -4992,13 +4990,8 @@ export class SessionExecutionService {
           `[${sessionId}] ACP error occurred (code=${acpError.code} reason=${failureReason}): ${userMessage}`
         );
 
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          failureReason,
-          true
-        );
-        await this.deps.recordChatFailure(sessionDoc, failureReason, recordedMessage);
+        this.captureTurnFailed(sessionId, turnId, failureReason, true);
+        await tryRecordChatFailure(failureReason, recordedMessage);
 
         if (shouldTerminateOnACPError(acpError, failureReason)) {
           // Expired credentials leave a healthy agent process behind, so close
@@ -5008,52 +5001,32 @@ export class SessionExecutionService {
           // in — would have nothing left to resume into. Every other
           // terminating error means a wedged or disposed connection, where a
           // graceful close only stalls the teardown, so those stay forced.
-          const force = failureReason !== 'acp_auth_required';
-          this.deps.logger.debug(
-            `[${sessionId}] Terminating session due to ACP error (code=${acpError.code} force=${force})`
-          );
-          try {
-            await this.deps.sessionManager.terminateSession(sessionId, force);
-          } catch (terminateError) {
-            this.deps.logger.debug(
-              `[${sessionId}] Failed to terminate session after ACP error: ${formatErrorMessage(terminateError)}`
-            );
-          }
+          terminateAfterFinalize = {
+            force: failureReason !== 'acp_auth_required',
+            label: `ACP error (code=${acpError.code})`,
+          };
         }
       } else if (providerDisconnected) {
         this.deps.logger.warn(
           `[${sessionId}] Agent disconnected during chat, terminating session for clean restart`
         );
 
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          'agent_disconnected',
-          true
-        );
-        await this.deps.recordChatFailure(
-          sessionDoc,
+        this.captureTurnFailed(sessionId, turnId, 'agent_disconnected', true);
+        await tryRecordChatFailure(
           'agent_disconnected',
           'The agent process disconnected unexpectedly. Please try again.'
         );
-
-        try {
-          await this.deps.sessionManager.terminateSession(sessionId, true);
-        } catch (terminateError) {
-          this.deps.logger.debug(
-            `[${sessionId}] Failed to terminate disconnected session: ${formatErrorMessage(terminateError)}`
-          );
-        }
+        terminateAfterFinalize = { force: true, label: 'disconnected session' };
       } else if (options?.recordFallbackFailure) {
-        const fallbackMessage =
-          redactFailureDetail(formatReportedError(error)) || 'Turn execution failed.';
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          'acp_unknown_error',
-          false
-        );
-        await this.deps.recordChatFailure(sessionDoc, 'acp_unknown_error', fallbackMessage);
+        const rawText =
+          error instanceof Error
+            ? error.message.trim() || error.name
+            : typeof error === 'string'
+              ? error
+              : '';
+        const fallbackMessage = redactFailureDetail(rawText) || 'Turn execution failed.';
+        this.captureTurnFailed(sessionId, turnId, 'acp_unknown_error', false);
+        await tryRecordChatFailure('acp_unknown_error', fallbackMessage);
       } else {
         this.deps.logger.debug(
           `[${sessionId}] Turn error was not an ACP or disconnection error, not recording to history`
@@ -5062,6 +5035,33 @@ export class SessionExecutionService {
     }
 
     await options?.afterNoticeRecorded?.();
+
+    try {
+      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
+    } catch (finalizationError) {
+      // The normal path fails on unfinished history. Error settlement must still
+      // run independent status, failure attention and release bookkeeping.
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
+      );
+    }
+    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
+      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
+    );
+
+    if (terminateAfterFinalize) {
+      this.deps.logger.debug(
+        `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
+      );
+      try {
+        await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
+      } catch (terminateError) {
+        this.deps.logger.debug(
+          `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
+        );
+      }
+    }
+
     await this.runWorkspaceFinalization(
       sessionId,
       this.turnControl.get(sessionId)?.turnId ?? '',

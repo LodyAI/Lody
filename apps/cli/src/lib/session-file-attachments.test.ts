@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -114,4 +115,67 @@ describe('SessionAttachmentTransfer.validateSessionFileUploadPath', () => {
     ]);
     expect((blocks[0] as { sourcePath?: string }).sourcePath).toBeUndefined();
   });
+
+  it('omits workspace sourcePath when a symlinked parent directory inside the workspace points outside', async () => {
+    const escapedDir = path.join(root, 'linked-outside');
+    fs.symlinkSync(outside, escapedDir, 'dir');
+    const escapedFile = path.join(outside, 'escaped.md');
+    fs.writeFileSync(escapedFile, 'external via symlinked parent');
+
+    const blocks = await materializeACPAgentRichContent({
+      workspaceId: 'ws-1' as WorkspaceId,
+      sessionId: 'sess-1' as SessionId,
+      notification: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'resource_link',
+            uri: `file://${path.join(escapedDir, 'escaped.md')}`,
+            name: 'escaped.md',
+          },
+        },
+      },
+      logger: { debug: () => undefined, warn: () => undefined } as never,
+      resolveSessionWorkspaceRoot: () => root,
+      resolveSessionFileRoots: async () => [{ id: 'main', absolutePath: root }],
+      validateSessionImageUploadPath: async (filePath) =>
+        await transfer.validateSessionImageUploadPath(filePath),
+      uploadSessionImageFile: async () => {
+        throw new Error('Unexpected image upload');
+      },
+      validateSessionFileUploadPath: async (filePath, options) =>
+        await transfer.validateSessionFileUploadPath(filePath, options),
+      uploadValidatedSessionFile: async ({ file }) => ({
+        type: 'file',
+        fileId: 'file-2',
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
+        textPreview: file.textPreview,
+        transport: 'r2',
+        uploadedAt: 1,
+        downloadUrl: 'https://relay.invalid/file-2',
+      }),
+    });
+
+    expect(blocks).toEqual([
+      expect.objectContaining({
+        type: 'file',
+        fileId: 'file-2',
+        fileName: 'escaped.md',
+      }),
+    ]);
+    expect((blocks[0] as { sourcePath?: string }).sourcePath).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects a named pipe (FIFO) immediately without blocking',
+    async () => {
+      const fifoPath = path.join(outside, 'named.pipe');
+      execFileSync('mkfifo', [fifoPath]);
+      await expect(transfer.validateSessionFileUploadPath(fifoPath)).rejects.toThrow(/not a file/);
+    }
+  );
 });
