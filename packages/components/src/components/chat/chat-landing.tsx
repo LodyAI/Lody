@@ -178,7 +178,6 @@ import {
 } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
-  buildCloudMachineDisplayInfo,
   buildDesktopMachineOptions,
   buildMobileProjectMachines,
   formatCloudMachineDisplayStateLabel,
