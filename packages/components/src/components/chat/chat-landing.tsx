@@ -176,10 +176,7 @@ import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
 } from '@/hooks/use-workspace-cloud-machines';
-import {
-  useAutoWakeCloudMachineOnIntent,
-  useEnsureCloudMachineAwake,
-} from '@/hooks/use-ensure-cloud-machine-awake';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   buildCloudMachineDisplayInfo,
   formatCloudMachineDisplayStateLabel,
@@ -2768,11 +2765,6 @@ function WorkspaceChatLanding({
     pendingCloudMachineSelectRef.current = null;
     handleMachineChange(pendingId);
   }, [handleMachineChange, machines]);
-
-  useAutoWakeCloudMachineOnIntent({
-    intentKey: selectedMachineId,
-    machineId: selectedMachineId,
-  });
 
   const handleMachinePairingOpenChange = useCallback(
     (open: boolean) => {

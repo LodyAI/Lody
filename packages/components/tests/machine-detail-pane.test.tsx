@@ -19,7 +19,6 @@ import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
-  useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
   useFlushPendingCloudMachineSendWakes,
 } from '../src/hooks/use-ensure-cloud-machine-awake';
@@ -852,7 +851,7 @@ describe('MachineDetailPane Cloud Compute section', () => {
   });
 });
 
-describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
+describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', () => {
   let root: Root;
   let container: HTMLDivElement;
 
@@ -872,11 +871,11 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
     container.remove();
   });
 
-  it('wakes once on intent and catalog catch-up without looping on heartbeat expiry, and keeps send callback ref-fresh', async () => {
+  it('keeps sleeping cloud machines asleep until an explicit send or manual wake, keeps the callback ref-fresh, and flushes deferred sends once ready', async () => {
     const store = createStore();
-    const machineId = 'cloud-intent-1' as MachineId;
-    const instanceId = 'inst-intent-1' as LodyPresenceInstanceId;
-    store.set(currentWorkspaceIdAtom, 'ws-intent' as WorkspaceId);
+    const machineId = 'cloud-send-1' as MachineId;
+    const instanceId = 'inst-send-1' as LodyPresenceInstanceId;
+    store.set(currentWorkspaceIdAtom, 'ws-send' as WorkspaceId);
     store.set(setLodyPresenceStatesAtom, {});
 
     const actionCalls: unknown[] = [];
@@ -891,7 +890,7 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
     const capturedCallbacks: Array<
       (
         machineId: MachineId | string | null | undefined,
-        options?: { force?: boolean }
+        options?: { reason?: 'send' | 'manual'; force?: boolean }
       ) => Promise<void>
     > = [];
 
@@ -900,14 +899,7 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       return null;
     }
 
-    function Harness({
-      intentKey,
-      targetMachineId,
-    }: {
-      intentKey: string | null;
-      targetMachineId: MachineId | null;
-    }) {
-      useAutoWakeCloudMachineOnIntent({ intentKey, machineId: targetMachineId });
+    function Harness() {
       const ensureAwake = useEnsureCloudMachineAwake();
       useEffect(() => {
         capturedCallbacks.push(ensureAwake);
@@ -915,33 +907,27 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       return null;
     }
 
-    const renderHarness = async (
-      intentKey: string | null,
-      targetMachineId: MachineId | null,
-      mountChat = true
-    ) => {
+    const renderHarness = async (mountChat = true) => {
       await act(async () => {
         root.render(
           <PlatformContext.Provider value={{ ...TEST_CLOUD_PLATFORM, cloudApi: testCloudApi }}>
             <Provider store={store}>
               <SyncHost />
-              {mountChat ? (
-                <Harness intentKey={intentKey} targetMachineId={targetMachineId} />
-              ) : null}
+              {mountChat ? <Harness /> : null}
             </Provider>
           </PlatformContext.Provider>
         );
       });
     };
 
-    await renderHarness('sess-1:cloud-intent-1', machineId);
+    await renderHarness();
     expect(actionCalls).toHaveLength(0);
 
     const cloudSummary = {
-      id: 'cm-intent-1',
-      workspaceId: 'ws-intent',
+      id: 'cm-send-1',
+      workspaceId: 'ws-send',
       lodyMachineId: machineId,
-      displayName: 'Intent Cloud',
+      displayName: 'Send Cloud',
       shape: 'm-4' as const,
       appliedShape: 'm-4' as const,
       lifecycleState: 'ready' as const,
@@ -952,13 +938,14 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       createdAt: 1,
       updatedAt: 1,
     };
+    // Loading the catalog or observing presence/power transitions never wakes a cloud machine.
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [cloudSummary],
       });
     });
-    expect(actionCalls).toHaveLength(1);
+    expect(actionCalls).toHaveLength(0);
 
     await act(async () => {
       vi.advanceTimersByTime(10_000);
@@ -971,88 +958,71 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
         },
       });
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, powerState: 'awake' }],
       });
     });
     await act(async () => {
       vi.advanceTimersByTime(10_000);
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, powerState: 'asleep' }],
       });
       store.set(setLodyPresenceStatesAtom, {});
     });
-    expect(actionCalls).toHaveLength(1);
+    expect(actionCalls).toHaveLength(0);
 
     const initialEnsureAwake = capturedCallbacks[0]!;
     expect(capturedCallbacks[capturedCallbacks.length - 1]).toBe(initialEnsureAwake);
     await act(async () => {
-      await initialEnsureAwake(machineId, { force: true });
+      await initialEnsureAwake(machineId, { reason: 'send' });
+    });
+    expect(actionCalls).toHaveLength(1);
+
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'manual', force: true });
     });
     expect(actionCalls).toHaveLength(2);
 
     vi.advanceTimersByTime(10_000);
-    await renderHarness('sess-2:cloud-intent-1', machineId);
-    expect(actionCalls).toHaveLength(3);
-
-    vi.advanceTimersByTime(10_000);
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
-        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec' }],
-      });
-    });
-    await renderHarness('sess-3:cloud-intent-1', machineId);
-    expect(actionCalls).toHaveLength(3);
-
-    await act(async () => {
-      store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
-        machines: [{ ...cloudSummary, lifecycleState: 'ready' }],
-      });
-    });
-    expect(actionCalls).toHaveLength(4);
-
-    vi.advanceTimersByTime(10_000);
-    await act(async () => {
-      store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
       });
     });
     await act(async () => {
       await initialEnsureAwake(machineId, { reason: 'send' });
     });
-    expect(actionCalls).toHaveLength(4);
+    expect(actionCalls).toHaveLength(2);
 
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
       });
     });
-    expect(actionCalls).toHaveLength(5);
+    expect(actionCalls).toHaveLength(3);
 
     vi.advanceTimersByTime(10_000);
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
       });
     });
     await act(async () => {
       await initialEnsureAwake(machineId, { reason: 'send' });
     });
-    expect(actionCalls).toHaveLength(5);
+    expect(actionCalls).toHaveLength(3);
 
-    await renderHarness(null, null, false);
+    await renderHarness(false);
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
       });
     });
-    expect(actionCalls).toHaveLength(6);
+    expect(actionCalls).toHaveLength(4);
   });
 });
