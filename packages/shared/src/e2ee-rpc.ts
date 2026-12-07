@@ -70,8 +70,6 @@ export const E2EE_RPC_POLICIES = {
   'plugin/mutate': machineWrite,
   'plugin/attachment-search': machineWrite,
   'plugin/attachment-resolve': machineWrite,
-  'session/history-read': sessionRead,
-  'session/history-write': { lane: 'write', scope: 'session' },
   'session/live-status': sessionRead,
   'code-collab/open-diff-manifest': sessionRead,
   'code-collab/read-blob': sessionRead,

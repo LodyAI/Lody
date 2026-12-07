@@ -643,25 +643,32 @@ describe('useSessionActions', () => {
   });
 
   it.each([undefined, 0, 1, 2])(
-    'negotiates encrypted Roost creation with owner capability %s',
-    async (version) => {
+    'gates encrypted Roost creation on e2eeRoostStreams capability %s (falling back to loro for pre-Streams daemons)',
+    async (e2eeRoostStreamsVersion) => {
       const store = createStore();
       store.set(developerModeEnabledAtom, true);
       store.set(roostHistoryExperimentEnabledAtom, true);
       const metaRepo = createSessionMetaRepo([]);
       const payload = createSessionPayload('encrypted-roost' as SessionId);
       metaRepo.setMeta(getMachineRoomId(payload.machineId), {
-        protocolCapabilities: version === undefined ? {} : { e2eeRoostHistory: version },
+        protocolCapabilities: {
+          sessionHistory: 5,
+          ...(e2eeRoostStreamsVersion === undefined
+            ? {}
+            : { e2eeRoostStreams: e2eeRoostStreamsVersion }),
+        },
       });
       const runtime = Object.assign(createRuntime({ repo: metaRepo.repo }), {
         contentMode: 'e2ee' as const,
       });
       const actions = await renderActions(runtime, { store });
-      const creating = actions.createSession(payload);
-      if (version) expect((await creating).sessionMeta.historyBackend).toBe('roost');
-      else {
-        await expect(creating).rejects.toThrow(/Update Lody/);
-        expect(metaRepo.getSession('encrypted-roost' as SessionId)).toBeUndefined();
+      const created = await actions.createSession(payload);
+      const supported = e2eeRoostStreamsVersion !== undefined && e2eeRoostStreamsVersion >= 1;
+      expect(created.sessionMeta.historyBackend).toBe(supported ? 'roost' : 'loro');
+      if (!supported) {
+        await expect(
+          actions.createSession({ ...payload, historyBackend: 'roost' })
+        ).rejects.toThrow();
       }
     }
   );

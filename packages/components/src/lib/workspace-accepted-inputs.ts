@@ -13,8 +13,8 @@ import {
 import i18next from 'i18next';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
 import { createSessionInputStorage } from './session-input-storage';
-import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
+import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { encryptedLocalInstance, type E2eeLocalDataIdentity } from './e2ee-local-data';
 import {
   cancelSessionTurn,
@@ -73,7 +73,7 @@ export function createWorkspaceAcceptedInputs(args: {
     }
     const machine = await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId));
     if (runtime.contentMode === 'e2ee') {
-      requireEncryptedRoostOwner(machine?.meta as MachineMeta | undefined);
+      requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
       if (send.entry.userId !== args.accountId)
         throw new SessionInputNotSentError(text('sessions.sendError'));
       assertProtectedAttachmentReferences([

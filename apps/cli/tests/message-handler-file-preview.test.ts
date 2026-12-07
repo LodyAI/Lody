@@ -205,9 +205,7 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         () => false
       );
       expect({ admitted, disk: diskSnapshot() }).toEqual({
-        // Preparing a scoped history frame is allowed; the receiver still needs
-        // the separate session grant.
-        admitted: method === 'session/history-read',
+        admitted: false,
         disk: before,
       });
     } finally {

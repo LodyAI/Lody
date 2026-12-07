@@ -5,7 +5,7 @@ Translation: current
 
 [English](roost-streams-format.md)
 
-Roost 会话历史将从专用桶里的按机器发布流迁入工作区统一流，由 Web 浏览器、手机 WebView、CLI 守护进程通过 `@loro-dev/streams-crdt/effect`（`makeDurableStream`）同步，并供日后的 Rust 原生引擎（`loro-repo-engine` / `loro-repo-crypto`）共同遵守。本规范定稿各端共享的流命名、明文批次编解码、单批大小上限以及 `LSCE v2` + content-v1 加密契约；本规范本身不启用第二段加密 Roost 同步，也尚未修订 `specs/native-engine-cloud-e2ee.md` 第 7 节。
+Roost 会话历史迁入工作区统一流，由 Web 浏览器、手机 WebView 和 CLI 守护进程通过 `@loro-dev/streams-crdt/effect`（`makeDurableStream`）同步。本规范定义各端共享的流命名、明文批次编解码、单批大小上限以及 `LSCE v2` + content-v1 加密契约。第二段 A 通过 JS Streams 桥接启用加密 Roost。Rust 原生引擎的 `RoomKind::RoostStream` 接管是后续里程碑。
 
 加密契约为[白皮书 0.21](e2ee/whitepaper.zh.md#42-内容更新)与 [formats-v1 第 11 节](e2ee/formats-v1.md#11-content-frames-v1)定义的内容帧 v1：签名者字段为 32 字节 deviceId，签名为 96 字节 ECDSA-P384 设备签名，内容域均为 `/v1`。
 
@@ -31,14 +31,14 @@ Roost 会话历史将从专用桶里的按机器发布流迁入工作区统一�
 
 - **内容用途**：`roost-update`，在 `ContentPurpose` 中对应用途码 `10`（`0x0a`，`PURPOSES` 下标 9；原有 `1..9` 保持不变）。
 - **文档密钥叶子**：`isDocumentPurpose('roost-update')` 为 `true`，HKDF-SHA-256 使用 salt `lody-content-hkdf/v1\0` 与 info `lody-document-key/v1\0 || D`（`docEpoch = 0`）。认证上下文 `C = D || 0x0a` 将 AEAD AAD 与设备签名同 `doc-update`（`1`）、`doc-snapshot`（`2`）、`flock-update`（`3`）、`flock-snapshot`（`4`）严格隔离。
-- **逻辑资源身份**：`encryptedRoostRoom(workspaceId, { kind: 'roost', streamId })` 与 `encryptedRoostHistoryRoom(workspaceId, sessionId)` 绑定 `resource = "roost:{workspaceId}:sh:{sessionId}"` 与 `model = 'roost'`，对跨工作区或非法流 ID 一律 fail-closed 拒绝。`encryptedWorkspaceRoom` 在第二段正式启用加密 Roost IPC 之前仍仅开放 `meta`、`doc` 与 `flock`。
+- **逻辑资源身份**：`encryptedRoostRoom(workspaceId, { kind: 'roost', streamId })` 与 `encryptedRoostHistoryRoom(workspaceId, sessionId)` 绑定 `resource = "roost:{workspaceId}:sh:{sessionId}"` 与 `model = 'roost'`，对跨工作区或非法流 ID 一律拒绝。`encryptedWorkspaceRoom` 处理 `meta`、`doc` 与 `flock`。E2EE 宿主通过明确的 Roost 描述符接收 Roost 房间。
 - **仅更新 / 无快照**：`makeDurableStream` 将 `clearBatch = encodeItems(items)` 封入单个 `LSCE v2` `update_batch` 信封，提供方头部固定为 `[3]`（`"LSCE" | 2 | 1 | u16be(1) | 0x0000 | 3 | content-v1`），外层再以 `encodeItems([envelope])` 包装（总开销 `+190 B`）。`makeStreamsUpdateBinding({ model: 'roost' })` 在加密与解密路径均拒绝快照上下文（`kind: 'snapshot'`）与头部 `[4]`；`admitStreamsSnapshotEffect` 与 `authenticateStreamsSnapshotEffect` 均拒绝 `model: 'roost'`。
 - **信封 AAD**：Roost 绕过 `loro-repo` 直接将 `makeStreamsUpdateBinding` 传入 `makeDurableStream`，因此 `additionalData` 为 51 字节的 `streams-crdt` LSCE v2 信封 AAD（`"loro-streams-crdt-payload-protection/v2\0" || LSCE_PREFIX_11B`），不套用 `loro-repo/streams-room-aad` 包装层。genesis、纪元、工作区/会话资源与用途码 `10` 均已绑定在 content-v1 的 `C` 中，且与 `admitStreamsUpdateBatchEffect` 逐字节一致。
 - **原生引擎对齐（里程碑 8）**：`loro-repo-crypto` 放开 `RoomKind::RoostStream` 时，将 `(RoomKind::RoostStream, PayloadKind::UpdateBatch)` 映射为 `ContentPurpose::RoostUpdate = 10`（拒绝快照），资源名使用 `"roost:{workspaceId}:sh:{sessionId}"` 并直接使用 51 字节 `lsce::envelope_aad`，与下文固定测试向量的 `roost` 用例逐字节一致。
 
 ## 范围与验证边界
 
-- 本规范仅锁定线缆与密码学契约；启用第二段加密 Roost 同步、升级 `@loro-dev/roost` 至 `0.4.0`、改造守护进程/浏览器/手机端同步、清理 `lody-rh` 及修订 `specs/native-engine-cloud-e2ee.md` 第 7 节属于后续里程碑。
+- 本规范锁定明文与第二段 A（Stage 2A）加密 Roost 同步（`lody` / `lody-ec`、`@loro-dev/roost` `0.4.0` 与 `specs/native-engine-cloud-e2ee.zh.md` 第 7 节）共用的线缆与密码学契约；Rust 原生引擎的 `RoomKind::RoostStream` 接管仍为后续里程碑。
 - 本次验证覆盖真实 `e2ee-core` 密码学实现、纯 Python 独立生成的合成测试向量，以及 `@loro-dev/streams-crdt/effect` `makeDurableStream` 的内存 HTTP 端到端测试；不含线上 Streams 服务端或 Rust `loro-repo-crypto` 的实机运行验证。
 
 ## 证据
