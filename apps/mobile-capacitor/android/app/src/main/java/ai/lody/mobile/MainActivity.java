@@ -84,80 +84,97 @@ public class MainActivity extends BridgeActivity {
         );
     }
 
-    private ActionMode.Callback wrapActionModeCallback(ActionMode.Callback delegate) {
-        if (delegate == null) return null;
-        if (delegate instanceof ActionMode.Callback2) {
-            ActionMode.Callback2 delegate2 = (ActionMode.Callback2) delegate;
-            return new ActionMode.Callback2() {
-                @Override
-                public boolean onCreateActionMode(ActionMode mode, Menu menu) {
-                    boolean created = delegate2.onCreateActionMode(mode, menu);
-                    if (created) syncQuoteActionModeItem(menu);
-                    return created;
-                }
+    private interface LodyActionModeCallback {}
 
-                @Override
-                public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
-                    boolean prepared = delegate2.onPrepareActionMode(mode, menu);
-                    boolean synced = syncQuoteActionModeItem(menu);
-                    return prepared || synced;
-                }
+    private final class LodyActionModeCallback2 extends ActionMode.Callback2 implements LodyActionModeCallback {
+        private final ActionMode.Callback2 delegate;
 
-                @Override
-                public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
-                    if (item != null && item.getItemId() == QUOTE_MENU_ITEM_ID) {
-                        dispatchQuoteAndFinish(mode);
-                        return true;
-                    }
-                    return delegate2.onActionItemClicked(mode, item);
-                }
-
-                @Override
-                public void onDestroyActionMode(ActionMode mode) {
-                    if (activeActionMode.get() == mode) {
-                        activeActionMode = new WeakReference<>(null);
-                    }
-                    delegate2.onDestroyActionMode(mode);
-                }
-
-                @Override
-                public void onGetContentRect(ActionMode mode, View view, Rect outRect) {
-                    delegate2.onGetContentRect(mode, view, outRect);
-                }
-            };
+        private LodyActionModeCallback2(ActionMode.Callback2 delegate) {
+            this.delegate = delegate;
         }
-        return new ActionMode.Callback() {
-            @Override
-            public boolean onCreateActionMode(ActionMode mode, Menu menu) {
-                boolean created = delegate.onCreateActionMode(mode, menu);
-                if (created) syncQuoteActionModeItem(menu);
-                return created;
-            }
 
-            @Override
-            public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
-                boolean prepared = delegate.onPrepareActionMode(mode, menu);
-                boolean synced = syncQuoteActionModeItem(menu);
-                return prepared || synced;
-            }
+        @Override
+        public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            boolean created = delegate.onCreateActionMode(mode, menu);
+            if (created) syncQuoteActionModeItem(menu);
+            return created;
+        }
 
-            @Override
-            public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
-                if (item != null && item.getItemId() == QUOTE_MENU_ITEM_ID) {
-                    dispatchQuoteAndFinish(mode);
-                    return true;
-                }
-                return delegate.onActionItemClicked(mode, item);
-            }
+        @Override
+        public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            boolean prepared = delegate.onPrepareActionMode(mode, menu);
+            boolean synced = syncQuoteActionModeItem(menu);
+            return prepared || synced;
+        }
 
-            @Override
-            public void onDestroyActionMode(ActionMode mode) {
-                if (activeActionMode.get() == mode) {
-                    activeActionMode = new WeakReference<>(null);
-                }
-                delegate.onDestroyActionMode(mode);
+        @Override
+        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            if (item != null && item.getItemId() == QUOTE_MENU_ITEM_ID) {
+                dispatchQuoteAndFinish(mode);
+                return true;
             }
-        };
+            return delegate.onActionItemClicked(mode, item);
+        }
+
+        @Override
+        public void onDestroyActionMode(ActionMode mode) {
+            if (activeActionMode.get() == mode) {
+                activeActionMode = new WeakReference<>(null);
+            }
+            delegate.onDestroyActionMode(mode);
+        }
+
+        @Override
+        public void onGetContentRect(ActionMode mode, View view, Rect outRect) {
+            delegate.onGetContentRect(mode, view, outRect);
+        }
+    }
+
+    private final class LodyPrimaryActionModeCallback implements ActionMode.Callback, LodyActionModeCallback {
+        private final ActionMode.Callback delegate;
+
+        private LodyPrimaryActionModeCallback(ActionMode.Callback delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            boolean created = delegate.onCreateActionMode(mode, menu);
+            if (created) syncQuoteActionModeItem(menu);
+            return created;
+        }
+
+        @Override
+        public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            boolean prepared = delegate.onPrepareActionMode(mode, menu);
+            boolean synced = syncQuoteActionModeItem(menu);
+            return prepared || synced;
+        }
+
+        @Override
+        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            if (item != null && item.getItemId() == QUOTE_MENU_ITEM_ID) {
+                dispatchQuoteAndFinish(mode);
+                return true;
+            }
+            return delegate.onActionItemClicked(mode, item);
+        }
+
+        @Override
+        public void onDestroyActionMode(ActionMode mode) {
+            if (activeActionMode.get() == mode) {
+                activeActionMode = new WeakReference<>(null);
+            }
+            delegate.onDestroyActionMode(mode);
+        }
+    }
+
+    private ActionMode.Callback wrapActionModeCallback(ActionMode.Callback delegate) {
+        if (delegate == null || delegate instanceof LodyActionModeCallback) return delegate;
+        if (delegate instanceof ActionMode.Callback2) {
+            return new LodyActionModeCallback2((ActionMode.Callback2) delegate);
+        }
+        return new LodyPrimaryActionModeCallback(delegate);
     }
 
     @Override
@@ -181,11 +198,23 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
+        if (callback == null || callback instanceof LodyActionModeCallback) {
+            return super.onWindowStartingActionMode(callback);
+        }
         return super.onWindowStartingActionMode(wrapActionModeCallback(callback));
     }
 
     @Override
     public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type) {
+        if (callback == null || callback instanceof LodyActionModeCallback) {
+            return super.onWindowStartingActionMode(callback, type);
+        }
+        if (type == ActionMode.TYPE_FLOATING) {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                return webView.startActionMode(wrapActionModeCallback(callback), type);
+            }
+        }
         return super.onWindowStartingActionMode(wrapActionModeCallback(callback), type);
     }
 
