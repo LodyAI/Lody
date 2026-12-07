@@ -16,6 +16,8 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 
 - Public PR reads grant no hosted write access and never reuse authenticated
   caches. Known repository IDs must match.
+- `enableAutoMerge` always resolves an allowed `mergeMethod` and falls back to
+  immediate merge/enqueue on clean-status errors through the shared cache commit path.
 
 ## Sharing errors
 

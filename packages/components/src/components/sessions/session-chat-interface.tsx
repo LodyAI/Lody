@@ -392,7 +392,11 @@ import {
 import { useSessionDocStaleReport } from './use-session-doc-stale-report';
 import { buildFixCiErrorsPrompt, buildResolvePrConflictsPrompt } from './session-pr-prompts';
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
-import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import {
+  notifyPrAutoMergeOutcome,
+  setPreferredPrMergeMethod,
+  usePreferredPrMergeMethod,
+} from './pr-merge-method';
 import {
   PrLinkProvider,
   parseGitHubPrLinkTarget,
@@ -3504,6 +3508,8 @@ export const SessionChatInterface = memo(
       state: activePrState,
       mergePullRequest: mergeActivePullRequest,
       isMerging: isActivePrMerging,
+      enableAutoMerge: enableActivePrAutoMerge,
+      isUpdatingMergeQueue: isActivePrUpdatingMergeQueue,
       markReadyForReview: markActivePrReadyForReview,
       isMarkingReady: isActivePrMarkingReady,
     } = activePrDetails;
@@ -6593,7 +6599,12 @@ export const SessionChatInterface = memo(
           workspace_dirty: workspaceDirty,
         });
         try {
-          if (await mergeActivePullRequest(method)) awaitPrStatus(['merged']);
+          const result = await mergeActivePullRequest(method);
+          if (result === 'enqueued') {
+            toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
+            return;
+          }
+          if (result) awaitPrStatus(['merged']);
         } catch (error) {
           if (isGitHubOperationTokenConnectionLostError(error)) return;
           toast.error(
@@ -6616,6 +6627,25 @@ export const SessionChatInterface = memo(
         t,
         workspaceDirty,
       ]
+    );
+
+    const handleEnableAutoMerge = useCallback(
+      async (method: GitHubMergeMethod) => {
+        try {
+          const result = await enableActivePrAutoMerge(method);
+          if (result === 'merged') {
+            awaitPrStatus(['merged']);
+            return;
+          }
+          notifyPrAutoMergeOutcome(result, Boolean(activePrData?.pullRequest.mergeQueue?.enabled), t);
+        } catch (error) {
+          if (isGitHubOperationTokenConnectionLostError(error)) return;
+          toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
+            description: getErrorMessage(error),
+          });
+        }
+      },
+      [activePrData?.pullRequest.mergeQueue?.enabled, awaitPrStatus, enableActivePrAutoMerge, t]
     );
 
     const handleMarkReadyForReview = useCallback(async () => {
@@ -7068,6 +7098,13 @@ export const SessionChatInterface = memo(
       ? (selectedProjectMemberRow?.diff ?? null)
       : changesDiffStat;
 
+    const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
+    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
+    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
+    const activePrCanEnableAutoMerge = Boolean(
+      activePrData?.pullRequest.autoMerge?.viewerCanEnable && !activePrData?.pullRequest.stack
+    );
+
     const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
       return resolveSessionInfoBarGitHubActionIds({
         canShowGitHubActions,
@@ -7080,6 +7117,10 @@ export const SessionChatInterface = memo(
         prCiState: latestPrState?.s,
         prMergeState: latestPrState?.m,
         prStatus: effectivePrStatus,
+        prMergeQueueEnabled: activePrMergeQueueEnabled,
+        prQueuedForMerge: activePrQueuedForMerge,
+        prAutoMergeEnabled: activePrAutoMergeEnabled,
+        canEnableAutoMerge: activePrCanEnableAutoMerge,
         canAutoDeliver,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
@@ -7136,9 +7177,21 @@ export const SessionChatInterface = memo(
               kind: 'merge' as const,
               id: 'merge' as const,
               method: preferredMergeMethod,
+              mode: activePrMergeQueueEnabled ? ('merge-queue' as const) : ('merge' as const),
               isMerging: isMergeSettling,
               disabled: activePrState !== 'ready',
               onMerge: handleMergePullRequest,
+              onSelectMethod: setPreferredPrMergeMethod,
+            };
+          case 'merge-when-ready':
+            return {
+              kind: 'merge' as const,
+              id: 'merge' as const,
+              method: preferredMergeMethod,
+              mode: activePrMergeQueueEnabled ? ('merge-queue' as const) : ('auto-merge' as const),
+              isMerging: isActivePrUpdatingMergeQueue,
+              disabled: activePrState !== 'ready',
+              onMerge: handleEnableAutoMerge,
               onSelectMethod: setPreferredPrMergeMethod,
             };
           case 'auto-deliver':
@@ -7155,6 +7208,10 @@ export const SessionChatInterface = memo(
         }
       });
     }, [
+      activePrAutoMergeEnabled,
+      activePrCanEnableAutoMerge,
+      activePrMergeQueueEnabled,
+      activePrQueuedForMerge,
       canAutoDeliver,
       continuation.busy,
       continuation.settingsUnavailable,
@@ -7163,12 +7220,14 @@ export const SessionChatInterface = memo(
       handleCommitAndPush,
       handleCreateDraftPr,
       handleCreatePr,
+      handleEnableAutoMerge,
       handleFixCiErrors,
       handleMarkReadyForReview,
       handleMergePullRequest,
       handleResolveConflicts,
       hasExistingPr,
       effectivePrStatus,
+      isActivePrUpdatingMergeQueue,
       isAgentBusy,
       isPrActionPending,
       isResolvingConflicts,
