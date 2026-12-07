@@ -23,6 +23,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { MachineSettingsLink } from './machine-settings-link';
 import { AcpAuthenticationPanel } from './acp-authentication-panel';
 import { labelForAgent } from './provider-row';
 import { ProviderProgressButton } from './provider-progress-button';
@@ -334,14 +335,7 @@ export function ProviderSetupRow({
         )}
         {machineSettingsActionVisible ? (
           <div>
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => openSettings('machines', { machineId: setup.machineId })}
-            >
-              {t('settings.agent.setup.openMachineSettings', 'Open machine settings')}
-            </Button>
+            <MachineSettingsLink machineId={setup.machineId} size="small" />
           </div>
         ) : null}
         {showBubInstallCommand ? (

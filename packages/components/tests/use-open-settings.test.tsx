@@ -31,7 +31,7 @@ function Probe() {
         type="button"
         data-testid="context"
         onClick={() =>
-          openSettings('agents', {
+          openSettings('projects', {
             machineId: 'machine-1' as MachineId,
             projectKey: 'machine-1:project-1',
           })
@@ -50,6 +50,20 @@ function Probe() {
           openSettings('mcp', {
             machineId: 'machine-2' as MachineId,
             action: { kind: 'settings', tab: 'mcp', serverId: 'server-1' },
+          })
+        }
+      />
+      <button
+        type="button"
+        data-testid="action-machine"
+        onClick={() =>
+          openSettings('agent-roles', {
+            action: {
+              kind: 'settings',
+              tab: 'agent-roles',
+              machineId: 'machine-9',
+              roleId: 'role-1',
+            },
           })
         }
       />
@@ -117,5 +131,11 @@ describe('useOpenSettings', () => {
       action: { kind: 'settings', tab: 'mcp', serverId: 'server-1' },
     });
     expect(typeof store.get(settingsActionIntentAtom)?.id).toBe('number');
+  });
+
+  it('defaults the machine context from the action machine', async () => {
+    const store = await renderProbe();
+    await click('action-machine');
+    expect(store.get(settingsSelectedMachineIdAtom)).toBe('machine-9');
   });
 });

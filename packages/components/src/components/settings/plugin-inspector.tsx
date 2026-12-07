@@ -41,6 +41,7 @@ import { Switch } from '@lody/ui/switch';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { MachineSettingsLink } from './machine-settings-link';
 
 type Value = string | number | boolean;
 
@@ -712,16 +713,11 @@ function Inspection({
           <>
             <p {...stylex.props(styles.metaLine)}>{t('settings.plugins.localControl')}</p>
             {machineVisible && machineId ? (
-              <Button
-                type="button"
-                variant="secondary"
+              <MachineSettingsLink
+                machineId={machineId}
+                machineName={machineName ?? machineId}
                 size="small"
-                onClick={() => openSettings('machines', { machineId })}
-              >
-                {t('settings.plugins.openMachineSettings', 'Open {{machine}} settings', {
-                  machine: machineName ?? machineId,
-                })}
-              </Button>
+              />
             ) : null}
             <dl {...stylex.props(styles.factsList)}>
               {fields.flatMap(([key, field]) =>

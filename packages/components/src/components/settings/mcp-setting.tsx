@@ -68,6 +68,8 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useRequestedMachineSelection } from './machine-selection-request';
+import { MachineSettingsLink } from './machine-settings-link';
 import {
   settingsEditorDialogStyles,
   SETTINGS_EDITOR_DIALOG_WIDTH,
@@ -160,13 +162,6 @@ export function McpSetting() {
   const [defaultError, setDefaultError] = useState<string>();
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceMcpServerMeta | null>(null);
   const [removing, setRemoving] = useState(false);
-  const requestedMachineId = useAtomValue(settingsSelectedMachineIdAtom);
-  const [selectedMachineIdState, setSelectedMachineIdState] = useState<MachineId | null>(
-    requestedMachineId
-  );
-  useEffect(() => {
-    if (requestedMachineId) setSelectedMachineIdState(requestedMachineId);
-  }, [requestedMachineId]);
   const draftId = useRef<McpServerId | undefined>(undefined);
 
   /** The first entry made from each official template shows as that service. */
@@ -202,17 +197,16 @@ export function McpSetting() {
       ),
     [localMachineId, machines, onlineIds, user?.id]
   );
-  const selectedMachine = useMemo(() => {
-    if (selectedMachineIdState) {
-      const explicit = machines.get(selectedMachineIdState);
-      if (explicit) return explicit;
-    }
-    if (localMachineId) {
-      const local = machines.get(localMachineId);
-      if (local) return local;
-    }
-    return sortedMachines[0] ?? null;
-  }, [localMachineId, machines, selectedMachineIdState, sortedMachines]);
+  const [selectedMachineIdState, setSelectedMachineIdState] = useRequestedMachineSelection({
+    available: (machineId) => machines.has(machineId),
+    fallback:
+      localMachineId && machines.has(localMachineId)
+        ? localMachineId
+        : (sortedMachines[0]?.id ?? null),
+  });
+  const selectedMachine = selectedMachineIdState
+    ? (machines.get(selectedMachineIdState) ?? null)
+    : null;
   const ownMachineIds = useMemo(() => ownMachines.map((machine) => machine.id), [ownMachines]);
   const ownMachineFlockRows = useMachineFlockRowsByMachineIds(ownMachineIds, {
     families: ['mcpReadiness', 'mcpDefault'],
@@ -253,11 +247,10 @@ export function McpSetting() {
     setSubmitting(false);
     setError(undefined);
     setDefaultError(undefined);
-    setSelectedMachineIdState(requestedMachineId);
     return () => {
       scope.current += 1;
     };
-  }, [runtime, localMachineId, user?.id, requestedMachineId]);
+  }, [runtime, localMachineId, user?.id]);
 
   const openEditor = (next: EditorState) => {
     draftId.current = next.mode === 'pick' ? (crypto.randomUUID() as McpServerId) : undefined;
@@ -512,14 +505,7 @@ export function McpSetting() {
           </span>
           {scopedDefaults.management.kind === 'read_only' &&
           scopedDefaults.management.reason !== 'signed_out' ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="mini"
-              onClick={() => openSettings('machines', { machineId: selectedMachine.id })}
-            >
-              {t('settings.mcp.viewMachine', 'View machine')}
-            </Button>
+            <MachineSettingsLink machineId={selectedMachine.id} />
           ) : null}
         </div>
       ) : null}

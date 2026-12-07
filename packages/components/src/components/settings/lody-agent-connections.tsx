@@ -14,6 +14,7 @@ import { Field, FormMessage } from './form-primitives';
 import { settingsCatalog as catalog } from './surface';
 import { SorbetProviderIcon } from './sorbet-provider-icon';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { MachineSettingsLink } from './machine-settings-link';
 import type { MachineId } from '@lody/shared';
 
 export interface LodyAgentCredential {
@@ -172,16 +173,7 @@ export function LodyAgentConnections({
       ? [
           <div key="unsupported" {...stylex.props(styles.note, styles.inlineAction)}>
             <span>{t('lodyAgentConnections.unsupported')}</span>
-            {machineId ? (
-              <Button
-                type="button"
-                variant="secondary"
-                size="small"
-                onClick={() => openSettings('machines', { machineId })}
-              >
-                {t('lodyAgentConnections.openMachineSettings', 'Open machine settings')}
-              </Button>
-            ) : null}
+            {machineId ? <MachineSettingsLink machineId={machineId} size="small" /> : null}
           </div>,
         ]
       : connections.length > 0

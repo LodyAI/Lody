@@ -2,65 +2,18 @@
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createStore, Provider } from 'jotai';
 import type {
   CloudMachineShape,
   CloudMachineSummary,
   CloudMachineWorkspaceAccess,
 } from '@lody/cloud-api';
 import type { MachineId } from '@lody/shared';
-import {
-  cloudMachinesBetaEnabledAtom,
-  developerModeEnabledAtom,
-  settingsDialogOpenAtom,
-} from '../src/atoms/settings';
-import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
-
-const cloudAccess = vi.hoisted(() => ({
-  current: {
-    workspaceId: 'ws-1',
-    supported: true,
-    status: 'active',
-    maxMachines: 3,
-    activeMachineCount: 1,
-    defaultShape: 'm-4',
-    allowedShapes: ['m-4', 'm-8', 'b-16'],
-    region: 'iad',
-    activatedAt: 1,
-  } as CloudMachineWorkspaceAccess,
-}));
-
-vi.mock('../src/hooks/use-workspace-cloud-machines', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/hooks/use-workspace-cloud-machines')>()),
-  useCloudMachineDeveloperAccess: () => ({
-    access: cloudAccess.current,
-    error: null,
-    retry: () => {},
-    isLoading: false,
-  }),
-  useWorkspaceCloudMachines: () => ({
-    machines: [],
-    machinesById: new Map(),
-    alwaysOnlineMachineIds: new Set(),
-    wakingMachineIds: new Set(),
-  }),
-}));
-
-vi.mock('@lody/platform/react', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@lody/platform/react')>()),
-  useCloudMutation: () => vi.fn(),
-  useCloudAction: () => vi.fn(),
-}));
-
-vi.mock('@tanstack/react-router', () => ({
-  useRouter: () => ({ navigate: vi.fn() }),
-}));
-vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
-
-import { CloudMachineCreateDialog } from '../src/components/settings/cloud-machine-create-dialog';
-import { CloudMachinesBetaPanel } from '../src/components/settings/cloud-machines-beta-panel';
+import {
+  CloudMachineCreateDialog,
+  useCloudMachineProvision,
+  type CloudMachineProvisionPhase,
+} from '../src/components/settings/cloud-machine-create-dialog';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -131,16 +84,12 @@ describe('CloudMachineCreateDialog', () => {
   function renderDialog({
     accessValue = access(),
     onProvision = vi.fn(async () => machine()),
-    onConfigureAgents = vi.fn(),
-    onOpenMachine = vi.fn(),
   }: {
     accessValue?: CloudMachineWorkspaceAccess;
     onProvision?: (args: {
       displayName: string;
       shape: CloudMachineShape;
     }) => Promise<CloudMachineSummary>;
-    onConfigureAgents?: (machineId: MachineId) => void;
-    onOpenMachine?: (machineId: MachineId) => void;
   } = {}) {
     function Host() {
       const [open, setOpen] = useState(true);
@@ -150,8 +99,8 @@ describe('CloudMachineCreateDialog', () => {
           onOpenChange={setOpen}
           access={accessValue}
           onProvision={onProvision}
-          onConfigureAgents={onConfigureAgents}
-          onOpenMachine={onOpenMachine}
+          onConfigureAgents={() => {}}
+          onOpenMachine={() => {}}
         />
       );
     }
@@ -199,27 +148,6 @@ describe('CloudMachineCreateDialog', () => {
     expect(document.body.textContent).not.toContain('Machine connected');
   });
 
-  it('shows the connected state and Configure agents reports the new machine id', async () => {
-    const onConfigureAgents = vi.fn();
-    await renderDialog({ onConfigureAgents });
-    await submitForm('Build Cloud');
-    expect(document.body.textContent).toContain('Machine connected');
-    const configure = buttonWithText('Configure agents');
-    expect(configure).toBeTruthy();
-    await act(async () => configure?.click());
-    expect(onConfigureAgents).toHaveBeenCalledWith('cloud-new');
-  });
-
-  it('Open machine reports the new machine id', async () => {
-    const onOpenMachine = vi.fn();
-    await renderDialog({ onOpenMachine });
-    await submitForm('Build Cloud');
-    const openMachine = buttonWithText('Open machine');
-    expect(openMachine).toBeTruthy();
-    await act(async () => openMachine?.click());
-    expect(onOpenMachine).toHaveBeenCalledWith('cloud-new');
-  });
-
   it('shows the quota limit instead of the form when full', async () => {
     await renderDialog({ accessValue: access({ activeMachineCount: 3, maxMachines: 3 }) });
     expect(document.body.textContent).toContain('3/3 cloud machine added');
@@ -228,13 +156,12 @@ describe('CloudMachineCreateDialog', () => {
   });
 });
 
-describe('CloudMachinesBetaPanel create entry', () => {
+describe('useCloudMachineProvision', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
 
   beforeEach(async () => {
     await initI18n('en');
-    cloudAccess.current = { ...cloudAccess.current, activeMachineCount: 1, status: 'active' };
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -245,29 +172,77 @@ describe('CloudMachinesBetaPanel create entry', () => {
     container?.remove();
     root = undefined;
     container = undefined;
-    document.body.replaceChildren();
   });
 
-  it('opens the create dialog in place and leaves Settings open', async () => {
-    const store = createStore();
-    store.set(settingsDialogOpenAtom, true);
-    store.set(developerModeEnabledAtom, true);
-    store.set(cloudMachinesBetaEnabledAtom, true);
-    store.set(currentWorkspaceIdAtom, 'ws-1' as never);
-    store.set(currentWorkspaceSlugAtom, 'acme');
-    await act(async () =>
-      root?.render(
-        <TestCloudPlatformProvider>
-          <Provider store={store}>
-            <CloudMachinesBetaPanel />
-          </Provider>
-        </TestCloudPlatformProvider>
-      )
+  function renderProvisionHook(
+    onProvision: (args: {
+      displayName: string;
+      shape: CloudMachineShape;
+    }) => Promise<CloudMachineSummary>
+  ) {
+    const api: {
+      phase: CloudMachineProvisionPhase;
+      submit: (args: { displayName: string; shape: CloudMachineShape }) => void;
+      reset: () => void;
+    } = {
+      phase: { kind: 'idle' },
+      submit: () => {},
+      reset: () => {},
+    };
+    function Probe() {
+      const hook = useCloudMachineProvision(onProvision);
+      Object.assign(api, hook);
+      return null;
+    }
+    return { api, render: () => act(async () => root?.render(<Probe />)) };
+  }
+
+  const args = { displayName: 'Build Cloud', shape: 'm-4' as CloudMachineShape };
+
+  it('moves to connected after a successful provision', async () => {
+    const { api, render } = renderProvisionHook(async () => machine());
+    await render();
+    await act(async () => api.submit(args));
+    expect(api.phase).toEqual({ kind: 'connected', machine: machine() });
+  });
+
+  it('maps a rejection into the failed phase message', async () => {
+    const { api, render } = renderProvisionHook(async () => {
+      throw new Error('quota exceeded');
+    });
+    await render();
+    await act(async () => api.submit(args));
+    expect(api.phase).toEqual({ kind: 'failed', message: 'quota exceeded' });
+  });
+
+  it('drops a late result after reset while provisioning is in flight', async () => {
+    let resolveProvision: (machine: CloudMachineSummary) => void = () => {};
+    const { api, render } = renderProvisionHook(
+      () =>
+        new Promise<CloudMachineSummary>((resolve) => {
+          resolveProvision = resolve;
+        })
     );
-    const create = buttonWithText('Create cloud machine');
-    expect(create).toBeTruthy();
-    await act(async () => create?.click());
-    expect(document.querySelector('input[placeholder="Lody Cloud Machine"]')).not.toBeNull();
-    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    await render();
+    await act(async () => api.submit(args));
+    expect(api.phase.kind).toBe('provisioning');
+    await act(async () => api.reset());
+    expect(api.phase.kind).toBe('idle');
+    await act(async () => resolveProvision(machine()));
+    expect(api.phase.kind).toBe('idle');
+  });
+
+  it('ignores a second submit while provisioning', async () => {
+    let calls = 0;
+    const { api, render } = renderProvisionHook(async () => {
+      calls += 1;
+      return machine();
+    });
+    await render();
+    await act(async () => {
+      api.submit(args);
+      api.submit(args);
+    });
+    expect(calls).toBe(1);
   });
 });

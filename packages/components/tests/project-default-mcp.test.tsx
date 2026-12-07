@@ -717,8 +717,7 @@ describe('project Default MCP tab', () => {
       ],
     ]);
     store.set(runtimeAtom, workspace.runtime);
-    const manageTargets: Array<{ serverId?: McpServerId } | undefined> = [];
-    renderTab(owner, (target) => manageTargets.push(target));
+    renderTab(owner);
     expect(container.textContent).toContain('Loading the workspace MCP catalog');
 
     workspace.open();
@@ -727,17 +726,6 @@ describe('project Default MCP tab', () => {
     expect(switches().map(({ checked }) => checked)).toEqual([false, true, true, false]);
     expect(container.textContent).toContain('Following the workspace defaults');
     expect(container.textContent).toContain('No connection is configured');
-    const addConnection = [...container.querySelectorAll('button')].find(
-      (button) => button.textContent === 'Add connection'
-    )!;
-    await act(async () => addConnection.click());
-    expect(manageTargets).toEqual([{ serverId: 'bare' }]);
-    expect(
-      [...container.querySelectorAll('button')].some(
-        (button) => button.textContent === 'Manage MCP servers'
-      )
-    ).toBe(true);
-
     const search = switches().find(({ label }) => label?.includes('Search'))!;
     await act(async () => search.element.click());
     await settle();

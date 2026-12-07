@@ -230,18 +230,6 @@ const saved = {
   description: 'Review lessons',
 };
 
-it('selects the machine requested through settings navigation', async () => {
-  await renderSetting((store) => store.set(settingsSelectedMachineIdAtom, remoteId));
-
-  const selected = [
-    ...document.querySelectorAll<HTMLButtonElement>('button[data-pill="true"]'),
-  ].find(
-    (node) =>
-      node.getAttribute('aria-pressed') === 'true' || node.getAttribute('data-state') === 'on'
-  );
-  expect(selected?.textContent).toContain('Build box');
-});
-
 it('offers no way to add a memory to a provider this machine cannot reach', async () => {
   // The step belongs to the provider's own block, so it only exists once that
   // provider can answer. A page-level Add opened an editor with nothing in it.

@@ -1,4 +1,5 @@
 import { RoleMemoryPicker } from './memory-setting';
+import type { SettingsTabId } from '@/components/settings/settings-tabs';
 import { useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
@@ -118,17 +119,21 @@ export function AgentRoleEditorDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
   const [pendingLeave, setPendingLeave] = useState<{
-    kind: 'agents' | 'memory';
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>;
     machineId: MachineId;
   } | null>(null);
   const openEditorKey = openEditor
     ? `${openEditor.mode}:${openEditor.mode === 'edit' ? openEditor.role.id : openEditor.roleId}`
     : null;
-  const initialValueRef = useRef<{ key: string; value: AgentRoleFormValue } | null>(null);
-  if (openEditor && openEditorKey && initialValueRef.current?.key !== openEditorKey) {
-    initialValueRef.current = { key: openEditorKey, value: openEditor.value };
-  }
-  if (!openEditor) initialValueRef.current = null;
+  // Dirtiness is a user-write flag, not a diff: every onChange path in the form
+  // and memory picker is user-driven (capability defaults are derived, never
+  // written back), and keying the flag by the editor instance resets it when a
+  // different editor opens without an effect.
+  const [dirtyEditorKey, setDirtyEditorKey] = useState<string | null>(null);
+  const dirty = openEditorKey !== null && dirtyEditorKey === openEditorKey;
+  const markDirty = () => {
+    if (openEditorKey) setDirtyEditorKey(openEditorKey);
+  };
 
   const targetMachineIds = editor?.value.targets.map((target) => target.machineId) ?? [];
   const targetMachineKey = targetMachineIds.join('\0');
@@ -257,19 +262,22 @@ export function AgentRoleEditorDialog({
   const close = () => {
     setError(undefined);
     setPendingLeave(null);
+    setDirtyEditorKey(null);
     onClose();
   };
 
-  const leaveForSettings = (leave: { kind: 'agents' | 'memory'; machineId: MachineId }) => {
+  const leaveForSettings = (leave: {
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>;
+    machineId: MachineId;
+  }) => {
     close();
     openSettings(leave.kind, { machineId: leave.machineId });
   };
-  const requestLeaveForSettings = (kind: 'agents' | 'memory', machineId: MachineId) => {
+  const requestLeaveForSettings = (
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>,
+    machineId: MachineId
+  ) => {
     const leave = { kind, machineId };
-    const dirty =
-      openEditor &&
-      initialValueRef.current &&
-      !structurallyEqual(openEditor.value, initialValueRef.current.value);
     if (dirty) setPendingLeave(leave);
     else leaveForSettings(leave);
   };
@@ -343,11 +351,13 @@ export function AgentRoleEditorDialog({
                   machineId={editorTarget.machineId}
                   value={editorTarget.memory}
                   onChange={(memory) => {
-                    if (openEditor)
+                    if (openEditor) {
+                      markDirty();
                       onChange({
                         ...openEditor,
                         value: putAgentRoleFormTarget(editorValue, { ...editorTarget, memory }),
                       });
+                    }
                   }}
                   onAddMemory={() => requestLeaveForSettings('memory', editorTarget.machineId)}
                 />
@@ -356,6 +366,7 @@ export function AgentRoleEditorDialog({
             // A panel fading out is not edited: a change there would reopen it.
             onChange={(value) => {
               if (!openEditor) return;
+              markDirty();
               const nextTarget = getAgentRoleFormTarget(value);
               const modelChanged =
                 nextTarget !== undefined &&
@@ -432,34 +443,6 @@ export function AgentRoleEditorDialog({
         </AlertDialog.Root>
       </Dialog.Content>
     </Dialog.Root>
-  );
-}
-
-function structurallyEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((value, index) => structurallyEqual(value, right[index]))
-    );
-  }
-  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
-    return false;
-  }
-  const leftEntries = Object.entries(left as Record<string, unknown>).filter(
-    ([, value]) => value !== undefined
-  );
-  const rightRecord = right as Record<string, unknown>;
-  const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
-  return (
-    leftEntries.length === rightKeys.length &&
-    leftEntries.every(
-      ([key, value]) =>
-        Object.prototype.hasOwnProperty.call(rightRecord, key) &&
-        structurallyEqual(value, rightRecord[key])
-    )
   );
 }
 

@@ -8069,16 +8069,12 @@
   "workspace.projects.configureAgents": "Настроить агентов",
   "workspace.projects.defaultMcp.editMachineDefaults": "Изменить настройки машины по умолчанию",
   "workspace.projects.defaultMcp.addConnection": "Добавить подключение",
-  "settings.plugins.openMachineSettings": "Открыть настройки {{machine}}",
-  "settings.mcp.viewMachine": "Показать машину",
   "settings.agentRoles.form.addAgentOnMachine": "Добавить агента на {{machine}}",
   "settings.agentRoles.leaveTitle": "Выйти без сохранения?",
   "settings.agentRoles.leaveDescription": "Изменения этой роли будут потеряны.",
   "settings.agentRoles.leaveConfirm": "Выйти",
   "settings.memory.addMemory": "Добавить память",
-  "settings.memory.openMachineSettings": "Открыть настройки машины",
   "settings.memory.configureAgents": "Настроить агентов",
-  "lodyAgentConnections.openMachineSettings": "Открыть настройки машины",
   "settings.machines.ownerFilter": "Владелец: {{name}}",
   "workspace.members.machineCount": "машин: {{count}}",
   "billing.viewUsage": "Показать использование",
@@ -8089,5 +8085,7 @@
   "settings.plugins.themeWindowHelp": "    ;       .",
   "workflow.importRow": " ",
   "workflow.importRowHelper": "    ,         .",
-  "workflow.exportRow": "  "
+  "workflow.exportRow": "  ",
+  "settings.machines.openNamedSettings": "Открыть настройки {{machine}}",
+  "settings.machines.openSettings": "Открыть настройки машины"
 }

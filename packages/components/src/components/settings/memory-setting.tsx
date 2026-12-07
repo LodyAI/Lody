@@ -45,6 +45,8 @@ import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { MachineSettingsLink } from './machine-settings-link';
+import { useRequestedMachineSelection } from './machine-selection-request';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { useMemoryAssociations } from '@/hooks/use-memory-associations';
 import { useAppCapability } from '@/lib/app-platform';
@@ -230,7 +232,6 @@ function MemoryRoleAvatar({ role, machineId }: { role: AgentRole; machineId: Mac
       aria-label={role.name}
       onClick={() =>
         openSettings('agent-roles', {
-          machineId,
           action: { kind: 'settings', tab: 'agent-roles', machineId, roleId: role.id },
         })
       }
@@ -543,18 +544,11 @@ export function MemorySetting() {
   const onlineIds = useOnlineMachineIds();
   const remote = useAppCapability('remoteMachines');
   const inPane = useInSettingsPane();
-  const requestedMachineId = useAtomValue(settingsSelectedMachineIdAtom);
-  const [selected, setSelected] = useState<MachineId | null>(requestedMachineId);
-  useEffect(() => {
-    if (requestedMachineId) setSelected(requestedMachineId);
-  }, [requestedMachineId]);
-  const machineId = remote
-    ? selected && machines.has(selected)
-      ? selected
-      : localId
-        ? localId
-        : (machines.keys().next().value ?? null)
-    : localId;
+  const [selected, setSelected] = useRequestedMachineSelection({
+    available: (machineId) => machines.has(machineId),
+    fallback: localId ?? machines.keys().next().value ?? null,
+  });
+  const machineId = remote ? selected : localId;
   const pills = useMemo(
     () =>
       [...machines.values()]
@@ -839,7 +833,7 @@ function ProviderRecords({
             }
           )}
         </span>
-        <MemoryMachineSettingsLink machineId={machineId} />
+        <MachineSettingsLink machineId={machineId} />
       </div>
     );
   // Each card below answers one unready state itself, naming the provider and
@@ -992,21 +986,6 @@ function ProviderRecords({
   );
 }
 
-function MemoryMachineSettingsLink({ machineId }: { machineId: MachineId }) {
-  const { t } = useTranslation();
-  const { openSettings } = useOpenSettings();
-  return (
-    <Button
-      type="button"
-      variant="secondary"
-      size="mini"
-      onClick={() => openSettings('machines', { machineId })}
-    >
-      {t('settings.memory.openMachineSettings', 'Open machine settings')}
-    </Button>
-  );
-}
-
 export function MemoryProviderStatus({
   provider,
   online,
@@ -1027,14 +1006,14 @@ export function MemoryProviderStatus({
     return (
       <div {...stylex.props(styles.statusWithAction)}>
         <span {...stylex.props(catalog.meta)}>{t('settings.memory.offline')}</span>
-        {machineId ? <MemoryMachineSettingsLink machineId={machineId} /> : null}
+        {machineId ? <MachineSettingsLink machineId={machineId} /> : null}
       </div>
     );
   if (!supported)
     return (
       <div {...stylex.props(styles.statusWithAction)}>
         <span {...stylex.props(catalog.meta)}>{t('settings.memory.unsupported')}</span>
-        {machineId ? <MemoryMachineSettingsLink machineId={machineId} /> : null}
+        {machineId ? <MachineSettingsLink machineId={machineId} /> : null}
       </div>
     );
   if (busy) return <Spinner size="small" />;

@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useId, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, Cloud } from 'lucide-react';
 import type {
   CloudMachineShape,
   CloudMachineSummary,
@@ -67,6 +67,13 @@ const styles = stylex.create({
     lineHeight: themeLineHeight.sm,
     color: themeColors.mutedForeground,
   },
+  quotaRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    flexWrap: 'wrap',
+  },
   actions: {
     display: 'flex',
     justifyContent: 'flex-end',
@@ -76,26 +83,139 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[2],
   },
+  icon14: { width: themeSpace[3.5], height: themeSpace[3.5] },
   icon20: { width: themeSpace[5], height: themeSpace[5] },
   iconSuccess: { color: themeColors.statusSuccess },
 });
+
+/**
+ * The single owner of the cloud-machine creation gate: cloud-account capability,
+ * the developer/beta gate and a non-E2EE workspace must all hold before the
+ * workspace access query runs, and only supported+active access is exposed.
+ */
+export function useCloudMachineCreateEntry(options?: { enabled?: boolean }): {
+  access: CloudMachineWorkspaceAccess | null;
+  quotaFull: boolean;
+} {
+  const cloudAccountAvailable = useAppCapability('cloudAccount');
+  const developerGate = useAtomValue(cloudMachinesDeveloperGateAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
+  const enabled =
+    cloudAccountAvailable && developerGate && !isE2eeWorkspace && options?.enabled !== false;
+  const { access } = useCloudMachineDeveloperAccess({ enabled, workspaceId });
+  const activeAccess = enabled && access?.supported && access.status === 'active' ? access : null;
+  return {
+    access: activeAccess,
+    quotaFull: activeAccess ? activeAccess.activeMachineCount >= activeAccess.maxMachines : false,
+  };
+}
+
+export type CloudMachineProvisionPhase =
+  | { kind: 'idle' }
+  | { kind: 'provisioning' }
+  | { kind: 'failed'; message: string }
+  | { kind: 'connected'; machine: CloudMachineSummary };
+
+/**
+ * Provisioning lifecycle shared by the settings create dialog and the pairing
+ * dialog's Cloud tab. `reset()` bumps an epoch so a late resolution from before
+ * the reset is dropped: closing a dialog mid-provision must never resurrect
+ * the connected state on the next open.
+ */
+export function useCloudMachineProvision(
+  onProvision: (args: {
+    displayName: string;
+    shape: CloudMachineShape;
+  }) => Promise<CloudMachineSummary>
+): {
+  phase: CloudMachineProvisionPhase;
+  submit: (args: { displayName: string; shape: CloudMachineShape }) => void;
+  reset: () => void;
+} {
+  const { t } = useTranslation();
+  const [phase, setPhase] = useState<CloudMachineProvisionPhase>({ kind: 'idle' });
+  const epochRef = useRef(0);
+  // A ref guards re-entry: within one render batch the phase closure is still
+  // stale, so rapid double submits must not start two provisions.
+  const provisioningRef = useRef(false);
+
+  const onProvisionRef = useRef(onProvision);
+  onProvisionRef.current = onProvision;
+  // Stable identities: consumers put reset in effect deps (close resets), so a
+  // fresh closure each render would re-fire the effect in a render loop.
+  const reset = useCallback(() => {
+    epochRef.current += 1;
+    provisioningRef.current = false;
+    setPhase({ kind: 'idle' });
+  }, []);
+  const submit = useCallback(
+    (args: { displayName: string; shape: CloudMachineShape }) => {
+      if (provisioningRef.current) return;
+      provisioningRef.current = true;
+      const epoch = epochRef.current;
+      setPhase({ kind: 'provisioning' });
+      void (async () => {
+        try {
+          const machine = await onProvisionRef.current(args);
+          if (epochRef.current !== epoch) return;
+          provisioningRef.current = false;
+          setPhase({ kind: 'connected', machine });
+        } catch (cause) {
+          if (epochRef.current !== epoch) return;
+          provisioningRef.current = false;
+          setPhase({
+            kind: 'failed',
+            message: mapCloudMachineOperationError(
+              cause,
+              t(
+                'cloudMachines.pairing.provisionFailed',
+                'Could not add Lody Machine. Please try again.'
+              ),
+              t
+            ),
+          });
+        }
+      })();
+    },
+    [t]
+  );
+  return { phase, submit, reset };
+}
 
 export function CloudMachineProvisionForm({
   access,
   provisioning,
   error,
   onSubmit,
+  quotaAction,
 }: {
   access: CloudMachineWorkspaceAccess;
   provisioning: boolean;
   error: string | null;
   onSubmit: (args: { displayName: string; shape: CloudMachineShape }) => void;
+  quotaAction?: ReactNode;
 }) {
   const { t } = useTranslation();
   const nameId = useId();
   const shapeId = useId();
   const [displayName, setDisplayName] = useState('');
   const [shape, setShape] = useState<CloudMachineShape>(access.defaultShape ?? 'm-4');
+
+  if (access.activeMachineCount >= access.maxMachines) {
+    return (
+      <div {...stylex.props(styles.quotaRow)}>
+        <p {...stylex.props(styles.mutedText)}>
+          {t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
+            active: access.activeMachineCount,
+            max: access.maxMachines,
+          })}
+        </p>
+        {quotaAction}
+      </div>
+    );
+  }
 
   return (
     <form
@@ -178,55 +298,18 @@ export function CloudMachineCreateDialog({
   onOpenMachine: (machineId: MachineId) => void;
 }) {
   const { t } = useTranslation();
-  const [provisioning, setProvisioning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [provisionedMachine, setProvisionedMachine] = useState<CloudMachineSummary | null>(null);
-  const [formEpoch, setFormEpoch] = useState(0);
-  const wasOpen = useRef(open);
-  const quotaFull = access.activeMachineCount >= access.maxMachines;
-
-  const reset = () => {
-    setProvisioning(false);
-    setError(null);
-    setProvisionedMachine(null);
-    setFormEpoch((epoch) => epoch + 1);
-  };
-  useEffect(() => {
-    if (wasOpen.current && !open) reset();
-    wasOpen.current = open;
-  });
+  const { phase, submit, reset } = useCloudMachineProvision(onProvision);
   const handleOpenChange = (nextOpen: boolean) => {
     onOpenChange(nextOpen);
     if (!nextOpen) reset();
   };
-  const handleSubmit = (args: { displayName: string; shape: CloudMachineShape }) => {
-    void (async () => {
-      setProvisioning(true);
-      setError(null);
-      try {
-        setProvisionedMachine(await onProvision(args));
-      } catch (cause) {
-        setError(
-          mapCloudMachineOperationError(
-            cause,
-            t(
-              'cloudMachines.pairing.provisionFailed',
-              'Could not add Lody Machine. Please try again.'
-            ),
-            t
-          )
-        );
-      } finally {
-        setProvisioning(false);
-      }
-    })();
-  };
 
-  const connectedMachineId = provisionedMachine?.lodyMachineId as MachineId | undefined;
+  const connectedMachine = phase.kind === 'connected' ? phase.machine : null;
+  const connectedMachineId = connectedMachine?.lodyMachineId as MachineId | undefined;
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Content width="30rem">
-        {provisionedMachine && connectedMachineId ? (
+        {connectedMachine && connectedMachineId ? (
           <>
             <Dialog.Header>
               <Dialog.Title xstyle={styles.connectedTitle}>
@@ -240,7 +323,7 @@ export function CloudMachineCreateDialog({
                 {t(
                   'machinePairing.configureDescription',
                   'Configure the coding agents available on {{machine}}.',
-                  { machine: provisionedMachine.displayName ?? connectedMachineId }
+                  { machine: connectedMachine.displayName ?? connectedMachineId }
                 )}
               </Dialog.Description>
             </Dialog.Header>
@@ -276,22 +359,12 @@ export function CloudMachineCreateDialog({
                 {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
               </Dialog.Title>
             </Dialog.Header>
-            {quotaFull ? (
-              <p {...stylex.props(styles.mutedText)}>
-                {t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
-                  active: access.activeMachineCount,
-                  max: access.maxMachines,
-                })}
-              </p>
-            ) : (
-              <CloudMachineProvisionForm
-                key={formEpoch}
-                access={access}
-                provisioning={provisioning}
-                error={error}
-                onSubmit={handleSubmit}
-              />
-            )}
+            <CloudMachineProvisionForm
+              access={access}
+              provisioning={phase.kind === 'provisioning'}
+              error={phase.kind === 'failed' ? phase.message : null}
+              onSubmit={submit}
+            />
           </>
         )}
       </Dialog.Content>
@@ -299,50 +372,46 @@ export function CloudMachineCreateDialog({
   );
 }
 
-export function useCloudMachineCreateEntry(): {
-  available: boolean;
-  access: CloudMachineWorkspaceAccess | null;
-  quotaFull: boolean;
-} {
-  const cloudAccountAvailable = useAppCapability('cloudAccount');
-  const developerGate = useAtomValue(cloudMachinesDeveloperGateAtom);
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+export function CloudMachineCreateButton() {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
-  const enabled = cloudAccountAvailable && developerGate && !isE2eeWorkspace;
-  const { access } = useCloudMachineDeveloperAccess({ enabled, workspaceId });
-  const activeAccess = enabled && access?.supported && access.status === 'active' ? access : null;
-  return {
-    available: activeAccess !== null,
-    access: activeAccess,
-    quotaFull: activeAccess ? activeAccess.activeMachineCount >= activeAccess.maxMachines : false,
-  };
-}
-
-export function CloudMachineCreateDialogContainer({
-  open,
-  onOpenChange,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const { access } = useCloudMachineCreateEntry();
+  const { access, quotaFull } = useCloudMachineCreateEntry();
   const provisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.provision);
   const { openSettings } = useOpenSettings();
 
   if (!access || !workspaceId) return null;
   return (
-    <CloudMachineCreateDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      access={access}
-      onProvision={async ({ displayName, shape }) => {
-        const result = await provisionCloudMachine({ workspaceId, displayName, shape });
-        return result.machine;
-      }}
-      onConfigureAgents={(machineId) => openSettings('agents', { machineId })}
-      onOpenMachine={(machineId) => openSettings('machines', { machineId })}
-    />
+    <>
+      <Button
+        type="button"
+        size="small"
+        variant="secondary"
+        disabled={quotaFull}
+        title={
+          quotaFull
+            ? t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
+                active: access.activeMachineCount,
+                max: access.maxMachines,
+              })
+            : undefined
+        }
+        onClick={() => setOpen(true)}
+      >
+        <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
+        {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
+      </Button>
+      <CloudMachineCreateDialog
+        open={open}
+        onOpenChange={setOpen}
+        access={access}
+        onProvision={async ({ displayName, shape }) => {
+          const result = await provisionCloudMachine({ workspaceId, displayName, shape });
+          return result.machine;
+        }}
+        onConfigureAgents={(machineId) => openSettings('agents', { machineId })}
+        onOpenMachine={(machineId) => openSettings('machines', { machineId })}
+      />
+    </>
   );
 }

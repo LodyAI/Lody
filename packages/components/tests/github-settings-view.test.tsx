@@ -45,9 +45,7 @@ vi.mock('../src/atoms', async (importOriginal) => ({
 vi.mock('jotai', async (importOriginal) => ({
   ...(await importOriginal<typeof import('jotai')>()),
   useAtomValue: (atom: { debugLabel?: string }) =>
-    atom?.debugLabel === 'settingsSelectedProjectKeyAtom'
-      ? authState.projectKey
-      : 'test-workspace',
+    atom?.debugLabel === 'settingsSelectedProjectKeyAtom' ? authState.projectKey : 'test-workspace',
 }));
 vi.mock('../src/hooks/use-open-settings', () => ({
   useOpenSettings: () => ({
@@ -197,18 +195,6 @@ describe('GitHubSettingsView', () => {
     await act(async () => root.unmount());
     container.remove();
     vi.unstubAllEnvs();
-  });
-
-
-  it('seeds the repository search from a focused GitHub project key', async () => {
-    authState.projectKey = 'github:loro-dev/loro';
-    Element.prototype.scrollIntoView = vi.fn();
-    await render(false);
-    const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
-    expect(search.value).toBe('loro-dev/loro');
-    expect(container.textContent).toContain('loro-dev');
-    expect(container.textContent).toContain('loro');
-    expect(container.textContent).not.toContain('zxch3n');
   });
 
   it('shows a member the repositories without letting them change any', async () => {

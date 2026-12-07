@@ -7927,16 +7927,12 @@
   "workspace.projects.configureAgents": "設定 Agent",
   "workspace.projects.defaultMcp.editMachineDefaults": "編輯機器預設值",
   "workspace.projects.defaultMcp.addConnection": "新增連線",
-  "settings.plugins.openMachineSettings": "開啟 {{machine}} 的設定",
-  "settings.mcp.viewMachine": "檢視機器",
   "settings.agentRoles.form.addAgentOnMachine": "在 {{machine}} 上新增 Agent",
   "settings.agentRoles.leaveTitle": "不儲存並離開？",
   "settings.agentRoles.leaveDescription": "對此角色的變更將會遺失。",
   "settings.agentRoles.leaveConfirm": "離開",
   "settings.memory.addMemory": "新增記憶",
-  "settings.memory.openMachineSettings": "開啟機器設定",
   "settings.memory.configureAgents": "設定 Agent",
-  "lodyAgentConnections.openMachineSettings": "開啟機器設定",
   "settings.machines.ownerFilter": "擁有者：{{name}}",
   "workspace.members.machineCount": "{{count}} 台機器",
   "billing.viewUsage": "查看用量",
@@ -7947,5 +7943,7 @@
   "settings.plugins.themeWindowHelp": "僅套用於此視窗；關閉工作區即還原原本的外觀。",
   "workflow.importRow": "匯入配方",
   "workflow.importRowHelper": "配方資料夾會將其中的 Role、提示字元捷徑和 Schedule 加入你的其中一個 Agent。",
-  "workflow.exportRow": "匯出工作流程"
+  "workflow.exportRow": "匯出工作流程",
+  "settings.machines.openNamedSettings": "開啟 {{machine}} 設定",
+  "settings.machines.openSettings": "開啟機器設定"
 }

@@ -165,17 +165,15 @@ export function useSessionMcpSelection(
     [scope]
   );
 
-  const openServerSettings = useCallback(
-    (serverId: McpServerId) => {
+  const openMcpSettings = useCallback(
+    (serverId?: McpServerId) => {
       const machineId = menuMachineId ? (menuMachineId as MachineId) : undefined;
-      if (servers.some((server) => server.id === serverId)) {
-        openSettings('mcp', {
-          machineId,
-          action: { kind: 'settings', tab: 'mcp', serverId },
-        });
-        return;
-      }
-      openSettings('mcp', { machineId });
+      openSettings('mcp', {
+        machineId,
+        ...(serverId && servers.some((server) => server.id === serverId)
+          ? { action: { kind: 'settings' as const, tab: 'mcp' as const, serverId } }
+          : {}),
+      });
     },
     [menuMachineId, openSettings, servers]
   );
@@ -191,18 +189,15 @@ export function useSessionMcpSelection(
             onSelectedIdsChange: setSelectedIds,
             existingSession: existingSession ?? false,
             disabled: disabled ?? false,
-            onManageMcp: () =>
-              openSettings('mcp', {
-                machineId: menuMachineId ? (menuMachineId as MachineId) : undefined,
-              }),
-            onOpenServer: openServerSettings,
+            onManageMcp: () => openMcpSettings(),
+            onOpenServer: openMcpSettings,
           }
         : undefined,
     [
       disabled,
       existingSession,
       menuMachineId,
-      openServerSettings,
+      openMcpSettings,
       openSettings,
       selectedIds,
       servers,

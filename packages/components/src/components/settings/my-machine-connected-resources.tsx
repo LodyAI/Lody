@@ -350,34 +350,7 @@ function MachineConnectedResourcesContent({
             ) : (
               <div {...stylex.props(styles.cardChips, styles.bandBody)}>
                 {configs.map((config) => (
-                  <Button
-                    key={config.id}
-                    type="button"
-                    variant="secondary"
-                    size="small"
-                    onClick={() =>
-                      openSettings('agents', {
-                        machineId,
-                        action: {
-                          kind: 'settings',
-                          tab: 'agents',
-                          machineId,
-                          configId: config.id,
-                        },
-                      })
-                    }
-                  >
-                    <span aria-hidden {...stylex.props(styles.chipGlyph)}>
-                      <AgentIcon
-                        cliType={config.cliType}
-                        agentType={config.agentType}
-                        brandId={config.brandId}
-                        env={config.env}
-                        className={stylex.props(styles.agentIcon).className}
-                      />
-                    </span>
-                    {config.name}
-                  </Button>
+                  <AgentConfigChip key={config.id} machineId={machineId} config={config} />
                 ))}
               </div>
             )}
@@ -430,40 +403,45 @@ function MachineConnectedResourcesContent({
           ) : (
             <div {...stylex.props(styles.chips)}>
               {configs.map((config) => (
-                <Button
-                  key={config.id}
-                  type="button"
-                  variant="secondary"
-                  size="small"
-                  onClick={() =>
-                    openSettings('agents', {
-                      machineId,
-                      action: {
-                        kind: 'settings',
-                        tab: 'agents',
-                        machineId,
-                        configId: config.id,
-                      },
-                    })
-                  }
-                >
-                  <span aria-hidden {...stylex.props(styles.chipGlyph)}>
-                    <AgentIcon
-                      cliType={config.cliType}
-                      agentType={config.agentType}
-                      brandId={config.brandId}
-                      env={config.env}
-                      className={stylex.props(styles.agentIcon).className}
-                    />
-                  </span>
-                  {config.name}
-                </Button>
+                <AgentConfigChip key={config.id} machineId={machineId} config={config} />
               ))}
             </div>
           )}
         </section>
       )}
     </div>
+  );
+}
+
+function AgentConfigChip({ machineId, config }: { machineId: MachineId; config: AgentConfigMeta }) {
+  const { openSettings } = useOpenSettings();
+  return (
+    <Button
+      type="button"
+      variant="secondary"
+      size="small"
+      onClick={() =>
+        openSettings('agents', {
+          action: {
+            kind: 'settings',
+            tab: 'agents',
+            machineId,
+            configId: config.id,
+          },
+        })
+      }
+    >
+      <span aria-hidden {...stylex.props(styles.chipGlyph)}>
+        <AgentIcon
+          cliType={config.cliType}
+          agentType={config.agentType}
+          brandId={config.brandId}
+          env={config.env}
+          className={stylex.props(styles.agentIcon).className}
+        />
+      </span>
+      {config.name}
+    </Button>
   );
 }
 

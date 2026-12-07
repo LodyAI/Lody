@@ -1,6 +1,8 @@
+import { parseGithubProjectKey, getGithubProjectKey } from '@lody/shared/session-visibility';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowUpRight, Lock, Search } from 'lucide-react';
 import { Avatar } from '@lody/ui/avatar';
@@ -75,7 +77,6 @@ export interface GitHubSettingsViewProps {
   repos: SettingsWorkspaceRepoWithStatus[];
   reposLoading: boolean;
   onToggleRepo: (repoFullName: string, enabled: boolean) => void;
-  onOpenProject?: (repoFullName: string) => void;
 }
 
 /**
@@ -94,14 +95,14 @@ export function GitHubSettingsView({
   repos,
   reposLoading,
   onToggleRepo,
-  onOpenProject,
 }: GitHubSettingsViewProps) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const requestedProjectKey = useAtomValue(settingsSelectedProjectKeyAtom);
   const [search, setSearch] = useState('');
   const repoRowRefs = useRef(new Map<string, HTMLDivElement>());
-  const requestedRepoFullName = requestedProjectKey?.startsWith('github:')
-    ? requestedProjectKey.slice('github:'.length)
+  const requestedRepoFullName = requestedProjectKey
+    ? parseGithubProjectKey(requestedProjectKey)
     : null;
   useEffect(() => {
     if (requestedRepoFullName) setSearch(requestedRepoFullName);
@@ -224,12 +225,16 @@ export function GitHubSettingsView({
                     {...stylex.props(styles.repo)}
                   >
                     <span {...stylex.props(styles.repoName)} title={repo.repoFullName}>
-                      {repo.enabled && onOpenProject ? (
+                      {repo.enabled ? (
                         <Button
                           type="button"
                           variant="link"
                           size="small"
-                          onClick={() => onOpenProject(repo.repoFullName)}
+                          onClick={() =>
+                            openSettings('projects', {
+                              projectKey: getGithubProjectKey(repo.repoFullName),
+                            })
+                          }
                         >
                           {repoName(repo.repoFullName)}
                         </Button>

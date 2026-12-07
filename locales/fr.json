@@ -7927,16 +7927,12 @@
   "workspace.projects.configureAgents": "Configurer les agents",
   "workspace.projects.defaultMcp.editMachineDefaults": "Modifier les valeurs par défaut de la machine",
   "workspace.projects.defaultMcp.addConnection": "Ajouter une connexion",
-  "settings.plugins.openMachineSettings": "Ouvrir les réglages de {{machine}}",
-  "settings.mcp.viewMachine": "Voir la machine",
   "settings.agentRoles.form.addAgentOnMachine": "Ajouter un agent sur {{machine}}",
   "settings.agentRoles.leaveTitle": "Quitter sans enregistrer ?",
   "settings.agentRoles.leaveDescription": "Vos modifications de ce rôle seront perdues.",
   "settings.agentRoles.leaveConfirm": "Quitter",
   "settings.memory.addMemory": "Ajouter une mémoire",
-  "settings.memory.openMachineSettings": "Ouvrir les réglages de la machine",
   "settings.memory.configureAgents": "Configurer les agents",
-  "lodyAgentConnections.openMachineSettings": "Ouvrir les réglages de la machine",
   "settings.machines.ownerFilter": "Propriétaire : {{name}}",
   "workspace.members.machineCount": "{{count}} machines",
   "billing.viewUsage": "Voir l’utilisation",
@@ -7947,5 +7943,7 @@
   "settings.plugins.themeWindowHelp": "S'applique à cette fenêtre uniquement ; la fermeture de l'espace de travail restaure votre apparence.",
   "workflow.importRow": "Importer une recette",
   "workflow.importRowHelper": "Un dossier de recette ajoute ses rôles, raccourcis de prompt et planifications à l'un de vos agents.",
-  "workflow.exportRow": "Exporter un flux de travail"
+  "workflow.exportRow": "Exporter un flux de travail",
+  "settings.machines.openNamedSettings": "Ouvrir les réglages de {{machine}}",
+  "settings.machines.openSettings": "Ouvrir les réglages de la machine"
 }

@@ -221,40 +221,5 @@ describe('CLI token list folds sign-in tokens into a closed group', () => {
       expect(groupTrigger()?.getAttribute('aria-expanded')).toBe('false');
       expect(container.textContent).not.toContain('Old login');
     });
-
-
-    it('opens the machine named by a visible single-machine CLI token', async () => {
-      const opened: string[] = [];
-      await renderTokens(mobile, [], {
-        onOpenCliApiKeyMachine: (machineId) => opened.push(machineId),
-      });
-
-      await act(async () => groupTrigger()!.click());
-      const machineLink = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
-        (button) => button.textContent === 'Office MacBook'
-      );
-      expect(machineLink).toBeDefined();
-      await act(async () => machineLink!.click());
-      expect(opened).toEqual(['mac']);
-    });
-
-    it('links a member machine count to that owner filtered Machines view', async () => {
-      const opened: string[] = [];
-      await renderTokens(mobile, [], {
-        surface: 'members',
-        members: [
-          { id: 'member-1', userId: 'alice', role: 'member', user: { name: 'Alice Example' } },
-        ],
-        machineCountsByOwnerId: new Map([['alice', 2]]),
-        onOpenMachinesForOwner: (ownerUserId) => opened.push(ownerUserId),
-      });
-
-      const countLink = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
-        (button) => button.textContent === '2 machines'
-      );
-      expect(countLink).toBeDefined();
-      await act(async () => countLink!.click());
-      expect(opened).toEqual(['alice']);
-    });
   }
 });

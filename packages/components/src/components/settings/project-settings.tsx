@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { ProjectPluginSettings } from '../../plugins/shell-surfaces';
 import {
   control,
@@ -1021,7 +1022,7 @@ export function ProjectSettingsComponent({
       const [owner] = repo.repoFullName.split('/');
       const ownerName = owner?.trim() || 'GitHub';
       const row: GithubProjectSettingsRow = {
-        key: `github:${repo.repoFullName}`,
+        key: getGithubProjectKey(repo.repoFullName),
         owner: ownerName,
         repoFullName: repo.repoFullName,
         name: repo.name,
@@ -1091,7 +1092,7 @@ export function ProjectSettingsComponent({
       if (!workspaceSlug) return;
       openSettings(
         'github',
-        target?.repoFullName ? { projectKey: `github:${target.repoFullName}` } : undefined
+        target?.repoFullName ? { projectKey: getGithubProjectKey(target.repoFullName) } : undefined
       );
     },
     [openSettings, workspaceSlug]

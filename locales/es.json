@@ -7927,16 +7927,12 @@
   "workspace.projects.configureAgents": "Configurar agentes",
   "workspace.projects.defaultMcp.editMachineDefaults": "Editar valores predeterminados de la máquina",
   "workspace.projects.defaultMcp.addConnection": "Añadir conexión",
-  "settings.plugins.openMachineSettings": "Abrir configuración de {{machine}}",
-  "settings.mcp.viewMachine": "Ver máquina",
   "settings.agentRoles.form.addAgentOnMachine": "Añadir un agente en {{machine}}",
   "settings.agentRoles.leaveTitle": "¿Salir sin guardar?",
   "settings.agentRoles.leaveDescription": "Se perderán los cambios de este rol.",
   "settings.agentRoles.leaveConfirm": "Salir",
   "settings.memory.addMemory": "Añadir una memoria",
-  "settings.memory.openMachineSettings": "Abrir configuración de la máquina",
   "settings.memory.configureAgents": "Configurar agentes",
-  "lodyAgentConnections.openMachineSettings": "Abrir configuración de la máquina",
   "settings.machines.ownerFilter": "Propietario: {{name}}",
   "workspace.members.machineCount": "{{count}} máquinas",
   "billing.viewUsage": "Ver uso",
@@ -7947,5 +7943,7 @@
   "settings.plugins.themeWindowHelp": "Se aplica solo a esta ventana; al cerrar el espacio de trabajo se restaura tu apariencia.",
   "workflow.importRow": "Importar una receta",
   "workflow.importRowHelper": "Una carpeta de receta añade sus Roles, atajos de prompt y Schedules a uno de tus agentes.",
-  "workflow.exportRow": "Exportar un flujo de trabajo"
+  "workflow.exportRow": "Exportar un flujo de trabajo",
+  "settings.machines.openNamedSettings": "Abrir configuración de {{machine}}",
+  "settings.machines.openSettings": "Abrir configuración de la máquina"
 }

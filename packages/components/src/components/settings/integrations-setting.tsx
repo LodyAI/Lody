@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import {
   useGithubWorkspaceQuery,
   useGithubWorkspaceMutation,
@@ -543,9 +544,6 @@ function CloudIntegrationsSettings() {
       onToggleRepo={(repoFullName, enabled) => {
         void handleToggleRepo(repoFullName, enabled);
       }}
-      onOpenProject={(repoFullName) =>
-        openSettings('projects', { projectKey: `github:${repoFullName}` })
-      }
     />
   );
 }

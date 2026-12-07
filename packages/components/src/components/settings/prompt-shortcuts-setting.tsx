@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
@@ -607,7 +608,7 @@ export function PromptShortcutReadOnlyView({
                     ),
                   });
                 } else {
-                  openSettings('projects', { projectKey: `github:${project.repository}` });
+                  openSettings('projects', { projectKey: getGithubProjectKey(project.repository) });
                 }
               },
               machine: (machineId) =>

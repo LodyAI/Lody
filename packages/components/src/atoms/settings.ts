@@ -201,6 +201,29 @@ export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
 export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
 
+/**
+ * The ONLY writer for settings navigation context: machine, project key and
+ * owner filter are always replaced together (absent means null), so no stale
+ * context can leak into the next target. Any new settings context atom must be
+ * added here, nowhere else.
+ */
+export const settingsContextAtom = atom(
+  null,
+  (
+    _get,
+    set,
+    next: {
+      machineId?: MachineId | null;
+      projectKey?: string | null;
+      machineOwnerUserId?: string | null;
+    }
+  ) => {
+    set(settingsSelectedMachineIdAtom, next.machineId ?? null);
+    set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
+    set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+  }
+);
+
 export type SettingsActionIntent = {
   id: number;
   action: Extract<AppActionLink, { kind: 'settings' }>;

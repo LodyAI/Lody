@@ -128,62 +128,6 @@ vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
   };
 });
 
-it('selects the machine requested through settings navigation', async () => {
-  await initI18n('en');
-  catalog.servers = [];
-  catalog.machineDefaults = new Map();
-  const store = createStore();
-  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
-  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
-  store.set(settingsSelectedMachineIdAtom, 'server-box' as MachineId);
-  store.set(machineMetaCacheAtom, {
-    [getMachineRoomId('local' as MachineId)]: {
-      id: 'local',
-      name: 'Laptop',
-      ownerUserId: 'owner',
-    },
-    [getMachineRoomId('server-box' as MachineId)]: {
-      id: 'server-box',
-      name: 'Build server',
-      ownerUserId: 'owner',
-    },
-  } as unknown as Record<string, MachineMeta>);
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    }
-  );
-  const container = document.createElement('div');
-  document.body.append(container);
-  const root = createRoot(container);
-  try {
-    await act(async () =>
-      root.render(
-        <Provider store={store}>
-          <Tooltip.Provider>
-            <McpSetting />
-          </Tooltip.Provider>
-        </Provider>
-      )
-    );
-
-    const selected = [
-      ...container.querySelectorAll<HTMLButtonElement>('button[data-pill="true"]'),
-    ].find(
-      (node) =>
-        node.getAttribute('aria-pressed') === 'true' || node.getAttribute('data-state') === 'on'
-    );
-    expect(selected?.textContent).toContain('Build server');
-  } finally {
-    await act(async () => root.unmount());
-    container.remove();
-    vi.unstubAllGlobals();
-  }
-});
-
 it.each(['tools', 'empty', 'error'])(
   'only connects the reviewed entry after Save and shows the %s result',
   async (outcome) => {

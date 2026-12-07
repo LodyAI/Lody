@@ -10,7 +10,7 @@ import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useOpenSettings } from '@/hooks/use-open-settings';
-import { CloudMachineCreateDialogContainer } from './cloud-machine-create-dialog';
+import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
 import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
@@ -165,7 +165,6 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -304,15 +303,7 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
                 {t('cloudMachines.beta.manageMachines', 'Manage cloud machine')}
               </Button>
             ) : (
-              <Button
-                type="button"
-                variant="secondary"
-                size="small"
-                onClick={() => setCreateDialogOpen(true)}
-              >
-                <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
-                {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
-              </Button>
+              <CloudMachineCreateButton />
             )}
           </div>
           {cloudMachines.length === 0 ? (
@@ -324,10 +315,6 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
             </p>
           ) : null}
         </div>
-        <CloudMachineCreateDialogContainer
-          open={createDialogOpen}
-          onOpenChange={setCreateDialogOpen}
-        />
       </>
     );
   }

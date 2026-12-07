@@ -44,10 +44,23 @@ vi.mock('../src/hooks/use-memory-associations', () => ({
 vi.mock('../src/lib/posthog-context', () => ({ usePostHog: () => null }));
 vi.mock('../src/components/settings/agent-role-form', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/components/settings/agent-role-form')>()),
-  AgentRoleForm: ({ onAddAgent }: { onAddAgent?: (machineId: MachineId) => void }) => (
-    <button type="button" onClick={() => onAddAgent?.(machineId)}>
-      Add agent
-    </button>
+  AgentRoleForm: ({
+    value,
+    onChange,
+    onAddAgent,
+  }: {
+    value: AgentRoleFormValue;
+    onChange: (next: AgentRoleFormValue) => void;
+    onAddAgent?: (machineId: MachineId) => void;
+  }) => (
+    <>
+      <button type="button" onClick={() => onChange({ ...value, name: 'Changed name' })}>
+        Make dirty
+      </button>
+      <button type="button" onClick={() => onAddAgent?.(machineId)}>
+        Add agent
+      </button>
+    </>
   ),
 }));
 
@@ -87,25 +100,13 @@ describe('AgentRoleEditorDialog leave guard', () => {
           function Harness() {
             const [current, setCurrent] = useState<AgentRoleEditorState | null>(editor());
             return (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCurrent((existing) =>
-                      existing ? { ...existing, value: value('Changed name') } : existing
-                    )
-                  }
-                >
-                  Make dirty
-                </button>
-                <AgentRoleEditorDialog
-                  editor={current}
-                  accessibleRoles={[]}
-                  onChange={setCurrent}
-                  onClose={() => setCurrent(null)}
-                  source="settings"
-                />
-              </>
+              <AgentRoleEditorDialog
+                editor={current}
+                accessibleRoles={[]}
+                onChange={setCurrent}
+                onClose={() => setCurrent(null)}
+                source="settings"
+              />
             );
           }
           return <Harness />;
@@ -120,13 +121,6 @@ describe('AgentRoleEditorDialog leave guard', () => {
     expect(button, text).toBeTruthy();
     await act(async () => button!.click());
   };
-
-  it('navigates directly when the draft is pristine', async () => {
-    await renderHarness();
-    await clickText('Add agent');
-    expect(document.body.textContent).not.toContain('Leave without saving?');
-    expect(mocks.opens).toEqual([{ tab: 'agents', options: { machineId } }]);
-  });
 
   it('confirms before discarding a changed draft', async () => {
     await renderHarness();

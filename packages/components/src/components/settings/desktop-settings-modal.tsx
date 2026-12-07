@@ -44,6 +44,7 @@ import {
   bugReportDialogOpenAtom,
   settingsActiveTabAtom,
   settingsPluginTargetAtom,
+  settingsContextAtom,
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
   settingsMachineOwnerFilterAtom,
@@ -319,9 +320,7 @@ function SettingsModalBody() {
   const contentScopeId = useId();
   const [activeTab, setActiveTab] = useAtom(settingsActiveTabAtom);
   const resetPlugin = useSetAtom(settingsPluginTargetAtom);
-  const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
-  const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
-  const setMachineOwnerFilter = useSetAtom(settingsMachineOwnerFilterAtom);
+  const setSettingsContext = useSetAtom(settingsContextAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
   const canReportBug = useAppCapability('bugReport');
   const { data: session } = useStableSession();
@@ -340,12 +339,10 @@ function SettingsModalBody() {
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       resetPlugin(null);
-      setSelectedMachineId(null);
-      setSelectedProjectKey(null);
-      setMachineOwnerFilter(null);
+      setSettingsContext({});
       setActiveTab(tabId);
     },
-    [resetPlugin, setActiveTab, setSelectedMachineId, setSelectedProjectKey, setMachineOwnerFilter]
+    [resetPlugin, setActiveTab, setSettingsContext]
   );
   const handleNavigationItemFocus = useCallback(
     (item: HTMLElement) => {

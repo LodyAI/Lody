@@ -121,7 +121,6 @@ import {
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
-  cloudMachinesDeveloperGateAtom,
   requestMachinePairingDialogAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
@@ -171,10 +170,7 @@ import {
   useOnlineMachineIds,
   useRealOnlineMachineIds,
 } from '@/hooks/use-machine-online-status';
-import {
-  useCloudMachineDeveloperAccess,
-  useWorkspaceCloudMachines,
-} from '@/hooks/use-workspace-cloud-machines';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import {
   useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
@@ -575,6 +571,7 @@ import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
 import { MachinePairingDialog } from './machine-pairing-dialog';
+import { useCloudMachineCreateEntry } from '@/components/settings/cloud-machine-create-dialog';
 import {
   E2eeRemoteMachinePairingDialog,
   hasE2eeRemoteMachinePairing,
@@ -1008,7 +1005,6 @@ function WorkspaceChatLanding({
   const machinePairingSuccessNotifiedRef = useRef<string | null>(null);
   const machinePairingSelectedRef = useRef<string | null>(null);
   const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
-  const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
   const {
     machines: cloudMachines,
     machinesById: cloudMachinesById,
@@ -1045,9 +1041,8 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
-  const { access: cloudMachineWorkspaceAccess } = useCloudMachineDeveloperAccess({
-    enabled: cloudMachinesDeveloperGate && machinePairingDialogOpen && !isE2eeWorkspace,
-    workspaceId,
+  const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
+    enabled: machinePairingDialogOpen,
   });
   const e2eeRemoteMachinePairingRuntime =
     isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
@@ -6403,73 +6398,73 @@ function WorkspaceChatLanding({
       !isMobile
         ? []
         : (inboxRows ?? [])
-        .filter(
-          (item) =>
-            item.kind !== 'sharing_review' ||
-            (sharingReviewState.ready && sharingReviewState.active)
-        )
-        .map((item) => {
-          if (item.kind === 'sharing_review') {
-            const privateCount =
-              sharingReviewState.privateMachineCount + sharingReviewState.privateProjectCount;
-            return {
-              id: item._id,
-              kind: item.kind,
-              title: t('inbox.sharingReview.title', 'Review what your team can see'),
-              description:
-                privateCount > 0
-                  ? t(
-                      'inbox.sharingReview.privateResources',
-                      '{{count}} private machine or project resources are only visible to you.',
-                      { count: privateCount }
-                    )
-                  : sharingReviewState.teamLooksEmpty
-                    ? t(
-                        'inbox.sharingReview.emptyTeam',
-                        'Nothing is visible in this team workspace yet. Ask a teammate to share a machine or project if you expected to see their conversations.'
-                      )
-                    : t(
-                        'inbox.sharingReview.noLocalResources',
-                        'No team machines or local projects are visible to you. A teammate may need to share them before their local conversations appear.'
-                      ),
-              updatedAt: item.updatedAt,
-              unread: item.readAt === undefined,
-              actionLabel:
-                sharingReviewState.actionTarget === 'machines'
-                  ? t('inbox.sharingReview.actionDevices', 'Review devices')
-                  : sharingReviewState.actionTarget === 'projects'
-                    ? t('inbox.sharingReview.action', 'Review projects')
-                    : undefined,
-            };
-          }
-          if (item.kind === 'permission_requested') {
-            const isQuestion = item.requestKind === 'ask_user_question';
-            return {
-              id: item._id,
-              kind: item.kind,
-              title: item.title || t('sessions.untitled', 'Untitled session'),
-              description: isQuestion
-                ? t('inbox.permission.question', 'The agent has a question for you.')
-                : item.toolLabel
-                  ? t('inbox.permission.tool', 'Approval needed: {{tool}}', {
-                      tool: item.toolLabel,
-                    })
-                  : t('inbox.permission.default', 'The agent is waiting for your approval.'),
-              updatedAt: item.updatedAt,
-              unread: item.readAt === undefined,
-              actionLabel: t('inbox.openConversation', 'Open conversation'),
-            };
-          }
-          return {
-            id: item._id,
-            kind: item.kind,
-            title: item.title || t('sessions.untitled', 'Untitled session'),
-            description: t('inbox.sessionCompleted', 'Session completed.'),
-            updatedAt: item.updatedAt,
-            unread: item.readAt === undefined,
-            actionLabel: t('inbox.openConversation', 'Open conversation'),
-          };
-        }),
+            .filter(
+              (item) =>
+                item.kind !== 'sharing_review' ||
+                (sharingReviewState.ready && sharingReviewState.active)
+            )
+            .map((item) => {
+              if (item.kind === 'sharing_review') {
+                const privateCount =
+                  sharingReviewState.privateMachineCount + sharingReviewState.privateProjectCount;
+                return {
+                  id: item._id,
+                  kind: item.kind,
+                  title: t('inbox.sharingReview.title', 'Review what your team can see'),
+                  description:
+                    privateCount > 0
+                      ? t(
+                          'inbox.sharingReview.privateResources',
+                          '{{count}} private machine or project resources are only visible to you.',
+                          { count: privateCount }
+                        )
+                      : sharingReviewState.teamLooksEmpty
+                        ? t(
+                            'inbox.sharingReview.emptyTeam',
+                            'Nothing is visible in this team workspace yet. Ask a teammate to share a machine or project if you expected to see their conversations.'
+                          )
+                        : t(
+                            'inbox.sharingReview.noLocalResources',
+                            'No team machines or local projects are visible to you. A teammate may need to share them before their local conversations appear.'
+                          ),
+                  updatedAt: item.updatedAt,
+                  unread: item.readAt === undefined,
+                  actionLabel:
+                    sharingReviewState.actionTarget === 'machines'
+                      ? t('inbox.sharingReview.actionDevices', 'Review devices')
+                      : sharingReviewState.actionTarget === 'projects'
+                        ? t('inbox.sharingReview.action', 'Review projects')
+                        : undefined,
+                };
+              }
+              if (item.kind === 'permission_requested') {
+                const isQuestion = item.requestKind === 'ask_user_question';
+                return {
+                  id: item._id,
+                  kind: item.kind,
+                  title: item.title || t('sessions.untitled', 'Untitled session'),
+                  description: isQuestion
+                    ? t('inbox.permission.question', 'The agent has a question for you.')
+                    : item.toolLabel
+                      ? t('inbox.permission.tool', 'Approval needed: {{tool}}', {
+                          tool: item.toolLabel,
+                        })
+                      : t('inbox.permission.default', 'The agent is waiting for your approval.'),
+                  updatedAt: item.updatedAt,
+                  unread: item.readAt === undefined,
+                  actionLabel: t('inbox.openConversation', 'Open conversation'),
+                };
+              }
+              return {
+                id: item._id,
+                kind: item.kind,
+                title: item.title || t('sessions.untitled', 'Untitled session'),
+                description: t('inbox.sessionCompleted', 'Session completed.'),
+                updatedAt: item.updatedAt,
+                unread: item.readAt === undefined,
+                actionLabel: t('inbox.openConversation', 'Open conversation'),
+              };
+            }),
     [
       inboxRows,
       isMobile,
@@ -7527,232 +7522,235 @@ function WorkspaceChatLanding({
           },
         });
         const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps = {
-    labels: {
-      title: t('chat.mobileNewChat.title', '新建对话'),
-      backAriaLabel: t('common.back', 'Back'),
-    },
-    targetNode: t('chat.mobileNewChat.title', 'New chat'),
-    coordinator: MobileInlinePickerCoordinator,
-    summary: (
-      <div {...stylex.props(landingStyles.inlineSummary)}>
-        <MobileInlinePicker
-          id="new-machine"
-          value={mobileProjectSelectedMachineId}
-          options={mobileProjectMachines.map((machine) => ({
-            value: machine.id,
-            label: machine.name,
-            disabled: Boolean(machine.disabledReason),
-            description:
-              machine.disabledReason ??
-              (activeAgentRole && machine.id !== mobileProjectSelectedMachineId
-                ? t(
-                    'chat.mobileNewChat.switchClearsRole',
-                    'Changing machine clears the selected Role'
-                  )
-                : machine.cloud
-                  ? `${formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)} · ${formatCloudMachineDisplayStateLabel(machine.cloud.displayState, t)}`
-                  : machine.resources
-                    ? formatMachineResourceText(
-                        machine.resources,
-                        t('chat.machineSelector.diskFreeSuffix', 'free')
-                      )
-                    : undefined),
-          }))}
-          onChange={(id) => {
-            setRestoreMobileProject(false);
-            if (id !== mobileProjectSelectedMachineId) {
-              if (activeAgentRole) handleAgentRoleSelect(null);
-              handleMachineChange(id);
-            }
-          }}
-          ariaLabel={t('chat.mobileNewChat.machineLabel', 'Machine')}
-          triggerXstyle={landingStyles.inlineTrigger}
-          expansionPanelXstyle={landingStyles.inlinePanel}
-          triggerContent={mobileInlineValue(
-            mobileSheetSelectedCloudMachine ? (
-              <Cloud {...stylex.props(landingStyles.glyph16)} />
-            ) : (
-              <Monitor {...stylex.props(landingStyles.glyph16)} />
-            ),
-            mobileSheetSelectedCloudMachine
-              ? `${mobileSheetSelectedMachineLabel ?? mobileSheetSelectedCloudMachine.displayName} (${formatCloudMachineShapeCompactLabel(mobileSheetSelectedCloudMachine.shape, t)})`
-              : (mobileSheetSelectedMachineLabel ??
-                  t('chat.machineSelector.placeholder', 'Machine'))
-          )}
-        />
-        {mobileSheetSelectedCloudMachine && mobileProjectSelectedMachineId ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="mini"
-            onClick={() => openSettings('machines', { machineId: mobileProjectSelectedMachineId })}
-          >
-            <SlidersHorizontal {...stylex.props(landingStyles.glyph16)} aria-hidden="true" />
-            {t('cloudMachines.openSettingsAction', 'Cloud machine settings')}
-          </Button>
-        ) : null}
-        <MobileInlinePicker
-          id="new-project"
-          preserveOptionOrder
-          value={mobileInlineProjectValue}
-          options={mobileInlineProjects}
-          onChange={(value) => {
-            setRestoreMobileProject(false);
-            const item = mobileInlineProjects.find((entry) => entry.value === value);
-            if (value === '__add_local__') handleAddLocalProject();
-            else if (value === '__connect_github__') handleConnectGitRepo();
-            else if (item?.selection) handleDesktopProjectChange(item.selection);
-          }}
-          ariaLabel={t('chat.projectPicker.title', 'Project')}
-          searchable
-          searchPlaceholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-          triggerXstyle={landingStyles.inlineTrigger}
-          expansionPanelXstyle={landingStyles.inlinePanel}
-          triggerContent={mobileInlineValue(mobileProjectIcon, mobileSheetTargetLabel)}
-        />
-        {mobileBranchVisible ? (
-          <div {...stylex.props(landingStyles.inlineBranchRow)}>
-            {mobileLocalGitProject ? (
-              <div {...stylex.props(landingStyles.inlineWorktree)}>
-                <WorktreeCheckboxPill
-                  checked={effectiveWorkdirMode === 'worktree'}
-                  onCheckedChange={(checked) =>
-                    handleWorkdirModeChange(checked ? 'worktree' : 'local')
+          labels: {
+            title: t('chat.mobileNewChat.title', '新建对话'),
+            backAriaLabel: t('common.back', 'Back'),
+          },
+          targetNode: t('chat.mobileNewChat.title', 'New chat'),
+          coordinator: MobileInlinePickerCoordinator,
+          summary: (
+            <div {...stylex.props(landingStyles.inlineSummary)}>
+              <MobileInlinePicker
+                id="new-machine"
+                value={mobileProjectSelectedMachineId}
+                options={mobileProjectMachines.map((machine) => ({
+                  value: machine.id,
+                  label: machine.name,
+                  disabled: Boolean(machine.disabledReason),
+                  description:
+                    machine.disabledReason ??
+                    (activeAgentRole && machine.id !== mobileProjectSelectedMachineId
+                      ? t(
+                          'chat.mobileNewChat.switchClearsRole',
+                          'Changing machine clears the selected Role'
+                        )
+                      : machine.cloud
+                        ? `${formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)} · ${formatCloudMachineDisplayStateLabel(machine.cloud.displayState, t)}`
+                        : machine.resources
+                          ? formatMachineResourceText(
+                              machine.resources,
+                              t('chat.machineSelector.diskFreeSuffix', 'free')
+                            )
+                          : undefined),
+                }))}
+                onChange={(id) => {
+                  setRestoreMobileProject(false);
+                  if (id !== mobileProjectSelectedMachineId) {
+                    if (activeAgentRole) handleAgentRoleSelect(null);
+                    handleMachineChange(id);
                   }
-                  loading={worktreeLoading}
-                  disabled={!worktreeAvailable || worktreeLoading}
-                  disabledReason={worktreeUnavailableReason}
+                }}
+                ariaLabel={t('chat.mobileNewChat.machineLabel', 'Machine')}
+                triggerXstyle={landingStyles.inlineTrigger}
+                expansionPanelXstyle={landingStyles.inlinePanel}
+                triggerContent={mobileInlineValue(
+                  mobileSheetSelectedCloudMachine ? (
+                    <Cloud {...stylex.props(landingStyles.glyph16)} />
+                  ) : (
+                    <Monitor {...stylex.props(landingStyles.glyph16)} />
+                  ),
+                  mobileSheetSelectedCloudMachine
+                    ? `${mobileSheetSelectedMachineLabel ?? mobileSheetSelectedCloudMachine.displayName} (${formatCloudMachineShapeCompactLabel(mobileSheetSelectedCloudMachine.shape, t)})`
+                    : (mobileSheetSelectedMachineLabel ??
+                        t('chat.machineSelector.placeholder', 'Machine'))
+                )}
+              />
+              {mobileSheetSelectedCloudMachine && mobileProjectSelectedMachineId ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="mini"
+                  onClick={() =>
+                    openSettings('machines', { machineId: mobileProjectSelectedMachineId })
+                  }
+                >
+                  <SlidersHorizontal {...stylex.props(landingStyles.glyph16)} aria-hidden="true" />
+                  {t('cloudMachines.openSettingsAction', 'Cloud machine settings')}
+                </Button>
+              ) : null}
+              <MobileInlinePicker
+                id="new-project"
+                preserveOptionOrder
+                value={mobileInlineProjectValue}
+                options={mobileInlineProjects}
+                onChange={(value) => {
+                  setRestoreMobileProject(false);
+                  const item = mobileInlineProjects.find((entry) => entry.value === value);
+                  if (value === '__add_local__') handleAddLocalProject();
+                  else if (value === '__connect_github__') handleConnectGitRepo();
+                  else if (item?.selection) handleDesktopProjectChange(item.selection);
+                }}
+                ariaLabel={t('chat.projectPicker.title', 'Project')}
+                searchable
+                searchPlaceholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
+                triggerXstyle={landingStyles.inlineTrigger}
+                expansionPanelXstyle={landingStyles.inlinePanel}
+                triggerContent={mobileInlineValue(mobileProjectIcon, mobileSheetTargetLabel)}
+              />
+              {mobileBranchVisible ? (
+                <div {...stylex.props(landingStyles.inlineBranchRow)}>
+                  {mobileLocalGitProject ? (
+                    <div {...stylex.props(landingStyles.inlineWorktree)}>
+                      <WorktreeCheckboxPill
+                        checked={effectiveWorkdirMode === 'worktree'}
+                        onCheckedChange={(checked) =>
+                          handleWorkdirModeChange(checked ? 'worktree' : 'local')
+                        }
+                        loading={worktreeLoading}
+                        disabled={!worktreeAvailable || worktreeLoading}
+                        disabledReason={worktreeUnavailableReason}
+                      />
+                    </div>
+                  ) : null}
+                  <div {...stylex.props(landingStyles.inlineBranchBody)}>
+                    <MobileInlinePicker
+                      id="new-branch"
+                      value={currentBranch}
+                      onChange={setCurrentBranch}
+                      options={mobileSheetBranchOptions}
+                      disabled={
+                        isBranchDisabled ||
+                        (mobileLocalGitProject && effectiveWorkdirMode !== 'worktree')
+                      }
+                      loading={
+                        contextType === 'local' &&
+                        !selectedLocalBranch &&
+                        (loadingLocalGitState || runtimeInitializing)
+                      }
+                      searchable
+                      onOpenChange={contextType === 'local' ? setBranchPickerOpen : undefined}
+                      onQueryChange={onBranchSearchQueryChange}
+                      disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
+                      onReachEnd={branchListHasMore ? onBranchListEnd : undefined}
+                      footer={branchListFooter}
+                      emptyText={
+                        isGitHubBranchList && searchingRepoBranches
+                          ? t('chat.branchSearching', { defaultValue: 'Searching branches...' })
+                          : undefined
+                      }
+                      ariaLabel={t('chat.branchPlaceholder', 'Branch')}
+                      triggerXstyle={landingStyles.inlineBranchTrigger}
+                      expansionPanelXstyle={landingStyles.inlinePanel}
+                      triggerContent={
+                        <>
+                          <GitBranch {...stylex.props(landingStyles.inlineBranchGlyph)} />
+                          <span {...stylex.props(landingStyles.inlineBranchLabel)}>
+                            {mobileBranchLabel}
+                          </span>
+                          <ChevronsUpDown {...stylex.props(landingStyles.inlineBranchChevron)} />
+                        </>
+                      }
+                    />
+                  </div>
+                </div>
+              ) : null}
+              {embedding?.accessory}
+            </div>
+          ),
+          composer: (
+            <ErrorBoundary
+              name="MobileNewChatSheetComposer"
+              variant="section"
+              resetKeys={[workspaceId, workspaceSlug, contextType, mobileNewChatOpen]}
+            >
+              <div {...stylex.props(landingStyles.inlineComposer)}>
+                <input
+                  ref={attachmentInputRef}
+                  type="file"
+                  multiple
+                  {...stylex.props(landingStyles.hidden)}
+                  onChange={handleAttachmentInputChange}
+                />
+                {composerNoticeNode ? (
+                  <div {...stylex.props(landingStyles.inlineNotice)}>{composerNoticeNode}</div>
+                ) : null}
+                <ChatComposer
+                  tone={tone}
+                  variant="session"
+                  autoResize
+                  xstyle={landingStyles.minHeightZero}
+                  mentionSource={mentionSource}
+                  availableCommands={availableCommands}
+                  skillAgent={skillAgent}
+                  promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
+                  promptRef={promptTextareaRef}
+                  promptValue={submitting ? '' : prompt}
+                  onPromptChange={setPrompt}
+                  onPromptKeyDown={handlePromptKeyDown}
+                  onPromptPaste={handlePromptPaste}
+                  onImageDrop={submitting ? undefined : handleImageDrop}
+                  imageDropDisabled={submitting}
+                  promptPlaceholder={promptPlaceholder}
+                  compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
+                  promptDisabled={submitting}
+                  preservePromptFocus={usesMobileKeyboardAction}
+                  promptRows={2}
+                  maxRows={11}
+                  promptEnterKeyHint={promptEnterKeyHint}
+                  focusOnContainerClick
+                  pastedTextDrafts={submitting ? [] : pastedTextDrafts}
+                  onPastedTextDraftsChange={submitting ? undefined : setPastedTextDrafts}
+                  onMentionRangesChange={handleMentionRangesChange}
+                  persistedMentions={persistedMentionRanges}
+                  imageItems={submitting ? [] : imageItems}
+                  attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
+                  onAttachmentAddClick={handleOpenAttachmentPicker}
+                  onImageRemove={submitting ? undefined : handleRemoveImage}
+                  onImageRetry={submitting ? undefined : handleRetryImage}
+                  fileItems={submitting ? [] : fileItems}
+                  onFileRemove={submitting ? undefined : handleRemoveFile}
+                  onFileRetry={submitting ? undefined : handleRetryFile}
+                  mcp={mcpSelection.menu}
+                  footerSelector={mobileSheetFooterSelectorNode}
+                  statusMessage={visibleComposerStatus?.message}
+                  statusTone={visibleComposerStatus?.tone}
+                  primaryAction={
+                    <Button
+                      type="button"
+                      icon
+                      variant="primary"
+                      size="medium"
+                      shape="pill"
+                      onClick={() => {
+                        void handleSubmit();
+                      }}
+                      onMouseDown={(event) => event.preventDefault()}
+                      disabled={submitDisabled}
+                      data-testid="composer-send"
+                      aria-label={submitDisabled ? t('chat.submitting') : t('chat.send')}
+                    >
+                      {submitting ? (
+                        <Spinner size="small" />
+                      ) : (
+                        <ArrowUp {...stylex.props(landingStyles.glyph16)} />
+                      )}
+                    </Button>
+                  }
                 />
               </div>
-            ) : null}
-            <div {...stylex.props(landingStyles.inlineBranchBody)}>
-              <MobileInlinePicker
-                id="new-branch"
-                value={currentBranch}
-                onChange={setCurrentBranch}
-                options={mobileSheetBranchOptions}
-                disabled={
-                  isBranchDisabled || (mobileLocalGitProject && effectiveWorkdirMode !== 'worktree')
-                }
-                loading={
-                  contextType === 'local' &&
-                  !selectedLocalBranch &&
-                  (loadingLocalGitState || runtimeInitializing)
-                }
-                searchable
-                onOpenChange={contextType === 'local' ? setBranchPickerOpen : undefined}
-                onQueryChange={onBranchSearchQueryChange}
-                disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
-                onReachEnd={branchListHasMore ? onBranchListEnd : undefined}
-                footer={branchListFooter}
-                emptyText={
-                  isGitHubBranchList && searchingRepoBranches
-                    ? t('chat.branchSearching', { defaultValue: 'Searching branches...' })
-                    : undefined
-                }
-                ariaLabel={t('chat.branchPlaceholder', 'Branch')}
-                triggerXstyle={landingStyles.inlineBranchTrigger}
-                expansionPanelXstyle={landingStyles.inlinePanel}
-                triggerContent={
-                  <>
-                    <GitBranch {...stylex.props(landingStyles.inlineBranchGlyph)} />
-                    <span {...stylex.props(landingStyles.inlineBranchLabel)}>
-                      {mobileBranchLabel}
-                    </span>
-                    <ChevronsUpDown {...stylex.props(landingStyles.inlineBranchChevron)} />
-                  </>
-                }
-              />
-            </div>
-          </div>
-        ) : null}
-        {embedding?.accessory}
-      </div>
-    ),
-    composer: (
-      <ErrorBoundary
-        name="MobileNewChatSheetComposer"
-        variant="section"
-        resetKeys={[workspaceId, workspaceSlug, contextType, mobileNewChatOpen]}
-      >
-        <div {...stylex.props(landingStyles.inlineComposer)}>
-          <input
-            ref={attachmentInputRef}
-            type="file"
-            multiple
-            {...stylex.props(landingStyles.hidden)}
-            onChange={handleAttachmentInputChange}
-          />
-          {composerNoticeNode ? (
-            <div {...stylex.props(landingStyles.inlineNotice)}>{composerNoticeNode}</div>
-          ) : null}
-          <ChatComposer
-            tone={tone}
-            variant="session"
-            autoResize
-            xstyle={landingStyles.minHeightZero}
-            mentionSource={mentionSource}
-            availableCommands={availableCommands}
-            skillAgent={skillAgent}
-            promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
-            promptRef={promptTextareaRef}
-            promptValue={submitting ? '' : prompt}
-            onPromptChange={setPrompt}
-            onPromptKeyDown={handlePromptKeyDown}
-            onPromptPaste={handlePromptPaste}
-            onImageDrop={submitting ? undefined : handleImageDrop}
-            imageDropDisabled={submitting}
-            promptPlaceholder={promptPlaceholder}
-            compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
-            promptDisabled={submitting}
-            preservePromptFocus={usesMobileKeyboardAction}
-            promptRows={2}
-            maxRows={11}
-            promptEnterKeyHint={promptEnterKeyHint}
-            focusOnContainerClick
-            pastedTextDrafts={submitting ? [] : pastedTextDrafts}
-            onPastedTextDraftsChange={submitting ? undefined : setPastedTextDrafts}
-            onMentionRangesChange={handleMentionRangesChange}
-            persistedMentions={persistedMentionRanges}
-            imageItems={submitting ? [] : imageItems}
-            attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
-            onAttachmentAddClick={handleOpenAttachmentPicker}
-            onImageRemove={submitting ? undefined : handleRemoveImage}
-            onImageRetry={submitting ? undefined : handleRetryImage}
-            fileItems={submitting ? [] : fileItems}
-            onFileRemove={submitting ? undefined : handleRemoveFile}
-            onFileRetry={submitting ? undefined : handleRetryFile}
-            mcp={mcpSelection.menu}
-            footerSelector={mobileSheetFooterSelectorNode}
-            statusMessage={visibleComposerStatus?.message}
-            statusTone={visibleComposerStatus?.tone}
-            primaryAction={
-              <Button
-                type="button"
-                icon
-                variant="primary"
-                size="medium"
-                shape="pill"
-                onClick={() => {
-                  void handleSubmit();
-                }}
-                onMouseDown={(event) => event.preventDefault()}
-                disabled={submitDisabled}
-                data-testid="composer-send"
-                aria-label={submitDisabled ? t('chat.submitting') : t('chat.send')}
-              >
-                {submitting ? (
-                  <Spinner size="small" />
-                ) : (
-                  <ArrowUp {...stylex.props(landingStyles.glyph16)} />
-                )}
-              </Button>
-            }
-          />
-        </div>
-      </ErrorBoundary>
-    ),
-  };
+            </ErrorBoundary>
+          ),
+        };
 
         return mobileNewChatSheetContentProps;
       })()
@@ -8433,10 +8431,7 @@ function WorkspaceChatLanding({
           }}
           onConfigureAgents={() => openSettings('agents', { machineId: pairedMachineId })}
           cloudMachineProvision={
-            cloudMachinesDeveloperGate &&
-            workspaceId &&
-            cloudMachineWorkspaceAccess?.supported &&
-            cloudMachineWorkspaceAccess.status === 'active'
+            workspaceId && cloudMachineWorkspaceAccess
               ? {
                   access: cloudMachineWorkspaceAccess,
                   onProvision: async ({ displayName, shape }) => {

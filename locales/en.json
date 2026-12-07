@@ -7924,16 +7924,12 @@
   "workspace.projects.configureAgents": "Configure agents",
   "workspace.projects.defaultMcp.editMachineDefaults": "Edit machine defaults",
   "workspace.projects.defaultMcp.addConnection": "Add connection",
-  "settings.plugins.openMachineSettings": "Open {{machine}} settings",
-  "settings.mcp.viewMachine": "View machine",
   "settings.agentRoles.form.addAgentOnMachine": "Add an agent on {{machine}}",
   "settings.agentRoles.leaveTitle": "Leave without saving?",
   "settings.agentRoles.leaveDescription": "Your changes to this role will be lost.",
   "settings.agentRoles.leaveConfirm": "Leave",
   "settings.memory.addMemory": "Add a memory",
-  "settings.memory.openMachineSettings": "Open machine settings",
   "settings.memory.configureAgents": "Configure agents",
-  "lodyAgentConnections.openMachineSettings": "Open machine settings",
   "settings.machines.ownerFilter": "Owner: {{name}}",
   "workspace.members.machineCount": "{{count}} machines",
   "billing.viewUsage": "View usage",
@@ -7944,5 +7940,7 @@
   "settings.plugins.themeWindowHelp": "Applies to this window only; closing the workspace restores your appearance.",
   "workflow.importRow": "Import a recipe",
   "workflow.importRowHelper": "A recipe folder adds its Roles, Prompt Shortcuts and Schedules to one of your agents.",
-  "workflow.exportRow": "Export a workflow"
+  "workflow.exportRow": "Export a workflow",
+  "settings.machines.openNamedSettings": "Open {{machine}} settings",
+  "settings.machines.openSettings": "Open machine settings"
 }
