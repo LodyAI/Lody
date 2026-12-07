@@ -152,9 +152,10 @@ import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
-import { useAutoWakeCloudMachineOnIntent } from '@/hooks/use-ensure-cloud-machine-awake';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   formatCloudMachineProvisionStage,
+  isCloudMachineWakeable,
   isProvisioningCloudMachineLifecycle,
   isReadyCloudMachineLifecycle,
 } from '@/lib/cloud-machines';
@@ -1579,7 +1580,29 @@ function CloudMachineAutoWakeBridge({
   machineId: MachineId;
   enabled: boolean;
 }) {
-  useAutoWakeCloudMachineOnIntent({ intentKey, machineId, enabled });
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const cloudMachine = cloudMachinesById.get(machineId);
+  const isWakeable = isCloudMachineWakeable(cloudMachine);
+  const lastWokenIntentKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const resolvedKey = enabled && intentKey ? intentKey : null;
+    if (!resolvedKey) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    if (lastWokenIntentKeyRef.current === resolvedKey) {
+      return;
+    }
+    if (!isWakeable) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    lastWokenIntentKeyRef.current = resolvedKey;
+    void ensureCloudMachineAwake(machineId, { reason: 'send' });
+  }, [enabled, ensureCloudMachineAwake, intentKey, isWakeable, machineId]);
+
   return null;
 }
 
@@ -1611,7 +1634,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const isCloudWakingForConfig = isReadyCloudMachine && !realOnlineMachineIds.has(machine.id);
   const shouldDeferRuntimeCheckForCloud = isCloudProvisioning || isCloudWakingForConfig;
   const canAutoWakeCloudMachine = Boolean(
-    platform?.capabilities.has('cloudAccount') && isReadyCloudMachine && open
+    platform?.capabilities.has('cloudAccount') && isCloudWakingForConfig && open
   );
   const [accountsRefreshVersion, setAccountsRefreshVersion] = useState(0);
   const draftConfigIdRef = useRef<AgentConfigId | null>(null);

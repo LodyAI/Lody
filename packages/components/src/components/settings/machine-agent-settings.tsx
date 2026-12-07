@@ -70,10 +70,7 @@ import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
 import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
 import { cloudMachinesDeveloperGateAtom } from '@/atoms/settings';
 import { useOnlineMachineIds, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
-import {
-  useAutoWakeCloudMachineOnIntent,
-  useEnsureCloudMachineAwake,
-} from '@/hooks/use-ensure-cloud-machine-awake';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
@@ -1148,19 +1145,6 @@ export function MachineAgentSettings({
         isWaking: selectedIsCloudWaking,
       })
     : null;
-
-  useAutoWakeCloudMachineOnIntent({
-    intentKey:
-      mode === 'agents' && resolvedSelectedMachine
-        ? `settings-agents:${resolvedSelectedMachine.id}`
-        : null,
-    machineId: resolvedSelectedMachine?.id ?? null,
-    enabled:
-      mode === 'agents' &&
-      Boolean(
-        selectedCloudMachine && isReadyCloudMachineLifecycle(selectedCloudMachine.lifecycleState)
-      ),
-  });
 
   const selectedEffectiveRpcOnline =
     selectedIsOnline && (!selectedCloudMachine || selectedRealIsOnline);
