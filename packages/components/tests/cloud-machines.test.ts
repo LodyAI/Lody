@@ -20,20 +20,31 @@ import {
 } from '../src/atoms/presence';
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
+  buildCloudMachineDisplayInfo,
+  buildDesktopMachineOptions,
+  buildMobileProjectMachines,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
   canUserRunScheduleOnMachine,
+  createCloudMachineProvisionTrackerState,
+  detectCloudMachineProvisionTransitions,
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineDisplayStateShortLabel,
   formatCloudMachineLastError,
+  formatCloudMachineProvisionStage,
   formatCloudMachineShapeCompactLabel,
   formatCloudMachineShapeLabel,
   isCloudMachineWakeable,
   isHostedCloudMachineTarget,
+  isPendingCloudMachineReadyForAutoSelect,
   isReadyCloudMachineLifecycle,
   isWorkspaceServicePrincipalForWorkspace,
   machineSupportsManagedCloudSchedules,
   mapCloudMachineOperationError,
   mapCloudMachineRedemptionError,
   resolveCloudMachineDisplayState,
+  resolveCloudMachineQuotaCounts,
+  selectWorkspaceCloudMachines,
 } from '../src/lib/cloud-machines';
 import {
   CloudMachineScheduleAlarmError,
@@ -108,6 +119,11 @@ describe('cloudMachines contract and error-code mapping', () => {
         cloudOperations.cloudMachines.provision,
         cloudApi.cloudMachines.provision,
         'cloudMachines:provision',
+      ],
+      [
+        cloudOperations.cloudMachines.startProvision,
+        cloudApi.cloudMachines.startProvision,
+        'cloudMachines:startProvision',
       ],
       [
         cloudOperations.cloudMachines.ensureAwake,
@@ -973,5 +989,486 @@ describe('cloud machine synchronous alarm helpers', () => {
     expect(err).toBeInstanceOf(Error);
     expect(err.name).toBe('CloudMachineScheduleAlarmError');
     expect(err.message).toBe('Connect to the internet');
+  });
+});
+
+describe('cloud machine provisioning lifecycle, decoding, error mapping, notifications, and mobile placeholders', () => {
+  it('decodes startProvision, listReadyForWorkspace, and getWorkspaceAccess for both new and legacy backend payloads', () => {
+    expect(cloudOperations.cloudMachines.startProvision.kind).toBe('action');
+    expect(cloudOperations.cloudMachines.startProvision.decode).toBeDefined();
+
+    const legacyMachinePayload = {
+      id: 'cm-legacy',
+      workspaceId: 'ws-1',
+      lodyMachineId: 'cloud-legacy',
+      displayName: 'Legacy Box',
+      shape: 'm-4',
+      appliedShape: 'm-4',
+      lifecycleState: 'provisioning',
+      powerState: 'waking',
+      lastWokenAt: null,
+      lastError: null,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const decodedLegacyStart = cloudOperations.cloudMachines.startProvision.decode!({
+      machine: legacyMachinePayload,
+    });
+    expect(decodedLegacyStart.ok).toBe(true);
+    if (decodedLegacyStart.ok) {
+      expect(decodedLegacyStart.data.machine).toMatchObject({
+        lodyMachineId: 'cloud-legacy',
+        provisionStage: null,
+        provisionStartedAt: null,
+        region: '',
+      });
+    }
+
+    const modernMachinePayload = {
+      ...legacyMachinePayload,
+      id: 'cm-modern',
+      lodyMachineId: 'cloud-modern',
+      provisionStage: 'booting_daemon',
+      provisionStartedAt: 12345,
+      region: 'iad',
+    };
+    const decodedModernStart = cloudOperations.cloudMachines.startProvision.decode!({
+      machine: modernMachinePayload,
+    });
+    expect(decodedModernStart.ok).toBe(true);
+    if (decodedModernStart.ok) {
+      expect(decodedModernStart.data.machine).toMatchObject({
+        lodyMachineId: 'cloud-modern',
+        provisionStage: 'booting_daemon',
+        provisionStartedAt: 12345,
+        region: 'iad',
+      });
+    }
+
+    const decodedAccessModern = cloudOperations.cloudMachines.getWorkspaceAccess.decode!({
+      workspaceId: 'ws-1',
+      supported: true,
+      status: 'active',
+      maxMachines: 1,
+      activeMachineCount: 1,
+      readyMachineCount: 0,
+      provisioningMachineCount: 1,
+      defaultShape: 'm-4',
+      allowedShapes: ['m-4', 'm-8'],
+      region: 'iad',
+      activatedAt: 100,
+    });
+    expect(decodedAccessModern.ok).toBe(true);
+    if (decodedAccessModern.ok) {
+      expect(decodedAccessModern.data).toMatchObject({
+        readyMachineCount: 0,
+        provisioningMachineCount: 1,
+      });
+    }
+  });
+
+  it('promotes provisioning to a first-class display state and formats all stages', () => {
+    const provMachine = makeCloudMachine({
+      lodyMachineId: 'cloud-prov',
+      lifecycleState: 'provisioning',
+      powerState: 'waking',
+      provisionStage: 'creating_machine',
+      region: 'iad',
+    });
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: provMachine,
+        isRealOnline: false,
+        isWaking: true,
+      })
+    ).toBe('provisioning');
+    expect(
+      buildCloudMachineDisplayInfo({
+        cloudMachine: provMachine,
+        isRealOnline: false,
+        isWaking: false,
+      })
+    ).toEqual({
+      shape: 'm-4',
+      region: 'iad',
+      displayState: 'provisioning',
+      provisionStage: 'creating_machine',
+    });
+    expect(formatCloudMachineDisplayStateLabel('provisioning', t)).toBe('Creating…');
+    expect(formatCloudMachineDisplayStateShortLabel('provisioning', t)).toBe('Creating…');
+    expect(formatCloudMachineProvisionStage('creating_volume', t)).toContain('storage volume');
+    expect(formatCloudMachineProvisionStage('creating_machine', t)).toContain('compute instance');
+    expect(formatCloudMachineProvisionStage('booting_daemon', t)).toContain('Lody daemon');
+    expect(formatCloudMachineProvisionStage('waiting_for_online', t)).toContain('come online');
+    expect(formatCloudMachineProvisionStage(null, t)).toContain('Preparing');
+  });
+
+  it('selects workspace cloud machines cleanly and resolves quota counts with legacy fallback', () => {
+    const failedOld = makeCloudMachine({
+      id: 'cm-err-old',
+      lodyMachineId: 'cloud-err',
+      lifecycleState: 'error',
+      updatedAt: 50,
+    });
+    const provNew = makeCloudMachine({
+      id: 'cm-prov',
+      lodyMachineId: 'cloud-prov',
+      lifecycleState: 'provisioning',
+      updatedAt: 100,
+    });
+    const readyNew = makeCloudMachine({
+      id: 'cm-ready',
+      lodyMachineId: 'cloud-ready',
+      lifecycleState: 'ready',
+      updatedAt: 200,
+    });
+    const selection = selectWorkspaceCloudMachines([failedOld, provNew, readyNew]);
+    expect(selection.primaryReady?.id).toBe('cm-ready');
+    expect(selection.primaryProvisioning?.id).toBe('cm-prov');
+    expect(selection.primaryFailed?.id).toBe('cm-err-old');
+
+    const fallbackQuota = resolveCloudMachineQuotaCounts(
+      { activeMachineCount: 1, maxMachines: 1 },
+      [provNew]
+    );
+    expect(fallbackQuota).toEqual({
+      readyCount: 0,
+      provisioningCount: 1,
+      activeCount: 1,
+      maxMachines: 1,
+      hasQuotaAvailable: false,
+    });
+
+    const serverQuota = resolveCloudMachineQuotaCounts(
+      { activeMachineCount: 1, maxMachines: 2, readyMachineCount: 1, provisioningMachineCount: 0 },
+      []
+    );
+    expect(serverQuota).toEqual({
+      readyCount: 1,
+      provisioningCount: 0,
+      activeCount: 1,
+      maxMachines: 2,
+      hasQuotaAvailable: true,
+    });
+  });
+
+  it('maps operation error codes and safely formats sanitized vs raw lastError values', () => {
+    const codes = [
+      'quota_exceeded',
+      'machine_busy',
+      'tonbo_machine_cleanup_pending',
+      'shape_not_allowed',
+      'grant_not_active',
+      'not_authorized',
+      'tonbo_not_configured',
+      'daemon_boot_failed',
+    ] as const;
+    const seen = new Set<string>();
+    for (const code of codes) {
+      const msg = mapCloudMachineOperationError({ data: { code } }, 'Fallback', t);
+      expect(msg).not.toBe('Fallback');
+      expect(msg.length).toBeGreaterThan(10);
+      seen.add(msg);
+    }
+    expect(seen.size).toBe(codes.length);
+
+    expect(
+      formatCloudMachineLastError('Cloud machine timed out waiting for daemon startup.', t)
+    ).toBe('Cloud machine timed out waiting for daemon startup.');
+    const fallback =
+      'Cloud machine encountered an error. Try waking it again, or remove and recreate it.';
+    expect(formatCloudMachineLastError('{"error":"bad_gateway","status":502}', t)).toBe(fallback);
+    expect(
+      formatCloudMachineLastError('Error: boom\n    at provision (convex/cloud.ts:42:9)', t)
+    ).toBe(fallback);
+    expect(formatCloudMachineLastError('[CONVEX A(cloudMachines:startProvision)] fail', t)).toBe(
+      fallback
+    );
+    expect(formatCloudMachineLastError('x'.repeat(245), t)).toBe(fallback);
+  });
+
+  it('preserves provisioning notification tracker across transient null auth flickers and resets on workspace switch', () => {
+    const tracker = createCloudMachineProvisionTrackerState();
+    const prov = makeCloudMachine({
+      id: 'cm-1',
+      workspaceId: 'ws-1',
+      lodyMachineId: 'cloud-1',
+      lifecycleState: 'provisioning',
+    });
+    const ready = makeCloudMachine({
+      id: 'cm-1',
+      workspaceId: 'ws-1',
+      lodyMachineId: 'cloud-1',
+      lifecycleState: 'ready',
+    });
+
+    expect(
+      detectCloudMachineProvisionTransitions({ tracker, workspaceId: 'ws-1', machines: [prov] })
+    ).toEqual([]);
+
+    expect(
+      detectCloudMachineProvisionTransitions({ tracker, workspaceId: null, machines: undefined })
+    ).toEqual([]);
+    expect(
+      detectCloudMachineProvisionTransitions({ tracker, workspaceId: null, machines: [] })
+    ).toEqual([]);
+
+    const afterFlicker = detectCloudMachineProvisionTransitions({
+      tracker,
+      workspaceId: 'ws-1',
+      machines: [ready],
+    });
+    expect(afterFlicker).toHaveLength(1);
+    expect(afterFlicker[0]).toMatchObject({ kind: 'ready', machine: ready });
+
+    const ws2Prov = makeCloudMachine({
+      id: 'cm-2',
+      workspaceId: 'ws-2',
+      lodyMachineId: 'cloud-2',
+      lifecycleState: 'provisioning',
+    });
+    const ws2Err = makeCloudMachine({
+      id: 'cm-2',
+      workspaceId: 'ws-2',
+      lodyMachineId: 'cloud-2',
+      lifecycleState: 'error',
+      lastError: 'Daemon failed to register.',
+    });
+    expect(
+      detectCloudMachineProvisionTransitions({ tracker, workspaceId: 'ws-2', machines: [ws2Prov] })
+    ).toEqual([]);
+    const ws2Transition = detectCloudMachineProvisionTransitions({
+      tracker,
+      workspaceId: 'ws-2',
+      machines: [ws2Err],
+    });
+    expect(ws2Transition).toHaveLength(1);
+    expect(ws2Transition[0]).toMatchObject({ kind: 'error', machine: ws2Err });
+  });
+
+  it('builds mobile project machine options excluding unready cloud machines and appending disabled provisioning placeholders', () => {
+    const readyCloudId = 'cloud-ready' as MachineId;
+    const provCloudId = 'cloud-prov' as MachineId;
+    const errorCloudId = 'cloud-err' as MachineId;
+    const readyCloud = makeCloudMachine({
+      id: 'cm-r',
+      lodyMachineId: readyCloudId,
+      displayName: 'Alpha Ready Cloud',
+      lifecycleState: 'ready',
+      powerState: 'asleep',
+    });
+    const provCloud = makeCloudMachine({
+      id: 'cm-p',
+      lodyMachineId: provCloudId,
+      displayName: 'Beta Creating Cloud',
+      lifecycleState: 'provisioning',
+      powerState: 'waking',
+      provisionStage: 'booting_daemon',
+    });
+    const errCloud = makeCloudMachine({
+      id: 'cm-e',
+      lodyMachineId: errorCloudId,
+      displayName: 'Gamma Broken Cloud',
+      lifecycleState: 'error',
+    });
+
+    const machines = new Map<MachineId, MachineViewMeta>([
+      [
+        readyCloudId,
+        {
+          id: readyCloudId,
+          name: 'Alpha Ready Cloud',
+          ownerUserId: 'svc_ws_ws-1',
+          hostType: 'cloud',
+          cliVersion: '0.60.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+      [
+        errorCloudId,
+        {
+          id: errorCloudId,
+          name: 'Gamma Broken Cloud',
+          ownerUserId: 'svc_ws_ws-1',
+          hostType: 'cloud',
+          cliVersion: '',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+    ]);
+
+    const options = buildMobileProjectMachines({
+      machines,
+      onlineMachineIds: new Set<MachineId>([readyCloudId]),
+      localProjectMachineIds: new Set<MachineId>(),
+      cloudMachines: [readyCloud, provCloud, errCloud],
+      cloudMachinesById: new Map<MachineId, CloudMachineSummary>([
+        [readyCloudId, readyCloud],
+        [provCloudId, provCloud],
+        [errorCloudId, errCloud],
+      ]),
+      realOnlineMachineIds: new Set<MachineId>(),
+      wakingCloudMachineIds: new Set<MachineId>(),
+      onlineMachineResources: new Map(),
+      selectedMachineId: readyCloudId,
+      t,
+    });
+
+    expect(options.map((m) => m.id)).toEqual([readyCloudId, provCloudId]);
+    expect(options[0]).toMatchObject({
+      id: readyCloudId,
+      disabledReason: undefined,
+      cloud: expect.objectContaining({ displayState: 'asleep' }),
+    });
+    expect(options[1]).toMatchObject({
+      id: provCloudId,
+      name: 'Beta Creating Cloud',
+      online: false,
+      disabledReason: 'Creating…',
+      cloud: expect.objectContaining({
+        displayState: 'provisioning',
+        provisionStage: 'booting_daemon',
+      }),
+    });
+  });
+
+  it('guards desktopMachineOptions and pending auto-select during the waiting_for_online to ready window without duplicating entries', () => {
+    const provCloudId = 'cloud-waiting' as MachineId;
+    const errCloudId = 'cloud-failed' as MachineId;
+    const localId = 'local-mac' as MachineId;
+
+    const provCloud = makeCloudMachine({
+      id: 'cm-wait',
+      lodyMachineId: provCloudId,
+      displayName: 'Waiting Cloud',
+      lifecycleState: 'provisioning',
+      powerState: 'waking',
+      provisionStage: 'waiting_for_online',
+    });
+    const errCloud = makeCloudMachine({
+      id: 'cm-fail',
+      lodyMachineId: errCloudId,
+      displayName: 'Failed Cloud',
+      lifecycleState: 'error',
+    });
+
+    const reachableMachines = new Map<MachineId, MachineViewMeta>([
+      [
+        localId,
+        {
+          id: localId,
+          name: 'MacBook',
+          ownerUserId: 'user-1',
+          cliVersion: '0.60.0',
+          os: 'darwin',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+      [
+        provCloudId,
+        {
+          id: provCloudId,
+          name: 'Waiting Cloud',
+          ownerUserId: 'svc_ws_ws-1',
+          hostType: 'cloud',
+          cliVersion: '0.60.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+      [
+        errCloudId,
+        {
+          id: errCloudId,
+          name: 'Failed Cloud',
+          ownerUserId: 'svc_ws_ws-1',
+          hostType: 'cloud',
+          cliVersion: '0.60.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+    ]);
+
+    const cloudMachinesById = new Map<MachineId, CloudMachineSummary>([
+      [provCloudId, provCloud],
+      [errCloudId, errCloud],
+    ]);
+
+    expect(
+      isPendingCloudMachineReadyForAutoSelect({
+        pendingId: provCloudId,
+        machines: reachableMachines,
+        cloudMachinesById,
+      })
+    ).toBe(false);
+
+    const duringWindow = buildDesktopMachineOptions({
+      reachableMachines,
+      cloudMachines: [provCloud, errCloud],
+      cloudMachinesById,
+      accessByMachineId: new Map(),
+      onlineMachineResources: new Map(),
+      realOnlineMachineIds: new Set<MachineId>([localId, provCloudId]),
+      wakingCloudMachineIds: new Set<MachineId>(),
+      showProjectSharing: false,
+    });
+
+    expect(duringWindow.map((item) => item.value)).toEqual([localId, provCloudId]);
+    expect(duringWindow[0]).toMatchObject({ value: localId, cloud: null });
+    expect(duringWindow[0]?.disabled).toBeUndefined();
+    expect(duringWindow[1]).toMatchObject({
+      value: provCloudId,
+      label: 'Waiting Cloud',
+      disabled: true,
+      cloud: expect.objectContaining({
+        displayState: 'provisioning',
+        provisionStage: 'waiting_for_online',
+      }),
+    });
+
+    const readyCloud: CloudMachineSummary = {
+      ...provCloud,
+      lifecycleState: 'ready',
+      powerState: 'awake',
+      provisionStage: null,
+    };
+    const readyMap = new Map<MachineId, CloudMachineSummary>([
+      [provCloudId, readyCloud],
+      [errCloudId, errCloud],
+    ]);
+
+    expect(
+      isPendingCloudMachineReadyForAutoSelect({
+        pendingId: provCloudId,
+        machines: reachableMachines,
+        cloudMachinesById: readyMap,
+      })
+    ).toBe(true);
+
+    const afterReady = buildDesktopMachineOptions({
+      reachableMachines,
+      cloudMachines: [readyCloud, errCloud],
+      cloudMachinesById: readyMap,
+      accessByMachineId: new Map(),
+      onlineMachineResources: new Map(),
+      realOnlineMachineIds: new Set<MachineId>([localId, provCloudId]),
+      wakingCloudMachineIds: new Set<MachineId>(),
+      showProjectSharing: false,
+    });
+
+    expect(afterReady.map((item) => item.value)).toEqual([localId, provCloudId]);
+    expect(afterReady[1]).toMatchObject({
+      value: provCloudId,
+      cloud: expect.objectContaining({ displayState: 'awake', provisionStage: null }),
+    });
+    expect(afterReady[1]?.disabled).toBeUndefined();
   });
 });

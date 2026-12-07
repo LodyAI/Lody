@@ -103,7 +103,11 @@ export function CloudMachineStatusIndicator({
   breathe?: boolean;
 }) {
   const decorative = !label;
-  if (displayState === 'waking' || displayState === 'updating_spec') {
+  if (
+    displayState === 'provisioning' ||
+    displayState === 'waking' ||
+    displayState === 'updating_spec'
+  ) {
     return (
       <span
         role={decorative ? undefined : 'img'}

@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { getServerNow, type MachinePairingStatus } from '@lody/shared';
 import type {
   CloudMachineShape,
@@ -7,6 +7,7 @@ import type {
   CloudMachineWorkspaceAccess,
 } from '@lody/cloud-api';
 import {
+  AlertCircle,
   CheckCircle2,
   Clock,
   Cloud,
@@ -22,9 +23,16 @@ import { toast } from '@/lib/toast';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
+  formatCloudMachineLastError,
+  formatCloudMachineProvisionStage,
   formatCloudMachineShapeLabel,
+  isErrorCloudMachineLifecycle,
+  isReadyCloudMachineLifecycle,
   mapCloudMachineOperationError,
+  resolveCloudMachineQuotaCounts,
+  selectWorkspaceCloudMachines,
 } from '@/lib/cloud-machines';
+import { CloudMachineSpecBadge } from '@/components/shared/cloud-machine-status';
 
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { Badge } from '@lody/ui/badge';
@@ -47,7 +55,7 @@ import {
 
 const LODY_DESKTOP_DOWNLOAD_URL = 'https://lody.ai/download';
 
-type PairingMethod = 'cli' | 'desktop' | 'cloud';
+export type PairingMethod = 'cli' | 'desktop' | 'cloud';
 
 const styles = stylex.create({
   spinnerMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
@@ -63,6 +71,7 @@ const styles = stylex.create({
   icon32: { width: themeSpace[8], height: themeSpace[8] },
   iconMuted: { color: themeColors.mutedForeground },
   iconSuccess: { color: themeColors.statusSuccess },
+  iconError: { color: themeColors.destructive },
   iconShrink: { flexShrink: 0 },
 
   /* State bodies that replace a method's content */
@@ -219,21 +228,47 @@ const styles = stylex.create({
     gap: themeSpace[2],
     flexWrap: 'wrap',
   },
+  cloudStatusCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2.5],
+    borderRadius: themeRadius.lg,
+    backgroundColor: field.background,
+    boxShadow: field.well,
+    padding: themeSpace[3.5],
+  },
+  cloudStatusHead: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    flexWrap: 'wrap',
+  },
+  cloudStatusActions: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: themeSpace[2],
+    flexWrap: 'wrap',
+    marginTop: themeSpace[1],
+  },
 });
 
 export type MachinePairingCloudProvisionConfig = {
   access: CloudMachineWorkspaceAccess;
+  cloudMachines?: readonly CloudMachineSummary[];
   onProvision: (args: {
     displayName: string;
     shape: CloudMachineShape;
   }) => Promise<CloudMachineSummary>;
-  onOpenMachineSettings: () => void;
+  onRemove?: (lodyMachineId: string) => Promise<void>;
+  onOpenMachineSettings: (machineId?: string) => void;
   onConfigureAgents?: (machineId: string) => void;
 };
 
 export type MachinePairingDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  defaultTab?: PairingMethod;
   requestId: string | null;
   status: MachinePairingStatus | null;
   machineId?: string;
@@ -259,6 +294,7 @@ function formatRemainingTime(remainingMs: number): string {
 export function MachinePairingDialog({
   open,
   onOpenChange,
+  defaultTab,
   requestId,
   status,
   machineId,
@@ -275,7 +311,7 @@ export function MachinePairingDialog({
 }: MachinePairingDialogProps) {
   const { t } = useTranslation();
   const getConvexErrorMessage = useConvexErrorMessage();
-  const [method, setMethod] = useState<PairingMethod>('cli');
+  const [method, setMethod] = useState<PairingMethod>(defaultTab ?? 'cli');
   const [commandPlatform, setCommandPlatform] = useState<'unix' | 'windows'>('unix');
   const cloudNameId = useId();
   const cloudShapeLabelId = useId();
@@ -285,20 +321,73 @@ export function MachinePairingDialog({
   const [cloudDisplayName, setCloudDisplayName] = useState('Lody Cloud Machine');
   const [cloudShape, setCloudShape] = useState<CloudMachineShape>(defaultCloudShape);
   const [cloudProvisioning, setCloudProvisioning] = useState(false);
+  const [cloudRemoving, setCloudRemoving] = useState(false);
   const [cloudProvisionError, setCloudProvisionError] = useState<string | null>(null);
   const [provisionedCloudMachine, setProvisionedCloudMachine] =
     useState<CloudMachineSummary | null>(null);
+  const [observedProvisioningMachineId, setObservedProvisioningMachineId] = useState<string | null>(
+    null
+  );
+  const userSelectedTabRef = useRef(false);
+
+  const cloudCardActive = Boolean(
+    cloudMachineProvision &&
+    cloudMachineProvision.access.supported &&
+    cloudMachineProvision.access.status === 'active'
+  );
+  const workspaceCloudMachines = cloudMachineProvision?.cloudMachines ?? [];
+  const selectedCloudMachines = useMemo(
+    () => selectWorkspaceCloudMachines(workspaceCloudMachines),
+    [workspaceCloudMachines]
+  );
+  const provisioningCloudMachine = selectedCloudMachines.primaryProvisioning;
+  const readyCloudMachine = selectedCloudMachines.primaryReady;
+  const failedCloudMachine =
+    !provisioningCloudMachine && !readyCloudMachine ? selectedCloudMachines.primaryFailed : null;
 
   useEffect(() => {
     if (!open) {
-      setMethod('cli');
+      userSelectedTabRef.current = false;
+      setMethod(defaultTab ?? 'cli');
       setProvisionedCloudMachine(null);
+      setObservedProvisioningMachineId(null);
       setCloudProvisionError(null);
       setCloudProvisioning(false);
+      setCloudRemoving(false);
       setCloudDisplayName('Lody Cloud Machine');
       setCloudShape(defaultCloudShape);
+      return;
     }
-  }, [defaultCloudShape, open]);
+    if (!userSelectedTabRef.current) {
+      if (cloudCardActive && (defaultTab === 'cloud' || provisioningCloudMachine !== null)) {
+        setMethod('cloud');
+      } else if (defaultTab && (defaultTab !== 'cloud' || cloudCardActive)) {
+        setMethod(defaultTab);
+      }
+    }
+  }, [cloudCardActive, defaultCloudShape, defaultTab, open, provisioningCloudMachine]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (provisioningCloudMachine) {
+      setObservedProvisioningMachineId(provisioningCloudMachine.lodyMachineId);
+      return;
+    }
+    if (!observedProvisioningMachineId) return;
+    const matched = workspaceCloudMachines.find(
+      (machine) => machine.lodyMachineId === observedProvisioningMachineId
+    );
+    if (!matched) {
+      setObservedProvisioningMachineId(null);
+      return;
+    }
+    if (isReadyCloudMachineLifecycle(matched.lifecycleState)) {
+      setProvisionedCloudMachine(matched);
+      setObservedProvisioningMachineId(null);
+    } else if (isErrorCloudMachineLifecycle(matched.lifecycleState)) {
+      setObservedProvisioningMachineId(null);
+    }
+  }, [observedProvisioningMachineId, open, provisioningCloudMachine, workspaceCloudMachines]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(getServerNow()), 1000);
@@ -339,17 +428,26 @@ export function MachinePairingDialog({
     window.open(LODY_DESKTOP_DOWNLOAD_URL, '_blank', 'noopener,noreferrer');
   };
 
-  const handleProvisionCloudMachine = async () => {
-    if (!cloudMachineProvision || cloudProvisioning) return;
+  const handleProvisionCloudMachine = async (override?: {
+    displayName: string;
+    shape: CloudMachineShape;
+  }) => {
+    if (!cloudMachineProvision || cloudProvisioning || cloudRemoving) return;
     setCloudProvisioning(true);
     setCloudProvisionError(null);
     try {
-      const displayName = cloudDisplayName.trim() || 'Lody Cloud Machine';
+      const displayName =
+        override?.displayName ?? (cloudDisplayName.trim() || 'Lody Cloud Machine');
+      const shape = override?.shape ?? cloudShape;
       const machine = await cloudMachineProvision.onProvision({
         displayName,
-        shape: cloudShape,
+        shape,
       });
-      setProvisionedCloudMachine(machine);
+      if (isReadyCloudMachineLifecycle(machine.lifecycleState)) {
+        setProvisionedCloudMachine(machine);
+      } else {
+        setObservedProvisioningMachineId(machine.lodyMachineId);
+      }
     } catch (error) {
       setCloudProvisionError(
         mapCloudMachineOperationError(
@@ -366,19 +464,33 @@ export function MachinePairingDialog({
     }
   };
 
-  const cloudCardActive = Boolean(
-    cloudMachineProvision &&
-    cloudMachineProvision.access.supported &&
-    cloudMachineProvision.access.status === 'active'
-  );
+  const handleRemoveFailedCloudMachine = async (lodyMachineId: string) => {
+    if (!cloudMachineProvision?.onRemove || cloudRemoving || cloudProvisioning) return;
+    setCloudRemoving(true);
+    setCloudProvisionError(null);
+    try {
+      await cloudMachineProvision.onRemove(lodyMachineId);
+    } catch (error) {
+      setCloudProvisionError(
+        mapCloudMachineOperationError(
+          error,
+          t('cloudMachines.compute.removeFailed', 'Could not remove cloud machine.'),
+          t
+        )
+      );
+    } finally {
+      setCloudRemoving(false);
+    }
+  };
+
   const connectedMachineId = provisionedCloudMachine?.lodyMachineId ?? machineId;
   const connectedMachineName = provisionedCloudMachine?.displayName ?? machineName;
   const connected = Boolean(provisionedCloudMachine || (status === 'registered' && machineId));
 
-  const cloudQuotaFull = Boolean(
-    cloudMachineProvision &&
-    cloudMachineProvision.access.activeMachineCount >= cloudMachineProvision.access.maxMachines
-  );
+  const cloudQuota = cloudMachineProvision
+    ? resolveCloudMachineQuotaCounts(cloudMachineProvision.access, workspaceCloudMachines)
+    : null;
+  const cloudQuotaFull = Boolean(cloudQuota && !cloudQuota.hasQuotaAvailable);
   const visibleMethod: PairingMethod = method === 'cloud' && !cloudCardActive ? 'cli' : method;
 
   const commandPanelBody = creating ? (
@@ -496,7 +608,98 @@ export function MachinePairingDialog({
             'Provision an always-available cloud machine that sleeps automatically when idle.'
           )}
         </p>
-        {!cloudQuotaFull ? (
+        {provisioningCloudMachine ? (
+          <div {...stylex.props(styles.cloudStatusCard)}>
+            <div {...stylex.props(styles.cloudStatusHead)}>
+              <Spinner size="small" />
+              <span {...stylex.props(styles.title)}>
+                {t('cloudMachines.pairing.provisioningTitle', 'Creating {{machine}}…', {
+                  machine: provisioningCloudMachine.displayName,
+                })}
+              </span>
+              <CloudMachineSpecBadge shape={provisioningCloudMachine.shape} />
+            </div>
+            <p {...stylex.props(styles.caption)}>
+              {formatCloudMachineProvisionStage(provisioningCloudMachine.provisionStage, t)}
+            </p>
+            <p {...stylex.props(styles.caption)}>
+              {t(
+                'cloudMachines.provisioning.safeToCloseHint',
+                "Usually takes 30–90 seconds. You can close this window and we'll notify you when it's ready."
+              )}
+            </p>
+            <div {...stylex.props(styles.cloudStatusActions)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() => {
+                  onOpenChange(false);
+                  cloudMachineProvision.onOpenMachineSettings(
+                    provisioningCloudMachine.lodyMachineId
+                  );
+                }}
+              >
+                {t('cloudMachines.pairing.openMachineSettings', 'Settings → Machines')}
+              </Button>
+            </div>
+          </div>
+        ) : failedCloudMachine ? (
+          <div {...stylex.props(styles.cloudStatusCard)}>
+            <div {...stylex.props(styles.cloudStatusHead)}>
+              <AlertCircle
+                {...stylex.props(styles.icon16, styles.iconError, styles.iconShrink)}
+                aria-hidden="true"
+              />
+              <span {...stylex.props(styles.title)}>
+                {t('cloudMachines.pairing.failedTitle', 'Cloud machine creation failed')}
+              </span>
+              <CloudMachineSpecBadge shape={failedCloudMachine.shape} />
+            </div>
+            <p {...stylex.props(styles.caption)}>
+              {formatCloudMachineLastError(failedCloudMachine.lastError, t) ??
+                t(
+                  'cloudMachines.beta.failedFallback',
+                  'Cloud machine creation failed. You can retry creating it.'
+                )}
+            </p>
+            {cloudProvisionError ? (
+              <p {...stylex.props(styles.errorText)}>{cloudProvisionError}</p>
+            ) : null}
+            <div {...stylex.props(styles.cloudStatusActions)}>
+              {cloudMachineProvision.onRemove ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  tone="destructive"
+                  disabled={cloudProvisioning || cloudRemoving}
+                  onClick={() =>
+                    void handleRemoveFailedCloudMachine(failedCloudMachine.lodyMachineId)
+                  }
+                >
+                  {cloudRemoving ? <Spinner size="small" /> : null}
+                  {t('workspace.machines.removeAction', 'Remove')}
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="primary"
+                size="small"
+                disabled={cloudProvisioning || cloudRemoving}
+                onClick={() =>
+                  void handleProvisionCloudMachine({
+                    displayName: failedCloudMachine.displayName,
+                    shape: failedCloudMachine.shape,
+                  })
+                }
+              >
+                {cloudProvisioning ? <Spinner size="small" /> : null}
+                {t('cloudMachines.retryCreation', 'Retry creation')}
+              </Button>
+            </div>
+          </div>
+        ) : !cloudQuotaFull ? (
           <>
             <div {...stylex.props(styles.cloudForm)}>
               <label htmlFor={cloudNameId} {...stylex.props(styles.cloudLabel)}>
@@ -561,8 +764,8 @@ export function MachinePairingDialog({
           <div {...stylex.props(styles.cloudQuotaRow)}>
             <p {...stylex.props(styles.mutedText)}>
               {t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
-                active: cloudMachineProvision.access.activeMachineCount,
-                max: cloudMachineProvision.access.maxMachines,
+                active: cloudQuota?.readyCount ?? cloudMachineProvision.access.activeMachineCount,
+                max: cloudQuota?.maxMachines ?? cloudMachineProvision.access.maxMachines,
               })}
             </p>
             <Button
@@ -571,7 +774,7 @@ export function MachinePairingDialog({
               size="small"
               onClick={() => {
                 onOpenChange(false);
-                cloudMachineProvision.onOpenMachineSettings();
+                cloudMachineProvision.onOpenMachineSettings(readyCloudMachine?.lodyMachineId);
               }}
             >
               {t('cloudMachines.pairing.openMachineSettings', 'Settings → Machines')}
@@ -652,7 +855,10 @@ export function MachinePairingDialog({
             ) : (
               <Tabs.Root
                 value={visibleMethod}
-                onValueChange={(value) => setMethod(value as PairingMethod)}
+                onValueChange={(value) => {
+                  userSelectedTabRef.current = true;
+                  setMethod(value as PairingMethod);
+                }}
                 xstyle={styles.methods}
               >
                 <Tabs.List

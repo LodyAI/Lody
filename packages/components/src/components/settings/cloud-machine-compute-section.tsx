@@ -13,7 +13,10 @@ import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineLastError,
+  formatCloudMachineProvisionStage,
   formatCloudMachineShapeLabel,
+  isErrorCloudMachineLifecycle,
+  isProvisioningCloudMachineLifecycle,
   mapCloudMachineOperationError,
   resolveCloudMachineDisplayState,
 } from '@/lib/cloud-machines';
@@ -88,6 +91,7 @@ export type CloudMachineComputeSectionProps = {
   onWake?: (lodyMachineId: string) => Promise<void>;
   onSleep?: (lodyMachineId: string) => Promise<void>;
   onUpdateSpec?: (lodyMachineId: string, shape: CloudMachineShape) => Promise<void>;
+  onRetryProvision?: (cloudMachine: CloudMachineSummary) => Promise<void>;
   onRemove?: (lodyMachineId: string) => Promise<void>;
 };
 
@@ -102,10 +106,13 @@ export function CloudMachineComputeSection({
   onWake,
   onSleep,
   onUpdateSpec,
+  onRetryProvision,
   onRemove,
 }: CloudMachineComputeSectionProps) {
   const { t } = useTranslation();
-  const [busyAction, setBusyAction] = useState<'wake' | 'sleep' | 'spec' | 'remove' | null>(null);
+  const [busyAction, setBusyAction] = useState<
+    'wake' | 'sleep' | 'spec' | 'retry' | 'remove' | null
+  >(null);
   const [pendingShape, setPendingShape] = useState<CloudMachineShape | null>(null);
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [powerError, setPowerError] = useState<string | null>(null);
@@ -216,11 +223,33 @@ export function CloudMachineComputeSection({
     }
   };
 
+  const handleRetryProvision = async () => {
+    if (!onRetryProvision || busyAction) return;
+    setBusyAction('retry');
+    setPowerError(null);
+    try {
+      await onRetryProvision(cloudMachine);
+    } catch (error) {
+      const message = mapCloudMachineOperationError(
+        error,
+        t('cloudMachines.pairing.provisionFailed', 'Could not add Lody Machine. Please try again.'),
+        t
+      );
+      setPowerError(message);
+      toast.error(message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const isProvisioning = isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState);
+  const isError = isErrorCloudMachineLifecycle(cloudMachine.lifecycleState);
+  const isUpdatingSpec = cloudMachine.lifecycleState === 'updating_spec';
   const safeLastError = formatCloudMachineLastError(cloudMachine.lastError, t);
   const specHelper =
-    cloudMachine.lifecycleState === 'error' && safeLastError ? (
+    isError && safeLastError ? (
       <span {...stylex.props(styles.errorNote)}>{safeLastError}</span>
-    ) : cloudMachine.lifecycleState === 'updating_spec' ? (
+    ) : isUpdatingSpec ? (
       t('cloudMachines.compute.updatingSpec', 'Updating compute size to {{shape}}…', {
         shape: formatCloudMachineShapeLabel(cloudMachine.shape, t),
       })
@@ -228,29 +257,69 @@ export function CloudMachineComputeSection({
       cloudMachine.region || undefined
     );
 
-  const isUpdatingSpec = cloudMachine.lifecycleState === 'updating_spec';
-
   const content = (
     <>
       <CompactSection title={t('cloudMachines.compute.title', 'Cloud Compute')} boxed>
         <CompactRow
-          label={t('cloudMachines.compute.powerStateLabel', 'Power state')}
+          label={
+            isProvisioning || isError
+              ? t('cloudMachines.compute.statusLabel', 'Status')
+              : t('cloudMachines.compute.powerStateLabel', 'Power state')
+          }
           helper={
-            <>
-              <span {...stylex.props(styles.powerStatus)}>
-                <CloudMachineStatusIndicator displayState={displayState} size="sm" />
-                <span>{powerStateLabel}</span>
-              </span>
-              {powerError ? <span {...stylex.props(styles.errorNote)}>{powerError}</span> : null}
-            </>
+            isProvisioning ? (
+              <>
+                <span {...stylex.props(styles.powerStatus)}>
+                  <CloudMachineStatusIndicator displayState="provisioning" size="sm" />
+                  <span>{formatCloudMachineProvisionStage(cloudMachine.provisionStage, t)}</span>
+                </span>
+                <span>
+                  {' '}
+                  {t(
+                    'cloudMachines.provisioning.safeToCloseHint',
+                    "Usually takes 30–90 seconds. You can close this window and we'll notify you when it's ready."
+                  )}
+                </span>
+              </>
+            ) : isError ? (
+              <>
+                <span {...stylex.props(styles.powerStatus)}>
+                  <CloudMachineStatusIndicator displayState="error" size="sm" />
+                  <span>
+                    {t('cloudMachines.beta.failedTitle', 'Cloud machine creation failed')}
+                  </span>
+                </span>
+                {safeLastError ? (
+                  <span {...stylex.props(styles.errorNote)}>{safeLastError}</span>
+                ) : null}
+                {powerError ? <span {...stylex.props(styles.errorNote)}>{powerError}</span> : null}
+              </>
+            ) : (
+              <>
+                <span {...stylex.props(styles.powerStatus)}>
+                  <CloudMachineStatusIndicator displayState={displayState} size="sm" />
+                  <span>{powerStateLabel}</span>
+                </span>
+                {powerError ? <span {...stylex.props(styles.errorNote)}>{powerError}</span> : null}
+              </>
+            )
           }
         >
-          {controlsEnabled ? (
+          {controlsEnabled && !isProvisioning ? (
             <div {...stylex.props(styles.controlsGroup)}>
-              {(displayState === 'asleep' ||
-                displayState === 'stopping' ||
-                displayState === 'error') &&
-              onWake ? (
+              {isError && onRetryProvision ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="small"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleRetryProvision()}
+                >
+                  {busyAction === 'retry' ? <Spinner size="small" /> : null}
+                  {t('cloudMachines.retryCreation', 'Retry creation')}
+                </Button>
+              ) : null}
+              {!isError && (displayState === 'asleep' || displayState === 'stopping') && onWake ? (
                 <Button
                   type="button"
                   variant="secondary"
@@ -262,7 +331,7 @@ export function CloudMachineComputeSection({
                   {t('cloudMachines.compute.wakeAction', 'Wake')}
                 </Button>
               ) : null}
-              {(displayState === 'awake' || displayState === 'waking') && onSleep ? (
+              {!isError && (displayState === 'awake' || displayState === 'waking') && onSleep ? (
                 <Button
                   type="button"
                   variant="secondary"
@@ -280,9 +349,9 @@ export function CloudMachineComputeSection({
 
         <CompactRow
           label={t('cloudMachines.compute.specLabel', 'Compute size')}
-          helper={specHelper}
+          helper={isError ? cloudMachine.region || undefined : specHelper}
         >
-          {controlsEnabled && onUpdateSpec ? (
+          {controlsEnabled && !isProvisioning && !isError && onUpdateSpec ? (
             <div
               role="group"
               aria-label={t('cloudMachines.compute.specLabel', 'Compute size')}
@@ -314,14 +383,16 @@ export function CloudMachineComputeSection({
           )}
         </CompactRow>
 
-        <p {...stylex.props(styles.autoSleepNote)}>
-          {t(
-            'cloudMachines.compute.autoSleepNote',
-            'Stays awake while an agent is running. Automatically sleeps after 5 minutes when idle or waiting for approval — files are preserved, background processes pause, and it wakes automatically when you send a message or approve.'
-          )}
-        </p>
+        {!isProvisioning && !isError ? (
+          <p {...stylex.props(styles.autoSleepNote)}>
+            {t(
+              'cloudMachines.compute.autoSleepNote',
+              'Stays awake while an agent is running. Automatically sleeps after 5 minutes when idle or waiting for approval — files are preserved, background processes pause, and it wakes automatically when you send a message or approve.'
+            )}
+          </p>
+        ) : null}
 
-        {controlsEnabled && onRemove ? (
+        {controlsEnabled && !isProvisioning && onRemove ? (
           <CompactRow
             label={t('cloudMachines.compute.removeLabel', 'Remove cloud machine')}
             helper={t(
