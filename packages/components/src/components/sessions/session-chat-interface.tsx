@@ -465,7 +465,8 @@ import {
   useQueuedMessageComposerEdit,
 } from './message-queue/use-queued-message-composer-edit';
 import type { QueuedRunConfigSummary } from './message-queue/queued-message-details';
-import { QueueSenderAvatar } from './message-queue/queue-sender-avatar';
+import { BotAuthorAvatar } from '../ai-gui/message-author-identity';
+import { QueueBotSenderAvatar, QueueSenderAvatar } from './message-queue/queue-sender-avatar';
 import {
   useAcpSessionConfigSelectionState,
   useResolvedAcpSessionConfigSelection,
@@ -4320,26 +4321,35 @@ export const SessionChatInterface = memo(
           : null,
       [queuedMessageEdit.edit, queuedMessageEdit.position, queuedMessageEdit.removeKeptBlock]
     );
-    // Faces only when someone else has queued here; one sender needs no column.
+    // Faces when someone else (another workspace member or an agent/Bot) queued here.
+    const hasAgentQueuedSender = messageQueue.some(
+      (item) => readMessageAuthor(item.author)?.kind === 'agent'
+    );
     const showQueueSenderAvatars =
-      isMultiMember &&
-      messageQueue.some(
-        (item) =>
-          Boolean(item.userId) &&
-          item.userId !== queuedEditorUserId &&
-          isHumanOrLegacyMessageAuthor(item.author)
-      );
+      hasAgentQueuedSender ||
+      (isMultiMember &&
+        messageQueue.some(
+          (item) =>
+            Boolean(item.userId) &&
+            item.userId !== queuedEditorUserId &&
+            isHumanOrLegacyMessageAuthor(item.author)
+        ));
     const renderQueueSenderAvatar = useMemo(
       () =>
         showQueueSenderAvatars
-          ? (item: MessageQueueItem) =>
-              isHumanOrLegacyMessageAuthor(item.author) ? (
+          ? (item: MessageQueueItem) => {
+              const parsed = readMessageAuthor(item.author);
+              if (parsed?.kind === 'agent' && parsed.sessionId) {
+                return <QueueBotSenderAvatar sourceSessionId={parsed.sessionId as SessionId} />;
+              }
+              return isHumanOrLegacyMessageAuthor(item.author) ? (
                 <QueueSenderAvatar
                   userId={item.userId}
                   userName={item.userName}
                   workspaceId={workspaceId as WorkspaceId | null}
                 />
-              ) : null
+              ) : null;
+            }
           : undefined,
       [showQueueSenderAvatars, workspaceId]
     );
@@ -7133,6 +7143,10 @@ export const SessionChatInterface = memo(
       },
       [onNavigateSession, workspaceId]
     );
+    const openerBotProfile = useMemo(
+      () => readSessionBotProfile(openerSessionMeta),
+      [openerSessionMeta]
+    );
     const openedByRelations = useMemo<SessionOpenedByMenuState | undefined>(() => {
       const opened = openedSessions.map((item) => ({
         sessionId: item.id,
@@ -7143,6 +7157,7 @@ export const SessionChatInterface = memo(
         ? {
             sessionId: openerSessionId,
             title:
+              openerBotProfile?.name ||
               (openerSessionMeta?.title ?? '').trim() ||
               (docMetaCacheReady
                 ? t('sessions.openedBy.deletedSession', 'Deleted session')
@@ -7156,6 +7171,7 @@ export const SessionChatInterface = memo(
       handleOpenRelatedSession,
       docMetaCacheReady,
       openedSessions,
+      openerBotProfile?.name,
       openerNavigationTarget,
       openerSessionId,
       openerSessionMeta?.title,
@@ -7175,13 +7191,18 @@ export const SessionChatInterface = memo(
               'This session was automatically created by'
             )}
             sessionTitle={openedBy.title}
+            leading={
+              openerBotProfile ? (
+                <BotAuthorAvatar avatarUrl={openerBotProfile.avatarUrl} size="mini" />
+              ) : undefined
+            }
             actionLabel={t('sessions.openedBy.backToOpener', 'Back to session')}
             actionIcon={CornerLeftUp}
             onAction={target ? () => openedByRelations.onOpenSession(target) : undefined}
           />
         </ConversationColumn>
       );
-    }, [openedByRelations, t]);
+    }, [openedByRelations, openerBotProfile, t]);
 
     // A Project group's GitHub actions stay conversation-scoped (Create PR
     // publishes every changed Member). `getSessionGitHubState` already reads

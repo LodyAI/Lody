@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next';
 import {
   getSessionLaunchConfigLegacyFields,
   hasUnseenFailedLatestTurn,
+  readSessionBotProfile,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -28,6 +29,7 @@ import {
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
+import { BotAuthorAvatar } from '@/components/ai-gui/message-author-identity';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -529,7 +531,9 @@ function RelationPill({
   const { t } = useTranslation();
   const liveStatus = useAtomValue(sessionLiveStatusAtomFamily(session.id));
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
-  const title = session.title?.trim() || t('sessions.untitled', 'Untitled session');
+  const botProfile = readSessionBotProfile(session);
+  const title =
+    botProfile?.name || session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const unread = !isCurrent && sessionHasUnreadMessages(session);
   const failedTurn = !isCurrent && hasUnseenFailedLatestTurn(session);
   const working = useWorkingHandOver(liveStatus != null, unread, failedTurn);
@@ -542,12 +546,16 @@ function RelationPill({
       onClick={() => onOpenSession(target)}
       {...stylex.props(styles.pill, isCurrent ? styles.current : styles.other)}
     >
-      <AgentIcon
-        cliType={session.cliType}
-        agentType={session.agentType}
-        env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
-        {...stylex.props(styles.agent)}
-      />
+      {botProfile ? (
+        <BotAuthorAvatar avatarUrl={botProfile.avatarUrl} size="mini" />
+      ) : (
+        <AgentIcon
+          cliType={session.cliType}
+          agentType={session.agentType}
+          env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
+          {...stylex.props(styles.agent)}
+        />
+      )}
       <span {...stylex.props(styles.title)}>{title}</span>
       {/* `waiting > working > failed > unread`, tested in that order. */}
       <SessionRowStatusIndicator

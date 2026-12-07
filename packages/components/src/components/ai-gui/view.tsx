@@ -14,8 +14,10 @@ import {
   normalizeSessionTurnInputConfig,
   parseCoordinatorTriggerWakePrompt,
   readMessageAuthor,
+  readSessionBotProfile,
   type AgentSwitchedMeta,
   type CoordinatorTriggerWakeHeader,
+  type SessionBotProfile,
   type SessionLocalAttachment,
 } from '@lody/shared';
 import { ConnectorBrandLogo } from '../project-mode/coordinator-triggers-panel';
@@ -6224,12 +6226,38 @@ function getDefaultOpenWorktreeScriptStepIndexes(
 const selectSourceSessionTitle = (session: SessionMeta | null | undefined): string | null =>
   session?.title?.trim() || null;
 
+const selectSourceSessionBotProfile = (
+  session: SessionMeta | null | undefined
+): SessionBotProfile | null => readSessionBotProfile(session);
+
+const isSameBotProfile = (
+  a: SessionBotProfile | null,
+  b: SessionBotProfile | null
+): boolean => a === b || (a !== null && b !== null && a.name === b.name && a.avatarUrl === b.avatarUrl);
+
+function useSourceSessionBotProfile(sourceSessionId: SessionId | null): SessionBotProfile | null {
+  const botProfileAtom = useMemo(
+    () =>
+      selectAtom(
+        sessionMetaAtomFamily(sourceSessionId ? getSessionRoomId(sourceSessionId) : ''),
+        selectSourceSessionBotProfile,
+        isSameBotProfile
+      ),
+    [sourceSessionId]
+  );
+  return useAtomValue(botProfileAtom);
+}
+
 const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   sourceSessionId,
+  displayNameOverride,
+  showSeparator = true,
   isMobile,
   onNavigate,
 }: {
   sourceSessionId: SessionId;
+  displayNameOverride?: string | null;
+  showSeparator?: boolean;
   isMobile: boolean;
   onNavigate: (target: SessionNavigationTarget) => void;
 }) {
@@ -6244,14 +6272,17 @@ const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   );
   const sourceTitle = useAtomValue(titleAtom);
   const openSourceLabel = t('sessions.messageAuthor.source', 'Open source conversation');
-  const displayLabel = sourceTitle ?? openSourceLabel;
-  const accessibleLabel = sourceTitle ? `${openSourceLabel}: ${sourceTitle}` : openSourceLabel;
+  const resolvedName = displayNameOverride?.trim() || sourceTitle;
+  const displayLabel = resolvedName ?? openSourceLabel;
+  const accessibleLabel = resolvedName ? `${openSourceLabel}: ${resolvedName}` : openSourceLabel;
 
   return (
     <>
-      <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
-        ·
-      </span>
+      {showSeparator ? (
+        <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
+          ·
+        </span>
+      ) : null}
       <button
         type="button"
         {...stylex.props(
@@ -6293,10 +6324,19 @@ export function UserMessageAuthorSlot({
   const sessionLinkNavigate = useSessionLinkNavigator();
   const navigateSourceSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
   const parsedAuthor = readMessageAuthor(author);
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   return (
     <div {...stylex.props(conversationSurface.author)}>
       {parsedAuthor?.kind === 'agent' ? (
-        <MessageAuthorIdentity author={parsedAuthor} onNavigateSession={navigateSourceSession} />
+        <MessageAuthorIdentity
+          author={parsedAuthor}
+          botProfile={sourceBotProfile}
+          onNavigateSession={navigateSourceSession}
+        />
       ) : parsedAuthor?.kind === 'external' ? (
         <ExternalMessageAuthorIdentity author={parsedAuthor} />
       ) : isHumanOrLegacyMessageAuthor(author) ? (
@@ -6329,9 +6369,32 @@ export function UserMessageMetadataAuthor({
     parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId && parsedAuthor.sessionId !== sessionId
       ? (parsedAuthor.sessionId as SessionId)
       : null;
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   const senderDisplayName = resolveSenderDisplayName(user);
 
   if (parsedAuthor?.kind === 'agent') {
+    if (sourceBotProfile) {
+      if (sourceSessionId && navigateSourceSession) {
+        return (
+          <MessageAuthorSourceLink
+            sourceSessionId={sourceSessionId}
+            displayNameOverride={sourceBotProfile.name}
+            showSeparator={false}
+            isMobile={isMobile}
+            onNavigate={navigateSourceSession}
+          />
+        );
+      }
+      return (
+        <span {...stylex.props(conversationSurface.metadataSenderName)} title={sourceBotProfile.name}>
+          {sourceBotProfile.name}
+        </span>
+      );
+    }
     const agentLabel = parsedAuthor.role?.name ?? parsedAuthor.name;
     return (
       <>

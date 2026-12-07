@@ -363,6 +363,137 @@ describe('user message sender identity', () => {
     );
   });
 
+  it('uses Bot name and avatar in the conversation while exposing underlying Agent Role and model details in the popover', async () => {
+    const onNavigateSession = vi.fn();
+    const store = createStore();
+    const botSessionId = 'bot-source-session' as SessionId;
+    const customAvatarUrl = 'data:image/jpeg;base64,ZmFrZS1ib3QtYXZhdGFy';
+    store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
+      id: botSessionId,
+      title: '塞尔达',
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        name: '塞尔达',
+        avatarUrl: customAvatarUrl,
+      },
+    });
+    const author = {
+      v: 1 as const,
+      kind: 'agent' as const,
+      sessionId: botSessionId,
+      turnId: 'bot-turn-1',
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
+      name: 'Lody Agent',
+      role: { id: 'steward', revision: 1, name: '总管', emoji: '🫡' },
+      model: { id: 'gemini-4-neon', name: 'Gemini 4 Neon', source: 'runtime' as const },
+      reasoningEffort: 'high',
+      fastMode: true,
+      planMode: false,
+    };
+    const botDelegatedMessage = { ...message, author } as unknown as SessionHistoryParsed;
+
+    await act(async () =>
+      root?.render(
+        createElement(
+          JotaiProvider,
+          { store },
+          createElement(
+            ForceDesktopLayoutProvider,
+            null,
+            createElement(MessageRowView, {
+              message: botDelegatedMessage,
+              sessionId,
+              user,
+              showSenderIdentity: false,
+              onNavigateSession,
+            })
+          )
+        )
+      )
+    );
+
+    const metadataText =
+      container?.querySelector('[data-testid="user-message-metadata"]')?.textContent ?? '';
+    expect(metadataText).toContain('塞尔达');
+    expect(metadataText).not.toContain('总管');
+    expect(metadataText).not.toContain('Lody Agent');
+    expect(container?.textContent).not.toContain('🫡');
+
+    const botTrigger = container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="View sender: 塞尔达"][data-message-author-bot="true"]'
+    );
+    expect(botTrigger).toBeTruthy();
+    const avatarImg = botTrigger?.querySelector<HTMLImageElement>('img');
+    expect(avatarImg?.getAttribute('src')).toBe(customAvatarUrl);
+
+    const sourceLink = container?.querySelector<HTMLButtonElement>(
+      '[data-testid="user-message-source-session-link"]'
+    );
+    expect(sourceLink?.textContent).toBe('塞尔达');
+    await click(sourceLink!);
+    expect(onNavigateSession).toHaveBeenCalledWith({ sessionId: botSessionId });
+
+    await click(botTrigger!);
+    expect(document.body.textContent).toContain('塞尔达');
+    expect(document.body.textContent).toContain('Role: 🫡 总管');
+    expect(document.body.textContent).toContain('Agent: Lody Agent');
+    expect(document.body.textContent).toContain('Model: Gemini 4 Neon');
+    expect(document.body.textContent).toContain('Reasoning: high');
+    expect(document.body.textContent).toContain('Fast mode: On');
+    expect(document.body.textContent).toContain('Plan mode: Off');
+  });
+
+  it('falls back to the default Bot avatar when the Bot session has no custom avatarUrl', async () => {
+    const store = createStore();
+    const botSessionId = 'bot-default-avatar-session' as SessionId;
+    store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
+      id: botSessionId,
+      title: 'Lody',
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        name: 'Lody',
+      },
+    });
+    const author = {
+      v: 1 as const,
+      kind: 'agent' as const,
+      sessionId: botSessionId,
+      turnId: 'bot-turn-2',
+      name: 'Claude Code',
+      role: { id: 'steward', revision: 1, name: 'Steward', emoji: '🫡' },
+    };
+
+    await act(async () =>
+      root?.render(
+        createElement(
+          JotaiProvider,
+          { store },
+          createElement(
+            ForceDesktopLayoutProvider,
+            null,
+            createElement(MessageRowView, {
+              message: { ...message, author } as unknown as SessionHistoryParsed,
+              sessionId,
+              user,
+              showSenderIdentity: false,
+            })
+          )
+        )
+      )
+    );
+
+    const botTrigger = container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="View sender: Lody"][data-message-author-bot="true"]'
+    );
+    expect(botTrigger).toBeTruthy();
+    expect(botTrigger?.querySelector('[data-bot-author-avatar="default"]')).toBeTruthy();
+    expect(container?.textContent).not.toContain('🫡');
+    expect(container?.textContent).not.toContain('Steward');
+  });
+
   it('keeps sender identity hidden when the workspace has one member', async () => {
     await act(async () => {
       root?.render(

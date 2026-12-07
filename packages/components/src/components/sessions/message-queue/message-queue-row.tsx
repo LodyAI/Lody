@@ -520,7 +520,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
       {senderAvatar && externalAuthor?.kind !== 'external' ? (
         <span
           {...stylex.props(queueRowStyles.sender, props.roomy && queueRowStyles.roomySender, dim)}
-          title={item.userName}
+          title={externalAuthor?.kind === 'agent' ? undefined : item.userName}
         >
           {senderAvatar}
         </span>
