@@ -14,6 +14,7 @@ import { UserAvatar } from '@/components/user-avatar';
 import { withClassName } from '@/lib/stylex';
 import {
   formatCloudMachineDisplayStateLabel,
+  formatCloudMachineProvisionStage,
   type CloudMachineDisplayInfo,
 } from '@/lib/cloud-machines';
 import {
@@ -594,6 +595,12 @@ export function WorkspaceMachineFleetRow({
           {cloudDisplay ? (
             <>
               <span>{t('cloudMachines.badgeLabel', 'Cloud Machine')}</span>
+              {cloudDisplay.displayState === 'provisioning' ? (
+                <>
+                  {sep}
+                  <span>{formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)}</span>
+                </>
+              ) : null}
               {cloudDisplay.region ? (
                 <>
                   {sep}

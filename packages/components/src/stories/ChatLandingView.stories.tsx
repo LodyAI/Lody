@@ -776,22 +776,22 @@ function CloudMachineLandingDemo({ tone }: { tone: 'light' | 'dark' }) {
     {
       value: 'cloud-b16' as MachineId,
       label: 'Lody Cloud Machine',
-      cloud: { shape: 'b-16', region: 'us-east', displayState: 'awake' },
+      cloud: { shape: 'b-16', region: 'us-east', displayState: 'awake', provisionStage: null },
     },
     {
       value: 'cloud-m8-asleep' as MachineId,
       label: 'Lody Cloud (Sleeping)',
-      cloud: { shape: 'm-8', region: 'us-east', displayState: 'asleep' },
+      cloud: { shape: 'm-8', region: 'us-east', displayState: 'asleep', provisionStage: null },
     },
     {
       value: 'cloud-m4-waking' as MachineId,
       label: 'Lody Cloud (Waking)',
-      cloud: { shape: 'm-4', region: 'us-west', displayState: 'waking' },
+      cloud: { shape: 'm-4', region: 'us-west', displayState: 'waking', provisionStage: null },
     },
     {
       value: 'cloud-m8-error' as MachineId,
       label: 'Lody Cloud (Error)',
-      cloud: { shape: 'm-8', region: 'eu-west', displayState: 'error' },
+      cloud: { shape: 'm-8', region: 'eu-west', displayState: 'error', provisionStage: null },
     },
     {
       value: 'local-mac' as MachineId,
