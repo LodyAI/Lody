@@ -52,6 +52,44 @@ const theme = {
     density: z.enum(['compact', 'comfortable', 'spacious']).optional(),
   }).optional(),
 };
+export const pluginAuthorSchema = z.union([
+  text.max(80),
+  obj({
+    name: text.max(80),
+    url: z.string().url().max(512).optional(),
+    official: z.boolean().optional(),
+  }),
+]);
+export type PluginAuthor = z.infer<typeof pluginAuthorSchema>;
+
+export const pluginStageSchema = z.enum(['experimental', 'beta', 'internal', 'stable']);
+export type PluginStage = z.infer<typeof pluginStageSchema>;
+
+export interface NormalizedPluginAuthor {
+  name: string;
+  url?: string;
+  official: boolean;
+}
+
+export function normalizePluginAuthor(
+  author: PluginAuthor | undefined
+): NormalizedPluginAuthor | null {
+  if (!author) return null;
+  if (typeof author === 'string') {
+    const trimmed = author.trim();
+    if (!trimmed) return null;
+    return {
+      name: trimmed,
+      official: trimmed.toLowerCase() === 'lody' || trimmed.toLowerCase() === 'lodyai',
+    };
+  }
+  return {
+    name: author.name.trim(),
+    ...(author.url ? { url: author.url } : {}),
+    official: Boolean(author.official),
+  };
+}
+
 export const pluginManifestSchema = obj({
   id: pluginIdSchema,
   version: z
@@ -67,6 +105,8 @@ export const pluginManifestSchema = obj({
   sdk: text.max(512).optional(),
   title: text,
   description: opt,
+  author: pluginAuthorSchema.optional(),
+  stage: pluginStageSchema.optional(),
   client: relativePath.optional(),
   machine: relativePath.optional(),
   config: z.record(text, configField).optional(),

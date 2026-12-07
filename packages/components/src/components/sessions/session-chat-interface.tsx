@@ -199,6 +199,7 @@ import {
   isAgentSwitchedEntry,
   isSessionGoalCleared,
   isSessionGoalActive,
+  machineSupportsInlineAttachments,
   machineSupportsScheduledMessagesProtocol,
   machineSupportsMessageQuotes,
   normalizeSessionInputBlocks,
@@ -206,6 +207,7 @@ import {
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   resolveSessionConversationSourceFence,
+  stripInlineAttachmentSpansFromInputBlocks,
   resolveVisibleSessionGoal,
   resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
@@ -4566,12 +4568,12 @@ export const SessionChatInterface = memo(
         }
 
         const originalBlocks = historyItemsToInputBlocks(message.items);
-        const inputBlocks: SessionInputBlock[] = [];
+        const rawInputBlocks: SessionInputBlock[] = [];
         let replacedText = false;
         for (const block of originalBlocks) {
           if (block.type === 'text') {
             if (!replacedText) {
-              inputBlocks.push({
+              rawInputBlocks.push({
                 type: 'text',
                 text: nextText,
                 ...(submission.spans ? { spans: submission.spans } : {}),
@@ -4580,15 +4582,18 @@ export const SessionChatInterface = memo(
             }
             continue;
           }
-          inputBlocks.push(block);
+          rawInputBlocks.push(block);
         }
         if (!replacedText) {
-          inputBlocks.push({
+          rawInputBlocks.push({
             type: 'text',
             text: nextText,
             ...(submission.spans ? { spans: submission.spans } : {}),
           });
         }
+        const inputBlocks = !machineSupportsInlineAttachments(sessionMachine)
+          ? stripInlineAttachmentSpansFromInputBlocks(rawInputBlocks)
+          : rawInputBlocks;
 
         const originalConfig = normalizeSessionTurnInputConfig(message.inputConfig) ?? {};
         const inputConfig: SessionTurnInputConfig = {

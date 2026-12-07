@@ -23,10 +23,13 @@ export const draftAgentChoiceAtomFamily = atomFamily((_draftKey: string) =>
   atom<{ kind: 'setup'; target: AgentSelection } | { kind: 'manual' } | null>(null)
 );
 
+export type PendingAttachmentSource = 'paste' | 'drop' | 'picker' | 'restored';
+
 export type PendingImage = {
   localId: string;
   previewUrl: string;
   file: File;
+  source?: PendingAttachmentSource;
   status: 'draft' | 'uploading' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
@@ -37,6 +40,7 @@ export type PendingImage = {
 export type PendingFile = {
   localId: string;
   file: File;
+  source?: PendingAttachmentSource;
   status: 'draft' | SessionFileTransferPhase | 'uploaded' | 'failed';
   progress: number;
   error?: string;

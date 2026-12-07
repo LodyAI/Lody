@@ -172,6 +172,7 @@ import {
   resolveProjectGitHubRepo,
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
+  normalizeSessionInputBlocks,
   resolveSessionExecutionInputBlocks,
   serializeCustomAcpLaunchSpec,
   SessionCancelRequestValidated,
@@ -826,6 +827,7 @@ export type SessionExecutionServiceDeps = {
     /** The input's history turn; an agent author adds a provenance header. */
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
     issuePRMentions?: IssuePRMention[];
     replayPromptText?: string;
   }) => Promise<ContentBlock[]>;
@@ -2571,6 +2573,7 @@ export class SessionExecutionService {
       const queuedRejection = await rejectBeforeProviderSubmission();
       if (queuedRejection) return queuedRejection;
       const inputBlocks = resolveSessionExecutionInputBlocks(options.inputConfig);
+      const authoredInputBlocks = normalizeSessionInputBlocks(options.inputConfig.inputBlocks, '');
       const promptBlocks = await wait(
         this.deps.buildAcpPromptBlocks({
           requesterUserId: options.userId,
@@ -2578,6 +2581,7 @@ export class SessionExecutionService {
           sessionId: options.sessionId,
           userTurnId: options.userTurnId,
           inputBlocks,
+          authoredInputBlocks,
           issuePRMentions: options.inputConfig.issuePRMentions,
         })
       );
@@ -8348,6 +8352,10 @@ export class SessionExecutionService {
       };
 
       const sessionInputBlocks = resolveSessionExecutionInputBlocks(acpSessionConfig);
+      const authoredSessionInputBlocks = normalizeSessionInputBlocks(
+        acpSessionConfig.inputBlocks,
+        ''
+      );
       const buildPromptBlocksForCurrentResumeState = (): Promise<ContentBlock[]> =>
         traceAsync(
           self.deps.logger,
@@ -8360,6 +8368,7 @@ export class SessionExecutionService {
               sessionId,
               userTurnId: message.userTurnId,
               inputBlocks: sessionInputBlocks,
+              authoredInputBlocks: authoredSessionInputBlocks,
               issuePRMentions: acpSessionConfig.issuePRMentions,
               replayPromptText:
                 usedHistoryReplay && replayPromptResult?.promptText
@@ -9385,6 +9394,10 @@ export class SessionExecutionService {
                 }
               ),
             });
+            const authoredAgentInputBlocks = normalizeSessionInputBlocks(
+              agentConfig.inputBlocks,
+              ''
+            );
             return traceAsync(
               self.deps.logger,
               'execution.build_acp_prompt_blocks',
@@ -9396,6 +9409,7 @@ export class SessionExecutionService {
                   sessionId,
                   userTurnId,
                   inputBlocks: sessionInputBlocks,
+                  authoredInputBlocks: authoredAgentInputBlocks,
                   replayPromptText:
                     replayPromptResult && replayPromptResult.stats.messagesIncluded > 0
                       ? replayPromptResult.promptText

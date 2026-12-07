@@ -38,6 +38,11 @@ import {
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
+import {
+  buildAttachmentMentionInsertRequests,
+  removeAttachmentMentionsFromDraft,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { toPathMentionInsertion, type PathMentionInsertion } from '@/lib/dropped-local-path';
 import { useMentionHydration } from '@/components/mentions/mention-hydration';
 import {
@@ -114,6 +119,8 @@ function TwoLevelMentionMenu({
   commandsEnabled,
   enableAgentRoleMentions,
   agentRoleItems,
+  attachmentItems,
+  pinAttachmentsOnRoot,
   surface,
   templateScope,
   promptShortcutSource,
@@ -147,6 +154,8 @@ function TwoLevelMentionMenu({
   commandsEnabled: boolean;
   enableAgentRoleMentions: boolean;
   agentRoleItems: readonly AgentRoleMentionItem[];
+  attachmentItems?: readonly ComposerAttachmentMentionItem[];
+  pinAttachmentsOnRoot?: boolean;
   surface: MentionSurface;
   mobilePanelPlacement?: 'above-composer' | 'bottom';
   templateScope?: PromptShortcutScope;
@@ -343,6 +352,28 @@ function TwoLevelMentionMenu({
     [agentRoleItems, enableAgentRoleMentions]
   );
 
+  const referencedAttachmentIds = React.useMemo(
+    () =>
+      new Set(
+        context.mentions
+          .filter((mention) => mention.kind === 'attachment')
+          .map((mention) => mention.value)
+      ),
+    [context.mentions]
+  );
+  const attachmentSource = React.useMemo<MentionCategorySources['attachment']>(
+    () =>
+      attachmentItems && attachmentItems.length > 0
+        ? {
+            enabled: true,
+            items: attachmentItems,
+            referencedIds: referencedAttachmentIds,
+            pinOnRoot: pinAttachmentsOnRoot,
+          }
+        : undefined,
+    [attachmentItems, pinAttachmentsOnRoot, referencedAttachmentIds]
+  );
+
   const commandSource = React.useMemo<MentionCategorySources['command']>(
     () => ({ enabled: enableCommandMentions, commands: availableCommands ?? [] }),
     [availableCommands, enableCommandMentions]
@@ -351,6 +382,7 @@ function TwoLevelMentionMenu({
   const baseCategories = useMentionCategories(
     React.useMemo(
       () => ({
+        attachment: templateScope ? undefined : attachmentSource,
         file: templateScope ? { ...fileSource, enabled: true } : fileSource,
         issuePr: templateScope ? { ...issuePrSource, enabled: true } : issuePrSource,
         skill: templateScope ? { ...skillSource, enabled: true } : skillSource,
@@ -363,6 +395,7 @@ function TwoLevelMentionMenu({
         promptShortcut: templateScope ? undefined : promptShortcutSource,
       }),
       [
+        attachmentSource,
         agentRoleSource,
         context.trigger,
         context.inputValue,
@@ -637,6 +670,21 @@ export type CombinedMentionTextareaHandle = {
    * Returns false when every path is empty.
    */
   insertPathMentions: (insertions: PathMentionInsertion[]) => boolean;
+  /**
+   * Insert inline attachment chips in one transaction at the current or explicit caret.
+   */
+  insertAttachmentMentions: (
+    attachments: ReadonlyArray<Pick<ComposerAttachmentMentionItem, 'id' | 'name'>>,
+    options?: { at?: number; replaceEnd?: number }
+  ) => boolean;
+  /**
+   * Remove every inline `attachment` chip targeting `attachmentId` and collapse adjacent spaces.
+   */
+  removeAttachmentMentions: (attachmentId: string) => boolean;
+  /**
+   * Drop current mention ranges and re-arm hydrators on an in-place draft swap without replacing the DOM input.
+   */
+  resetMentionsForDraftSwap: () => void;
 };
 
 /**
@@ -648,9 +696,11 @@ export type CombinedMentionTextareaHandle = {
 function MentionActionsBridge({
   actionsRef,
   items,
+  onResetMentions,
 }: {
   actionsRef: React.Ref<CombinedMentionTextareaHandle>;
   items: readonly SessionMentionItem[];
+  onResetMentions: () => void;
 }) {
   const context = useMentionContext('MentionActionsBridge');
   const { mentions, onMentionInsert } = context;
@@ -690,8 +740,30 @@ function MentionActionsBridge({
         onMentionInsert(requests);
         return true;
       },
+      insertAttachmentMentions: (attachments, options) => {
+        if (context.disabled || context.readonly || attachments.length === 0) return false;
+        const requests = buildAttachmentMentionInsertRequests(attachments, options);
+        if (requests.length === 0) return false;
+        onMentionInsert(requests);
+        return true;
+      },
+      removeAttachmentMentions: (attachmentId) => {
+        if (context.disabled || context.readonly || !attachmentId) return false;
+        const result = removeAttachmentMentionsFromDraft({
+          text: context.inputValue,
+          mentions,
+          attachmentId,
+        });
+        if (!result.changed) return false;
+        context.onMentionsChange(result.mentions);
+        context.onInputValueChange(result.text);
+        return true;
+      },
+      resetMentionsForDraftSwap: () => {
+        onResetMentions();
+      },
     }),
-    [context.disabled, context.readonly, items, mentions, onMentionInsert]
+    [context, items, mentions, onMentionInsert, onResetMentions]
   );
 
   return null;
@@ -794,6 +866,9 @@ export interface CombinedMentionTextareaProps
    * textarea; a caller must treat a false return as "nothing was inserted".
    */
   mentionActionsRef?: React.Ref<CombinedMentionTextareaHandle>;
+  /** Draft attachments offered as inline `@` mentions when inline-attachments is active. */
+  attachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
+  pinAttachmentsOnRoot?: boolean;
 }
 
 export const CombinedMentionTextarea = React.forwardRef<
@@ -832,6 +907,8 @@ export const CombinedMentionTextarea = React.forwardRef<
       persistedMentions,
       draftKey,
       mentionActionsRef,
+      attachmentMentionItems,
+      pinAttachmentsOnRoot = true,
       className,
       xstyle,
       focusRing,
@@ -1092,9 +1169,12 @@ export const CombinedMentionTextarea = React.forwardRef<
     // filtered by visibility, so an empty one means there is nothing this
     // composer could offer.
     const enableAgentRoleMentions = agentRoleItems.length > 0;
+    const enableAttachmentMentions =
+      !templateScope && Boolean(attachmentMentionItems && attachmentMentionItems.length > 0);
     const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
     const enableAtMentions =
       !!templateScope ||
+      enableAttachmentMentions ||
       enableFileMentions ||
       enableIssueMentions ||
       enableSkillMentions ||
@@ -1212,7 +1292,16 @@ export const CombinedMentionTextarea = React.forwardRef<
             enabled={enableAgentRoleMentions && !templateScope}
           />
           {mentionActionsRef ? (
-            <MentionActionsBridge actionsRef={mentionActionsRef} items={sessionItems} />
+            <MentionActionsBridge
+              actionsRef={mentionActionsRef}
+              items={sessionItems}
+              onResetMentions={() => {
+                setInternalMentions([]);
+                handleMentionValuesChange([]);
+                setMenuOpen(false);
+                setHydrationKey((k) => k + 1);
+              }}
+            />
           ) : null}
           {enableSkillMentions ? (
             <SkillMentionHydrator
@@ -1275,6 +1364,8 @@ export const CombinedMentionTextarea = React.forwardRef<
           commandsEnabled={commandsEnabled}
           enableAgentRoleMentions={enableAgentRoleMentions}
           agentRoleItems={agentRoleItems}
+          attachmentItems={attachmentMentionItems}
+          pinAttachmentsOnRoot={pinAttachmentsOnRoot}
           surface={mentionSurface}
           menuSide={menuSide}
           menuAnchor={menuAnchor}

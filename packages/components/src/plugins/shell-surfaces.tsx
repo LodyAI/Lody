@@ -406,6 +406,24 @@ export function ProjectPluginSettings(props: {
       </section>
     ));
 }
+export function useHasPluginInstallationSettings(
+  entry: import('./client-host-provider').ClientCatalogInstallation,
+  page?: string,
+  workspacePages = true
+): boolean {
+  const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
+  return useSyncExternalStore(subscribe, snapshot, snapshot).some(
+    (s) =>
+      s.workspaceId === entry.workspaceId &&
+      (!page || s.id === page) &&
+      ((s.kind === 'settings' &&
+        entry.sourceKey !== 'workspace' &&
+        s.source === source &&
+        s.machineId === entry.dev.machineId) ||
+        (workspacePages && s.kind === 'workspaceSettings' && s.pluginId === entry.pluginId))
+  );
+}
+
 export function PluginInstallationSettings({
   workspacePages = true,
   page,
@@ -429,7 +447,7 @@ export function PluginInstallationSettings({
     )
     .map((s) => (
       <section key={s.key}>
-        <h3>{s.title}</h3>
+        {s.title ? <h3>{s.title}</h3> : null}
         {s.render({
           workspace: { workspaceId: entry.workspaceId },
           ...(s.kind === 'settings'
