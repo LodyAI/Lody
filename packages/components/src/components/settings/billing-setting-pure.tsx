@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { FREE_SESSION_LIMIT_PER_WORKSPACE, FREE_WORKSPACE_MEMBER_LIMIT } from '@lody/shared';
-import { ArrowLeftRight, Check } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, Check } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -47,7 +47,21 @@ const styles = stylex.create({
     paddingBlock: space[3],
   },
   bannerMark: { marginTop: '2px', color: colors.accent },
+  bannerMarkDanger: {
+    width: '16px',
+    height: '16px',
+    flexShrink: 0,
+    marginTop: '2px',
+    color: colors.destructive,
+  },
   bannerText: { flexGrow: 1, minWidth: 0 },
+  bannerActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    flexShrink: 0,
+  },
 
   planHeading: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   planName: { margin: 0, fontSize: '1.125em', lineHeight: type.leading, color: colors.label },
@@ -611,6 +625,15 @@ export function BillingSettingsView({
   // owner never briefly reads "you can't upgrade this workspace".
   const permissionBlocked = !canManage && canManageBillingKnown;
   const isPastDue = overview.subscriptionStatus === 'past_due';
+  const openInvoices = (invoices ?? []).filter(
+    (invoice) => invoice.status === 'open' && (invoiceDisplayAmount(invoice) ?? 0) > 0
+  );
+  const primaryOpenInvoice = openInvoices[0] ?? null;
+  const primaryOpenInvoicePayUrl = primaryOpenInvoice?.hostedInvoiceUrl?.startsWith('https://')
+    ? primaryOpenInvoice.hostedInvoiceUrl
+    : null;
+  const showOpenInvoiceBanner =
+    canManage && openInvoices.length > 0 && !externalCheckoutPending && !paymentProcessing;
   const isPromotional = overview.entitlementSource === 'stripe_gift';
   const giftEnd = overview.giftEndsAt ?? overview.promotionalEntitlementEndsAt;
   const hasGiftTimeline = giftEnd !== null && giftEnd > Date.now();
@@ -895,6 +918,58 @@ export function BillingSettingsView({
                   ? t('billing.subscriptionSetupProcessingDescription')
                   : t('billing.paymentProcessingDescription')}
               </p>
+            </div>
+          </div>
+        </CompactSection>
+      ) : null}
+
+      {/* Open / unpaid invoices — surface a direct pay action even when the
+          subscription itself is active (e.g. standalone seat or settled mixed invoices). */}
+      {showOpenInvoiceBanner && primaryOpenInvoice ? (
+        <CompactSection>
+          <div role="status" {...stylex.props(styles.banner)}>
+            <AlertCircle aria-hidden="true" {...stylex.props(styles.bannerMarkDanger)} />
+            <div {...stylex.props(styles.bannerText)}>
+              <p {...stylex.props(surface.rowLabel)}>
+                {openInvoices.length === 1
+                  ? t('billing.openInvoiceBannerTitle')
+                  : t('billing.openInvoicesBannerTitle', { count: openInvoices.length })}
+              </p>
+              <p {...stylex.props(surface.rowHelper)}>
+                {openInvoices.length === 1
+                  ? t('billing.openInvoiceBannerDescription', {
+                      amount: formatInvoiceAmount(
+                        invoiceDisplayAmount(primaryOpenInvoice),
+                        primaryOpenInvoice.currency
+                      ),
+                    })
+                  : t('billing.openInvoicesBannerDescription', { count: openInvoices.length })}
+              </p>
+            </div>
+            <div {...stylex.props(styles.bannerActions)}>
+              {onViewInvoice ? (
+                <Button
+                  variant={
+                    primaryOpenInvoicePayUrl && openInvoices.length === 1 ? 'secondary' : 'primary'
+                  }
+                  size="small"
+                  onClick={() => onViewInvoice(primaryOpenInvoice)}
+                >
+                  {t('billing.openInvoiceView')}
+                </Button>
+              ) : null}
+              {openInvoices.length === 1 && primaryOpenInvoicePayUrl ? (
+                <Button
+                  variant="primary"
+                  size="small"
+                  nativeButton={false}
+                  render={
+                    <a href={primaryOpenInvoicePayUrl} target="_blank" rel="noopener noreferrer" />
+                  }
+                >
+                  {t('billing.invoicePay')}
+                </Button>
+              ) : null}
             </div>
           </div>
         </CompactSection>
