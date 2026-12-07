@@ -7906,5 +7906,10 @@
   "commands.palette.conversationSearch.indexingNewContent": "새 콘텐츠 색인 중...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}}개 세션이 이 기기에 동기화되지 않았습니다",
   "e2ee.remoteMachine.macVerified": "이 페어링 명령으로 확인되었습니다.",
-  "e2ee.remoteMachine.macInvalid": "이 페어링 명령으로 연결을 확인할 수 없습니다. 새 명령을 생성해 다시 실행하세요."
+  "e2ee.remoteMachine.macInvalid": "이 페어링 명령으로 연결을 확인할 수 없습니다. 새 명령을 생성해 다시 실행하세요.",
+  "chat.starCard.eyebrow": "오픈소스",
+  "chat.starCard.title": "오픈소스로 만듭니다.",
+  "chat.starCard.description": "Lody가 도움이 되었다면 GitHub에 Star를 남겨 주세요.",
+  "chat.starCard.cta": "GitHub에 Star 남기기",
+  "chat.starCard.dismiss": "닫기"
 }

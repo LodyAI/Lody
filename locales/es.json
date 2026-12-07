@@ -7906,5 +7906,10 @@
   "commands.palette.conversationSearch.indexingNewContent": "Indexando contenido nuevo...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}} aún sin sincronizar en este dispositivo",
   "e2ee.remoteMachine.macVerified": "Verificado con este comando de emparejamiento.",
-  "e2ee.remoteMachine.macInvalid": "No se pudo verificar esta conexión con este comando de emparejamiento. Crea un comando nuevo y ejecútalo de nuevo."
+  "e2ee.remoteMachine.macInvalid": "No se pudo verificar esta conexión con este comando de emparejamiento. Crea un comando nuevo y ejecútalo de nuevo.",
+  "chat.starCard.eyebrow": "Código abierto",
+  "chat.starCard.title": "Construido en abierto.",
+  "chat.starCard.description": "Si Lody te alegró el día, déjanos una estrella.",
+  "chat.starCard.cta": "Dar estrella en GitHub",
+  "chat.starCard.dismiss": "Cerrar"
 }

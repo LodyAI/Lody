@@ -7906,5 +7906,10 @@
   "commands.palette.conversationSearch.indexingNewContent": "新しいコンテンツをインデックス中...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 件のセッションがこのデバイスに未同期です",
   "e2ee.remoteMachine.macVerified": "このペアリングコマンドで検証されました。",
-  "e2ee.remoteMachine.macInvalid": "この接続はこのペアリングコマンドで検証できませんでした。新しいコマンドを作成してもう一度実行してください。"
+  "e2ee.remoteMachine.macInvalid": "この接続はこのペアリングコマンドで検証できませんでした。新しいコマンドを作成してもう一度実行してください。",
+  "chat.starCard.eyebrow": "オープンソース",
+  "chat.starCard.title": "オープンに開発しています。",
+  "chat.starCard.description": "Lody が役に立ったら、GitHub で Star をお願いします。",
+  "chat.starCard.cta": "GitHub で Star する",
+  "chat.starCard.dismiss": "閉じる"
 }

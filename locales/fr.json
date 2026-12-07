@@ -7906,5 +7906,10 @@
   "commands.palette.conversationSearch.indexingNewContent": "Indexation du nouveau contenu...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}} pas encore synchronisées sur cet appareil",
   "e2ee.remoteMachine.macVerified": "Vérifié avec cette commande d’appairage.",
-  "e2ee.remoteMachine.macInvalid": "Impossible de vérifier cette connexion avec cette commande d’appairage. Créez une nouvelle commande et relancez-la."
+  "e2ee.remoteMachine.macInvalid": "Impossible de vérifier cette connexion avec cette commande d’appairage. Créez une nouvelle commande et relancez-la.",
+  "chat.starCard.eyebrow": "Open source",
+  "chat.starCard.title": "Construit en open source.",
+  "chat.starCard.description": "Si Lody vous a aidé aujourd’hui, laissez-nous une étoile.",
+  "chat.starCard.cta": "Mettre une étoile sur GitHub",
+  "chat.starCard.dismiss": "Fermer"
 }

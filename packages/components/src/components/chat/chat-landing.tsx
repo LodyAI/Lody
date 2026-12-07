@@ -275,6 +275,7 @@ import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 
 import { ErrorBoundary } from '@/components/error-boundary';
 import { ChatLandingView, type ChatLandingHintType } from './chat-landing-view';
+import { GitHubStarCardHost } from './github-star-card';
 import { HomeDashboardHost } from './home/home-dashboard-host';
 import {
   getSessionCreationNavigation,
@@ -8293,6 +8294,18 @@ function WorkspaceChatLanding({
                 composerAgentId={selectedConfig?.id ?? null}
                 onOpenSession={handleOpenHomeSession}
               />
+            }
+            cornerAccessory={
+              isEmbedded ? null : (
+                <GitHubStarCardHost
+                  tone={tone}
+                  hasLandingHint={hintType != null}
+                  hasComposerNotice={composerNoticeNode != null}
+                  hasActiveDraft={
+                    prompt.trim().length > 0 || imageItems.length > 0 || fileItems.length > 0
+                  }
+                />
+              )
             }
             promptValue={prompt}
             onPromptChange={setPrompt}
