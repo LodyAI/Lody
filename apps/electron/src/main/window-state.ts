@@ -45,6 +45,10 @@ export function getCompanionWindowOwner(window: BrowserWindow): BrowserWindow | 
   return owner && !owner.isDestroyed() ? owner : null
 }
 
+export function isOwnedCompanionWindow(window: BrowserWindow): boolean {
+  return companionWindows.get(window) != null
+}
+
 export function getMainWindow(): BrowserWindow | null {
   return mainWindow
 }

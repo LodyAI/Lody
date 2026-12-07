@@ -12,6 +12,7 @@ import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { useAtomValue } from 'jotai';
 import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
 import { reportSemanticActionInteraction } from '@/lib/commands/semantic-action-router';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeFontSize,
@@ -134,6 +135,12 @@ export function PublicBrowserSurface({
     () => (typeof window === 'undefined' ? undefined : (getPublicBrowserBridge() ?? undefined)),
     []
   );
+  const popupWindow = usePopupWindow();
+  const targetWindowName = popupWindow?.host === 'electron' ? popupWindow.windowName : undefined;
+  const ownerWindow =
+    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+  const ownerDocument =
+    popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const electron = isElectronRenderer();
   const nativeViewVisible = active && !blockingOverlayOpen;
   const semanticShortcutsEnabled = useAtomValue(semanticShortcutsFeatureEnabledAtom);
@@ -148,24 +155,24 @@ export function PublicBrowserSurface({
   }, [bridge, browserId, nativeViewVisible, semanticShortcutsEnabled]);
 
   useEffect(() => {
-    if (!electron) return undefined;
+    if (!electron || !ownerDocument) return undefined;
     const update = () => {
       setBlockingOverlayOpen(
-        document.querySelector(
+        ownerDocument.querySelector(
           '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]'
         ) !== null
       );
     };
     update();
     const observer = new MutationObserver(update);
-    observer.observe(document.body, {
+    observer.observe(ownerDocument.body, {
       attributes: true,
       attributeFilter: ['data-state', 'role'],
       childList: true,
       subtree: true,
     });
     return () => observer.disconnect();
-  }, [electron]);
+  }, [electron, ownerDocument]);
 
   useEffect(() => {
     if (!electron) return undefined;
@@ -204,8 +211,8 @@ export function PublicBrowserSurface({
         const bounds = readBounds(host);
         if (!bounds || cancelled) return;
         const result = createdRef.current
-          ? await bridge.setBounds(browserId, bounds)
-          : await bridge.create(browserId, bounds);
+          ? await bridge.setBounds(browserId, bounds, targetWindowName)
+          : await bridge.create(browserId, bounds, targetWindowName);
         if (cancelled) {
           if (layoutGenerationRef.current === generation && result.ok) {
             await bridge.setVisible(browserId, false);
@@ -235,20 +242,21 @@ export function PublicBrowserSurface({
       void syncBounds();
     });
     const handleWindowLayout = () => void syncBounds();
-    window.addEventListener('scroll', handleWindowLayout, true);
-    window.addEventListener('resize', handleWindowLayout);
+    const layoutWindow = ownerWindow ?? window;
+    layoutWindow.addEventListener('scroll', handleWindowLayout, true);
+    layoutWindow.addEventListener('resize', handleWindowLayout);
     return () => {
       cancelled = true;
       stopObserving();
-      window.removeEventListener('scroll', handleWindowLayout, true);
-      window.removeEventListener('resize', handleWindowLayout);
+      layoutWindow.removeEventListener('scroll', handleWindowLayout, true);
+      layoutWindow.removeEventListener('resize', handleWindowLayout);
       if (createdRef.current) {
         void bridge.setVisible(browserId, false).catch((error: unknown) => {
           console.error('Failed to hide public browser surface', error);
         });
       }
     };
-  }, [bridge, browserId, electron, nativeViewVisible, onStateChange]);
+  }, [bridge, browserId, electron, nativeViewVisible, onStateChange, ownerWindow, targetWindowName]);
 
   /* Re-issue the visibility IPC only when the TARGET changes. This effect
      writes `localError` and also depends on it (an error hides the native

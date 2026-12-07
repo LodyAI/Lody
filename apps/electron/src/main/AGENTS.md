@@ -128,3 +128,12 @@ Removal erases `member_joins` and `personal_join_histories`. All three join inst
 clear the removed marker only after verifying a different retained signing key.
 Access-loss classification, refusal codes and dispatch confirmation follow the
 [IPC rules](ipc/AGENTS.md#e2ee-access-loss).
+
+## Companion windows
+
+Renderer-opened `about:blank` companion windows (`companion-windows.ts`,
+`detached-panel-windows.ts`, `today-windows.ts`) share single-use TTL-bounded
+preparations (`companion-window-policy.ts`) and navigation/redirect/nested-popup
+lockdown. Use `isOwnedCompanionWindow` (independent of live opener state) so
+quit-unload confirmation skips owned companions and reload shortcuts ignore them;
+use `CompanionWindowHandle.reveal()` for single-shot ready + timer cancellation.

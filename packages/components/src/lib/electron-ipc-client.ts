@@ -74,6 +74,9 @@ const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPu
     'app.deepLink': z.string(),
     'app.menuAction': z.string(),
     'app.fullscreen': z.boolean(),
+    'app.companionFullscreen': z
+      .object({ name: z.string().min(1), fullscreen: z.boolean() })
+      .strict(),
     'loro.status': z.boolean(),
     'app.nativeTheme': z.enum(['light', 'dark']),
     'app.windowTarget': ElectronWindowTargetSchema,
@@ -150,15 +153,21 @@ export function getPublicBrowserBridge() {
   const pub = services.publicBrowser;
   return {
     capability: 'web-contents-view-v1' as const,
-    create: (browserId: string, bounds: ElectronPublicBrowserBounds) =>
-      pub.create({ browserId, bounds }),
+    create: (
+      browserId: string,
+      bounds: ElectronPublicBrowserBounds,
+      targetWindowName?: string
+    ) => pub.create({ browserId, bounds, ...(targetWindowName ? { targetWindowName } : {}) }),
     navigate: (browserId: string, url: string) => pub.navigate({ browserId, url }),
     back: (browserId: string) => pub.back({ browserId }),
     forward: (browserId: string) => pub.forward({ browserId }),
     reload: (browserId: string) => pub.reload({ browserId }),
     stop: (browserId: string) => pub.stop({ browserId }),
-    setBounds: (browserId: string, bounds: ElectronPublicBrowserBounds) =>
-      pub.setBounds({ browserId, bounds }),
+    setBounds: (
+      browserId: string,
+      bounds: ElectronPublicBrowserBounds,
+      targetWindowName?: string
+    ) => pub.setBounds({ browserId, bounds, ...(targetWindowName ? { targetWindowName } : {}) }),
     setVisible: (browserId: string, visible: boolean, trackInteraction?: boolean) =>
       pub.setVisible({
         browserId,

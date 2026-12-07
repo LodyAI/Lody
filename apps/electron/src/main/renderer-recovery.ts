@@ -1,6 +1,7 @@
 import { app, BrowserWindow, type WebContents } from 'electron'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { isOwnedCompanionWindow } from './window-state'
 
 const MAX_LOG_BYTES = 4 * 1024 * 1024
 
@@ -97,7 +98,7 @@ export function requestRendererReload(
   window: BrowserWindow,
   options: { ignoreCache?: boolean } = {}
 ): void {
-  if (window.isDestroyed()) return
+  if (window.isDestroyed() || isOwnedCompanionWindow(window)) return
   const state = getState(window)
   const wasInRecovery = state.inRecovery
   state.hasNotifiedMounted = false

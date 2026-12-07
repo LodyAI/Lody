@@ -1,9 +1,15 @@
-import { ipcMain, type IpcMainEvent } from 'electron'
+import { BrowserWindow, ipcMain, type IpcMainEvent } from 'electron'
 import { getIpcContext, IpcService } from 'electron-ipc-decorator'
 import { assertProductWindowSender } from './assert-sender'
 
 /** All decorated product IPC methods share the same main-frame admission check. */
 export abstract class ProductWindowIpcService extends IpcService {
+  protected getSenderWindow(): BrowserWindow {
+    const window = BrowserWindow.fromWebContents(getIpcContext().event.sender)
+    if (!window) throw new Error('Missing IPC sender window')
+    return window
+  }
+
   protected override registerMethod<TOutput>(
     methodName: string,
     handler: (...args: any[]) => Promise<TOutput> | TOutput
