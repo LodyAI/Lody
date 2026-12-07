@@ -1,4 +1,12 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -21,6 +29,7 @@ import {
   moveTodayNodes,
   readTodayPage,
   resolveTodayTargetRef,
+  updateTodayTodos,
   writeTodayExportFile,
   writeTodayExportToDirectory,
   type TodayServiceContext,
@@ -157,13 +166,38 @@ describe('today-service real-boundary invariants', () => {
       const overwriteTarget = path.join(tempDir, 'existing-loose.md');
       writeFileSync(overwriteTarget, 'old', { mode: 0o644 });
       chmodSync(overwriteTarget, 0o644);
+      const originalInode = statSync(overwriteTarget).ino;
       await writeTodayExportFile({
         filePath: overwriteTarget,
         content: exportedText,
         encrypted: true,
       });
-      expect(statSync(overwriteTarget).mode & 0o777).toBe(0o600);
+      const replacedStat = statSync(overwriteTarget);
+      expect(replacedStat.mode & 0o777).toBe(0o600);
+      expect(replacedStat.ino).not.toBe(originalInode);
     }
+
+    const traversalOutDir = path.join(tempDir, 'multi-export', 'nested');
+    const traversalExport = await writeTodayExportToDirectory({
+      pages: [
+        pages[0]!,
+        {
+          ...pages[0]!,
+          userId: '..',
+          docId: getTodayDocId('..', day),
+        },
+      ],
+      workspaceId,
+      outputDir: traversalOutDir,
+      format: 'md',
+      encrypted: true,
+    });
+    expect(existsSync(path.join(tempDir, 'multi-export', `${day}.md`))).toBe(false);
+    expect(traversalExport.files).toEqual([
+      path.join('alice', `${day}.md`),
+      path.join('%2E%2E', `${day}.md`),
+    ]);
+    expect(existsSync(path.join(traversalOutDir, '%2E%2E', `${day}.md`))).toBe(true);
   });
 
   it('enforces cross-workspace, page-level focus, conflicting date/range, cross-page add anchor, and v1 cross-day move guards', async () => {
@@ -189,8 +223,24 @@ describe('today-service real-boundary invariants', () => {
 
     await expect(listTodayPages(ctx, { date: day1, last: '7d' })).rejects.toThrow(/not both/);
 
-    const first = await addToTodayPage(ctx, { date: day1, text: 'Day 1 node' });
-    const second = await addToTodayPage(ctx, { date: day2, text: 'Day 2 node' });
+    await expect(
+      addToTodayPage(ctx, { date: day1, member: '..', text: 'Dot segment member' })
+    ).rejects.toThrow(/Invalid Today member id/);
+
+    const first = await addToTodayPage(ctx, { date: day1, todo: true, text: 'Day 1 node' });
+    const second = await addToTodayPage(ctx, { date: day2, todo: true, text: 'Day 2 node' });
+
+    await expect(
+      updateTodayTodos(ctx, {
+        refs: [
+          first.createdLinks[0]!,
+          `lody://today/alice/${day2}?workspace=${workspaceId}&focus=999%40999`,
+        ],
+        mode: 'toggle',
+      })
+    ).rejects.toThrow(/Node not found/);
+    const day1AfterFailedBatch = await readTodayPage(ctx, { date: day1 });
+    expect(day1AfterFailedBatch.nodes[0]?.todo).toBe('open');
 
     await expect(
       addToTodayPage(ctx, {

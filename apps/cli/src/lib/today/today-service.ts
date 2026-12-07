@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
@@ -156,6 +157,19 @@ export function authorizeTodayWrite(ctx: TodayServiceContext): WritableTodayCont
     );
   }
   return ctx as WritableTodayContext;
+}
+
+function resolveTodayMemberId(member: string | undefined, fallback: string): string {
+  const value = member?.trim() || fallback;
+  if (!value || /^\.+$/u.test(value)) {
+    throw new Error(`Invalid Today member id: "${value}".`);
+  }
+  return value;
+}
+
+function encodeSafeExportSegment(userId: string): string {
+  const encoded = encodeTodayUserId(userId);
+  return /^\.+$/u.test(encoded) ? encoded.replace(/\./g, '%2E') : encoded;
 }
 
 export function resolveTodayTargetRef(
@@ -554,7 +568,9 @@ export async function listTodayPages(
     timeZone = range.timeZone;
   }
 
-  const targetUser = options.allMembers ? undefined : options.member?.trim() || ctx.requesterUserId;
+  const targetUser = options.allMembers
+    ? undefined
+    : resolveTodayMemberId(options.member, ctx.requesterUserId);
   const roomIds = await listAliveRoomIds(ctx.manager, (roomId) =>
     roomId.startsWith(TODAY_DOC_PREFIX)
   );
@@ -625,7 +641,7 @@ export async function readTodayPage(
   const { date: defaultDate, timeZone } = resolveTodayDateInput(options.date, {
     timeZone: options.timeZone,
   });
-  let userId = options.member?.trim() || ctx.requesterUserId;
+  let userId = resolveTodayMemberId(options.member, ctx.requesterUserId);
   let date = defaultDate;
   let underNodeId: TodayNodeId | undefined;
 
@@ -815,7 +831,7 @@ export async function addToTodayPage(
   const { date: defaultDate, timeZone } = resolveTodayDateInput(input.date, {
     timeZone: input.timeZone,
   });
-  let userId = input.member?.trim() || writeCtx.requesterUserId;
+  let userId = resolveTodayMemberId(input.member, writeCtx.requesterUserId);
   let date = defaultDate;
   let pageLockedByAnchor = false;
 
@@ -889,7 +905,7 @@ export async function editTodayNode(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const target = resolveTodayTargetRef(input.ref, {
     workspaceId: writeCtx.workspace.id,
-    userId: input.member?.trim() || writeCtx.requesterUserId,
+    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   });
 
@@ -943,9 +959,28 @@ export async function updateTodayTodos(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const grouped = groupTodayTargetsByPage(input.refs, {
     workspaceId: writeCtx.workspace.id,
-    userId: input.member?.trim() || writeCtx.requesterUserId,
+    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   });
+
+  if (grouped.size > 1) {
+    for (const [docId, group] of grouped) {
+      const check = await withExistingTodayOutline(
+        writeCtx,
+        docId,
+        `today.todo:${docId}:validate`,
+        (outline) => ({
+          missingId: group.nodeIds.find((id) => !outline.getNode(id)),
+        })
+      );
+      if (!check) {
+        throw new Error(`Today page not found for ${group.userId} on ${group.date}.`);
+      }
+      if (check.missingId) {
+        throw new Error(`Node not found: ${check.missingId}`);
+      }
+    }
+  }
 
   const resolver = await createSessionResolver(writeCtx);
   const updated: TodayOutputNode[] = [];
@@ -1014,7 +1049,7 @@ export async function moveTodayNodes(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const defaults = {
     workspaceId: writeCtx.workspace.id,
-    userId: input.member?.trim() || writeCtx.requesterUserId,
+    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   };
 
@@ -1092,7 +1127,7 @@ export async function removeTodayNodes(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const grouped = groupTodayTargetsByPage(input.refs, {
     workspaceId: writeCtx.workspace.id,
-    userId: input.member?.trim() || writeCtx.requesterUserId,
+    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   });
 
@@ -1228,7 +1263,7 @@ export function serializeTodayExportPage(page: ExportedTodayPage, format: 'md' |
   return page.markdown;
 }
 
-/** Write a single exported file, enforcing `0600`/`0700` even when overwriting existing files in E2EE mode. */
+/** Write a single exported file; E2EE writes publish atomically via an exclusive 0600 temp file. */
 export async function writeTodayExportFile(args: {
   filePath: string;
   content: string;
@@ -1236,13 +1271,29 @@ export async function writeTodayExportFile(args: {
 }): Promise<void> {
   const dir = path.dirname(args.filePath);
   const dirMode = args.encrypted ? 0o700 : 0o755;
-  const fileMode = args.encrypted ? 0o600 : 0o644;
   await fs.mkdir(dir, { recursive: true, mode: dirMode });
-  await fs.writeFile(args.filePath, args.content, { encoding: 'utf8', mode: fileMode });
   if (args.encrypted && process.platform !== 'win32') {
-    // `writeFile({ mode })` only sets permissions on file creation; tighten overwrites explicitly.
-    await fs.chmod(args.filePath, 0o600);
+    const temporary = path.join(dir, `.${path.basename(args.filePath)}.${randomUUID()}.tmp`);
+    const handle = await fs.open(temporary, 'wx', 0o600);
+    try {
+      await handle.writeFile(args.content, 'utf8');
+      await handle.sync();
+    } catch (error) {
+      await handle.close().catch(() => {});
+      await fs.unlink(temporary).catch(() => {});
+      throw error;
+    }
+    await handle.close();
+    try {
+      await fs.rename(temporary, args.filePath);
+    } catch (error) {
+      await fs.unlink(temporary).catch(() => {});
+      throw error;
+    }
+    return;
   }
+  const fileMode = args.encrypted ? 0o600 : 0o644;
+  await fs.writeFile(args.filePath, args.content, { encoding: 'utf8', mode: fileMode });
 }
 
 export async function writeTodayExportToDirectory(args: {
@@ -1252,10 +1303,11 @@ export async function writeTodayExportToDirectory(args: {
   format: 'md' | 'json';
   encrypted?: boolean;
 }): Promise<{ pageCount: number; files: string[] }> {
+  const resolvedOutputDir = path.resolve(args.outputDir);
   const dirMode = args.encrypted ? 0o700 : 0o755;
-  await fs.mkdir(args.outputDir, { recursive: true, mode: dirMode });
+  await fs.mkdir(resolvedOutputDir, { recursive: true, mode: dirMode });
   if (args.encrypted && process.platform !== 'win32') {
-    await fs.chmod(args.outputDir, 0o700);
+    await fs.chmod(resolvedOutputDir, 0o700);
   }
 
   const distinctUsers = new Set(args.pages.map((page) => page.userId));
@@ -1265,9 +1317,13 @@ export async function writeTodayExportToDirectory(args: {
   for (const page of args.pages) {
     const ext = args.format === 'json' ? 'json' : 'md';
     const relativePath = multiMember
-      ? path.join(encodeTodayUserId(page.userId), `${page.date}.${ext}`)
+      ? path.join(encodeSafeExportSegment(page.userId), `${page.date}.${ext}`)
       : `${page.date}.${ext}`;
-    const fullPath = path.join(args.outputDir, relativePath);
+    const fullPath = path.resolve(resolvedOutputDir, relativePath);
+    const relativeToRoot = path.relative(resolvedOutputDir, fullPath);
+    if (!relativeToRoot || relativeToRoot.startsWith('..') || path.isAbsolute(relativeToRoot)) {
+      throw new Error(`Refusing to write Today export outside output directory: ${relativePath}`);
+    }
     await writeTodayExportFile({
       filePath: fullPath,
       content: serializeTodayExportPage(page, args.format),
@@ -1277,7 +1333,7 @@ export async function writeTodayExportToDirectory(args: {
   }
 
   await writeTodayExportFile({
-    filePath: path.join(args.outputDir, 'manifest.json'),
+    filePath: path.join(resolvedOutputDir, 'manifest.json'),
     content: `${JSON.stringify(
       {
         schemaVersion: 'today-export/v1',

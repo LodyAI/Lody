@@ -845,7 +845,7 @@ export async function withWorkspaceManager<T>(
         commandAuth.userId,
         logger,
         {
-          attachRemoteOnCreate: !e2ee,
+          attachRemoteOnCreate: !e2ee && options?.offline !== true,
           attachCloudEphemeralSinks: false,
           encryptedWorkspace: e2ee,
           streamsTokens:
