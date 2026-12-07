@@ -52,6 +52,12 @@ const commands = [
     load: async () => (await import('./schedule')).scheduleCommand,
   },
   {
+    name: 'today',
+    description: 'Read, search, export, and edit Today outline notes',
+    usage: '[options] [command] [date]',
+    load: async () => (await import('./today')).todayCommand,
+  },
+  {
     name: 'automation',
     description: 'Wait for a JavaScript condition and continue the registering Session.',
     usage: '[options] [command]',

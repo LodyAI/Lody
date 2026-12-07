@@ -56,3 +56,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A shared-renderer Today companion uses its source runtime and its own document for editor
   events and popup placement. Its binding ends with the source workspace scope.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-11-25-today-shared-renderer.md).
+- Canonical Today deep links accept optional `focus` (`TodayFocus`: `'day'` or `TodayNodeId`),
+  validated via `@lody/shared`'s `parseTodayFocus` and forwarded through `useOpenToday`,
+  `__root.tsx`, `today.tsx`, and `todayPinnedTargetAtom`.
+- Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
+  `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
+  CLI/MCP stay single-source.

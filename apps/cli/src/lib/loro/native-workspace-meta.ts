@@ -360,14 +360,23 @@ async function openNativeWorkspaceMetaOnce(
     `[${workspaceId}] Native Workspace Meta${remoteLabel}: ` +
       `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported`
   );
-  return nativeAdapters(client, workspaceId, { source: CLI_SOURCE, load: loadLegacyDoc });
+  return nativeAdapters(
+    client,
+    workspaceId,
+    { source: CLI_SOURCE, load: loadLegacyDoc },
+    importsToday
+  );
 }
 
 function nativeAdapters(
   client: RepoClient,
   workspaceId: string,
-  legacy?: Parameters<typeof createNativeDocs>[3]
+  legacy?: Parameters<typeof createNativeDocs>[3],
+  includeToday = true
 ) {
+  const isOwnedDocId = includeToday
+    ? isNativeDocId
+    : (docId: string) => isNativeDocId(docId) && !isNativeTodayDocId(docId);
   return {
     meta: createNativeWorkspaceMeta(
       client,
@@ -384,7 +393,7 @@ function nativeAdapters(
           ? CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS
           : undefined
     ),
-    docs: createNativeDocs(client, workspaceId, isNativeDocId, legacy),
+    docs: createNativeDocs(client, workspaceId, isOwnedDocId, legacy),
   };
 }
 

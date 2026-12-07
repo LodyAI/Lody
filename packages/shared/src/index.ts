@@ -123,6 +123,7 @@ export type * from './preview-comment-schema';
 export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
+export * from './today-outline-ops';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';

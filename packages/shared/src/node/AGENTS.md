@@ -197,3 +197,4 @@ Control, probe and Loro data-plane requests require the private daemon token bef
   process's writer (`nativeWriteOptions`), and cloud-synced replica edits import
   with `nativeLocalImportOptions` so they upload. Both keep Meta and fixed Flock
   rooms live; other first reads pull boundedly through `syncNativeColdRooms`.
+- Gate CLI native Today document ownership on `importsToday` (`native-workspace-meta.ts`) symmetrically with the renderer so CLI reads and writes never split `today-*` state across native and legacy engines.

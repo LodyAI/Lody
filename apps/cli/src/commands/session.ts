@@ -1,3 +1,4 @@
+import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
 import type { SessionBackend, SessionTranscriptSource } from '@/session/session-backend';
 import {
@@ -170,6 +171,7 @@ import {
   printJson,
   resolveStructuredOutputMode as resolveOutputMode,
   resolveWorkspaceOrThrow,
+  resolveWorkspaceSelectorEnv,
   selectWorkspaceSummary,
   syncDocForRead,
   syncCommandTime,
@@ -1576,17 +1578,63 @@ export function filterAuthorizedLocalProjectCandidates<T extends LocalProjectSel
   return localProjects.filter((project) => authorizedLocalProjectIds.has(project.id));
 }
 
+export function parseCliSessionTarget(raw: string): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed.includes('://')) {
+    return { sessionId: trimmed as SessionId };
+  }
+  const parsed = parseSessionLink(trimmed);
+  if (!parsed) {
+    throw new Error(`Invalid session link: ${trimmed}`);
+  }
+  if (parsed.tabSessionId) {
+    throw new Error('Use the child session ID directly instead of a compound tab link.');
+  }
+  return {
+    sessionId: parsed.sessionId as SessionId,
+    ...(parsed.workspaceId ? { linkWorkspaceId: parsed.workspaceId } : {}),
+  };
+}
+
+function resolveCliSessionTarget(sessionIdArg: string | undefined): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const rawSessionId =
+    normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
+  if (!rawSessionId) {
+    throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+  }
+  return parseCliSessionTarget(rawSessionId);
+}
+
+function mergeSessionWorkspaceSelector(
+  explicitSelector: string | undefined,
+  linkWorkspaceId: string | undefined
+): string | undefined {
+  const normalizedExplicit = resolveWorkspaceSelectorEnv(explicitSelector);
+  if (linkWorkspaceId && normalizedExplicit && normalizedExplicit !== linkWorkspaceId) {
+    throw new Error(
+      `Session link targets workspace ${linkWorkspaceId}, which conflicts with workspace selector ${normalizedExplicit}. Pass --workspace ${linkWorkspaceId} explicitly.`
+    );
+  }
+  return linkWorkspaceId ?? normalizedExplicit;
+}
+
 async function resolveWorkspaceForSessionOrThrow(
   auth: AuthContext,
   sessionId: SessionId,
-  options?: ResolveWorkspaceForSessionOptions
+  options?: ResolveWorkspaceForSessionOptions & { linkWorkspaceId?: string }
 ): Promise<WorkspaceSummary> {
   const offline = typeof options === 'object' && options.offline === true;
   const selector = typeof options === 'string' ? options : options?.workspace;
+  const linkWorkspaceId = typeof options === 'object' ? options.linkWorkspaceId : undefined;
   const shouldSync = !offline;
   const syncReason = typeof options === 'object' ? options.reason : undefined;
-  const effectiveSelector =
-    normalizeCliValue(selector) ?? normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+  const effectiveSelector = mergeSessionWorkspaceSelector(selector, linkWorkspaceId);
   const workspaces = await listWorkspaceCandidates(auth, {
     offline,
     selector: effectiveSelector,
@@ -5941,7 +5989,7 @@ const sessionChatCommand = new Command('chat')
         })
           ? await readPromptStdinState()
           : { wasRead: false };
-        const { sessionId, positionalPrompt } = resolveChatArgs({
+        const { sessionId: rawSessionId, positionalPrompt } = resolveChatArgs({
           sessionIdArg,
           promptArg,
           envSessionId: process.env.LODY_SESSION_ID,
@@ -5953,12 +6001,13 @@ const sessionChatCommand = new Command('chat')
               stdinText: stdinState.text,
             }),
         });
+        const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
 
-        const workspace = await resolveWorkspaceForSessionOrThrow(
-          auth,
-          sessionId,
-          options.workspace
-        );
+        const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+          workspace: options.workspace,
+          linkWorkspaceId,
+          reason: 'session-chat',
+        });
         const prompt = await readPromptText(options, positionalPrompt, stdinState);
 
         await withWorkspaceManager(auth, workspace, async (manager) => {
@@ -6474,14 +6523,11 @@ const sessionHistoryCommand = new Command('history')
       }
 
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.history.resolve:${sessionId}`,
       });
@@ -6544,14 +6590,11 @@ const sessionShowCommand = new Command('show')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.show.resolve:${sessionId}`,
       });
@@ -6588,14 +6631,11 @@ const sessionStatusCommand = new Command('status')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.status.resolve:${sessionId}`,
       });

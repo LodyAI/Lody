@@ -95,6 +95,7 @@ import {
   makeLocalWorkspaceCatalog,
   type LocalWorkspaceCatalogService,
 } from './local-workspace-catalog';
+import { readDefaultWorkspaceId } from './default-workspace-config';
 
 export function getCommandSessionSharingPort(): CloudSessionSharingPort | null {
   if (getCliPlatformKind() !== 'cloud') return null;
@@ -272,7 +273,7 @@ export function selectWorkspaceSummary(
   }
 
   throw new Error(
-    `Multiple workspaces are available; pass --workspace. Candidates: ${formatWorkspaceCandidates(workspaces)}`
+    `Multiple workspaces are available; pass --workspace or run \`lody workspace use <selector>\`. Candidates: ${formatWorkspaceCandidates(workspaces)}`
   );
 }
 
@@ -346,6 +347,22 @@ export async function listWorkspaceCandidates(
   }));
 }
 
+export function resolveWorkspaceSelectorEnv(selector?: string): string | undefined {
+  return (
+    normalizeCliValue(selector) ??
+    normalizeCliValue(process.env.LODY_WORKSPACE) ??
+    normalizeCliValue(process.env.LODY_WORKSPACE_ID)
+  );
+}
+
+export function parsePositiveIntOption(value: string, optionName: string): number {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== value.trim()) {
+    throw new Error(`Invalid ${optionName}: ${value}. Expected a positive integer.`);
+  }
+  return parsed;
+}
+
 export async function resolveWorkspaceOrThrow(
   auth: AuthContext,
   selector?: string,
@@ -356,8 +373,7 @@ export async function resolveWorkspaceOrThrow(
     if (auth !== environment.auth) throw new Error('Session command identity mismatch');
     return selectWorkspaceSummary([environment.workspace], selector);
   }
-  const effectiveSelector =
-    normalizeCliValue(selector) ?? normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+  const effectiveSelector = resolveWorkspaceSelectorEnv(selector);
   // A daemon command is bound to the daemon's workspace, whose access the daemon
   // already tracks; enumerating every workspace of the login adds only a
   // network dependency.
@@ -378,9 +394,10 @@ export async function resolveWorkspaceOrThrow(
       throw new Error('Daemon command workspace mismatch');
     return access.workspace;
   }
+  const fallbackSelector = effectiveSelector ?? readDefaultWorkspaceId(auth.userId);
   return selectWorkspaceSummary(
-    await listWorkspaceCandidates(auth, { ...options, selector: effectiveSelector }),
-    effectiveSelector
+    await listWorkspaceCandidates(auth, { ...options, selector: fallbackSelector }),
+    fallbackSelector
   );
 }
 
@@ -828,7 +845,7 @@ export async function withWorkspaceManager<T>(
         commandAuth.userId,
         logger,
         {
-          attachRemoteOnCreate: !e2ee,
+          attachRemoteOnCreate: !e2ee && options?.offline !== true,
           attachCloudEphemeralSinks: false,
           encryptedWorkspace: e2ee,
           streamsTokens:

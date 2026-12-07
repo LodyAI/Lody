@@ -602,6 +602,7 @@ function SessionDeepLinkRouter() {
       sameWorkspace: resolution.workspaceId === currentWorkspaceId,
       member: pendingToday.userId,
       date: pendingToday.date,
+      focus: pendingToday.focus,
     });
   }, [currentWorkspaceId, openToday, pendingToday, workspaces]);
   useEffect(() => {

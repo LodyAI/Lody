@@ -139,7 +139,11 @@ import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
  * What a Today surface shows: a member's stream around `date`, or with
  * `focus` only that day (`'day'`) or one node of it (its id).
  */
-export type TodayViewTarget = { member?: string; date?: string; focus?: string };
+export type TodayViewTarget = {
+  member?: string;
+  date?: string;
+  focus?: import('@lody/shared').TodayFocus;
+};
 
 /** Opens a conversation a mention points at; the host decides where it shows. */
 export type TodayOpenSession = (target: { sessionId: SessionId; workspaceId: string }) => void;
@@ -996,7 +1000,7 @@ export function TodayFocusCrumbs(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
   onOpenEllipsis?: () => void;
 }) {
   const crumbs = useTodayFocusCrumbs(props);
@@ -1011,7 +1015,7 @@ function TodayMobileAncestorSheetHost(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
 }) {
   const crumbs = useTodayFocusCrumbs(props);
   return (
@@ -1025,7 +1029,7 @@ function useTodayFocusCrumbs(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
 }): TodayCrumb[] {
   const { t } = useTranslation();
   const { zoomRoot } = props;
