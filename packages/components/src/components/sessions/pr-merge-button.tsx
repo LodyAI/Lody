@@ -43,8 +43,17 @@ const MERGE_METHODS: Array<{
  * Merge into the overflow menu (a dirty worktree outranks it), and that plain
  * menu item has to name the same method the split button would have performed.
  */
-export function PrMergeMethodLabel({ method }: { method: GitHubMergeMethod }) {
+export function PrMergeMethodLabel({
+  method,
+  mergeQueue = false,
+}: {
+  method: GitHubMergeMethod;
+  mergeQueue?: boolean;
+}) {
   const { t } = useTranslation();
+  if (mergeQueue) {
+    return <>{t('sessions.prTab.mergeWhenReady', 'Merge when ready')}</>;
+  }
   if (method === 'squash') {
     return <>{t('sessions.prTab.mergeSquashAction', 'Squash and merge')}</>;
   }
@@ -56,6 +65,7 @@ export function PrMergeMethodLabel({ method }: { method: GitHubMergeMethod }) {
 
 export function PrMergeButton({
   method,
+  mergeQueue = false,
   isMerging = false,
   disabled = false,
   compact = false,
@@ -64,6 +74,7 @@ export function PrMergeButton({
   onSelectMethod,
 }: {
   method: GitHubMergeMethod;
+  mergeQueue?: boolean;
   isMerging?: boolean;
   disabled?: boolean;
   compact?: boolean;
@@ -82,9 +93,30 @@ export function PrMergeButton({
       ) : (
         <GitMerge {...stylex.props(styles.icon)} />
       )}
-      {isMerging ? t('sessions.prTab.merging', 'Merging…') : <PrMergeMethodLabel method={method} />}
+      {isMerging ? (
+        t('sessions.prTab.merging', 'Merging…')
+      ) : (
+        <PrMergeMethodLabel method={method} mergeQueue={mergeQueue} />
+      )}
     </>
   );
+
+  if (mergeQueue) {
+    return (
+      <Button
+        data-pr-merge-control=""
+        type="button"
+        size={compact ? 'mini' : 'small'}
+        height={compact ? themeSpace[5] : themeSpace[8]}
+        variant={buttonVariant}
+        disabled={isDisabled}
+        onClick={() => void onMerge?.(method)}
+        xstyle={compact ? styles.compactMain : styles.fullMainGap}
+      >
+        {mainContent}
+      </Button>
+    );
+  }
 
   return (
     <ButtonGroup data-pr-merge-control="">

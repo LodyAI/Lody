@@ -136,6 +136,31 @@ export type GitHubMergeableState =
 
 export type GitHubMergeMethod = 'merge' | 'squash' | 'rebase';
 
+export type GitHubMergeQueueEntryState =
+  | 'QUEUED'
+  | 'AWAITING_CHECKS'
+  | 'MERGEABLE'
+  | 'UNMERGEABLE'
+  | 'LOCKED';
+
+export interface GitHubMergeQueueState {
+  enabled: boolean;
+  inQueue: boolean;
+  entry?: {
+    id: string;
+    position: number | null;
+    state: GitHubMergeQueueEntryState | null;
+  } | null;
+}
+
+export interface GitHubAutoMergeState {
+  enabled: boolean;
+  mergeMethod?: GitHubMergeMethod | null;
+  allowed?: boolean;
+  viewerCanEnable?: boolean;
+  viewerCanDisable?: boolean;
+}
+
 export interface GitHubPullRequestDetails {
   number: number;
   /** GitHub GraphQL global node id (e.g. `PR_kwDO...`). Required by the
@@ -180,6 +205,8 @@ export interface GitHubPullRequestDetails {
       merged: boolean;
     }>;
   } | null;
+  mergeQueue?: GitHubMergeQueueState | null;
+  autoMerge?: GitHubAutoMergeState | null;
 }
 
 /** A commit exposed by the pull request commits endpoint. */
