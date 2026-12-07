@@ -327,7 +327,10 @@ legacy forms or canonical Core forms.
 
 Native tool updates carry the tool identity in a top-level `name`; AgentClient
 projects that bounded value into `_meta.lody.toolName` for history. Existing
-canonical metadata takes precedence. In live 1.5.9 Hydrogen experiments,
+canonical metadata takes precedence. Deterministic `update_steps` tool calls
+carrying a valid `steps` checklist array are translated in `drivers/v1/quirks/v1-provider-quirks.ts`
+into standard ACP `plan` notifications (suppressing redundant `update_steps` tool
+rows) while malformed payloads fail open as normal tool calls. In live 1.5.9 Hydrogen experiments,
 `search_web`, `invoke_subagent` and `manage_subagents` emitted ordinary tool
 start/completion updates without `content` or `rawOutput`. Child activity and
 results were reported in parent assistant text, not structured child events;
