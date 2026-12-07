@@ -346,13 +346,30 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
       mergeQueue: {
         enabled: true,
         inQueue: true,
-        entry: { id: 'MQE_1', position: 2, state: 'QUEUED' },
+        mergeMethod: 'squash',
+        entry: { id: 'MQE_1', position: 2, state: 'AWAITING_CHECKS' },
       },
     };
     mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(queuedPr));
     await renderContainer();
     expect(container?.textContent).toContain('Queued to merge');
+    expect(container?.textContent).toContain('Waiting for merge queue checks');
+    expect(container?.textContent).toContain('Squash');
     expect(container?.querySelector('[data-pr-merge-card="queued"]')).not.toBeNull();
+
+    const behindQueuePr: GitHubPullRequestDetails = {
+      ...mergeablePullRequest,
+      mergeableState: 'behind',
+      mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
+      autoMerge: { enabled: false, allowed: false, viewerCanEnable: false },
+    };
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(behindQueuePr));
+    await renderContainer();
+    const behindButton = Array.from(
+      container?.querySelectorAll<HTMLButtonElement>('button') ?? []
+    ).find((node) => node.textContent?.includes('Merge when ready'));
+    expect(behindButton).toBeDefined();
+    expect(behindButton?.disabled).toBe(false);
 
     const autoMergePr: GitHubPullRequestDetails = {
       ...mergeablePullRequest,

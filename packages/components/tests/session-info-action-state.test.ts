@@ -226,6 +226,17 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         ...BASE_INPUT,
         hasExistingPr: true,
         prStatus: 'open',
+        prMergeState: 'h',
+        prCiState: 's',
+        prMergeQueueEnabled: true,
+      })
+    ).toEqual(['merge']);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
         prMergeState: 'b',
         prCiState: 'p',
         prAutoMergeEnabled: true,

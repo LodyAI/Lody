@@ -1072,6 +1072,7 @@ export function useGitHubPrDetails({
                 pullRequest: {
                   ...prev.pullRequest,
                   mergeQueue: {
+                    ...prev.pullRequest.mergeQueue,
                     enabled: true,
                     inQueue: true,
                     entry: prev.pullRequest.mergeQueue?.entry ?? null,
@@ -1204,6 +1205,12 @@ export function useGitHubPrDetails({
         if (!currentPullRequest || !currentPullRequest.nodeId) return false;
         if (currentPullRequest.stack) throw new Error('Merge this stack on GitHub.');
         const useMergeQueue = Boolean(currentPullRequest.mergeQueue?.enabled);
+        const allowedMethods = currentPullRequest.allowedMergeMethods;
+        const effectiveMethod: GitHubMergeMethod = useMergeQueue
+          ? (currentPullRequest.mergeQueue?.mergeMethod ?? allowedMethods?.[0] ?? method)
+          : allowedMethods && allowedMethods.length > 0 && !allowedMethods.includes(method)
+            ? (allowedMethods[0] ?? method)
+            : method;
         let outcome:
           | { kind: 'auto-merge'; queued: boolean; mergeMethod: GitHubMergeMethod | null }
           | { kind: 'enqueued' }
@@ -1215,9 +1222,8 @@ export function useGitHubPrDetails({
             'write',
             (token) =>
               githubEnablePullRequestAutoMerge(token, currentPullRequest.nodeId, {
-                method,
+                method: effectiveMethod,
                 expectedHeadOid: currentPullRequest.headSha,
-                mergeQueue: useMergeQueue,
               }),
             targetRepositoryId
           );
@@ -1300,6 +1306,7 @@ export function useGitHubPrDetails({
                 pullRequest: {
                   ...prev.pullRequest,
                   mergeQueue: {
+                    ...prev.pullRequest.mergeQueue,
                     enabled: true,
                     inQueue: true,
                     entry: prev.pullRequest.mergeQueue?.entry ?? null,
@@ -1444,6 +1451,7 @@ export function useGitHubPrDetails({
           pullRequest: {
             ...prev.pullRequest,
             mergeQueue: {
+              ...prev.pullRequest.mergeQueue,
               enabled: true,
               inQueue: false,
               entry: null,

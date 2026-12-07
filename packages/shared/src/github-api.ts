@@ -2209,7 +2209,21 @@ const GithubPullRequestMergeQueueGraphQlSchema = z
         repository: z
           .object({
             autoMergeAllowed: z.boolean().optional(),
-            mergeQueue: z.object({ id: z.string() }).passthrough().nullable().optional(),
+            mergeCommitAllowed: z.boolean().optional(),
+            squashMergeAllowed: z.boolean().optional(),
+            rebaseMergeAllowed: z.boolean().optional(),
+            mergeQueue: z
+              .object({
+                id: z.string(),
+                configuration: z
+                  .object({ mergeMethod: z.string().nullable().optional() })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
             pullRequest: z
               .object({
                 isInMergeQueue: z.boolean().optional(),
@@ -2257,13 +2271,17 @@ async function fetchPullRequestMergeQueueMetadata(
 ): Promise<{
   mergeQueue: GitHubMergeQueueState;
   autoMerge: GitHubAutoMergeState;
+  allowedMergeMethods?: GitHubMergeMethod[];
 } | null> {
   const [owner, name] = repoFullName.split('/');
   if (!token || !owner || !name || !baseRef) return null;
   const query = `query PullRequestMergeQueueState($owner: String!, $name: String!, $number: Int!, $baseRef: String!) {
     repository(owner: $owner, name: $name) {
       autoMergeAllowed
-      mergeQueue(branch: $baseRef) { id }
+      mergeCommitAllowed
+      squashMergeAllowed
+      rebaseMergeAllowed
+      mergeQueue(branch: $baseRef) { id configuration { mergeMethod } }
       pullRequest(number: $number) {
         isInMergeQueue
         mergeQueueEntry { id position state }
@@ -2298,6 +2316,7 @@ async function fetchPullRequestMergeQueueMetadata(
   const mergeQueue: GitHubMergeQueueState = {
     enabled: Boolean(repo.mergeQueue) || inQueue,
     inQueue,
+    mergeMethod: normalizeMergeMethod(repo.mergeQueue?.configuration?.mergeMethod),
     entry,
   };
   const autoMerge: GitHubAutoMergeState = {
@@ -2307,7 +2326,15 @@ async function fetchPullRequestMergeQueueMetadata(
     viewerCanEnable: pr.viewerCanEnableAutoMerge ?? false,
     viewerCanDisable: pr.viewerCanDisableAutoMerge ?? false,
   };
-  return { mergeQueue, autoMerge };
+  const allowedMergeMethods: GitHubMergeMethod[] = [];
+  if (repo.mergeCommitAllowed) allowedMergeMethods.push('merge');
+  if (repo.squashMergeAllowed) allowedMergeMethods.push('squash');
+  if (repo.rebaseMergeAllowed) allowedMergeMethods.push('rebase');
+  return {
+    mergeQueue,
+    autoMerge,
+    ...(allowedMergeMethods.length > 0 ? { allowedMergeMethods } : {}),
+  };
 }
 
 /**
@@ -2339,6 +2366,9 @@ export async function githubFetchPullRequestDetails(
           ...details,
           mergeQueue: queueMeta.mergeQueue,
           autoMerge: queueMeta.autoMerge,
+          ...(queueMeta.allowedMergeMethods
+            ? { allowedMergeMethods: queueMeta.allowedMergeMethods }
+            : {}),
         };
       }
     } catch {}
@@ -2881,11 +2911,10 @@ export async function githubEnablePullRequestAutoMerge(
   input?: {
     method?: GitHubMergeMethod;
     expectedHeadOid?: string;
-    mergeQueue?: boolean;
   }
 ): Promise<GitHubAutoMergeResult> {
   const mutationInput: Record<string, unknown> = { pullRequestId: pullRequestNodeId };
-  if (!input?.mergeQueue && input?.method) {
+  if (input?.method) {
     mutationInput.mergeMethod = input.method.toUpperCase();
   }
   if (input?.expectedHeadOid) {

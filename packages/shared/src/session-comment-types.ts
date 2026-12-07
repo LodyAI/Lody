@@ -146,6 +146,7 @@ export type GitHubMergeQueueEntryState =
 export interface GitHubMergeQueueState {
   enabled: boolean;
   inQueue: boolean;
+  mergeMethod?: GitHubMergeMethod | null;
   entry?: {
     id: string;
     position: number | null;
@@ -207,6 +208,7 @@ export interface GitHubPullRequestDetails {
   } | null;
   mergeQueue?: GitHubMergeQueueState | null;
   autoMerge?: GitHubAutoMergeState | null;
+  allowedMergeMethods?: GitHubMergeMethod[];
 }
 
 /** A commit exposed by the pull request commits endpoint. */

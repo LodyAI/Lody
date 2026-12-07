@@ -42,6 +42,7 @@ export function resolveSessionInfoBarGitHubActionIds({
   prCiState,
   prMergeState,
   prStatus,
+  prMergeQueueEnabled = false,
   prQueuedForMerge = false,
   prAutoMergeEnabled = false,
   canEnableAutoMerge = false,
@@ -69,6 +70,8 @@ export function resolveSessionInfoBarGitHubActionIds({
   prCiState?: SessionPullRequestCiState | null;
   prMergeState?: SessionPullRequestMergeState | null;
   prStatus?: PrStatus | null;
+  /** Target base branch has a GitHub merge queue enabled. */
+  prMergeQueueEnabled?: boolean;
   /** PR is already in a GitHub merge queue. */
   prQueuedForMerge?: boolean;
   /** PR already has GitHub auto-merge ("Merge when ready") enabled. */
@@ -116,7 +119,7 @@ export function resolveSessionInfoBarGitHubActionIds({
     // Merge when ready if the viewer can enable GitHub auto-merge. Skip both
     // once the PR is already queued or armed for auto-merge.
     if (canMutatePr && !prQueuedForMerge && !prAutoMergeEnabled) {
-      if (prMergeState === 'c' || prMergeState === 'u') {
+      if (prMergeState === 'c' || prMergeState === 'u' || (prMergeQueueEnabled && prMergeState === 'h')) {
         actions.push('merge');
       } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
         actions.push('merge-when-ready');

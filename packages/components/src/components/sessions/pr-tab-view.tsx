@@ -1691,6 +1691,43 @@ function readyVerdict(tally: ChecksTally, t: RelativeTimeT): Verdict {
   };
 }
 
+function mergeQueueEntryStateDetail(
+  state: NonNullable<GitHubPullRequestDetails['mergeQueue']>['entry'] extends
+    | { state: infer S }
+    | null
+    | undefined
+    ? S
+    : never,
+  t: RelativeTimeT
+): string {
+  switch (state) {
+    case 'AWAITING_CHECKS':
+      return t('sessions.prTab.verdictQueuedAwaitingChecks', 'Waiting for merge queue checks');
+    case 'MERGEABLE':
+      return t('sessions.prTab.verdictQueuedMergeable', 'Checks passed — waiting to merge');
+    case 'LOCKED':
+      return t('sessions.prTab.verdictQueuedLocked', 'Locked while merging');
+    case 'UNMERGEABLE':
+      return t(
+        'sessions.prTab.verdictQueuedUnmergeable',
+        'Merge queue checks failed — removing from queue'
+      );
+    default:
+      return t('sessions.prTab.verdictQueuedDetail', 'Waiting in the merge queue');
+  }
+}
+
+function withQueueMergeMethod(
+  detail: string | null,
+  pr: GitHubPullRequestDetails,
+  t: RelativeTimeT
+): string | null {
+  const queueMethod = pr.mergeQueue?.enabled ? pr.mergeQueue.mergeMethod : null;
+  if (!queueMethod) return detail;
+  const methodLabel = mergeMethodShortLabel(queueMethod, t);
+  return detail ? `${methodLabel} · ${detail}` : methodLabel;
+}
+
 function mergeVerdict(
   kind: MergeKind,
   tally: ChecksTally,
@@ -1699,19 +1736,27 @@ function mergeVerdict(
 ): Verdict {
   const detail = checksContext(tally, t);
   switch (kind) {
-    case 'ready':
-      return readyVerdict(tally, t);
+    case 'ready': {
+      const verdict = readyVerdict(tally, t);
+      return pr.mergeQueue?.enabled
+        ? { ...verdict, detail: withQueueMergeMethod(verdict.detail, pr, t) }
+        : verdict;
+    }
     case 'queued': {
       const position = pr.mergeQueue?.entry?.position;
+      const stateDetail = mergeQueueEntryStateDetail(pr.mergeQueue?.entry?.state ?? null, t);
       return {
-        mark: markOf(GitMerge, 'merged'),
+        mark: markOf(
+          GitMerge,
+          pr.mergeQueue?.entry?.state === 'UNMERGEABLE' ? 'danger' : 'merged'
+        ),
         title:
           position != null
             ? t('sessions.prTab.verdictQueuedPosition', 'Queued to merge (#{{position}})', {
                 position,
               })
             : t('sessions.prTab.verdictQueued', 'Queued to merge'),
-        detail: detail ?? t('sessions.prTab.verdictQueuedDetail', 'Waiting in the merge queue'),
+        detail: withQueueMergeMethod(stateDetail, pr, t),
       };
     }
     case 'auto-merge':
@@ -1720,17 +1765,20 @@ function mergeVerdict(
         title: pr.mergeQueue?.enabled
           ? t('sessions.prTab.verdictAutoMerge', 'Will merge when ready')
           : t('sessions.prTab.verdictAutoMergeStandard', 'Auto-merge enabled'),
-        detail:
+        detail: withQueueMergeMethod(
           detail ??
-          (pr.mergeQueue?.enabled
-            ? t(
-                'sessions.prTab.verdictAutoMergeQueueDetail',
-                'Will enter the merge queue once requirements are met'
-              )
-            : t(
-                'sessions.prTab.verdictAutoMergeDetail',
-                'Will merge automatically once requirements are met'
-              )),
+            (pr.mergeQueue?.enabled
+              ? t(
+                  'sessions.prTab.verdictAutoMergeQueueDetail',
+                  'Will enter the merge queue once requirements are met'
+                )
+              : t(
+                  'sessions.prTab.verdictAutoMergeDetail',
+                  'Will merge automatically once requirements are met'
+                )),
+          pr,
+          t
+        ),
       };
     case 'conflict':
       return {
@@ -2092,7 +2140,8 @@ function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
   if (pr.autoMerge?.enabled) return 'auto-merge';
   if (isPullRequestMergeabilityPending(pr)) return 'checking';
   if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
-  if (pr.mergeableState === 'blocked' || pr.mergeableState === 'behind') return 'blocked';
+  if (pr.mergeableState === 'blocked') return 'blocked';
+  if (pr.mergeableState === 'behind') return pr.mergeQueue?.enabled ? 'ready' : 'blocked';
   return 'ready';
 }
 

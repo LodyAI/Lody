@@ -829,7 +829,8 @@ describe('useGitHubPrDetails target isolation', () => {
       async (_token: string, _repoFullName: string, prNumber: number) =>
         createPullRequest(prNumber, {
           mergeableState: 'blocked',
-          mergeQueue: { enabled: true, inQueue: false, entry: null },
+          allowedMergeMethods: ['squash'],
+          mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
           autoMerge: {
             enabled: false,
             mergeMethod: null,
@@ -849,9 +850,14 @@ describe('useGitHubPrDetails target isolation', () => {
     });
     let autoMergeResult: unknown;
     await act(async () => {
-      autoMergeResult = await currentResult?.enableAutoMerge('squash');
+      autoMergeResult = await currentResult?.enableAutoMerge('merge');
     });
     expect(autoMergeResult).toBe('auto-merge-enabled');
+    expect(githubMocks.githubEnablePullRequestAutoMerge).toHaveBeenCalledWith(
+      'github-token',
+      'PR_1',
+      { method: 'squash', expectedHeadOid: 'sha-1' }
+    );
     expect(currentResult?.data?.pullRequest.autoMerge).toMatchObject({
       enabled: true,
       viewerCanEnable: false,

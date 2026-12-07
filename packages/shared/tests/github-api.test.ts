@@ -149,22 +149,19 @@ describe('GitHub pull request merge', () => {
       githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
         method: 'squash',
         expectedHeadOid: sha,
-        mergeQueue: true,
       })
     ).resolves.toEqual({ enabled: true, queued: false, mergeMethod: 'squash' });
     expect(requests[0]?.variables).toEqual({
-      input: { pullRequestId: 'PR_42', expectedHeadOid: sha },
+      input: { pullRequestId: 'PR_42', mergeMethod: 'SQUASH', expectedHeadOid: sha },
     });
 
     await expect(
       githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
-        method: 'squash',
         expectedHeadOid: sha,
-        mergeQueue: false,
       })
     ).resolves.toEqual({ enabled: true, queued: false, mergeMethod: 'squash' });
     expect(requests[1]?.variables).toEqual({
-      input: { pullRequestId: 'PR_42', mergeMethod: 'SQUASH', expectedHeadOid: sha },
+      input: { pullRequestId: 'PR_42', expectedHeadOid: sha },
     });
 
     await githubDisablePullRequestAutoMerge('fake-token', 'PR_42');
@@ -272,7 +269,10 @@ describe('GitHub PR live reads', () => {
             data: {
               repository: {
                 autoMergeAllowed: true,
-                mergeQueue: { id: 'MQ_1' },
+                mergeCommitAllowed: false,
+                squashMergeAllowed: true,
+                rebaseMergeAllowed: false,
+                mergeQueue: { id: 'MQ_1', configuration: { mergeMethod: 'SQUASH' } },
                 pullRequest: {
                   isInMergeQueue: false,
                   mergeQueueEntry: null,
@@ -312,7 +312,8 @@ describe('GitHub PR live reads', () => {
     ]);
     await expect(githubFetchPullRequestDetails('token', 'owner/repo', 42)).resolves.toMatchObject({
       baseSha: 'base-sha',
-      mergeQueue: { enabled: true, inQueue: false, entry: null },
+      allowedMergeMethods: ['squash'],
+      mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
       autoMerge: {
         enabled: false,
         mergeMethod: null,

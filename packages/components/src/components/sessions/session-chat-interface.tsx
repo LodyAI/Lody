@@ -7123,6 +7123,7 @@ export const SessionChatInterface = memo(
         prCiState: latestPrState?.s,
         prMergeState: latestPrState?.m,
         prStatus: effectivePrStatus,
+        prMergeQueueEnabled: activePrMergeQueueEnabled,
         prQueuedForMerge: activePrQueuedForMerge,
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
