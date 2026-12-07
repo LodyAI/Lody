@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import { MACHINE_PROTOCOL_CAPABILITIES, machineSupportsProtocolCapability } from '@lody/shared';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
+import { useDocumentVisible } from '@/hooks/use-document-visible';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import type { SessionContinuationView } from './session-continuation';
 import type { SessionContinuationTweaksValue } from './session-continuation-tweaks';
@@ -70,6 +71,8 @@ type Snapshot = {
 };
 export function useLocalSessionContinuation(requestedTarget: Target | null, visible: boolean) {
   const { t } = useTranslation();
+  const documentVisible = useDocumentVisible();
+  const effectiveVisible = visible && documentVisible;
   const machine = useAtomValue(
     getMachineMetaByIdAtomFamily(requestedTarget?.machineId as MachineId | undefined)
   );
@@ -128,40 +131,75 @@ export function useLocalSessionContinuation(requestedTarget: Target | null, visi
       setSnapshot(null);
       return undefined;
     }
-    if (!visible) return undefined;
+    if (!effectiveVisible) return undefined;
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const read = async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settingsLoaded = false;
+    // Fetch settings once per mount/focus/refresh (or retry after failure) rather than
+    // on every active-wait poll tick, and stop background polling when no waits are active.
+    const schedule = (delayMs: number, includeSettings: boolean) => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => void read(includeSettings), delayMs);
+    };
+    const read = async (includeSettings: boolean) => {
+      const fetchSettings = includeSettings || !settingsLoaded;
       const [waits, settings] = await Promise.allSettled([
         execute({ type: 'list' }),
-        execute({ type: 'settings' }),
+        fetchSettings ? execute({ type: 'settings' }) : Promise.resolve(null),
       ]);
-      if (active) {
-        const list =
-          waits.status === 'fulfilled' && waits.value.type === 'list' ? waits.value : null;
-        const loadedSettings =
-          settings.status === 'fulfilled' && settings.value.type === 'settings'
-            ? settings.value.settings
-            : null;
-        setSnapshot((previous) => {
-          const sameTarget = previous?.key === key ? previous : null;
-          return {
-            key,
-            views: list ? list.waits.map(toView) : (sameTarget?.views ?? []),
-            settings: loadedSettings ?? sameTarget?.settings ?? null,
-            listError: !list,
-            settingsUnavailable: !loadedSettings,
-          };
-        });
-        timer = setTimeout(() => void read(), 15_000);
+      if (!active) return;
+      const list = waits.status === 'fulfilled' && waits.value.type === 'list' ? waits.value : null;
+      const loadedSettings =
+        fetchSettings &&
+        settings.status === 'fulfilled' &&
+        settings.value !== null &&
+        settings.value.type === 'settings'
+          ? settings.value.settings
+          : null;
+      if (loadedSettings) settingsLoaded = true;
+      const settingsFailed = fetchSettings && !loadedSettings;
+      setSnapshot((previous) => {
+        const sameTarget = previous?.key === key ? previous : null;
+        return {
+          key,
+          views: list ? list.waits.map(toView) : (sameTarget?.views ?? []),
+          settings: loadedSettings ?? sameTarget?.settings ?? null,
+          listError: !list,
+          settingsUnavailable: fetchSettings
+            ? !loadedSettings
+            : (sameTarget?.settingsUnavailable ?? false),
+        };
+      });
+      if (!list || settingsFailed) {
+        schedule(15_000, settingsFailed || !settingsLoaded);
+        return;
+      }
+      const activeWaits = list.waits.filter(
+        (wait) => wait.state === 'waiting' || wait.state === 'checking'
+      );
+      if (activeWaits.length > 0) {
+        const now = Date.now();
+        const soonestMs = activeWaits.reduce(
+          (min, wait) => Math.min(min, Math.max(0, wait.nextCheckAt - now)),
+          60_000
+        );
+        // Poll every 30–60s only while active waits exist; remote sessions with
+        // no active waits stop polling until refreshed or focused again.
+        const pollDelayMs = Math.max(30_000, Math.min(60_000, soonestMs + 2_000));
+        schedule(pollDelayMs, false);
       }
     };
-    void read();
+    const onFocus = () => {
+      if (active) void read(true);
+    };
+    window.addEventListener('focus', onFocus);
+    void read(true);
     return () => {
       active = false;
-      clearTimeout(timer);
+      window.removeEventListener('focus', onFocus);
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [visible, workspaceId, machineId, sessionId, key, revision, execute]);
+  }, [effectiveVisible, workspaceId, machineId, sessionId, key, revision, execute]);
 
   const current = target && snapshot?.key === key ? snapshot : null;
   const send = useCallback(

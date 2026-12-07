@@ -77,8 +77,6 @@ import {
   machineSupportsMultiRepoProject,
   machineSupportsProjectRepositoryMembers,
   buildSessionProjectRun,
-  type WorktreeSetupScriptConfig,
-  type WorktreeCleanupScriptConfig,
   type WorkspaceId,
   deriveDraftSessionTitle,
 } from '@lody/shared';
@@ -1208,17 +1206,6 @@ function WorkspaceChatLanding({
     cloudOperations.billing.getWorkspaceBillingEntitlement,
     workspaceId ? { workspaceId } : 'skip'
   );
-  const workspaceReposWithStatus = useGithubWorkspaceQuery(
-    cloudOperations.github.listWorkspaceReposWithStatus,
-    githubQueriesEnabled && workspaceId ? { workspaceId } : 'skip'
-  ) as
-    | {
-        repoFullName: string;
-        worktreeSetup?: WorktreeSetupScriptConfig;
-        worktreeCleanup?: WorktreeCleanupScriptConfig;
-      }[]
-    | null
-    | undefined;
   const repositories = useMemo(
     () =>
       githubQueriesEnabled
@@ -1605,14 +1592,12 @@ function WorkspaceChatLanding({
   const [selectedRepo, setSelectedRepo] = useState<string | undefined>(undefined);
   const selectedRepoWorktreeSetup = useMemo(() => {
     if (!selectedRepo) return undefined;
-    return workspaceReposWithStatus?.find((repo) => repo.repoFullName === selectedRepo)
-      ?.worktreeSetup;
-  }, [selectedRepo, workspaceReposWithStatus]);
+    return freshRepositories?.find((repo) => repo.fullName === selectedRepo)?.worktreeSetup;
+  }, [selectedRepo, freshRepositories]);
   const selectedRepoWorktreeCleanup = useMemo(() => {
     if (!selectedRepo) return undefined;
-    return workspaceReposWithStatus?.find((repo) => repo.repoFullName === selectedRepo)
-      ?.worktreeCleanup;
-  }, [selectedRepo, workspaceReposWithStatus]);
+    return freshRepositories?.find((repo) => repo.fullName === selectedRepo)?.worktreeCleanup;
+  }, [selectedRepo, freshRepositories]);
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null);
 
   const [selectedLocalProject, setSelectedLocalProject] = useState<LocalProjectSelection | null>(

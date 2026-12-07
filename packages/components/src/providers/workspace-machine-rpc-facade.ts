@@ -1574,6 +1574,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     return await execute(refreshed.proof);
   };
 
+  const automationRuntimeNonceByMachine = new Map<MachineId, string>();
+
   const requestSessionAutomationControl = async (
     machineId: MachineId,
     sessionId: SessionId,
@@ -1597,36 +1599,54 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const token = deps.getSessionToken?.();
     if (!mint || !token) throw new Error('Remote automation authorization is unavailable.');
     const client = await getMachineRpcClient(machineId);
-    const handshake = await client.requestAutomationControlHandshake();
-    if (!handshake?.success) throw new Error('Remote automation owner is unavailable.');
+    const getRuntimeNonce = async (
+      forceRefresh = false
+    ): Promise<{ nonce: string; fromCache: boolean }> => {
+      if (!forceRefresh) {
+        const cached = automationRuntimeNonceByMachine.get(machineId);
+        if (cached) return { nonce: cached, fromCache: true };
+      }
+      const handshake = await client.requestAutomationControlHandshake();
+      if (!handshake?.success) throw new Error('Remote automation owner is unavailable.');
+      automationRuntimeNonceByMachine.set(machineId, handshake.runtimeNonce);
+      return { nonce: handshake.runtimeNonce, fromCache: false };
+    };
+    let runtime = await getRuntimeNonce();
     let current = operation;
     const waits: Extract<RemoteAutomationResult, { type: 'list' }>['waits'] = [];
     const secretVersion = await hostedSignedSecretVersion(machineId);
     while (true) {
-      const responseRecipient = await createRpcSecretRecipient(secretVersion);
-      let response: Awaited<ReturnType<typeof client.requestSessionAutomationControl>>;
-      try {
-        const intent = {
-          workspaceId,
-          machineId,
-          sessionId,
-          requesterUserId,
-          operation: current,
-          runtimeNonce: handshake.runtimeNonce,
-          requestId: crypto.randomUUID(),
-          responseKey: responseRecipient.publicKey,
-        };
-        const proof = await mint(intent, token);
-        response = await client.requestSessionAutomationControl({
-          sessionId,
-          ownerSessionId: sessionId,
-          requesterUserId,
-          operation: current,
-          proof,
-          responseRecipient,
-        });
-      } finally {
-        responseRecipient.dispose();
+      const sendOnce = async (nonce: string) => {
+        const responseRecipient = await createRpcSecretRecipient(secretVersion);
+        try {
+          const intent = {
+            workspaceId,
+            machineId,
+            sessionId,
+            requesterUserId,
+            operation: current,
+            runtimeNonce: nonce,
+            requestId: crypto.randomUUID(),
+            responseKey: responseRecipient.publicKey,
+          };
+          const proof = await mint(intent, token);
+          return await client.requestSessionAutomationControl({
+            sessionId,
+            ownerSessionId: sessionId,
+            requesterUserId,
+            operation: current,
+            proof,
+            responseRecipient,
+          });
+        } finally {
+          responseRecipient.dispose();
+        }
+      };
+      let response = await sendOnce(runtime.nonce);
+      if (runtime.fromCache && (!response || !response.success)) {
+        automationRuntimeNonceByMachine.delete(machineId);
+        runtime = await getRuntimeNonce(true);
+        response = await sendOnce(runtime.nonce);
       }
       if (!response) throw new Error('Remote automation control outcome is unknown.');
       if (!response.success) throw new Error(response.error);
