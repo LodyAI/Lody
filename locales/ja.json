@@ -7868,6 +7868,7 @@
   "commands.palette.conversationSearch.previousMatch": "前の一致",
   "commands.palette.conversationSearch.nextMatch": "次の一致",
   "commands.palette.conversationSearch.searching": "検索中...",
+  "commands.palette.conversationSearch.loadMore": "さらに結果を読み込む",
   "commands.palette.conversationSearch.coverage": "{{total}} 件中 {{indexed}} 件のセッションをインデックス済み",
   "commands.palette.conversationSearch.coverageSince": "{{total}} 件中 {{indexed}} 件のセッションをインデックス済み · {{since}} 以降",
   "commands.palette.conversationSearch.indexingNewContent": "新しいコンテンツをインデックス中...",

@@ -22,6 +22,7 @@ const { LoroDoc, LoroMap } = createRequire(
 import {
   authorizeNativeSessionAccess,
   authorizeNativeShortcutRoom,
+  filterReadableNativeSessionIds,
   listReadableNativeSessionIds
 } from './native-session-read.ts'
 import { createNativeViews } from './native-views.ts'
@@ -523,4 +524,59 @@ void test('listReadableNativeSessionIds produces the exact session allow-list fo
   )
   assert.deepEqual([...cloudIds].sort(), ['assigned', 'granted', 'mine', 'side'])
   assert.equal(cloudIds.has('private'), false)
+})
+
+void test('excludeRoost omits Roost sessions and filterReadableNativeSessionIds deduplicates machine lookups', async () => {
+  const extendedRows = {
+    ...rows,
+    'session-roost': { machineId: 'a', userId: 'me', historyBackend: 'roost' },
+    'session-mine-2': { machineId: 'a', userId: 'me' }
+  }
+  const extendedMeta = {
+    readDoc: async (docId) =>
+      extendedRows[docId] ? { docId, deleted: false, meta: { ...extendedRows[docId] } } : undefined,
+    listDocs: async () =>
+      Object.entries(extendedRows).map(([docId, value]) => ({
+        docId,
+        deleted: false,
+        meta: { ...value }
+      }))
+  }
+
+  const localWithoutRoost = await listReadableNativeSessionIds(undefined, extendedMeta, 'ws', {
+    excludeRoost: true
+  })
+  assert.equal(localWithoutRoost.has('roost'), false)
+  assert.equal(localWithoutRoost.has('mine'), true)
+
+  const machineCalls = []
+  const countingAccess = access(
+    {
+      b: view('b', {
+        sessions: [{ sessionId: 'granted', audience: 'team', level: 'read' }]
+      })
+    },
+    {
+      readMachineSharing: async (machineId) => {
+        machineCalls.push(machineId)
+        return machineId === 'b'
+          ? view('b', {
+              sessions: [{ sessionId: 'granted', audience: 'team', level: 'read' }]
+            })
+          : view(machineId)
+      }
+    }
+  )
+
+  const verified = await filterReadableNativeSessionIds(countingAccess, extendedMeta, 'ws', [
+    'mine',
+    'mine-2',
+    'granted',
+    'side',
+    'private',
+    'missing'
+  ])
+  assert.deepEqual([...verified].sort(), ['granted', 'mine', 'mine-2', 'side'])
+  // Deduplicated to one lookup per unique machine ('a' and 'b'), not one per session hit.
+  assert.deepEqual(machineCalls.sort(), ['a', 'b'])
 })

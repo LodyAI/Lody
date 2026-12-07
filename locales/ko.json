@@ -7868,6 +7868,7 @@
   "commands.palette.conversationSearch.previousMatch": "이전 일치",
   "commands.palette.conversationSearch.nextMatch": "다음 일치",
   "commands.palette.conversationSearch.searching": "검색 중...",
+  "commands.palette.conversationSearch.loadMore": "결과 더 불러오기",
   "commands.palette.conversationSearch.coverage": "{{total}}개 중 {{indexed}}개 세션 색인됨",
   "commands.palette.conversationSearch.coverageSince": "{{total}}개 중 {{indexed}}개 세션 색인됨 · {{since}} 이후",
   "commands.palette.conversationSearch.indexingNewContent": "새 콘텐츠 색인 중...",

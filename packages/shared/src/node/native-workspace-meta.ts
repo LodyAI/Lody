@@ -15,6 +15,7 @@ import type {
   RepoDocMeta,
   RepoFlockDocMeta,
 } from 'loro-repo';
+import { isNativeSessionDocId } from '../native-workspace-meta-ipc';
 import {
   nativeRoomEncryption,
   nativeWriteOptions,
@@ -301,6 +302,9 @@ export function createNativeWorkspaceMeta(
           const row = projection.docRow(id);
           if (row) docs.push(row);
           else removedDocIds.push(id);
+          if (isNativeSessionDocId(id) && (!row || row.deleted)) {
+            void client.deleteRoom(namespace, { kind: 'loro_doc', id }).catch(() => {});
+          }
         }
         const flockDocs: RepoFlockDocMeta[] = [];
         const removedFlockDocIds: string[] = [];
@@ -378,6 +382,12 @@ export function createNativeWorkspaceMeta(
         throw error;
       }
       await whenCommitVisible(txId);
+      if (
+        (command.kind === 'delete-doc' || command.kind === 'purge-doc') &&
+        isNativeSessionDocId(command.docId)
+      ) {
+        await client.deleteRoom(namespace, { kind: 'loro_doc', id: command.docId }).catch(() => {});
+      }
       return { outcome: 'committed' as const, revision };
     }
     throw notCommitted('native_meta_conflict');

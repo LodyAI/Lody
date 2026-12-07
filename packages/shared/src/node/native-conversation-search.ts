@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -90,13 +91,33 @@ const pendingDropPath = (dataDir: string, workspaceId: string) =>
 const indexedWorkspacePath = (dataDir: string, workspaceId: string) =>
   join(dataDir, INDEXED_WORKSPACES_DIR, `${encodeWorkspaceHex(workspaceId)}.json`);
 
+const enabledCache = new Map<string, boolean>();
+
+function parseEnabledJson(raw: string): boolean {
+  const parsed = JSON.parse(raw) as { enabled?: unknown };
+  return typeof parsed?.enabled === 'boolean' ? parsed.enabled : true;
+}
+
 export function readConversationSearchEnabled(dataDir: string): boolean {
   try {
-    const parsed = JSON.parse(readFileSync(settingPath(dataDir), 'utf8')) as {
-      enabled?: unknown;
-    };
-    return typeof parsed?.enabled === 'boolean' ? parsed.enabled : true;
+    const enabled = parseEnabledJson(readFileSync(settingPath(dataDir), 'utf8'));
+    enabledCache.set(dataDir, enabled);
+    return enabled;
   } catch {
+    enabledCache.set(dataDir, true);
+    return true;
+  }
+}
+
+async function readConversationSearchEnabledCached(dataDir: string): Promise<boolean> {
+  const cached = enabledCache.get(dataDir);
+  if (cached !== undefined) return cached;
+  try {
+    const enabled = parseEnabledJson(await readFile(settingPath(dataDir), 'utf8'));
+    enabledCache.set(dataDir, enabled);
+    return enabled;
+  } catch {
+    enabledCache.set(dataDir, true);
     return true;
   }
 }
@@ -104,23 +125,36 @@ export function readConversationSearchEnabled(dataDir: string): boolean {
 export function writeConversationSearchEnabled(dataDir: string, enabled: boolean): boolean {
   const file = settingPath(dataDir);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify({ enabled }), { mode: 0o600 });
-  renameSync(temp, file);
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify({ enabled }), { mode: 0o600 });
+    renameSync(temp, file);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {}
+    throw error;
+  }
+  enabledCache.set(dataDir, enabled);
   return enabled;
 }
 
 async function atomicWriteJson(file: string, payload: unknown): Promise<void> {
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.pending`;
-  const handle = await open(temp, 'w', 0o600);
+  const temp = `${file}.${process.pid}.${randomUUID()}.pending`;
   try {
-    await handle.writeFile(JSON.stringify(payload));
-    await handle.sync();
-  } finally {
-    await handle.close();
+    const handle = await open(temp, 'w', 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(payload));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, file);
+  } catch (error) {
+    await unlinkIfPresent(temp).catch(() => {});
+    throw error;
   }
-  await rename(temp, file);
 }
 
 async function unlinkIfPresent(file: string): Promise<void> {
@@ -170,6 +204,7 @@ export async function listConversationSearchWorkspaces(dataDir: string): Promise
 }
 
 const definedNamespaces = new WeakMap<RepoClient, Set<string>>();
+const ensuringNamespaces = new WeakMap<RepoClient, Map<string, Promise<boolean>>>();
 
 function markDefined(client: RepoClient, workspaceId: string) {
   let set = definedNamespaces.get(client);
@@ -191,16 +226,30 @@ export async function ensureConversationSearchIndex(
   dataDir: string,
   workspaceId: string
 ): Promise<boolean> {
-  if (!readConversationSearchEnabled(dataDir)) return false;
+  if (!(await readConversationSearchEnabledCached(dataDir))) return false;
   const pending = conversationSearchPendingDropMarker(dataDir, workspaceId);
-  if (await pending.read()) {
-    await executeConversationSearchDrop(client, dataDir, workspaceId);
+  if (definedNamespaces.get(client)?.has(workspaceId)) {
+    if (!(await pending.read())) return true;
   }
-  if (definedNamespaces.get(client)?.has(workspaceId)) return true;
-  await recordConversationSearchWorkspace(dataDir, workspaceId);
-  await client.textIndexDefine(workspaceId, CONVERSATION_SEARCH_INDEX_DEFINITION);
-  markDefined(client, workspaceId);
-  return true;
+  let inFlight = ensuringNamespaces.get(client);
+  if (!inFlight) ensuringNamespaces.set(client, (inFlight = new Map()));
+  const existing = inFlight.get(workspaceId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    if (await pending.read()) {
+      await executeConversationSearchDrop(client, dataDir, workspaceId);
+    }
+    if (definedNamespaces.get(client)?.has(workspaceId)) return true;
+    await recordConversationSearchWorkspace(dataDir, workspaceId);
+    await client.textIndexDefine(workspaceId, CONVERSATION_SEARCH_INDEX_DEFINITION);
+    markDefined(client, workspaceId);
+    return true;
+  })().finally(() => {
+    if (inFlight.get(workspaceId) === task) inFlight.delete(workspaceId);
+  });
+  inFlight.set(workspaceId, task);
+  return task;
 }
 
 async function executeConversationSearchDrop(
@@ -275,14 +324,20 @@ export async function dropAllConversationSearchIndices(
 export async function finishPendingConversationSearchDrops(
   client: RepoClient,
   dataDir: string
-): Promise<void> {
+): Promise<boolean> {
   const names = await readdir(join(dataDir, PENDING_DROPS_DIR)).catch(() => [] as string[]);
+  let allSucceeded = true;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const workspaceId = decodeWorkspaceHex(name.slice(0, -'.json'.length));
     if (!workspaceId) continue;
-    await executeConversationSearchDrop(client, dataDir, workspaceId).catch(() => {});
+    try {
+      await executeConversationSearchDrop(client, dataDir, workspaceId);
+    } catch {
+      allSucceeded = false;
+    }
   }
+  return allSucceeded;
 }
 
 function toConversationSearchSource(tag: string | undefined): ConversationSearchSource {
@@ -375,7 +430,7 @@ export async function readConversationSearchStatus(
   workspaceId: string,
   totalReadableSessions: number
 ): Promise<ConversationSearchStatus> {
-  if (!readConversationSearchEnabled(dataDir)) {
+  if (!(await readConversationSearchEnabledCached(dataDir))) {
     return projectConversationSearchStatus(null, { enabled: false, totalReadableSessions });
   }
   await ensureConversationSearchIndex(client, dataDir, workspaceId);
@@ -391,7 +446,7 @@ export async function queryConversationSearch(
   input: ConversationSearchQueryInput
 ): Promise<ConversationSearchResult> {
   const totalReadableSessions = allowedSessionIds.size;
-  if (!readConversationSearchEnabled(dataDir)) {
+  if (!(await readConversationSearchEnabledCached(dataDir))) {
     return {
       groups: [],
       status: projectConversationSearchStatus(null, { enabled: false, totalReadableSessions }),

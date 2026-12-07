@@ -7868,6 +7868,7 @@
   "commands.palette.conversationSearch.previousMatch": "Coincidencia anterior",
   "commands.palette.conversationSearch.nextMatch": "Siguiente coincidencia",
   "commands.palette.conversationSearch.searching": "Buscando...",
+  "commands.palette.conversationSearch.loadMore": "Cargar más resultados",
   "commands.palette.conversationSearch.coverage": "{{indexed}} de {{total}} sesiones indexadas",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} de {{total}} sesiones indexadas · desde {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexando contenido nuevo...",

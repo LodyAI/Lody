@@ -7865,6 +7865,7 @@
   "commands.palette.conversationSearch.previousMatch": "Previous match",
   "commands.palette.conversationSearch.nextMatch": "Next match",
   "commands.palette.conversationSearch.searching": "Searching...",
+  "commands.palette.conversationSearch.loadMore": "Load more results",
   "commands.palette.conversationSearch.coverage": "{{indexed}} of {{total}} sessions indexed",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} of {{total}} sessions indexed · since {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexing new content...",

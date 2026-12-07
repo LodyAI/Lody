@@ -23,10 +23,13 @@ import type { ConversationView } from '../src/lib/conversation-view';
 const searchMock = vi.fn<(...args: unknown[]) => Promise<ConversationSearchResult | null>>();
 const cancelMock = vi.fn<(...args: unknown[]) => Promise<void>>();
 const statusMock = vi.fn<(...args: unknown[]) => Promise<ConversationSearchStatus | null>>();
+const workspaceAvailableMock = vi.fn<(workspaceId: string) => Promise<boolean>>();
 let searchAvailable = true;
 
 vi.mock('../src/lib/conversation-search-native', () => ({
   isConversationSearchAvailable: () => searchAvailable,
+  checkWorkspaceConversationSearchAvailable: (workspaceId: string) =>
+    workspaceAvailableMock(workspaceId),
   searchWorkspaceConversations: (...args: unknown[]) => searchMock(...args),
   cancelWorkspaceConversationSearch: (...args: unknown[]) => cancelMock(...args),
   getWorkspaceConversationSearchStatus: (...args: unknown[]) => statusMock(...args),
@@ -37,6 +40,7 @@ let container: HTMLDivElement;
 
 beforeEach(() => {
   (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  workspaceAvailableMock.mockResolvedValue(true);
   if (typeof globalThis.ResizeObserver === 'undefined') {
     globalThis.ResizeObserver = class {
       observe() {}
@@ -59,6 +63,7 @@ afterEach(() => {
   searchMock.mockReset();
   cancelMock.mockReset();
   statusMock.mockReset();
+  workspaceAvailableMock.mockReset();
   searchAvailable = true;
 });
 
@@ -209,7 +214,7 @@ describe('CommandPaletteView conversation search', () => {
     ) as HTMLElement | undefined;
     expect(secondSnippet).toBeTruthy();
     act(() => secondSnippet!.click());
-    expect(onSelectHit).toHaveBeenCalledWith('sess-1', 'm2');
+    expect(onSelectHit).toHaveBeenCalledWith('sess-1', 'm2', 1);
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 });
@@ -311,6 +316,83 @@ describe('useConversationSearch', () => {
     act(() => latest.stepPrev());
     expect(navigated.at(-1)).toMatchObject({ sessionId: 's1', messageId: 'm1' });
   });
+
+  it('paginates with nextCursor via loadMore and hides search when workspace native engine is unavailable', async () => {
+    vi.useFakeTimers();
+    const status: ConversationSearchStatus = {
+      enabled: true,
+      indexedSessions: 2,
+      totalLocalSessions: 2,
+      totalReadableSessions: 2,
+      unsyncedSessions: 0,
+      pendingSessions: 0,
+      coveredSince: null,
+      building: false,
+    };
+    statusMock.mockResolvedValue(status);
+    searchMock
+      .mockResolvedValueOnce({
+        groups: [
+          {
+            sessionId: 's1',
+            latestHitTime: 2000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm1', source: 'user', time: 2000, score: 5 }],
+          },
+        ],
+        nextCursor: 'cursor-page-2',
+        status,
+      })
+      .mockResolvedValueOnce({
+        groups: [
+          {
+            sessionId: 's2',
+            latestHitTime: 1000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm2', source: 'assistant', time: 1000, score: 4 }],
+          },
+        ],
+        status,
+      });
+
+    let latest!: ReturnType<typeof useConversationSearch>;
+    function Harness({ workspaceId, query }: { workspaceId: string; query: string }) {
+      latest = useConversationSearch({
+        open: true,
+        workspaceId,
+        query,
+        debounceMs: 50,
+      });
+      return null;
+    }
+
+    renderEl(<Harness workspaceId="ws-page" query="needle" />);
+    await act(async () => {
+      vi.advanceTimersByTime(60);
+      await Promise.resolve();
+    });
+    expect(latest.groups.map((g) => g.sessionId)).toEqual(['s1']);
+    expect(latest.hasMore).toBe(true);
+
+    await act(async () => {
+      latest.loadMore();
+      await Promise.resolve();
+    });
+    expect(latest.groups.map((g) => g.sessionId)).toEqual(['s1', 's2']);
+    expect(latest.hasMore).toBe(false);
+    expect(searchMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cursor: 'cursor-page-2', typing: false })
+    );
+
+    workspaceAvailableMock.mockResolvedValueOnce(false);
+    renderEl(<Harness workspaceId="ws-legacy-fallback" query="needle" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(latest.available).toBe(false);
+  });
 });
 
 describe('useConversationSearchJump', () => {
@@ -399,5 +481,89 @@ describe('useConversationSearchJump', () => {
       vi.advanceTimersByTime(2300);
     });
     expect(messageEl.getAttribute('data-search-jump-highlighted')).toBeNull();
+    expect(store.get(conversationSearchJumpTargetAtom)).toBeNull();
+  });
+
+  it('retries scrollToIndex until virtualized turn mounts and clears target on unmount after reveal', async () => {
+    vi.useFakeTimers();
+    const store = createStore();
+    store.set(conversationSearchJumpTargetAtom, {
+      sessionId: 'sess-late' as SessionId,
+      messageId: 'turn-120',
+      query: 'late',
+      nonce: 2,
+    });
+
+    const acquireRange = vi.fn(() => ({ ready: Promise.resolve(), release: vi.fn() }));
+    const view = {
+      sessionId: 'sess-late' as SessionId,
+      turnCount: 200,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: (id: string) => (id === 'turn-120' ? 120 : -1),
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      acquireRange,
+      subscribe: () => () => {},
+      dispose: () => {},
+    } as unknown as ConversationView;
+
+    const msgRoot = document.createElement('div');
+    const lateEl = document.createElement('div');
+    lateEl.setAttribute('data-conversation-turn-id', 'turn-120');
+    lateEl.scrollIntoView = vi.fn();
+
+    let scrollCalls = 0;
+    const scrollToIndex = vi.fn(() => {
+      scrollCalls += 1;
+      // Simulate virtualizer only mounting the row after the second scrollToIndex call
+      // once useConversationVersion has committed hydrated rows.
+      if (scrollCalls >= 2 && !msgRoot.contains(lateEl)) {
+        msgRoot.appendChild(lateEl);
+      }
+    });
+
+    function JumpHarness() {
+      useConversationSearchJump({
+        sessionId: 'sess-late' as SessionId,
+        conversationView: view,
+        chatStreamRef: { current: { scrollToIndex } },
+        messageAreaRef: { current: msgRoot },
+        suppressStickyAutoScrollRef: { current: false },
+      });
+      return null;
+    }
+
+    renderEl(
+      <Provider store={store}>
+        <JumpHarness />
+      </Provider>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.advanceTimersByTime(220);
+    });
+
+    expect(scrollToIndex).toHaveBeenCalledTimes(2);
+    expect(lateEl.scrollIntoView).toHaveBeenCalledWith({
+      block: 'center',
+      inline: 'nearest',
+    });
+    expect(lateEl.getAttribute('data-search-jump-highlighted')).toBe('true');
+
+    // Navigating away before highlight ends still clears the consumed jump target.
+    renderEl(
+      <Provider store={store}>
+        <div />
+      </Provider>
+    );
+    expect(store.get(conversationSearchJumpTargetAtom)).toBeNull();
   });
 });

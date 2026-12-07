@@ -26,6 +26,16 @@ export function isConversationSearchAvailable(): boolean {
   return Boolean(api && typeof api.searchConversations === 'function');
 }
 
+export async function checkWorkspaceConversationSearchAvailable(
+  workspaceId: string
+): Promise<boolean> {
+  if (!isConversationSearchAvailable()) return false;
+  const api = getIpcServices()?.nativeWorkspaceMeta;
+  if (!api) return false;
+  if (typeof api.available !== 'function') return true;
+  return api.available({ workspaceId }).catch(() => false);
+}
+
 export interface SearchWorkspaceConversationsInput {
   readonly workspaceId: string;
   readonly query: string;

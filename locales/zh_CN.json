@@ -7864,6 +7864,7 @@
   "commands.palette.conversationSearch.previousMatch": "上一条命中",
   "commands.palette.conversationSearch.nextMatch": "下一条命中",
   "commands.palette.conversationSearch.searching": "搜索中...",
+  "commands.palette.conversationSearch.loadMore": "加载更多结果",
   "commands.palette.conversationSearch.coverage": "已索引 {{indexed}} / {{total}} 个会话",
   "commands.palette.conversationSearch.coverageSince": "已索引 {{indexed}} / {{total}} 个会话 · 覆盖自 {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "正在索引新内容...",
