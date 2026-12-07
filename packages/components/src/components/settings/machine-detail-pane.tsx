@@ -9,6 +9,9 @@ import {
 import {
   buildCloudMachineDisplayInfo,
   formatCloudMachineDisplayStateLabel,
+  formatCloudMachineProvisionStage,
+  isErrorCloudMachineLifecycle,
+  isProvisioningCloudMachineLifecycle,
 } from '@/lib/cloud-machines';
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
@@ -541,6 +544,7 @@ export type MachineDetailPaneProps = {
   onWakeCloudMachine?: (lodyMachineId: string) => Promise<void>;
   onSleepCloudMachine?: (lodyMachineId: string) => Promise<void>;
   onUpdateCloudMachineSpec?: (lodyMachineId: string, shape: CloudMachineShape) => Promise<void>;
+  onRetryCloudMachineProvision?: (cloudMachine: CloudMachineSummary) => Promise<void>;
   onRemoveCloudMachine?: (lodyMachineId: string) => Promise<void>;
 };
 
@@ -591,6 +595,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     onWakeCloudMachine,
     onSleepCloudMachine,
     onUpdateCloudMachineSpec,
+    onRetryCloudMachineProvision,
     onRemoveCloudMachine,
   } = props;
   const { t } = useTranslation();
@@ -696,24 +701,37 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revoking, setRevoking] = useState(false);
 
-  const manageableOwnMachine = isOwn && !readOnly;
+  const isCloudPendingOrError = Boolean(
+    cloudMachine &&
+    (isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState) ||
+      isErrorCloudMachineLifecycle(cloudMachine.lifecycleState))
+  );
+  const manageableOwnMachine = isOwn && !readOnly && !isCloudPendingOrError;
   const isNestedDesktopView = !isMobile && mode === 'devices' && !!onBack;
   const shareControlVisible =
     !isMobile && !renaming && manageableOwnMachine && ordinarySharing && !!onSharedWithTeamChange;
-  const restartVisible = !isMobile && !renaming && !readOnly && !!onRestartDaemon;
+  const restartVisible =
+    !isMobile && !renaming && !readOnly && !isCloudPendingOrError && !!onRestartDaemon;
   const revokeVisible =
-    !isMobile && !renaming && !readOnly && canRevokeCredentials && !!onRevokeCredentials;
+    !isMobile &&
+    !renaming &&
+    !readOnly &&
+    !isCloudPendingOrError &&
+    canRevokeCredentials &&
+    !!onRevokeCredentials;
   const removeVisible = !isMobile && !renaming && manageableOwnMachine && !cloudMachine;
   const managementGroupVisible =
-    shareControlVisible || restartVisible || (!isMobile && !renaming && !!onPing);
+    shareControlVisible ||
+    restartVisible ||
+    (!isMobile && !renaming && !isCloudPendingOrError && !!onPing);
   const destructiveGroupVisible = revokeVisible || removeVisible;
-  const updateVisible = effectiveRpcOnline && !!daemonUpdate && !!onUpgradeDaemon;
-  // Desktop renders every action inline in the header (rename pencil, share
-  // switch, ping, restart, revoke, delete); the ⋮ menu is mobile-only.
+  const updateVisible =
+    !isCloudPendingOrError && effectiveRpcOnline && !!daemonUpdate && !!onUpgradeDaemon;
   const actionsMenuVisible =
     !renaming &&
     isMobile &&
     !readOnly &&
+    !isCloudPendingOrError &&
     (isOwn || canDelete || !!onRestartDaemon || !!onPing || (updateVisible && !!daemonUpdate));
   const externalAccordionHeader = accordion?.headerRenderedExternally === true;
   const detailToolbarVisible =
@@ -839,7 +857,11 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
 
   const nestedMetaContent = cloudDisplay ? (
     <>
-      <span>{formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}</span>
+      <span>
+        {cloudDisplay.displayState === 'provisioning'
+          ? formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)
+          : formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+      </span>
       {ownerName && !isOwn ? (
         <>
           <span aria-hidden> · </span>
@@ -1092,24 +1114,27 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                 onWake={onWakeCloudMachine}
                 onSleep={onSleepCloudMachine}
                 onUpdateSpec={onUpdateCloudMachineSpec}
+                onRetryProvision={onRetryCloudMachineProvision}
                 onRemove={onRemoveCloudMachine}
               />
             ) : null}
 
-            <DeviceResourceMonitor
-              flush
-              snapshot={monitorSnapshot}
-              state={monitorState}
-              os={machine.os}
-              cliVersion={machine.cliVersion}
-              sessionMetas={monitorSessionMetas}
-              agentConfigs={configs}
-              onOpenSession={onOpenMonitorSession}
-              onTerminateSession={onTerminateMonitorSession}
+            {!isCloudPendingOrError ? (
+              <DeviceResourceMonitor
+                flush
+                snapshot={monitorSnapshot}
+                state={monitorState}
+                os={machine.os}
+                cliVersion={machine.cliVersion}
+                sessionMetas={monitorSessionMetas}
+                agentConfigs={configs}
+                onOpenSession={onOpenMonitorSession}
+                onTerminateSession={onTerminateMonitorSession}
               offlineActions={offlineSettingsActions}
-            />
+              />
+            ) : null}
 
-            {accessContent ?? footer}
+            {!isCloudPendingOrError ? (accessContent ?? footer) : null}
 
             {manageableOwnMachine &&
             ((ordinarySharing && onSharedWithTeamChange) || props.onRestoreIdentity) ? (
@@ -1297,7 +1322,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                       </>
                     )}
                   </div>
-                  {onPing && !renaming && !isMobile && (
+                  {onPing && !renaming && !isMobile && !isCloudPendingOrError && (
                     <div {...stylex.props(styles.ping, !shareControlVisible && styles.pushEnd)}>
                       <Button
                         variant="ghost"
@@ -1699,19 +1724,22 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                     onWake={onWakeCloudMachine}
                     onSleep={onSleepCloudMachine}
                     onUpdateSpec={onUpdateCloudMachineSpec}
+                    onRetryProvision={onRetryCloudMachineProvision}
                     onRemove={onRemoveCloudMachine}
                   />
                 ) : null}
-                {footer}
-                <DeviceResourceMonitor
-                  snapshot={monitorSnapshot}
-                  state={monitorState}
-                  sessionMetas={monitorSessionMetas}
-                  agentConfigs={configs}
-                  onOpenSession={onOpenMonitorSession}
-                  onTerminateSession={onTerminateMonitorSession}
-                  offlineActions={offlineSettingsActions}
-                />
+                {!isCloudPendingOrError ? footer : null}
+                {!isCloudPendingOrError ? (
+                  <DeviceResourceMonitor
+                    snapshot={monitorSnapshot}
+                    state={monitorState}
+                    sessionMetas={monitorSessionMetas}
+                    agentConfigs={configs}
+                    onOpenSession={onOpenMonitorSession}
+                    onTerminateSession={onTerminateMonitorSession}
+              offlineActions={offlineSettingsActions}
+                  />
+                ) : null}
               </>
             ) : (
               <MachineProvidersSection
@@ -1739,7 +1767,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
           ) : null}
         </>
       )}
-      <MachinePluginSettings machineId={machine.id} />
+      {!isCloudPendingOrError ? <MachinePluginSettings machineId={machine.id} /> : null}
 
       <AlertDialog.Root open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialog.Content>

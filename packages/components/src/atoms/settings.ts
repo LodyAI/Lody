@@ -447,4 +447,10 @@ export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
 );
 
-export const requestMachinePairingDialogAtom = atom(false);
+export type MachinePairingDialogRequest =
+  | boolean
+  | {
+      defaultTab?: 'cli' | 'desktop' | 'cloud';
+    };
+
+export const requestMachinePairingDialogAtom = atom<MachinePairingDialogRequest>(false);

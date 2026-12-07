@@ -1464,6 +1464,14 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     gap: '0.3em',
   },
+  toolCallFileVerb: {
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
+  },
+  toolCallFileVerbActivity: {
+    ...TRANSITION_COLORS,
+    [stylex.when.ancestor(':where(.group):hover')]: { color: themeColors.foreground },
+  },
   toolCallFileLink: {
     display: 'inline-flex',
     minWidth: 0,
@@ -10527,8 +10535,9 @@ const ToolCallCard = memo(function ToolCallCard({
             <div {...stylex.props(viewStyles.toolCallTitleRow)}>
               <span
                 {...stylex.props(
-                  isActivityRow ? viewStyles.activityStepTitle : activityTypography.control,
-                  isActivityRow ? conversationSurface.processText : viewStyles.fontSemibold
+                  viewStyles.toolCallFileVerb,
+                  isActivityRow ? conversationSurface.processText : activityTypography.control,
+                  isActivityRow ? viewStyles.toolCallFileVerbActivity : viewStyles.fontSemibold
                 )}
               >
                 {kindMeta?.label && TOOL_VERB_FORMS[kindMeta.label] ? (

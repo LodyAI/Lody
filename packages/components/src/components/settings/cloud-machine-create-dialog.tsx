@@ -19,13 +19,19 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { cloudMachinesDeveloperGateAtom } from '@/atoms/settings';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { useOpenSettings } from '@/hooks/use-open-settings';
-import { useCloudMachineDeveloperAccess } from '@/hooks/use-workspace-cloud-machines';
+import {
+  useCloudMachineDeveloperAccess,
+  useWorkspaceCloudMachines,
+} from '@/hooks/use-workspace-cloud-machines';
 import { useAppCapability } from '@/lib/app-platform';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
+  formatCloudMachineProvisionStage,
   formatCloudMachineShapeLabel,
+  isReadyCloudMachineLifecycle,
   mapCloudMachineOperationError,
+  resolveCloudMachineQuotaCounts,
 } from '@/lib/cloud-machines';
 import { Dialog } from '@/ui/dialog';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -95,6 +101,7 @@ const styles = stylex.create({
  */
 export function useCloudMachineCreateEntry(options?: { enabled?: boolean }): {
   access: CloudMachineWorkspaceAccess | null;
+  cloudMachines: readonly CloudMachineSummary[];
   quotaFull: boolean;
 } {
   const cloudAccountAvailable = useAppCapability('cloudAccount');
@@ -102,13 +109,21 @@ export function useCloudMachineCreateEntry(options?: { enabled?: boolean }): {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
+  const { machines: cloudMachines } = useWorkspaceCloudMachines();
+  // Existing cloud machines are not blocked behind the local developer gate.
   const enabled =
-    cloudAccountAvailable && developerGate && !isE2eeWorkspace && options?.enabled !== false;
+    cloudAccountAvailable &&
+    (developerGate || cloudMachines.length > 0) &&
+    !isE2eeWorkspace &&
+    options?.enabled !== false;
   const { access } = useCloudMachineDeveloperAccess({ enabled, workspaceId });
   const activeAccess = enabled && access?.supported && access.status === 'active' ? access : null;
   return {
     access: activeAccess,
-    quotaFull: activeAccess ? activeAccess.activeMachineCount >= activeAccess.maxMachines : false,
+    cloudMachines,
+    quotaFull: activeAccess
+      ? !resolveCloudMachineQuotaCounts(activeAccess, cloudMachines).hasQuotaAvailable
+      : false,
   };
 }
 
@@ -186,12 +201,14 @@ export function useCloudMachineProvision(
 
 export function CloudMachineProvisionForm({
   access,
+  cloudMachines,
   provisioning,
   error,
   onSubmit,
   quotaAction,
 }: {
   access: CloudMachineWorkspaceAccess;
+  cloudMachines?: readonly CloudMachineSummary[];
   provisioning: boolean;
   error: string | null;
   onSubmit: (args: { displayName: string; shape: CloudMachineShape }) => void;
@@ -202,14 +219,15 @@ export function CloudMachineProvisionForm({
   const shapeId = useId();
   const [displayName, setDisplayName] = useState('');
   const [shape, setShape] = useState<CloudMachineShape>(access.defaultShape ?? 'm-4');
+  const quota = resolveCloudMachineQuotaCounts(access, cloudMachines ?? []);
 
-  if (access.activeMachineCount >= access.maxMachines) {
+  if (!quota.hasQuotaAvailable) {
     return (
       <div {...stylex.props(styles.quotaRow)}>
         <p {...stylex.props(styles.mutedText)}>
           {t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
-            active: access.activeMachineCount,
-            max: access.maxMachines,
+            active: quota.readyCount,
+            max: quota.maxMachines,
           })}
         </p>
         {quotaAction}
@@ -283,6 +301,7 @@ export function CloudMachineCreateDialog({
   open,
   onOpenChange,
   access,
+  cloudMachines,
   onProvision,
   onConfigureAgents,
   onOpenMachine,
@@ -290,6 +309,7 @@ export function CloudMachineCreateDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   access: CloudMachineWorkspaceAccess;
+  cloudMachines?: readonly CloudMachineSummary[];
   onProvision: (args: {
     displayName: string;
     shape: CloudMachineShape;
@@ -306,10 +326,48 @@ export function CloudMachineCreateDialog({
 
   const connectedMachine = phase.kind === 'connected' ? phase.machine : null;
   const connectedMachineId = connectedMachine?.lodyMachineId as MachineId | undefined;
+  const connectedReady = connectedMachine
+    ? isReadyCloudMachineLifecycle(connectedMachine.lifecycleState)
+    : false;
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Content width="30rem">
-        {connectedMachine && connectedMachineId ? (
+        {connectedMachine && connectedMachineId && !connectedReady ? (
+          <>
+            <Dialog.Header>
+              <Dialog.Title xstyle={styles.connectedTitle}>
+                <Spinner size="small" />
+                {t('cloudMachines.pairing.provisioningTitle', 'Creating {{machine}}…', {
+                  machine: connectedMachine.displayName ?? connectedMachineId,
+                })}
+              </Dialog.Title>
+              <Dialog.Description>
+                {formatCloudMachineProvisionStage(connectedMachine.provisionStage, t)}
+              </Dialog.Description>
+            </Dialog.Header>
+            <p {...stylex.props(styles.mutedText)}>
+              {t(
+                'cloudMachines.provisioning.safeToCloseHint',
+                "Usually takes 30–90 seconds. You can close this window and we'll notify you when it's ready."
+              )}
+            </p>
+            <Dialog.Footer>
+              <Button type="button" variant="ghost" onClick={() => handleOpenChange(false)}>
+                {t('common.close', 'Close')}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  handleOpenChange(false);
+                  onOpenMachine(connectedMachineId);
+                }}
+              >
+                {t('cloudMachines.create.openMachine', 'Open machine')}
+              </Button>
+            </Dialog.Footer>
+          </>
+        ) : connectedMachine && connectedMachineId ? (
           <>
             <Dialog.Header>
               <Dialog.Title xstyle={styles.connectedTitle}>
@@ -361,6 +419,7 @@ export function CloudMachineCreateDialog({
             </Dialog.Header>
             <CloudMachineProvisionForm
               access={access}
+              cloudMachines={cloudMachines}
               provisioning={phase.kind === 'provisioning'}
               error={phase.kind === 'failed' ? phase.message : null}
               onSubmit={submit}
@@ -376,8 +435,8 @@ export function CloudMachineCreateButton() {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const { access, quotaFull } = useCloudMachineCreateEntry();
-  const provisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.provision);
+  const { access, cloudMachines, quotaFull } = useCloudMachineCreateEntry();
+  const startProvisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.startProvision);
   const { openSettings } = useOpenSettings();
 
   if (!access || !workspaceId) return null;
@@ -391,7 +450,7 @@ export function CloudMachineCreateButton() {
         title={
           quotaFull
             ? t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
-                active: access.activeMachineCount,
+                active: resolveCloudMachineQuotaCounts(access, cloudMachines).readyCount,
                 max: access.maxMachines,
               })
             : undefined
@@ -405,8 +464,9 @@ export function CloudMachineCreateButton() {
         open={open}
         onOpenChange={setOpen}
         access={access}
+        cloudMachines={cloudMachines}
         onProvision={async ({ displayName, shape }) => {
-          const result = await provisionCloudMachine({ workspaceId, displayName, shape });
+          const result = await startProvisionCloudMachine({ workspaceId, displayName, shape });
           return result.machine;
         }}
         onConfigureAgents={(machineId) => openSettings('agents', { machineId })}

@@ -148,6 +148,18 @@ describe('CloudMachineCreateDialog', () => {
     expect(document.body.textContent).not.toContain('Machine connected');
   });
 
+  it('shows the creating screen without configure actions for a provisioning machine', async () => {
+    const onProvision = vi.fn(async () =>
+      machine({ lifecycleState: 'provisioning', provisionStage: 'creating_volume' })
+    );
+    await renderDialog({ onProvision });
+    await submitForm();
+    expect(document.body.textContent).toContain('Creating Build Cloud');
+    expect(buttonWithText('Configure agents')).toBeUndefined();
+    expect(buttonWithText('Open machine')).toBeTruthy();
+    expect(buttonWithText('Close')).toBeTruthy();
+  });
+
   it('shows the quota limit instead of the form when full', async () => {
     await renderDialog({ accessValue: access({ activeMachineCount: 3, maxMachines: 3 }) });
     expect(document.body.textContent).toContain('3/3 cloud machine added');

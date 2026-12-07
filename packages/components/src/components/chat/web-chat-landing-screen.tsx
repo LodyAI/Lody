@@ -1,7 +1,9 @@
 import { useMemo, useState, type ReactNode, type Ref } from 'react';
+import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { conversationWideModeAtom } from '@/atoms/settings';
 import type { DropZone } from '@/hooks/use-drop-zone';
 import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { getSessionChatInputAreaShellClassName } from '@/components/sessions/session-chat-input-area';
@@ -57,6 +59,7 @@ const stage = stylex.create({
   /* The page the landing sits on. */
   screen: {
     position: 'relative',
+    containerType: 'inline-size',
     display: 'flex',
     height: '100%',
     width: '100%',
@@ -93,12 +96,25 @@ const stage = stylex.create({
   /* The composer's column is a container, so the composer can size itself to it. */
   composerColumn: { containerType: 'inline-size' },
   hint: { paddingBottom: themeSpace[2] },
+  cornerSlot: {
+    position: 'absolute',
+    right: '16px',
+    bottom: '16px',
+    zIndex: 15,
+    display: {
+      default: 'block',
+      '@container (max-width: 1420px)': 'none',
+    },
+  },
+  cornerSlotHidden: { display: 'none' },
 });
 
 export type WebChatLandingScreenProps = {
   title: string;
   /** What sits under the greeting, in the composer's column (the last seven days). */
   ambient?: ReactNode;
+  /** Quiet corner card shown when the stage has collision-free space. */
+  cornerAccessory?: ReactNode;
   contextSwitch?: ReactNode;
   composer: ReactNode;
   noMachineHint?: ReactNode;
@@ -118,6 +134,7 @@ export type WebChatLandingScreenProps = {
 export function WebChatLandingScreen({
   title,
   ambient,
+  cornerAccessory,
   contextSwitch,
   composer,
   noMachineHint,
@@ -131,6 +148,7 @@ export function WebChatLandingScreen({
 }: WebChatLandingScreenProps) {
   const isElectron = isElectronRenderer();
   const isElectronFullscreen = useElectronFullscreen();
+  const wideComposer = useAtomValue(conversationWideModeAtom);
   // The stage and its group, for what in the group fits itself to the window (`landing-stage.ts`).
   const [stageElement, setStageElement] = useState<HTMLElement | null>(null);
   const [groupElement, setGroupElement] = useState<HTMLElement | null>(null);
@@ -147,6 +165,7 @@ export function WebChatLandingScreen({
       ? stage.sidebarToggleMac
       : stage.sidebarTogglePlain
   );
+  const cornerSlotProps = stylex.props(stage.cornerSlot, wideComposer && stage.cornerSlotHidden);
 
   return (
     <div ref={dropRef} className={screenClassName} style={screenStyle.style} {...dropHandlers}>
@@ -205,6 +224,17 @@ export function WebChatLandingScreen({
           </ConversationColumn>
         </div>
       </FocusScope>
+      {cornerAccessory != null ? (
+        <div
+          data-testid="chat-landing-corner-slot"
+          className={[cornerSlotProps.className, WINDOW_DRAG_EXEMPT_CLASS]
+            .filter(Boolean)
+            .join(' ')}
+          style={cornerSlotProps.style}
+        >
+          {cornerAccessory}
+        </div>
+      ) : null}
     </div>
   );
 }
