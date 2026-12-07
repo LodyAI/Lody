@@ -14,7 +14,11 @@ import {
 
 import { buildSkillMentionItems } from '../src/components/mentions/mention-skill-source';
 import { rankSlashMatch } from '../src/lib/command-slash-search';
-import { selectPromptShortcutCandidates } from '../src/components/mentions/mention-prompt-shortcut-source';
+import {
+  createShortcutDependencyResolver,
+  selectPromptShortcutCandidates,
+} from '../src/components/mentions/mention-prompt-shortcut-source';
+import type { AgentRoleMentionItem } from '../src/components/mentions/mention-agent-role-source';
 
 function makeCandidate(value: string): MentionCandidate {
   return {
@@ -290,6 +294,173 @@ describe('Prompt Shortcut discovery', () => {
     ]);
     expect(candidates.map((candidate) => candidate.disabled)).toEqual([false, false, false, true]);
     expect(candidates[3]?.disabledReason).toBe('Requires a different machine.');
+  });
+
+  it('resolves shortcut mention dependencies across roles, files, issues/PRs and skills', () => {
+    const makeRoleItem = (
+      value: string,
+      availability: AgentRoleMentionItem['availability']
+    ): AgentRoleMentionItem => ({
+      slug: value,
+      value,
+      label: value,
+      role: {
+        v: 1,
+        id: value as never,
+        ownerUserId: context.userId,
+        visibility: 'workspace',
+        name: value,
+        machineId: 'machine-1' as never,
+        agentConfigId: 'agent-1' as never,
+        runConfig: {},
+        createdAt: 0,
+        updatedAt: 0,
+        revision: 1,
+      },
+      availability,
+    });
+
+    const project = { kind: 'github' as const, repository: 'acme/app' };
+    const scopedContext = {
+      ...context,
+      scope: { project, machineId: 'machine-1', providerKey: 'builtin:claude' },
+    };
+    const skillItems = buildSkillMentionItems([
+      {
+        scope: 'project',
+        dir: '.claude/skills',
+        skills: [
+          {
+            name: 'review',
+            relativePath: '.claude/skills/review/SKILL.md',
+            description: 'Review skill',
+          },
+        ],
+      },
+    ]);
+    const entries = [
+      shortcut('with-role', {
+        dependencySummary: [{ kind: 'agent_role', agentRoleId: 'role-ready' }],
+      }),
+      shortcut('with-offline-role', {
+        dependencySummary: [{ kind: 'agent_role', agentRoleId: 'role-offline' }],
+      }),
+      shortcut('with-missing-role', {
+        dependencySummary: [{ kind: 'agent_role', agentRoleId: 'role-missing' }],
+      }),
+      shortcut('with-file', {
+        scope: { project },
+        dependencySummary: [{ kind: 'file', project, path: 'src/index.ts' }],
+      }),
+      shortcut('with-issue', {
+        scope: { project },
+        dependencySummary: [{ kind: 'issue', repository: 'acme/app', number: 42 }],
+      }),
+      shortcut('with-skill', {
+        scope: { project, providerKey: 'builtin:claude' },
+        dependencySummary: [
+          {
+            kind: 'skill',
+            source: 'project',
+            project,
+            path: '.claude/skills/review/SKILL.md',
+            compatibleProviders: ['builtin:claude'],
+          },
+        ],
+      }),
+    ];
+
+    const resolveDependency = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      skillStateStatus: 'idle',
+      skillItems: [],
+      agentRoleItems: [
+        makeRoleItem('role-ready', { kind: 'available' }),
+        makeRoleItem('role-offline', { kind: 'unavailable', reason: 'machine_offline' }),
+      ],
+      agentRolesSynced: true,
+    });
+
+    const visible = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency },
+      '',
+      translate
+    );
+    expect(visible.map((candidate) => candidate.label)).toEqual([
+      'with-file',
+      'with-issue',
+      'with-role',
+      'with-skill',
+    ]);
+    expect(visible.every((candidate) => !candidate.disabled)).toBe(true);
+
+    const offlineExact = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency },
+      'with-offline-role',
+      translate
+    );
+    expect(offlineExact).toHaveLength(1);
+    expect(offlineExact[0]?.disabled).toBe(true);
+    expect(offlineExact[0]?.disabledReason).toBe('Required machine is offline.');
+
+    const missingExact = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency },
+      'with-missing-role',
+      translate
+    );
+    expect(missingExact[0]?.disabled).toBe(true);
+    expect(missingExact[0]?.disabledReason).toBe('A required reference is unavailable.');
+
+    const unsyncedResolver = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      agentRoleItems: [],
+      agentRolesSynced: false,
+    });
+    const loadingRoleExact = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency: unsyncedResolver },
+      'with-missing-role',
+      translate
+    );
+    expect(loadingRoleExact[0]?.disabled).toBe(true);
+    expect(loadingRoleExact[0]?.disabledReason).toBe('Checking availability…');
+
+    const loadedSkillPresent = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      skillStateStatus: 'ready',
+      skillItems,
+      allowedSkillDirs: new Set(['.claude/skills']),
+      agentRoleItems: [],
+    });
+    expect(
+      selectPromptShortcutCandidates(
+        { entries, context: scopedContext, resolveDependency: loadedSkillPresent },
+        'with-skill',
+        translate
+      )[0]?.disabled
+    ).toBe(false);
+
+    const loadedSkillGone = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      skillStateStatus: 'ready',
+      skillItems: [],
+      allowedSkillDirs: new Set(['.claude/skills']),
+      agentRoleItems: [],
+    });
+    expect(
+      selectPromptShortcutCandidates(
+        { entries, context: scopedContext, resolveDependency: loadedSkillGone },
+        'with-skill',
+        translate
+      )[0]?.disabled
+    ).toBe(true);
   });
 });
 
