@@ -392,7 +392,11 @@ import {
 import { useSessionDocStaleReport } from './use-session-doc-stale-report';
 import { buildFixCiErrorsPrompt, buildResolvePrConflictsPrompt } from './session-pr-prompts';
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
-import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import {
+  notifyPrAutoMergeOutcome,
+  setPreferredPrMergeMethod,
+  usePreferredPrMergeMethod,
+} from './pr-merge-method';
 import {
   PrLinkProvider,
   parseGitHubPrLinkTarget,
@@ -6629,21 +6633,11 @@ export const SessionChatInterface = memo(
       async (method: GitHubMergeMethod) => {
         try {
           const result = await enableActivePrAutoMerge(method);
-          if (result === 'enqueued') {
-            toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
-            return;
-          }
-          if (result === 'auto-merge-enabled') {
-            toast.success(
-              activePrData?.pullRequest.mergeQueue?.enabled
-                ? t('sessions.prTab.autoMergeEnabledToast', 'Will merge when ready')
-                : t('sessions.prTab.standardAutoMergeEnabledToast', 'Auto-merge enabled')
-            );
-            return;
-          }
           if (result === 'merged') {
             awaitPrStatus(['merged']);
+            return;
           }
+          notifyPrAutoMergeOutcome(result, Boolean(activePrData?.pullRequest.mergeQueue?.enabled), t);
         } catch (error) {
           if (isGitHubOperationTokenConnectionLostError(error)) return;
           toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
@@ -7183,7 +7177,7 @@ export const SessionChatInterface = memo(
               kind: 'merge' as const,
               id: 'merge' as const,
               method: preferredMergeMethod,
-              mergeQueue: activePrMergeQueueEnabled,
+              mode: activePrMergeQueueEnabled ? ('merge-queue' as const) : ('merge' as const),
               isMerging: isMergeSettling,
               disabled: activePrState !== 'ready',
               onMerge: handleMergePullRequest,
@@ -7194,8 +7188,7 @@ export const SessionChatInterface = memo(
               kind: 'merge' as const,
               id: 'merge' as const,
               method: preferredMergeMethod,
-              mergeQueue: activePrMergeQueueEnabled,
-              autoMerge: !activePrMergeQueueEnabled,
+              mode: activePrMergeQueueEnabled ? ('merge-queue' as const) : ('auto-merge' as const),
               isMerging: isActivePrUpdatingMergeQueue,
               disabled: activePrState !== 'ready',
               onMerge: handleEnableAutoMerge,

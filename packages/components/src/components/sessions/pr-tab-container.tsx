@@ -28,7 +28,11 @@ import {
   resolveCiAnalyticsStatus,
   resolvePrAnalyticsStatus,
 } from './diff-pr-analytics';
-import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import {
+  notifyPrAutoMergeOutcome,
+  setPreferredPrMergeMethod,
+  usePreferredPrMergeMethod,
+} from './pr-merge-method';
 
 export interface PrTabContainerProps {
   repoFullName: string;
@@ -197,17 +201,7 @@ export function PrTabContainer({
     async (method: GitHubMergeMethod) => {
       try {
         const result = await enableAutoMerge(method);
-        if (result === 'enqueued') {
-          toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
-          return;
-        }
-        if (result === 'auto-merge-enabled') {
-          toast.success(
-            data?.pullRequest.mergeQueue?.enabled
-              ? t('sessions.prTab.autoMergeEnabledToast', 'Will merge when ready')
-              : t('sessions.prTab.standardAutoMergeEnabledToast', 'Auto-merge enabled')
-          );
-        }
+        notifyPrAutoMergeOutcome(result, Boolean(data?.pullRequest.mergeQueue?.enabled), t);
       } catch (err) {
         if (isGitHubOperationTokenConnectionLostError(err)) return;
         const message = err instanceof Error ? err.message : String(err);

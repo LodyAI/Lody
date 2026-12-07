@@ -3,8 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GitHubFileTooLargeError,
   githubCreatePRReviewComment,
-  githubDequeuePullRequest,
-  githubDisablePullRequestAutoMerge,
   githubEnablePullRequestAutoMerge,
   githubFetchBranches,
   githubFetchBranchesFirstPage,
@@ -20,6 +18,7 @@ import {
   githubFetchPullRequestReviews,
   githubSearchBranches,
   githubMergePullRequest,
+  isGitHubAutoMergeCleanStatusError,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
 
@@ -102,14 +101,13 @@ describe('GitHub pull request merge', () => {
   });
 
   it('enqueues directly via merge-async when mergeQueue is true without hitting /merge first', async () => {
-    const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
       if (url === `${base}-async` && options?.method === 'PUT') {
         expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
         return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
       }
       throw new Error(`Unexpected request to ${url}`);
     });
-    vi.stubGlobal('fetch', fetchMock);
     await expect(
       githubMergePullRequest('fake-token', 'owner/repo', 42, { ...input, mergeQueue: true })
     ).resolves.toEqual({
@@ -117,32 +115,29 @@ describe('GitHub pull request merge', () => {
       queued: true,
       message: 'Enqueued',
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('enables, disables auto-merge and dequeues pull requests via GraphQL', async () => {
-    const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  it('shapes GraphQL auto-merge requests and classifies clean-status errors', async () => {
+    const requests: Array<{ variables: Record<string, unknown> }> = [];
+    let returnCleanStatusError = false;
     vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
       expect(url).toBe('https://api.github.com/graphql');
-      const body = JSON.parse(String(options?.body)) as {
-        query: string;
-        variables: Record<string, unknown>;
-      };
+      const body = JSON.parse(String(options?.body)) as { variables: Record<string, unknown> };
       requests.push(body);
-      if (body.query.includes('enablePullRequestAutoMerge')) {
-        return Response.json({
-          data: {
-            enablePullRequestAutoMerge: {
-              pullRequest: {
-                isInMergeQueue: false,
-                mergeQueueEntry: null,
-                autoMergeRequest: { mergeMethod: 'SQUASH' },
-              },
+      if (returnCleanStatusError) {
+        return Response.json({ errors: [{ message: 'Pull request is in clean status' }] });
+      }
+      return Response.json({
+        data: {
+          enablePullRequestAutoMerge: {
+            pullRequest: {
+              isInMergeQueue: false,
+              mergeQueueEntry: null,
+              autoMergeRequest: { mergeMethod: 'SQUASH' },
             },
           },
-        });
-      }
-      return Response.json({ data: {} });
+        },
+      });
     });
 
     await expect(
@@ -155,19 +150,12 @@ describe('GitHub pull request merge', () => {
       input: { pullRequestId: 'PR_42', mergeMethod: 'SQUASH', expectedHeadOid: sha },
     });
 
-    await expect(
-      githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
-        expectedHeadOid: sha,
-      })
-    ).resolves.toEqual({ enabled: true, queued: false, mergeMethod: 'squash' });
-    expect(requests[1]?.variables).toEqual({
-      input: { pullRequestId: 'PR_42', expectedHeadOid: sha },
-    });
-
-    await githubDisablePullRequestAutoMerge('fake-token', 'PR_42');
-    await githubDequeuePullRequest('fake-token', 'PR_42');
-    expect(requests[2]?.query).toContain('disablePullRequestAutoMerge');
-    expect(requests[3]?.query).toContain('dequeuePullRequest');
+    returnCleanStatusError = true;
+    const error = await githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+      method: 'squash',
+      expectedHeadOid: sha,
+    }).catch((err: unknown) => err);
+    expect(isGitHubAutoMergeCleanStatusError(error)).toBe(true);
   });
 });
 

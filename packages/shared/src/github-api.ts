@@ -2633,6 +2633,10 @@ export class GitHubMergeError extends Error {
   }
 }
 
+export function isGitHubAutoMergeCleanStatusError(error: unknown): boolean {
+  return error instanceof GitHubMergeError && /pull request is in clean status/i.test(error.message);
+}
+
 /**
  * Check whether a branch exists in a repo. Returns false on 404, true on
  * 200. Any other status surfaces as an error so the UI can choose not to
@@ -2721,27 +2725,9 @@ export async function githubMarkPullRequestReadyForReview(
       pullRequest { id isDraft }
     }
   }`;
-  const res = await fetch('https://api.github.com/graphql', {
-    method: 'POST',
-    headers: { ...authHeaders(token), 'content-type': 'application/json' },
-    body: JSON.stringify({ query, variables: { id: pullRequestNodeId } }),
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema, {
+    errorMode: 'api',
   });
-  const text = await res.text();
-  if (!res.ok) {
-    if (res.status === 401) throw new GitHubAuthError();
-    throw new Error(`GitHub API error: ${res.status} ${text}`);
-  }
-  // GraphQL returns 200 even for application errors — surface them explicitly
-  // so the UI can show why marking-ready failed (e.g. PR no longer in draft).
-  const parsed = z
-    .object({
-      errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
-    })
-    .passthrough()
-    .parse(JSON.parse(text) as unknown);
-  if (parsed.errors && parsed.errors.length > 0) {
-    throw new Error(parsed.errors.map((e) => e.message).join('; '));
-  }
 }
 
 const GitHubAsyncMergeResponseSchema = z.object({
@@ -2847,8 +2833,10 @@ async function requestGithubGraphQl<T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
-  schema: z.ZodType<T>
+  schema: z.ZodType<T>,
+  options?: { errorMode?: 'api' | 'merge' }
 ): Promise<T> {
+  const errorMode = options?.errorMode ?? 'merge';
   const res = await fetch('https://api.github.com/graphql', {
     method: 'POST',
     headers: { ...authHeaders(token), 'content-type': 'application/json' },
@@ -2857,18 +2845,15 @@ async function requestGithubGraphQl<T>(
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) throw new GitHubAuthError();
-    throw new GitHubMergeError({
-      status: res.status,
-      message: githubMergeError(res.status, text).message,
-    });
+    if (errorMode === 'api') throw new Error(`GitHub API error: ${res.status} ${text}`);
+    throw githubMergeError(res.status, text);
   }
   const json = JSON.parse(text) as unknown;
   const errCheck = GithubGraphQlErrorsSchema.parse(json);
   if (errCheck.errors && errCheck.errors.length > 0) {
-    throw new GitHubMergeError({
-      status: 422,
-      message: errCheck.errors.map((e) => e.message).join('; '),
-    });
+    const message = errCheck.errors.map((e) => e.message).join('; ');
+    if (errorMode === 'api') throw new Error(message);
+    throw new GitHubMergeError({ status: 422, message });
   }
   return schema.parse(json);
 }

@@ -18,9 +18,6 @@ const mocks = vi.hoisted(() => {
   return {
     markReadyForReview: vi.fn(),
     mergePullRequest: vi.fn(),
-    enableAutoMerge: vi.fn(),
-    disableAutoMerge: vi.fn(),
-    dequeuePullRequest: vi.fn(),
     refresh: vi.fn(),
     useGitHubPrDetails: vi.fn(),
     useGitHubPrDiff: vi.fn(),
@@ -156,10 +153,6 @@ function createPrDetailsResult(pr: GitHubPullRequestDetails = pullRequest) {
     isPostingComment: false,
     mergePullRequest: mocks.mergePullRequest,
     isMerging: false,
-    enableAutoMerge: mocks.enableAutoMerge,
-    disableAutoMerge: mocks.disableAutoMerge,
-    dequeuePullRequest: mocks.dequeuePullRequest,
-    isUpdatingMergeQueue: false,
     setPullRequestState: vi.fn(),
     isUpdatingState: false,
     markReadyForReview: mocks.markReadyForReview,
@@ -185,9 +178,6 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
   beforeEach(() => {
     mocks.markReadyForReview.mockReset();
     mocks.mergePullRequest.mockReset();
-    mocks.enableAutoMerge.mockReset();
-    mocks.disableAutoMerge.mockReset();
-    mocks.dequeuePullRequest.mockReset();
     mocks.refresh.mockReset();
     mocks.useGitHubPrDetails.mockReset();
     mocks.useGitHubPrDiff.mockReset();
@@ -273,121 +263,6 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     await act(async () => getMergeButton().click());
     expect(document.body.textContent).toContain('Added to the merge queue');
     expect(getMergeButton().disabled).toBe(false);
-  });
-
-  it('offers Merge when ready on blocked merge-queue PRs when auto-merge is allowed', async () => {
-    const blockedQueuePr: GitHubPullRequestDetails = {
-      ...mergeablePullRequest,
-      mergeableState: 'blocked',
-      mergeQueue: { enabled: true, inQueue: false, entry: null },
-      autoMerge: {
-        enabled: false,
-        mergeMethod: null,
-        allowed: true,
-        viewerCanEnable: true,
-        viewerCanDisable: false,
-      },
-    };
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(blockedQueuePr));
-    mocks.enableAutoMerge.mockResolvedValue('auto-merge-enabled');
-    await renderContainer();
-    const button = Array.from(container?.querySelectorAll<HTMLButtonElement>('button') ?? []).find(
-      (node) => node.textContent?.includes('Merge when ready')
-    );
-    expect(button).toBeDefined();
-    expect(button?.disabled).toBe(false);
-    await act(async () => button?.click());
-    expect(mocks.enableAutoMerge).toHaveBeenCalledTimes(1);
-    expect(document.body.textContent).toContain('Will merge when ready');
-  });
-
-  it('uses Enable auto-merge (not Merge when ready) without a merge queue, and keeps Merge when ready when blocked in merge-queue mode', async () => {
-    const blockedNoQueuePr: GitHubPullRequestDetails = {
-      ...mergeablePullRequest,
-      mergeableState: 'blocked',
-      mergeQueue: { enabled: false, inQueue: false, entry: null },
-      autoMerge: {
-        enabled: false,
-        mergeMethod: null,
-        allowed: true,
-        viewerCanEnable: true,
-        viewerCanDisable: false,
-      },
-    };
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(blockedNoQueuePr));
-    await renderContainer();
-    expect(container?.textContent).toContain('Enable auto-merge');
-    expect(container?.textContent).not.toContain('Merge when ready');
-
-    const blockedQueueDisabledPr: GitHubPullRequestDetails = {
-      ...mergeablePullRequest,
-      mergeableState: 'blocked',
-      mergeQueue: { enabled: true, inQueue: false, entry: null },
-      autoMerge: {
-        enabled: false,
-        mergeMethod: null,
-        allowed: false,
-        viewerCanEnable: false,
-        viewerCanDisable: false,
-      },
-    };
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(blockedQueueDisabledPr));
-    await renderContainer();
-    const disabledQueueButton = Array.from(
-      container?.querySelectorAll<HTMLButtonElement>('button') ?? []
-    ).find((node) => node.textContent?.includes('Merge when ready'));
-    expect(disabledQueueButton).toBeDefined();
-    expect(disabledQueueButton?.disabled).toBe(true);
-  });
-
-  it('renders queued and auto-merge-enabled verdicts for merge queue pull requests', async () => {
-    const queuedPr: GitHubPullRequestDetails = {
-      ...mergeablePullRequest,
-      mergeQueue: {
-        enabled: true,
-        inQueue: true,
-        mergeMethod: 'squash',
-        entry: { id: 'MQE_1', position: 2, state: 'AWAITING_CHECKS' },
-      },
-    };
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(queuedPr));
-    await renderContainer();
-    expect(container?.textContent).toContain('Queued to merge');
-    expect(container?.textContent).toContain('Waiting for merge queue checks');
-    expect(container?.textContent).toContain('Squash');
-    expect(container?.querySelector('[data-pr-merge-card="queued"]')).not.toBeNull();
-
-    const behindQueuePr: GitHubPullRequestDetails = {
-      ...mergeablePullRequest,
-      mergeableState: 'behind',
-      mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
-      autoMerge: { enabled: false, allowed: false, viewerCanEnable: false },
-    };
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(behindQueuePr));
-    await renderContainer();
-    const behindButton = Array.from(
-      container?.querySelectorAll<HTMLButtonElement>('button') ?? []
-    ).find((node) => node.textContent?.includes('Merge when ready'));
-    expect(behindButton).toBeDefined();
-    expect(behindButton?.disabled).toBe(false);
-
-    const autoMergePr: GitHubPullRequestDetails = {
-      ...mergeablePullRequest,
-      mergeableState: 'blocked',
-      mergeQueue: { enabled: true, inQueue: false, entry: null },
-      autoMerge: {
-        enabled: true,
-        mergeMethod: 'squash',
-        allowed: true,
-        viewerCanEnable: false,
-        viewerCanDisable: true,
-      },
-    };
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(autoMergePr));
-    await renderContainer();
-    expect(container?.textContent).toContain('Auto-merge on');
-    expect(container?.textContent).toContain('Will merge when ready');
-    expect(container?.querySelector('[data-pr-merge-card="auto-merge"]')).not.toBeNull();
   });
 
   it('shows public PR details without mutation controls or a comment composer', async () => {

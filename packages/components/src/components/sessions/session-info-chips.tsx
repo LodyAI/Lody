@@ -59,7 +59,7 @@ import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import { PR_STATUS_META } from './pull-request-badge';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
-import { PrMergeButton, PrMergeMethodLabel } from './pr-merge-button';
+import { PrMergeButton, PrMergeMethodLabel, type PrMergeButtonMode } from './pr-merge-button';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -855,8 +855,7 @@ export type ContextChipMergeAction = {
   kind: 'merge';
   id: 'merge';
   method: GitHubMergeMethod;
-  mergeQueue?: boolean;
-  autoMerge?: boolean;
+  mode?: PrMergeButtonMode;
   isMerging?: boolean;
   disabled?: boolean;
   onMerge: (method: GitHubMergeMethod) => void | Promise<void>;
@@ -875,8 +874,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
       <PrMergeButton
         compact
         method={primaryAction.method}
-        mergeQueue={primaryAction.mergeQueue}
-        autoMerge={primaryAction.autoMerge}
+        mode={primaryAction.mode}
         isMerging={primaryAction.isMerging}
         disabled={primaryAction.disabled}
         onMerge={primaryAction.onMerge}
@@ -935,11 +933,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
                   {action.isMerging ? (
                     t('sessions.prTab.merging', 'Merging…')
                   ) : (
-                    <PrMergeMethodLabel
-                      method={action.method}
-                      mergeQueue={action.mergeQueue}
-                      autoMerge={action.autoMerge}
-                    />
+                    <PrMergeMethodLabel method={action.method} mode={action.mode} />
                   )}
                 </Menu.Item>
               ) : (

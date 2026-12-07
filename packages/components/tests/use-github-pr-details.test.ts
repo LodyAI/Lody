@@ -824,7 +824,7 @@ describe('useGitHubPrDetails target isolation', () => {
     expect(currentResult?.data?.pullRequest.merged).toBe(true);
   });
 
-  it('enables/disables auto-merge, falls back when clean, and dequeues from the merge queue', async () => {
+  it('resolves allowed merge method for auto-merge and falls back to enqueue on clean status', async () => {
     githubMocks.githubFetchPullRequestDetails.mockImplementation(
       async (_token: string, _repoFullName: string, prNumber: number) =>
         createPullRequest(prNumber, {
@@ -864,17 +864,6 @@ describe('useGitHubPrDetails target isolation', () => {
       viewerCanDisable: true,
     });
 
-    githubMocks.githubDisablePullRequestAutoMerge.mockResolvedValueOnce(undefined);
-    await act(async () => {
-      expect(await currentResult?.disableAutoMerge()).toBe(true);
-    });
-    expect(currentResult?.data?.pullRequest.autoMerge).toMatchObject({
-      enabled: false,
-      viewerCanEnable: true,
-      viewerCanDisable: false,
-    });
-
-    // When GitHub reports the PR is already clean, fall back to enqueuing immediately.
     githubMocks.githubEnablePullRequestAutoMerge.mockRejectedValueOnce(
       new GitHubMergeError({ status: 422, message: 'Pull request is in clean status' })
     );
@@ -884,7 +873,7 @@ describe('useGitHubPrDetails target isolation', () => {
       message: 'Enqueued',
     });
     await act(async () => {
-      autoMergeResult = await currentResult?.enableAutoMerge('squash');
+      autoMergeResult = await currentResult?.enableAutoMerge('merge');
     });
     expect(autoMergeResult).toBe('enqueued');
     expect(githubMocks.githubMergePullRequest).toHaveBeenCalledWith(
@@ -896,15 +885,6 @@ describe('useGitHubPrDetails target isolation', () => {
     expect(currentResult?.data?.pullRequest.mergeQueue).toMatchObject({
       enabled: true,
       inQueue: true,
-    });
-
-    githubMocks.githubDequeuePullRequest.mockResolvedValueOnce(undefined);
-    await act(async () => {
-      expect(await currentResult?.dequeuePullRequest()).toBe(true);
-    });
-    expect(currentResult?.data?.pullRequest.mergeQueue).toMatchObject({
-      enabled: true,
-      inQueue: false,
     });
   });
 

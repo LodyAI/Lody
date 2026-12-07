@@ -26,6 +26,7 @@ import type {
   GitHubCheckRunsSummary,
   GitHubIssueComment,
   GitHubMergeMethod,
+  GitHubMergeQueueEntryState,
   GitHubPullRequestDetails,
   GitHubReview,
   GitHubReviewThread,
@@ -55,6 +56,7 @@ import {
 } from '@/ui/diff-viewer/github-comment-thread';
 import { PR_STATUS_META, PullRequestBadge } from '@/components/sessions/pull-request-badge';
 import { Menu } from '@/ui/menu';
+import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
 import type { PrCommitSelection } from '@/lib/github-pr-diff';
@@ -1123,28 +1125,6 @@ function buildConversation(
   return items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-const HEADER_MERGE_METHODS: Array<{
-  value: GitHubMergeMethod;
-  labelKey: string;
-  labelFallback: string;
-}> = [
-  {
-    value: 'merge',
-    labelKey: 'sessions.prTab.mergeMerge',
-    labelFallback: 'Create a merge commit',
-  },
-  {
-    value: 'squash',
-    labelKey: 'sessions.prTab.mergeSquash',
-    labelFallback: 'Squash and merge',
-  },
-  {
-    value: 'rebase',
-    labelKey: 'sessions.prTab.mergeRebase',
-    labelFallback: 'Rebase and merge',
-  },
-];
-
 function mergeMethodShortLabel(method: GitHubMergeMethod, t: RelativeTimeT): string {
   if (method === 'squash') return t('sessions.prTab.mergeShortSquash', 'Squash');
   if (method === 'rebase') return t('sessions.prTab.mergeShortRebase', 'Rebase');
@@ -1330,7 +1310,7 @@ function PrPrimaryAction({
         value={mergeMethod}
         onValueChange={(value: string) => onSelectMergeMethod?.(value as GitHubMergeMethod)}
       >
-        {HEADER_MERGE_METHODS.map((method) => (
+        {PR_MERGE_METHODS.map((method) => (
           <Menu.RadioItem key={method.value} value={method.value}>
             {t(method.labelKey, method.labelFallback)}
           </Menu.RadioItem>
@@ -1345,59 +1325,41 @@ function PrPrimaryAction({
     </>
   );
 
-  if (kind === 'queued') {
-    const dequeueItem = onDequeuePullRequest ? (
-      <Menu.Item onClick={() => void onDequeuePullRequest()}>
-        {t('sessions.prTab.removeFromQueue', 'Remove from queue')}
-      </Menu.Item>
+  const joinMenu = (primaryItem: React.ReactNode) =>
+    primaryItem || closeItem ? (
+      <>
+        {primaryItem}
+        {primaryItem && closeItem ? <Menu.Separator /> : null}
+        {closeItem}
+      </>
     ) : null;
-    const queueMenu =
-      dequeueItem || closeItem ? (
-        <>
-          {dequeueItem}
-          {dequeueItem && closeItem ? <Menu.Separator /> : null}
-          {closeItem}
-        </>
-      ) : null;
-    return split(
-      <Button type="button" size="small" variant="secondary" disabled>
-        {isUpdatingMergeQueue ? (
-          <Spinner {...stylex.props(styles.glyph14)} />
-        ) : (
-          <GitMerge {...stylex.props(styles.glyph14, styles.merged)} />
-        )}
-        {t('sessions.prTab.queuedToMerge', 'Queued to merge')}
-      </Button>,
-      queueMenu,
-      true
-    );
-  }
 
-  if (kind === 'auto-merge') {
-    const disableItem =
-      onDisableAutoMerge && pr.autoMerge?.viewerCanDisable !== false ? (
-        <Menu.Item onClick={() => void onDisableAutoMerge()}>
-          {t('sessions.prTab.disableAutoMerge', 'Cancel auto-merge')}
-        </Menu.Item>
-      ) : null;
-    const autoMergeMenu =
-      disableItem || closeItem ? (
-        <>
-          {disableItem}
-          {disableItem && closeItem ? <Menu.Separator /> : null}
-          {closeItem}
-        </>
-      ) : null;
+  if (kind === 'queued' || kind === 'auto-merge') {
+    const queued = kind === 'queued';
+    const menuItem = queued
+      ? onDequeuePullRequest && (
+          <Menu.Item onClick={() => void onDequeuePullRequest()}>
+            {t('sessions.prTab.removeFromQueue', 'Remove from queue')}
+          </Menu.Item>
+        )
+      : onDisableAutoMerge &&
+        pr.autoMerge?.viewerCanDisable !== false && (
+          <Menu.Item onClick={() => void onDisableAutoMerge()}>
+            {t('sessions.prTab.disableAutoMerge', 'Cancel auto-merge')}
+          </Menu.Item>
+        );
     return split(
       <Button type="button" size="small" variant="secondary" disabled>
         {isUpdatingMergeQueue ? (
           <Spinner {...stylex.props(styles.glyph14)} />
         ) : (
-          <GitMerge {...stylex.props(styles.glyph14, styles.warning)} />
+          <GitMerge {...stylex.props(styles.glyph14, queued ? styles.merged : styles.warning)} />
         )}
-        {t('sessions.prTab.autoMergeEnabled', 'Auto-merge on')}
+        {queued
+          ? t('sessions.prTab.queuedToMerge', 'Queued to merge')
+          : t('sessions.prTab.autoMergeEnabled', 'Auto-merge on')}
       </Button>,
-      autoMergeMenu,
+      joinMenu(menuItem),
       true
     );
   }
@@ -1692,12 +1654,7 @@ function readyVerdict(tally: ChecksTally, t: RelativeTimeT): Verdict {
 }
 
 function mergeQueueEntryStateDetail(
-  state: NonNullable<GitHubPullRequestDetails['mergeQueue']>['entry'] extends
-    | { state: infer S }
-    | null
-    | undefined
-    ? S
-    : never,
+  state: GitHubMergeQueueEntryState | null | undefined,
   t: RelativeTimeT
 ): string {
   switch (state) {

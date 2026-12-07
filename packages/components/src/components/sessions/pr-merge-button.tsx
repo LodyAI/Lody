@@ -16,7 +16,9 @@ const styles = stylex.create({
   icon: { width: themeSpace[3.5], height: themeSpace[3.5] },
 });
 
-const MERGE_METHODS: Array<{
+export type PrMergeButtonMode = 'merge' | 'merge-queue' | 'auto-merge';
+
+export const PR_MERGE_METHODS: Array<{
   value: GitHubMergeMethod;
   labelKey: string;
   labelFallback: string;
@@ -45,18 +47,16 @@ const MERGE_METHODS: Array<{
  */
 export function PrMergeMethodLabel({
   method,
-  mergeQueue = false,
-  autoMerge = false,
+  mode = 'merge',
 }: {
   method: GitHubMergeMethod;
-  mergeQueue?: boolean;
-  autoMerge?: boolean;
+  mode?: PrMergeButtonMode;
 }) {
   const { t } = useTranslation();
-  if (mergeQueue) {
+  if (mode === 'merge-queue') {
     return <>{t('sessions.prTab.mergeWhenReady', 'Merge when ready')}</>;
   }
-  if (autoMerge) {
+  if (mode === 'auto-merge') {
     return <>{t('sessions.prTab.enableAutoMerge', 'Enable auto-merge')}</>;
   }
   if (method === 'squash') {
@@ -70,8 +70,7 @@ export function PrMergeMethodLabel({
 
 export function PrMergeButton({
   method,
-  mergeQueue = false,
-  autoMerge = false,
+  mode = 'merge',
   isMerging = false,
   disabled = false,
   compact = false,
@@ -80,8 +79,7 @@ export function PrMergeButton({
   onSelectMethod,
 }: {
   method: GitHubMergeMethod;
-  mergeQueue?: boolean;
-  autoMerge?: boolean;
+  mode?: PrMergeButtonMode;
   isMerging?: boolean;
   disabled?: boolean;
   compact?: boolean;
@@ -93,8 +91,17 @@ export function PrMergeButton({
   const isDisabled = disabled || isMerging || !onMerge;
   // A compact action is secondary in the info bar; a standalone ready action is primary.
   const buttonVariant = tone === 'ready' && !compact ? 'primary' : 'secondary';
-  const mainContent = (
-    <>
+  const mainButton = (
+    <Button
+      data-pr-merge-control={mode === 'merge-queue' ? '' : undefined}
+      type="button"
+      size={compact ? 'mini' : 'small'}
+      height={compact ? themeSpace[5] : themeSpace[8]}
+      variant={buttonVariant}
+      disabled={isDisabled}
+      onClick={() => void onMerge?.(method)}
+      xstyle={compact ? styles.compactMain : styles.fullMainGap}
+    >
       {isMerging ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" />
       ) : (
@@ -103,41 +110,16 @@ export function PrMergeButton({
       {isMerging ? (
         t('sessions.prTab.merging', 'Merging…')
       ) : (
-        <PrMergeMethodLabel method={method} mergeQueue={mergeQueue} autoMerge={autoMerge} />
+        <PrMergeMethodLabel method={method} mode={mode} />
       )}
-    </>
+    </Button>
   );
 
-  if (mergeQueue) {
-    return (
-      <Button
-        data-pr-merge-control=""
-        type="button"
-        size={compact ? 'mini' : 'small'}
-        height={compact ? themeSpace[5] : themeSpace[8]}
-        variant={buttonVariant}
-        disabled={isDisabled}
-        onClick={() => void onMerge?.(method)}
-        xstyle={compact ? styles.compactMain : styles.fullMainGap}
-      >
-        {mainContent}
-      </Button>
-    );
-  }
+  if (mode === 'merge-queue') return mainButton;
 
   return (
     <ButtonGroup data-pr-merge-control="">
-      <Button
-        type="button"
-        size={compact ? 'mini' : 'small'}
-        height={compact ? themeSpace[5] : themeSpace[8]}
-        variant={buttonVariant}
-        disabled={isDisabled}
-        onClick={() => void onMerge?.(method)}
-        xstyle={compact ? styles.compactMain : styles.fullMainGap}
-      >
-        {mainContent}
-      </Button>
+      {mainButton}
       <Menu.Root>
         <Menu.Trigger
           render={
@@ -160,7 +142,7 @@ export function PrMergeButton({
             value={method}
             onValueChange={(value) => onSelectMethod?.(value as GitHubMergeMethod)}
           >
-            {MERGE_METHODS.map((candidate) => (
+            {PR_MERGE_METHODS.map((candidate) => (
               <Menu.RadioItem key={candidate.value} value={candidate.value} indicator="check">
                 {t(candidate.labelKey, candidate.labelFallback)}
               </Menu.RadioItem>
