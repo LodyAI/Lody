@@ -107,12 +107,14 @@ function queuedText(record: PendingSessionSend): string {
 export function PendingQueueRow({
   record,
   index,
+  touch,
   busy,
   onRetry,
   onCancel,
 }: {
   record: PendingSessionSend;
   index: number;
+  touch?: boolean;
   busy: boolean;
   onRetry: () => void;
   onCancel: () => void;
@@ -140,17 +142,19 @@ export function PendingQueueRow({
 
   return (
     <div {...rowProps} data-pending-queue-row={record.id} data-pending-queue-state={status.state}>
-      <div
-        aria-hidden="true"
-        {...stylex.props(
-          queueRowStyles.leadingBox,
-          queueRowStyles.leadingHeight(QUEUE_LINE),
-          queueRowStyles.leadingIndex,
-          queueRowStyles.leadingIndexMuted
-        )}
-      >
-        {index + 1}
-      </div>
+      {touch ? null : (
+        <div
+          aria-hidden="true"
+          {...stylex.props(
+            queueRowStyles.leadingBox,
+            queueRowStyles.leadingHeight(QUEUE_LINE),
+            queueRowStyles.leadingIndex,
+            queueRowStyles.leadingIndexMuted
+          )}
+        >
+          {index + 1}
+        </div>
+      )}
       <div {...stylex.props(queueRowStyles.rowBody)}>
         {inline.length > 0 ? (
           <div {...stylex.props(queueRowStyles.rowImages)}>
@@ -203,6 +207,7 @@ export function PendingQueueRow({
           </span>
         )}
         <IconAction
+          roomy={touch}
           icon={X}
           label={t('sessions.cancelPendingSend')}
           destructive

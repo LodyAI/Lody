@@ -26,8 +26,8 @@ top, square bottom) sitting directly on the bar, or on the composer when the bar
 has nothing to show; never with a gap, and never inside the input area.
 
 Rows are inset tiles without hairline dividers; desktop rows share a 16 px index
-gutter, mobile rows drop it. Actions always end the row and stay on the message line, because a separate action
-line looked detached and cost a full row per item. Mobile rows, and any sheet
+gutter, touch rows drop it. Actions always end the row and stay on the message line, because a separate action
+line looked detached and cost a full row per item. Mobile, native Capacitor (iOS/Android), and coarse-pointer rows — including in wide landscape viewports — as well as any sheet
 narrower than 520 px, fold them into one More button (a real 40 × 36 px box on 36 px touch rows)
 whose menu preserves Steer, move-to-top, details, edit and delete when applicable. One-line
 previews use ellipsis, not `display: -webkit-box`: that display ignores the clamp
