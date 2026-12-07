@@ -6634,7 +6634,11 @@ export const SessionChatInterface = memo(
             return;
           }
           if (result === 'auto-merge-enabled') {
-            toast.success(t('sessions.prTab.autoMergeEnabledToast', 'Will merge when ready'));
+            toast.success(
+              activePrData?.pullRequest.mergeQueue?.enabled
+                ? t('sessions.prTab.autoMergeEnabledToast', 'Will merge when ready')
+                : t('sessions.prTab.standardAutoMergeEnabledToast', 'Auto-merge enabled')
+            );
             return;
           }
           if (result === 'merged') {
@@ -6647,7 +6651,7 @@ export const SessionChatInterface = memo(
           });
         }
       },
-      [awaitPrStatus, enableActivePrAutoMerge, t]
+      [activePrData?.pullRequest.mergeQueue?.enabled, awaitPrStatus, enableActivePrAutoMerge, t]
     );
 
     const handleMarkReadyForReview = useCallback(async () => {
@@ -7189,7 +7193,8 @@ export const SessionChatInterface = memo(
               kind: 'merge' as const,
               id: 'merge' as const,
               method: preferredMergeMethod,
-              mergeQueue: true,
+              mergeQueue: activePrMergeQueueEnabled,
+              autoMerge: !activePrMergeQueueEnabled,
               isMerging: isActivePrUpdatingMergeQueue,
               disabled: activePrState !== 'ready',
               onMerge: handleEnableAutoMerge,

@@ -301,6 +301,45 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     expect(document.body.textContent).toContain('Will merge when ready');
   });
 
+  it('uses Enable auto-merge (not Merge when ready) without a merge queue, and keeps Merge when ready when blocked in merge-queue mode', async () => {
+    const blockedNoQueuePr: GitHubPullRequestDetails = {
+      ...mergeablePullRequest,
+      mergeableState: 'blocked',
+      mergeQueue: { enabled: false, inQueue: false, entry: null },
+      autoMerge: {
+        enabled: false,
+        mergeMethod: null,
+        allowed: true,
+        viewerCanEnable: true,
+        viewerCanDisable: false,
+      },
+    };
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(blockedNoQueuePr));
+    await renderContainer();
+    expect(container?.textContent).toContain('Enable auto-merge');
+    expect(container?.textContent).not.toContain('Merge when ready');
+
+    const blockedQueueDisabledPr: GitHubPullRequestDetails = {
+      ...mergeablePullRequest,
+      mergeableState: 'blocked',
+      mergeQueue: { enabled: true, inQueue: false, entry: null },
+      autoMerge: {
+        enabled: false,
+        mergeMethod: null,
+        allowed: false,
+        viewerCanEnable: false,
+        viewerCanDisable: false,
+      },
+    };
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(blockedQueueDisabledPr));
+    await renderContainer();
+    const disabledQueueButton = Array.from(
+      container?.querySelectorAll<HTMLButtonElement>('button') ?? []
+    ).find((node) => node.textContent?.includes('Merge when ready'));
+    expect(disabledQueueButton).toBeDefined();
+    expect(disabledQueueButton?.disabled).toBe(true);
+  });
+
   it('renders queued and auto-merge-enabled verdicts for merge queue pull requests', async () => {
     const queuedPr: GitHubPullRequestDetails = {
       ...mergeablePullRequest,

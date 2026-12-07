@@ -856,6 +856,7 @@ export type ContextChipMergeAction = {
   id: 'merge';
   method: GitHubMergeMethod;
   mergeQueue?: boolean;
+  autoMerge?: boolean;
   isMerging?: boolean;
   disabled?: boolean;
   onMerge: (method: GitHubMergeMethod) => void | Promise<void>;
@@ -875,6 +876,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
         compact
         method={primaryAction.method}
         mergeQueue={primaryAction.mergeQueue}
+        autoMerge={primaryAction.autoMerge}
         isMerging={primaryAction.isMerging}
         disabled={primaryAction.disabled}
         onMerge={primaryAction.onMerge}
@@ -933,7 +935,11 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
                   {action.isMerging ? (
                     t('sessions.prTab.merging', 'Merging…')
                   ) : (
-                    <PrMergeMethodLabel method={action.method} mergeQueue={action.mergeQueue} />
+                    <PrMergeMethodLabel
+                      method={action.method}
+                      mergeQueue={action.mergeQueue}
+                      autoMerge={action.autoMerge}
+                    />
                   )}
                 </Menu.Item>
               ) : (

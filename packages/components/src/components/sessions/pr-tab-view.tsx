@@ -1441,7 +1441,9 @@ function PrPrimaryAction({
         ) : (
           <GitMerge {...stylex.props(styles.glyph14, styles.warning)} />
         )}
-        {t('sessions.prTab.mergeWhenReady', 'Merge when ready')}
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : t('sessions.prTab.enableAutoMerge', 'Enable auto-merge')}
       </Button>,
       mergeQueueEnabled ? closeItem : mergeMethodMenu,
       true
@@ -1492,7 +1494,9 @@ function PrPrimaryAction({
         }
       >
         <GitMerge {...stylex.props(styles.glyph14)} />
-        {mergeMethodShortLabel(mergeMethod, t)}
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : mergeMethodShortLabel(mergeMethod, t)}
       </Button>,
       closeItem
     );
@@ -1713,7 +1717,9 @@ function mergeVerdict(
     case 'auto-merge':
       return {
         mark: markOf(GitMerge, 'warning'),
-        title: t('sessions.prTab.verdictAutoMerge', 'Will merge when ready'),
+        title: pr.mergeQueue?.enabled
+          ? t('sessions.prTab.verdictAutoMerge', 'Will merge when ready')
+          : t('sessions.prTab.verdictAutoMergeStandard', 'Auto-merge enabled'),
         detail:
           detail ??
           (pr.mergeQueue?.enabled

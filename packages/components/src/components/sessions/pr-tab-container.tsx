@@ -202,7 +202,11 @@ export function PrTabContainer({
           return;
         }
         if (result === 'auto-merge-enabled') {
-          toast.success(t('sessions.prTab.autoMergeEnabledToast', 'Will merge when ready'));
+          toast.success(
+            data?.pullRequest.mergeQueue?.enabled
+              ? t('sessions.prTab.autoMergeEnabledToast', 'Will merge when ready')
+              : t('sessions.prTab.standardAutoMergeEnabledToast', 'Auto-merge enabled')
+          );
         }
       } catch (err) {
         if (isGitHubOperationTokenConnectionLostError(err)) return;
@@ -212,7 +216,7 @@ export function PrTabContainer({
         });
       }
     },
-    [enableAutoMerge, t]
+    [data?.pullRequest.mergeQueue?.enabled, enableAutoMerge, t]
   );
 
   const handleDisableAutoMerge = useCallback(async () => {

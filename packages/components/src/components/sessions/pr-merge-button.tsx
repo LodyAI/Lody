@@ -46,13 +46,18 @@ const MERGE_METHODS: Array<{
 export function PrMergeMethodLabel({
   method,
   mergeQueue = false,
+  autoMerge = false,
 }: {
   method: GitHubMergeMethod;
   mergeQueue?: boolean;
+  autoMerge?: boolean;
 }) {
   const { t } = useTranslation();
   if (mergeQueue) {
     return <>{t('sessions.prTab.mergeWhenReady', 'Merge when ready')}</>;
+  }
+  if (autoMerge) {
+    return <>{t('sessions.prTab.enableAutoMerge', 'Enable auto-merge')}</>;
   }
   if (method === 'squash') {
     return <>{t('sessions.prTab.mergeSquashAction', 'Squash and merge')}</>;
@@ -66,6 +71,7 @@ export function PrMergeMethodLabel({
 export function PrMergeButton({
   method,
   mergeQueue = false,
+  autoMerge = false,
   isMerging = false,
   disabled = false,
   compact = false,
@@ -75,6 +81,7 @@ export function PrMergeButton({
 }: {
   method: GitHubMergeMethod;
   mergeQueue?: boolean;
+  autoMerge?: boolean;
   isMerging?: boolean;
   disabled?: boolean;
   compact?: boolean;
@@ -96,7 +103,7 @@ export function PrMergeButton({
       {isMerging ? (
         t('sessions.prTab.merging', 'Merging…')
       ) : (
-        <PrMergeMethodLabel method={method} mergeQueue={mergeQueue} />
+        <PrMergeMethodLabel method={method} mergeQueue={mergeQueue} autoMerge={autoMerge} />
       )}
     </>
   );
