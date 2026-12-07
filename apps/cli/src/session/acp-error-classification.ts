@@ -3,6 +3,7 @@ import {
   isAcpTransportDisconnectMessage,
 } from '@/agent/acp-startup-monitor';
 import type { ChatFailedReason } from '@lody/shared';
+import type { SubmissionOutcome } from '@lody/shared/agent-domain';
 import { formatErrorMessage, formatErrorWithCauses } from '@/utils/format-error';
 
 export const ACP_ERROR_CODES = {
@@ -253,10 +254,28 @@ export const shouldRecoverStaleACPConnectionPrompt = (args: {
   error: unknown;
   alreadyAttempted: boolean;
   hasPromptOutput: boolean;
+  isHandoverTurn?: boolean;
+  submissionOutcome?: SubmissionOutcome;
 }): boolean =>
+  !args.isHandoverTurn &&
+  args.submissionOutcome?.status !== 'transport_ambiguous' &&
   !args.alreadyAttempted &&
   !args.hasPromptOutput &&
   (isAgentDisconnectedError(args.error) || isAcpSessionNotFoundError(args.error));
+
+export const isAcpResumeError = (error: unknown): boolean => {
+  const lower = formatErrorMessage(error).toLowerCase();
+  return lower.includes('acp_resume_unsupported') || lower.includes('acp_resume_failed');
+};
+
+export const isAcpForkError = (error: unknown): boolean => {
+  const lower = formatErrorMessage(error).toLowerCase();
+  return (
+    lower.includes('acp_fork_unsupported') ||
+    lower.includes('acp_fork_at_turn_unsupported') ||
+    lower.includes('acp_fork_failed')
+  );
+};
 
 /** Structured provider evidence only; neither generic 429 nor billing failure authorizes recovery. */
 export function classifyCapacityFailure(

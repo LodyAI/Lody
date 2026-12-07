@@ -22,6 +22,10 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A conversation mention is one U+FFFC carrying the `mention` mark. Node text is read and
   written only through `readTodayText`/`insertTodayRich` (never `toString()` slices), so
   marks survive split, merge, paste and the binding ([why](../../../../../.agents/notes/implemented/architecture/2026-11-20-today-inline-mentions.md)).
+- Links are recognized from node text at render time and never stored ([Spec](../../../../../specs/today-outline.md#links-and-embeds)).
+  Static rows wrap them in `<a data-today-link>`; the node being edited draws them only through the CSS
+  highlight in `editor/link-highlights.ts`, never as Lexical nodes or extra DOM, so the binding and caret
+  geometry see unchanged text. Embeds come only from `todayEmbedFor` and sit below the text column.
 - Mentions read status from the sidebar's signals and `statusViewTier`, and the status
   menu writes through `useSessionActions`; Today never derives or writes status its own way.
 - A mention is one caret position everywhere: static rows and editor decorators render the
@@ -52,3 +56,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A shared-renderer Today companion uses its source runtime and its own document for editor
   events and popup placement. Its binding ends with the source workspace scope.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-11-25-today-shared-renderer.md).
+- Canonical Today deep links accept optional `focus` (`TodayFocus`: `'day'` or `TodayNodeId`),
+  validated via `@lody/shared`'s `parseTodayFocus` and forwarded through `useOpenToday`,
+  `__root.tsx`, `today.tsx`, and `todayPinnedTargetAtom`.
+- Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
+  `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
+  CLI/MCP stay single-source.

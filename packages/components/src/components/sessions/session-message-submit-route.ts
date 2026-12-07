@@ -1,6 +1,9 @@
+import type { NativeSteerSupport } from './message-queue/queued-message-steer';
+
 export type SessionMessageSubmitRoute =
   | { type: 'direct_dispatch' }
   | { type: 'guide' }
+  | { type: 'interrupt_and_queue' }
   | { type: 'queue'; reason: 'forced' | 'prompt_busy' | 'unfinished_assistant_turn' };
 
 export type SessionMessageSubmitRouteInput = {
@@ -8,10 +11,11 @@ export type SessionMessageSubmitRouteInput = {
   forceQueue: boolean;
   /** Swaps the configured busy-send behavior for this one submission only. */
   invertBehavior: boolean;
-  nativeSteerAvailable: boolean;
+  nativeSteerSupport: NativeSteerSupport;
   isPromptBusy: boolean;
   hasUnfinishedAssistantTurn: boolean;
   queuedMessageBehavior: 'queue' | 'guide';
+  steerForceInterrupt?: boolean;
 };
 
 /**
@@ -32,9 +36,10 @@ export function resolveSessionMessageSubmitRoute({
   forceQueue,
   invertBehavior,
   isPromptBusy,
-  nativeSteerAvailable,
+  nativeSteerSupport,
   hasUnfinishedAssistantTurn,
   queuedMessageBehavior,
+  steerForceInterrupt = false,
 }: SessionMessageSubmitRouteInput): SessionMessageSubmitRoute {
   if (forceDirect) {
     return { type: 'direct_dispatch' };
@@ -46,12 +51,23 @@ export function resolveSessionMessageSubmitRoute({
     : queuedMessageBehavior;
   if (
     !forceQueue &&
-    nativeSteerAvailable &&
+    nativeSteerSupport === 'supported' &&
     isPromptBusy &&
     effectiveBehavior === 'guide' &&
     hasUnfinishedAssistantTurn
   ) {
     return { type: 'guide' };
+  }
+  if (
+    !forceQueue &&
+    !invertBehavior &&
+    queuedMessageBehavior === 'guide' &&
+    steerForceInterrupt &&
+    nativeSteerSupport === 'unsupported' &&
+    isPromptBusy &&
+    hasUnfinishedAssistantTurn
+  ) {
+    return { type: 'interrupt_and_queue' };
   }
   if (forceQueue) {
     return { type: 'queue', reason: 'forced' };

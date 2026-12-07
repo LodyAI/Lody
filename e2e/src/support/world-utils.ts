@@ -1,5 +1,5 @@
 import { createServer } from 'node:net';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type ScenarioArtifacts = {
@@ -23,6 +23,18 @@ export function createScenarioArtifacts(tags: readonly string[]): ScenarioArtifa
   const scenarioDir = join(rootDir, 'scenarios', stableId.toLowerCase());
   mkdirSync(scenarioDir, { recursive: true });
   return { rootDir, scenarioDir, stableId };
+}
+
+/**
+ * Scripted fixtures append to files in the scenario directory, which is keyed
+ * by stable id and therefore shared by every retry and every local run. A
+ * fixture input must start empty for each attempt, or a retry reads the
+ * previous attempt's ACP events as its own.
+ */
+export function freshScenarioFile(artifacts: ScenarioArtifacts, name: string): string {
+  const path = join(artifacts.scenarioDir, name);
+  rmSync(path, { force: true });
+  return path;
 }
 
 export async function reserveTcpPort(): Promise<number> {

@@ -1,5 +1,5 @@
 import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
-import { hasFailedLatestTurn, resolveSessionPrimaryPullRequest } from '@lody/shared';
+import { hasUnseenFailedLatestTurn, resolveSessionPrimaryPullRequest } from '@lody/shared';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import type {
   LocalProjectHistoryProvider,
@@ -13,7 +13,13 @@ import type {
 import { resolveProjectGitHubRepo, resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
-import { placeOpenedSessionsWithOpeners } from '@/lib/session-opened-by-tree';
+import {
+  placeOpenedSessionsWithOpeners,
+  resolveSidebarLogicalParentRowId,
+  resolveSidebarOpenerProvenanceRootId,
+  resolveSidebarRowParentId,
+} from '@/lib/session-opened-by-tree';
+export { resolveSidebarLogicalParentRowId, resolveSidebarOpenerProvenanceRootId };
 
 export type SessionListScope = 'my' | 'team';
 
@@ -209,7 +215,7 @@ export function getEffectiveSessionActivitySummary(
   let isWorking = liveStatus != null;
   let isWaitingPermission = liveStatus?.type === 'requestPermission';
   let hasUnreadMessages = sessionHasUnreadMessages(session);
-  let hasFailedTurn = hasFailedLatestTurn(session);
+  let hasFailedTurn = hasUnseenFailedLatestTurn(session);
   let latestMessageAt =
     parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
 
@@ -226,7 +232,7 @@ export function getEffectiveSessionActivitySummary(
       if (!hasUnreadMessages && sessionHasUnreadMessages(child)) {
         hasUnreadMessages = true;
       }
-      if (!hasFailedTurn && hasFailedLatestTurn(child)) {
+      if (!hasFailedTurn && hasUnseenFailedLatestTurn(child)) {
         hasFailedTurn = true;
       }
       const childMs = parseTimestamp(child.lastMessageAt) ?? parseTimestamp(child.createdAt) ?? 0;
@@ -327,15 +333,11 @@ export function mapSessionMetaToSessionListRow(
     // PRECISE: keeps the exact opener even when that opener is a child Tab with
     // no sidebar row, so navigation back to it stays truthful.
     openedBySessionId: session.openedBySessionId ?? null,
-    // Sidebar row to nest under: the opener's root Session when the opener is a
-    // child Tab, otherwise the opener itself. New Sessions persist that root;
-    // resolving the opener meta keeps pre-existing relationships working.
-    // Nesting only.
-    openedByRowSessionId:
-      session.openedByRootSessionId ??
-      resolveOpenerRowId?.(session.openedBySessionId) ??
-      session.openedBySessionId ??
-      null,
+    openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
+    // Sidebar row to nest under: respects explicit `parentConversationId`
+    // (`null` detaches as standalone, string attaches under that root),
+    // otherwise falls back to the opener's root Session.
+    openedByRowSessionId: resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
@@ -352,7 +354,7 @@ export function mapSessionMetaToSessionListRow(
     hasUnreadMessages,
     isOffline,
     isWaitingPermission: liveStatus?.type === 'requestPermission',
-    hasFailedTurn: hasFailedLatestTurn(session),
+    hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
     isWorktree: Boolean(session.isWorktree),
@@ -522,7 +524,7 @@ export function placeWorkspaceSessionsWithOpeners(
   const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
-    openerRowBySessionId.set(task.sessionId, task.openedByRowSessionId ?? null);
+    openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
     if (!taskGroupFields.has(groupKey)) {
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
@@ -542,7 +544,7 @@ export function placeWorkspaceSessionsWithOpeners(
       groupBySessionId.set(session.id, `local:${projectKey}`);
       openerRowBySessionId.set(
         session.id,
-        session.openedByRootSessionId ?? options.resolveOpenerRowId(session.openedBySessionId)
+        resolveSidebarLogicalParentRowId(session, options.resolveOpenerRowId)
       );
       sessionById.set(session.id, session);
     }

@@ -75,7 +75,7 @@ describe('trusted-host encrypted dispatch originals', () => {
             const binding = yield* makeRealtimeContentBinding({
               genesis: f.ledger.context.genesis,
               resource,
-              signer: f.ledger[who].signer,
+              signer: f.ledger[who].ledgerSigner,
               ledger: f.ledger.ledger,
               readEpochKey: () =>
                 Effect.sync(() =>
@@ -152,7 +152,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           const binding = yield* makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource: e2eeRpcResource(f.machineId),
-            signer: f.ledger.owner.signer,
+            signer: f.ledger.owner.ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: () =>
               Effect.sync(() =>
@@ -582,6 +582,133 @@ describe('trusted-host encrypted dispatch originals', () => {
     }
   });
 
+  it('refuses to sign plugin queries for a Guest even when the descriptor only reads data', async () => {
+    const f = encryptedRpcFixture({ guest: true });
+    fixtures.push(f);
+    const target = {
+      workspaceId: f.workspaceId,
+      machineId: f.machineId,
+      sessionId: f.input.sessionId,
+    };
+    const input = E2eeFeatureInputSchema.parse({
+      requestId: 'ad'.repeat(16),
+      request: {
+        workspaceId: f.workspaceId,
+        machineId: f.machineId,
+        method: 'plugin/query',
+        params: { pluginId: 'sample', descriptorId: 'demo', scope: 'session', target, input: null },
+      },
+    });
+    await expect(Effect.runPromise(f.sender.prepareFeature(input))).rejects.toThrow(
+      'e2ee_rpc_denied'
+    );
+  });
+  it('reopens only the exact owner-signed project approval after restart; another member cannot issue it', async () => {
+    const f = encryptedRpcFixture({ teammate: true });
+    fixtures.push(f);
+    const signer = Buffer.from(f.ledger.owner.raw).toString('hex'),
+      targetDevice = Buffer.from(f.ledger.phone.raw).toString('hex');
+    const input = E2eeFeatureInputSchema.parse({
+      requestId: 'bd'.repeat(16),
+      request: {
+        workspaceId: f.workspaceId,
+        machineId: f.machineId,
+        method: 'plugin/control',
+        params: {
+          action: 'manage-workflow-grant',
+          grant: {
+            plugin_id: 'architect',
+            grant_id: '00000000-0000-4000-8000-000000000002',
+            workspace_id: f.workspaceId,
+            machine_id: f.machineId,
+            issued_by_user_id: signer,
+            issued_at_ms: Date.now(),
+            allowed_project_ids: ['selected'],
+            allowed_role_ids: '*',
+            allowed_ops: ['sessions.create'],
+            machineDigest: 'aa'.repeat(32),
+            targetDevice,
+            action: 'grant',
+          },
+        },
+      },
+    });
+    await expect(Effect.runPromise(f.native('teammate').prepareFeature(input))).rejects.toThrow(
+      'e2ee_machine_not_owned'
+    );
+    const original = await Effect.runPromise(f.sender.prepareFeature(input));
+    const verified = await Effect.runPromise(
+      f.receiver.openFeature(f.machineId, original.frameHex)
+    );
+    if (!verified) throw Error('Expected signed approval');
+    await Effect.runPromise(f.receiver.retainFeatureRequest(f.machineId, verified));
+    const restart = f.native('phone');
+    const signature = Buffer.from(verified.frame).toString('hex');
+    expect(
+      await Effect.runPromise(restart.openDeclaredWorkflowGrant(f.machineId, signature))
+    ).toEqual({ request: input.request, signer });
+    await expect(
+      Effect.runPromise(restart.openDeclaredWorkflowGrant('different-machine', signature))
+    ).rejects.toThrow();
+    await expect(
+      Effect.runPromise(restart.openDeclaredWorkflowGrant(f.machineId, signature.slice(0, -2)))
+    ).rejects.toThrow();
+  });
+  it('returns encrypted plugin catalog pages to a shared member but refuses machine-scoped handlers and remote control', async () => {
+    const f = encryptedRpcFixture({ teammate: true });
+    fixtures.push(f);
+    const codec = f.native('teammate', 'teammate');
+    const base = { workspaceId: f.workspaceId, machineId: f.machineId };
+    const input = E2eeFeatureInputSchema.parse({
+      requestId: 'ab'.repeat(16),
+      request: { ...base, method: 'plugin/catalog', params: {} },
+    });
+    const prepared = await Effect.runPromise(codec.prepareFeature(input));
+    const opened = await Effect.runPromise(f.receiver.openFeature(f.machineId, prepared.frameHex));
+    if (!opened) throw new Error('missing catalog request');
+    const reply = {
+      ok: true as const,
+      result: { type: 'plugin/catalog' as const, installations: [] },
+    };
+    const frames = await Effect.runPromise(
+      f.receiver.sealFeatureResult(f.machineId, opened, reply)
+    );
+    expect(
+      await Effect.runPromise(
+        codec.acceptFeatureResponse(input, Buffer.from(frames[0]!).toString('hex'))
+      )
+    ).toEqual(reply);
+    const ownerCall = E2eeFeatureInputSchema.parse({
+      ...input,
+      requestId: 'ac'.repeat(16),
+      request: {
+        ...base,
+        method: 'plugin/query',
+        params: {
+          scope: 'machine',
+          target: base,
+          input: null,
+          pluginId: 'sample',
+          descriptorId: 'demo',
+        },
+      },
+    });
+    await expect(Effect.runPromise(codec.prepareFeature(ownerCall))).rejects.toThrow(
+      'e2ee_machine_not_owned'
+    );
+    const control = E2eeFeatureInputSchema.parse({
+      ...input,
+      request: {
+        ...base,
+        method: 'plugin/control',
+        params: { pluginId: 'sample', action: 'reload' },
+      },
+    });
+    await expect(Effect.runPromise(codec.prepareFeature(control))).rejects.toThrow(
+      'e2ee_machine_not_owned'
+    );
+  });
+
   it("signs another member's dispatch on a host with no sharing policy reader", async () => {
     const f = encryptedRpcFixture({ teammate: true });
     fixtures.push(f);
@@ -618,12 +745,111 @@ describe('trusted-host encrypted dispatch originals', () => {
     expect(await Effect.runPromise(reopened.prepareDispatch(f.machineId, f.input))).toEqual(first);
   });
 
+  it('signs exactly the final composer transformation approved after Role and mention expansion', async () => {
+    const { prepareFirstComposerInput, registerComposerTransform } =
+      await import('../../components/src/plugins/composer-before-send');
+    const f = fixture();
+    const lifetime = new AbortController();
+    const displayed: string[] = [];
+    const expanded = 'Review as maintainer\n\nInspect /project/docs/file.md';
+    registerComposerTransform(f.workspaceId, lifetime.signal, ({ text }) =>
+      text.replace('/project', '/public')
+    );
+    registerComposerTransform(
+      f.workspaceId,
+      lifetime.signal,
+      ({ text }) => `  ${text}\nInclude findings  `
+    );
+    try {
+      const submit = async (approve: boolean) => {
+        const controls = Object.assign(new EventTarget(), {
+          confirm: (message: string) => {
+            displayed.push(message);
+            return approve;
+          },
+        });
+        vi.stubGlobal('window', controls);
+        const input = await prepareFirstComposerInput({
+          workspace: f.workspaceId,
+          inputBlocks: [{ type: 'text', text: 'Inspect /project/docs/file.md' }],
+          rolePrompt: 'Review as maintainer',
+          signal: lifetime.signal,
+          isCurrent: () => true,
+        });
+        if (!input) return;
+        const inputConfig = buildSessionTurnInputConfig({
+          ...input,
+          cliType: 'builtin',
+          agentType: 'codex',
+        });
+        return Effect.runPromise(
+          f.sender.prepareDispatch(f.machineId, { ...f.input, inputConfig })
+        );
+      };
+      expect(await submit(false)).toBeUndefined();
+      const signed = await submit(true);
+      expect(displayed).toEqual(
+        Array(2).fill(
+          'Send this plugin-modified message?\n\nReview as maintainer\n\nInspect /public/docs/file.md\nInclude findings'
+        )
+      );
+      const confirmed = displayed[1]!.split('message?\n\n')[1]!;
+      const received = await Effect.runPromise(
+        f.receiver.openDispatch(f.machineId, signed!.frameHex)
+      );
+      const record = decodeE2eeIntentRecord(received.e2eeIntent)!;
+      const signerP384Key = f.ledger.owner.ledgerSigner.keyBundle.signingPublicKey;
+      expect(received.args.inputConfig).toMatchObject({
+        prompt: confirmed,
+        inputBlocks: [{ type: 'text', text: confirmed }],
+      });
+      const verifies = (prompt: string) =>
+        Result.isSuccess(
+          verifyExecutionIntent(
+            {
+              genesis: f.ledger.context.genesis,
+              workspaceId: f.workspaceId,
+              targetMachineId: f.machineId,
+              kind: E2EE_INTENT_KIND.memberInput,
+              scope: f.input.sessionId,
+              messageId: f.input.userTurnId,
+              contentDigest: Buffer.from(
+                turnExecutionDigest({
+                  inputConfig: {
+                    ...(received.args.inputConfig as Record<string, unknown>),
+                    prompt,
+                  },
+                })!,
+                'hex'
+              ),
+              ledgerPosition: record.ledgerPosition,
+              ledgerHead: Result.getOrThrow(Bytes.recordHash(record.ledgerHead)),
+            },
+            signerP384Key,
+            record.signature
+          )
+        );
+      expect(verifies(confirmed!)).toBe(true);
+      expect(verifies(expanded)).toBe(false);
+    } finally {
+      lifetime.abort();
+      vi.unstubAllGlobals();
+    }
+  });
   it('signs one execution intent that the receiver gets back and a retry reuses', async () => {
     const f = fixture();
+    const view = f.ledger.view();
     const original = await Effect.runPromise(f.sender.prepareDispatch(f.machineId, f.input));
     const record = decodeE2eeIntentRecord(original.e2eeIntent);
-    expect(record).toMatchObject({ kind: E2EE_INTENT_KIND.memberInput });
-    expect(Buffer.from(record!.signer).toString('hex')).toBe(original.requesterDevice);
+    expect(record).toMatchObject({
+      kind: E2EE_INTENT_KIND.memberInput,
+      ledgerPosition: view.length - 1,
+      ledgerHead: view.head.toBytes(),
+    });
+    expect(Buffer.from(record!.signerDeviceId).toString('hex')).toBe(
+      Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex')
+    );
+    const signerP384Key = f.ledger.owner.ledgerSigner.keyBundle.signingPublicKey;
     const intent = {
       kind: E2EE_INTENT_KIND.memberInput,
       genesis: f.ledger.context.genesis,
@@ -632,17 +858,20 @@ describe('trusted-host encrypted dispatch originals', () => {
       scope: f.input.sessionId,
       messageId: f.input.userTurnId,
       contentDigest: Buffer.from(turnExecutionDigest({ inputConfig: f.input.inputConfig })!, 'hex'),
+      ledgerPosition: record!.ledgerPosition,
+      ledgerHead: Result.getOrThrow(Bytes.recordHash(record!.ledgerHead)),
     };
-    expect(Result.isSuccess(verifyExecutionIntent(intent, record!.signer, record!.signature))).toBe(
+    expect(Result.isSuccess(verifyExecutionIntent(intent, signerP384Key, record!.signature))).toBe(
       true
     );
-    // Another machine or message cannot reuse it.
+    // Another machine, message, or ledger claim cannot reuse it.
     for (const altered of [
       { ...intent, targetMachineId: 'other-machine' },
       { ...intent, messageId: 'other-turn' },
+      { ...intent, ledgerPosition: intent.ledgerPosition + 1 },
     ])
       expect(
-        Result.isFailure(verifyExecutionIntent(altered, record!.signer, record!.signature))
+        Result.isFailure(verifyExecutionIntent(altered, signerP384Key, record!.signature))
       ).toBe(true);
     const opened = await Effect.runPromise(f.receiver.openDispatch(f.machineId, original.frameHex));
     expect(opened.e2eeIntent).toBe(original.e2eeIntent);
@@ -762,7 +991,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           const binding = yield* makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource: e2eeRpcResource(f.machineId),
-            signer: f.ledger.phone.signer,
+            signer: f.ledger.phone.ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: () =>
               Effect.sync(() =>
@@ -771,7 +1000,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           });
           return (yield* binding.openResponse(
             valid,
-            Buffer.from(f.ledger.phone.raw).toString('hex'),
+            Buffer.from(f.ledger.phone.deviceId.toBytes()).toString('hex'),
             0
           )).plaintext;
         })
@@ -791,7 +1020,7 @@ describe('trusted-host encrypted dispatch originals', () => {
             const binding = yield* makeRealtimeContentBinding({
               genesis: f.ledger.context.genesis,
               resource: e2eeRpcResource(f.machineId),
-              signer: f.ledger.phone.signer,
+              signer: f.ledger.phone.ledgerSigner,
               ledger: f.ledger.ledger,
               readEpochKey: () =>
                 Effect.sync(() =>
@@ -851,25 +1080,25 @@ it.each(['member', 'guest'] as const)(
       request: {
         workspaceId: f.workspaceId,
         machineId: f.machineId,
-        method: 'session/history-read' as const,
-        params: { sessionId: f.input.sessionId, query: { kind: 'count' as const } },
+        method: 'session/live-status' as const,
+        params: { sessionId: f.input.sessionId },
       },
     });
     const original = await Effect.runPromise(sender.prepareFeature(input));
     const reopened = f.native('teammate');
     expect(await Effect.runPromise(reopened.prepareFeature(input))).toEqual(original);
     const opened = await Effect.runPromise(f.receiver.openFeature(f.machineId, original.frameHex));
-    if (!opened) throw new Error('missing shared history request');
+    if (!opened) throw new Error('missing shared session-read request');
     expect(opened.input).toEqual(input);
     const result = {
       ok: true as const,
       result: {
-        type: 'session/history-read_response' as const,
+        type: 'session/live-status_response' as const,
+        machineId: f.machineId,
         sessionId: SessionIdSchema.parse(f.input.sessionId),
-        success: true,
-        result: 7,
-        historyRevision: 1,
-        historyCount: 7,
+        success: true as const,
+        state: 'idle' as const,
+        observedAtMs: 1000,
       },
     };
     const frames = await Effect.runPromise(
@@ -885,11 +1114,10 @@ it.each(['member', 'guest'] as const)(
       request: {
         workspaceId: f.workspaceId,
         machineId: f.machineId,
-        method: 'session/history-write',
+        method: 'session/preview-status',
         params: {
           sessionId: f.input.sessionId,
-          operation: 'accept_input',
-          payload: { entry: { id: 'test-turn', role: 'user', e2eeIntent: 'synthetic' } },
+          requestedByUserId: 'teammate',
         },
       },
     });
@@ -905,14 +1133,9 @@ it.each(['member', 'guest'] as const)(
       const result = {
         ok: true as const,
         result: {
-          type: 'session/history-write_response' as const,
-          operation: 'accept_input' as const,
+          type: 'session/preview-status_response' as const,
           sessionId: SessionIdSchema.parse(f.input.sessionId),
           success: true,
-          historyCount: 1,
-          historyRevision: 1,
-          historyChange: null,
-          result: { status: 'accepted', turnId: 'test-turn', active: true },
         },
       };
       const frames = await Effect.runPromise(
@@ -1182,8 +1405,8 @@ it.each([-600_000, -300_000, 300_000, 600_000])(
           params: { sessionId: f.input.sessionId, path: 'private.ts' },
         },
         {
-          method: 'session/history-read' as const,
-          params: { sessionId: f.input.sessionId, query: { kind: 'readMetadata' as const } },
+          method: 'session/live-status' as const,
+          params: { sessionId: f.input.sessionId },
         },
         {
           method: 'code-collab/save-text' as const,
@@ -1219,14 +1442,14 @@ it.each([-600_000, -300_000, 300_000, 600_000])(
         const result = LocalMachineRpcResponseSchema.parse({
           ok: true,
           result:
-            request.method === 'session/history-read'
+            request.method === 'session/live-status'
               ? {
-                  type: 'session/history-read_response',
+                  type: 'session/live-status_response',
+                  machineId: f.machineId,
                   sessionId: f.input.sessionId,
                   success: true,
-                  result: { title: 'Synthetic session' },
-                  historyRevision: 1,
-                  historyCount: 0,
+                  state: 'idle',
+                  observedAtMs: 1000,
                 }
               : request.method === 'file/preview'
                 ? {
@@ -1389,19 +1612,20 @@ describe('cross-epoch RPC original self-healing and revocation preservation', ()
         requesterDevice: Buffer.from(f.ledger[who].publicKey.toBytes()).toString('hex'),
         originals: new E2eeRpcOriginals(join(f.directory, `${filename}.sqlite`)),
         ledger: f.ledger.ledger,
-        signIntent: (request) =>
-          Effect.sync(() =>
-            f.ledger[who].signBytes(
-              new Uint8Array(
-                Buffer.concat([Buffer.from('lody-e2ee/exec-intent/v1\0'), request.contentDigest])
-              )
-            )
-          ),
+        signIntent: () => {
+          const current = f.ledger.view();
+          return Effect.succeed({
+            signerDeviceId: f.ledger[who].deviceId.toBytes(),
+            ledgerPosition: current.length - 1,
+            ledgerHead: current.head.toBytes(),
+            signature: new Uint8Array(96).fill(1),
+          });
+        },
         binding: (resource) =>
           makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource,
-            signer: f.ledger[who].signer,
+            signer: f.ledger[who].ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: (epoch) =>
               Effect.sync(() =>
@@ -1465,7 +1689,7 @@ describe('cross-epoch RPC original self-healing and revocation preservation', ()
       );
       expect(openedFeature1?.epoch).toBe(1);
 
-      f.ledger.append([5, f.ledger.phone.raw]);
+      f.ledger.append([5, f.ledger.phone.deviceId.toBytes()]);
       await expect(
         Effect.runPromise(receiver.prepareDispatch(f.machineId, f.input))
       ).rejects.toThrow('e2ee_device_revoked');

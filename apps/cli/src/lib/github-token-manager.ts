@@ -119,6 +119,7 @@ type RepoTokenState = {
   /** Bumped by invalidation so an older fetch cannot publish into this state. */
   epoch: number;
   failure: FailureBackoff | null;
+  lastUsedAtMs: number;
   inFlight?: Promise<boolean>;
 };
 
@@ -134,17 +135,24 @@ type CandidateFlight = {
 
 const REFRESH_SAFETY_WINDOW_MS = 10 * 60 * 1000;
 const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+const IDLE_REPO_EVICT_MS = 30 * 60 * 1000;
 const DEFAULT_PERSONAL_TOKEN_CACHE_MS = 45 * 60 * 1000;
 const DEFAULT_APP_TOKEN_CACHE_MS = 15 * 60 * 1000;
-const CANDIDATE_CACHE_MS = 60_000;
+// Tokens are invalidated immediately on 401/403; caching valid per-command
+// candidates for 10 minutes (bounded by real expiry) avoids re-minting on
+// every git/gh invocation while preserving immediate revocation recovery.
+const CANDIDATE_CACHE_MS = 10 * 60 * 1000;
 /** Longest a failed cloud answer is reused before the next request. */
 export const GITHUB_TOKEN_FAILURE_BACKOFF_MAX_MS = 30_000;
+/** Unlinked repos are workspace configuration state; back off 10 minutes instead of 30s. */
+export const GITHUB_TOKEN_REPO_NOT_LINKED_BACKOFF_MS = 10 * 60 * 1000;
 /**
  * Per-command candidates skip a failed source during reuse and select the next
  * identity, and nothing tells the CLI about a reauthorization. Reuse there only
  * merges the helper calls of one command, so a fixed grant is used within seconds.
  */
 export const GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS = 5_000;
+const GITHUB_CANDIDATE_REPO_NOT_LINKED_REUSE_MS = 5 * 60 * 1000;
 const TRANSIENT_FAILURE_BACKOFF_BASE_MS = 1_000;
 
 /**
@@ -160,6 +168,9 @@ export function githubTokenFailureBackoffMs(
 ) {
   if (error instanceof GitHubTokenFetchError) {
     if (error.code === 'unauthorized') return null;
+    if (error.code === 'repo_not_linked') {
+      return Math.max(maxMs, GITHUB_TOKEN_REPO_NOT_LINKED_BACKOFF_MS);
+    }
     if (error.code !== 'token_generation_failed') return maxMs;
   }
   return Math.min(maxMs, TRANSIENT_FAILURE_BACKOFF_BASE_MS * 2 ** previousFailures);
@@ -344,7 +355,11 @@ export class GitHubTokenManager {
     const unavailableUntil = this.now() + GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS;
     if (!result.success) {
       if (result.errorCode === 'repo_not_linked')
-        return { kind: 'unavailable', result: null, expiresAt: unavailableUntil };
+        return {
+          kind: 'unavailable',
+          result: null,
+          expiresAt: this.now() + GITHUB_CANDIDATE_REPO_NOT_LINKED_REUSE_MS,
+        };
       if (source === 'personal' && result.errorCode === 'personal_unavailable') {
         // The message carries the backend fallback reason (auth missing, token
         // expired, refresh rejected). It is not a secret; keep it for the helper's
@@ -460,6 +475,7 @@ export class GitHubTokenManager {
     repoFullName: string,
     state: RepoTokenState
   ): Promise<{ token: string; tokenSource: 'personal' | 'app'; rateLimitScope?: string }> {
+    state.lastUsedAtMs = this.now();
     // A refresh superseded by invalidation publishes nothing; retry once for the new epoch.
     for (let attempt = 0; attempt < 2 && this.shouldRefreshNow(state); attempt++) {
       if (await this.refreshRepoToken(state)) break;
@@ -634,6 +650,7 @@ export class GitHubTokenManager {
       invalidatedPersonalToken: null,
       epoch: 0,
       failure: null,
+      lastUsedAtMs: this.now(),
     };
     this.states.set(repoKey, state);
     return state;
@@ -704,8 +721,15 @@ export class GitHubTokenManager {
       if (this.states.size === 0) {
         return;
       }
-      for (const state of this.states.values()) {
-        if (!this.shouldRefreshNow(state)) {
+      const now = this.now();
+      for (const [repoKey, state] of this.states.entries()) {
+        // Evict idle repos and never auto-refresh repos that have no active token
+        // (e.g. unlinked/failed repos), preventing endless background Convex retries.
+        if (now - state.lastUsedAtMs > IDLE_REPO_EVICT_MS) {
+          this.states.delete(repoKey);
+          continue;
+        }
+        if (!state.token || !this.shouldRefreshNow(state)) {
           continue;
         }
         try {

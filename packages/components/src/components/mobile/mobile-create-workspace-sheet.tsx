@@ -25,6 +25,9 @@ import {
 } from '@/lib/e2ee-workspace-storage';
 import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
@@ -211,13 +214,14 @@ export function MobileCreateWorkspaceSheet({
     };
   }, [accountId, isConvexAuthenticated, open, platform.e2eeWorkspaces]);
 
+  const wasmUnavailable = !isElectronRenderer() && !isWebAssemblyCryptoAvailable();
   const slugReady = !!slug && !error && !isChecking && isAvailable;
   const canSubmit =
     creationAvailable &&
     !!name.trim() &&
     slugReady &&
     !creating &&
-    (!encrypted || encryptionSupported);
+    (!encrypted || (encryptionSupported && !wasmUnavailable));
 
   /* While the create mutation is in flight (and during the close
      animation right after success), suppress the slug field's error
@@ -304,15 +308,17 @@ export function MobileCreateWorkspaceSheet({
         const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
         const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
         setCreateError(
-          isE2eeCreationNotEnabled(err)
-            ? t('e2ee.create.notEnabled')
-            : isE2eeActionTimeoutError(err)
-              ? t('e2ee.create.timeout')
-              : isLocalStorageFailure(err)
-                ? t(localStorageFailureKey('create'))
-                : refusalReason
-                  ? t('e2ee.create.requestRemoved', { code: refusalReason })
-                  : t('e2ee.create.failed')
+          isWasmUnavailableError(err)
+            ? t('e2ee.failure.wasmUnavailable.body')
+            : isE2eeCreationNotEnabled(err)
+              ? t('e2ee.create.notEnabled')
+              : isE2eeActionTimeoutError(err)
+                ? t('e2ee.create.timeout')
+                : isLocalStorageFailure(err)
+                  ? t(localStorageFailureKey('create'))
+                  : refusalReason
+                    ? t('e2ee.create.requestRemoved', { code: refusalReason })
+                    : t('e2ee.create.failed')
         );
       } else {
         setCreateError(t('organization.createFailed'));

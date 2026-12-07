@@ -20,7 +20,7 @@ import { useAtomValue } from 'jotai';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { usePlatform } from '@lody/platform/react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
-import type { RemoteMachineStatus } from '@lody/shared/e2ee-remote-pairing';
+import type { RemoteMachineStatusV2 as RemoteMachineStatus } from '@lody/shared/e2ee-remote-pairing';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
@@ -60,7 +60,7 @@ type RemotePairingRuntime = Required<
   >
 >;
 /** `inspect` replies add the human-readable summary the status lacks. */
-type RemoteInspection = RemoteMachineStatus & { summary: string | null };
+type RemoteInspection = RemoteMachineStatus & { summary: string | null; macVerified?: boolean };
 
 /**
  * The desktop machine's meta for the 'This computer' card — the same index
@@ -131,7 +131,7 @@ export function PairPanel({
     setPairedId(machineId);
     setPhase('done');
     harness.select(machineId);
-    window.setTimeout(() => onPaired?.(machineId), 1150);
+    window.setTimeout(() => onPaired?.(machineId), 400);
   };
 
   const localAvailable = !!localMachine;
@@ -286,7 +286,7 @@ function LocalPair({
   // the "working" beat is only long enough to let the check draw in.
   useEffect(() => {
     if (phase !== 'working' || !machine) return;
-    const timer = window.setTimeout(() => onDone(machine.id), 1300);
+    const timer = window.setTimeout(() => onDone(machine.id), 450);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, machine?.id]);
@@ -385,11 +385,16 @@ function RemotePair({
     };
   }, [runtime, workspaceId]);
 
-  // Claimed → approve once. The harness admits on sight: the user committed
-  // by starting this flow, and the summary is still passed through so the
-  // CLI compares the same material the control page would show.
+  // Claimed → approve once, only after the out-of-band pairing command MAC verifies.
   useEffect(() => {
-    if (!offer || !status || status.status !== 'claimed' || !status.summary) return;
+    if (
+      !offer ||
+      !status ||
+      status.status !== 'claimed' ||
+      !status.summary ||
+      status.macVerified !== true
+    )
+      return;
     if (approving.current) return;
     approving.current = true;
     onStart();
@@ -407,7 +412,15 @@ function RemotePair({
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [offer?.pairingSessionId, status?.status, status?.summary, runtime, workspaceId, onStart]);
+  }, [
+    offer?.pairingSessionId,
+    status?.status,
+    status?.summary,
+    status?.macVerified,
+    runtime,
+    workspaceId,
+    onStart,
+  ]);
 
   // Poll inspect on a fixed interval until a terminal status or unmount.
   useEffect(() => {
@@ -422,12 +435,13 @@ function RemotePair({
         );
         if (cancelled || !active.current || doneRef.current) return;
         setStatus(next);
-        if (!TERMINAL.has(next.status)) timer = window.setTimeout(tick, POLL_MS);
+        if (!TERMINAL.has(next.status) && !(next.status === 'claimed' && next.macVerified !== true))
+          timer = window.setTimeout(tick, POLL_MS);
       } catch {
         if (!cancelled && !doneRef.current) timer = window.setTimeout(tick, POLL_MS);
       }
     };
-    timer = window.setTimeout(tick, POLL_MS);
+    void tick();
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
@@ -558,6 +572,8 @@ function RemotePair({
               'Another admission is in progress — finish it first.'
             ) : status?.status === 'cancelled' ? (
               'Offer cancelled.'
+            ) : status?.status === 'claimed' && status.macVerified !== true ? (
+              'Could not verify the pairing command — close and reopen to generate a new command.'
             ) : claimed ? (
               <>
                 <b {...stylex.props(s.listenStrong)}>{machineLabel ?? 'Machine'}</b>

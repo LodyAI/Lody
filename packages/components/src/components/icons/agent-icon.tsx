@@ -26,7 +26,11 @@ import lodySvg from '@/assets/lody.svg?raw';
 
 const lodyAgentSvg = lodySvg.replace('fill="#E2E8F0"', 'fill="currentColor"');
 
-const registryNameMap = new Map(REGISTRY_ACP_AGENTS.map((a) => [a.id, a.name] as const));
+let registryNameMap: Map<string, string> | undefined;
+const getRegistryNameMap = (): Map<string, string> => {
+  registryNameMap ??= new Map(REGISTRY_ACP_AGENTS.map((a) => [a.id, a.name] as const));
+  return registryNameMap;
+};
 
 export function getAgentDisplayName(
   cliType: AgentConfigCliType | null | undefined,
@@ -40,7 +44,7 @@ export function getAgentDisplayName(
   // real display name, which callers with access to the config should prefer.
   if (cliType === 'custom') return 'Custom Agent';
   if (agentType === 'antigravity-acp') return 'Antigravity ACP (Legacy)';
-  return registryNameMap.get(agentType) ?? agentType;
+  return getRegistryNameMap().get(agentType) ?? agentType;
 }
 
 type BrandIconComponent = (props: { className?: string }) => ReactNode;

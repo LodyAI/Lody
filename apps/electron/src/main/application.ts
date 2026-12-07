@@ -8,7 +8,7 @@ import {
 } from '@lody/shared/node/login-shell-env'
 import { squashProcessFailure } from '@lody/shared/node/process'
 import { Layer } from 'effect'
-import { bindUserShellEnvCacheLegacy } from './services/shell-env'
+import { bindUserShellEnvCacheLegacy, warmupUserShellEnvCacheLegacy } from './services/shell-env'
 import { handleWindowContentReady } from './window-target'
 import { installPowerStateBroadcast } from './power-state-broadcast'
 import { installLocalFileResourceProtocol } from './services/local-file-resource-protocol'
@@ -25,6 +25,7 @@ import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { registerIpcServices } from './ipc/register-services'
+import { initNativeEngineSwitch } from './native-engine-switch'
 import {
   openMainWindow,
   openOrFocusMainWindow,
@@ -109,6 +110,7 @@ type E2EGlobal = typeof globalThis & {
 }
 
 export function startApplication(executionHost?: DesktopExecutionHost): void {
+  initNativeEngineSwitch()
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,
@@ -116,6 +118,9 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     })
   let applicationRuntime = createShellRuntime()
   bindUserShellEnvCacheLegacy(applicationRuntime)
+  // Start probing the login shell immediately inside the app Scope so it
+  // overlaps app.whenReady(), window creation, and auth instead of blocking CLI launch.
+  warmupUserShellEnvCacheLegacy()
   if (typeof __LODY_DESKTOP_BUILD_JSON__ === 'string') {
     console.info('[desktop-build]', __LODY_DESKTOP_BUILD_JSON__)
   }
@@ -250,9 +255,12 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     )
     const storageGuard = createElectronStorageGuard()
     const observeStorageFailure = observeCliStorageWriteFailures(storageGuard)
+    let terminalRelay: TerminalRelay
+    let loroDataPlaneRelay: LoroDataPlaneRelay | null = null
     const cliService = new CliService({
       executionHost,
       onRuntimeState: (runtime) => {
+        loroDataPlaneRelay?.wake()
         void observeStorageFailure(runtime).catch((error) =>
           console.warn('[Storage guard] Could not observe CLI storage failure', error)
         )
@@ -266,8 +274,8 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         await authService.login.complete(token)
       })
     }
-    let terminalRelay = new TerminalRelay(getLocalTerminalSocketPath(mainPlatformKind))
-    let loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
+    terminalRelay = new TerminalRelay(getLocalTerminalSocketPath(mainPlatformKind))
+    loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
       const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
       if (!run.token || !run.dataPlaneSocketPath) throw new Error('local_ipc_credentials_missing')
       return { socketPath: run.dataPlaneSocketPath, token: run.token }
@@ -416,7 +424,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         windowsTrayService.stop()
         windowBadgeService.reset()
         terminalRelay.destroy()
-        loroDataPlaneRelay.destroy()
+        loroDataPlaneRelay?.destroy()
         appUpdaterService.stop()
         publicBrowserService.destroyAll()
         const [cliResult, shellResult] = await Promise.allSettled([
@@ -473,6 +481,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         if (!applicationRuntime.isReleased()) return false
         applicationRuntime = createShellRuntime()
         bindUserShellEnvCacheLegacy(applicationRuntime)
+        warmupUserShellEnvCacheLegacy()
         terminalRelay = new TerminalRelay(getLocalTerminalSocketPath(mainPlatformKind))
         loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
           const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
@@ -523,7 +532,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       setWindowsTrayAvailable(false)
       windowsTrayService.stop()
       terminalRelay.destroy()
-      loroDataPlaneRelay.destroy()
+      loroDataPlaneRelay?.destroy()
       cliService.killAllProcesses()
       appUpdaterService.stop()
       publicBrowserService.destroyAll()

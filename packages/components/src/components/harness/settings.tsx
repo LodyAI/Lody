@@ -7,6 +7,8 @@
  * lives in the pane's body and keeps its own navigation, so the device the
  * surface is scoped to and the page being edited are always visible.
  */
+import { useTranslation } from 'react-i18next';
+import { useHostSettings } from './host-settings';
 import { useAtomValue } from 'jotai';
 import { useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
@@ -15,6 +17,7 @@ import {
   Blocks,
   Boxes,
   KeyRound,
+  LifeBuoy,
   MonitorSmartphone,
   Plus,
   ShieldCheck,
@@ -39,6 +42,8 @@ import type { Device } from './catalog';
 import {
   Button,
   DeviceGlyph,
+  Row,
+  Switch,
   Segmented,
   SelectionIndicator,
   StatusDot,
@@ -51,7 +56,13 @@ import { useHarnessMachine } from './sorbet';
 import { harness, useHarness, type Scope } from './store';
 import { settingsStyles } from './settings.styles';
 
-export type HarnessPage = 'devices' | 'providers' | 'models' | 'plugins' | 'permissions';
+export type HarnessPage =
+  | 'devices'
+  | 'providers'
+  | 'models'
+  | 'plugins'
+  | 'permissions'
+  | 'support';
 
 export interface NavItem {
   id: HarnessPage;
@@ -59,12 +70,13 @@ export interface NavItem {
   icon: LucideIcon;
 }
 
-const NAV: NavItem[] = [
+const navigation = (supportLabel: string): NavItem[] => [
   { id: 'providers', label: 'Providers', icon: KeyRound },
   { id: 'models', label: 'Models', icon: Boxes },
   { id: 'plugins', label: 'Plugins', icon: Blocks },
   { id: 'permissions', label: 'Permissions', icon: ShieldCheck },
   { id: 'devices', label: 'Devices', icon: MonitorSmartphone },
+  { id: 'support', label: supportLabel, icon: LifeBuoy },
 ];
 
 /** Pages whose values differ per device; MCP defaults on Plugins are workspace-wide. */
@@ -90,6 +102,7 @@ export function Settings({
   /** The pairing surface, drawn where the overview would be. */
   renderEmpty?: () => ReactNode;
 }) {
+  const { t } = useTranslation();
   const { device, devices } = useActiveDevice();
   const [scopeKind, setScopeKind] = useState<'profile' | 'device'>('profile');
   const scope: Scope = scopeKind === 'device' && device ? { device: device.id } : 'profile';
@@ -103,7 +116,7 @@ export function Settings({
         <div {...stylex.props(settingsStyles.tabs)} ref={tabs.containerRef}>
           <SelectionIndicator box={tabs.box} radius={8} />
           <NavRows
-            items={NAV}
+            items={navigation(t('harness.support.tab'))}
             page={page}
             onPage={onPage}
             deviceCount={devices.length}
@@ -171,16 +184,15 @@ export function Settings({
                 <ProvidersPanel />
               </Section>
             ) : page === 'models' ? (
-              <Section
-                title="Models"
-                hint="Which model plays which role, and what happens when one is unavailable."
-              >
+              <Section title="Models">
                 <ModelsPanel scope={scope} />
               </Section>
             ) : page === 'plugins' ? (
               <Section title="Plugins" hint="MCP servers and plugins new conversations start with.">
-                <PluginsPanel />
+                <PluginsPanel scope={scope} />
               </Section>
+            ) : page === 'support' ? (
+              <SupportPanel key={device?.id} />
             ) : page === 'permissions' ? (
               <Section
                 title="Permissions"
@@ -193,6 +205,42 @@ export function Settings({
         </AnimatePresence>
       </div>
     </div>
+  );
+}
+
+function SupportPanel() {
+  const { t } = useTranslation();
+  const host = useHostSettings();
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const label = t('harness.support.feedback');
+  const available = host.supported && host.settings?.harnessFeedback !== undefined;
+  async function change(enabled: boolean) {
+    setSaving(true);
+    setFailed(false);
+    try {
+      await host.update({ harnessFeedback: { enabled } });
+    } catch {
+      setFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <Section title={t('harness.support.tab')}>
+      <div {...stylex.props(parts.rows)}>
+        <Row title={label} hint={t('harness.support.description')}>
+          <Switch
+            label={label}
+            checked={host.settings?.harnessFeedback?.enabled === true}
+            disabled={!available || saving}
+            onChange={(enabled) => void change(enabled)}
+          />
+        </Row>
+      </div>
+      {!available && <p>{t('harness.support.unavailable')}</p>}
+      {failed && <p role="alert">{t('harness.support.failed')}</p>}
+    </Section>
   );
 }
 

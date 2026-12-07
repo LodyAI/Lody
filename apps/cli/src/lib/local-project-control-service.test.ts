@@ -99,7 +99,7 @@ describe('LocalProjectControlService file browsing security', () => {
       await expect(service.listProjectDirectory(rootPath, '.git')).rejects.toThrow(
         'Project directory is not browsable.'
       );
-      expect(service.readProjectFile(rootPath, '.git/config')).toBeNull();
+      expect(await service.readProjectFileAsync(rootPath, '.git/config')).toBeNull();
 
       const rootList = await service.listProjectDirectory(rootPath, '');
       expect(rootList.entries.map((entry) => entry.name)).not.toContain('.git');
@@ -116,7 +116,7 @@ describe('LocalProjectControlService file browsing security', () => {
 
       const service = new LocalProjectControlService(createLogger());
 
-      expect(service.readProjectFile(rootPath, '.env')).toBeNull();
+      expect(await service.readProjectFileAsync(rootPath, '.env')).toBeNull();
 
       const rootList = await service.listProjectDirectory(rootPath, '');
       expect(rootList.entries.map((entry) => entry.name)).not.toContain('.env');
@@ -572,7 +572,7 @@ describe('LocalProjectControlService image reads', () => {
       await writeFile(join(rootPath, 'logo.png'), pngBytes);
 
       const service = new LocalProjectControlService(createLogger());
-      const result = service.readProjectFile(rootPath, 'logo.png');
+      const result = await service.readProjectFileAsync(rootPath, 'logo.png');
 
       expect(result).not.toBeNull();
       expect(result?.encoding).toBe('base64');
@@ -593,13 +593,13 @@ describe('LocalProjectControlService image reads', () => {
 
       // Backward compat: text reads must omit `encoding` entirely so older
       // `.strict()`-schema clients keep accepting the payload under version skew.
-      const text = service.readProjectFile(rootPath, 'notes.md');
+      const text = await service.readProjectFileAsync(rootPath, 'notes.md');
       expect(text?.encoding).toBeUndefined();
       expect(text && 'encoding' in text).toBe(false);
       expect(text?.content).toBe('# Hello\n');
 
       // SVG is XML text, so it stays text rather than base64 binary.
-      const svg = service.readProjectFile(rootPath, 'icon.svg');
+      const svg = await service.readProjectFileAsync(rootPath, 'icon.svg');
       expect(svg?.encoding).toBeUndefined();
       expect(svg?.content).toContain('<svg');
     } finally {
@@ -614,7 +614,7 @@ describe('LocalProjectControlService image reads', () => {
       await writeFile(join(rootPath, 'big.png'), big);
 
       const service = new LocalProjectControlService(createLogger());
-      const result = service.readProjectFile(rootPath, 'big.png', { maxBytes: 16 });
+      const result = await service.readProjectFileAsync(rootPath, 'big.png', { maxBytes: 16 });
 
       expect(result?.encoding).toBe('base64');
       expect(result?.truncated).toBe(true);

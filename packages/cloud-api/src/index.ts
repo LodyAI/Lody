@@ -15,6 +15,11 @@ import type {
   E2eeAutomaticPairingCommand,
 } from './e2ee-automatic-pairing';
 export type * from './e2ee-automatic-pairing';
+/**
+ * The remote native engine switch. `disabled: true` sends every cloud desktop
+ * back to the legacy path on its next start, over any local setting.
+ */
+export type NativeEngineRemoteSwitch = { disabled: boolean };
 export type SubscriptionPaymentStatus = {
   billingInterval: BillingInterval;
   effectiveAt: number | null;
@@ -50,6 +55,13 @@ import type { E2eeAccountPairingRequests, E2eeAccountPairingReplies } from './e2
 import type { E2eeMemberRequests, E2eeMemberReplies } from './e2ee-members';
 import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2ee-machine-sharing';
 export type * from './e2ee-machine-sharing';
+export type * from './cloud-machines';
+import type {
+  CloudMachinePowerState,
+  CloudMachineShape,
+  CloudMachineSummary,
+  CloudMachineWorkspaceAccess,
+} from './cloud-machines';
 export type * from './e2ee-members';
 export type * from './e2ee-join';
 export type * from './e2ee-account-pairing';
@@ -69,12 +81,22 @@ import type {
   E2eeWorkspaceMemberProfilesRequest,
   E2eeWorkspaceMemberProfiles,
 } from './e2ee-workspaces';
+export {
+  E2EE_HISTORY_LEGACY_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_BYTES,
+  E2EE_SNAPSHOT_CHUNK_MAX_BYTES,
+  E2EE_SNAPSHOT_CREDENTIAL_HEADER,
+  E2EE_SNAPSHOT_CLI_TOKEN_HEADER,
+  e2eeSnapshotManifestPath,
+  e2eeSnapshotChunkPath,
+} from './e2ee-workspaces';
 export type {
   WorkspaceAdmissionDescriptor,
   WorkspaceModeDescriptor,
   E2eeWorkspaceCreateRequest,
   E2eeWorkspaceCreateResult,
-  E2eeLedgerCheckpoint,
+  E2eeLedgerTip,
   E2eeWorkspaceLedgerHead,
   E2eeDeviceProfile,
   E2eeDeviceProfileUpdate,
@@ -140,6 +162,7 @@ export type {
 import type { ModelUsage } from 'acp-extension-core';
 import type {
   MachinePairingView,
+  ScheduleTrigger,
   WorktreeCleanupScriptConfig,
   WorktreeSetupScriptConfig,
 } from '@lody/shared';
@@ -420,6 +443,7 @@ type BillingOverview = {
   seatCount: number;
   subscriptionQuantity: number | null;
   canManageBilling: boolean;
+  billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
   pricing: Pricing;
 };
@@ -725,6 +749,9 @@ export type CloudApi = {
     >;
     revoke: Mutation<{ shareId: string; expectedRevision: number }, SessionShareView>;
   };
+  nativeEngine: {
+    getSwitch: Query<Record<string, never>, NativeEngineRemoteSwitch>;
+  };
   analytics: {
     getUsageSharing: Query<{ accountId?: string }, boolean>;
     setUsageSharing: Mutation<{ enabled: boolean; accountId?: string }, null>;
@@ -781,7 +808,12 @@ export type CloudApi = {
   };
   billing: {
     createBillingPortalSession: Action<
-      { workspaceId: string; returnUrl?: string; returnTarget?: 'web' | 'desktop' },
+      {
+        workspaceId: string;
+        returnUrl?: string;
+        returnTarget?: 'web' | 'desktop';
+        flow?: 'payment_method_update' | 'billing_details';
+      },
       { url: string }
     >;
     createCheckoutSession: Action<
@@ -1058,6 +1090,52 @@ export type CloudApi = {
       MachinePairingView
     >;
     getRequest: Query<{ requestId: string }, MachinePairingView | null>;
+  };
+  cloudMachines: {
+    getWorkspaceAccess: Query<{ workspaceId: string }, CloudMachineWorkspaceAccess>;
+    listReadyForWorkspace: Query<{ workspaceId: string }, CloudMachineSummary[]>;
+    redeemAccessSignature: Mutation<
+      { workspaceId: string; signature: string },
+      { ok: true; access: CloudMachineWorkspaceAccess }
+    >;
+    provision: Action<
+      { workspaceId: string; displayName?: string; shape?: CloudMachineShape },
+      { machine: CloudMachineSummary }
+    >;
+    ensureAwake: Action<
+      { workspaceId: string; lodyMachineId: string },
+      {
+        status: 'awake' | 'waking';
+        powerState: CloudMachinePowerState;
+        machine: CloudMachineSummary;
+      }
+    >;
+    updateSpec: Action<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        shape: CloudMachineShape;
+        restartNow?: boolean;
+      },
+      { machine: CloudMachineSummary }
+    >;
+    sleep: Action<{ workspaceId: string; lodyMachineId: string }, { machine: CloudMachineSummary }>;
+    remove: Action<{ workspaceId: string; lodyMachineId: string }, { removed: true }>;
+    upsertScheduleAlarm: Mutation<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        scheduleId: string;
+        enabled: boolean;
+        trigger: ScheduleTrigger;
+        activeFrom: number;
+      },
+      { synced: false } | { synced: true; nextWakeAt: number | null }
+    >;
+    deleteScheduleAlarm: Mutation<
+      { workspaceId: string; lodyMachineId: string; scheduleId: string },
+      { deleted: boolean }
+    >;
   };
   machines: {
     /** Account-member directory of grants only; this never grants machine execution. */

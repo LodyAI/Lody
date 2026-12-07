@@ -44,7 +44,7 @@ PR 面板和 diff 评论现统一传递 PR 所属会话 ID。共用身份 hook �
 并自动尝试一次安全修复；仅名字相同不能解除阻止。Hook 测试覆盖修复、重试、
 旧名复用和阻止写入，评论错误提示新增独立 Storybook 状态。线上部署和平台冒烟仍待验证。
 
-参见[规格草案](../../../../specs/github-command-credentials.zh.md)。
+参见[规格草案](../../../../specs/github-identity-fallback.zh.md)。
 实现和确定性的策略、生成命令及原生 Git advertisement 测试已存在；修正后对标准 URL 支持范围的对抗式复审未发现剩余阻断项。
 未部署线上服务、未修改真实用户凭据。准备 ACP adapters 和 review assets 后，CLI bundle 构建也已通过。
 

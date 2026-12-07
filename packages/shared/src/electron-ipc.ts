@@ -51,6 +51,22 @@ export type SessionControlSendInput = {
 
 export type NativeThemeSource = 'dark' | 'light' | 'system';
 
+/**
+ * The experimental native engine switch as desktop main runs it. `setting` is the
+ * stored choice (null until the user chooses) and `remoteDisabled` the cached
+ * remote switch (cloud builds; null until received). Changes apply after a
+ * restart, when `nextSource` decides.
+ */
+export type NativeEngineSwitchSource = 'remote' | 'environment' | 'setting' | 'default';
+export type NativeEngineSwitchView = {
+  enabled: boolean;
+  source: NativeEngineSwitchSource;
+  setting: boolean | null;
+  remoteDisabled: boolean | null;
+  nextSource: NativeEngineSwitchSource;
+  restartRequired: boolean;
+};
+
 export type OpenSystemNotificationSettingsResult = {
   opened: boolean;
   platform: string;

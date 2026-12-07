@@ -36,8 +36,14 @@ import { captureElectronMainException } from './posthog-error-reporting'
 import { createRendererProcessGoneHandling } from './renderer-process-gone'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
+import { installTodayEmbedReferrer } from './embed-frames'
+import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
 import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
-import { E2EE_CLIENT_LOSS_PROBE, type ElectronWindowTarget } from '@lody/shared/electron-ipc'
+import {
+  E2EE_CLIENT_LOSS_PROBE,
+  NATIVE_WORKSPACE_META_IPC_ARGUMENT,
+  type ElectronWindowTarget
+} from '@lody/shared/electron-ipc'
 import { clientLossProbeEnabled } from './services/e2ee-client-loss-gate'
 import { serializePreferredSystemLanguagesArgument } from '../system-language-argument'
 import { isDevbarRendererEnabled } from './services/devbar/service'
@@ -48,6 +54,7 @@ import {
   disposeWatchdogState,
   isInRecovery,
   loadRecoveryPage,
+  loadRendererTarget,
   persistRendererFatalError,
   requestRendererReload,
   setReloadTarget,
@@ -203,13 +210,6 @@ function resolveRecoveryTarget(): ReloadTarget {
     }
   }
   return { type: 'file', filePath: join(__dirname, '../renderer/recovery.html') }
-}
-
-function loadRendererTarget(window: BrowserWindow, target: ReloadTarget): Promise<void> {
-  if (target.type === 'url') {
-    return window.loadURL(target.url)
-  }
-  return window.loadFile(target.filePath, target.hash ? { hash: target.hash } : undefined)
 }
 
 function readCurrentRendererPath(window: BrowserWindow): string {
@@ -423,7 +423,8 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       additionalArguments: [
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
         // Preload admits the probe channels only when main registered them.
-        ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : [])
+        ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
+        ...(nativeWorkspaceMetaEnabled ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,
@@ -449,6 +450,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   const trustedTargets = [standardTarget, devbarTarget, recoveryTarget]
   installNavigationGuard(window, trustedTargets)
   registerRendererHangDocument(window, (url) => isTrustedNavigation(url, trustedTargets))
+  installTodayEmbedReferrer(window.webContents.session, desktopInstallationProfile.desktopAppId)
   installContextMenu(window)
   setReloadTarget(window, mainTarget)
   attachMainWindowDiagnostics(window, recoveryTarget)

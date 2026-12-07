@@ -1,9 +1,11 @@
+import { buildTodayLink } from '@lody/shared';
 import {
   buildAppActionLink,
   buildSessionLink,
   parseSessionLink,
   type AppActionLink,
   type SessionLink,
+  type TodayLink,
 } from '@lody/shared/session-link';
 import { atom, type createStore } from 'jotai';
 import type { WorkspacesState } from '@lody/platform';
@@ -41,16 +43,20 @@ export function isSessionLinkDestination(
 
 export const SESSION_DEEP_LINK_EVENT = 'lody:open-session-link';
 
+function dispatchDeepLink(detail: string): void {
+  window.dispatchEvent(new CustomEvent(SESSION_DEEP_LINK_EVENT, { detail }));
+}
+
 export function openSessionDeepLink(target: SessionLink): void {
-  window.dispatchEvent(
-    new CustomEvent(SESSION_DEEP_LINK_EVENT, { detail: buildSessionLink(target) })
-  );
+  dispatchDeepLink(buildSessionLink(target));
 }
 
 export function openAppActionDeepLink(target: AppActionLink): void {
-  window.dispatchEvent(
-    new CustomEvent(SESSION_DEEP_LINK_EVENT, { detail: buildAppActionLink(target) })
-  );
+  dispatchDeepLink(buildAppActionLink(target));
+}
+
+export function openTodayDeepLink(target: TodayLink): void {
+  dispatchDeepLink(buildTodayLink(target.workspaceId, target.userId, target.date, target.focus));
 }
 
 /** Paste only within the known source workspace; never reinterpret a foreign ID. */

@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MachineId } from '@lody/shared';
 import { getInstallationProfile, getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
+  assertInsideTestDirectory,
+  useDefaultTestInstallation,
+  useTestDataDirectory,
+} from '../../tests/temporary-installation';
+import {
   createMachineIdentityStore,
   deriveDeterministicMachineId,
   getOrCreateMachineId,
@@ -26,8 +31,8 @@ function makeTempDir(prefix: string): string {
 }
 
 function useIsolatedDataDir(): string {
-  const dataDir = makeTempDir('lody-machine-id-');
-  vi.stubEnv('LODY_DATA_DIR', dataDir);
+  const dataDir = useTestDataDirectory(makeTempDir('lody-machine-id-'));
+  fs.mkdirSync(dataDir);
   return dataDir;
 }
 
@@ -39,14 +44,8 @@ function useTemporaryHome(): {
   anchorPath: string;
 } {
   const homeDir = makeTempDir('lody-home-');
-  const stateDir = path.join(homeDir, 'state');
-  vi.stubEnv('LODY_DATA_DIR', '');
-  vi.stubEnv('HOME', homeDir);
-  vi.stubEnv('USERPROFILE', homeDir);
-  vi.stubEnv('XDG_STATE_HOME', stateDir);
-  vi.stubEnv('LOCALAPPDATA', stateDir);
+  const { dataDir, stateDir } = useDefaultTestInstallation(homeDir);
   const { namespace } = getInstallationProfile();
-  const dataDir = getLodyDataDir();
   const anchorPath = path.join(stateDir, namespace, 'machine-identity.json');
   return { homeDir, dataDir, stateDir, namespace, anchorPath };
 }
@@ -74,6 +73,22 @@ afterEach(() => {
 });
 
 describe('machine identity pure helpers', () => {
+  it('refuses to use a default installation outside the temporary fixture', () => {
+    const fixture = makeTempDir('lody-machine-id-fixture-');
+    const otherHome = makeTempDir('lody-machine-id-other-home-');
+    vi.stubEnv('LODY_DATA_DIR', undefined);
+    vi.spyOn(os, 'homedir').mockReturnValue(otherHome);
+
+    expect(() => assertInsideTestDirectory(fixture, getLodyDataDir())).toThrow(
+      /outside its temporary directory/
+    );
+    const redirected = path.join(fixture, 'redirected');
+    fs.symlinkSync(otherHome, redirected, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => assertInsideTestDirectory(fixture, path.join(redirected, 'data'))).toThrow(
+      /traverses a symlink/
+    );
+  });
+
   it('parses macOS IOPlatformUUID and Windows MachineGuid while rejecting all-zero values', () => {
     expect(
       parseMacOsPlatformUuid('  | "IOPlatformUUID" = "B1E5F584-0936-508C-BBF3-C919C20BD0C8"\n')
@@ -338,5 +353,29 @@ describe('machine identity persistence and recovery', () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
     expect(getSystemMachineId()).toBe(deterministicFirst);
+  });
+
+  it('uses validated LODY_MACHINE_ID deterministically and keeps machine-id aligned without hardware probes', () => {
+    const dataDir = useIsolatedDataDir();
+    const machineIdPath = path.join(dataDir, 'machine-id');
+    writeCredentials(dataDir, 'cached-machine-id');
+    fs.writeFileSync(machineIdPath, 'stale-machine-id');
+
+    const probeHardware = vi.fn((): HardwareProbeResult => ({ kind: 'unavailable' }));
+    const store = createMachineIdentityStore({
+      platform: 'linux',
+      probeHardware,
+    });
+
+    vi.stubEnv('LODY_MACHINE_ID', '  tonbo-cloud-01  ');
+    expect(readExistingMachineId(dataDir)).toBe('tonbo-cloud-01');
+    expect(store.getSystemMachineId()).toBe('tonbo-cloud-01');
+    expect(store.getOrCreateMachineId()).toBe('tonbo-cloud-01');
+    expect(fs.readFileSync(machineIdPath, 'utf8')).toBe('tonbo-cloud-01');
+    expect(probeHardware).not.toHaveBeenCalled();
+
+    vi.stubEnv('LODY_MACHINE_ID', 'invalid machine id!');
+    expect(() => store.getSystemMachineId()).toThrow(/Invalid machine ID/);
+    expect(() => store.getOrCreateMachineId()).toThrow(/Invalid machine ID/);
   });
 });

@@ -124,7 +124,9 @@ this page is the full text of the rules summarised there.
   click landing between those writes must wait for the doc (bounded by the doc reaching `synced`)
   instead of consuming the request and leaving an empty panel.
   `SessionPreviewPreload` consumes the visible conversation's existing preview document.
-  An available candidate plus active endpoint triggers one non-renewing status request;
+  An available candidate plus active endpoint verifies liveness directly via the
+  proxy's `/__lody_preview_health` endpoint (without renewal), falling back to a
+  non-renewing status RPC only for older daemons without the health endpoint;
   only a matching live endpoint may load the candidate's exact path/query. Remote-preview
   capability and atomic iframe moves are required; local Electron routes are skipped.
   `managed-preview-frame-cache.ts` owns one speculative frame outside its opened-page LRU,
@@ -133,14 +135,17 @@ this page is the full text of the rules summarised there.
   Subsequent preparation cleanup cannot destroy the claimed page. Target/endpoint changes,
   unmount, and backgrounding dispose unclaimed work. Expiry does not retry, and no poller
   or control keepalive is added. Application scripts and traffic do run before the click;
-  their ordinary authenticated requests can extend tunnel idle time within this bounded
+  their ordinary requests can extend tunnel idle time within this bounded
   preparation lifetime. Unsupported engines retain on-demand loading. Browser still
-  performs its normal live status check when opened. Candidate navigation waits for
+  verifies live status when opened. Candidate navigation waits for
   that initial observation, avoiding a redundant create and empty viewer state that
   would otherwise discard a prepared frame before it could be adopted.
-  Remote connections are queried through Machine RPC rather than restored from persisted `active`
-  flags. A visible remote Browser renews only its current endpoint every minute; hidden panels,
-  background documents, local viewers, and observational queries do not renew remote access.
+  When a live Quick Tunnel URL is present in cache or the session doc, Browser verifies
+  liveness and performs foreground 1-minute keepalives directly against
+  `/__lody_preview_health(?renew=1)` over HTTPS without hitting Machine RPC; older daemons
+  or missing URLs fall back to Machine RPC (skipped while `machineOnline === 'offline'`).
+  Hidden panels, background documents, local viewers, and observational queries do not
+  renew remote access.
   Creation/revoke fences stale status responses. Navigation progress keeps existing
   content mounted, and a failed status RPC retains the current viewer URL; only
   an authoritative endpoint state invalidates it. The toolbar and expiry placeholder share

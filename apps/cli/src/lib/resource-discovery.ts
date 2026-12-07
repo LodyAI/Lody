@@ -8,6 +8,9 @@ import {
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   parseRateLimitEntryKey,
+  OFFICIAL_MCP_TEMPLATES,
+  groupWorkspaceMcpServersByOfficialTemplate,
+  describeMcpServer,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
   type AgentRole,
@@ -111,12 +114,33 @@ export function summarizeDiscoveryMcp(
   return {
     id: server.id,
     name: server.name,
-    description: server.description,
+    description: describeMcpServer(server, 'en'),
     transport: server.transport,
     configured: Boolean(server.connection),
     enabledByDefault: server.enabledByDefault === true,
     ...(selected !== undefined ? { selectedForCurrentTurn: selected.includes(server.id) } : {}),
   };
+}
+
+/**
+ * Official templates as an Agent sees them: what each service is, how it signs
+ * in and which workspace entries were made from it. No endpoint, command or
+ * credential field is included, matching the workspace projection.
+ */
+export function summarizeOfficialMcpTemplates(
+  servers: readonly WorkspaceMcpServerMeta[]
+): DiscoveryRow[] {
+  const added = groupWorkspaceMcpServersByOfficialTemplate(servers);
+  return OFFICIAL_MCP_TEMPLATES.map((template) => ({
+    id: `official:${template.id}`,
+    name: template.name,
+    publisher: template.publisher,
+    description: template.description.en,
+    category: template.category,
+    transport: template.connection.transport,
+    authentication: template.authentication,
+    workspaceMcpServerIds: (added.get(template.id) ?? []).map((server) => server.id),
+  }));
 }
 
 export class ResourceDiscovery {
@@ -162,16 +186,28 @@ export class ResourceDiscovery {
     throw new Error(`Machine not found or not readable.${hints}`);
   }
 
-  private catalogSyncing(resource: DiscoveryResource): boolean {
+  /**
+   * Local-first catalog readiness:
+   * - `lookup`: whether a missing id may still arrive once cold catalogs finish first sync.
+   * - `list`: never let one cold remote machine poison an already-populated Role/config list
+   *   (per-row `availability` reports individual machine readiness).
+   */
+  private isCatalogSyncing(
+    resource: DiscoveryResource,
+    options: { mode: 'lookup' | 'list'; itemCount?: number; machineId?: string }
+  ): boolean {
     const state = this.source.catalogReadiness?.();
     if (!state) return false;
     if (resource === 'mcp') return !state.workspace;
     if (!state.metadata) return true;
     if (resource === 'machine') return false;
-    return (
-      (resource === 'agent_role' && !state.workspace) ||
-      [...state.machines.values()].some((ready) => !ready)
-    );
+    if (resource === 'agent_role') {
+      if (!state.workspace) return true;
+      if (options.mode === 'list') return false;
+    }
+    if (options.machineId) return state.machines.get(options.machineId as MachineId) === false;
+    const anyMachineCold = [...state.machines.values()].some((ready) => !ready);
+    return options.mode === 'list' ? options.itemCount === 0 && anyMachineCold : anyMachineCold;
   }
 
   private async rows(
@@ -180,10 +216,12 @@ export class ResourceDiscovery {
     id?: string
   ): Promise<DiscoveryRow[]> {
     const source = this.source;
-    if (resource === 'mcp')
-      return (await source.mcpServers()).map((server) =>
-        summarizeDiscoveryMcp(server, source.selectedMcpServerIds)
-      );
+    if (resource === 'mcp') {
+      const servers = await source.mcpServers();
+      return query.source === 'official'
+        ? summarizeOfficialMcpTemplates(servers)
+        : servers.map((server) => summarizeDiscoveryMcp(server, source.selectedMcpServerIds));
+    }
     if (resource === 'project' && query.kind === 'github') {
       return (await source.repositories()).map((repo) => ({
         id: repo.fullName,
@@ -391,8 +429,12 @@ export class ResourceDiscovery {
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
-      ...(this.catalogSyncing(resource) && !(resource === 'project' && query.kind === 'github')
-        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
+      ...(this.isCatalogSyncing(resource, {
+        mode: 'list',
+        itemCount: page.items.length,
+        machineId: effectiveQuery.machineId,
+      }) && !(resource === 'project' && query.kind === 'github')
+        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', listComplete: false } }
         : {}),
       ...page,
     };
@@ -444,7 +486,8 @@ export class ResourceDiscovery {
     let resolvedId = id;
     let preferredMachineId: string | undefined;
     const failNotFound = (cands: Array<{ id: string; name: string }>): never => {
-      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
+      if (this.isCatalogSyncing(resource, { mode: 'lookup', machineId: resolvedMachineId }))
+        throw new CatalogSyncingError();
       throw new Error(
         `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${formatDidYouMeanSuffix(id, cands)}`
       );
@@ -502,9 +545,6 @@ export class ResourceDiscovery {
       ok: true as const,
       workspaceId: this.source.workspaceId,
       item: row!,
-      ...(this.catalogSyncing(resource)
-        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
-        : {}),
       ...(rows.length > 1 ? { targets: rows } : {}),
     };
   }

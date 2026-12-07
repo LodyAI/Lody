@@ -11,9 +11,13 @@ import { ownEpochStagedGroup, type EpochStagedGroup } from '../../src/internal/k
 import { makeSqliteEpochRotation } from './harness';
 import { makeSqliteProtectedEpochKeys } from './harness';
 import { synthetic } from './protection-fixture';
+import { testDevice } from '../ledger-devices';
 const Config = Schema.Struct({
   genesis: Schema.String,
   publisher: Schema.String,
+  /** testDevice(seed, { encryptionSeed }) of the publisher, for its ledger identity only. */
+  publisherSeed: Schema.Number,
+  publisherEncryptionSeed: Schema.Number,
   files: Schema.Struct({
     candidate: Schema.String,
     keys: Schema.String,
@@ -47,6 +51,14 @@ const load = () => {
   return { records, checkpoint, view: ok(verifyLedger({ anchor, records, checkpoint })) };
 };
 let signed = 0;
+const ledgerIdentity = testDevice(config.publisherSeed, {
+  encryptionSeed: config.publisherEncryptionSeed,
+}).ledgerSigner;
+const refuse = () =>
+  Effect.suspend(() => {
+    signed++;
+    return Effect.fail(new ContentError({ code: 'sign-failed' }));
+  });
 await Effect.runPromise(
   Effect.scoped(
     Effect.gen(function* () {
@@ -91,13 +103,12 @@ await Effect.runPromise(
         path: config.files.candidate,
         mode: 'open',
         genesis: anchor,
-        signer: {
-          publicKey: publisher,
-          sign: () =>
-            Effect.suspend(() => {
-              signed++;
-              return Effect.fail(new ContentError({ code: 'sign-failed' }));
-            }),
+        signer: { publicKey: publisher },
+        ledgerSigner: {
+          deviceId: ledgerIdentity.deviceId,
+          keyBundle: ledgerIdentity.keyBundle,
+          signControl: refuse,
+          signDevice: refuse,
         },
         ledger,
         installed,
@@ -134,6 +145,18 @@ await Effect.runPromise(
         )
           throw Error('removed member retained current eligibility');
       }
+      const revokedCloud =
+        parsed.body.type === 'ordinary' &&
+        parsed.body.operation.type === 'revokeCloudMachineAndPublishEpoch'
+          ? parsed.body.operation.target
+          : null;
+      if (
+        revokedCloud &&
+        load()
+          .view.inspectState()
+          .cloudMachines.has(Buffer.from(revokedCloud.toBytes()).toString('hex') as never)
+      )
+        throw Error('revoked cloud machine remained active');
       const db = new Database(config.files.candidate);
       let consumed: unknown;
       try {
@@ -153,6 +176,9 @@ await Effect.runPromise(
           signed,
           consumed,
           removedMembershipId: removed ? Buffer.from(removed.toBytes()).toString('hex') : null,
+          revokedCloudDeviceId: revokedCloud
+            ? Buffer.from(revokedCloud.toBytes()).toString('hex')
+            : null,
         })
       );
     })

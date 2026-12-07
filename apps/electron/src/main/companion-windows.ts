@@ -2,6 +2,9 @@ import {
   BrowserWindow,
   nativeTheme,
   type BrowserWindowConstructorOptions,
+  type Event as ElectronEvent,
+  type HandlerDetails,
+  type WebFrameMain,
   type WindowOpenHandlerResponse
 } from 'electron'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
@@ -77,6 +80,13 @@ export function createCompanionWindowResponse(params: {
   outlivesOpener: boolean
   revealDeadlineMs: number
   overrideBrowserWindowOptions: BrowserWindowConstructorOptions
+  allowFrameNavigation?: (event: {
+    url: string
+    isMainFrame: boolean
+    frame: WebFrameMain | null
+    initiator?: WebFrameMain | null
+  }) => boolean
+  onWindowOpen?: (details: HandlerDetails) => void
   onCreated: (handle: CompanionWindowHandle) => void
   onRevealTimeout: (handle: CompanionWindowHandle) => void
   onOwnerLoss: (handle: CompanionWindowHandle) => void
@@ -117,11 +127,16 @@ export function createCompanionWindowResponse(params: {
       markCompanionWindow(window, owner)
       installContextMenu(window)
 
-      const blockNavigation = (event: { preventDefault(): void }) => event.preventDefault()
+      const blockNavigation = (event: ElectronEvent) => event.preventDefault()
       window.webContents.on('will-navigate', blockNavigation)
-      window.webContents.on('will-frame-navigate', blockNavigation)
+      window.webContents.on('will-frame-navigate', (event) => {
+        if (!params.allowFrameNavigation?.(event)) event.preventDefault()
+      })
       window.webContents.on('will-redirect', blockNavigation)
-      window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      window.webContents.setWindowOpenHandler((details) => {
+        params.onWindowOpen?.(details)
+        return { action: 'deny' }
+      })
 
       const ownerContents = owner.webContents
       const sendFullscreen = () => {

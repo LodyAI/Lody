@@ -191,4 +191,60 @@ describe('live create progress in the stream', () => {
       expect(itemTypes(items, 'assistant-1')).toEqual(['text', 'system_notice']);
     });
   });
+
+  it('retains operation_progress items for all four operation kinds and drops unknown kinds', () => {
+    const progressTurn = (id: string, operationKind: string): SessionHistory =>
+      ({
+        id,
+        role: 'system',
+        timestamp: '2026-06-18T00:00:00.000Z',
+        fileDiff: [],
+        items: [
+          {
+            type: 'operation_progress',
+            operationId: id,
+            operationKind,
+            items: [
+              {
+                target: { sessionId: 'target-1' as SessionId, userTurnId: 'turn-1' },
+                status: 'running',
+              },
+            ],
+          },
+        ],
+      }) as unknown as SessionHistory;
+
+    const { items } = buildChatStreamItems(
+      [
+        progressTurn('p-create', 'session_create'),
+        progressTurn('p-create-many', 'session_create_many'),
+        progressTurn('p-chat', 'session_chat'),
+        progressTurn('p-chat-many', 'session_chat_many'),
+        progressTurn('p-unknown', 'session_unknown'),
+      ],
+      sessionId
+    );
+
+    const progressKindsById = Object.fromEntries(
+      items.flatMap((item) =>
+        item.type === 'message'
+          ? [
+              [
+                item.message.id,
+                item.message.items.map((entryItem) =>
+                  entryItem.type === 'operation_progress' ? entryItem.operationKind : entryItem.type
+                ),
+              ],
+            ]
+          : []
+      )
+    );
+    expect(progressKindsById).toEqual({
+      'p-create': ['session_create'],
+      'p-create-many': ['session_create_many'],
+      'p-chat': ['session_chat'],
+      'p-chat-many': ['session_chat_many'],
+      'p-unknown': [],
+    });
+  });
 });

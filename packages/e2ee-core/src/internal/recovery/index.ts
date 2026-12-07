@@ -1,5 +1,11 @@
 export {
   RecoveryVaultError,
+  ownCiphertext as ownVaultCiphertext,
+  ciphertextDigest as vaultCiphertextDigest,
+  sameCiphertext as sameVaultCiphertext,
+  type VaultCiphertext,
+} from './ciphertext';
+export {
   MIN_RECOVERY_PASSWORD_LENGTH,
   MAX_RECOVERY_PASSWORD_BYTES,
   DEFAULT_PASSWORD_KDF,
@@ -17,7 +23,6 @@ export {
   type PasswordKdfParams,
   type VerifiedPasskeyPrf,
   type VerifiedPasskeyRegistration,
-  type VaultCiphertext,
 } from './crypto';
 export {
   MAX_VAULT_PASSWORD_GENERATIONS,
@@ -51,8 +56,3 @@ export {
   type RecoverySubmitResult,
   type RecoveryEnvelope,
 } from './workspace';
-export {
-  ownCiphertext as ownVaultCiphertext,
-  ciphertextDigest as vaultCiphertextDigest,
-  sameCiphertext as sameVaultCiphertext,
-} from './crypto';

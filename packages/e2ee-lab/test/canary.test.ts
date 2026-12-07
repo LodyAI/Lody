@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
@@ -18,7 +18,7 @@ const markers = (): CanaryMarkers =>
     canaryFields.map((field) => [field, `CANARY-${field}-${randomBytes(24).toString('hex')}`])
   ) as CanaryMarkers;
 
-it('scans actual protected Loro/Flock peer traffic and SQLite Streams entries containing all five synthetic inputs', async () => {
+it('scans protected Loro/Flock traffic, SQLite entries and a file-backed snapshot containing synthetic inputs', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'e2ee-canary-'));
   const canaries = markers(),
     requests: CanarySource[] = [];
@@ -37,8 +37,13 @@ it('scans actual protected Loro/Flock peer traffic and SQLite Streams entries co
               });
             return fetch(request);
           };
+          const ownerInput = fixture.input('owner', 'create');
           const owner = yield* openLabWorkspaceSession({
-            ...fixture.input('owner', 'create'),
+            ...ownerInput,
+            documents: ownerInput.documents.map((doc) => ({
+              ...doc,
+              snapshotUpload: doc.id === 'loro',
+            })),
             fetch: capture,
           });
           const peer = yield* openLabWorkspaceSession({
@@ -64,12 +69,30 @@ it('scans actual protected Loro/Flock peer traffic and SQLite Streams entries co
           yield* peer.pull('flock');
           expect(yield* peer.text('loro')).toBe(message);
           expect(yield* peer.text('flock')).toBe(configuration);
+          const text = Buffer.concat(
+            Array.from({ length: 4096 }, (_, index) =>
+              createHash('sha256').update(String(index)).digest()
+            )
+          ).toString('base64');
+          yield* owner.append('loro', text);
+          yield* owner.uploadSnapshot('loro');
+          yield* owner.append('loro', 'after snapshot');
           const storage = yield* observeLabBackendBytes({
-            path: join(fixture.directory, 'riverrun.sqlite'),
+            path: fixture.server.dbPath,
+            dataDir: fixture.server.dataDir,
             genesis: fixture.genesis,
           });
           expect(storage.metadata.models.loro.entries).toBeGreaterThan(0);
           expect(storage.metadata.models.flock.entries).toBeGreaterThan(0);
+          const snapshot = storage.rows.find(
+            (row) => row.model === 'loro' && row.kind === 'snapshot'
+          );
+          const snapshotDir = join(fixture.server.dataDir, 'snapshots');
+          const files = readdirSync(snapshotDir);
+          expect(files).toHaveLength(1);
+          expect(snapshot?.body).toEqual(
+            new Uint8Array(readFileSync(join(snapshotDir, files[0]!)))
+          );
           const report = scanE2eeCanaries(canaries, [
             ...requests,
             ...storage.rows.map((row) => ({

@@ -61,7 +61,11 @@ const isOperationItem = (value: unknown): boolean => {
     return value.target !== undefined && typeof value.inputDurable === 'boolean';
   }
   if (value.status === 'succeeded') {
-    return value.target !== undefined && typeof value.assistantTurnId === 'string';
+    if (value.target === undefined) return false;
+    if (value.standalone === true) {
+      return value.assistantTurnId === undefined && value.output === undefined;
+    }
+    return value.standalone === undefined && typeof value.assistantTurnId === 'string';
   }
   if (value.status === 'failed') return isLodyError(value.error);
   return value.status === 'cancelled';
@@ -151,7 +155,9 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
       return (
         typeof value.operationId === 'string' &&
         (value.operationKind === 'session_create' ||
-          value.operationKind === 'session_create_many') &&
+          value.operationKind === 'session_create_many' ||
+          value.operationKind === 'session_chat' ||
+          value.operationKind === 'session_chat_many') &&
         Array.isArray(value.items) &&
         value.items.every(
           (item) =>

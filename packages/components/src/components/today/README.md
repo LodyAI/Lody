@@ -19,7 +19,8 @@ Daily outline notes ([Spec](../../../../../specs/today-outline.md)).
 | `today-dnd.ts`                                                | Drop projection for node and sidebar drags                                                                                                                                                                    |
 | `today-convert-dialog.tsx`, `today-convert-dialog-header.tsx` | Convert to task: desktop dialog under a breadcrumb header, or on a phone a near-full-height Vaul sheet holding the mobile new-chat page, whose prompt takes over the open keyboard before Today's row lets go |
 | `today-mobile-chrome.tsx`                                     | Mobile Today header (editing Undo/Redo/Done), keyboard accessory bar, batch bar, calendar/more/node/mention/ancestor sheets                                                                                   |
-| `editor/`                                                     | Single Lexical editor, rich LoroText binding, outline and mention keys, mention decorators, block selection, caret geometry                                                                                   |
+| `today-links.ts`, `today-links-view.tsx`                      | Links recognized in node text at render time (never stored), and the YouTube / X embed under a node that is only such an address |
+| `editor/`                                                     | Single Lexical editor, rich LoroText binding, outline and mention keys, mention decorators, block selection, caret geometry, link highlights                                                                                   |
 
 Data model and undo: `packages/shared/src/today-outline.ts` (a mention is one marked U+FFFC;
 [decision](../../../../../.agents/notes/implemented/architecture/2026-11-20-today-inline-mentions.md)); identity and links:

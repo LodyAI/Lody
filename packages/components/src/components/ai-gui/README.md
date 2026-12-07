@@ -50,7 +50,7 @@ the reasoning behind those rules.
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
   Conversation paragraphs use start alignment during and after streaming; see
-  [conversation Markdown alignment](../../../../../specs/conversation-markdown-alignment.md).
+  [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
@@ -106,10 +106,14 @@ the reasoning behind those rules.
   Ended, Duration, and Last update for a running turn) and the live status
   line's "no output for N m" suffix. Durations reuse the "Worked for" resolvers.
   "Running" means presence reports the session active (`liveTurnActivity`),
-  never an unfinished history entry. The age reads `ConversationView.lastUpdateAt`,
-  an in-memory stamp of backend history notifications. It counts only inside the
-  live window from `hooks/use-history-live-window.ts`, which the session page
-  opens each time room sync becomes live. Otherwise the row states a reason:
+  never an unfinished history entry. The age combines `ConversationView.lastUpdateAt`
+  (in-memory stamp of backend history notifications, counting inside the live
+  window from `hooks/use-history-live-window.ts`, which preserves `since` across
+  remounts while sync stays live) with `LodySessionPresenceState.o`
+  (whole seconds since the daemon's last visible output, relative to `updatedAt`,
+  recorded in memory and piggybacked on existing presence heartbeats/transitions
+  so switching windows, reconnecting, or opening cold still shows the real
+  last-update time). Otherwise the row states a reason:
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
@@ -117,7 +121,11 @@ the reasoning behind those rules.
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
   this derived value into parent state through an effect. The query retains the
-  empty-entry and duplicate-id rules and does not hydrate message bodies.
+  empty-entry and duplicate-id rules and does not hydrate message bodies. Post-switch
+  fork blocking (`lastAgentSwitchedTurnIndex`) inspects both hydrated `message`
+  rows and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`,
+  and `InlineNoticeDividerRow` renders both `agent_switched` and
+  `resume_from_external_chat_history` inline dividers.
   [Decision](../../../../../.agents/notes/implemented/simplification/2026-10-13-completed-assistant-derived-state.md).
 - The scroll engine also bounds synchronous unsettled commits across transaction
   restarts. Budget exhaustion records `update-loop`, then reaches the existing
@@ -218,7 +226,7 @@ is streaming or waiting for permission. `AssistantTurnAlignment.stories.tsx`
 provides the same two states as Storybook interaction stories; its play function
 uses a synthetic upward wheel because a real scrollbar gesture is not reliable in
 the Storybook canvas.
-The [compact duration Spec](../../../../../specs/compact-duration-spacing.md)
+The [compact duration note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-compact-duration-spacing.md)
 defines locale-specific spacing for these labels.
 Turn timing is covered by `tests/assistant-turn-timing.test.ts` (rows, liveness
 states, thresholds, local-time formatting) and by `tests/agent-activity-row.test.tsx`
@@ -406,28 +414,34 @@ already complete task data. Export/copy/replay use authoritative full readers.
 
 ## Creation progress
 
-`created-session-operation-card.tsx` owns each navigable child card and its title
-subscription; `view.tsx` renders progress and completion rows. The stable
-`operation_progress` row appears after target materialization and changes in place,
-so a long-running child is reachable before its Operation completes. Status comes
-from the creating Operation's target Turn, not later Session activity. Completion
-rows linked by `progressMessageId` show a summary without creating a second set of
-cards. Older histories without progress rows retain successful-target cards.
+`created-session-operation-card.tsx` owns each navigable target card and its title
+subscription; `view.tsx` renders progress and completion rows. Both `session_create*`
+and `session_chat*` Operations maintain a stable `operation_progress` row after target
+materialization and update it in place, so a long-running target is reachable before
+its Operation completes. Status comes from the originating Operation's target Turn, not
+later Session activity. Creation completion rows linked by `progressMessageId` show a
+summary without creating a second set of cards; `session_chat*` completions never link
+`progressMessageId` and retain `OperationReplyCard` (with reply preview and full-reply
+dialog). Older histories without progress rows retain successful-target cards.
 
 `created-session-list.tsx` uses the Subagent Task panel surface and ruled rows,
-with leading status marks and no repeated “Session created” labels. The header
-reports the total and expands/collapses lists longer than five rows; the default
-viewport holds five compact rows with internal scrolling. Expanded lists retain
-the Subagent Task panel’s 22rem height cap and internal scrollbar. Controls use `@lody/ui`.
-`buildChatVirtualRows` combines consecutive pure creation records (including
-separate MCP calls) under the first record's key; a different message or an
-unhydrated turn ends the group. The row retains its final turn index so visible
+with leading status marks and no repeated “Session created” labels. Create panels use
+`GitBranchPlus` with child-session counts (`data-created-session-list`); chat panels use
+`MessageSquare` with sent-message counts (`data-sent-message-list`) and announce the
+initial `created` status as “Sent”. The header reports the total and expands/collapses
+lists longer than five rows; the default viewport holds five compact rows with internal
+scrolling. Expanded lists retain the Subagent Task panel’s 22rem height cap and internal
+scrollbar. Controls use `@lody/ui`.
+`buildChatVirtualRows` combines consecutive pure progress records of the same kind
+(`create` vs `chat`, including separate MCP calls) under the first record's key without
+ever merging create and chat rows together; a different message or an unhydrated turn
+ends the group. The row retains its final turn index so visible
 range reporting keeps every grouped turn hydrated. Failure summaries
 remain outside the bounded card list, and card navigation/title/status remain live.
 Message-selection mode keeps original rows so each selected id matches one record.
 Completion summaries aggregate the original item results: all-failed batches show
 failure, all-cancelled batches show cancellation, and mixed outcomes show counts.
-Progress deduplication hides duplicate cards without removing successes from those
+Progress deduplication hides duplicate creation cards without removing successes from those
 counts. A result envelope alone does not imply successful work.
 See the [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-created-session-list.md).
 

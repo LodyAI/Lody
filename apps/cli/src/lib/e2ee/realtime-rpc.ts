@@ -1,4 +1,4 @@
-import { Clock, Effect } from 'effect';
+import { Clock, Effect, Result } from 'effect';
 import type { E2eeDispatchInput, E2eeDispatchAck } from '@lody/shared/e2ee-rpc';
 import {
   makeEncryptedStreamsEnvelopeDelivery,
@@ -7,7 +7,7 @@ import {
 import type { makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee-native';
 import type { LoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import type { AuthorizeEncryptedExecution } from './agent-execution';
-import { RealtimeJournal, type RealtimeStartPermit } from './realtime-journal';
+import { RealtimeJournal } from './realtime-journal';
 
 const attempt = <A>(body: () => A) => Effect.try({ try: body, catch: (cause) => cause });
 /** Where a receiver writes response frames for one request. Streams appends to the
@@ -30,7 +30,6 @@ export function makeEncryptedRpcReceiver(options: {
   client?: LoroStreamsJsonStreamClient;
   trace?: (event: E2eeRpcTiming) => void;
 }) {
-  const pendingResponses = new Map<string, { permit: RealtimeStartPermit; frame: Uint8Array }>();
   const deliver = options.client ? makeEncryptedStreamsEnvelopeDelivery(options.client) : null;
   return Effect.fnUntraced(function* (
     envelope: { id: string; frame: string },
@@ -67,37 +66,38 @@ export function makeEncryptedRpcReceiver(options: {
       frame: opened.frame,
     };
     yield* attempt(() => journal.receive(request));
-    const prior = yield* attempt(() => journal.readResponse(request, 0));
-    let response = prior;
+    let response = yield* attempt(() => journal.readResponse(request, 0));
     if (!response) {
-      const pending = pendingResponses.get(opened.requestId);
-      if (pending) {
+      const pendingAckJson = yield* attempt(() => journal.readPendingAck?.(request) ?? null);
+      if (pendingAckJson !== null) {
+        if (!options.isOpen() || authorization.isCurrent?.() === false) return;
+        const ack = JSON.parse(pendingAckJson) as E2eeDispatchAck;
+        const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
+        if (Result.isFailure(sealed)) return;
         response = yield* attempt(() =>
-          journal.retainResponse(pending.permit, { index: 0, frame: pending.frame })
+          journal.retainResponseForPendingAck(request, sealed.success)
         );
-        pendingResponses.delete(opened.requestId);
       }
     }
     if (!response) {
-      if (pendingResponses.size >= 32) return;
       yield* options.native.retainIncoming(options.machineId, opened);
+      if (!options.isOpen() || authorization.isCurrent?.() === false) return;
       const claim = yield* attempt(() => journal.claim(request));
-      if (claim.state !== 'claimed' || !options.isOpen()) return;
+      if (claim.state !== 'claimed') return;
       yield* mark('journal', opened.args.userTurnId);
       const ack = yield* Effect.tryPromise({
         try: () => options.offer(opened.args),
         catch: (cause) => cause,
       });
-      response = yield* options.native.sealAck(options.machineId, opened, ack);
-      const originalResponse = response;
-      pendingResponses.set(opened.requestId, { permit: claim.permit, frame: originalResponse });
-      yield* attempt(() =>
-        journal.retainResponse(claim.permit, { index: 0, frame: originalResponse })
-      );
-      pendingResponses.delete(opened.requestId);
+      yield* attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)));
+      const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
+      if (Result.isFailure(sealed)) return;
       // ACK remains progress. Never finish the distinct agent-start execution claim here.
+      response = yield* attempt(() =>
+        journal.retainResponse(claim.permit, { index: 0, frame: sealed.success })
+      );
     }
-    if (!options.isOpen()) return;
+    if (!options.isOpen() || authorization.isCurrent?.() === false) return;
     const saved = response;
     if (sink) {
       yield* Effect.tryPromise({

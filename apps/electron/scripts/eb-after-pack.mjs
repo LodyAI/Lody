@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 
 import {
   stagedRoostBindingPath,
@@ -144,6 +146,19 @@ export default async function afterPack(context) {
   const packedRoostBinding = packedFromStaged(stagedRoostBindingPath(nativeTarget))
   if (!fs.existsSync(packedRoostBinding)) {
     throw new Error(`[roost] packaged binding missing: ${packedRoostBinding}`)
+  }
+  const packedSorbetDir = path.join(packedNodeModulesDir, '@sorbetai', 'acp')
+  assertPackagedSorbetRuntime(packedSorbetDir, nativeTarget)
+  const packedCliAssetsDir = path.join(packedCliDir, 'assets')
+  if (fs.existsSync(packedCliAssetsDir)) {
+    const duplicateLoroAssets = fs
+      .readdirSync(packedCliAssetsDir)
+      .filter((name) => name.startsWith('loro-crdt-') && name.endsWith('.wasm'))
+    if (duplicateLoroAssets.length > 0) {
+      throw new Error(
+        `[embedded-cli] duplicate bundled Loro WASM in assets (use node_modules/loro-crdt/nodejs): ${duplicateLoroAssets.join(', ')}`
+      )
+    }
   }
   // This is the main process's installed package, separate from CLI staging.
   // Keep a cross-host structural gate even when the runtime probe cannot run.
@@ -369,7 +384,251 @@ export default async function afterPack(context) {
   }
   console.log('[main-native-storage-smoke] E2EE SQLite and encrypted custody wrote and reopened')
 
+  const sorbetManifest = JSON.parse(
+    fs.readFileSync(path.join(packedSorbetDir, 'package.json'), 'utf8')
+  )
+  const sorbetSmoke = spawnSync(
+    cliRuntimePath,
+    [path.join(packedSorbetDir, 'dist', 'stdio-cli.js'), '--version'],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    }
+  )
+  if (
+    sorbetSmoke.error ||
+    sorbetSmoke.status !== 0 ||
+    sorbetSmoke.stdout.trim() !== sorbetManifest.version
+  ) {
+    const detail = [sorbetSmoke.error?.message, sorbetSmoke.stderr, sorbetSmoke.stdout]
+      .filter(Boolean)
+      .join('\n')
+      .slice(-4000)
+    throw new Error(
+      `[embedded-cli-smoke] bundled Sorbet failed --version in the packed app ` +
+        `(exit ${String(sorbetSmoke.status)}).\n${detail}`
+    )
+  }
+  console.log(`[sorbet] packaged bundled runtime --version OK (${sorbetSmoke.stdout.trim()})`)
+
+  await probePackagedSorbetProxyStartup({
+    cliRuntimePath,
+    packedSorbetDir,
+    expectedVersion: sorbetManifest.version,
+    platform
+  })
+
   console.log(`[embedded-cli-smoke] OK for ${platform}-${archName} (boot + native bindings)`)
+}
+
+async function probePackagedSorbetProxyStartup({
+  cliRuntimePath,
+  packedSorbetDir,
+  expectedVersion,
+  platform
+}) {
+  const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-sorbet-proxy-smoke-'))
+  const dataDir = path.join(probeRoot, 'data')
+  const workDir = path.join(probeRoot, 'work')
+  fs.mkdirSync(dataDir, { recursive: true })
+  fs.mkdirSync(workDir, { recursive: true })
+  const entry = path.join(packedSorbetDir, 'dist', 'stdio-cli.js')
+  try {
+    const outcome = await new Promise((resolve, reject) => {
+      const child = spawn(cliRuntimePath, [entry, '--standalone', '--no-session-title'], {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          HOME: probeRoot,
+          SORBET_DATA_DIR: dataDir,
+          SORBET_OBSERVABILITY_RECORDING: 'false',
+          SORBET_OBSERVABILITY_CONFIG: '',
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          NO_PROXY: 'localhost,127.0.0.1',
+          NODE_PATH: ''
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      })
+      let stdout = ''
+      let stderr = ''
+      let initResponse
+      let settled = false
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        if (!settled) {
+          settled = true
+          reject(new Error(`Timed out waiting for packaged Sorbet proxy initialize:\n${stderr}`))
+        }
+      }, 30_000)
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString()
+        let newlineIndex
+        while ((newlineIndex = stdout.indexOf('\n')) !== -1) {
+          const line = stdout.slice(0, newlineIndex).trim()
+          stdout = stdout.slice(newlineIndex + 1)
+          if (!line) continue
+          try {
+            const msg = JSON.parse(line)
+            if (msg.id === 1) {
+              initResponse = msg
+              child.stdin.end()
+            }
+          } catch {}
+        }
+      })
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString()
+      })
+      child.on('error', (error) => {
+        clearTimeout(timer)
+        if (!settled) {
+          settled = true
+          reject(error)
+        }
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (settled) return
+        settled = true
+        resolve({ code, stderr, initResponse })
+      })
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: 1, clientCapabilities: {} }
+        })}\n`
+      )
+    })
+
+    if (
+      outcome.code === 0 &&
+      outcome.initResponse?.result?.agentInfo?.name === 'sorbet-acp' &&
+      outcome.initResponse?.result?.agentInfo?.version === expectedVersion
+    ) {
+      console.log(`[sorbet] packaged bundled runtime proxy ACP initialize OK (${expectedVersion})`)
+      return
+    }
+    if (
+      platform === 'linux' &&
+      outcome.stderr.includes('Required OS sandbox is unavailable') &&
+      !/^\s*TypeError:/m.test(outcome.stderr)
+    ) {
+      console.log(
+        '[sorbet] packaged bundled runtime proxy init passed (OS sandbox unavailable on host)'
+      )
+      return
+    }
+    throw new Error(
+      `[embedded-cli-smoke] bundled Sorbet failed ACP initialize under HTTPS_PROXY ` +
+        `(exit ${String(outcome.code)}).\n${outcome.stderr.slice(-4000)}`
+    )
+  } finally {
+    fs.rmSync(probeRoot, { recursive: true, force: true })
+  }
+}
+
+function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
+  const requiredPaths = [
+    'package.json',
+    path.join('dist', 'stdio-cli.js'),
+    path.join('dist', 'acp-service.js'),
+    path.join('dist', 'managed-worker.js'),
+    path.join('dist', 'filesystem-worker.js'),
+    path.join('dist', 'isolate-worker.mjs'),
+    path.join('dist', 'codemode-worker.js'),
+    path.join('dist', 'plugin', 'codemode.js'),
+    path.join('node_modules', 'effect', 'package.json'),
+    path.join('node_modules', '@anthropic-ai', 'sandbox-runtime', 'dist', 'index.js'),
+    path.join('node_modules', '@anthropic-ai', 'sandbox-runtime', 'dist', 'sandbox', 'index.js'),
+    path.join('node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm'),
+    path.join('node_modules', 'quickjs-wasi', 'quickjs.wasm')
+  ]
+  for (const relativePath of requiredPaths) {
+    if (!fs.existsSync(path.join(packedSorbetDir, relativePath))) {
+      throw new Error(`[sorbet] packaged runtime is missing ${relativePath} in ${packedSorbetDir}`)
+    }
+  }
+  if (fs.existsSync(path.join(packedSorbetDir, 'node_modules', 'effect', 'dist', 'http-api'))) {
+    throw new Error('[sorbet] packaged effect must not include http-api')
+  }
+  const distFiles = fs.readdirSync(path.join(packedSorbetDir, 'dist'))
+  if (distFiles.some((name) => name.startsWith('typescript-'))) {
+    throw new Error('[sorbet] packaged dist must not bundle typescript')
+  }
+  const openAiResponsesChunks = distFiles.filter(
+    (name) => name.startsWith('openai-responses-') && name.endsWith('.js')
+  )
+  if (openAiResponsesChunks.length !== 1) {
+    throw new Error(
+      `[sorbet] expected exactly 1 openai-responses chunk, found ${openAiResponsesChunks.length}: ${openAiResponsesChunks.join(', ')}`
+    )
+  }
+  const chunksByHash = new Map()
+  for (const name of distFiles) {
+    if (!name.endsWith('.js')) continue
+    const buf = fs.readFileSync(path.join(packedSorbetDir, 'dist', name))
+    if (buf.length < 4096) continue
+    const digest = createHash('sha256').update(buf).digest('hex')
+    const prev = chunksByHash.get(digest)
+    if (prev) {
+      throw new Error(
+        `[sorbet] duplicate bundled dist chunks (${buf.length} bytes): ${prev} == ${name}`
+      )
+    }
+    chunksByHash.set(digest, name)
+  }
+  const sorbetScopeDir = path.join(packedSorbetDir, 'node_modules', '@sorbetai')
+  const connectorDirs = fs.existsSync(sorbetScopeDir)
+    ? fs
+        .readdirSync(sorbetScopeDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && entry.name.startsWith('acp-'))
+        .map((entry) => entry.name)
+    : []
+  if (platform === 'win32') {
+    if (connectorDirs.length > 0) {
+      throw new Error(`[sorbet] unexpected Windows connector dirs: ${connectorDirs.join(', ')}`)
+    }
+  } else {
+    const expectedConnector = `acp-${platform}-${arch}`
+    if (
+      connectorDirs.length !== 1 ||
+      connectorDirs[0] !== expectedConnector ||
+      !fs.existsSync(path.join(sorbetScopeDir, expectedConnector, 'bin', 'sorbet-acp-connector'))
+    ) {
+      throw new Error(
+        `[sorbet] packaged connector mismatch for ${platform}-${arch}: found [${connectorDirs.join(', ')}]`
+      )
+    }
+  }
+  const srtVendorDir = path.join(
+    packedSorbetDir,
+    'node_modules',
+    '@anthropic-ai',
+    'sandbox-runtime',
+    'vendor'
+  )
+  const hasSeccomp = fs.existsSync(path.join(srtVendorDir, 'seccomp'))
+  const hasSrtWin = fs.existsSync(path.join(srtVendorDir, 'srt-win'))
+  if (platform === 'darwin') {
+    if (hasSeccomp || hasSrtWin) {
+      throw new Error('[sorbet] darwin package must not include Linux seccomp or Windows srt-win')
+    }
+  } else if (platform === 'linux') {
+    if (hasSrtWin || !fs.existsSync(path.join(srtVendorDir, 'seccomp', arch, 'apply-seccomp'))) {
+      throw new Error(`[sorbet] linux-${arch} package missing apply-seccomp or includes srt-win`)
+    }
+  } else if (platform === 'win32') {
+    if (hasSeccomp || !fs.existsSync(path.join(srtVendorDir, 'srt-win', arch, 'srt-win.exe'))) {
+      throw new Error(`[sorbet] win32-${arch} package missing srt-win.exe or includes seccomp`)
+    }
+  }
 }
 
 function resolvePackedCliRuntimePath({ binaryPath, productFilename, resourcesDir, platform }) {

@@ -226,6 +226,11 @@ export function createManagedStoreCache<K, V extends { dispose(): void }>(opts: 
   };
 
   const acquire = async (key: K): Promise<V> => {
+    const warm = settled.get(key);
+    if (warm !== undefined) {
+      tracker.acquire(key);
+      return warm;
+    }
     const store = await get(key);
     tracker.acquire(key);
     return store;

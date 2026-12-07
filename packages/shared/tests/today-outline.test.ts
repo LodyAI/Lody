@@ -827,4 +827,29 @@ describe('Today move between days', () => {
     expect(history.step(other, 'undo')).toBeNull();
     expect(history.step(today, 'redo')).toBeNull();
   });
+
+  it('tracks isEmpty accurately across collapsed subtrees with hidden text', () => {
+    const emptyDoc = new LoroDoc();
+    const emptyOutline = openTodayOutline(emptyDoc);
+    const emptyRoot = (emptyOutline.insertFirst('') as { nodeId: TodayNodeId }).nodeId;
+    const emptyChild = (emptyOutline.split(emptyRoot, 0) as { nodeId: TodayNodeId }).nodeId;
+    emptyOutline.indent([emptyChild]);
+    emptyOutline.setCollapsed(emptyRoot, true);
+    expect(emptyOutline.getSnapshot().isEmpty).toBe(true);
+
+    const hiddenDoc = new LoroDoc();
+    const hiddenOutline = openTodayOutline(hiddenDoc);
+    const hiddenRoot = (hiddenOutline.insertFirst('') as { nodeId: TodayNodeId }).nodeId;
+    const hiddenChild = (hiddenOutline.split(hiddenRoot, 0) as { nodeId: TodayNodeId }).nodeId;
+    hiddenOutline.indent([hiddenChild]);
+    hiddenOutline.getText(hiddenChild)!.insert(0, 'deep note');
+    hiddenDoc.commit();
+    hiddenOutline.setCollapsed(hiddenRoot, true);
+    const reopened = openTodayOutline(hiddenDoc);
+    reopened.setCollapsed(hiddenRoot, true);
+    expect(reopened.getSnapshot().visible.map((row) => row.id)).toEqual([hiddenRoot]);
+    expect(reopened.getSnapshot().isEmpty).toBe(false);
+    reopened.setCollapsed(hiddenRoot, false);
+    expect(reopened.getSnapshot().visible.map((row) => row.text)).toEqual(['', 'deep note']);
+  });
 });

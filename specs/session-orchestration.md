@@ -11,16 +11,19 @@ such hops. A command issued by a turn already at depth 16 is rejected before an
 Operation or target Session is created, with the non-retryable
 `CHAIN_DEPTH_EXCEEDED` error.
 
-The depth counts machine-caused inputs since the last human turn, not a
-general `parentSessionId` tree depth, and not a property of any transport.
-Creating a Session, sending work to another Session, delivering an Operation
-continuation, and delivering an automation continuation each advance the target
-turn by one, whatever mechanism carried the input; the automation ledger is no
-exception ([Session automation events](session-automation-events.md)). A human
-turn resets the count, and a missing depth on an ordinary human turn starts at
-zero. The limit remains fixed in the shared protocol contract; changing it
-requires updating every producer, recovery path, executable model, and this
-Spec.
+The depth counts chained machine-caused dispatches since the last human turn, not
+a general `parentSessionId` tree depth, and not a property of any transport.
+Creating a Session, sending work to another Session, and delivering an automation
+continuation each advance the target turn by one, whatever mechanism carried the
+input; the automation ledger is no exception
+([Session automation events](session-automation-events.md)). Delivering an
+Operation completion receipt (automatic continuation) does not add a hop: it
+preserves the maximum current/member depth so an agent receiving a delegated
+target's receipt and following up with it does not accumulate hops, while chained
+calls (`A -> B -> C -> ...`) still advance by one per hop. A human turn resets
+the count, and a missing depth on an ordinary human turn starts at zero. The
+limit remains fixed in the shared protocol contract; changing it requires
+updating every producer, recovery path, executable model, and this Spec.
 
 The limit is visible before and when it is reached. From depth 8 (the soft limit),
 every accepted create or chat reply carries `chainBudget`: the hop the delegated Turn
@@ -29,12 +32,12 @@ Agent can plan. A rejected command also leaves one notice in the calling Session
 human sees that delegation stopped and that a new message starts a fresh chain.
 
 An Operation continuation may run at depth 16: it can read its results and report,
-but cannot delegate further. A continuation that would exceed 16, such as results
-arriving after a Turn already at the cap, is not submitted. Its results stay queued
-for the next human input, and the Session shows one notice saying how many wait.
+but cannot delegate further. A continuation whose depth already exceeds 16 is not
+submitted. Its results stay queued for the next human input, and the Session shows
+one notice saying how many wait.
 
 The experimental Review agent automation is retired. It no longer runs outside
-this delegation chain; see [Review agent retirement](review-agent-retirement.md).
+this delegation chain; see [Review agent retirement](../.agents/notes/implemented/simplification/2026-10-10-remove-review-agent.md).
 
 ## Replying to the current task sender
 
@@ -52,12 +55,14 @@ note tools or change result delivery timing.
 
 ## Agent chat to a busy Session
 
-An orchestrating Agent sends corrections or new information to a Session that is
-still working. `lody_session_chat`, in single or batch mode, steers that input
-into the running turn on either Machine when its agent accepts steering, regardless
-of the human's queue or guide preference and of who started the running turn. A
-target whose agent cannot acknowledge a steer queues the input as its next ordinary
-turn. The steered input gets its own reply, which becomes its Operation result.
+An orchestrating Agent sends follow-up work or corrections to a Session that is
+still working. `lody_session_chat`, in single or batch mode, defaults to
+`deliveryMode: "queue"`, safely queueing the input behind any active turn without
+interrupting it. Passing `deliveryMode: "steer"` steers that input into the
+running turn on either Machine when its agent accepts steering, regardless of the
+human's queue or guide preference and of who started the running turn. A target
+whose agent cannot acknowledge a steer queues the input as its next ordinary turn.
+The steered input gets its own reply, which becomes its Operation result.
 
 Steering hands off the running work; it does not fail it. A delegated input whose
 running turn is handed off to a steered input continues through that successor.
@@ -107,11 +112,15 @@ lock tasks or reject sends as duplicates.
   Session for turn start, last output time, the current action and queued inputs
   at query time. The data is not published on presence channels. When the Machine
   cannot answer, status keeps the existing `idle`/`busy` value with activity
-  `unknown`.
+  `unknown`. When the calling Session has unclaimed finished Operations targeting
+  a queried Session, `unreadCompletedOperations` lists their ids, completion times,
+  statuses, and assistant turn ids.
 - **Sender provenance.** An Agent-authored input reaches the target agent with
   a Lody header naming the source Session and stating it is not human input.
-  Human inputs are unchanged. The header is derived from the recorded author at
-  execution time and is not written to history.
+  When the requester runs on a different Machine than the target Session, the
+  header states that local `file://` paths on the target Machine are not reachable
+  by the requester. Human inputs are unchanged. The header is derived from the
+  recorded author at execution time and is not written to history.
 - **Quoted authority.** An Agent relaying a human instruction may cite the
   original message. Lody appends the original text with its recorded author,
   checked against history. An unresolvable citation is delivered marked as an
@@ -129,12 +138,25 @@ lock tasks or reject sends as duplicates.
   many later inputs the target received meanwhile. Lody does not mark results
   as superseded; the coordinating Agent judges staleness.
 - **History reads.** `lody_session_history` accepts `direction` (`backward`, the
-  default newest-first paging, or `forward` from the oldest), `role`, `since` and
-  `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
-  Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped. `turnId` reads one entry from a character `offset` instead of a
-  page. A truncated Operation output preview names the omitted range and the
-  `turnId`/`offset` read that returns it, so no part of a result is unreachable.
+  default newest-first paging, or `forward` from the oldest), `role`, `since`,
+  `maxChars`, `maxTokens` (default 8,000, maximum 32,000), and `format` (`json` or
+  `compact`). Entries expose `completedAt` alongside `timestamp` when the turn's
+  completion time is recorded. Paged reads summarize `system` `operation_completion`
+  rows instead of inlining raw JSON payloads. Cursors keep absolute positions, so
+  later inputs never shift a page. Text over `maxChars` is truncated with `truncated`
+  and the original length, never dropped. `turnId` reads one entry from a character
+  `offset` instead of a page. A truncated Operation output preview names the omitted
+  range and the `turnId`/`offset` read that returns it, so no part of a result is
+  unreachable.
+- **Mid-turn visibility and read deduplication.** While a requester Turn is active,
+  non-error Session MCP tool replies append a compact `[Lody Inbox]` text block
+  naming any unclaimed finished Operations waiting in its Inbox. Explicitly reading
+  a finished Operation via `lody_operation` (`action: "get"`), or reading all
+  succeeded assistant turns of an unclaimed Operation in full via
+  `lody_session_history`, marks that unclaimed Inbox row consumed so turn release
+  does not trigger a redundant wake-up batch; the durable Operation snapshot remains
+  readable. Automatic completion batches format member previews as structured headers
+  followed by unescaped output text rather than escaped single-line JSON.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
   `SESSION_ID_AMBIGUOUS` listing at most eight candidates with id and title.
@@ -328,8 +350,9 @@ async check. Fresh input cannot revive a Stop-canceled execution. Execution iden
 and queued input identities remain distinct.
 
 Members and batchId are fixed. Preserve human text, attachments, config and causal
-depth; results are reference data. Automatic depth advances the maximum current/member
-depth by one. Never submit an empty automatic batch. Preview is bounded to 64 KiB;
+depth; results are reference data. Automatic depth keeps the maximum current/member
+depth without adding a hop. Never submit an empty automatic batch. Preview is bounded to 128 KiB
+(64 KiB for the synced history copy);
 read complete contents through Session/user-bound pages of at most 128 KiB. Large
 individual members use ordered JSON fragments, not additional model turns.
 
@@ -400,3 +423,41 @@ In a multi-target Operation, only the manually stopped targets are omitted from
 the automatic receipt; other targets retain normal result delivery. If all
 targets are omitted, no receipt or wake is created. Errors, deadlines, and
 explicit requester Operation cancellation keep their existing behavior.
+
+## Subtask vs. standalone creation, unread suppression, and proactive settle
+
+- **Receipt symmetry (`standalone: true`)**: By default, `lody_session_create`
+  spawns a sub-conversation under the calling session and delivers its completion
+  receipt back to the caller. Passing `standalone: true` creates a fire-and-forget
+  top-level conversation (`parentConversationId: null`, `_lodyStandaloneCreate: true`,
+  preserving `openedBySessionId` provenance): the Operation finishes immediately
+  once the target input is durable, without waiting for an assistant reply or
+  enqueueing an Inbox wake-up for the caller. `standalone: true` is mutually
+  exclusive with `useCurrentSessionAsParent: true` and `parentConversationId`,
+  and skips the Role auto-Tab default.
+- **Explicit parent attachment (`parentConversationId`)**: `lody_session_create`
+  accepts `parentConversationId` (`SessionId`, mutually exclusive with
+  `useCurrentSessionAsParent: true` and `standalone: true`; use `standalone: true`
+  to detach at creation time) to attach a newly created conversation under another
+  active root conversation. `lody_session_manage` exposes `action: "set_parent"` to attach,
+  reparent, or detach (`null`) an existing root conversation post-hoc using the
+  shared validation rules in [Session relations](session-relations.md), and
+  `lody_session_list` exposes `parentConversation` filtering plus
+  `parentConversationId` and `settledAt` fields.
+- **Agent-consumed unread suppression (`unreadMessageAt`)**: Turns with an Agent
+  receipt consumer (subtask creation and `lody_session_chat`) advance
+  `lastMessageAt` on completion while keeping `unreadMessageAt` quiet (preserving
+  any prior human unread watermark rather than erasing it). Normal completion of
+  such turns does not light a human unread dot; permission/question waits
+  (`Waiting`) and unseen failed turns (`hasFailedTurn`) still surface. Standalone
+  creates (`_lodyStandaloneCreate: true`) and human-authored turns advance
+  `unreadMessageAt` normally.
+- **Proactive settle (`lody_session_manage(action: "settle")`)**: Orchestrating
+  Agents can settle one or up to 20 finished sub-conversations (defaulting to the
+  calling session when omitted) by writing `settledAt = max(serverNow, lastMessageAt)`
+  and clearing `snoozedUntil`. When settling a locally running
+  session, the daemon also stamps `settledAt` at turn completion so the final
+  activity timestamp does not bounce it back into Focus. Product-owner-approved
+  one-sentence standing guidance in MCP help notes preferring native subagents for
+  quick read-only research and settling finished sub-conversations
+  ([decision note](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

@@ -28,6 +28,8 @@ export interface SessionCommandHost {
   }): Promise<SessionWithdrawInputResponse>;
   /** The running turn an Agent chat may steer; undefined unless it runs on this daemon. */
   readActiveTurnId(sessionId: SessionId): string | undefined;
+  /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
+  markTurnSettleOnCompletion?(sessionId: SessionId): void;
   steerSession(input: {
     sessionId: SessionId;
     expectedTurnId: string;
@@ -90,7 +92,7 @@ export type DaemonWorkspaceAccess =
  */
 export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
-  'readActiveTurnId' | 'steerSession' | 'dispatchSession'
+  'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
 >;
 
 export interface DaemonWorkspace {
@@ -249,6 +251,7 @@ export const runWithEncryptedCommandManager = <T>(
   owner: { workspaceId: string; manager: LoroDocumentManager },
   run: () => T
 ): T => encryptedCommandManagers.run(owner, run);
+export const getEncryptedCommandManager = () => encryptedCommandManagers.getStore();
 /** The encrypted manager this process holds for `workspaceId`, daemon or one-shot. Its
  * feature channel is the only Machine RPC; callers never fall back to plaintext. */
 export const resolveEncryptedMachineRpc = (
@@ -257,7 +260,7 @@ export const resolveEncryptedMachineRpc = (
   const daemon = getDaemonWorkspace();
   if (daemon?.workspaceId === workspaceId && daemon.manager.isEncryptedWorkspace())
     return daemon.manager;
-  const command = encryptedCommandManagers.getStore();
+  const command = getEncryptedCommandManager();
   return command?.workspaceId === workspaceId ? command.manager : undefined;
 };
 

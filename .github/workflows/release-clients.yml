@@ -280,6 +280,8 @@ jobs:
       LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
       LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL }}
       SITE_URL: ${{ vars.SITE_URL }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      LODY_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       LODY_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
       NODE_OPTIONS: --max-old-space-size=6144
       LODY_PLATFORM: cloud
@@ -466,6 +468,11 @@ jobs:
         with:
           bun-version: 1.4.4
       - name: Install dependencies
+        env:
+          # Windows hard links can make tsc resolve a package file to its store path,
+          # breaking that file's relative imports; copy packages there instead.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
         run: corepack pnpm install --frozen-lockfile --prefer-offline
       - name: Prepare macOS signing and notarization credentials
         if: startsWith(matrix.target, 'mac')
@@ -515,6 +522,7 @@ jobs:
           MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64 }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || (matrix.target == 'mac-x64' && 'x64' || 'arm64 x64') }}
         shell: bash
         run: bash .github/scripts/prepare-macos-passkey.sh
       - name: Build Electron package (${{ matrix.target }})
@@ -1199,16 +1207,21 @@ jobs:
           pnpm --filter @lody/mobile-capacitor exec cap sync android
 
           node apps/mobile-capacitor/scripts/normalize-android-gradle-paths.mjs
-      - name: Build signed Android APK
+      - name: Build signed Android APK and production AAB
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_GOOGLE_PLAY_AAB: ${{ needs.release.outputs.target_environment == 'production' && 'true' || 'false' }}
         working-directory: apps/mobile-capacitor/android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon :app:assembleRelease \
+          gradle_tasks=(:app:assembleRelease)
+          if [[ "${BUILD_GOOGLE_PLAY_AAB}" == "true" ]]; then
+            gradle_tasks+=(:app:bundleRelease)
+          fi
+          ./gradlew --no-daemon "${gradle_tasks[@]}" \
             -PmobileVersionName="${MOBILE_VERSION_NAME}" \
             -PmobileVersionCode="${MOBILE_VERSION_CODE}"
       - name: Collect Android APK
@@ -1227,11 +1240,41 @@ jobs:
           fi
 
           cp "${apk_path}" mobile-android-release/app.apk
+      - name: Collect Android AAB (production)
+        if: needs.release.outputs.target_environment == 'production'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p mobile-android-aab
+          aab_path="$(find apps/mobile-capacitor/android/app/build/outputs/bundle/release -type f -name '*.aab' | head -n 1)"
+          if [[ -z "${aab_path}" || ! -f "${aab_path}" ]]; then
+            echo "No Android AAB found"
+            exit 1
+          fi
+          cp "${aab_path}" mobile-android-aab/app.aab
+          aab_sha256="$(sha256sum mobile-android-aab/app.aab | awk '{print $1}')"
+          AAB_SHA256="${aab_sha256}" node --input-type=module <<'NODE'
+          import { writeFileSync } from 'node:fs';
+          const metadata = {
+            packageName: 'ai.lody.android',
+            versionName: process.env.MOBILE_VERSION_NAME,
+            versionCode: process.env.MOBILE_VERSION_CODE,
+            sha256: process.env.AAB_SHA256,
+          };
+          writeFileSync('mobile-android-aab/metadata.json', `${JSON.stringify(metadata, null, 2)}\n`);
+          NODE
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mobile-android-apk
           path: mobile-android-release/app.apk
+          if-no-files-found: error
+      - name: Upload Android AAB artifact (production)
+        if: needs.release.outputs.target_environment == 'production'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-android-aab
+          path: mobile-android-aab
           if-no-files-found: error
       - name: Wait for same-run SEA verification before Android publication
         env:
@@ -1247,8 +1290,78 @@ jobs:
         shell: bash
         run: bash .github/scripts/upload-android-release.sh
       - name: Remove Android signing material
+        if: always()
         shell: bash
         run: rm -f "${RUNNER_TEMP}/lody-mobile-release.keystore" "${RUNNER_TEMP}/lody-mobile-release.keystore.base64"
+  publish-mobile-android-google-play:
+    needs:
+      - release
+      - build-mobile-android
+      - verify-daemon-installation
+    permissions:
+      contents: read
+      id-token: write
+    if: |-
+      ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.build-mobile-android.result == 'success' &&
+        needs.verify-daemon-installation.result == 'success' &&
+        (github.event_name == 'push' || inputs.component == 'android') &&
+        needs.release.outputs.publish_requested == 'true' &&
+        contains(fromJSON(needs.release.outputs.paths_released), 'apps/mobile-capacitor') &&
+        needs.release.outputs.target_environment == 'production' &&
+        vars.MOBILE_ANDROID_PLAY_RELEASE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: mobile-android-google-play-release
+      cancel-in-progress: false
+    environment: cloud-production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.release.outputs.checkout_sha }}
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Download frozen Android AAB artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mobile-android-aab
+          path: mobile-android-aab
+      - name: Validate Google Play WIF configuration
+        env:
+          GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_PLAY_SERVICE_ACCOUNT: ${{ vars.GCP_PLAY_SERVICE_ACCOUNT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER GCP_PLAY_SERVICE_ACCOUNT; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "Missing required Google Play WIF variable: ${key}"
+              exit 1
+            fi
+          done
+      - name: Authenticate to Google Cloud via WIF
+        id: google-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+      - name: Publish signed Android AAB to Google Play
+        env:
+          GOOGLE_PLAY_ACCESS_TOKEN: ${{ steps.google-auth.outputs.access_token }}
+          GOOGLE_PLAY_PACKAGE_NAME: ${{ vars.GOOGLE_PLAY_PACKAGE_NAME || 'ai.lody.android' }}
+          GOOGLE_PLAY_TRACK: ${{ vars.GOOGLE_PLAY_TRACK || 'production' }}
+          GOOGLE_PLAY_RELEASE_STATUS: ${{ vars.GOOGLE_PLAY_RELEASE_STATUS || 'completed' }}
+          GOOGLE_PLAY_USER_FRACTION: ${{ vars.GOOGLE_PLAY_USER_FRACTION || '' }}
+          GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW: ${{ vars.GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW || 'false' }}
+          GOOGLE_PLAY_IN_REVIEW_BEHAVIOR: ${{ vars.GOOGLE_PLAY_IN_REVIEW_BEHAVIOR || 'CANCEL_IN_REVIEW_AND_SUBMIT' }}
+        run: node .github/scripts/publish-google-play.mjs
   upload-mobile-ios-to-app-store-connect:
     needs:
       - release
@@ -1667,6 +1780,7 @@ jobs:
       - name: Upload iOS IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
+          compression-level: 0
           name: mobile-ios-ipa
           path: ${{ runner.temp }}/LodyIpa/*.ipa
           if-no-files-found: error
@@ -1767,6 +1881,7 @@ jobs:
       - upload-electron-to-r2
       - build-mobile-web
       - build-mobile-android
+      - publish-mobile-android-google-play
       - upload-mobile-ios-to-app-store-connect
       - attach-electron-release
     if: always() && needs.release.outputs.publish_requested == 'true'

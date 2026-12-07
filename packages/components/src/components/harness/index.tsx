@@ -25,15 +25,17 @@ import { PairPanel, type PairPhase } from './pair';
 import { DeviceGlyph, Kbd, StatusDot, soft, spring } from './primitives';
 import { parts } from './parts';
 import { Settings, type HarnessPage, type HarnessStage } from './settings';
-import { Setup } from './setup';
-import { SorbetBridge } from './sorbet';
+import { Setup, type SetupProps } from './setup';
+import { SorbetBridge, useHarnessMachine } from './sorbet';
+import { useAtomValue } from 'jotai';
+import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { useSessionDefaults } from './session-defaults';
-import { harness, useHarness } from './store';
+import { useHarness } from './store';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
 
-export function Harness() {
+export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   const state = useHarness();
   const { devices } = useHarnessDevices();
   const [page, setPage] = useState<HarnessPage>('providers');
@@ -41,7 +43,19 @@ export function Harness() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const stage: HarnessStage = !devices.length ? 'empty' : !state.setupDone ? 'setup' : 'settings';
+  const { machineId } = useHarnessMachine();
+  const configs = useAtomValue(getAllAgentConfigAtom);
+  const configured = configs.some(
+    (config) =>
+      config.machineId === machineId &&
+      config.cliType === 'builtin' &&
+      config.agentType === 'sorbet'
+  );
+  const stage: HarnessStage = !devices.length
+    ? 'empty'
+    : !state.setupDone || !configured
+      ? 'setup'
+      : 'settings';
 
   // Pairing a device opens the wizard once; dismissing it leaves the reminder
   // on the overview instead of reopening on every render.
@@ -83,8 +97,7 @@ export function Harness() {
          */}
         <SettingsPageActions>
           {devices.length ? (
-            // The switcher sits outside the harness surface; its menu draws with
-            // the sheet's own tokens because they are module-scoped, not inherited.
+            // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
             <div>
               <DeviceSwitcher onPair={() => setPairing(true)} onManage={() => setPage('devices')} />
             </div>
@@ -98,8 +111,8 @@ export function Harness() {
         <div {...stylex.props(shell.body)}>
           {stage === 'setup' && setupOpen ? (
             <SetupPage
+              onFinish={onFinish}
               onSkip={() => {
-                harness.finish();
                 setSetupOpen(false);
               }}
             />
@@ -385,10 +398,10 @@ function PairSheet({
  * columns — where you are, the one decision, the path and the file it writes —
  * with its dashed guides, not a card inside a dialog card.
  */
-function SetupPage({ onSkip }: { onSkip: () => void }) {
+function SetupPage({ onSkip, onFinish }: SetupProps) {
   return (
     <div {...stylex.props(shell.setupPage)}>
-      <Setup onSkip={onSkip} />
+      <Setup onFinish={onFinish} onSkip={onSkip} />
     </div>
   );
 }

@@ -1,18 +1,19 @@
 import { Result } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { decodeCbor, encodeCbor, bytesEqual, type CborValue } from '../foundation/cbor';
-import { epochNumber, genesisHash, signingPublicKey, signature } from '../foundation/bytes';
+import { deviceId, epochNumber, genesisHash, type DeviceId } from '../foundation/bytes';
 import { ContentError, ValidationError } from '../foundation/errors';
 import { keyId } from '../foundation/identifiers';
-import { concat } from '../foundation/concat';
+import { isEpochPublication, hashRecordBytes, decodeRecord } from '../ledger/records';
 import {
-  hashRecordBytes,
-  decodeRecord,
-  hasVerifiedRecordHash,
   epochHistoryPacket,
+  hasVerifiedRecordHash,
+  internalViewState,
   type LedgerView,
-} from '../ledger';
-import { verifySignature } from '../foundation/signature';
+} from '../ledger/replay-view';
+import { activeDevice } from '../ledger/policy';
+import { P384_SIGNATURE_BYTES, verifyDeviceSignature } from '../crypto/p384';
+import { ENVELOPE_OVERHEAD } from './envelope-auth';
 
 /** SHA-256 hex digest used to name envelope frames and reports. */
 export const mailboxDigest = (bytes: Uint8Array) => keyId(sha256(bytes));
@@ -23,7 +24,7 @@ export const isHash = (x: unknown): x is string =>
 export const isBytes = (x: unknown): x is string =>
   typeof x === 'string' && /^(?:[0-9a-f]{2})+$/.test(x) && x.length <= 16384;
 const invalid = () => Result.fail(new ValidationError({ code: 'canonical' }));
-/** One mailbox slot: the envelope for (workspace genesis, epoch, recipient device), ids in hex. */
+/** One mailbox slot: the envelope for (workspace genesis, epoch, recipient deviceId), ids in hex. */
 export interface MailboxSlot {
   readonly genesis: string;
   readonly epoch: number;
@@ -31,7 +32,7 @@ export interface MailboxSlot {
 }
 /** Stable string key of a mailbox slot. */
 export const slotId = (s: MailboxSlot) => `${s.genesis}:${s.epoch}:${s.recipient}`;
-/** Where an installed key came from: a received envelope (sender and frame digest) or this device's own publication record. */
+/** Where an installed key came from: a received envelope (sender deviceId and frame digest) or this device's own publication record. */
 export type InstallationSource =
   | { readonly _tag: 'Envelope'; readonly sender: string; readonly frameDigest: string }
   | { readonly _tag: 'LocalPublication'; readonly recordHash: string };
@@ -53,7 +54,7 @@ export const validContext = (c: InstallationContext) =>
     ? isHash(c.source.sender) && isHash(c.source.frameDigest)
     : c.source?._tag === 'LocalPublication' && isHash(c.source.recordHash));
 
-/** Canonical CBOR body of an installation report for a context. */
+/** Canonical CBOR body of an installation report v2 for a context (formats-v1 §15). */
 export function installationBody(c: InstallationContext) {
   if (!validContext(c)) return invalid();
   const source: CborValue =
@@ -61,7 +62,7 @@ export function installationBody(c: InstallationContext) {
       ? [0, fromHex(c.source.sender), fromHex(c.source.frameDigest)]
       : [1, fromHex(c.source.recordHash)];
   return encodeCbor([
-    1,
+    2,
     fromHex(c.genesis),
     c.epoch,
     fromHex(c.recipient),
@@ -70,15 +71,18 @@ export function installationBody(c: InstallationContext) {
     c.revision,
   ]);
 }
-/** Exact bytes a recipient signs for an installation report body. */
-export const installationSigningBytes = (body: Uint8Array) =>
-  concat([new TextEncoder().encode('lody-e2ee/key-installed/v1\0'), body]);
-/** Encode a signed installation report (body and signature). */
+/** Device-signature domain of an installation report; the recipient signs `domain || body`. */
+export const INSTALLATION_REPORT_DOMAIN = new TextEncoder().encode('lody-e2ee/key-installed/v2\0');
+const deviceSignature = (value: unknown) =>
+  value instanceof Uint8Array && value.length === P384_SIGNATURE_BYTES
+    ? Result.succeed(new Uint8Array(value))
+    : invalid();
+/** Encode a signed installation report: `encodeCbor([bodyBytes, deviceSignature(96)])`. */
 export function encodeInstallationReport(c: InstallationContext, signed: Uint8Array) {
   return Result.gen(function* () {
     const body = yield* installationBody(c);
-    yield* signature(signed);
-    return yield* encodeCbor([body, signed]);
+    const sig = yield* deviceSignature(signed);
+    return yield* encodeCbor([body, sig]);
   });
 }
 /** Decode an installation report into its claimed context, signed message and signature, without verifying it. */
@@ -87,18 +91,18 @@ export function decodeInstallationReport(bytes: Uint8Array) {
     const outer = yield* decodeCbor(bytes);
     if (!Array.isArray(outer) || outer.length !== 2 || !(outer[0] instanceof Uint8Array))
       return yield* invalid();
-    const signed = yield* signature(outer[1]);
+    const signed = yield* deviceSignature(outer[1]);
     const b = yield* decodeCbor(outer[0]);
-    if (!Array.isArray(b) || b.length !== 7 || b[0] !== 1 || !Array.isArray(b[5]))
+    if (!Array.isArray(b) || b.length !== 7 || b[0] !== 2 || !Array.isArray(b[5]))
       return yield* invalid();
     const genesis = yield* genesisHash(b[1]);
     const epoch = yield* epochNumber(b[2]);
-    const recipient = yield* signingPublicKey(b[3]);
+    const recipient = yield* deviceId(b[3]);
     const commitment = yield* genesisHash(b[4]);
     const p = b[5];
     let source: InstallationSource;
     if (p[0] === 0 && p.length === 3) {
-      const sender = yield* signingPublicKey(p[1]);
+      const sender = yield* deviceId(p[1]);
       const digest = yield* genesisHash(p[2]);
       source = {
         _tag: 'Envelope',
@@ -122,19 +126,19 @@ export function decodeInstallationReport(bytes: Uint8Array) {
       } as InstallationContext,
       recipient,
       signature: signed,
-      message: installationSigningBytes(outer[0]),
+      body: new Uint8Array(outer[0]),
     };
   });
 }
-/** Routing metadata only, never signature/authorization evidence. Wire remains unchanged. */
+/** Routing metadata only, never signature/authorization evidence. */
 export function envelopeRouting(frame: Uint8Array) {
   return Result.gen(function* () {
-    const a = yield* decodeCbor(frame.subarray(0, -144));
+    const a = yield* decodeCbor(frame.subarray(0, -ENVELOPE_OVERHEAD));
     if (!Array.isArray(a) || a.length !== 4) return yield* invalid();
     const genesis = yield* genesisHash(a[0]);
     const epoch = yield* epochNumber(a[1]);
-    const sender = yield* signingPublicKey(a[2]);
-    const recipient = yield* signingPublicKey(a[3]);
+    const sender = yield* deviceId(a[2]);
+    const recipient = yield* deviceId(a[3]);
     return {
       genesis: keyId(genesis.toBytes()),
       epoch,
@@ -166,10 +170,7 @@ export function checkLocalPublication(
     const commitment =
       b.type === 'genesis'
         ? b.epochCommitment.toBytes()
-        : (b.operation.type === 'abandonEpoch' ||
-              b.operation.type === 'publishEpoch' ||
-              b.operation.type === 'removeMemberAndPublishEpoch') &&
-            b.operation.epoch === c.epoch
+        : isEpochPublication(b.operation) && b.operation.epoch === c.epoch
           ? b.operation.commitment.toBytes()
           : null;
     if (
@@ -195,7 +196,7 @@ export function checkInstallationContext(view: LedgerView, c: InstallationContex
       keyId(view.genesis.toBytes()) !== c.genesis ||
       state.epoch.number !== c.epoch ||
       keyId(state.epoch.keyCommitment.toBytes()) !== c.commitment ||
-      !state.devices.has(c.recipient)
+      !state.devices.has(c.recipient as never)
     )
       return yield* Result.fail(new ContentError({ code: 'unauthorized' }));
     return undefined;
@@ -205,7 +206,7 @@ export function checkInstallationContext(view: LedgerView, c: InstallationContex
 export function authenticateInstallationReport(input: {
   readonly view: LedgerView;
   readonly genesis: import('../foundation/bytes').GenesisHash;
-  readonly authenticatedRecipient: import('../foundation/bytes').SigningPublicKey;
+  readonly authenticatedRecipient: DeviceId;
   readonly report: Uint8Array;
 }) {
   return Result.gen(function* () {
@@ -213,11 +214,22 @@ export function authenticateInstallationReport(input: {
       return yield* Result.fail(new ValidationError({ code: 'oversize' }));
     const parsed = yield* decodeInstallationReport(input.report);
     yield* checkInstallationContext(input.view, parsed.context);
-    const expected = yield* signingPublicKey(input.authenticatedRecipient.toBytes());
+    const expected = yield* deviceId(input.authenticatedRecipient.toBytes());
     const anchor = yield* genesisHash(input.genesis.toBytes());
-    if (!parsed.recipient.equals(expected) || parsed.context.genesis !== keyId(anchor.toBytes()))
+    const state = internalViewState(input.view);
+    const device = state && activeDevice(state, keyId(expected.toBytes()));
+    if (
+      !device ||
+      !parsed.recipient.equals(expected) ||
+      parsed.context.genesis !== keyId(anchor.toBytes())
+    )
       return yield* Result.fail(new ContentError({ code: 'unauthorized' }));
-    yield* verifySignature(expected.toBytes(), parsed.message, parsed.signature.toBytes());
+    yield* verifyDeviceSignature(
+      device.keyBundle.signingPublicKey,
+      INSTALLATION_REPORT_DOMAIN,
+      parsed.body,
+      parsed.signature
+    );
     return parsed.context;
   });
 }

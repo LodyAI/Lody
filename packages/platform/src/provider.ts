@@ -52,6 +52,7 @@ export interface WorkspaceSummary {
   contentModeVersion?: number;
   cryptoOrgId?: string;
   genesisHash?: string;
+  membershipId?: string;
 }
 
 export type WorkspacesState =

@@ -22,6 +22,7 @@ import {
   GitHubTokenManager,
   GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS,
   GITHUB_TOKEN_FAILURE_BACKOFF_MAX_MS,
+  GITHUB_TOKEN_REPO_NOT_LINKED_BACKOFF_MS,
 } from '../lib/github-token-manager';
 
 describe('GitHubTokenManager', () => {
@@ -131,7 +132,7 @@ describe('GitHubTokenManager', () => {
     expect(await manager.getCredentialCandidate('org/repo', context, 'app')).toMatchObject({
       tokenSource: 'app',
     });
-    vi.advanceTimersByTime(60001);
+    vi.advanceTimersByTime(10 * 60 * 1000 + 1);
     const expired = await manager.getCredentialCandidate('org/repo', context, 'personal');
     expect(expired).not.toEqual(first);
     manager.invalidate('org/repo', { requesterUserId: 'owner' });
@@ -479,7 +480,8 @@ describe('GitHubTokenManager', () => {
         code: 'repo_not_linked',
       });
       expect(actionMock).toHaveBeenCalledTimes(1);
-      clock.nowMs += GITHUB_TOKEN_FAILURE_BACKOFF_MAX_MS - GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS;
+      clock.nowMs +=
+        GITHUB_TOKEN_REPO_NOT_LINKED_BACKOFF_MS - GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS;
       actionMock.mockResolvedValueOnce({
         success: true,
         token: 'app-linked',

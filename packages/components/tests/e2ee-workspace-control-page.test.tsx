@@ -10,19 +10,20 @@ import { E2eeLostAccess } from '../src/components/pages/e2ee-lost-access';
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { useState, type ComponentProps } from 'react';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { Result } from 'effect';
+import { Bytes } from '@lody/e2ee-core/protocol';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import {
-  encodeCbor,
-  hashRecordBytes,
-  recordSigningBytes,
-  type CborValue,
-} from '@lody/e2ee-core/protocol';
-import { join } from 'node:path';
+  appendUnsupportedRecord,
+  appendVectorRecord,
+  ledgerVector,
+  vectorSigner,
+} from './e2ee-ledger-vector';
 import { E2eeWorkspaceControlPage } from '../src/components/pages/e2ee-workspace-control-page';
+import { E2eeWorkspaceCreationOption } from '../src/components/pages/e2ee-workspace-creation-option';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import {
   appendLedgerHistory,
   bytesToHex,
@@ -172,63 +173,46 @@ describe('encrypted workspace control page recovery', () => {
 });
 
 describe('encrypted workspace control page reading', () => {
-  // Frozen synthetic ledger v1 vector signed by fixed test keys.
-  const vector = JSON.parse(
-    readFileSync(join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'), 'utf8')
-  ) as { anchor: string; records: { hex: string; hash: string }[] };
-  const page = (count: number, headHash: string) => ({
+  // Independent synthetic ledger v2 vector signed by fixed test keys, extended with
+  // genuine records its owner device signs: the removal of the Guest, and a declaration
+  // of a capability this client does not implement.
+  const vector = ledgerVector;
+  const page = (records: readonly { hex: string; hash: string }[]) => ({
     workspaceId: 'w',
     genesisHash: vector.anchor,
-    checkpoint: { headHash, length: count },
+    checkpoint: { headHash: records.at(-1)!.hash, length: records.length },
     startIndex: 0,
     nextCursor: null,
-    recordsHex: vector.records.slice(0, count).map((record) => record.hex),
+    recordsHex: records.map((record) => record.hex),
   });
   const expected = (localPin: string | null) => ({
     workspaceId: 'w',
     genesisHash: vector.anchor,
     localPin,
   });
-  // Append an unsupported capability record signed by Carol (the current Owner at vector end).
-  const carolKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, 3),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
+  let removed: { hex: string; hash: string }[];
+  let full: VerifiedLedgerHistory;
+  beforeAll(async () => {
+    const owner = await vectorSigner('owner');
+    removed = [
+      ...vector.records,
+      await appendVectorRecord(vector.records, owner, {
+        _tag: 'RemoveMember',
+        membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0xb3))),
+      }),
+    ];
+    full = appendLedgerHistory(
+      null,
+      page([...vector.records, await appendUnsupportedRecord(vector.records, owner, [9, [3]])]),
+      expected(vector.anchor)
+    );
   });
-  const carolPublicKey = new Uint8Array(
-    createPublicKey(carolKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-  );
-  const futureBody: CborValue = [
-    new Uint8Array(Buffer.from(vector.records.at(-1)!.hash, 'hex')),
-    carolPublicKey,
-    [9, [3]],
-  ];
-  const futureBodyBytes = Result.getOrThrow(encodeCbor(futureBody));
-  const futureRecord = Result.getOrThrow(
-    encodeCbor([
-      futureBody,
-      new Uint8Array(sign(null, recordSigningBytes(futureBodyBytes), carolKey)),
-    ])
-  );
-  const futureHash = bytesToHex(hashRecordBytes(futureRecord).toBytes());
-  const full = appendLedgerHistory(
-    null,
-    {
-      ...page(vector.records.length, vector.records.at(-1)!.hash),
-      checkpoint: { headHash: futureHash, length: vector.records.length + 1 },
-      recordsHex: [...vector.records.map((record) => record.hex), bytesToHex(futureRecord)],
-    },
-    expected(vector.anchor)
-  );
   const history = (localPin: string | null) =>
-    appendLedgerHistory(null, page(11, full.records[10]!.hash), expected(localPin));
+    appendLedgerHistory(null, page(vector.records.slice(0, 11)), expected(localPin));
 
   it('names the genesis member after this account only when this device holds the pin', () => {
     const you = { name: 'Alex Chen' };
-    const profiles = new Map([['03'.repeat(32), { name: 'Jordan Lee' }]]);
+    const profiles = new Map([['a2'.repeat(32), { name: 'Jordan Lee' }]]);
     render({ history: history(vector.anchor), you, initialTab: 'members' });
     let text = container!.textContent!;
     expect(text).toContain('Alex Chen');
@@ -269,7 +253,7 @@ describe('encrypted workspace control page reading', () => {
     const before = ledgerVerificationCode(verified).stateDigest;
     const forged = { name: 'Display owner', role: 'guest', signingPublicKey: 'forged' };
     const profiles = new Map([
-      ['03'.repeat(32), forged],
+      ['a2'.repeat(32), forged],
       ['ff'.repeat(32), { name: 'Not a ledger member' }],
     ]);
     render({
@@ -279,7 +263,7 @@ describe('encrypted workspace control page reading', () => {
       initialTab: 'members',
     });
     const members = container!.querySelector('section[aria-label="e2ee.control.members"]')!;
-    expect(members.querySelectorAll('li')).toHaveLength(2);
+    expect(members.querySelectorAll('li')).toHaveLength(3);
     expect(members.textContent).toContain('Display owner');
     expect(members.querySelector('li')!.textContent).toContain('e2ee.values.owner');
     expect(container!.textContent).not.toContain('Not a ledger member');
@@ -310,16 +294,11 @@ describe('encrypted workspace control page reading', () => {
   });
 
   it('reads independent removal while preserving the published epoch', () => {
-    const count = vector.records.length - 1;
-    const verified = appendLedgerHistory(
-      null,
-      page(count, vector.records[count - 1]!.hash),
-      expected(vector.anchor)
-    );
+    const verified = appendLedgerHistory(null, page(removed), expected(vector.anchor));
     render({ history: verified, initialTab: 'members' });
     expect(
       container!.querySelectorAll('section[aria-label="e2ee.control.members"] li')
-    ).toHaveLength(1);
+    ).toHaveLength(2);
     act(() =>
       (container!.querySelector('[data-console-tab="security"]') as HTMLButtonElement).click()
     );
@@ -327,14 +306,53 @@ describe('encrypted workspace control page reading', () => {
     expect(verified.view.inspectState().epoch).toMatchObject({ number: 2, rotationRequired: true });
   });
 
+  it('reads cloud-machine admission, rekey and revocation in the verified history', async () => {
+    const owner = await vectorSigner('owner');
+    const [first, rekeyed] = [testDevice(3070), testDevice(3071)];
+    const records = [...vector.records];
+    const admit = (device: typeof first, replaces: typeof first | null) =>
+      ({
+        _tag: 'AdmitCloudMachine',
+        keyBundle: device.bundle,
+        possessionDigest: Result.getOrThrow(Bytes.possessionDigest(new Uint8Array(32).fill(70))),
+        machineId: 'cloud-runner',
+        replaces: replaces ? replaces.deviceId : null,
+      }) as const;
+    records.push(await appendVectorRecord(records, owner, admit(first, null)));
+    records.push(await appendVectorRecord(records, owner, admit(rekeyed, first)));
+    const epoch = appendLedgerHistory(
+      null,
+      page(records),
+      expected(vector.anchor)
+    ).view.inspectState().epoch.number;
+    records.push(
+      await appendUnsupportedRecord(records, owner, [
+        16,
+        rekeyed.deviceId.toBytes(),
+        epoch + 1,
+        new Uint8Array(32).fill(0x71),
+        new Uint8Array(72).fill(0x72),
+      ])
+    );
+    const verified = appendLedgerHistory(null, page(records), expected(vector.anchor));
+    expect(verified.view.inspectState().cloudMachines.size).toBe(0);
+    expect(
+      ledgerOverview(verified)
+        .events.slice(-3)
+        .map((event) => event.type)
+    ).toEqual(['admitCloudMachine', 'admitCloudMachine', 'revokeCloudMachineAndPublishEpoch']);
+    render({ history: verified, initialTab: 'security' });
+    for (const key of [
+      'e2ee.summary.admitCloudMachine',
+      'e2ee.summary.rekeyCloudMachine',
+      'e2ee.summary.revokeCloudMachineAndPublishEpoch',
+    ])
+      expect(container!.textContent).toContain(key);
+  });
+
   it('keeps a key update that failed after a removal on the console, with a retry that replaces the key', async () => {
     const before = history(vector.anchor);
-    const count = vector.records.length - 1;
-    const after = appendLedgerHistory(
-      null,
-      page(count, vector.records[count - 1]!.hash),
-      expected(vector.anchor)
-    );
+    const after = appendLedgerHistory(null, page(removed), expected(vector.anchor));
     const remaining = new Set(ledgerOverview(after).members.map((member) => member.membershipId));
     const target = ledgerOverview(before).members.find(
       (member) => !remaining.has(member.membershipId)
@@ -873,6 +891,48 @@ describe('E2eeWorkspaceControlPage mobile drill-down navigation', () => {
         configurable: true,
         value: originalMatchMedia,
       });
+    }
+  });
+
+  it('shows WebAssembly and Lockdown Mode guidance when WebAssembly is unavailable', () => {
+    render({
+      failure: { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' },
+      onCheckForUpdates: vi.fn(),
+    });
+    const alert = container!.querySelector('[data-failure-kind="wasm-unavailable"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+    expect(alert!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+    expect(alert!.querySelector('[data-failure-action="refresh"]')).toBeNull();
+    expect(alert!.querySelector('[data-failure-action="update"]')).toBeNull();
+  });
+
+  it('shows WebAssembly guidance card on encrypted workspace creation when WebAssembly is unavailable', () => {
+    setXWingHpkeWasmEnabled(false);
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      act(() =>
+        root!.render(
+          withTestI18n(
+            <E2eeWorkspaceCreationOption
+              selected
+              supported
+              disabled={false}
+              paidRequired={false}
+              onChange={() => {}}
+            />,
+            createTestI18n({ keyLabels: true })
+          )
+        )
+      );
+      const card = container.querySelector('[data-testid="e2ee-wasm-unavailable-card"]');
+      expect(card).not.toBeNull();
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+    } finally {
+      setXWingHpkeWasmEnabled(true);
     }
   });
 });

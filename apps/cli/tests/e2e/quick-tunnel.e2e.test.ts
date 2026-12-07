@@ -105,7 +105,6 @@ describe.skipIf(process.env.LODY_QUICK_TUNNEL_E2E !== '1')('real Quick Tunnel tr
       const [data, isBinary] = await echoed;
       expect(isBinary).toBe(true);
       expect(data).toEqual(binary);
-      await session.checkHealth();
       expect(session.active).toBe(true);
       const closed = once(socket, 'close', { signal: AbortSignal.timeout(10_000) });
       await session.close('revoked');

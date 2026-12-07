@@ -5,7 +5,7 @@ import { createPostHogPrivacy } from '../src/lib/posthog-privacy';
 import { identifyPostHogUser } from '../src/lib/posthog-identity';
 import { writeDeviceUsageSharing } from '../src/lib/usage-sharing';
 
-it('projects persisted batches by default and blocks uploads after opt-out', () => {
+it('uploads application events as captured, keeps SDK events and fields closed, and blocks uploads after opt-out', () => {
   window.localStorage.clear();
   writeDeviceUsageSharing(false);
   const blocked: unknown[] = [];
@@ -89,6 +89,11 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
       });
       expect(sent).toEqual([
         [
+          { event: 'synthetic-private-name', properties: { platform: 'web' } },
+          {
+            event: 'session/open_in_ide_clicked',
+            properties: { $lib: 'web', platform: 'web' },
+          },
           {
             event: 'session/message_submit_requested',
             offset: 0,
@@ -97,6 +102,7 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               token: 'project',
               distinct_id: 'synthetic_123',
               platform: 'web',
+              user_id: 'me@example.test',
               cli_type: 'builtin',
               agent_type: 'claude',
             },
@@ -108,9 +114,10 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               distinct_id: 'synthetic_123',
               platform: 'web',
               cli_type: 'custom',
-              agent_type: 'other',
+              agent_type: 'PRIVATE_CUSTOM_AGENT',
               is_first_message: true,
               project_kind: 'local',
+              workspace_id: 'private_ws',
             },
           },
           {
@@ -132,6 +139,7 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               platform: 'web',
               wall_kind: 'free_session_limit',
               upgrade_cta_visible: false,
+              workspace_id: 'private_ws',
             },
           },
         ],

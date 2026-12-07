@@ -129,6 +129,8 @@ const pointerClick = async (element: HTMLElement) => {
     element.dispatchEvent(new MouseEvent('mouseup', init));
     element.click();
   });
+  // Base UI defers mouse opening until the frame after focus; microtasks do not advance it.
+  await act(async () => vi.advanceTimersToNextFrame());
   await settle();
 };
 
@@ -138,6 +140,7 @@ describe('GitCommitIdentitySection failure recovery', () => {
   let store: ReturnType<typeof createStore>;
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
     await initI18n('en');
     container = document.createElement('div');
     document.body.append(container);
@@ -154,6 +157,7 @@ describe('GitCommitIdentitySection failure recovery', () => {
     act(() => root.unmount());
     container.remove();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   const renderSection = () =>

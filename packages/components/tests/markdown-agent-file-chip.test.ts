@@ -11,6 +11,7 @@ import { createAgentFileLinkIndex } from '../src/lib/agent-file-link-index';
 import type { FileWorkspaceProviderEntry } from '../src/lib/file-workspace-provider';
 import { toast } from '../src/lib/toast';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
+import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
 import { writeTextToClipboard } from '../src/lib/clipboard';
 
 vi.mock('../src/lib/clipboard', () => ({
@@ -250,5 +251,95 @@ describe('agent file links in finished turns', () => {
     await act(async () => render(false));
     expect(container?.querySelector('code')).toBeNull();
     expect(container?.querySelector('button[title]')).not.toBeNull();
+  });
+
+  it.each([false, true])(
+    'renders clickable file:// Markdown links with line anchors and opens or copies them (streaming=%s)',
+    async (isStreaming) => {
+      const open = vi.fn();
+      const index = createAgentFileLinkIndex();
+      const text =
+        'See [notes.md](file:///Users/demo/my%20docs/notes.md#L10-L20), ' +
+        '[guide.md](file://localhost/Users/demo/guide.md:8), ' +
+        '[win.md](file:///C:/Users/demo/win.md#L3), and ' +
+        '[remote.md](file://evil.example/remote.md).';
+
+      await act(async () =>
+        root?.render(
+          createElement(
+            AgentFileLinkIndexContext.Provider,
+            { value: index },
+            createElement(MarkdownRenderer, {
+              text,
+              isStreaming,
+              onAgentFileLinkClick: open,
+            })
+          )
+        )
+      );
+
+      const buttons = [...(container?.querySelectorAll<HTMLButtonElement>('button[title]') ?? [])];
+      expect(buttons.map((button) => button.textContent?.trim())).toEqual([
+        'notes.md',
+        'guide.md',
+        'win.md',
+      ]);
+      expect(container?.querySelector('a')).toBeNull();
+      expect(container?.textContent).toContain('remote.md');
+
+      await act(async () => buttons[0]!.click());
+      expect(open).toHaveBeenLastCalledWith('file:///Users/demo/my%20docs/notes.md#L10-L20');
+      expect(resolveDirectMarkdownFileOpenTarget(open.mock.lastCall![0])).toMatchObject({
+        filePath: '/Users/demo/my docs/notes.md',
+        startLine: 10,
+        endLine: 20,
+      });
+
+      await act(async () => buttons[1]!.click());
+      expect(resolveDirectMarkdownFileOpenTarget(open.mock.lastCall![0])).toMatchObject({
+        filePath: '/Users/demo/guide.md',
+        startLine: 8,
+      });
+
+      await act(async () => buttons[2]!.click());
+      expect(resolveDirectMarkdownFileOpenTarget(open.mock.lastCall![0])).toMatchObject({
+        filePath: 'C:/Users/demo/win.md',
+        startLine: 3,
+      });
+    }
+  );
+
+  it('copies the decoded host path when a file:// link has no opener and degrades to text in readonly shares', async () => {
+    await act(async () =>
+      root?.render(
+        createElement(MarkdownRenderer, {
+          text: 'Open [notes.md](file:///Users/demo/my%20docs/notes.md#L10-L20)',
+          isStreaming: false,
+        })
+      )
+    );
+
+    const button = container!.querySelector<HTMLButtonElement>('button[title]');
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    expect(writeTextToClipboard).toHaveBeenLastCalledWith('/Users/demo/my docs/notes.md');
+    expect(toast.success).toHaveBeenLastCalledWith('File path copied');
+
+    await act(async () =>
+      root?.render(
+        createElement(
+          SessionReadonlyContext.Provider,
+          { value: true },
+          createElement(MarkdownRenderer, {
+            text: 'Open [notes.md](file:///Users/demo/my%20docs/notes.md#L10-L20)',
+            isStreaming: false,
+          })
+        )
+      )
+    );
+
+    expect(container?.querySelector('button[title]')).toBeNull();
+    expect(container?.querySelector('a')).toBeNull();
+    expect(container?.textContent).toContain('Open notes.md');
   });
 });

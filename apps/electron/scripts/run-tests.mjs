@@ -22,6 +22,7 @@ export const ELECTRON_TEST_GROUPS = [
     ],
     files: [
       'src/devbar.test.mjs',
+      'src/main/auth-fetch.test.mjs',
       'src/main/auth-storage.test.mjs',
       'src/main/renderer-process-gone.test.mjs',
       'src/main/desktop-log-core.test.mjs',
@@ -29,6 +30,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/close-focused-tab-or-window.test.mjs',
       'src/main/companion-window-policy.test.mjs',
       'src/main/today-window-lifecycle.test.mjs',
+      'src/main/embed-frames.test.mjs',
       'src/main/context-menu-template.test.mjs',
       'src/main/window-persistence-core.test.mjs',
       'src/main/window-theme.test.mjs',
@@ -39,6 +41,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/local-file-resource.test.mjs',
       'src/main/services/local-html-preview.test.mjs',
       'src/main/services/local-path-launcher-core.test.mjs',
+      'src/main/services/native-session-read.test.mjs',
       'src/main/services/notification-delivery.test.mjs',
       'src/main/services/public-browser-state.test.mjs',
       'src/main/services/app-updater-linux-install.test.mjs',

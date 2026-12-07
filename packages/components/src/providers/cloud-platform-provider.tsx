@@ -74,6 +74,7 @@ function toWorkspaceSummary(
     contentModeVersion?: number;
     cryptoOrgId?: string;
     genesisHash?: string;
+    membershipId?: string;
   },
   role: string | undefined
 ): WorkspaceSummary {
@@ -88,6 +89,7 @@ function toWorkspaceSummary(
       : { contentModeVersion: organization.contentModeVersion }),
     ...(organization.cryptoOrgId === undefined ? {} : { cryptoOrgId: organization.cryptoOrgId }),
     ...(organization.genesisHash === undefined ? {} : { genesisHash: organization.genesisHash }),
+    ...(organization.membershipId === undefined ? {} : { membershipId: organization.membershipId }),
   };
 }
 
@@ -259,7 +261,7 @@ export function CloudPlatformProvider({
             prepareCreation: (request) => native.prepareCreation(request),
             runtime: {
               createMemberInvitation: (input) => native.createMemberInvitation(input),
-              prepareMemberJoin: (offer) => native.prepareMemberJoin(offer),
+              prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
               approveMemberJoin: (workspaceId, requestId, mode) =>
@@ -271,8 +273,8 @@ export function CloudPlatformProvider({
                 native.rejectMemberJoin(workspaceId, requestId),
               revokeMemberInvitation: (workspaceId, token) =>
                 native.revokeMemberInvitation(workspaceId, token),
-              claimMemberJoin: (workspaceId, requestId) =>
-                native.claimMemberJoin(workspaceId, requestId),
+              claimMemberJoin: (workspaceId, requestId, recoveryAnchor) =>
+                native.claimMemberJoin(workspaceId, requestId, recoveryAnchor),
               personalPairingOffer: (workspaceId) => native.personalPairingOffer(workspaceId),
               preparePersonalJoin: (offer) => native.preparePersonalJoin(offer),
               pendingPersonalJoin: (workspaceId) => native.pendingPersonalJoin(workspaceId),
@@ -284,18 +286,28 @@ export function CloudPlatformProvider({
                 native.claimPersonalJoin(workspaceId, pairingSessionId),
               cancelPersonalJoin: (workspaceId, pairingSessionId) =>
                 native.cancelPersonalJoin(workspaceId, pairingSessionId),
-              requestAccountPairing: (input) =>
-                withAccountPairingCode(
+              requestAccountPairing: (input) => {
+                const allHints = accountPairingHints(workspacesStore.get());
+                const targetWorkspaceId = input.workspace?.workspaceId ?? input.workspaceId;
+                const matchedHint = targetWorkspaceId
+                  ? allHints.find((item) => item.workspaceId === targetWorkspaceId)
+                  : undefined;
+                const hints = input.workspace
+                  ? [matchedHint ? { ...matchedHint, ...input.workspace } : input.workspace]
+                  : allHints;
+                return withAccountPairingCode(
                   native.requestAccountPairing(
                     {
                       pairingString: input.pairingString,
                       expiresAt: input.expiresAt,
                       preserveExisting: input.preserveExisting,
-                      workspaceId: input.workspace?.workspaceId,
+                      workspaceId: targetWorkspaceId,
+                      primaryWorkspace: input.primaryWorkspace,
                     },
-                    input.workspace ? [input.workspace] : accountPairingHints(workspacesStore.get())
+                    hints
                   )
-                ),
+                );
+              },
               accountPairingRequest: () =>
                 withAccountPairingCode(
                   native.accountPairingRequest(accountPairingHints(workspacesStore.get()))
@@ -340,6 +352,8 @@ export function CloudPlatformProvider({
               updateKeys: (workspaceId) => native.updateKeys(workspaceId),
               revokeDevice: (workspaceId, signingPublicKey, confirmation) =>
                 native.revokeDevice(workspaceId, signingPublicKey, confirmation),
+              revokeDeviceAndRotate: (workspaceId, signingPublicKey) =>
+                native.revokeDeviceAndRotate(workspaceId, signingPublicKey),
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
@@ -355,6 +369,14 @@ export function CloudPlatformProvider({
                 native.prepareDispatch(workspaceId, machineId, input),
               signScheduleDeclaration: (workspaceId, document, manualRunKey) =>
                 native.signScheduleDeclaration(workspaceId, document, manualRunKey),
+              ...(native.signForkClaimResolution
+                ? {
+                    signForkClaimResolution: (workspaceId, input) =>
+                      native.signForkClaimResolution!(workspaceId, input),
+                  }
+                : {}),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
               acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
                 native.acceptDispatchResponse(workspaceId, machineId, input, frame),
               irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),
@@ -373,6 +395,7 @@ export function CloudPlatformProvider({
                 native.close(workspaceId, expectedAccountId, readerOwner),
               readIdentity: (input) => native.readIdentity(input),
               status: (workspaceId) => native.status(workspaceId),
+              upgradeHalt: (workspaceId) => native.upgradeHalt(workspaceId),
               ingestLedgerRecords: (workspaceId, page) =>
                 native.ingestLedgerRecords(workspaceId, page),
               ledgerView: (workspaceId) => native.ledgerView(workspaceId),

@@ -124,6 +124,15 @@ export function splitMcpAuthentication(connection: McpConnectionSpec): {
   };
 }
 
+/**
+ * The credential-free identity of a connection: what local credentials are bound
+ * to, and what a readiness observation is checked against. Changing it
+ * invalidates every stored sign-in, so keep it byte-stable.
+ */
+export function mcpConnectionIdentity(connection: McpConnectionSpec | undefined): string {
+  return connection ? JSON.stringify(splitMcpAuthentication(connection).connection) : '';
+}
+
 export function publicMcpServer(entry: WorkspaceMcpServerMeta): WorkspaceMcpServerMeta {
   return {
     id: entry.id,

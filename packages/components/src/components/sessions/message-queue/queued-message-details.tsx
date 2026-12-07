@@ -9,8 +9,9 @@ import {
 } from '@/lib/scroll-edge-fade';
 import { File as FileIcon, Pencil } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { MessageQueueItem, SessionId, SessionInputBlock } from '@lody/shared';
+import { readMessageAuthor, type MessageQueueItem, type SessionId, type SessionInputBlock } from '@lody/shared';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
+import { formatExternalAuthorOrigin } from '@/components/ai-gui/message-author-identity';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -166,8 +167,18 @@ export function QueuedMessageDetails({
   );
   const queuedAt = useQueuedTime(item.timestamp);
   const yes = t('sessions.messageQueue.details.on', 'On');
+  const author = readMessageAuthor(item.author);
   const rows: { term: string; value: ReactNode }[] = [];
-  if (item.userName || senderAvatar)
+  if (author?.kind === 'external') {
+    rows.push({
+      term: t('sessions.messageQueue.details.sender', 'From'),
+      value: (
+        <span {...stylex.props(styles.value)}>
+          {formatExternalAuthorOrigin(t, author).sourceWithArtifact}
+        </span>
+      ),
+    });
+  } else if (item.userName || senderAvatar)
     rows.push({
       term: t('sessions.messageQueue.details.sender', 'From'),
       value: (

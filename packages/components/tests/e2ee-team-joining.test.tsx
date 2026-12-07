@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import React, { act } from 'react';
+import { ledgerVector } from './e2ee-ledger-vector';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Result } from 'effect';
 import { exportVerifiedState } from '@lody/e2ee-core/protocol';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import { appendLedgerHistory, bytesToHex } from '../src/lib/e2ee-ledger-history';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,11 +18,16 @@ import {
   E2eeTeamSettingsHost,
   memberInvitationUrl,
 } from '../src/components/settings/e2ee-team-settings';
+import { computeMemberJoinRequestMac, generateMemberLinkSecret } from '@lody/e2ee-client/member';
 import {
+  deleteMemberInviteLinkSecret,
   desktopMemberJoinLink,
   memberJoinPath,
   parseMemberOffer,
+  readMemberInviteLinkSecret,
+  readMemberOfferWithSecret,
   sameMemberOffer,
+  saveMemberInviteLinkSecret,
 } from '../src/lib/e2ee-member-offer';
 import { resolveDesktopInviteDeepLinkPath } from '../src/lib/desktop-invite-deep-link';
 vi.mock('react-i18next', () => {
@@ -35,14 +42,15 @@ vi.mock('../src/components/settings/invite-member-dialog', async (importOriginal
   ),
 }));
 const offer: E2eeMemberOffer = {
-  version: 1,
+  version: 2,
   workspaceId: 'team',
   genesisHash: '11'.repeat(32),
-  genesisRecordHex: 'abcd',
   endorser: '22'.repeat(32),
   token: '33'.repeat(32),
   mode: 'link',
   expiresAt: 2000,
+  checkpointPosition: 258,
+  checkpointHash: '44'.repeat(32),
 };
 const application = (
   id: string,
@@ -85,6 +93,8 @@ describe('encrypted team joining', () => {
   let root: Root, container: HTMLDivElement;
   beforeEach(() => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    window.localStorage.clear();
+    window.sessionStorage.clear();
     vi.useFakeTimers();
     vi.setSystemTime(1000);
     container = document.createElement('div');
@@ -203,10 +213,10 @@ describe('encrypted team joining', () => {
     expect(claims).toBe(3);
     await act(async () => vi.advanceTimersByTimeAsync(2000));
     expect(claims).toBe(4);
-    // The fast cadence is bounded; after two minutes it returns to 10 s.
+    // The fast cadence is bounded; after two minutes it returns to 5 s.
     await act(async () => vi.advanceTimersByTimeAsync(120_500 - 3500));
     const slow = claims;
-    await act(async () => vi.advanceTimersByTimeAsync(9999));
+    await act(async () => vi.advanceTimersByTimeAsync(4999));
     expect(claims).toBe(slow);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(claims).toBe(slow + 1);
@@ -281,9 +291,13 @@ describe('encrypted team joining', () => {
   );
   it('shows saved request progress after a lost submit response without another consent request', async () => {
     let saved = false;
+    // The link carries only the genesis hash; the join uses the preview's verified record.
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    const joined: unknown[] = [];
     const runtime = {
-      pendingMemberJoin: async () => (saved ? { offer, requestId: 'original' } : null),
-      prepareMemberJoin: async () => {
+      pendingMemberJoin: async () => (saved ? { offer: link, requestId: 'original' } : null),
+      prepareMemberJoin: async (value: unknown) => {
+        joined.push(value);
         saved = true;
         throw new Error('lost acknowledgement');
       },
@@ -291,13 +305,14 @@ describe('encrypted team joining', () => {
     };
     await render(
       <E2eeMemberJoin
-        offer={offer}
+        offer={link}
         runtime={runtime}
         accountId="account"
         emailVerified
         preview={{
           status: 'available',
-          offer,
+          offer: link,
+          genesisRecordHex: ledgerVector.records[0]!.hex,
           workspaceName: 'Team',
           workspaceSlug: 'team',
           recipientEmailMasked: null,
@@ -312,6 +327,7 @@ describe('encrypted team joining', () => {
     await act(async () => button('e2ee.team.submit').click());
     await settle();
     expect(saved).toBe(true);
+    expect(joined).toEqual([{ ...link, genesisRecordHex: ledgerVector.records[0]!.hex }]);
     expect(container.textContent).toContain('e2ee.team.waitingApproval');
     expect(container.querySelector('[aria-current="step"]')?.getAttribute('data-join-step')).toBe(
       'approval'
@@ -775,12 +791,7 @@ describe('encrypted team joining', () => {
   ] as const)(
     'uses verified personal management facts without a local agent: %s / %s / credential %s',
     async (deviceKind, memberRole, hasDeviceCredential, allowed) => {
-      const vector = JSON.parse(
-        readFileSync(
-          join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'),
-          'utf8'
-        )
-      ) as { anchor: string; records: { hex: string; hash: string }[] };
+      const vector = ledgerVector;
       const history = appendLedgerHistory(
         null,
         {
@@ -868,29 +879,78 @@ describe('encrypted team joining', () => {
     expect(sameMemberOffer(signed, { ...offer, signature: 'bb'.repeat(64) })).toBe(true);
   });
   it.each([
-    ['version', 2],
+    ['version', 1],
     ['workspaceId', 'other'],
     ['genesisHash', '99'.repeat(32)],
-    ['genesisRecordHex', 'cdef'],
     ['endorser', '99'.repeat(32)],
     ['token', '99'.repeat(32)],
     ['mode', 'email'],
     ['expiresAt', 3000],
+    ['checkpointPosition', 129],
+    ['checkpointHash', '99'.repeat(32)],
   ])('rejects a different %s when matching invitation pins', (key, value) => {
     const changed = { ...offer, [key]: value } as E2eeMemberOffer;
     expect(sameMemberOffer(offer, changed)).toBe(false);
     expect(sameMemberOffer(changed, offer)).toBe(false);
   });
-  it.each([2049, 8192])('accepts a %i-byte genesis through link and desktop handoff', (size) => {
+  it('refuses to join with a preview genesis record that does not hash to the link pin', async () => {
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    let prepared = false;
+    const runtime = {
+      pendingMemberJoin: async () => null,
+      prepareMemberJoin: async () => {
+        prepared = true;
+        return { requestId: 'request', state: 'pending' as const };
+      },
+      claimMemberJoin: async () => ({ state: 'pending', ready: false }),
+    };
+    const genesis = ledgerVector.records[0]!.hex;
+    for (const tampered of [
+      ledgerVector.records[1]!.hex,
+      genesis.slice(0, 200) + (genesis[200] === '0' ? '1' : '0') + genesis.slice(201),
+      undefined,
+    ]) {
+      await render(
+        <E2eeMemberJoin
+          offer={link}
+          runtime={runtime}
+          accountId="account"
+          emailVerified
+          preview={{
+            status: 'available',
+            offer: link,
+            ...(tampered === undefined ? {} : { genesisRecordHex: tampered }),
+            workspaceName: 'Team',
+            workspaceSlug: 'team',
+            recipientEmailMasked: null,
+            matchesRecipient: null,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await act(async () => button('e2ee.team.submit').click());
+      await settle();
+      expect(prepared).toBe(false);
+      expect(container.textContent).toContain('e2ee.team.retryOriginal');
+    }
+  });
+  it('keeps links compact: no genesis record or endorsement even for the largest invitation', () => {
     const large = {
       ...offer,
-      genesisRecordHex: 'ab'.repeat(size),
+      genesisRecordHex: 'ab'.repeat(8192),
+      signature: 'cd'.repeat(3405),
       workspaceId: 'a'.repeat(128),
       expiresAt: Number.MAX_SAFE_INTEGER,
     };
-    expect(parseMemberOffer(JSON.stringify(large))).toEqual(large);
+    const { genesisRecordHex: _record, signature: _signature, ...pins } = large;
+    const path = memberJoinPath(large);
+    expect(path.length).toBeLessThan(1024);
+    expect(parseMemberOffer(decodeURIComponent(path.slice(path.indexOf('=') + 1)))).toEqual(pins);
     expect(resolveDesktopInviteDeepLinkPath(desktopMemberJoinLink(large))).toBe(
-      memberJoinPath(large)
+      memberJoinPath(pins)
     );
   });
   it.each([
@@ -898,6 +958,7 @@ describe('encrypted team joining', () => {
     { genesisRecordHex: '' },
     { genesisRecordHex: 'abc' },
     { genesisRecordHex: 'AB' },
+    { version: 1 },
     { workspaceId: '' },
     { workspaceId: 'a'.repeat(129) },
     { workspaceId: 'team/name' },
@@ -906,8 +967,18 @@ describe('encrypted team joining', () => {
     { expiresAt: -1 },
     { expiresAt: 1.5 },
     { expiresAt: Number.MAX_SAFE_INTEGER + 1 },
+    { checkpointPosition: 130 },
+    { checkpointPosition: -129 },
+    { checkpointPosition: undefined },
+    { checkpointHash: 'AB'.repeat(32) },
+    { checkpointHash: undefined },
   ])('rejects invitation pins outside the protocol bounds (case %#)', (invalid) => {
     expect(parseMemberOffer(JSON.stringify({ ...offer, ...invalid }))).toBeNull();
+  });
+  it('accepts a relay preview without the genesis record and matches it to the link offer', () => {
+    const { genesisRecordHex: _record, ...preview } = offer;
+    expect(parseMemberOffer(JSON.stringify(preview))).toEqual(preview);
+    expect(sameMemberOffer(preview, offer)).toBe(true);
   });
   it('accepts the minimum expiry and workspace identifier alphabet, but bounds total input', () => {
     const minimum = { ...offer, workspaceId: 'Team_123-abc', expiresAt: 1 };
@@ -1192,5 +1263,655 @@ describe('encrypted team joining', () => {
     );
     await settle();
     expect(container.textContent).toContain('e2ee.team.pinMismatch');
+  });
+
+  it('shows WebAssembly guidance card and blocks joining when WebAssembly is unavailable', async () => {
+    setXWingHpkeWasmEnabled(false);
+    try {
+      const runtime = {
+        memberJoinPrepare: async () => {
+          throw new Error('must not prepare join without WebAssembly');
+        },
+        memberJoinSubmit: async () => {
+          throw new Error('must not submit join without WebAssembly');
+        },
+        memberJoinStatus: async () => null,
+      } as unknown as E2eeWorkspaceRuntime;
+      await render(
+        <E2eeMemberJoin
+          offer={offer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      const card = container.querySelector('[data-testid="e2ee-wasm-unavailable-card"]');
+      expect(card).not.toBeNull();
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+      expect(container.querySelector('[data-testid="e2ee-invitation-submit"]')).toBeNull();
+    } finally {
+      setXWingHpkeWasmEnabled(true);
+    }
+  });
+
+  it('stops first-use polling on snapshot-budget-exceeded and retries with an admin checkpoint anchor', async () => {
+    vi.useFakeTimers();
+    try {
+      const claims: Array<{
+        workspaceId: string;
+        requestId: string;
+        recoveryAnchor?: { checkpointPosition: number; checkpointHash: string };
+      }> = [];
+      const emailOffer = { ...offer, mode: 'email' as const };
+      const runtime = {
+        prepareMemberJoin: async () => ({ requestId: 'r-budget', state: 'pending' as const }),
+        pendingMemberJoin: async () => ({
+          offer: emailOffer,
+          requestId: 'r-budget',
+          joined: false,
+        }),
+        claimMemberJoin: async (
+          workspaceId: string,
+          requestId: string,
+          recoveryAnchor?: { checkpointPosition: number; checkpointHash: string }
+        ) => {
+          claims.push({ workspaceId, requestId, recoveryAnchor });
+          if (!recoveryAnchor) throw new Error('e2ee_snapshot-budget-exceeded');
+          return { state: 'committed' as const, ready: true };
+        },
+      };
+      await render(
+        <E2eeMemberJoin
+          offer={emailOffer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer: emailOffer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(claims).toHaveLength(1);
+      expect(claims[0]!.recoveryAnchor).toBeUndefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(claims).toHaveLength(1);
+      const panel = container.querySelector('[data-testid="e2ee-recovery-anchor-panel"]');
+      expect(panel).not.toBeNull();
+      const input = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-input"]'
+      ) as HTMLInputElement;
+      const hash = 'ab'.repeat(32);
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      await act(async () => {
+        setter.call(input, `129:${hash}`);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const submitBtn = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-submit"]'
+      ) as HTMLButtonElement;
+      await act(async () => {
+        submitBtn.click();
+      });
+      await settle();
+      expect(claims).toHaveLength(2);
+      expect(claims[1]).toEqual({
+        workspaceId: emailOffer.workspaceId,
+        requestId: 'r-budget',
+        recoveryAnchor: { checkpointPosition: 129, checkpointHash: hash },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops polling and shows upgrade guidance on e2ee_upgrade-required', async () => {
+    vi.useFakeTimers();
+    try {
+      let claimCalls = 0;
+      const runtime = {
+        prepareMemberJoin: async () => ({ requestId: 'r-upgrade', state: 'pending' as const }),
+        pendingMemberJoin: async () => ({
+          offer,
+          requestId: 'r-upgrade',
+          joined: false,
+        }),
+        claimMemberJoin: async () => {
+          claimCalls++;
+          throw new Error('e2ee_upgrade-required');
+        },
+      };
+      await render(
+        <E2eeMemberJoin
+          offer={offer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(claimCalls).toBe(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(claimCalls).toBe(1);
+      const upgradePanel = container.querySelector('[data-testid="e2ee-upgrade-required-panel"]');
+      expect(upgradePanel).not.toBeNull();
+      expect(upgradePanel?.textContent).toContain('e2ee.team.joinUpgrade');
+      expect(upgradePanel?.textContent).not.toContain('e2ee.team.downloadDesktop');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-shows recovery anchor input and stops polling when submitted recovery anchor is rejected', async () => {
+    vi.useFakeTimers();
+    try {
+      const emailOffer = {
+        version: 2 as const,
+        workspaceId: 'ws-email-bad-anchor',
+        token: '33'.repeat(32),
+        genesisHash: '11'.repeat(32),
+        expiresAt: Date.now() + 60_000,
+        mode: 'email' as const,
+      };
+      let claimCalls = 0;
+      const runtime = {
+        prepareMemberJoin: async () => ({ requestId: 'r-bad-anchor', state: 'pending' as const }),
+        pendingMemberJoin: async () => ({
+          offer: emailOffer,
+          requestId: 'r-bad-anchor',
+          joined: false,
+        }),
+        claimMemberJoin: async (
+          _ws: string,
+          _req: string,
+          recoveryAnchor?: { checkpointPosition: number; checkpointHash: string }
+        ) => {
+          claimCalls++;
+          if (!recoveryAnchor) throw new Error('e2ee_snapshot-budget-exceeded');
+          throw new Error('e2ee_conflict');
+        },
+      };
+      await render(
+        <E2eeMemberJoin
+          offer={emailOffer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer: emailOffer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(claimCalls).toBe(1);
+      const input = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-input"]'
+      ) as HTMLInputElement;
+      expect(input).not.toBeNull();
+      const badAnchor = `129:${'ab'.repeat(32)}`;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(input, badAnchor);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        (
+          container.querySelector(
+            '[data-testid="e2ee-recovery-anchor-submit"]'
+          ) as HTMLButtonElement
+        ).click();
+      });
+      await settle();
+      expect(claimCalls).toBe(2);
+      const reopenedInput = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-input"]'
+      ) as HTMLInputElement;
+      expect(reopenedInput).not.toBeNull();
+      expect(reopenedInput.value).toBe(badAnchor);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(claimCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects position-0 recovery anchor whose hash does not match genesis and immediately halts reopened upgrade-required joins', async () => {
+    const emailOffer = {
+      version: 2 as const,
+      workspaceId: 'ws-email-pos0',
+      token: '44'.repeat(32),
+      genesisHash: '11'.repeat(32),
+      expiresAt: Date.now() + 60_000,
+      mode: 'email' as const,
+    };
+    let claimCalls = 0;
+    await render(
+      <E2eeMemberJoin
+        offer={emailOffer}
+        runtime={{
+          prepareMemberJoin: async () => ({ requestId: 'r-pos0', state: 'pending' as const }),
+          pendingMemberJoin: async () => ({
+            offer: emailOffer,
+            requestId: 'r-pos0',
+            upgradeRequired: true,
+          }),
+          claimMemberJoin: async () => {
+            claimCalls++;
+            return { ready: false, state: 'pending' as const };
+          },
+        }}
+        accountId="u1"
+        emailVerified
+        preview={undefined}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(claimCalls).toBe(0);
+    expect(container.querySelector('[data-testid="e2ee-upgrade-required-panel"]')).not.toBeNull();
+  });
+
+  it('accountPairingHints preserves valid membershipId for non-owner members', async () => {
+    const { accountPairingHints } = await import('@/lib/e2ee-account-pairing-ipc');
+    const membershipId = '22'.repeat(16);
+    const genesisHash = '11'.repeat(32);
+    expect(
+      accountPairingHints({
+        status: 'ready',
+        workspaces: [
+          {
+            id: 'ws-member',
+            name: 'Team',
+            slug: 'team',
+            role: 'member',
+            contentMode: 'e2ee',
+            genesisHash,
+            membershipId,
+          },
+        ],
+      })
+    ).toEqual([{ workspaceId: 'ws-member', name: 'Team', genesisHash, membershipId }]);
+  });
+
+  it('attaches #fragment linkSecret on self-shared link creation, scrubs hash on invitee open, verifies requestMac and approves cleanly', async () => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    const createInputs: unknown[] = [];
+    const linkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '77'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    const keyPackageHex = JSON.stringify({
+      version: 2,
+      evidenceHex: 'aa'.repeat(32),
+      credentialHash: 'cc'.repeat(32),
+      bindingSignature: 'dd'.repeat(96),
+    });
+    let currentItems: E2eeMemberReplies['pending']['items'] = [];
+    const approvedIds: string[] = [];
+    const teamRuntime = {
+      createMemberInvitation: async (input: unknown) => {
+        createInputs.push(input);
+        return linkOffer;
+      },
+      memberJoinRequests: async () => ({
+        invitations: [linkOffer],
+        items: currentItems,
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async (_ws: string, requestId: string) => {
+        approvedIds.push(requestId);
+        return { admitted: true, keyPending: false, keyDelivery: 'delivered' as const };
+      },
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+
+    await render(
+      <E2eeTeamSettings
+        runtime={teamRuntime}
+        workspaceId={linkOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    // Admin creates a self-shared link: linkSecret stays local + #fragment, never sent to server.
+    const createLinkButton = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'e2ee.team.createLink'
+    );
+    expect(createLinkButton).toBeTruthy();
+    await act(async () => {
+      createLinkButton!.click();
+    });
+    await settle();
+
+    expect(createInputs).toEqual([{ workspaceId: linkOffer.workspaceId, mode: 'link' }]);
+    const savedSecret = readMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token);
+    expect(savedSecret).toMatch(/^[A-Za-z0-9_-]{22}$/);
+
+    // Generated URL includes #fragment secret and round-trips through desktop deep link.
+    const sharePath = memberJoinPath(linkOffer, savedSecret!);
+    expect(sharePath).toContain(`&s=${savedSecret}`);
+    expect(resolveDesktopInviteDeepLinkPath(desktopMemberJoinLink(linkOffer, savedSecret!))).toBe(
+      sharePath
+    );
+
+    // Invitee opens the link: #fragment secret is extracted and scrubbed from window.location.hash.
+    window.history.replaceState(null, '', sharePath);
+    const parsed = readMemberOfferWithSecret(linkOffer.token);
+    expect(parsed?.offer.token).toBe(linkOffer.token);
+    expect(parsed?.linkSecret).toBe(savedSecret);
+    expect(window.location.hash).not.toContain('s=');
+
+    // Invitee submits join request with linkSecret -> computes requestMac.
+    const submittedMac = computeMemberJoinRequestMac({
+      linkSecret: parsed!.linkSecret!,
+      workspaceId: linkOffer.workspaceId,
+      genesisHash: linkOffer.genesisHash,
+      token: linkOffer.token,
+      keyPackageHex,
+    });
+    currentItems = [
+      {
+        id: 'req-verified',
+        workspaceId: linkOffer.workspaceId,
+        accountId: 'acct-invitee',
+        keyPackageHex,
+        signingPublicKey: 'ee'.repeat(32),
+        requestId: '11'.repeat(16),
+        source: 'link',
+        state: 'pending',
+        expiresAt: linkOffer.expiresAt,
+        offer: linkOffer,
+        requestMac: submittedMac,
+        applicantName: 'Alice',
+        applicantEmail: 'alice@example.com',
+      },
+    ];
+
+    // Creating admin device refreshes and sees Verified via link, approves, and clears local secret.
+    await render(
+      <E2eeTeamSettings
+        key="after-submit"
+        runtime={teamRuntime}
+        workspaceId={linkOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    const trustBadge = container.querySelector('[data-testid="e2ee-join-trust-status"]');
+    expect(trustBadge?.getAttribute('data-trust')).toBe('verified');
+    expect(trustBadge?.textContent).toBe('e2ee.team.requestTrustVerified');
+    const approveBtn = container.querySelector(
+      '[data-testid="e2ee-join-approve"]'
+    ) as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(false);
+    await act(async () => {
+      approveBtn.click();
+    });
+    await settle();
+    expect(approvedIds).toEqual(['11'.repeat(16)]);
+    expect(readMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token)).toBeNull();
+  });
+
+  it('blocks approval with tamper warning when server omits or forges requestMac or swaps keyPackageHex', async () => {
+    window.localStorage.clear();
+    const linkSecret = generateMemberLinkSecret();
+    const linkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '88'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    saveMemberInviteLinkSecret(
+      linkOffer.workspaceId,
+      linkOffer.token,
+      linkSecret,
+      linkOffer.expiresAt
+    );
+    const genuineKeyPackage = JSON.stringify({ version: 2, evidenceHex: 'aa'.repeat(32) });
+    const swappedKeyPackage = JSON.stringify({ version: 2, evidenceHex: 'ff'.repeat(32) });
+    const genuineMac = computeMemberJoinRequestMac({
+      linkSecret,
+      workspaceId: linkOffer.workspaceId,
+      genesisHash: linkOffer.genesisHash,
+      token: linkOffer.token,
+      keyPackageHex: genuineKeyPackage,
+    });
+    const approvedIds: string[] = [];
+    const teamRuntime = {
+      createMemberInvitation: async () => linkOffer,
+      memberJoinRequests: async () => ({
+        invitations: [linkOffer],
+        items: [
+          {
+            id: 'req-missing-mac',
+            workspaceId: linkOffer.workspaceId,
+            accountId: 'acct-evil-1',
+            keyPackageHex: swappedKeyPackage,
+            signingPublicKey: 'aa'.repeat(32),
+            requestId: 'aa'.repeat(16),
+            source: 'link' as const,
+            state: 'pending' as const,
+            expiresAt: linkOffer.expiresAt,
+            offer: linkOffer,
+            applicantName: 'Missing MAC',
+            applicantEmail: 'evil1@example.com',
+          },
+          {
+            id: 'req-swapped-key',
+            workspaceId: linkOffer.workspaceId,
+            accountId: 'acct-evil-2',
+            keyPackageHex: swappedKeyPackage,
+            signingPublicKey: 'bb'.repeat(32),
+            requestId: 'bb'.repeat(16),
+            source: 'link' as const,
+            state: 'pending' as const,
+            expiresAt: linkOffer.expiresAt,
+            offer: linkOffer,
+            requestMac: genuineMac,
+            applicantName: 'Swapped Key',
+            applicantEmail: 'evil2@example.com',
+          },
+        ],
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async (_ws: string, requestId: string) => {
+        approvedIds.push(requestId);
+        return { admitted: true, keyPending: false };
+      },
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+
+    await render(
+      <E2eeTeamSettings
+        runtime={teamRuntime}
+        workspaceId={linkOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    for (const reqId of ['aa'.repeat(16), 'bb'.repeat(16)]) {
+      const card = container.querySelector(`[data-request-id="${reqId}"]`);
+      expect(
+        card?.querySelector('[data-testid="e2ee-join-trust-status"]')?.getAttribute('data-trust')
+      ).toBe('tampered');
+      expect(card?.querySelector('[data-testid="e2ee-join-tamper-warning"]')?.textContent).toBe(
+        'e2ee.team.requestTrustTamperedDetail'
+      );
+      const approveBtn = card?.querySelector(
+        '[data-testid="e2ee-join-approve"]'
+      ) as HTMLButtonElement;
+      expect(approveBtn.disabled).toBe(true);
+      await act(async () => {
+        approveBtn.click();
+      });
+    }
+    expect(approvedIds).toEqual([]);
+    deleteMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token);
+  });
+
+  it('marks email invitations and other-device links as unverified with safety-code guidance and keeps explicit manual approval', async () => {
+    window.localStorage.clear();
+    const emailOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '99'.repeat(32),
+      mode: 'email',
+      expiresAt: Date.now() + 60_000,
+    };
+    const otherDeviceLinkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '66'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    const approvedIds: string[] = [];
+    const teamRuntime = {
+      createMemberInvitation: async () => emailOffer,
+      memberJoinRequests: async () => ({
+        invitations: [emailOffer, otherDeviceLinkOffer],
+        items: [
+          {
+            id: 'req-email',
+            workspaceId: emailOffer.workspaceId,
+            accountId: 'acct-email',
+            keyPackageHex: JSON.stringify({ version: 2, evidenceHex: '11'.repeat(32) }),
+            signingPublicKey: '11'.repeat(32),
+            requestId: 'cc'.repeat(16),
+            source: 'email' as const,
+            state: 'pending' as const,
+            expiresAt: emailOffer.expiresAt,
+            offer: emailOffer,
+            applicantName: 'Email User',
+            applicantEmail: 'email@example.com',
+          },
+          {
+            id: 'req-other-device',
+            workspaceId: otherDeviceLinkOffer.workspaceId,
+            accountId: 'acct-other',
+            keyPackageHex: JSON.stringify({ version: 2, evidenceHex: '22'.repeat(32) }),
+            signingPublicKey: '22'.repeat(32),
+            requestId: 'dd'.repeat(16),
+            source: 'link' as const,
+            state: 'pending' as const,
+            expiresAt: otherDeviceLinkOffer.expiresAt,
+            offer: otherDeviceLinkOffer,
+            applicantName: 'Other Device Link',
+            applicantEmail: 'other@example.com',
+          },
+        ],
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async (_ws: string, requestId: string) => {
+        approvedIds.push(requestId);
+        return { admitted: true, keyPending: false };
+      },
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+
+    await render(
+      <E2eeTeamSettings
+        runtime={teamRuntime}
+        workspaceId={emailOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    const emailCard = container.querySelector(`[data-request-id="${'cc'.repeat(16)}"]`);
+    expect(
+      emailCard?.querySelector('[data-testid="e2ee-join-trust-status"]')?.getAttribute('data-trust')
+    ).toBe('unverified');
+    expect(emailCard?.querySelector('[data-testid="e2ee-join-unverified-hint"]')?.textContent).toBe(
+      'e2ee.team.requestTrustEmailDetail'
+    );
+    const emailApprove = emailCard?.querySelector(
+      '[data-testid="e2ee-join-approve"]'
+    ) as HTMLButtonElement;
+    expect(emailApprove.disabled).toBe(false);
+
+    const otherCard = container.querySelector(`[data-request-id="${'dd'.repeat(16)}"]`);
+    expect(
+      otherCard?.querySelector('[data-testid="e2ee-join-trust-status"]')?.getAttribute('data-trust')
+    ).toBe('unverified');
+    expect(otherCard?.querySelector('[data-testid="e2ee-join-unverified-hint"]')?.textContent).toBe(
+      'e2ee.team.requestTrustUnverifiedDetail'
+    );
+
+    await act(async () => {
+      emailApprove.click();
+    });
+    await settle();
+    expect(approvedIds).toEqual(['cc'.repeat(16)]);
   });
 });

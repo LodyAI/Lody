@@ -21,6 +21,7 @@ import {
 } from './schedule-command-client';
 import { executeScheduleCommand, type ScheduleCommandContext } from './schedule-command-service';
 import { publishScheduleEditProposal } from './schedule-proposal';
+import * as workspaceClient from '../workspace';
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -851,5 +852,682 @@ describe('proposing a change to an existing schedule', () => {
       scheduleId: 'with-mcp',
     })) as { schedule: { definition: { mcpServerIds?: string[] } } };
     expect(shownEmpty.schedule.definition.mcpServerIds).toEqual([]);
+  });
+
+  it('allows a human session on a managed cloud daemon to list/propose/propose_edit/pause their own schedules while rejecting non-members, other owners, and E2EE workspaces', async () => {
+    const h = await fixture();
+    h.context.localOnly = false;
+    h.context.auth = { ...h.context.auth, userId: 'svc_ws_workspace' };
+    h.context.requesterSessionId = 'session' as never;
+    h.notificationSync.mockResolvedValue(true);
+    h.owner('member-alice');
+
+    let allowedMembers = new Set(['member-alice']);
+    const authorizeMember = vi.fn(async ({ ownerId }: { ownerId: string }) =>
+      allowedMembers.has(ownerId)
+    );
+    h.context.authorizeMember = authorizeMember;
+
+    await h.repository.save({
+      scheduleId: 'alice-sched',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'alice-init',
+      activityId: 'create-alice',
+      create: true,
+    });
+    await h.repository.save({
+      scheduleId: 'bob-sched',
+      draft: h.draft,
+      actorId: 'member-bob',
+      now: 1,
+      activationId: 'bob-init',
+      activityId: 'create-bob',
+      create: true,
+    });
+
+    await expect(
+      executeScheduleCommand(h.context, { action: 'list', limit: 30 })
+    ).resolves.toMatchObject({ matched: 3 });
+
+    vi.stubEnv('LODY_AGENT_SESSION_ID', 'session');
+    const send = useDaemon(h);
+    await expect(
+      send({
+        action: 'propose',
+        requestId: 'cloud-propose',
+        title: 'Cloud nightly',
+        prompt: 'Summarize cloud logs.',
+        rule: { kind: 'daily', hour: 20, minute: 0 },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true, enabled: false });
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose_edit',
+        scheduleId: 'alice-sched',
+        requestId: 'cloud-edit',
+        patch: { prompt: 'Updated Alice prompt' },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true });
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'pause',
+        scheduleId: 'alice-sched',
+        requestId: 'cloud-pause',
+      })
+    ).rejects.toThrow('human confirmation');
+    expect((await h.repository.read('alice-sched'))?.definition.enabled).toBe(true);
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose_edit',
+        scheduleId: 'bob-sched',
+        requestId: 'cloud-edit-bob',
+        patch: { prompt: 'Hijack' },
+      })
+    ).rejects.toThrow('Only the Schedule owner');
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'pause',
+        scheduleId: 'bob-sched',
+        requestId: 'cloud-pause-bob',
+      })
+    ).rejects.toThrow('Only the Schedule owner');
+
+    allowedMembers = new Set();
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'cloud-propose-removed',
+        title: 'Removed',
+        prompt: 'Should fail.',
+        rule: { kind: 'daily', hour: 20, minute: 0 },
+      })
+    ).rejects.toThrow('current workspace member');
+
+    allowedMembers = new Set(['member-alice']);
+    h.context.workspace.contentMode = 'e2ee';
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'cloud-propose-e2ee',
+        title: 'E2EE block',
+        prompt: 'Should fail.',
+        rule: { kind: 'daily', hour: 20, minute: 0 },
+      })
+    ).rejects.toThrow('invoking Session owner');
+  });
+
+  it('gates target-machine CLI actions on managed cloud machines with member auth and managedCloudSchedules capability while keeping private machines strict', async () => {
+    const h = await fixture();
+    h.context.localOnly = false;
+    let capabilities: Record<string, number> = { schedules: 4 };
+    let machineOwnerUserId = 'svc_ws_workspace';
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id === 'machine-machine') {
+        return {
+          meta: {
+            id: 'machine',
+            ownerUserId: machineOwnerUserId,
+            protocolCapabilities: capabilities,
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+
+    h.context.auth = { ...h.context.auth, userId: 'member-alice' };
+    h.context.authorizeMember = vi.fn(async ({ ownerId }) => ownerId === 'member-alice');
+    await h.repository.save({
+      scheduleId: 'alice-cloud',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'alice-init',
+      activityId: 'create-alice',
+      create: true,
+    });
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-cloud',
+        requestId: 'resume-pre-upgrade',
+      })
+    ).rejects.toThrow('Update the target machine CLI to manage cloud schedules');
+
+    capabilities = { schedules: 4, managedCloudSchedules: 1 };
+    const upsertSpy = vi
+      .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
+      .mockResolvedValue({ synced: true });
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-cloud',
+        requestId: 'resume-upgraded',
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'alice-cloud' });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'run',
+        scheduleId: 'alice-cloud',
+        requestId: 'run-upgraded',
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'alice-cloud' });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+
+    h.context.auth = { ...h.context.auth, userId: 'outsider' };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'run',
+        scheduleId: 'alice-cloud',
+        requestId: 'run-outsider',
+      })
+    ).rejects.toThrow('authorized workspace member');
+
+    machineOwnerUserId = 'owner';
+    h.context.auth = { ...h.context.auth, userId: 'member-alice' };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-cloud',
+        requestId: 'resume-private-mismatch',
+      })
+    ).rejects.toThrow('machine owned by the creator');
+  });
+
+  it('uses canRequestMachineForCliToken for direct human CLI access to managed cloud machines while using canUseMachineForCliToken on the cloud daemon', async () => {
+    const h = await fixture();
+    h.context.localOnly = false;
+    h.notificationSync.mockResolvedValue(true);
+
+    let machineOwnerUserId = 'svc_ws_workspace';
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id === 'machine-machine') {
+        return {
+          meta: {
+            id: 'machine',
+            ownerUserId: machineOwnerUserId,
+            protocolCapabilities: { schedules: 4, managedCloudSchedules: 1 },
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+
+    const canRequestSpy = vi
+      .spyOn(workspaceClient, 'canRequestMachineForCliToken')
+      .mockResolvedValue({ allowed: true });
+    const canUseSpy = vi
+      .spyOn(workspaceClient, 'canUseMachineForCliToken')
+      .mockResolvedValue({ allowed: true });
+    const upsertSpy = vi
+      .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
+      .mockResolvedValue({ synced: true });
+
+    await h.repository.save({
+      scheduleId: 'alice-direct',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'alice-direct-init',
+      activityId: 'create-alice-direct',
+      create: true,
+    });
+
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'member-alice',
+      token: 'human-cli-token',
+      machineId: 'laptop-1',
+    };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-direct',
+        requestId: 'resume-direct',
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'alice-direct' });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(canRequestSpy).toHaveBeenCalledTimes(1);
+    expect(canRequestSpy).toHaveBeenCalledWith({
+      token: 'human-cli-token',
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      requesterUserId: 'member-alice',
+    });
+    expect(canUseSpy).not.toHaveBeenCalled();
+
+    machineOwnerUserId = 'owner';
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-direct',
+        requestId: 'resume-private-other',
+      })
+    ).rejects.toThrow('machine owned by the creator');
+
+    canRequestSpy.mockClear();
+    machineOwnerUserId = 'svc_ws_workspace';
+    h.owner('member-alice');
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'svc_ws_workspace',
+      token: 'daemon-svc-token',
+      machineId: 'machine',
+    };
+    h.context.requesterSessionId = 'session' as never;
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'daemon-propose-default',
+        title: 'Cloud cron',
+        prompt: 'Check health.',
+        rule: { kind: 'daily', hour: 9, minute: 0 },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true });
+    expect(canUseSpy).toHaveBeenCalledTimes(1);
+    expect(canUseSpy).toHaveBeenCalledWith({
+      token: 'daemon-svc-token',
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      requesterUserId: 'member-alice',
+    });
+    expect(canRequestSpy).not.toHaveBeenCalled();
+  });
+
+  it('synchronously upserts/deletes single Convex schedule alarms for human CLI mutations on managed cloud machines, aborts local writes on backend failure, and skips private/E2EE/localOnly', async () => {
+    const h = await fixture();
+    h.targetAvailable();
+    h.context.localOnly = false;
+    let machineOwnerUserId = 'svc_ws_workspace';
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id === 'machine-machine') {
+        return {
+          meta: {
+            id: 'machine',
+            ownerUserId: machineOwnerUserId,
+            protocolCapabilities: { schedules: 4, managedCloudSchedules: 1 },
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+
+    const sessionModule = await import('@/commands/session');
+    vi.spyOn(sessionModule, 'validateSessionCreateOptions').mockResolvedValue({} as never);
+    vi.spyOn(workspaceClient, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    const upsertSpy = vi
+      .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
+      .mockResolvedValue({ synced: true });
+    const deleteSpy = vi
+      .spyOn(workspaceClient, 'deleteScheduleAlarmForCliToken')
+      .mockResolvedValue({ deleted: true });
+
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'member-alice',
+      token: 'human-cli-token',
+      machineId: 'laptop-1',
+    };
+
+    upsertSpy.mockRejectedValueOnce(new Error('backend upsert down'));
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'create',
+        scheduleId: 'cloud-one',
+        requestId: 'req-create-fail',
+        draft: h.draft,
+      })
+    ).rejects.toThrow('backend upsert down');
+    expect(await h.repository.read('cloud-one')).toBeNull();
+
+    await executeScheduleCommand(h.context, {
+      action: 'create',
+      scheduleId: 'cloud-one',
+      requestId: 'req-create-ok',
+      draft: h.draft,
+    });
+    expect(upsertSpy).toHaveBeenLastCalledWith({
+      cliToken: 'human-cli-token',
+      workspaceId: 'workspace',
+      lodyMachineId: 'machine',
+      scheduleId: 'cloud-one',
+      enabled: true,
+      trigger: { kind: 'once', at: '2026-09-10T00:00:00.000Z' },
+      activeFrom: expect.any(Number),
+    });
+    expect(await h.repository.read('cloud-one')).not.toBeNull();
+
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'cloud-one',
+      requestId: 'req-edit-ok',
+      draft: {
+        ...h.draft,
+        trigger: { kind: 'interval', everyMs: 600_000, anchorAt: '2026-09-10T00:00:00Z' },
+      },
+    });
+    expect(upsertSpy).toHaveBeenLastCalledWith({
+      cliToken: 'human-cli-token',
+      workspaceId: 'workspace',
+      lodyMachineId: 'machine',
+      scheduleId: 'cloud-one',
+      enabled: true,
+      trigger: { kind: 'interval', everyMs: 600_000, anchorAt: '2026-09-10T00:00:00.000Z' },
+      activeFrom: expect.any(Number),
+    });
+
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'cloud-one',
+      requestId: 'req-pause-ok',
+    });
+    expect(upsertSpy).toHaveBeenLastCalledWith({
+      cliToken: 'human-cli-token',
+      workspaceId: 'workspace',
+      lodyMachineId: 'machine',
+      scheduleId: 'cloud-one',
+      enabled: false,
+      trigger: { kind: 'interval', everyMs: 600_000, anchorAt: '2026-09-10T00:00:00.000Z' },
+      activeFrom: expect.any(Number),
+    });
+
+    await executeScheduleCommand(h.context, {
+      action: 'resume',
+      scheduleId: 'cloud-one',
+      requestId: 'req-resume-ok',
+    });
+    expect(upsertSpy).toHaveBeenLastCalledWith({
+      cliToken: 'human-cli-token',
+      workspaceId: 'workspace',
+      lodyMachineId: 'machine',
+      scheduleId: 'cloud-one',
+      enabled: true,
+      trigger: { kind: 'interval', everyMs: 600_000, anchorAt: '2026-09-10T00:00:00.000Z' },
+      activeFrom: expect.any(Number),
+    });
+
+    deleteSpy.mockRejectedValueOnce(new Error('backend delete down'));
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'delete',
+        scheduleId: 'cloud-one',
+      })
+    ).rejects.toThrow('backend delete down');
+    expect((await h.repository.list()).some((row) => row.scheduleId === 'cloud-one')).toBe(true);
+
+    await executeScheduleCommand(h.context, {
+      action: 'delete',
+      scheduleId: 'cloud-one',
+    });
+    expect(deleteSpy).toHaveBeenLastCalledWith({
+      cliToken: 'human-cli-token',
+      workspaceId: 'workspace',
+      lodyMachineId: 'machine',
+      scheduleId: 'cloud-one',
+    });
+    expect((await h.repository.list()).some((row) => row.scheduleId === 'cloud-one')).toBe(false);
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+
+    h.context.workspace.contentMode = 'e2ee';
+    await h.repository.save({
+      scheduleId: 'e2ee-one',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'e2ee-init',
+      activityId: 'create-e2ee',
+      create: true,
+    });
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'e2ee-one',
+      requestId: 'req-pause-e2ee',
+    });
+    await executeScheduleCommand(h.context, {
+      action: 'delete',
+      scheduleId: 'e2ee-one',
+    });
+
+    h.context.workspace.contentMode = 'plaintext';
+    h.context.localOnly = true;
+    h.context.auth = { ...h.context.auth, userId: 'owner', machineId: 'machine' };
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'schedule',
+      requestId: 'req-pause-local-only',
+    });
+
+    h.context.localOnly = false;
+    machineOwnerUserId = 'owner';
+    await executeScheduleCommand(h.context, {
+      action: 'resume',
+      scheduleId: 'schedule',
+      requestId: 'req-resume-private',
+    });
+    await executeScheduleCommand(h.context, {
+      action: 'delete',
+      scheduleId: 'schedule',
+    });
+
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(deleteSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects { synced: false } before :sr write, keeps { deleted: false } idempotent, cleans up old alarm on machine change, skips replay, and rolls back on :sr write failure', async () => {
+    const h = await fixture();
+    h.targetAvailable();
+    h.context.localOnly = false;
+    const machines: Record<string, { ownerUserId: string }> = {
+      machine: { ownerUserId: 'svc_ws_workspace' },
+      'machine-b': { ownerUserId: 'svc_ws_workspace' },
+      'machine-private': { ownerUserId: 'member-alice' },
+    };
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id.startsWith('machine-') && machines[id.slice('machine-'.length)]) {
+        const key = id.slice('machine-'.length);
+        return {
+          meta: {
+            id: key,
+            ownerUserId: machines[key]!.ownerUserId,
+            protocolCapabilities: { schedules: 4, managedCloudSchedules: 1 },
+          },
+        } as never;
+      }
+      if (id === 'agent-agent') {
+        return {
+          meta: {
+            id: 'agent',
+            machineId: 'machine',
+            name: 'Synthetic',
+            cliType: 'custom',
+            agentType: 'synthetic',
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+    const agentConfigModule = await import('../agent-config-machine-flock');
+    vi.spyOn(agentConfigModule, 'readMergedAgentConfigById').mockImplementation(
+      async (_repo, _workspaceId, targetMachineId, configId) => ({
+        config: {
+          id: configId,
+          machineId: targetMachineId,
+          name: 'Synthetic',
+          cliType: 'custom',
+          agentType: 'synthetic',
+        } as never,
+        source: 'machine-flock',
+      })
+    );
+
+    const sessionModule = await import('@/commands/session');
+    vi.spyOn(sessionModule, 'validateSessionCreateOptions').mockResolvedValue({} as never);
+    vi.spyOn(workspaceClient, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    const upsertSpy = vi
+      .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
+      .mockResolvedValue({ synced: true });
+    const deleteSpy = vi
+      .spyOn(workspaceClient, 'deleteScheduleAlarmForCliToken')
+      .mockResolvedValue({ deleted: true });
+
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'member-alice',
+      token: 'human-cli-token',
+      machineId: 'laptop-1',
+    };
+
+    upsertSpy.mockResolvedValueOnce({ synced: false, reason: 'machine_asleep_reject' });
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'create',
+        scheduleId: 'sync-false',
+        requestId: 'req-sync-false',
+        draft: h.draft,
+      })
+    ).rejects.toThrow('Failed to sync cloud schedule alarm');
+    expect(await h.repository.read('sync-false')).toBeNull();
+
+    await executeScheduleCommand(h.context, {
+      action: 'create',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-create',
+      draft: h.draft,
+    });
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-a-to-b',
+      draft: { ...h.draft, machineId: 'machine-b' },
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'move-sched' })
+    );
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine', scheduleId: 'move-sched' })
+    );
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-a-to-b',
+      draft: { ...h.draft, machineId: 'machine-b' },
+    });
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'move-sched',
+      requestId: 'req-pause-once',
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'move-sched',
+      requestId: 'req-pause-once',
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-b-to-private',
+      draft: { ...h.draft, machineId: 'machine-private' },
+    });
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'move-sched' })
+    );
+
+    await executeScheduleCommand(h.context, {
+      action: 'create',
+      scheduleId: 'rollback-sched',
+      requestId: 'req-rb-create',
+      draft: h.draft,
+    });
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+
+    const originalOpenPersistedDoc = h.context.manager.repo.openPersistedDoc.bind(
+      h.context.manager.repo
+    );
+    let openCount = 0;
+    h.context.manager.repo.openPersistedDoc = async (docId: string) => {
+      openCount += 1;
+      if (docId === 'schedule-rollback-sched' && openCount >= 3) {
+        throw new Error('loro write failure');
+      }
+      return originalOpenPersistedDoc(docId);
+    };
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'edit',
+        scheduleId: 'rollback-sched',
+        requestId: 'req-rb-move',
+        draft: { ...h.draft, machineId: 'machine-b' },
+      })
+    ).rejects.toThrow('loro write failure');
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine', scheduleId: 'rollback-sched' })
+    );
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'rollback-sched' })
+    );
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'rollback-sched' })
+    );
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine', scheduleId: 'rollback-sched' })
+    );
+
+    openCount = 0;
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'pause',
+        scheduleId: 'rollback-sched',
+        requestId: 'req-rb-pause',
+      })
+    ).rejects.toThrow('loro write failure');
+    expect(upsertSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({ enabled: false }));
+    expect(upsertSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({ enabled: true }));
+
+    h.context.manager.repo.openPersistedDoc = originalOpenPersistedDoc;
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    deleteSpy.mockResolvedValueOnce({ deleted: false });
+    await executeScheduleCommand(h.context, {
+      action: 'delete',
+      scheduleId: 'rollback-sched',
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect((await h.repository.list()).some((r) => r.scheduleId === 'rollback-sched')).toBe(false);
   });
 });

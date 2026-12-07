@@ -15,6 +15,7 @@ import {
   type SessionHistoryWriteOperation,
   type SessionHistoryWriteResponse,
   type SessionId,
+  type WorkspaceId,
 } from '@lody/shared';
 import { LoroDocumentManager, SessionDocument } from '../src/lib/loro/doc';
 import { installRoostNodeSessionBackend } from '../src/session/roost-node-session';
@@ -83,7 +84,8 @@ export async function nativeFixture(
   id = `native-contract-${ordinal++}`,
   queued = false,
   factory?: SessionBackendFactory,
-  encryptedDirectory?: string
+  encryptedDirectory?: string,
+  workspaceId?: WorkspaceId
 ) {
   const repo = await LoroRepo.create({});
   const sessionId = id as SessionId;
@@ -100,7 +102,12 @@ export async function nativeFixture(
     (room) => repo.unloadDoc(room),
     undefined,
     factory,
-    encryptedDirectory
+    encryptedDirectory,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    workspaceId
   );
   doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
   doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
@@ -255,7 +262,6 @@ export async function coldHistoryHandlerFixture(
       repo,
       workspaceId: 'test-workspace',
       encryptedWorkspace: encrypted,
-      verifyRoostInput: LoroDocumentManager.prototype.verifyRoostInput,
       prioritizeRoostCloudHistory: LoroDocumentManager.prototype.prioritizeRoostCloudHistory,
       getOrCreateSessionDoc: async (id: SessionId) => {
         const doc = docs.get(id)!;

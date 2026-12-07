@@ -34,7 +34,9 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentSetting from '../agent/setting';
 import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
 
 vi.mock('./worktree/worktree-setup-runner', () => ({
   runWorktreeSetup: vi.fn(async () => undefined),
@@ -109,6 +111,22 @@ describe('SessionManager agent archive (#1537)', () => {
     );
     return { manager, meta, provider, cleaned: () => clean };
   }
+
+  it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
+    const sync = vi.fn(async () => 'native' as const);
+    const state = fixture(sync);
+    state.meta.acpSessionId = undefined;
+    state.meta.pendingAcpFork = {
+      sourceAcpSessionId: 'parent-native-thread' as ACPSessionId,
+      forkSessionTurnId: 'turn-1',
+    };
+    state.meta.isArchived = true;
+
+    const warning = await state.manager.syncNativeSessionArchive(sessionId, true);
+
+    expect(warning).toBeUndefined();
+    expect(sync).not.toHaveBeenCalled();
+  });
 
   it('keeps an independently archived native conversation archived on ordinary cold resume', async () => {
     let nativeArchived = true;
@@ -799,6 +817,7 @@ describe('SessionManager child session workdir resolution', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -809,7 +828,6 @@ describe('SessionManager child session workdir resolution', () => {
   it.each(['cold', 'parent'] as const)(
     'keeps requester auth through %s GitHub worktree creation',
     async (mode) => {
-      vi.stubEnv('LODY_DATA_DIR', tempHome);
       const sourceDir = createLocalRepo(tempHome);
       const repoId = `github---fixture---${mode}` as RepoId;
       const repoUrl = pathToFileURL(sourceDir).href;
@@ -1143,6 +1161,7 @@ describe('SessionManager worktree setup', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
     vi.mocked(runWorktreeSetup).mockClear();
   });
@@ -1287,6 +1306,7 @@ describe('SessionManager.requestSessionTerminate', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -1659,6 +1679,7 @@ describe('SessionManager failed agent creation', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
   });
 
@@ -1829,5 +1850,141 @@ describe('SessionManager failed agent creation', () => {
     expect(terminated).toHaveBeenCalledTimes(1);
     expect(terminated).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
     expect(manager.getSession(sessionId)).toBeNull();
+  });
+
+  it('publishes resuming presence step when reviving a session vs creating a fresh ACP session', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    vi.spyOn(Session.prototype, 'createAgent').mockImplementation(async (agentConfig) => {
+      agentConfig.onStartupStage?.({ type: 'initialize_start' });
+      agentConfig.onStartupStage?.({ type: 'new_session_start' });
+      return (agentConfig.resumeSessionId ?? 'acp-fresh') as ACPSessionId;
+    });
+
+    const resumePhases: Array<{ phase: string; detail?: string }> = [];
+    const resumeId = 'resume-stage-session' as SessionId;
+    docs.set(resumeId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: resumeId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => resumePhases.push({ phase, detail }),
+      }),
+      { resumeSessionId: 'acp-old' as ACPSessionId }
+    );
+    expect(resumePhases).toEqual(
+      expect.arrayContaining([
+        { phase: 'acp', detail: 'Starting agent process' },
+        { phase: 'acp', detail: 'Negotiating ACP capabilities' },
+        { phase: 'resuming', detail: 'Resuming agent session' },
+      ])
+    );
+    expect(resumePhases).not.toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+
+    const freshPhases: Array<{ phase: string; detail?: string }> = [];
+    const freshId = 'fresh-stage-session' as SessionId;
+    docs.set(freshId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: freshId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => freshPhases.push({ phase, detail }),
+      })
+    );
+    expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+  });
+
+  it('aborts overlapped runtime resolution and silences late progress events when startup fails early', async () => {
+    const tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-sm-abort-'));
+    try {
+      const docs = new Map<SessionId, FakeSessionDoc>();
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(docs),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+
+      let capturedSignal: AbortSignal | undefined;
+      let emitProgress:
+        | ((event: {
+            runtimeName: 'claude' | 'codex' | 'kimi' | 'pi';
+            phase: 'downloading' | 'extracting' | 'complete';
+            percent?: number;
+          }) => void)
+        | undefined;
+      vi.spyOn(agentSetting, 'resolveACPProcessLaunchAsync').mockImplementation(async (options) => {
+        capturedSignal = options.signal;
+        emitProgress = options.onManagedRuntimeProgress;
+        return await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+      });
+
+      const worktreeError = new Error('synthetic worktree failure');
+      vi.spyOn(
+        manager as unknown as { createSessionInner: () => Promise<never> },
+        'createSessionInner'
+      ).mockRejectedValueOnce(worktreeError);
+
+      const phases: Array<{ phase: string; detail?: string }> = [];
+      const sessionId = 'abort-prestart-session' as SessionId;
+      docs.set(sessionId, {
+        getMetaState: async () => ({}),
+        setACPSessionId: async () => undefined,
+      } as unknown as FakeSessionDoc);
+
+      await expect(
+        manager.createSession(
+          createSessionConfig({
+            sessionId,
+            agentCliType: 'builtin',
+            agentType: 'claude',
+            workdir: tempHome,
+            onPresencePhase: (phase, detail) => phases.push({ phase, detail }),
+          })
+        )
+      ).rejects.toBe(worktreeError);
+
+      expect(capturedSignal?.aborted).toBe(true);
+      emitProgress?.({ runtimeName: 'claude', phase: 'downloading', percent: 50 });
+      emitProgress?.({ runtimeName: 'claude', phase: 'complete' });
+      expect(phases.some((entry) => entry.phase === 'managed-runtime')).toBe(false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 });

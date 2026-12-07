@@ -1,215 +1,133 @@
-import {
-  DEFAULT_PREVIEW_IDLE_TIMEOUT_MS,
-  type PreviewTarget,
-  type PreviewCloseReason,
-  type SessionId,
-  type SessionPreviewEndpoint,
-} from '@lody/shared';
+import * as S from '@lody/shared';
 import type { Logger } from '@/utils/logger';
+import { deferred } from '@/utils/managed-runtime';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import { ensureCloudflaredBinary } from './cloudflared-binary';
 import { startCloudflaredProcess, type CloudflaredProcess } from './cloudflared-process';
-import { LocalPreviewProxyManager } from './local-preview-proxy';
+import { LocalPreviewProxyManager, type AcquireOpts } from './local-preview-proxy';
 import { verifyPreviewTunnelRoundTrip } from './preview-tunnel-readiness';
 
 export type { PreviewCloseReason } from '@lody/shared';
 export type QuickTunnelClosed = {
-  reason?: PreviewCloseReason;
+  reason?: S.PreviewCloseReason;
   error?: Error;
-  /** Distinguishes resource cleanup failure from an already-cleaned connection failure. */
   cleanupFailed?: true;
 };
-
-type Options = {
-  sessionId: SessionId;
-  target: PreviewTarget;
-  connectionAddress?: string;
+type Options = Pick<
+  AcquireOpts,
+  'endpointId' | 'sessionId' | 'target' | 'connectionAddress' | 'requireToken' | 'visualAnnotation'
+> & {
   runtimeBaseUrl: string;
   logger: Logger;
   now: () => number;
-  visualAnnotation?: boolean;
-  /** Media owners renew explicitly; continuous frames must not extend lifetime. */
   renewOnTraffic?: boolean;
   download?: typeof ensureCloudflaredBinary;
   start?: typeof startCloudflaredProcess;
   verify?: typeof verifyPreviewTunnelRoundTrip;
 };
-
-class PreviewStopped extends Error {
-  constructor(readonly reason: PreviewCloseReason) {
-    super(`Preview closed: ${reason}`);
-  }
-}
+const stopErr = (r: S.PreviewCloseReason) =>
+  Object.assign(new Error(`Preview closed: ${r}`), { previewReason: r });
+const isStop = (e: unknown): e is Error & { previewReason: S.PreviewCloseReason } =>
+  e instanceof Error && 'previewReason' in e && typeof e.previewReason === 'string';
 
 /** One remote endpoint's resource owner. No state is recovered from persisted URLs. */
 export class QuickTunnelSession {
-  readonly ready: Promise<SessionPreviewEndpoint>;
-  private resolveReady!: (endpoint: SessionPreviewEndpoint) => void;
-  private rejectReady!: (error: unknown) => void;
-  /** Resolves only after all resources have been released, including failed creation. */
+  readonly ready: Promise<S.SessionPreviewEndpoint>;
   readonly closed: Promise<QuickTunnelClosed>;
-  private readonly controller = new AbortController();
+  expiresAt?: number;
+  private readonly readyD = deferred<S.SessionPreviewEndpoint>();
+  private readonly ac = new AbortController();
   private readonly proxy: LocalPreviewProxyManager;
   private timer?: ReturnType<typeof setTimeout>;
-  private deadline?: number;
-  private endpoint?: SessionPreviewEndpoint;
-  private healthCheck?: Promise<void>;
-
-  constructor(private readonly options: Options) {
-    this.proxy = new LocalPreviewProxyManager({ logger: options.logger, now: options.now });
-    this.ready = new Promise((resolve, reject) => {
-      this.resolveReady = resolve;
-      this.rejectReady = reject;
-    });
+  private endpoint?: S.SessionPreviewEndpoint;
+  constructor(private readonly opts: Options) {
+    this.proxy = new LocalPreviewProxyManager({ logger: opts.logger, now: opts.now });
+    this.ready = this.readyD.promise;
     this.closed = this.run();
   }
-
-  get expiresAt(): number | undefined {
-    return this.deadline;
-  }
-
-  get active(): boolean {
+  get active() {
     return this.endpoint !== undefined && this.activity(false);
   }
-
-  /** Observe the public route on demand; never renew or recreate an endpoint. */
-  async checkHealth(): Promise<void> {
-    if (!this.active || !this.endpoint) return;
-    this.healthCheck ??= (this.options.verify ?? verifyPreviewTunnelRoundTrip)({
-      publicUrl: this.endpoint.viewerUrl,
-      target: this.options.target,
-      signal: this.controller.signal,
-      fetch: getCliHttpFetch({ logger: this.options.logger }),
-      mode: 'health',
-      onDiagnostic: (message) => this.options.logger.debug(`[preview-tunnel] ${message}`),
-    })
-      .catch((error: unknown) => {
-        this.controller.abort(
-          error instanceof Error
-            ? error
-            : new Error('Preview health check failed', { cause: error })
-        );
-      })
-      .finally(() => {
-        this.healthCheck = undefined;
-      });
-    await this.healthCheck;
-  }
-
-  /** Only authenticated remote traffic or an authorized foreground viewer may renew. */
   activity(renew: boolean): boolean {
-    if (this.controller.signal.aborted) return false;
-    if (this.deadline === undefined) return true; // Public readiness, before activation.
-    if (this.options.now() >= this.deadline) {
-      this.controller.abort(new PreviewStopped('idle_timeout'));
-      return false;
-    }
-    if (renew) this.armIdleTimeout();
+    if (this.ac.signal.aborted) return false;
+    if (this.expiresAt === undefined) return true;
+    if (this.opts.now() >= this.expiresAt) return (this.ac.abort(stopErr('idle_timeout')), false);
+    if (renew) this.armIdle();
     return true;
   }
-
-  async close(reason: PreviewCloseReason): Promise<void> {
+  async close(reason: S.PreviewCloseReason) {
     this.cancel(reason);
-    const result = await this.closed;
-    if (result.error) throw result.error;
+    const res = await this.closed;
+    if (res.error) throw res.error;
   }
-
-  cancel(reason: PreviewCloseReason): void {
-    this.controller.abort(new PreviewStopped(reason));
+  cancel(reason: S.PreviewCloseReason) {
+    this.ac.abort(stopErr(reason));
   }
-
-  private armIdleTimeout(): void {
+  private armIdle() {
     clearTimeout(this.timer);
-    this.deadline = this.options.now() + DEFAULT_PREVIEW_IDLE_TIMEOUT_MS;
-    this.timer = setTimeout(() => this.activity(false), DEFAULT_PREVIEW_IDLE_TIMEOUT_MS);
+    const ttl = S.DEFAULT_PREVIEW_IDLE_TIMEOUT_MS;
+    this.expiresAt = this.opts.now() + ttl;
+    this.timer = setTimeout(() => this.activity(false), ttl);
     this.timer.unref?.();
   }
-
   private async run(): Promise<QuickTunnelClosed> {
     let child: CloudflaredProcess | undefined;
-    let outcome: QuickTunnelClosed = {};
-    const signal = this.controller.signal;
+    let out: QuickTunnelClosed = {};
+    const { signal } = this.ac;
+    const o = this.opts;
     try {
-      const binary = await (this.options.download ?? ensureCloudflaredBinary)({
-        runtimeBaseUrl: this.options.runtimeBaseUrl,
+      const binary = await (o.download ?? ensureCloudflaredBinary)({
+        runtimeBaseUrl: o.runtimeBaseUrl,
         signal,
       });
       signal.throwIfAborted();
       const local = await this.proxy.acquire({
-        sessionId: this.options.sessionId,
-        target: this.options.target,
-        connectionAddress: this.options.connectionAddress,
+        ...o,
         remote: true,
-        visualAnnotation: this.options.visualAnnotation,
-        onActivity: (renew) => this.activity(this.options.renewOnTraffic === false ? false : renew),
+        onActivity: (r) => this.activity(o.renewOnTraffic === false ? false : r),
+        getExpiresAt: () => this.expiresAt,
       });
       signal.throwIfAborted();
-      child = await (this.options.start ?? startCloudflaredProcess)({
+      child = await (o.start ?? startCloudflaredProcess)({
         binary,
         proxyOrigin: new URL(local.viewerUrl).origin,
         signal,
-        onDiagnostic: (message) =>
-          this.options.logger.debug(`[preview-tunnel] cloudflared ${message}`),
       });
-      void child.closed.then((error) => {
-        if (!signal.aborted)
-          this.controller.abort(error ?? new Error('cloudflared exited unexpectedly'));
-      });
-      signal.throwIfAborted();
-      const endpoint = this.proxy.bindViewerOrigin(this.options.sessionId, child.origin);
-      await (this.options.verify ?? verifyPreviewTunnelRoundTrip)({
-        publicUrl: endpoint.viewerUrl,
-        registered: child.registered,
-        target: this.options.target,
-        signal,
-        fetch: getCliHttpFetch({ logger: this.options.logger }),
-        onDiagnostic: (message) => this.options.logger.debug(`[preview-tunnel] ${message}`),
-      });
-      signal.throwIfAborted();
-      this.endpoint = endpoint;
-      this.armIdleTimeout();
-      this.resolveReady(endpoint);
-      await new Promise<void>((resolve) =>
-        signal.addEventListener('abort', () => resolve(), { once: true })
+      void child.closed.then(
+        (e) => !signal.aborted && this.ac.abort(e ?? new Error('cloudflared exited unexpectedly'))
       );
       signal.throwIfAborted();
-    } catch (error) {
-      const diagnostic = child?.diagnostic();
-      const failure =
-        error instanceof Error ? error : new Error('Quick Tunnel failed', { cause: error });
-      outcome =
-        error instanceof PreviewStopped
-          ? { reason: error.reason }
-          : {
-              error: diagnostic
-                ? new Error(`${failure.message}; cloudflared: ${diagnostic}`, {
-                    cause: failure,
-                  })
-                : failure,
-            };
+      const ep = this.proxy.bindViewerOrigin(o.sessionId, child.origin);
+      await (o.verify ?? verifyPreviewTunnelRoundTrip)({
+        publicUrl: ep.viewerUrl,
+        registered: child.registered,
+        signal,
+        fetch: getCliHttpFetch({ logger: o.logger }),
+      });
+      signal.throwIfAborted();
+      this.endpoint = ep;
+      this.armIdle();
+      this.readyD.resolve(ep);
+      await new Promise<void>((r) => signal.addEventListener('abort', () => r(), { once: true }));
+      signal.throwIfAborted();
+    } catch (e) {
+      out = isStop(e)
+        ? { reason: e.previewReason }
+        : { error: e instanceof Error ? e : new Error('Quick Tunnel failed', { cause: e }) };
     } finally {
       this.endpoint = undefined;
       clearTimeout(this.timer);
-      this.controller.abort(outcome.error ?? new PreviewStopped(outcome.reason ?? 'session_ended'));
-      const cleanup = await Promise.allSettled([
-        this.proxy.closeAll('Remote preview closed'),
-        child?.stop(),
-      ]);
-      const failures = cleanup.flatMap((result) =>
-        result.status === 'rejected' ? [result.reason] : []
-      );
-      if (failures.length) {
-        outcome = {
-          cleanupFailed: true,
-          error: new AggregateError(
-            [...(outcome.error ? [outcome.error] : []), ...failures],
-            'Quick Tunnel resource cleanup failed',
-            { cause: outcome.error }
-          ),
-        };
+      const end = out.error ?? stopErr(out.reason ?? 'session_ended');
+      this.ac.abort(end);
+      const rs = await Promise.allSettled([this.proxy.closeAll('Closed'), child?.stop()]);
+      const errs = rs.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
+      if (errs.length) {
+        const all = out.error ? [out.error, ...errs] : errs;
+        const error = new AggregateError(all, 'Quick Tunnel cleanup failed', { cause: out.error });
+        out = { cleanupFailed: true, error };
       }
-      this.rejectReady(outcome.error ?? new PreviewStopped(outcome.reason ?? 'session_ended'));
+      this.readyD.reject(out.error ?? end);
     }
-    return outcome;
+    return out;
   }
 }

@@ -13,6 +13,9 @@ pipeline and returns the full bearer URL to the agent. A recipient-encrypted
 mailbox supports approval from another device without putting plaintext credentials
 in the control plane. Each request creates an independent share so it neither
 requires another device's old secret nor changes what existing readers can access.
+A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would add X-Wing HPKE delivery as `version: 2` beside the RSA-OAEP key, with the same
+request and origin binding, and drop RSA once version 1 clients have aged out.
 
 ## Ownership and trade-offs
 
@@ -59,6 +62,12 @@ approval across the expiry boundary. No hosted deployment or real-user conversat
 publication is part of this change. Public and hosting changes require coordinated PRs.
 Regression tests reject a different workspace writer's direct API request and fence
 legacy pending, confirmed, sealed and published requests, including replay paths.
+
+Delivery version 2 replaces RSA-2048 OAEP with an X-Wing sealed box bound to the same
+request ID and origin (post-quantum proposal, [PR #3782](https://github.com/LodyAI/Lody/pull/3782)).
+While version 1 clients exist, an updated CLI's request carries both keys from creation,
+and a client encrypts version 2 only when the request offers an X-Wing key and it has
+WebAssembly.
 
 Implementation: [PR #762](https://github.com/LodyAI/Lody/pull/762).
 Integration retains the non-virtualized card boundary; explicit upload signals verify

@@ -12,13 +12,21 @@ signal cannot make the merge gate untrustworthy.
 | Scout soak       | Repeated lifecycle and resource recovery analysis  | Nightly or manual           | Initially informational |
 | Acceptance       | Immutable before/after evidence for a delivery     | Explicit local run          | Human reviewer          |
 
+## Internal extension verification
+
+The `Tests` jobs in [CI](../.github/workflows/ci.yml) check the bundled extension contracts, lifecycle and workflow resources. External package installation, dynamic module delivery and plugin development hot reload are no longer product capabilities. These focused checks do not establish desktop or mobile UI acceptance.
+
 ## Architecture
 
 [`src/support/electron-harness.ts`](./src/support/electron-harness.ts) owns the
-process boundary and isolation. Cucumber World adapts it to scenarios, Page
-Objects own user interaction, and hooks own evidence retention. The harness
-launches the built main entry directly with Playwright Electron; it does not
-start a normal Chromium browser or an Electron Vite web server.
+process boundary, fail-fast crash watchdog, and isolation. Playwright Test
+fixtures ([`src/harness/fixtures.ts`](./src/harness/fixtures.ts)) adapt the
+harness, [`DesktopApp`](./src/harness/desktop-app.ts), and
+[`ScriptedAcpServer`](./src/harness/scripted-acp-server.ts) to parallel specs
+under [`src/specs/`](./src/specs/README.md), while Page Objects own UI
+interaction and reporters own failure indexing. The harness launches the built
+main entry directly with Playwright Electron; it does not start a normal
+Chromium browser.
 
 After finding the first Electron window, the harness waits for the built renderer
 entry document to reach `DOMContentLoaded` before reading its boot profile or
@@ -76,10 +84,14 @@ pnpm --filter @lody/e2e journey:candidate -- --json
 pnpm --filter @lody/e2e journey:coverage
 ```
 
-`e2e:build` prepares the renderer and synchronized CLI once. The other commands
-never rebuild, which keeps scenario timing about product behavior rather than
-toolchain work. `e2e:check` also dry-runs every Cucumber scenario so ambiguous
-or undefined step bindings fail before Electron starts. `e2e:acceptance` creates a unique round under
+`e2e:build` runs the incremental E2E build (`apps/electron/scripts/build-e2e-fast.mjs`)
+and reuses unchanged CLI/native/main/renderer outputs via content-hash stamps
+(`e2e:build:full` preserves the full production build). The other commands never
+rebuild, keeping scenario timing about product behavior rather than toolchain work.
+`e2e:warm` (`LODY_E2E_WARM=1`) reuses a worker-scoped Electron+CLI process for
+~1-2s inner-loop iteration on non-`@isolated` specs. `e2e:check` validates spec
+metadata, runs `playwright test --list`, typechecks, and runs unit tests before
+Electron starts. `e2e:acceptance` creates a unique round under
 `e2e/artifacts/acceptance/`; it never overwrites an earlier round. Supported
 subjects are `desktop-local-bootstrap`, `desktop-session-lifecycle`,
 `desktop-review-lifecycle`, `desktop-work-lifecycle`, and `desktop-lifecycle`.
@@ -103,6 +115,44 @@ process/resource snapshots. It writes
 `reopen/boot.json`, `reopen/runtime.json`, `reopen/heavy-session.png`, and a
 Playwright `reopen/trace.zip`. The default 24-session run is a bounded baseline;
 larger counts are opt-in and do not establish a performance threshold.
+
+## PR journey selection
+
+A pull request runs desktop journeys when its body has an `E2E:` line or it carries
+the `e2e` / `e2e-full` label. The line names the features whose flows the change
+touches, for example `E2E: mcp-catalog, session-fork`. The `Desktop E2E PR` check
+(Linux, Xvfb) then runs those features in full plus every feature with a P0 journey;
+an unknown name fails the check and lists valid names. `e2e` alone runs the P0
+journeys and `e2e-full` runs every feature. Nightly and Stable still run the whole
+suite, so a missed name is caught at release, later and at higher cost.
+
+| Feature                     | Covers                                                            |
+| --------------------------- | ----------------------------------------------------------------- |
+| `agent-provider-lifecycle`  | Agent Provider configuration add, edit, disable, delete           |
+| `agent-role`                | Agent Role execution target freezing                              |
+| `conversation-context-copy` | Copying a Session's context as Markdown                           |
+| `desktop-windows` (P0)      | Multiple workspace windows                                        |
+| `lifecycle` (P0)            | Desktop resource lifecycle, large diffs and the side-panel Review |
+| `mcp-catalog`               | Workspace MCP catalog: add, select for a turn, delete             |
+| `mcp-catalog-editing`       | Workspace MCP catalog: edit, disable, re-enable                   |
+| `onboarding` (P0)           | First local desktop launch                                        |
+| `project-lifecycle`         | Removing local project folders safely                             |
+| `project-reopen`            | Reopening local projects keeps catalog identity                   |
+| `session-agent-switch`      | In-place mid-Session Agent switch, sanitized handover, and fences |
+| `session-follow-up` (P0)    | Follow-up messages in an idle Session                             |
+| `session-fork`              | Forking a Session to its own worktree                             |
+| `session-goal`              | Session goal control                                              |
+| `session-management`        | Session metadata, opener relations, archive, restore, delete      |
+| `session-queue`             | Message queue in a running Session                                |
+| `session-read-state`        | Unread state and reading position                                 |
+| `settings-appearance`       | Appearance theme preview and persistence                          |
+| `shortcuts` (P0)            | Desktop keyboard shortcuts                                        |
+| `sidebar-search`            | Sidebar search for local Sessions                                 |
+| `text-attachment`           | Local text attachments across Sessions                            |
+| `turn-lifecycle`            | Turns across permission requests, agent crashes and restart       |
+
+`e2e/scripts/select-pr-journeys.mjs` owns the selection and its test keeps this list
+honest about P0 features.
 
 ## Codex account acceptance
 
@@ -202,5 +252,5 @@ default-branch reconciler. It skips stale heads and appends each failed journey
 as an independently retryable inline video comment on the matching open PR.
 
 The current active coverage is tracked in [the coverage matrix](./COVERAGE.md).
-The suite checker parses Gherkin and enforces IDs, priorities, runtime ownership,
-documentation indexes, and P0 matrix entries before any application build.
+The suite checker parses Playwright specs and enforces IDs, priorities, runtime
+ownership, documentation indexes, and P0 matrix entries before any application build.

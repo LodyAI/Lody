@@ -1,4 +1,9 @@
 import { nativeSessionCredentials } from '@/session/session-credentials';
+import type {
+  PendingInputCancellationPolicy,
+  TurnHandle,
+  TurnRegistry,
+} from '../src/session/turn-control';
 import { EventEmitter } from 'node:events';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
 import { bindTestPresenceApplication } from './presence-application-fixture';
@@ -18,18 +23,20 @@ import {
   hashRecordBytes,
   machineSharingContentScope,
   machineSharingDigest,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   scopedDocumentKey,
   sealMachineSharingPolicy,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
   verifyMachineSharingGeneration,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+} from './e2ee-ledger-v2';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { createTestCloudPort } from './test-cloud-port';
 import { lazyExecutionJournal, makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
@@ -279,7 +286,6 @@ const createBaseDeps = (
     beginConversationTurn: vi.fn(() => 'turn-1'),
     activateConversationTurnForACPUpdates: vi.fn(),
     clearConversationTurn: vi.fn(),
-    getActiveTurnId: vi.fn(() => undefined),
     clearActiveTurnId: vi.fn(() => {}),
     buildAcpPromptBlocks: vi.fn(async () => [{ type: 'text', text: 'hello' }] as any),
     applyAcpModeAndModel: vi.fn(async () => {}),
@@ -778,22 +784,7 @@ const runProductionSignedTurn = async (
             checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
           })
         );
-        const admission = yield* prepareDeviceAdmission({
-          genesis: genesis.genesis,
-          membershipId,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
-          kind: 'machine',
-          machineId: 'machine-1',
-        });
-        const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
-          owner
-        );
-        view = Result.getOrThrow(
-          extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
-        );
-        const records = [genesis.record, record];
+        const records: Uint8Array[] = [genesis.record];
         const append = Effect.fnUntraced(function* (
           command: Parameters<typeof prepareLedgerCommand>[2]
         ) {
@@ -806,6 +797,17 @@ const runProductionSignedTurn = async (
             extendLedger(view, [next], { length: records.length, head: hashRecordBytes(next) })
           );
         });
+        yield* append({ _tag: 'DeclareCapabilities', capabilities: [1, 2] });
+        yield* append(
+          yield* prepareDeviceAdmission({
+            genesis: genesis.genesis,
+            membershipId,
+            signer: machine,
+            encryptionPublicKey: machine.enc,
+            kind: 'machine',
+            machineId: 'machine-1',
+          })
+        );
         let originalSigner:
           | typeof owner
           | Effect.Success<ReturnType<typeof ownerCustody.prepareDevice>> = owner;
@@ -835,16 +837,16 @@ const runProductionSignedTurn = async (
             yield* append({ _tag: 'AdmitMember', membershipId: senderMemberId, request });
           }
         }
-        yield* custody.prepareDeviceCredential(genesis.genesis, machine.publicKey);
+        yield* custody.prepareDeviceCredential(genesis.genesis, machine.deviceId);
         const frame = yield* prepareEpochEnvelope({
           context: {
             genesis: genesis.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: owner.publicKey,
-            recipient: machine.publicKey,
+            sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+            recipient: Result.getOrThrow(Bytes.deviceId(machine.ledgerSigner.deviceId)),
           },
           key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const binding = yield* makeStreamsUpdateBinding({
@@ -852,12 +854,13 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: originalSigner,
+          signer: originalSigner.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
         const inputConfig = { prompt: 'hi', cliType: 'builtin', agentType: 'codex' };
         // The sending device signs what will run, stored in the row itself.
+        const ledgerPosition = view.length - 1;
         const intentSignature = yield* signExecutionIntent({
           kind: E2EE_INTENT_KIND.memberInput,
           genesis: genesis.genesis,
@@ -866,7 +869,9 @@ const runProductionSignedTurn = async (
           scope: sessionId,
           messageId: 'turn-user-1',
           contentDigest: Buffer.from(turnExecutionDigest({ inputConfig })!, 'hex'),
-          signer: originalSigner,
+          ledgerPosition,
+          ledgerHead: view.head,
+          signer: originalSigner.ledgerSigner,
         });
         const row = source.getList('history').insertContainer(0, new LoroMap());
         row.set('id', 'turn-user-1');
@@ -881,8 +886,10 @@ const runProductionSignedTurn = async (
             'e2eeIntent',
             encodeE2eeIntentRecord({
               kind: E2EE_INTENT_KIND.memberInput,
-              signer: originalSigner.publicKey.toBytes(),
-              signature: intentSignature.toBytes(),
+              signerDeviceId: originalSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature: intentSignature,
             })
           );
         source.commit();
@@ -917,7 +924,7 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: machine,
+          signer: machine.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
@@ -954,7 +961,7 @@ const runProductionSignedTurn = async (
           genesisHash: hex(genesis.genesis.toBytes()),
           machineId: 'machine-1',
           ownerMembershipId: hex(membershipId.toBytes()),
-          generation: hex(machine.publicKey.toBytes()),
+          generation: hex(machine.deviceId),
         };
         const sharingPolicy = {
           ...sharingScope,
@@ -964,7 +971,7 @@ const runProductionSignedTurn = async (
           revision: 1,
           previousDigest: null,
           requestId: '81'.repeat(16),
-          signer: hex(owner.publicKey.toBytes()),
+          signer: hex(owner.deviceId),
           issuedAt: Date.now(),
         };
         const leaf = yield* scopedDocumentKey(
@@ -992,7 +999,7 @@ const runProductionSignedTurn = async (
           policy: sharingPolicy,
           epoch: 0,
           documentKey: leaf,
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const sharingVersion = {
@@ -1016,6 +1023,7 @@ const runProductionSignedTurn = async (
           },
           frame,
           sender: hex(owner.publicKey.toBytes()),
+          senderDeviceId: hex(owner.ledgerSigner.deviceId),
           machine: hex(machine.publicKey.toBytes()),
           sealed,
           context,
@@ -1078,7 +1086,7 @@ const runProductionSignedTurn = async (
       mailboxCall: async (method: string, input: { slot?: unknown }) => {
         if (method === 'fetch')
           return {
-            items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+            items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
             next: null,
           };
         if (method === 'status')
@@ -1631,6 +1639,7 @@ function inboxExecutionFixture(
     workspaceDocument: {
       repo,
       getOrCreateSessionDoc: async () => doc,
+      openIdleSessionReader: async () => undefined,
       getOrOpenSessionCode: async () => null,
       updateAcpCapabilities: async () => {},
     } as never,
@@ -1839,6 +1848,86 @@ function quotaHarness(query = true, overrides: Partial<AgentConfigMeta> = {}) {
     },
   };
 }
+
+function registerTestTurnRuntime(
+  service: SessionExecutionService,
+  sessionId: SessionId,
+  fields: {
+    turnId: string;
+    userTurnId?: string;
+    session?: unknown;
+    invocation?: unknown;
+    promptStarted?: boolean;
+    promptInFlight?: boolean;
+    activePromptRun?: unknown;
+    cancelRequested?: boolean;
+    pendingInputOnCancel?: PendingInputCancellationPolicy;
+    yieldedFinalization?: Promise<void>;
+    [key: string]: unknown;
+  }
+): TurnHandle<Record<string, unknown>> {
+  const control = (service as unknown as { turnControl: TurnRegistry<Record<string, unknown>> })
+    .turnControl;
+  const handle = Effect.runSync(
+    control.tryRegister(sessionId, fields.turnId, (createdHandle) => {
+      if (fields.promptInFlight) {
+        Effect.runSync(createdHandle.setPhase('prompting'));
+      }
+      if (fields.cancelRequested) {
+        Effect.runSync(
+          createdHandle.stopAnyTurn({
+            _tag: 'UserStop',
+            pendingInput: fields.pendingInputOnCancel ?? 'preserve',
+            prePromptSession: 'discard',
+          })
+        );
+      }
+      const {
+        turnId: _turnId,
+        promptInFlight: _promptInFlight,
+        cancelRequested: _cancelRequested,
+        pendingInputOnCancel: _pendingInputOnCancel,
+        ...rest
+      } = fields;
+      return {
+        handle: createdHandle,
+        sessionId,
+        get turnId() {
+          return createdHandle.turnId;
+        },
+        get promptInFlight() {
+          return createdHandle.phase === 'prompting';
+        },
+        get finalizeStarted() {
+          return createdHandle.phase === 'finalizing';
+        },
+        get cancelRequested() {
+          return createdHandle.isCancelled;
+        },
+        get pendingInputOnCancel() {
+          return createdHandle.pendingInputOnCancel;
+        },
+        get interruptedByProcessEnd() {
+          return createdHandle.interruptedByProcessEnd;
+        },
+        get initializationStalled() {
+          return createdHandle.isInitStalled;
+        },
+        workHoldId: `turn:${sessionId}:${fields.turnId}`,
+        workHoldActive: false,
+        awaitingPermissionRequestIds: new Set<string>(),
+        yieldedFinalization: Promise.resolve(),
+        afterRelease: [],
+        ...rest,
+      };
+    })
+  );
+  if (!handle) {
+    throw new Error(`Session ${sessionId} already has a registered test turn`);
+  }
+  return handle;
+}
+
 export {
   cancelCompletions,
   capabilityConfigId,
@@ -1861,6 +1950,7 @@ export {
   PresenceEvent,
   PRIOR_CONVERSATION_HISTORY,
   quotaHarness,
+  registerTestTurnRuntime,
   runGit,
   runProductionSignedTurn,
   runSilentPromptTurn,

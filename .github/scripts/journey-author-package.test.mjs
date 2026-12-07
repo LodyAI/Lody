@@ -28,7 +28,7 @@ function fixture() {
     title: 'Exercise a synthetic visible outcome',
     owner: 'test',
     fixture: 'synthetic',
-    ownerPaths: ['e2e/src/features/'],
+    ownerPaths: ['e2e/src/specs/'],
     actions: [{ id: 'test.open' }],
     checkpoints: ['visible outcome'],
     cleanup: ['desktop exits'],
@@ -40,7 +40,7 @@ function fixture() {
       externalWire: 'None',
     },
     gap: 'No journey exists.',
-    evidence: ['e2e/src/features/onboarding.feature'],
+    evidence: ['e2e/src/specs/onboarding.spec.ts'],
     signals: { criticality: 3, boundaryRisk: 3, changeFrequency: 3, escapedDefect: false },
     estimatedMinutes: 4,
     freshness: 3,
@@ -57,15 +57,15 @@ function fixture() {
     claim: { leaseId: 'lease' },
   };
   const task = { ...taskCore, digest: digest(taskCore) };
-  const featureContent =
-    '# language: zh-CN\n@lody @P1 @essence @runtime-none @LODY-TEST-001\n功能: Test\n\n  场景: Test outcome\n    那么 visible outcome\n';
+  const specContent =
+    "import { test } from '../harness/fixtures.js';\n\ntest('Test outcome', { tag: ['@lody', '@P1', '@essence', '@runtime-none', '@LODY-TEST-001'] }, async () => {});\n";
   const pageContent = 'export const expected = "visible outcome";\n';
   const files = [
     {
-      path: 'e2e/src/features/test.feature',
-      content: featureContent,
-      bytes: Buffer.byteLength(featureContent),
-      sha256: createHash('sha256').update(featureContent).digest('hex'),
+      path: 'e2e/src/specs/test.spec.ts',
+      content: specContent,
+      bytes: Buffer.byteLength(specContent),
+      sha256: createHash('sha256').update(specContent).digest('hex'),
     },
     {
       path: 'e2e/src/support/pages/test-page.ts',
@@ -101,12 +101,10 @@ function fixture() {
 
 void test('allows only the documented author boundary', () => {
   for (const path of [
-    'e2e/src/features/session.feature',
-    'e2e/src/steps/session.steps.ts',
+    'e2e/src/specs/session.spec.ts',
     'e2e/src/support/pages/session.ts',
     'e2e/src/support/fixtures/session.json',
-    'e2e/src/features/README.md',
-    'e2e/src/steps/README.md',
+    'e2e/src/specs/README.md',
     'e2e/src/support/README.md',
   ])
     assert.equal(matchesAllowedPath(path), true, path);
@@ -152,7 +150,7 @@ void test('promotes only the claimed row and regenerates coverage', async () => 
       await readFile(join(root, 'e2e/journeys/registry.json'), 'utf8')
     );
     assert.equal(actualRegistry.journeys[0].state, 'active');
-    assert.equal(actualRegistry.journeys[0].feature, 'src/features/test.feature');
+    assert.equal(actualRegistry.journeys[0].feature, 'src/specs/test.spec.ts');
     assert.equal(
       await readFile(join(root, 'e2e/COVERAGE.md'), 'utf8'),
       renderCoverage(actualRegistry)
@@ -162,7 +160,7 @@ void test('promotes only the claimed row and regenerates coverage', async () => 
       [
         'e2e/COVERAGE.md',
         'e2e/journeys/registry.json',
-        'e2e/src/features/test.feature',
+        'e2e/src/specs/test.spec.ts',
         'e2e/src/support/pages/test-page.ts',
       ]
     );

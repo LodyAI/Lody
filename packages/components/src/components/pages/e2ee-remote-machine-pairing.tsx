@@ -39,6 +39,7 @@ export function hasE2eeRemoteMachinePairing(
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const styles = stylex.create({
   disclosure: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  dialog: { overflowY: 'auto', overscrollBehavior: 'contain' },
   body: { display: 'flex', flexDirection: 'column', gap: space[3] },
   actions: { display: 'flex', flexWrap: 'wrap', gap: space[2] },
   // One command line on dark ground, as it will look in the machine's terminal.
@@ -70,6 +71,7 @@ const styles = stylex.create({
 });
 function remotePairingFailureKey(cause: unknown) {
   const code = requestFailureCode(cause);
+  if (code === 'e2ee_pairing_mac_invalid') return 'e2ee.remoteMachine.macInvalid';
   if (code === 'e2ee_pairing_key_revoked') return 'e2ee.remoteMachine.keyRevoked';
   if (/^(?:e2ee_(?:pairing_)?)?(?:expired|conflict)(?:_create_new_command)?$/.test(code ?? ''))
     return 'e2ee.remoteMachine.expiredOrConflict';
@@ -242,6 +244,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
           )}
         </p>
       )}
+      {preview?.status === 'claimed' && preview.macVerified === false && (
+        <p role="alert">{t('e2ee.remoteMachine.macInvalid')}</p>
+      )}
       {preview?.summary && (
         <>
           <div {...stylex.props(styles.machine)}>
@@ -250,6 +255,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
               {t('e2ee.remoteMachine.machine', { id: preview.material?.machineId })}
             </span>
           </div>
+          {preview.macVerified && (
+            <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.macVerified')}</p>
+          )}
           <p {...stylex.props(styles.message)}>
             {t('e2ee.remoteMachine.location', { location })} ·{' '}
             {t(
@@ -278,6 +286,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
         )}
         {session &&
           preview?.summary &&
+          preview.macVerified !== false &&
           ['claimed', 'admitting', 'admitted'].includes(preview.status) && (
             <Button disabled={busy} onClick={approveMachine}>
               {t(
@@ -338,6 +347,7 @@ export function E2eeRemoteMachinePairingDialog({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
         width="36rem"
+        xstyle={styles.dialog}
         closeLabel={t('common.close', 'Close')}
         data-testid="e2ee-remote-machine-pairing-dialog"
       >

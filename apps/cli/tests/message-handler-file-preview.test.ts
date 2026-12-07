@@ -205,15 +205,37 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         () => false
       );
       expect({ admitted, disk: diskSnapshot() }).toEqual({
-        // Preparing a scoped history frame is allowed; the receiver still needs
-        // the separate session grant.
-        admitted: method === 'session/history-read',
+        admitted: false,
         disk: before,
       });
     } finally {
       processRun.mockRestore();
       f.close();
     }
+  });
+
+  it('refuses a local file handoff in an encrypted workspace and copies nothing in plaintext', async () => {
+    const source = path.join(dataDir, 'notes.txt');
+    fs.writeFileSync(source, 'plaintext notes');
+    const send = async () => {
+      const replies: { success: boolean; error?: string; files?: unknown[] }[] = [];
+      await (
+        handler as unknown as {
+          handleSessionFileSendLocal(
+            message: { type: 'session/file-send-local'; machineId: string; sessionId: string; paths: string[] },
+            context: { send(reply: unknown): void }
+          ): Promise<void>;
+        }
+      ).handleSessionFileSendLocal(
+        { type: 'session/file-send-local', machineId, sessionId, paths: [source] },
+        { send: (reply) => replies.push(reply as (typeof replies)[number]) }
+      );
+      return replies[0]!;
+    };
+    const blobs = path.join(dataDir, 'session-files');
+    await encryptedHandler();
+    expect(await send()).toMatchObject({ success: false, error: 'encrypted_transfer_required' });
+    expect(fs.existsSync(blobs)).toBe(false);
   });
 
   it('refuses Guest Pi discovery without installing its real synthetic archive or launching its scanner', async () => {
@@ -266,9 +288,9 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       const before = diskSnapshot();
       const installed = await runtime.getRuntimeStatus('pi');
       const outcome = await readFeature('machine/pi-extensions', {}).then(
-          () => 'allowed',
-          () => 'denied'
-        );
+        () => 'allowed',
+        () => 'denied'
+      );
       expect({
         outcome,
         disk: diskSnapshot(),
@@ -742,12 +764,14 @@ describe('MessageHandler file preview workspace lifecycle', () => {
   it('checks the Sorbet config before dispatching local credential requests', async () => {
     const internals = handler as unknown as {
       sorbetCredentials: {
+        catalog: () => Promise<{ credentials: []; authenticationMethods: [] }>;
         list: (id: string) => Promise<Array<{ providerId: string; type: string }>>;
         logout: (id: string, providerId: string) => Promise<void>;
       };
     };
     const removed: string[] = [];
     internals.sorbetCredentials = {
+      catalog: async () => ({ credentials: [], authenticationMethods: [] }),
       list: async () => [{ providerId: 'openai', type: 'oauth' }],
       logout: async (_id, providerId) => {
         removed.push(providerId);
@@ -774,6 +798,13 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         requestId: 1,
       });
     const base = { machineId, workspaceId };
+    expect(await send({ ...base, method: 'sorbet/credentials-list', params: {} })).toMatchObject({
+      status: 200,
+      payload: {
+        ok: true,
+        result: { type: 'sorbet/credentials-list', credentials: [], authenticationMethods: [] },
+      },
+    });
     expect(
       await send({ ...base, method: 'sorbet/credentials-list', params: { configId: 'config' } })
     ).toMatchObject({

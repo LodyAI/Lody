@@ -1,4 +1,4 @@
-import { BrowserWindow, type HandlerDetails, type WindowOpenHandlerResponse } from 'electron'
+import { BrowserWindow, shell, type HandlerDetails, type WindowOpenHandlerResponse } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
 import { createCompanionPreparationStore } from './companion-window-policy'
@@ -6,6 +6,8 @@ import { createCompanionWindowResponse, type CompanionWindowHandle } from './com
 import { adoptAuxiliaryReloadPath, createMainWindow, focusMainWindow } from './window'
 import { getTodayWindowPath, type TodayWindowTarget } from './today-window-target'
 import { isLocalPlatform } from './platform'
+import { allowsTodayEmbedFrameNavigation } from './embed-frames-core'
+import { normalizeExternalHttpUrl } from './utils'
 import { createTodayWindowLifecycle } from './today-window-lifecycle'
 import { getTodayWindowConstructorOptions, trackTodayWindowBounds } from './window-persistence'
 import {
@@ -143,6 +145,11 @@ export function allowTodayCompanion(
     outlivesOpener: true,
     revealDeadlineMs: 1_500,
     overrideBrowserWindowOptions: getTodayWindowConstructorOptions(),
+    allowFrameNavigation: allowsTodayEmbedFrameNavigation,
+    onWindowOpen: (openDetails) => {
+      const externalUrl = normalizeExternalHttpUrl(openDetails.url)
+      if (externalUrl) void shell.openExternal(externalUrl)
+    },
     onCreated: (handle) => {
       trackTodayWindowBounds(handle.window)
       companion = Object.assign(handle, { target })

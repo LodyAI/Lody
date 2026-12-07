@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { stepCamera } from '../src/components/onboarding/tour/camera';
 import { getFunctionName } from 'convex/server';
 import {
   createRouter,
@@ -575,4 +576,18 @@ describe('desktop onboarding flow', () => {
     expect(findButton(container, 'Open browser again').disabled).toBe(false);
     expect(findButton(container, 'Back').disabled).toBe(false);
   });
+});
+
+it('parks the onboarding tour at its new shot when reduced motion interrupts a pan', () => {
+  const moving = {
+    scale: 1,
+    centreX: 20,
+    centreY: 40,
+    velocity: { scale: 2, centreX: 80, centreY: -30 },
+  };
+  const target = { scale: 2, centreX: 320, centreY: 240 };
+  const parked = stepCamera(moving, target, 0.016, true);
+  expect(parked).toEqual({ ...target, velocity: { scale: 0, centreX: 0, centreY: 0 } });
+  expect(stepCamera(parked, target, 0.016, true)).toEqual(parked);
+  expect(stepCamera(moving, target, 0.016)).not.toEqual(parked);
 });

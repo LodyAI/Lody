@@ -6,6 +6,13 @@ import {
 import { StoreError } from '@loro-dev/roost';
 import { RoostCloudHistoryRequestError, RoostCloudHistoryTransportError } from '@lody/shared';
 
+export class RoostLocalReadOnlyError extends Error {
+  constructor() {
+    super('Roost history replica is locally read-only');
+    this.name = 'RoostLocalReadOnlyError';
+  }
+}
+
 const WRITE_BLOCKED_SERVER_CODES = new Set([
   'space_read_only',
   'space_quota_exceeded',
@@ -127,19 +134,6 @@ export function normalizeReplicaFailure(error: unknown): Error {
   if (error instanceof StoreError && error.code === 'closed') return error;
   if (error instanceof Error && error.name === 'AbortError') return error;
   return new RoostCloudHistoryTransportError();
-}
-
-export function canReadRoostHistoryFromOwnerAfter(error: unknown): boolean {
-  const status = extractHttpStatus(error);
-  if (status !== undefined) return !isTerminalRefusalStatus(status);
-  return (
-    error instanceof DurableFailure ||
-    error instanceof RoostCloudHistoryTransportError ||
-    (error instanceof StoreError && error.code === 'closed') ||
-    (error instanceof DOMException &&
-      (error.name === 'QuotaExceededError' || error.name === 'InvalidStateError')) ||
-    (error instanceof Error && error.name === 'TimeoutError')
-  );
 }
 
 export type ChannelErrorPayload = {

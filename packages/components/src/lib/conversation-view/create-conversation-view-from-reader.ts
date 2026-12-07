@@ -508,20 +508,27 @@ export function createConversationViewFromReader(
         if (disposed || cancelled?.()) return;
         const chunk = pending.slice(start, start + hydrateChunkSize);
         const tokens = chunk.map((id) => turnToken(id));
-        const pendingReads: Promise<SessionTurnRead>[] = [];
-        let sliceStarted = workNow();
-        for (const id of chunk) {
-          if (pendingReads.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
-            await yieldToEventLoop();
-            if (disposed || cancelled?.()) return;
-            sliceStarted = workNow();
+        let reads: readonly SessionTurnRead[];
+        if (!displayReader && reader.readTurns) {
+          // Batch Roost/remote turn body reads into one IndexedDB/RPC transaction
+          // per chunk instead of N individual `readTurn` calls.
+          reads = await reader.readTurns(chunk);
+        } else {
+          const pendingReads: Promise<SessionTurnRead>[] = [];
+          let sliceStarted = workNow();
+          for (const id of chunk) {
+            if (pendingReads.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+              await yieldToEventLoop();
+              if (disposed || cancelled?.()) return;
+              sliceStarted = workNow();
+            }
+            const read = Promise.resolve(readBody(id));
+            // Observe rejections during yields; Promise.all still propagates them.
+            void read.catch(() => {});
+            pendingReads.push(read);
           }
-          const read = Promise.resolve(readBody(id));
-          // Observe rejections during yields; Promise.all still propagates them.
-          void read.catch(() => {});
-          pendingReads.push(read);
+          reads = await Promise.all(pendingReads);
         }
-        const reads = await Promise.all(pendingReads);
         if (disposed || cancelled?.()) return;
         let lo = Infinity;
         let hi = -1;
@@ -1826,25 +1833,33 @@ export function createConversationViewFromReader(
       if (held) heldEntries.push({ id, token, turn: held });
       else pending.push({ id, token });
     }
-    const started: {
-      id: string;
-      token: { structure: number; turn: number };
-      promise: Promise<SessionTurnRead>;
-    }[] = [];
-    let sliceStarted = workNow();
-    for (const entry of pending) {
-      if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
-        await yieldToEventLoop();
-        if (disposed || isCancelled?.())
-          return { bodies: new Map<string, SessionHistory>(), stale: false };
-        sliceStarted = workNow();
+    let reads: readonly SessionTurnRead[];
+    const startedIds: { id: string; token: { structure: number; turn: number } }[] = [];
+    if (pending.length > 0 && !(itemTypes && selectItems) && !displayReader && reader.readTurns) {
+      startedIds.push(...pending);
+      reads = await reader.readTurns(pending.map((entry) => entry.id));
+    } else {
+      const started: {
+        id: string;
+        token: { structure: number; turn: number };
+        promise: Promise<SessionTurnRead>;
+      }[] = [];
+      let sliceStarted = workNow();
+      for (const entry of pending) {
+        if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+          await yieldToEventLoop();
+          if (disposed || isCancelled?.())
+            return { bodies: new Map<string, SessionHistory>(), stale: false };
+          sliceStarted = workNow();
+        }
+        const promise = Promise.resolve(read(entry.id));
+        // Observe rejections during yields; Promise.all still propagates them.
+        void promise.catch(() => {});
+        started.push({ ...entry, promise });
       }
-      const promise = Promise.resolve(read(entry.id));
-      // Observe rejections during yields; Promise.all still propagates them.
-      void promise.catch(() => {});
-      started.push({ ...entry, promise });
+      startedIds.push(...started);
+      reads = await Promise.all(started.map((entry) => entry.promise));
     }
-    const reads = await Promise.all(started.map((entry) => entry.promise));
     if (disposed || isCancelled?.())
       return { bodies: new Map<string, SessionHistory>(), stale: false };
     const bodies = new Map<string, SessionHistory>();
@@ -1854,7 +1869,7 @@ export function createConversationViewFromReader(
       else bodies.set(id, turn);
     }
     reads.forEach((result, index) => {
-      const { id, token } = started[index]!;
+      const { id, token } = startedIds[index]!;
       if (!acceptsToken(id, token)) stale = true;
       else if (result.state === 'ready')
         bodies.set(

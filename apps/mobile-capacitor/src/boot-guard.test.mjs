@@ -34,6 +34,7 @@ function boot({ native = true, plugin, storageThrows = false, confirmed = true }
   const timers = new Map();
   const context = {
     document: { getElementById: () => root, createElement: element, body: element() },
+    URL,
     navigator: {},
     localStorage: {
       getItem() {
@@ -66,7 +67,7 @@ for (const config of [{ native: false, plugin: {} }, { native: true }]) {
   void test(`does not advertise reset on ${config.native ? 'an old shell' : 'web'}`, () => {
     const { context, root, timers } = boot(config);
     assert.equal(context.__LODY_NATIVE_RESET__, undefined);
-    timers.get(12000)();
+    timers.get(25000)();
     assert.equal(
       buttons(root).some((b) => b.textContent === 'Reset app data'),
       false
@@ -114,7 +115,7 @@ void test('watchdog offers reset without the bundle, confirms and permits retry 
       },
     },
   });
-  timers.get(12000)();
+  timers.get(25000)();
   const reset = buttons(root).find((b) => b.textContent === 'Reset app data');
   assert.ok(reset);
   context.confirm = () => false;
@@ -143,7 +144,7 @@ void test('styled boot renderer also receives the reset action; throwing rendere
     assert.equal(buttons(root).filter((b) => b.textContent === 'Reset app data').length, 1);
     if (!throws)
       assert.equal(
-        root.querySelector('.bf-actions').children[0].className,
+        buttons(root).find((button) => button.textContent === 'Reset app data').className,
         'bf-button bf-secondary'
       );
   }
@@ -165,7 +166,7 @@ void test('pending native navigation keeps reset disabled and native diagnostic 
     },
   });
   context.__LODY_APP_INFO__ = { install_id: 'native-install' };
-  timers.get(12000)();
+  timers.get(25000)();
   const reset = buttons(root).find((b) => b.textContent === 'Reset app data');
   void reset.listeners.click();
   await nativeInvoked;
@@ -253,4 +254,40 @@ void test('pre-React failure beacon excludes an error name carrying private meta
   platformEnv = 'local';
   module.namespace.showMobileBootFailure({}, error);
   assert.equal(beacons.length, 1);
+});
+
+void test('reopens the same workspace route without plugin activation or resetting native data', () => {
+  const { context, root, timers } = boot();
+  let destination;
+  context.location = {
+    href: 'capacitor://localhost/workspace/session?tab=chat#latest',
+    replace(url) {
+      destination = url;
+    },
+  };
+  timers.get(25000)();
+  buttons(root)
+    .find((b) => b.textContent === 'Reload without plugins')
+    .listeners.click();
+  assert.equal(destination, 'capacitor://localhost/workspace/session?tab=chat&safeMode=1#latest');
+});
+
+void test('hard timeout routes through __LODY_BOOT__.fail and preserves message with WebKit stack', () => {
+  const { context, root, timers } = boot();
+  const reported = [];
+  const origFail = context.__LODY_BOOT__.fail.bind(context.__LODY_BOOT__);
+  context.__LODY_BOOT__.fail = (err) => {
+    reported.push(err);
+    if (err && typeof err === 'object') err.stack = '@capacitor://localhost:290:41';
+    return origFail(err);
+  };
+  timers.get(25000)();
+  assert.equal(reported.length, 1);
+  assert.match(reported[0].message, /did not finish loading in time/);
+  const pre = root.children
+    .flatMap((child) => child.children ?? [])
+    .find((child) => child.tag === 'pre');
+  assert.ok(pre);
+  assert.ok(pre.textContent.includes('Error: Lody did not finish loading in time. Please reload.'));
+  assert.ok(pre.textContent.includes('@capacitor://localhost:290:41'));
 });

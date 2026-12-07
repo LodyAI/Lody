@@ -585,6 +585,71 @@ describe('Automation control authority', () => {
     ]);
   });
 
+  it.each([
+    ['current observed merge', 'merged', true, false, true],
+    ['metadata without an observation', 'merged', false, false, false],
+    ['open PR', 'open', true, false, false],
+    ['closed PR', 'closed', true, false, false],
+    ['superseded merge', 'merged', true, true, false],
+  ] as const)(
+    'checks the current linked PR when archiveAfterMerge is enabled: %s',
+    async (_description, status, observed, superseded, shouldArchive) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const url = 'https://github.com/owner/repo/pull/7';
+      const meta = {
+        id: 'session-a',
+        machineId: 'machine',
+        userId: 'user',
+        collaborationStopped: false,
+        isArchived: false,
+        pullRequests: [{ url, status }],
+      };
+      const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+      const configure = (enabled: boolean) =>
+        host.command({
+          type: 'configure',
+          sessionId: meta.id,
+          settings: { archiveAfterMerge: enabled },
+        });
+      await configure(false);
+      if (observed) {
+        await host.recordObservations(
+          meta as never,
+          'owner/repo',
+          [
+            {
+              number: 7,
+              url,
+              status,
+              headRefName: 'feature',
+              headSha: 'abc',
+              updatedAt: '2026-01-01T00:00:00Z',
+              ciState: 's',
+              mergeState: 'c',
+            },
+          ],
+          100_000
+        );
+      }
+      if (superseded) {
+        meta.pullRequests.push({ url: 'https://github.com/owner/repo/pull/8', status: 'open' });
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      expect(meta.isArchived).toBe(false);
+      expect(host.ledger.activities()).toEqual([]);
+
+      await configure(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(meta.isArchived).toBe(shouldArchive);
+      expect(host.ledger.activities()).toEqual(
+        shouldArchive
+          ? [expect.objectContaining({ state: 'settled', reason: 'session_archived' })]
+          : []
+      );
+    }
+  );
+
   it('settles a fresh archive receipt when the Session group is already archived', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(100_000);

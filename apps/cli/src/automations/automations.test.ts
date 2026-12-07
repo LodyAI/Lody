@@ -1905,6 +1905,44 @@ describe('Auto delivery', () => {
     expect(done).toMatchObject({ finished: true, status: { state: 'merged' } });
   });
 
+  it.each(['merged', 'removed'] as const)('waits for a queued merge until it is %s', (outcome) => {
+    const ledger = enabled();
+    const head = 'a'.repeat(40);
+    observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+    expect(advanceDelivery({ ledger, meta: linked, options, now: 101 }).status.state).toBe('merge');
+    const receipts = deliver(ledger, 101);
+    expect(requested(receipts)).toEqual(['delivery:merge']);
+    const merge = required(receipts[0]);
+    settleAll(ledger, 102);
+    observePullRequests(
+      ledger,
+      linked,
+      'owner/project',
+      [{ ...pr(head, 's', 'b'), queuedForMerge: true }],
+      103
+    );
+    expect(deliveryStepCurrent(ledger, 'session', merge.event.id).value).toBe('no');
+    const waiting = advanceDelivery({ ledger, meta: linked, options, now: 104 });
+    expect(waiting.finished).not.toBe(true);
+    expect(waiting.status).toEqual({ state: 'merge', prUrl });
+    expect(deliver(ledger, 104)).toEqual([]);
+
+    observePullRequests(
+      ledger,
+      linked,
+      'owner/project',
+      [{ ...pr(head, 's', 'c'), status: outcome === 'merged' ? 'merged' : 'open' }],
+      105
+    );
+    const done = advanceDelivery({ ledger, meta: linked, options, now: 106 });
+    if (outcome === 'merged') {
+      expect(done).toMatchObject({ finished: true, status: { state: 'merged' } });
+    } else {
+      expect(done.status).toEqual({ state: 'stalled', reason: 'merge_failed', prUrl });
+    }
+    expect(deliver(ledger, 106)).toEqual([]);
+  });
+
   it('waits for checks on a head that reports none before treating it as green', () => {
     const ledger = enabled();
     const head = 'a'.repeat(40);

@@ -25,8 +25,6 @@ import {
 import type { LodyResolvedVSCodeTheme } from '@/lib/vscode-theme';
 import { useKeyScope } from '@/lib/commands';
 
-configureSessionMonacoWorkers();
-
 const styles = stylex.create({
   root: { height: '100%', width: '100%', minHeight: '240px', overflow: 'hidden' },
   editorContainer: { height: '100%', width: '100%' },
@@ -155,6 +153,7 @@ export function SessionMonacoTextViewer({
     const container = containerRef.current;
     if (!container) return undefined;
     const initial = initialPropsRef.current;
+    configureSessionMonacoWorkers();
     const controller = new SessionMonacoEditorController({
       container,
       initialText: initial.text,

@@ -71,12 +71,13 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   (`buildChildSessionsByParent` in `session-list-rows.ts` groups by bare `parentSessionId`) — side
   chat activity and unread state are meant to surface on the parent conversation, so do not add a
   placement filter there.
-  Do NOT confuse that with `SessionMeta.openedBySessionId`, which records the Session that CREATED
-  another (the `lody_session_create` MCP tool, or `lody session create` run inside a session). That
-  one is presentation-only provenance: the opened Session stays INDEPENDENT — own workspace,
-  machine, project, lifecycle, sidebar row — and is only INDENTED under its opener by
-  `lib/session-opened-by-tree.ts`. It must never be turned into a `parentSessionId`, never roll
-  its activity into the opener's row, and never be filtered out of the session list. The durable
+  Do NOT confuse that with `SessionMeta.openedBySessionId` (immutable creation provenance) or
+  `SessionMeta.parentConversationId` (`SessionId | null | undefined`, mutable logical parent).
+  The opened or attached Session stays INDEPENDENT — own workspace, machine, project, lifecycle,
+  sidebar row — and is only INDENTED under its logical parent by `lib/session-opened-by-tree.ts`.
+  It must never be turned into a `parentSessionId`, never roll its own active-session activity
+  into an expanded opener's row (only manually collapsed opener rows aggregate hidden child
+  status into their trailing mark), and never be filtered out of the session list. The durable
   operation rules live in the [Session relation contract](../../specs/session-relations.md).
   While both endpoints exist, both directions of that link are navigable: the sidebar tree plus
   its "Go to Opener Session" row menu,
