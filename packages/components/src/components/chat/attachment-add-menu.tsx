@@ -39,6 +39,7 @@ export interface AttachmentAddMenuMcp {
   };
   footerHint?: string;
   onManageMcp?: () => void;
+  onOpenServer?: (serverId: McpServerId) => void;
   disabled?: boolean;
 }
 
@@ -455,6 +456,8 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
         <>
           {mcp.servers.map((server) => {
             const missingConnection = !server.connection;
+            const opensServerSettings =
+              missingConnection && !selected.has(server.id) && mcp.onOpenServer !== undefined;
             const description = describeMcpServer(server, i18n.language);
             const detail = missingConnection
               ? t('schedules.mcp.missingConnection', 'No connection configured')
@@ -467,8 +470,14 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
                 checked={selected.has(server.id)}
                 disabled={mcp.disabled}
                 xstyle={isMobile && styles.checkboxMobile}
-                closeOnClick={false}
-                onCheckedChange={(checked) => toggle(server.id, checked === true)}
+                closeOnClick={opensServerSettings}
+                onCheckedChange={(checked) => {
+                  if (opensServerSettings) {
+                    mcp.onOpenServer?.(server.id);
+                    return;
+                  }
+                  toggle(server.id, checked === true);
+                }}
               >
                 <span {...stylex.props(styles.rowBody)}>
                   <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>

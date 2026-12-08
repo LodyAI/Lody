@@ -3,13 +3,6 @@ import { hx } from '@/components/harness/harness.tokens.stylex';
 
 const EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
-/**
- * Stage framing for the real Lody Agent surface.
- *
- * Uses Lody's harness token ramp (`hx.*`) with strict 0.5px hairlines,
- * concentric radii (14px dialog -> 12px sheet -> 10px card -> 8px control -> 6px thumb),
- * and three typographic steps across the dialog (18px title, 13.5px primary UI, 12px meta/controls).
- */
 export const lodyAgentSpotlightStyles = stylex.create({
   sheet: {
     boxSizing: 'border-box',

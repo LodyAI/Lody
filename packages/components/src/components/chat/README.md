@@ -11,6 +11,7 @@ reasoning behind those rules.
 | Composer shell         | [`chat-composer.tsx`](chat-composer.tsx)                                                                                                                                                 | Prompt, attachment chips, status, selector slots, and actions.                                                |
 | New-chat orchestration | [`chat-landing.tsx`](chat-landing.tsx)                                                                                                                                                   | Selector and draft state, mobile sheets, submission, and `ChatComposer` inputs.                               |
 | Landing layout         | [`chat-landing-view.tsx`](chat-landing-view.tsx)                                                                                                                                         | Render-only layout around `ChatComposer`.                                                                     |
+| GitHub Star card       | [`github-star-card.tsx`](github-star-card.tsx), [`../../lib/github-star-card-policy.ts`](../../lib/github-star-card-policy.ts)                                                           | Optional open-source Signal star card, local engagement/snooze policy, and collision-free corner placement.   |
 | Session-limit notice   | [`session-limit-notice.tsx`](session-limit-notice.tsx)                                                                                                                                   | Presentational notice and optional upgrade action; landing retains quota, translation and callback ownership. |
 | Derived selection      | [`chat-landing-derived.ts`](chat-landing-derived.ts)                                                                                                                                     | Pure landing selection state.                                                                                 |
 | Selector controls      | [`chat-landing-selectors.tsx`](chat-landing-selectors.tsx), [`unified-project-selector.tsx`](unified-project-selector.tsx)                                                               | Project and branch wrappers over shared selectors.                                                            |
@@ -122,3 +123,8 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
 Chat Landing no longer emits the legacy onboarding project-source, project-selection,
 or agent-selection events. Onboarding owns its route-scoped flow, step and operation
 telemetry; see [event semantics](../../../../../specs/onboarding-analytics.md).
+
+The desktop page landing may render the open-source GitHub Star card in its corner slot
+only after local multi-day session activity or shipped work, while no setup hint,
+composer notice, sidebar promo, urgent triage backlog or pre-existing draft is present,
+and only when the stage has collision-free room ([decision](../../../../../.agents/notes/implemented/feature/2026-12-03-chat-landing-star-card.md)).

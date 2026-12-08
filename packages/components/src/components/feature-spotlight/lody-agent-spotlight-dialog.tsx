@@ -125,7 +125,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
       timers.push(window.setTimeout(fn, ms));
     };
 
-    // Act 1: Providers across paired devices (0s -> 3.4s)
     setTab('providers');
     setDeviceId('mac');
     setOpenaiPhase('idle');
@@ -134,7 +133,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
     at(1400, () => setOpenaiPhase('connected'));
     at(2350, () => setDeviceId('server'));
 
-    // Act 2: Global profile & single-device model override (3.4s -> 6.8s)
     at(3400, () => {
       setTab('models');
       setScope('profile');
@@ -144,7 +142,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
     at(4350, () => setScope('device'));
     at(5150, () => setEffort('xhigh'));
 
-    // Act 3: Workspace sandbox & automatic review gates (6.8s -> 10.2s)
     at(6800, () => {
       setTab('permissions');
       setAutonomy('ask');
@@ -323,7 +320,7 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                       {t('harness.providers.methodApiKey', 'API key')}
                     </span>
                   </div>
-                  <div {...stylex.props(styles.provSub)}>https://ai-gateway.internal/v1</div>
+                  <div {...stylex.props(styles.provSub)}>{'https://ai-gateway.internal/v1'}</div>
                 </div>
                 <span {...stylex.props(styles.provCount)}>
                   {t('harness.providers.modelsCountMany', '{{count}} models', { count: 6 })}

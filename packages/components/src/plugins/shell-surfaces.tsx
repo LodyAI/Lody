@@ -6,6 +6,9 @@ import { usePluginNavigation } from './routed-navigation';
 
 import { shellIdentity } from './shell-generation';
 import { ContextMenu } from '@lody/ui/context-menu';
+import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 
 import {
   useEffect,
@@ -401,11 +404,58 @@ export function ProjectPluginSettings(props: {
     )
     .map((s) => (
       <section key={s.key}>
-        <h3>{s.title}</h3>
+        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
         {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
       </section>
     ));
 }
+
+/**
+ * A plugin-contributed settings page sits inside the settings pane's section
+ * cards, so its own title uses the card's copy geometry rather than a bare
+ * document heading.
+ */
+const pluginPageStyles = stylex.create({
+  title: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  body: {
+    margin: 0,
+    paddingBlockStart: space[1],
+  },
+});
+
+/** Settings slots one installation actually contributes, for layout decisions outside render. */
+export function installationSettingsSlots(
+  entry: import('./client-host-provider').ClientCatalogInstallation,
+  { workspacePages = true, page }: { workspacePages?: boolean; page?: string } = {}
+): Slot[] {
+  const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
+  return slots.filter(
+    (s) =>
+      s.workspaceId === entry.workspaceId &&
+      (!page || s.id === page) &&
+      ((s.kind === 'settings' &&
+        entry.sourceKey !== 'workspace' &&
+        s.source === source &&
+        s.machineId === entry.dev.machineId) ||
+        (workspacePages && s.kind === 'workspaceSettings' && s.pluginId === entry.pluginId))
+  );
+}
+
+export function useHasPluginInstallationSettings(
+  entry: import('./client-host-provider').ClientCatalogInstallation,
+  page?: string,
+  workspacePages = true
+): boolean {
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+  return installationSettingsSlots(entry, { workspacePages, page }).length > 0;
+}
+
 export function PluginInstallationSettings({
   workspacePages = true,
   page,
@@ -415,31 +465,20 @@ export function PluginInstallationSettings({
   workspacePages?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
-  const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
-  return useSyncExternalStore(subscribe, snapshot, snapshot)
-    .filter(
-      (s) =>
-        s.workspaceId === entry.workspaceId &&
-        (!page || s.id === page) &&
-        ((s.kind === 'settings' &&
-          entry.sourceKey !== 'workspace' &&
-          s.source === source &&
-          s.machineId === entry.dev.machineId) ||
-          (workspacePages && s.kind === 'workspaceSettings' && s.pluginId === entry.pluginId))
-    )
-    .map((s) => (
-      <section key={s.key}>
-        <h3>{s.title}</h3>
-        {s.render({
-          workspace: { workspaceId: entry.workspaceId },
-          ...(s.kind === 'settings'
-            ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
-            : {}),
-          pluginId: entry.pluginId,
-          version: s.version ?? entry.dev.manifest.version,
-        })}
-      </section>
-    ));
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+  return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
+    <section key={s.key}>
+      {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
+      {s.render({
+        workspace: { workspaceId: entry.workspaceId },
+        ...(s.kind === 'settings'
+          ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
+          : {}),
+        pluginId: entry.pluginId,
+        version: s.version ?? entry.dev.manifest.version,
+      })}
+    </section>
+  ));
 }
 
 export function usePluginSlot(

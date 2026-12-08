@@ -1,24 +1,38 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtomValue, useSetAtom } from 'jotai';
-import { useNavigate } from '@tanstack/react-router';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { Check, CheckCircle2, Cloud, Copy } from 'lucide-react';
+import { AlertCircle, Check, CheckCircle2, Cloud, Copy } from 'lucide-react';
 import type { MachineId } from '@lody/shared';
-import { PlatformContext, useCloudMutation, usePlatformWorkspaces } from '@lody/platform/react';
+import {
+  PlatformContext,
+  useCloudAction,
+  useCloudMutation,
+  usePlatformWorkspaces,
+} from '@lody/platform/react';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
-import { requestMachinePairingDialogAtom, settingsDialogOpenAtom } from '@/atoms/settings';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useOrganization } from '@/hooks/useOrganization';
+import { useStableSession } from '@/hooks/useStableSession';
 import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
 } from '@/hooks/use-workspace-cloud-machines';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { mapCloudMachineRedemptionError } from '@/lib/cloud-machines';
+import {
+  formatCloudMachineLastError,
+  formatCloudMachineProvisionStage,
+  mapCloudMachineOperationError,
+  mapCloudMachineRedemptionError,
+  resolveCloudMachineQuotaCounts,
+  selectWorkspaceCloudMachines,
+} from '@/lib/cloud-machines';
+import { canManageAllMachines } from '@/lib/machine-deletion';
+import { CloudMachineCreateButton } from '@/components/settings/cloud-machine-create-dialog';
 import { toast } from '@/lib/toast';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -114,6 +128,30 @@ const styles = stylex.create({
     color: themeColors.statusSuccess,
     fontWeight: themeFontWeight.medium,
   },
+  provisioningBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.foreground,
+    fontWeight: themeFontWeight.medium,
+  },
+  errorBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.destructive,
+    fontWeight: themeFontWeight.medium,
+  },
+  actionGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    flexWrap: 'wrap',
+  },
   loadingRow: {
     display: 'flex',
     alignItems: 'center',
@@ -151,10 +189,7 @@ export function CloudMachinesBetaPanel({ mobile = false }: { mobile?: boolean })
 
 function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
-  const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
-  const setRequestMachinePairingDialog = useSetAtom(requestMachinePairingDialogAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const workspacesState = usePlatformWorkspaces();
@@ -163,11 +198,23 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
     workspaceId,
   });
   const { machines: cloudMachines } = useWorkspaceCloudMachines();
+  const { data: session } = useStableSession();
+  const { activeOrganization } = useOrganization();
+  const members = useMemo(() => activeOrganization?.members ?? [], [activeOrganization?.members]);
+  const currentUserId = session?.user?.id ?? null;
+  const canManageCloudMachines = useMemo(
+    () => canManageAllMachines(currentUserId, members),
+    [currentUserId, members]
+  );
   const redeemSignature = useCloudMutation(cloudOperations.cloudMachines.redeemAccessSignature);
+  const startProvisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.startProvision);
+  const removeCloudMachine = useCloudAction(cloudOperations.cloudMachines.remove);
 
   const [signature, setSignature] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [machineActionBusy, setMachineActionBusy] = useState<'retry' | 'remove' | null>(null);
+  const [machineActionError, setMachineActionError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -273,7 +320,167 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   }
 
   if (access.status === 'active') {
-    const primaryCloudMachine = cloudMachines[0] ?? null;
+    const selected = selectWorkspaceCloudMachines(cloudMachines);
+    const quota = resolveCloudMachineQuotaCounts(access, cloudMachines);
+    const provisioningMachine = selected.primaryProvisioning;
+    const readyMachine = selected.primaryReady;
+    const failedMachine = !provisioningMachine && !readyMachine ? selected.primaryFailed : null;
+
+    if (provisioningMachine) {
+      return (
+        <div {...stylex.props(styles.panel, mobile && styles.panelMobile)}>
+          <div {...stylex.props(styles.provisioningBanner)}>
+            <Spinner size="small" />
+            <span>
+              {t('cloudMachines.beta.provisioningTitle', 'Creating {{machine}}…', {
+                machine: provisioningMachine.displayName,
+              })}
+            </span>
+          </div>
+          <p {...stylex.props(styles.mutedText)}>
+            {formatCloudMachineProvisionStage(provisioningMachine.provisionStage, t)}
+          </p>
+          <p {...stylex.props(styles.mutedText)}>
+            {t(
+              'cloudMachines.provisioning.safeToCloseHint',
+              "Usually takes 30–90 seconds. You can close this window and we'll notify you when it's ready."
+            )}
+          </p>
+        </div>
+      );
+    }
+
+    if (readyMachine) {
+      return (
+        <div {...stylex.props(styles.panel, mobile && styles.panelMobile)}>
+          <div {...stylex.props(styles.rowBetween)}>
+            <div {...stylex.props(styles.enabledBanner)}>
+              <CheckCircle2 {...stylex.props(styles.icon14)} aria-hidden="true" />
+              <span>
+                {t(
+                  'cloudMachines.beta.enabledSummary',
+                  'Enabled for {{workspace}} · Quota: {{active}}/{{max}}',
+                  {
+                    workspace: workspaceName,
+                    active: quota.readyCount,
+                    max: quota.maxMachines,
+                  }
+                )}
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() =>
+                openSettings('machines', {
+                  machineId: readyMachine.lodyMachineId as MachineId,
+                })
+              }
+            >
+              <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
+              {t('cloudMachines.beta.manageMachines', 'Manage cloud machine')}
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    if (failedMachine) {
+      const failureDetail =
+        formatCloudMachineLastError(failedMachine.lastError, t) ??
+        t(
+          'cloudMachines.beta.failedFallback',
+          'Cloud machine creation failed. You can retry creating it.'
+        );
+      const handleRetryCreation = async () => {
+        if (!workspaceId || machineActionBusy) return;
+        setMachineActionBusy('retry');
+        setMachineActionError(null);
+        try {
+          await startProvisionCloudMachine({
+            workspaceId,
+            displayName: failedMachine.displayName,
+            shape: failedMachine.shape,
+          });
+        } catch (err) {
+          setMachineActionError(
+            mapCloudMachineOperationError(
+              err,
+              t(
+                'cloudMachines.pairing.provisionFailed',
+                'Could not add Lody Machine. Please try again.'
+              ),
+              t
+            )
+          );
+        } finally {
+          setMachineActionBusy(null);
+        }
+      };
+      const handleRemoveFailed = async () => {
+        if (!workspaceId || !canManageCloudMachines || machineActionBusy) return;
+        setMachineActionBusy('remove');
+        setMachineActionError(null);
+        try {
+          await removeCloudMachine({
+            workspaceId,
+            lodyMachineId: failedMachine.lodyMachineId,
+          });
+        } catch (err) {
+          setMachineActionError(
+            mapCloudMachineOperationError(
+              err,
+              t('cloudMachines.compute.removeFailed', 'Could not remove cloud machine.'),
+              t
+            )
+          );
+        } finally {
+          setMachineActionBusy(null);
+        }
+      };
+
+      return (
+        <div {...stylex.props(styles.panel, mobile && styles.panelMobile)}>
+          <div {...stylex.props(styles.rowBetween)}>
+            <div {...stylex.props(styles.errorBanner)}>
+              <AlertCircle {...stylex.props(styles.icon14)} aria-hidden="true" />
+              <span>{t('cloudMachines.beta.failedTitle', 'Cloud machine creation failed')}</span>
+            </div>
+            <div {...stylex.props(styles.actionGroup)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={machineActionBusy !== null}
+                onClick={() => void handleRetryCreation()}
+              >
+                {machineActionBusy === 'retry' ? <Spinner size="small" /> : null}
+                {t('cloudMachines.retryCreation', 'Retry creation')}
+              </Button>
+              {canManageCloudMachines ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  tone="destructive"
+                  disabled={machineActionBusy !== null}
+                  onClick={() => void handleRemoveFailed()}
+                >
+                  {machineActionBusy === 'remove' ? <Spinner size="small" /> : null}
+                  {t('workspace.machines.removeAction', 'Remove')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+          <p {...stylex.props(styles.mutedText)}>{failureDetail}</p>
+          {machineActionError ? (
+            <p {...stylex.props(styles.errorText)}>{machineActionError}</p>
+          ) : null}
+        </div>
+      );
+    }
+
     return (
       <div {...stylex.props(styles.panel, mobile && styles.panelMobile)}>
         <div {...stylex.props(styles.rowBetween)}>
@@ -285,55 +492,20 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
                 'Enabled for {{workspace}} · Quota: {{active}}/{{max}}',
                 {
                   workspace: workspaceName,
-                  active: access.activeMachineCount,
-                  max: access.maxMachines,
+                  active: quota.readyCount,
+                  max: quota.maxMachines,
                 }
               )}
             </span>
           </div>
-          {primaryCloudMachine ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() =>
-                openSettings('machines', {
-                  machineId: primaryCloudMachine.lodyMachineId as MachineId,
-                })
-              }
-            >
-              <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
-              {t('cloudMachines.beta.manageMachines', 'Manage cloud machine')}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => {
-                setRequestMachinePairingDialog(true);
-                setSettingsDialogOpen(false);
-                if (workspaceSlug) {
-                  void navigate({
-                    to: '/$workspaceName',
-                    params: { workspaceName: workspaceSlug },
-                  });
-                }
-              }}
-            >
-              <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
-              {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
-            </Button>
-          )}
+          <CloudMachineCreateButton />
         </div>
-        {cloudMachines.length === 0 ? (
-          <p {...stylex.props(styles.mutedText)}>
-            {t(
-              'cloudMachines.beta.emptyGuide',
-              'No cloud machines created yet. Create one to start running sessions in the cloud.'
-            )}
-          </p>
-        ) : null}
+        <p {...stylex.props(styles.mutedText)}>
+          {t(
+            'cloudMachines.beta.emptyGuide',
+            'No cloud machines created yet. Create one to start running sessions in the cloud.'
+          )}
+        </p>
       </div>
     );
   }

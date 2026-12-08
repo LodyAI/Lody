@@ -254,3 +254,9 @@ instruction — so the neutral rows were a second description that had already
 drifted (printing stored ids raw, labelling the permission mode "Reasoning"). That
 pane is desktop-only: the docked mobile strip is too narrow and has no hover to
 preview with.
+
+## Inline Attachments
+
+When the internal `inline-attachments` client extension is active (`composer.inlineAttachments.configure`), attached draft images and files can be referenced inline as `kind: 'attachment'` ranges (`\u2007[name]\u2007`). Deleting an inline chip leaves the attachment in the top strip as an unpositioned attachment; removing a top-strip card removes all inline chips targeting it. Bare `@` optionally pins up to four current draft attachments at the top (prioritizing unreferenced items) before categories, and dragging a top-strip card onto the editor inserts a chip at `$domPointToOffset`.
+
+Before send, pure-attachment drafts (only attachment chips and whitespace) collapse to an empty text block so attachment-only sends stay prose-free. Drafts with prose rewrite each chip to `[Image #N: name]` or `[File #N: name]` and emit a `kind: 'attachment'` span whose `target` is the 0-based turn attachment index (`"0"`, `"1"`, …), surviving pending uploads and `local → r2` backfill ID rewrites. Pre-capability remote daemons (`!machineSupportsInlineAttachments`) receive the rewritten text with `attachment` spans stripped so strict Zod input validation never drops attachments. On the daemon, `buildAcpPromptBlocks` keeps unpositioned attachments up front, interleaves positioned attachments immediately after each span's text slice, and emits only `resource_link` on repeat references so base64 `image` blocks are never duplicated.

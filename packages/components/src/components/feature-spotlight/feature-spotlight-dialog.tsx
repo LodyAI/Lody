@@ -12,23 +12,14 @@ export interface FeatureSpotlightStageState {
 export interface FeatureSpotlightDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** Real product UI stage rendered full-bleed across the top of the dialog. */
   stage: ReactNode | ((state: FeatureSpotlightStageState) => ReactNode);
-  /** Height of the top stage in pixels. Defaults to 316. */
   stageHeight?: number;
-  /** Concise feature title. */
   title: ReactNode;
-  /** Concise single-paragraph narrative without middle-dot separators or bullet lists. */
   description: ReactNode;
-  /** Primary onboarding CTA label. */
   primaryActionLabel: ReactNode;
-  /** Invoked when the user triggers the primary onboarding CTA. */
   onPrimaryAction: () => void;
-  /** Secondary dismiss label. */
   dismissLabel?: ReactNode;
-  /** Accessible close button label. */
   closeLabel?: string;
-  /** Panel width; defaults to 560px. */
   width?: CSSProperties['width'];
 }
 

@@ -51,6 +51,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   remoteAutomationControl: 'remoteAutomationControl',
   preparedSessionInput: 'preparedSessionInput',
   messageQuotes: 'messageQuotes',
+  inlineAttachments: 'inlineAttachments',
   sessionInputAttachments: 'sessionInputAttachments',
   localAttachmentDownload: 'localAttachmentDownload',
   localFileResources: 'localFileResources',
@@ -164,6 +165,7 @@ export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
 export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
+export const INLINE_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const LOCAL_FILE_RESOURCES_PROTOCOL_VERSION = 1;
 export const ACP_PROTOCOL_AUTHENTICATION_VERSION = 2;
@@ -338,6 +340,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.preparedSessionInput]: PREPARED_SESSION_INPUT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.messageQuotes]: MESSAGE_QUOTES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments]: INLINE_ATTACHMENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localAttachmentDownload]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments]:
     SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION,
@@ -716,6 +719,16 @@ export function machineSupportsMessageQuotes(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.messageQuotes,
     MESSAGE_QUOTES_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsInlineAttachments(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments,
+    INLINE_ATTACHMENTS_PROTOCOL_VERSION
   );
 }
 

@@ -236,6 +236,23 @@ export interface ComposerActionProps {
   readonly appendToDraft: (item: DraftItem) => void;
 }
 
+export type ComposerInlineAttachmentAutoInsertMode =
+  | 'all'
+  | 'paste-and-drop'
+  | 'non-empty-only'
+  | 'manual';
+
+export type ComposerInlineAttachmentChipDetail = 'smart' | 'full' | 'minimal';
+
+export type ComposerInlineAttachmentAtMenuMode = 'top-flat' | 'category-only';
+
+export interface ComposerInlineAttachmentsPolicy {
+  readonly enabled: boolean;
+  readonly autoInsert: ComposerInlineAttachmentAutoInsertMode;
+  readonly chipDetail: ComposerInlineAttachmentChipDetail;
+  readonly atMenuMode: ComposerInlineAttachmentAtMenuMode;
+}
+
 export interface SessionPanelProps {
   readonly session: SessionRef;
   readonly project?: ProjectRef;
@@ -414,6 +431,9 @@ export interface ClientPluginRegistry {
         readonly title: string;
         readonly Component: ComponentType<ComposerActionProps>;
       }): void;
+    };
+    readonly inlineAttachments: {
+      configure(policy: ComposerInlineAttachmentsPolicy | null): void;
     };
   };
   readonly session: {

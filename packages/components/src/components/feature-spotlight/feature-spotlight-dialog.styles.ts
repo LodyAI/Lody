@@ -21,12 +21,6 @@ export const spotlightDialogStyles = stylex.create({
     backgroundColor: colors.elevatedBackground,
   },
 
-  /**
-   * Ambient top wash derived strictly from Lody's active theme palette
-   * (`--primary` + `--foreground` mixed in OKLab into `elevatedBackground`),
-   * so Light gets a quiet cool-blue architectural light and Dark Vesper gets
-   * a warm obsidian-amber studio falloff, with zero hard seam at the bottom.
-   */
   stageBackdrop: {
     position: 'absolute',
     inset: 0,
@@ -39,7 +33,6 @@ export const spotlightDialogStyles = stylex.create({
     ].join(', '),
   },
 
-  /** Lody's signature 20px guided dot field (`shell.emptyGrid` family), masked softly from top center. */
   stageGrid: {
     position: 'absolute',
     inset: 0,
@@ -62,10 +55,6 @@ export const spotlightDialogStyles = stylex.create({
     paddingInline: '24px',
   },
 
-  /**
-   * Progressive bottom dissolve melting the 1:1 product surface straight into
-   * `colors.elevatedBackground` — eliminating any horizontal divider rule.
-   */
   stageMelt: {
     position: 'absolute',
     insetInline: 0,

@@ -17,6 +17,15 @@ import {
   sanitizeMentionRanges,
   toPersistedMentionRanges,
 } from '../src/components/mentions/mention-persistence';
+import {
+  buildAttachmentMentionRewrites,
+  formatAttachmentMentionToken,
+  isPureAttachmentMentionDraft,
+  reconstructComposerDraftFromAttachmentSpans,
+  removeAttachmentMentionsFromDraft,
+  resolveAttachmentChipTrailingLabel,
+  type ComposerAttachmentMentionItem,
+} from '../src/components/mentions/mention-attachment-source';
 
 describe('mention-prompt-spans', () => {
   /**
@@ -233,5 +242,146 @@ describe('mention-persistence', () => {
     it('drops the later of two overlapping ranges', () => {
       expect(sanitizeMentionRanges(TEXT, [file, { ...issue, start: 8 }])).toEqual([file]);
     });
+  });
+});
+
+describe('inline attachment mention source and rewrite', () => {
+  const sampleAttachments: ComposerAttachmentMentionItem[] = [
+    {
+      id: 'img-1',
+      kind: 'image',
+      name: 'image.png',
+      sizeLabel: '646 KB',
+      ordinal: 1,
+      attachmentIndex: 0,
+    },
+    {
+      id: 'img-2',
+      kind: 'image',
+      name: 'image.png',
+      sizeLabel: '713 KB',
+      ordinal: 2,
+      attachmentIndex: 1,
+    },
+    {
+      id: 'file-3',
+      kind: 'file',
+      name: 'architecture-spec.pdf',
+      sizeLabel: '1.2 MB',
+      ordinal: 3,
+      attachmentIndex: 2,
+    },
+  ];
+
+  it('disambiguates duplicate filenames with smart size labels and omits size on unique names', () => {
+    expect(
+      resolveAttachmentChipTrailingLabel(sampleAttachments[0]!, sampleAttachments, 'smart')
+    ).toBe('646 KB');
+    expect(
+      resolveAttachmentChipTrailingLabel(sampleAttachments[1]!, sampleAttachments, 'smart')
+    ).toBe('713 KB');
+    expect(
+      resolveAttachmentChipTrailingLabel(sampleAttachments[2]!, sampleAttachments, 'smart')
+    ).toBeUndefined();
+    expect(
+      resolveAttachmentChipTrailingLabel(sampleAttachments[2]!, sampleAttachments, 'full')
+    ).toBe('1.2 MB');
+    expect(
+      resolveAttachmentChipTrailingLabel(sampleAttachments[0]!, sampleAttachments, 'minimal')
+    ).toBeUndefined();
+  });
+
+  it('detects pure-attachment drafts and rejects drafts containing prose', () => {
+    const tokenA = formatAttachmentMentionToken('image.png');
+    const tokenB = formatAttachmentMentionToken('architecture-spec.pdf');
+    const pureText = `${tokenA} ${tokenB} `;
+    const pureMentions: MentionRange[] = [
+      { value: 'img-1', kind: 'attachment', start: 0, end: tokenA.length },
+      {
+        value: 'file-3',
+        kind: 'attachment',
+        start: tokenA.length + 1,
+        end: tokenA.length + 1 + tokenB.length,
+      },
+    ];
+    expect(isPureAttachmentMentionDraft(pureText, pureMentions)).toBe(true);
+    expect(isPureAttachmentMentionDraft(`Compare ${pureText}`, [
+      { value: 'img-1', kind: 'attachment', start: 8, end: 8 + tokenA.length },
+      {
+        value: 'file-3',
+        kind: 'attachment',
+        start: 8 + tokenA.length + 1,
+        end: 8 + tokenA.length + 1 + tokenB.length,
+      },
+    ])).toBe(false);
+  });
+
+  it('rewrites inline attachment tokens to positional references and reconstructs edit drafts', () => {
+    const token1 = formatAttachmentMentionToken('image.png');
+    const token3 = formatAttachmentMentionToken('architecture-spec.pdf');
+    const draft = `Compare ${token1} against ${token3} and check ${token1}`;
+    const firstStart = 'Compare '.length;
+    const secondStart = draft.indexOf(token3);
+    const thirdStart = draft.lastIndexOf(token1);
+    const mentions: MentionRange[] = [
+      { value: 'img-2', kind: 'attachment', start: firstStart, end: firstStart + token1.length },
+      {
+        value: 'file-3',
+        kind: 'attachment',
+        start: secondStart,
+        end: secondStart + token3.length,
+      },
+      { value: 'img-2', kind: 'attachment', start: thirdStart, end: thirdStart + token1.length },
+    ];
+    const expanded = applyTextRewrites(
+      draft,
+      buildAttachmentMentionRewrites(draft, mentions, sampleAttachments)
+    );
+    expect(expanded.text).toBe(
+      'Compare [Image #2: image.png (713 KB)] against [File #3: architecture-spec.pdf] and check [Image #2: image.png (713 KB)]'
+    );
+    expect(expanded.spans).toEqual([
+      {
+        start: 8,
+        end: 38,
+        kind: 'attachment',
+        label: 'image.png',
+        target: '1',
+      },
+      {
+        start: 47,
+        end: 79,
+        kind: 'attachment',
+        label: 'architecture-spec.pdf',
+        target: '2',
+      },
+      {
+        start: 90,
+        end: 120,
+        kind: 'attachment',
+        label: 'image.png',
+        target: '1',
+      },
+    ]);
+
+    const reconstructed = reconstructComposerDraftFromAttachmentSpans({
+      text: expanded.text,
+      spans: expanded.spans,
+      attachments: sampleAttachments.map((item) => ({ id: item.id, name: item.name })),
+    });
+    expect(reconstructed.text).toBe(draft);
+    expect(reconstructed.attachmentMentions).toEqual(mentions);
+
+    const afterRemoval = removeAttachmentMentionsFromDraft({
+      text: draft,
+      mentions,
+      attachmentId: 'img-2',
+    });
+    expect(afterRemoval.changed).toBe(true);
+    expect(afterRemoval.text).toBe(`Compare against ${token3} and check`);
+    expect(afterRemoval.mentions).toHaveLength(1);
+    expect(
+      afterRemoval.text.slice(afterRemoval.mentions[0]!.start, afterRemoval.mentions[0]!.end)
+    ).toBe(token3);
   });
 });

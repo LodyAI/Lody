@@ -500,7 +500,7 @@ export class Lody {
           this.machineId,
           this.workspaceId,
           documentManager,
-          { cloudPort: options.cloudPort }
+          { cloudPort: options.cloudPort, cloudMachine: Boolean(options.tonboHold?.isEnabled) }
         ),
       workspaceDocument: documentManager,
       memoryPressure: options.memoryPressure,

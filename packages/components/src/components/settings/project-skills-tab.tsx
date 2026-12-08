@@ -7,7 +7,12 @@ import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { AlertCircle, Boxes, Info, PackageOpen, RefreshCw, Search, User } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@/ui/spinner';
-import { DEFAULT_PROJECT_SKILL_DIR, type ProjectSkill, type ProjectSkillScope } from '@lody/shared';
+import {
+  DEFAULT_PROJECT_SKILL_DIR,
+  type MachineId,
+  type ProjectSkill,
+  type ProjectSkillScope,
+} from '@lody/shared';
 import { SkillDetailDialog } from './skill-detail';
 import { SkillScopeBadge, SkillSymlinkBadge, SkillVersionBadge } from './skill-badges';
 import {
@@ -46,6 +51,13 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   unreachable: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  unreachableWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+  },
   view: { display: 'flex', flexDirection: 'column', gap: space[3] },
   toolbar: {
     display: 'flex',
@@ -172,7 +184,17 @@ import { settingsSurface as surface } from './surface';
  *
  * Rows open read-only Markdown details; closing them preserves the list's query.
  */
-export function ProjectSkillsTab({ source }: { source: ProjectSkillsSource | null }) {
+export function ProjectSkillsTab({
+  source,
+  machineId,
+  machineName,
+  onOpenMachineSettings,
+}: {
+  source: ProjectSkillsSource | null;
+  machineId?: MachineId;
+  machineName?: string;
+  onOpenMachineSettings?: (machineId: MachineId) => void;
+}) {
   const { status, groups, error, stale, fetchedAt, refresh } = useProjectSkills(source);
   return (
     <ProjectSkillsView
@@ -182,6 +204,9 @@ export function ProjectSkillsTab({ source }: { source: ProjectSkillsSource | nul
       stale={stale}
       fetchedAt={fetchedAt}
       onRefresh={refresh}
+      machineId={machineId}
+      machineName={machineName}
+      onOpenMachineSettings={onOpenMachineSettings}
     />
   );
 }
@@ -193,6 +218,9 @@ export type ProjectSkillsViewProps = {
   stale: boolean;
   fetchedAt?: number;
   onRefresh: () => void;
+  machineId?: MachineId;
+  machineName?: string;
+  onOpenMachineSettings?: (machineId: MachineId) => void;
 };
 
 export function ProjectSkillsView({
@@ -202,6 +230,9 @@ export function ProjectSkillsView({
   stale,
   fetchedAt,
   onRefresh,
+  machineId,
+  machineName,
+  onOpenMachineSettings,
 }: ProjectSkillsViewProps) {
   const { t, i18n } = useTranslation();
   const [searchQuery, setSearchQuery] = useState('');
@@ -257,12 +288,26 @@ export function ProjectSkillsView({
         Boolean(error?.includes('CLI is not accepting RPC'));
       if (unreachable) {
         return (
-          <p {...stylex.props(styles.unreachable)}>
-            {t(
-              'workspace.projects.machineUnreachable',
-              'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
-            )}
-          </p>
+          <div {...stylex.props(styles.unreachable, styles.unreachableWithAction)}>
+            <span>
+              {t(
+                'workspace.projects.machineUnreachable',
+                'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
+              )}
+            </span>
+            {machineId && onOpenMachineSettings ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="mini"
+                onClick={() => onOpenMachineSettings(machineId)}
+              >
+                {t('workspace.projects.openMachineSettings', 'Open {{machine}} settings', {
+                  machine: machineName ?? machineId,
+                })}
+              </Button>
+            ) : null}
+          </div>
         );
       }
       return (

@@ -718,3 +718,131 @@ it('routes to the requested machine and prefers a usable compiled client over ma
     await owner.close();
   }
 });
+
+it('registers inline-attachments policy dynamically and tears down cleanly on AbortSignal', async () => {
+  const { builtinClientCatalog } = await import('../src/plugins/builtins/catalog');
+  const {
+    default: inlineAttachmentsPlugin,
+    readInlineAttachmentsPreferences,
+    writeInlineAttachmentsPreferences,
+  } = await import('../src/plugins/builtins/inline-attachments');
+  const { composerContributions, getComposerInlineAttachmentsPolicy } =
+    await import('../src/plugins/composer-contributions');
+
+  const catalog = builtinClientCatalog('w', 'm', () => () => ({}) as never);
+  expect(catalog.some((entry) => entry.pluginId === 'inline-attachments')).toBe(true);
+
+  const workspace = 'ws-inline-attachments-test';
+  expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+
+  const life = new AbortController();
+  const previousPrefs = readInlineAttachmentsPreferences();
+  try {
+    writeInlineAttachmentsPreferences({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
+    const composer = composerContributions(workspace, 'inline-attachments', life.signal);
+    const dispose = inlineAttachmentsPlugin.register({
+      signal: life.signal,
+      composer,
+      settings: { pages: { add: () => {} } },
+    } as never);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toEqual({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
+
+    writeInlineAttachmentsPreferences({
+      autoInsert: 'paste-and-drop',
+      chipDetail: 'full',
+      atMenuMode: 'category-only',
+    });
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toEqual({
+      enabled: true,
+      autoInsert: 'paste-and-drop',
+      chipDetail: 'full',
+      atMenuMode: 'category-only',
+    });
+
+    writeInlineAttachmentsPreferences({ enabled: false });
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+
+    writeInlineAttachmentsPreferences({ enabled: true });
+    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+
+    life.abort();
+    if (typeof dispose === 'function') dispose();
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+  } finally {
+    life.abort();
+    writeInlineAttachmentsPreferences(previousPrefs);
+  }
+});
+
+it('toggles built-in client plugins at the host level while preserving the plugin internal switch', async () => {
+  const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+    await import('../src/plugins/client-host-provider');
+  const {
+    builtinClientCatalog,
+    isBuiltinClientPluginEnabled,
+    setBuiltinClientPluginEnabled,
+  } = await import('../src/plugins/builtins/catalog');
+  const {
+    readInlineAttachmentsPreferences,
+    writeInlineAttachmentsPreferences,
+  } = await import('../src/plugins/builtins/inline-attachments');
+  const { getComposerInlineAttachmentsPolicy } =
+    await import('../src/plugins/composer-contributions');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+  const workspace = 'ws-host-toggle-test';
+  const owner = new FreshWorkspaceClientPlugins(workspace, 'host-toggle');
+  const reads = new WorkspacePluginReads(workspace);
+  const previousPrefs = readInlineAttachmentsPreferences();
+  try {
+    // By default, official built-ins (worktrees, aqua) start enabled, while personal
+    // experimental inline-attachments stays opt-in (disabled) until explicitly turned on.
+    expect(isBuiltinClientPluginEnabled(workspace, 'worktrees')).toBe(true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'aqua')).toBe(true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
+
+    writeInlineAttachmentsPreferences({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
+    const entries = builtinClientCatalog(workspace, 'm', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    await owner.update(entries);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+
+    // Turning ON the host switch opts the workspace into inline-attachments.
+    await owner.setClientPluginEnabled('inline-attachments', true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(true);
+    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+
+    // Turning OFF the host switch unloads the plugin via AbortSignal, while keeping its internal secondary switch true.
+    await owner.setClientPluginEnabled('inline-attachments', false);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+    expect(readInlineAttachmentsPreferences().enabled).toBe(true);
+
+    // Turning ON the host switch again re-registers the plugin and restores its saved policy.
+    await owner.setClientPluginEnabled('inline-attachments', true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(true);
+    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+  } finally {
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    writeInlineAttachmentsPreferences(previousPrefs);
+    await owner.close();
+  }
+});

@@ -3,19 +3,25 @@ import { useCallback } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { MachineId } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
   settingsActiveTabAtom,
+  settingsActionIntentAtom,
   settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
-  settingsSelectedProjectKeyAtom,
+  nextSettingsActionIntent,
+  settingsContextAtom,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
 import { useIsMobile } from './use-mobile';
 
-type OpenSettingsOptions = {
+export type SettingsLinkAction = Extract<AppActionLink, { kind: 'settings' }>;
+
+type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   machineId?: MachineId;
-  projectKey?: string;
+  projectKey?: T extends 'projects' | 'github' ? string : never;
+  machineOwnerUserId?: T extends 'machines' ? string : never;
+  action?: Extract<SettingsLinkAction, { tab: T }>;
 };
 
 /**
@@ -34,17 +40,27 @@ export function useOpenSettings() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
-  const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
-  const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
+  const setContext = useSetAtom(settingsContextAtom);
+  const setActionIntent = useSetAtom(settingsActionIntentAtom);
 
   const openSettings = useCallback(
-    (tab?: SettingsTabId, options?: OpenSettingsOptions) => {
+    <T extends SettingsTabId>(tab?: T, options?: OpenSettingsOptions<T>) => {
       if (!workspaceSlug) return;
 
       const resolvedTab = tab ?? SETTINGS_DEFAULT_TAB;
-      if (options) {
-        setSelectedMachineId(options.machineId ?? null);
-        setSelectedProjectKey(options.projectKey ?? null);
+      // Every call rewrites all settings context; absent values reset to null.
+      // The machine defaults to the action's machine so deep links name one target.
+      const action = options?.action;
+      const machineId =
+        options?.machineId ??
+        (action && 'machineId' in action ? (action.machineId as MachineId | undefined) : undefined);
+      setContext({
+        machineId: machineId ?? null,
+        projectKey: options?.projectKey ?? null,
+        machineOwnerUserId: options?.machineOwnerUserId ?? null,
+      });
+      if (options?.action) {
+        setActionIntent(nextSettingsActionIntent(options.action));
       }
 
       if (!isMobile) {
@@ -77,7 +93,7 @@ export function useOpenSettings() {
             to: '/$workspaceName/settings/projects',
             params,
             search: {
-              machine: options?.machineId,
+              machine: machineId,
               project: options?.projectKey,
             },
           });
@@ -86,14 +102,14 @@ export function useOpenSettings() {
           void router.navigate({
             to: '/$workspaceName/settings/machines',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: machineId, owner: options?.machineOwnerUserId },
           });
           return;
         case 'agents':
           void router.navigate({
             to: '/$workspaceName/settings/agents',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: machineId },
           });
           return;
         case 'agent-roles':
@@ -136,15 +152,7 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings', params });
       }
     },
-    [
-      isMobile,
-      router,
-      setActiveTab,
-      setOpen,
-      setSelectedMachineId,
-      setSelectedProjectKey,
-      workspaceSlug,
-    ]
+    [isMobile, router, setActionIntent, setActiveTab, setOpen, setContext, workspaceSlug]
   );
 
   const closeSettings = useCallback(() => {

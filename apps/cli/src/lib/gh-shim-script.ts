@@ -680,6 +680,16 @@ const resolveIsolatedGhCommand = async (ghCommand, env) => {
   throw credentialError('gh_shim_unresolved');
 };
 
+const readEnvValue = (env, name) => {
+  if (Object.hasOwn(env, name)) return env[name];
+  if (process.platform !== 'win32') return undefined;
+  const upper = name.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upper) return env[key];
+  }
+  return undefined;
+};
+
 async function* ghEnvironments(ghCommand, args) {
   const env = { ...process.env };
   clearManagedTokenEnv(env);
@@ -688,23 +698,39 @@ async function* ghEnvironments(ghCommand, args) {
   const normalizedArgs = normalizeRepoArgs(args);
   const helpArgs = readCredentialFreeArgs(normalizedArgs);
   if (helpArgs) {
-    yield { env: isolatedGhEnv(env), command: await isolatedGhCommand(), args: helpArgs, source: 'help' };
+    yield { env: isolatedGhEnv(env), command: await isolatedGhCommand(), args: helpArgs, source: 'help', singleAttempt: true };
     return;
   }
   const policy = readCredentialPolicy();
+  const authMode = String(readEnvValue(env, 'LODY_GITHUB_AUTH') || '').trim().toLowerCase();
+  if (authMode && authMode !== 'auto' && authMode !== 'local') {
+    throw credentialError('invalid_auth_mode');
+  }
+  if (authMode === 'local') {
+    if (!policy.allowLocalAuth) throw credentialError('machine_identity_not_allowed');
+    yield { env: { ...env }, command: ghCommand, source: 'local', allowLocalAuth: true, singleAttempt: true };
+    return;
+  }
   if (args[0] === 'auth') {
     if (!policy.allowLocalAuth) throw credentialError('machine_identity_not_allowed');
-    yield { env, command: ghCommand, source: 'local' }; return;
+    yield { env, command: ghCommand, source: 'local', allowLocalAuth: true, singleAttempt: true }; return;
   }
   const target = await readGitHubTarget(normalizedArgs);
   if (target.host !== 'github.com' || !target.repo) {
     diagnostic('personal', 'target', credentialError('repository_required'));
-    if (policy.allowLocalAuth) { yield { env, command: ghCommand, source: 'local' }; return; }
+    if (policy.allowLocalAuth) { yield { env, command: ghCommand, source: 'local', allowLocalAuth: true, singleAttempt: true }; return; }
     throw credentialError('repository_required');
   }
+  // Explicit user-provided GH_TOKEN/GITHUB_TOKEN (non-managed) takes highest
+  // priority for an eligible machine owner, avoiding downgrading broader tokens.
+  const explicitUserToken = policy.allowLocalAuth ? (readEnvValue(env, 'GH_TOKEN') || readEnvValue(env, 'GITHUB_TOKEN')) : '';
+  if (explicitUserToken) {
+    const explicitEnv = { ...env };
+    explicitEnv.GH_HOST = 'github.com';
+    yield { env: explicitEnv, command: ghCommand, source: 'local', target, allowLocalAuth: true, singleAttempt: true };
+    return;
+  }
   const local = async () => {
-    const token = env.GH_TOKEN || env.GITHUB_TOKEN;
-    if (token) return { token };
     const result = await runGhCommand(ghCommand, ['auth', 'token', '--hostname', target.host], {
       env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000,
     });
@@ -718,7 +744,7 @@ async function* ghEnvironments(ghCommand, args) {
     const attemptEnv = native ? { ...env } : isolatedGhEnv(env, candidate.token);
     injectGhToken(attemptEnv, candidate.token);
     attemptEnv.GH_HOST = 'github.com';
-    yield { env: attemptEnv, command, source: candidate.source, target };
+    yield { env: attemptEnv, command, source: candidate.source, target, allowLocalAuth: policy.allowLocalAuth };
   }
 }
 // Tell the daemon which PR this Session created, from whatever directory or
@@ -739,59 +765,165 @@ const createdPullRequestUrl = (stdout) => {
   const matches = stdout.match(/https:[/][/]github[.]com[/][^\\s/]+[/][^\\s/]+[/]pull[/][0-9]+/g);
   return matches ? matches[matches.length - 1] : null;
 };
+const isIntegrationPermissionDenied = (stderr) =>
+  /Resource not accessible by integration|Integration must have\\b/i.test(String(stderr || ''));
+const isIntegrationDeniedRestBody = (stdout) => {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Boolean(
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      parsed.number === undefined &&
+      parsed.html_url === undefined &&
+      typeof parsed.message === 'string' &&
+      isIntegrationPermissionDenied(parsed.message)
+    );
+  } catch {
+    return false;
+  }
+};
+const isProvablySingleWriteCommand = (args, normalized) => {
+  if (args[0] === 'api') return !args.includes('--paginate') && !args.includes('--cache');
+  if (!Object.hasOwn(repoCommandFlags, normalized[0])) return false;
+  const parsed = readRepoCommandArgs(normalized);
+  if (!parsed || parsed.help) return false;
+  const values = parsed.values || {};
+  const booleans = parsed.booleans || {};
+  if (normalized[0] === 'issue' && parsed.command === 'create') {
+    return !values.project && !values.parent && !values['blocked-by'] && !values.blocking && !values.attach && !booleans.web && !booleans.editor;
+  }
+  if ((normalized[0] === 'issue' || normalized[0] === 'pr') && parsed.command === 'comment') {
+    return !values.attach && !booleans['edit-last'] && !booleans['delete-last'] && !booleans.web && !booleans.editor;
+  }
+  if (normalized[0] === 'label' && ['create', 'edit', 'delete'].includes(parsed.command)) return true;
+  if (normalized[0] === 'workflow' && ['run', 'enable', 'disable'].includes(parsed.command)) return true;
+  if (normalized[0] === 'run' && ['cancel', 'rerun', 'delete'].includes(parsed.command)) return true;
+  if (normalized[0] === 'cache' && parsed.command === 'delete') return !booleans.all;
+  return false;
+};
+const printFailureGuidance = (attempt, stderr) => {
+  const targetLabel = attempt.target?.repo ? ' for ' + attempt.target.repo : '';
+  const managed = attempt.source === 'personal' || attempt.source === 'app';
+  if (managed) {
+    console.error('[Lody GitHub] Command failed using Lody-managed ' + attempt.source + ' GitHub App token' + targetLabel + '; no replay because effects may have occurred.');
+    if (attempt.allowLocalAuth && (isIntegrationPermissionDenied(stderr) || /HTTP (401|403)\\b/.test(String(stderr || '')))) {
+      console.error('[Lody GitHub] Machine-owner local gh credentials are permitted in this session. To run with your local gh login directly, re-run with: LODY_GITHUB_AUTH=local gh ...');
+    }
+    return;
+  }
+  console.error('[Lody GitHub] Command failed using ' + attempt.source + ' credentials' + targetLabel + '; no replay because effects may have occurred.');
+};
 ${ghPrCreateScript}
 const main = async () => {
   const ghCommand = resolveRealGhCommand();
   if (!ghCommand) throw credentialError('gh_not_found');
   const args = process.argv.slice(2);
-  for await (const attempt of ghEnvironments(ghCommand, args)) {
-    if (githubDebugEnabled()) console.error('[Lody GitHub] ' + JSON.stringify({ source: attempt.source, stage: 'execute' }));
-    const normalizedCreateArgs = normalizeRepoArgs(args);
-    const parsedCreate = normalizedCreateArgs[0] === 'pr' ? readRepoCommandArgs(normalizedCreateArgs) : null;
-    if ((attempt.source === 'personal' || attempt.source === 'app') && parsedCreate?.command === 'create') {
-      // REST records the App actor; native gh's GraphQL creation loses it.
-      // Treat creation plus metadata as one compound write, with no replay.
-      const created = await createPrViaRest(attempt.command, attempt.target, parsedCreate, attempt.env);
-      if (created !== null) { process.exitCode = created; return; }
-      console.error('[Lody GitHub] Using native gh for this PR creation mode; GitHub may omit App attribution. To preserve it, push the branch first and supply --title, --body/--body-file, --base and --head without fill, web, editor, template, recovery or attachment options.');
-    }
-    // Preserve native streaming. Once output or a possible write is observed,
-    // never replay a command (gh may issue multiple API calls internally).
-    const result = await new Promise(resolve => {
-      const child = spawnGh(attempt.command, attempt.args || args, { stdio: ['inherit', 'pipe', 'pipe'], env: attempt.env });
-      let output = false;
-      let stderr = '';
-      let stdout = '';
-      child.stdout.on('data', chunk => {
-        output = true;
-        process.stdout.write(chunk);
-        if (parsedCreate?.command === 'create') stdout += String(chunk).slice(0, Math.max(0, 20000 - stdout.length));
+  let pendingIntegrationFailure = null;
+  let lastFailureCode = null;
+  try {
+    for await (const attempt of ghEnvironments(ghCommand, args)) {
+      if (pendingIntegrationFailure && attempt.source !== 'local') {
+        printFailureGuidance(pendingIntegrationFailure.attempt, pendingIntegrationFailure.stderr);
+        process.exitCode = pendingIntegrationFailure.code;
+        return;
+      }
+      pendingIntegrationFailure = null;
+      if (githubDebugEnabled()) console.error('[Lody GitHub] ' + JSON.stringify({ source: attempt.source, stage: 'execute' }));
+      const normalizedCreateArgs = normalizeRepoArgs(args);
+      const parsedCreate = normalizedCreateArgs[0] === 'pr' ? readRepoCommandArgs(normalizedCreateArgs) : null;
+      if ((attempt.source === 'personal' || attempt.source === 'app') && parsedCreate?.command === 'create') {
+        // REST records the App actor; native gh's GraphQL creation loses it.
+        // Treat creation plus metadata as one compound write, with no replay,
+        // except when POST /pulls is rejected by GitHub App permissions with no PR created.
+        const created = await createPrViaRest(attempt.command, attempt.target, parsedCreate, attempt.env, attempt);
+        if (created && typeof created === 'object' && created.fallback === 'local') {
+          diagnostic(attempt.source, 'execute', credentialError('integration_permission_denied'));
+          console.error('[Lody GitHub] Retrying with local gh credentials after GitHub App permission rejection (' + attempt.source + ').');
+          pendingIntegrationFailure = { attempt, code: created.code, stderr: created.stderr };
+          continue;
+        }
+        if (created !== null) { process.exitCode = created; return; }
+        console.error('[Lody GitHub] Using native gh for this PR creation mode; GitHub may omit App attribution. To preserve it, push the branch first and supply --title, --body/--body-file, --base and --head without fill, web, editor, template, recovery or attachment options.');
+      }
+      // Preserve native streaming. Once output or a possible write is observed,
+      // never replay a command (gh may issue multiple API calls internally).
+      const result = await new Promise(resolve => {
+        const child = spawnGh(attempt.command, attempt.args || args, { stdio: ['inherit', 'pipe', 'pipe'], env: attempt.env });
+        let output = false;
+        let stderr = '';
+        let stdout = '';
+        child.stdout.on('data', chunk => {
+          output = true;
+          process.stdout.write(chunk);
+          if (parsedCreate?.command === 'create') stdout += String(chunk).slice(0, Math.max(0, 20000 - stdout.length));
+        });
+        child.stderr.on('data', chunk => { process.stderr.write(chunk); stderr += String(chunk).slice(0, Math.max(0, 20000 - stderr.length)); });
+        child.on('error', error => resolve({ error, code: 1, output, stderr }));
+        child.on('close', (code, signal) => resolve({ code, signal, output, stderr, stdout }));
       });
-      child.stderr.on('data', chunk => { process.stderr.write(chunk); stderr += String(chunk).slice(0, Math.max(0, 20000 - stderr.length)); });
-      child.on('error', error => resolve({ error, code: 1, output, stderr }));
-      child.on('close', (code, signal) => resolve({ code, signal, output, stderr, stdout }));
-    });
-    if (result.signal) { process.kill(process.pid, result.signal); return; }
-    if (result.code === 0) {
-      const createdUrl = parsedCreate?.command === 'create' && attempt.source !== 'help' ? createdPullRequestUrl(result.stdout) : null;
-      if (createdUrl) await reportCreatedPullRequest(createdUrl);
+      if (result.signal) { process.kill(process.pid, result.signal); return; }
+      if (result.code === 0) {
+        const createdUrl = parsedCreate?.command === 'create' && attempt.source !== 'help' ? createdPullRequestUrl(result.stdout) : null;
+        if (createdUrl) await reportCreatedPullRequest(createdUrl);
+        return;
+      }
+      if (result.error) throw result.error;
+      lastFailureCode = result.code ?? 1;
+      if (attempt.singleAttempt) {
+        process.exitCode = lastFailureCode;
+        return;
+      }
+      // A single unpaginated REST API request with no hooks has a clear rejection
+      // boundary. Other commands may have completed an earlier write: stop, except
+      // provably single-write commands rejected by GitHub App permissions with no output.
+      const singleApi = args[0] === 'api' && !args.includes('graphql') && !args.includes('--paginate') && !args.includes('--cache');
+      const integrationDenied = isIntegrationPermissionDenied(result.stderr);
+      const rejected = /HTTP (401|403|404)\\b/.test(result.stderr) || integrationDenied;
+      const normalized = normalizeRepoArgs(args);
+      const readCommands = {
+        pr: ['view', 'list', 'status', 'checks', 'diff'],
+        issue: ['view', 'list', 'status'],
+        repo: ['view', 'list'],
+        release: ['view', 'list', 'verify', 'verify-asset'],
+        run: ['view', 'list'],
+        workflow: ['view', 'list'],
+        cache: ['list'],
+        label: ['list'],
+      };
+      const safeRead = (args[0] === 'api' && !args.some(arg => /^(?:-X|-f|-F|--method|--field|--raw-field|--input)/.test(arg)) && !args.includes('graphql')) || readCommands[normalized[0]]?.includes(normalized[1]);
+      if (!result.output && (safeRead || (singleApi && rejected))) {
+        diagnostic(attempt.source, 'execute', credentialError(rejected ? 'access_denied' : 'command_failed'));
+        continue;
+      }
+      if (
+        !result.output &&
+        attempt.source === 'personal' &&
+        attempt.allowLocalAuth === true &&
+        integrationDenied &&
+        isProvablySingleWriteCommand(args, normalized)
+      ) {
+        diagnostic(attempt.source, 'execute', credentialError('integration_permission_denied'));
+        console.error('[Lody GitHub] Retrying with local gh credentials after GitHub App permission rejection (' + attempt.source + ').');
+        pendingIntegrationFailure = { attempt, code: result.code ?? 1, stderr: result.stderr };
+        continue;
+      }
+      printFailureGuidance(attempt, result.stderr);
+      process.exitCode = lastFailureCode;
       return;
     }
-    if (result.error) throw result.error;
-    // A single unpaginated REST API request with no hooks has a clear rejection
-    // boundary. Other commands may have completed an earlier write: stop.
-    const singleApi = args[0] === 'api' && !args.includes('graphql') && !args.includes('--paginate') && !args.includes('--cache');
-    const rejected = /HTTP (401|403|404)\\b/.test(result.stderr);
-    const normalized = normalizeRepoArgs(args);
-    const readCommands = { pr: ['view', 'list', 'status', 'checks', 'diff'], issue: ['view', 'list', 'status'], repo: ['view', 'list'], release: ['view', 'list'], run: ['view', 'list'], workflow: ['view', 'list'] };
-    const safeRead = (args[0] === 'api' && !args.some(arg => /^(?:-X|-f|-F|--method|--field|--raw-field|--input)/.test(arg)) && !args.includes('graphql')) || readCommands[normalized[0]]?.includes(normalized[1]);
-    if (!result.output && (safeRead || (singleApi && rejected))) {
-      diagnostic(attempt.source, 'execute', credentialError(rejected ? 'access_denied' : 'command_failed'));
-      continue;
+    if (lastFailureCode !== null) {
+      process.exitCode = lastFailureCode;
     }
-    console.error('[Lody GitHub] command_failed; no replay because effects may have occurred.');
-    process.exitCode = result.code ?? 1;
-    return;
+  } catch (error) {
+    if (pendingIntegrationFailure && error?.code === 'credentials_exhausted') {
+      printFailureGuidance(pendingIntegrationFailure.attempt, pendingIntegrationFailure.stderr);
+      process.exitCode = pendingIntegrationFailure.code;
+      return;
+    }
+    throw error;
   }
 };
 

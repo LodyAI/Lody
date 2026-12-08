@@ -1455,12 +1455,10 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       );
     });
 
-    // While in flight over remote Loro Streams, never claim the setting is unavailable.
     expect(getHarness().hostSettingsStatus).toBe('loading');
     expect(container.textContent).not.toContain('unavailable on this device');
     expect(container.textContent).not.toContain('Update Lody on MyMac');
 
-    // Simulate first read failing when we reset and trigger a failed attempt:
     await act(async () => {
       resolveFirst({
         type: 'sorbet/host-settings-get',
@@ -1472,7 +1470,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(toggle?.disabled).toBe(false);
     expect(toggle?.getAttribute('aria-checked')).toBe('false');
 
-    // Now test cold-read error recovery on another remote device without cached settings:
     const secondMachineId = 'remote-machine-b' as MachineId;
     mounted.selected = secondMachineId;
     mounted.configs = [
@@ -1550,7 +1547,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(container.textContent).toContain('Anthropic');
     expect(container.textContent).toContain('Acme Gateway');
 
-    // Unmount and remount with slow remote revalidation: painted rows stay visible immediately.
     blockRevalidation = true;
     await act(async () => root.unmount());
     root = createRoot(container);
@@ -1584,7 +1580,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       );
     });
 
-    // Even while remote reads are settling, the 5-step onboarding wizard must not flash open.
     expect(container.textContent).not.toContain('Connect a model provider');
 
     for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
@@ -1689,7 +1684,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       (button) => button.textContent?.trim() === 'Update API key'
     );
     expect(signInAgain).toBeDefined();
-    // Both the connected API-key provider (`zai`) and the connected custom endpoint (`gateway`) expose key rotation.
     expect(updateKeyButtons).toHaveLength(2);
 
     await act(async () => signInAgain?.click());
@@ -1706,7 +1700,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       methodId: 'sorbet:gateway:api_key',
     });
 
-    // Capture the live DOM row for the custom endpoint before triggering refresh.
     const refreshButtonBefore = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Refresh models for Acme Gateway"]'
     );
@@ -1719,7 +1712,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       await Promise.resolve();
     });
 
-    // While refresh is in flight, rows remain mounted (no skeleton replacement, no status reset).
     expect(getHarness().status).toBe('ready');
     expect(container.contains(gatewayRowBefore!)).toBe(true);
     expect(container.querySelector('[aria-busy="true"]')).toBeNull();

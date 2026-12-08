@@ -79,12 +79,15 @@ import {
 } from '@/hooks/use-conversation-text-selection';
 import type { ConversationView } from '@/lib/conversation-view';
 import {
+  extractTurnAttachmentMentionItems,
   getCopyTextFromMessageItems,
   getTextContentFromMessageItems,
   getMessageQuoteEditDraft,
   getUserTextRenderSlice,
   hasTextContentFromMessageItems,
 } from './message-copy';
+import { useComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
+import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import { useAtomValue, useStore } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent, getAnalyticsFileKind } from '@/lib/posthog-analytics';
@@ -307,7 +310,7 @@ import {
   useSessionFileDownload,
 } from './session-file-attachment';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
-import { isHtmlSessionFile } from '@/lib/session-file-presentation';
+import { formatFileSize, isHtmlSessionFile } from '@/lib/session-file-presentation';
 import type {
   MachineId,
   MessageTextSpan,
@@ -315,7 +318,15 @@ import type {
   ScheduleEditProposalMeta,
   ScheduleProposalMeta,
 } from '@lody/shared';
-import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
+import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
+import {
+  MessageTextWithChips,
+  type MessageInlineAttachmentChipItem,
+} from '@/components/mentions/message-text-chips';
+import {
+  getMentionKindIcon,
+  MENTION_ICON_CLASS_NAME,
+} from '@/components/mentions/mention-chips';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { Popover, Tooltip } from '@/ui/armed-overlays';
 import { UserAvatar } from '../user-avatar';
@@ -1463,6 +1474,14 @@ const viewStyles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     gap: '0.3em',
+  },
+  toolCallFileVerb: {
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
+  },
+  toolCallFileVerbActivity: {
+    ...TRANSITION_COLORS,
+    [stylex.when.ancestor(':where(.group):hover')]: { color: themeColors.foreground },
   },
   toolCallFileLink: {
     display: 'inline-flex',
@@ -5875,6 +5894,7 @@ const UserMessageRowView = ({
   const { t } = useTranslation();
   const { copyContext } = useContext(SessionChatActionContext);
   const copyWorkspaceId = useSessionCopyWorkspaceId();
+  const inlineAttachmentsPolicy = useComposerInlineAttachmentsPolicy(copyWorkspaceId);
   const isMobile = useIsMobile();
   const mobileActionsRevealed = useMobileMessageActionsRevealed(message.id);
   // The RPC fast-path ACK overlays "delivered" before the entry's CRDT status
@@ -5940,6 +5960,13 @@ const UserMessageRowView = ({
   const [editText, setEditText] = useState(() => getTextContentFromMessageItems(message.items));
   const [editQuoteDrafts, setEditQuoteDrafts] = useState(
     () => getMessageQuoteEditDraft(message.items).drafts
+  );
+  const [editAttachmentMentions, setEditAttachmentMentions] = useState<
+    PersistedMentionRange[] | undefined
+  >(undefined);
+  const editAttachmentItems = useMemo(
+    () => (inlineAttachmentsPolicy ? extractTurnAttachmentMentionItems(message.items) : undefined),
+    [inlineAttachmentsPolicy, message.items]
   );
   const [didCopyMessageId, setDidCopyMessageId] = useState(message.id);
   if (didCopyMessageId !== message.id) {
@@ -6166,6 +6193,8 @@ const UserMessageRowView = ({
                       availableCommands={editMentionContext?.availableCommands}
                       skillAgent={editMentionContext?.skillAgent}
                       currentSessionId={sessionId}
+                      attachmentItems={editAttachmentItems}
+                      persistedMentions={editAttachmentMentions}
                     />
                   </div>
                 ) : (
@@ -6221,9 +6250,12 @@ const UserMessageRowView = ({
                           !isMobile && viewStyles.userActionDesktop,
                         ]}
                         onClick={() => {
-                          const draft = getMessageQuoteEditDraft(message.items);
+                          const draft = getMessageQuoteEditDraft(message.items, {
+                            restoreInlineAttachments: Boolean(inlineAttachmentsPolicy),
+                          });
                           setEditText(draft.text);
                           setEditQuoteDrafts(draft.drafts);
+                          setEditAttachmentMentions(draft.attachmentMentions);
                           setIsEditing(true);
                         }}
                         aria-label={t('sessions.editMessage', 'Edit message')}
@@ -8248,6 +8280,123 @@ const AssistantChatItem = memo(function AssistantChatItem({
   );
 }, areAssistantChatItemPropsEqual);
 
+const inlineAttachmentThumbStyles = stylex.create({
+  thumb: {
+    display: 'inline-block',
+    width: '1.05em',
+    height: '1.05em',
+    borderRadius: '3px',
+    objectFit: 'cover',
+    verticalAlign: '-0.16em',
+  },
+});
+
+const InlineSessionImageThumb = ({
+  entry,
+  fallbackName,
+}: {
+  entry: SessionImageGalleryEntry;
+  fallbackName: string;
+}) => {
+  const readonly = useContext(SessionReadonlyContext);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
+  const authToken = useAtomValue(authTokenAtom);
+  const attachmentRuntime = useAtomValue(runtimeAtom);
+  const useNativeIOSShareSafeImageUrl = isNativeIOSAppShell();
+  const cachedUrl =
+    !readonly &&
+    workspaceId &&
+    (authToken || entry.transport === 'local' || entry.localImageId)
+      ? peekSessionImageUrl(
+          { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId },
+          useNativeIOSShareSafeImageUrl
+        )
+      : null;
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(cachedUrl);
+  useEffect(() => {
+    if (readonly || cachedUrl) {
+      setLoadedUrl(cachedUrl);
+      return undefined;
+    }
+    if (!workspaceId || (!authToken && entry.transport !== 'local' && !entry.localImageId)) {
+      setLoadedUrl(null);
+      return undefined;
+    }
+    let active = true;
+    const loadImageUrl = useNativeIOSShareSafeImageUrl
+      ? getSessionImageDataUrl
+      : getSessionImageBlobUrl;
+    void loadImageUrl({
+      workspaceId,
+      ...entry,
+      mimeType: entry.mimeType,
+      sizeBytes: entry.sizeBytes,
+      transport: entry.transport,
+      machineId: entry.machineId,
+      encryption: entry.encryption,
+      attachmentToken:
+        attachmentRuntime?.workspaceId === workspaceId
+          ? attachmentRuntime.attachmentToken
+          : undefined,
+      token: authToken ?? '',
+      variant: 'thumbnail',
+      thumbnailWidth: IMAGE_THUMBNAIL_SIZE,
+      thumbnailHeight: IMAGE_THUMBNAIL_SIZE,
+      thumbnailFit: 'cover',
+      thumbnailQuality: 85,
+    })
+      .then((url) => {
+        if (active) setLoadedUrl(url);
+      })
+      .catch(() => {
+        if (active) setLoadedUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    attachmentRuntime,
+    authToken,
+    cachedUrl,
+    entry,
+    readonly,
+    useNativeIOSShareSafeImageUrl,
+    workspaceId,
+  ]);
+
+  const url = cachedUrl ?? loadedUrl;
+  if (!url) {
+    return getMentionKindIcon('attachment', {
+      path: fallbackName,
+      className: MENTION_ICON_CLASS_NAME,
+    });
+  }
+  return <img src={url} alt="" {...stylex.props(inlineAttachmentThumbStyles.thumb)} />;
+};
+
+const InlineFilePreviewDialogHost = ({
+  file,
+  sessionId,
+  onClose,
+}: {
+  file: SessionFilePayload;
+  sessionId: SessionId;
+  onClose: () => void;
+}) => {
+  const readonlyPresentation = useContext(SessionReadonlyContext);
+  const { download, downloadingId } = useSessionFileDownload(sessionId);
+  return (
+    <SessionFileAttachmentPreviewDialog
+      key={file.fileId}
+      file={file}
+      sessionId={sessionId}
+      onClose={onClose}
+      onDownload={readonlyPresentation ? undefined : download}
+      isDownloading={downloadingId === file.fileId}
+    />
+  );
+};
+
 export const UserChatBubble = ({
   message,
   sessionId,
@@ -8264,7 +8413,112 @@ export const UserChatBubble = ({
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
 }) => {
-  message = { ...message, items: useSelectionStableValue(message.items) };
+  const stableItems = useSelectionStableValue(message.items);
+  message = { ...message, items: stableItems };
+  const sessionImagePreview = useContext(SessionImagePreviewContext);
+  const { openHtmlFile, openFileAttachment } = useContext(SessionChatActionContext);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const inlineAttachmentsPolicy = useComposerInlineAttachmentsPolicy(workspaceId);
+  const [inlinePreviewFile, setInlinePreviewFile] = useState<SessionFilePayload | null>(null);
+  const [inlinePreviewImageEntry, setInlinePreviewImageEntry] =
+    useState<SessionImageGalleryEntry | null>(null);
+
+  const hasInlineAttachmentSpans =
+    variant === 'full' &&
+    stableItems.some(
+      (item) => item?.type === 'text' && item.spans?.some((span) => span.kind === 'attachment')
+    );
+
+  const inlineAttachments = useMemo<MessageInlineAttachmentChipItem[] | undefined>(() => {
+    if (!hasInlineAttachmentSpans) return undefined;
+    const list: MessageInlineAttachmentChipItem[] = [];
+    for (let itemIndex = 0; itemIndex < stableItems.length; itemIndex += 1) {
+      const item = stableItems[itemIndex];
+      if (!item) continue;
+      if (item.type === 'image') {
+        const ordinal = list.length + 1;
+        const name = item.fileName ?? `image-${ordinal}.png`;
+        const entry = createSessionImageGalleryEntry({
+          sessionId,
+          messageId: message.id,
+          itemIndex,
+          imageIndex: 0,
+          image: item,
+        });
+        list.push({
+          kind: 'image',
+          name,
+          sizeLabel: formatFileSize(item.sizeBytes),
+          ordinal,
+          icon: <InlineSessionImageThumb entry={entry} fallbackName={name} />,
+          onActivate: () => {
+            if (sessionImagePreview) {
+              sessionImagePreview.openImagePreview(entry.key);
+            } else {
+              setInlinePreviewImageEntry(entry);
+            }
+          },
+        });
+      } else if (item.type === 'image_group') {
+        item.images.forEach((img, imageIndex) => {
+          const ordinal = list.length + 1;
+          const name = img.fileName ?? `image-${ordinal}.png`;
+          const entry = createSessionImageGalleryEntry({
+            sessionId,
+            messageId: message.id,
+            itemIndex,
+            imageIndex,
+            image: img,
+          });
+          list.push({
+            kind: 'image',
+            name,
+            sizeLabel: formatFileSize(img.sizeBytes),
+            ordinal,
+            icon: <InlineSessionImageThumb entry={entry} fallbackName={name} />,
+            onActivate: () => {
+              if (sessionImagePreview) {
+                sessionImagePreview.openImagePreview(entry.key);
+              } else {
+                setInlinePreviewImageEntry(entry);
+              }
+            },
+          });
+        });
+      } else if (item.type === 'file') {
+        const ordinal = list.length + 1;
+        list.push({
+          kind: 'file',
+          name: item.fileName,
+          sizeLabel: formatFileSize(item.sizeBytes),
+          ordinal,
+          onActivate: () => {
+            if (isHtmlSessionFile(item) && openHtmlFile?.(item)) return;
+            if (openFileAttachment?.(item, sessionId)) return;
+            setInlinePreviewFile(item);
+          },
+        });
+      } else if (item.type === 'local_attachment') {
+        const ordinal = list.length + 1;
+        list.push({
+          kind: item.kind,
+          name: item.fileName,
+          sizeLabel: formatFileSize(item.sizeBytes),
+          ordinal,
+        });
+      }
+    }
+    return list.length > 0 ? list : undefined;
+  }, [
+    hasInlineAttachmentSpans,
+    message.id,
+    openFileAttachment,
+    openHtmlFile,
+    sessionId,
+    sessionImagePreview,
+    stableItems,
+  ]);
+
   if (!message.items.length) {
     return variant === 'attachments' ? null : (
       <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
@@ -8367,6 +8621,8 @@ export const UserChatBubble = ({
           itemIndex: group.itemIndex,
           conversationFontSize,
           thumbnailSize: 'large',
+          inlineAttachments,
+          inlineAttachmentChipDetail: inlineAttachmentsPolicy?.chipDetail,
         })}
       </Fragment>
     );
@@ -8385,6 +8641,26 @@ export const UserChatBubble = ({
     <div {...stylex.props(conversationSurface.attachments)} data-text-selectable>
       {attachmentGroups.map(renderGroup)}
       {textGroups.map(renderGroup)}
+      {inlinePreviewImageEntry ? (
+        <ImagePreviewDialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setInlinePreviewImageEntry(null);
+          }}
+          activeImageKey={inlinePreviewImageEntry.key}
+          onActiveImageKeyChange={(nextKey) => {
+            if (!nextKey) setInlinePreviewImageEntry(null);
+          }}
+          entries={[inlinePreviewImageEntry]}
+        />
+      ) : null}
+      {inlinePreviewFile ? (
+        <InlineFilePreviewDialogHost
+          file={inlinePreviewFile}
+          sessionId={sessionId}
+          onClose={() => setInlinePreviewFile(null)}
+        />
+      ) : null}
     </div>
   );
 };
@@ -9422,6 +9698,8 @@ const renderUserContent = (
     itemIndex: number;
     conversationFontSize: ConversationFontSize;
     thumbnailSize?: ImageThumbnailSize;
+    inlineAttachments?: readonly MessageInlineAttachmentChipItem[];
+    inlineAttachmentChipDetail?: ComposerInlineAttachmentChipDetail;
   }
 ) => {
   switch (content.type) {
@@ -9432,6 +9710,8 @@ const renderUserContent = (
           spans={content.spans}
           fontSize={options.conversationFontSize}
           searchBlockId={getTextSearchBlockId(options.messageId, options.itemIndex)}
+          inlineAttachments={options.inlineAttachments}
+          inlineAttachmentChipDetail={options.inlineAttachmentChipDetail}
         />
       );
     case 'image':
@@ -9642,11 +9922,15 @@ const UserPlainTextBlock = ({
   spans,
   fontSize,
   searchBlockId,
+  inlineAttachments,
+  inlineAttachmentChipDetail,
 }: {
   text: string;
   spans?: MessageTextSpan[];
   fontSize: ConversationFontSize;
   searchBlockId?: string;
+  inlineAttachments?: readonly MessageInlineAttachmentChipItem[];
+  inlineAttachmentChipDetail?: ComposerInlineAttachmentChipDetail;
 }) => {
   const renderSlice = useMemo(() => getUserTextRenderSlice(text, spans), [spans, text]);
   const isLong = renderSlice.isTruncated;
@@ -9694,7 +9978,12 @@ const UserPlainTextBlock = ({
               renderedText
             )
           ) : (
-            <MessageTextWithChips text={renderedText} spans={renderedSpans} />
+            <MessageTextWithChips
+              text={renderedText}
+              spans={renderedSpans}
+              inlineAttachments={inlineAttachments}
+              inlineAttachmentChipDetail={inlineAttachmentChipDetail}
+            />
           )}
         </div>
         {isLong ? (
@@ -10527,8 +10816,9 @@ const ToolCallCard = memo(function ToolCallCard({
             <div {...stylex.props(viewStyles.toolCallTitleRow)}>
               <span
                 {...stylex.props(
-                  isActivityRow ? viewStyles.activityStepTitle : activityTypography.control,
-                  isActivityRow ? conversationSurface.processText : viewStyles.fontSemibold
+                  viewStyles.toolCallFileVerb,
+                  isActivityRow ? conversationSurface.processText : activityTypography.control,
+                  isActivityRow ? viewStyles.toolCallFileVerbActivity : viewStyles.fontSemibold
                 )}
               >
                 {kindMeta?.label && TOOL_VERB_FORMS[kindMeta.label] ? (

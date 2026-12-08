@@ -39,7 +39,7 @@ export type ProjectDefaultMcpViewProps = {
   saveFailed: boolean;
   onToggle: (id: McpServerId, enabled: boolean) => void;
   /** The catalog is managed in Settings > MCP; omitted where that page is unreachable. */
-  onManageMcp?: () => void;
+  onManageMcp?: (target?: { serverId?: McpServerId }) => void;
 };
 
 /**
@@ -63,7 +63,7 @@ export function ProjectDefaultMcpView({
   const { t, i18n } = useTranslation();
   const selected = new Set(selectedIds);
   const manageAction = onManageMcp ? (
-    <Button type="button" size="small" variant="secondary" onClick={onManageMcp}>
+    <Button type="button" size="small" variant="secondary" onClick={() => onManageMcp()}>
       {t('workspace.projects.defaultMcp.manage', 'Manage MCP servers')}
     </Button>
   ) : undefined;
@@ -136,6 +136,14 @@ export function ProjectDefaultMcpView({
                 'workspace.projects.defaultMcp.inherited',
                 'Following the workspace defaults until you change a switch here.'
               )}
+        {!customized && inheritingMachineDefault && onManageMcp ? (
+          <>
+            {' '}
+            <Button type="button" size="mini" variant="link" onClick={() => onManageMcp()}>
+              {t('workspace.projects.defaultMcp.editMachineDefaults', 'Edit machine defaults')}
+            </Button>
+          </>
+        ) : null}
       </p>
       {readOnlyNote ? <p {...stylex.props(styles.note)}>{readOnlyNote}</p> : null}
       {saveFailed ? (
@@ -163,6 +171,16 @@ export function ProjectDefaultMcpView({
               helper={helper || undefined}
               disabled={readOnlyReason !== null}
             >
+              {missingConnection && onManageMcp ? (
+                <Button
+                  type="button"
+                  size="small"
+                  variant="secondary"
+                  onClick={() => onManageMcp({ serverId: server.id })}
+                >
+                  {t('workspace.projects.defaultMcp.addConnection', 'Add connection')}
+                </Button>
+              ) : null}
               <Switch
                 checked={selected.has(server.id)}
                 disabled={readOnlyReason !== null || saving}
@@ -179,6 +197,7 @@ export function ProjectDefaultMcpView({
           );
         })}
       </CompactSection>
+      {manageAction ? <div {...stylex.props(styles.actions)}>{manageAction}</div> : null}
     </>
   );
 }
@@ -191,7 +210,7 @@ export function ProjectDefaultMcpTab({
 }: {
   target: ProjectMcpDefaultTarget;
   access: ProjectMcpDefaultAccess;
-  onManageMcp?: () => void;
+  onManageMcp?: (target?: { serverId?: McpServerId }) => void;
 }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const catalog = useWorkspaceCatalog();
@@ -260,4 +279,5 @@ const styles = stylex.create({
   },
   error: { color: colors.destructive },
   warning: { color: colors.warning },
+  actions: { display: 'flex', justifyContent: 'flex-end' },
 });

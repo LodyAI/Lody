@@ -15,6 +15,8 @@ import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOrganization } from '@/hooks/useOrganization';
 import { prepareAndWriteLocalProject } from '@/lib/local-project-import';
+import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import {
   AddLocalProjectDialog,
   type AddLocalProjectDialogProps,
@@ -106,6 +108,7 @@ export function useAddLocalProjectController(
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { activeOrganization } = useOrganization();
   const { machines, machinesLoading } = useAddLocalProjectMachines();
+  const { openSettings } = useOpenSettings();
 
   const ops = useMemo<RemoteDirectoryOps>(() => {
     const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
@@ -177,18 +180,28 @@ export function useAddLocalProjectController(
 
   const onAdded = useCallback<AddLocalProjectDialogProps['onAdded']>(
     (info) => {
+      const sharedWorkspace = (activeOrganization?.members.length ?? 0) > 1;
       toast.success(t('localProjects.add.addedToast', 'Added “{{name}}”', { name: info.name }), {
-        description:
-          (activeOrganization?.members.length ?? 0) > 1
-            ? t(
-                'localProjects.add.privateByDefault',
-                'This project is private by default. Open project settings when you are ready to share it with the team.'
-              )
-            : undefined,
+        description: sharedWorkspace
+          ? t(
+              'localProjects.add.privateByDefault',
+              'This project is private by default. Open project settings when you are ready to share it with the team.'
+            )
+          : undefined,
+        action: sharedWorkspace
+          ? {
+              label: t('localProjects.add.openProjectSettings', 'Open project settings'),
+              onClick: () =>
+                openSettings('projects', {
+                  machineId: info.machineId,
+                  projectKey: getLocalProjectVisibilityKey(info.machineId, info.localProjectId),
+                }),
+            }
+          : undefined,
       });
       onProjectAdded?.(info);
     },
-    [activeOrganization?.members.length, onProjectAdded, t]
+    [activeOrganization?.members.length, onProjectAdded, openSettings, t]
   );
 
   const onLocateRegistered = useCallback<

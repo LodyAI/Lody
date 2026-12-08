@@ -1,6 +1,122 @@
 import worktrees from './worktrees';
+import inlineAttachments from './inline-attachments';
 import { aquaManifest, aquaAssets } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
+
+export const BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY =
+  'lody:plugin-host:builtin-enablement:v1';
+export const BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY =
+  'lody:plugin-host:disabled-builtins:v1';
+
+/**
+ * Personal / experimental built-ins stay opt-in (`false`) even when the user
+ * unlocks `Internal extensions`, so enabling the host catalog for official
+ * built-ins (`worktrees`, `aqua`) never alters composer behavior unprompted.
+ */
+const BUILTIN_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = Object.freeze({
+  'inline-attachments': false,
+});
+
+function defaultBuiltinEnabled(pluginId: string): boolean {
+  return BUILTIN_DEFAULT_ENABLED[pluginId] ?? true;
+}
+
+let overridesByWorkspaceCache: Record<string, Record<string, boolean>> | null = null;
+const builtinEnablementListeners = new Set<() => void>();
+
+function readOverridesMap(): Record<string, Record<string, boolean>> {
+  if (overridesByWorkspaceCache) return overridesByWorkspaceCache;
+  const next: Record<string, Record<string, boolean>> = {};
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const legacyRaw = localStorage.getItem(BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyParsed = JSON.parse(legacyRaw) as unknown;
+        if (legacyParsed && typeof legacyParsed === 'object' && !Array.isArray(legacyParsed)) {
+          for (const [ws, list] of Object.entries(legacyParsed as Record<string, unknown>)) {
+            if (Array.isArray(list)) {
+              for (const id of list) {
+                if (typeof id === 'string' && id.length > 0) {
+                  (next[ws] ??= {})[id] = false;
+                }
+              }
+            }
+          }
+        }
+      }
+      const raw = localStorage.getItem(BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [ws, map] of Object.entries(parsed as Record<string, unknown>)) {
+            if (map && typeof map === 'object' && !Array.isArray(map)) {
+              for (const [id, enabled] of Object.entries(map as Record<string, unknown>)) {
+                if (id.length > 0 && typeof enabled === 'boolean') {
+                  (next[ws] ??= {})[id] = enabled;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed storage and fall back to defaults.
+  }
+  overridesByWorkspaceCache = next;
+  return overridesByWorkspaceCache;
+}
+
+function writeOverridesMap(next: Record<string, Record<string, boolean>>): void {
+  overridesByWorkspaceCache = next;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY);
+      if (Object.keys(next).length === 0) {
+        localStorage.removeItem(BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY);
+      } else {
+        localStorage.setItem(BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY, JSON.stringify(next));
+      }
+    }
+  } catch {
+    // Keep in-memory state when storage is unavailable.
+  }
+  builtinEnablementListeners.forEach((fn) => fn());
+}
+
+export function isBuiltinClientPluginEnabled(workspaceId: string, pluginId: string): boolean {
+  const override = readOverridesMap()[workspaceId]?.[pluginId];
+  return override ?? defaultBuiltinEnabled(pluginId);
+}
+
+export function setBuiltinClientPluginEnabled(
+  workspaceId: string,
+  pluginId: string,
+  enabled: boolean
+): void {
+  const current = readOverridesMap();
+  const prevEffective = current[workspaceId]?.[pluginId] ?? defaultBuiltinEnabled(pluginId);
+  if (prevEffective === enabled && current[workspaceId]?.[pluginId] === undefined) return;
+  const wsMap = { ...(current[workspaceId] ?? {}) };
+  if (enabled === defaultBuiltinEnabled(pluginId)) {
+    if (!(pluginId in wsMap)) return;
+    delete wsMap[pluginId];
+  } else {
+    if (wsMap[pluginId] === enabled) return;
+    wsMap[pluginId] = enabled;
+  }
+  const next = { ...current };
+  if (Object.keys(wsMap).length === 0) delete next[workspaceId];
+  else next[workspaceId] = wsMap;
+  writeOverridesMap(next);
+}
+
+export function subscribeBuiltinClientPluginEnabled(listener: () => void): () => void {
+  builtinEnablementListeners.add(listener);
+  return () => {
+    builtinEnablementListeners.delete(listener);
+  };
+}
 
 export function builtinClientCatalog(
   workspaceId: string,
@@ -18,7 +134,7 @@ export function builtinClientCatalog(
       sourceKey: 'workspace',
       pluginId: manifest.id,
       digest: `builtin:${manifest.id}:1`,
-      enabled: true,
+      enabled: isBuiltinClientPluginEnabled(workspaceId, manifest.id),
       dev: { workspaceId, machineId, manifest, owner: false },
       readProject: () => ({}),
       registry: (...args) => registry(entry)(...args),
@@ -26,7 +142,30 @@ export function builtinClientCatalog(
     return entry;
   }
   return [
-    builtin({ id: 'worktrees', version: '0.1.0', title: 'Worktrees' }, { definition: worktrees }),
+    builtin(
+      {
+        id: 'worktrees',
+        version: '0.1.0',
+        title: 'Worktrees',
+        description:
+          'Inspect and manage Git worktrees attached to visible Sessions across your projects.',
+        author: { name: 'Lody', official: true },
+        stage: 'internal',
+      },
+      { definition: worktrees }
+    ),
     builtin(aquaManifest, { assets: aquaAssets }),
+    builtin(
+      {
+        id: 'inline-attachments',
+        version: '0.1.0',
+        title: 'Inline Attachments',
+        description:
+          'Position attached images and files inline inside composer paragraphs and interleave them at those positions for the agent.',
+        author: '@wibus',
+        stage: 'experimental',
+      },
+      { definition: inlineAttachments }
+    ),
   ];
 }

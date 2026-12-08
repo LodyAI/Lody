@@ -4,9 +4,86 @@ set +x
 
 DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
 HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
+SYNC_LOCK_FILE="${DATA_DIR}/cloud-sync.lock"
+SYNC_LOCK_WAIT_SECONDS="${LODY_SYNC_LOCK_WAIT_SECONDS:-30}"
+RESTART_REQUIRED_FILE="${DATA_DIR}/restart-required"
 LIFECYCLE_LOCK_FILE="${DATA_DIR}/cloud-lifecycle.lock"
 LIFECYCLE_LOCK_WAIT_SECONDS="${LODY_LIFECYCLE_LOCK_WAIT_SECONDS:-30}"
+LIFECYCLE_LOCK_POLL_SECONDS="${LODY_LIFECYCLE_LOCK_POLL_SECONDS:-1}"
+SUPERVISION_INTERVAL_SECONDS="${LODY_SUPERVISION_INTERVAL_SECONDS:-5}"
+STOP_POLL_INTERVAL_SECONDS="${LODY_STOP_POLL_INTERVAL_SECONDS:-0.5}"
 ENSURE_RUNNING_BIN="${LODY_ENSURE_RUNNING_BIN:-/usr/local/bin/lody-cloud-ensure-running}"
+
+strip_ansi() {
+  printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;]*[[:alpha:]]//g'
+}
+
+extract_status_field() {
+  local clean_output="$1"
+  local field_name="$2"
+  printf '%s\n' "${clean_output}" \
+    | sed -nE "s/^[[:space:]]*${field_name}:[[:space:]]*([^[:space:]]+).*$/\\1/p" \
+    | head -n 1
+}
+
+is_status_terminal_failure() {
+  local clean_output phase backend_auth
+  clean_output="$(strip_ansi "${1:-}")"
+  phase="$(extract_status_field "${clean_output}" "Phase")"
+  backend_auth="$(extract_status_field "${clean_output}" "Backend Auth")"
+  [ "${phase}" = "fatal" ] || [ "${backend_auth}" = "rejected" ]
+}
+
+probe_daemon_health() {
+  local out rc=0
+  out="$(lody daemon status 9>&- 2>/dev/null)" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    return 1
+  fi
+  if is_status_terminal_failure "${out}"; then
+    return 2
+  fi
+  return 0
+}
+
+read_restart_required_marker() {
+  if [ -f "${RESTART_REQUIRED_FILE}" ]; then
+    cat "${RESTART_REQUIRED_FILE}" 2>/dev/null || true
+  fi
+}
+
+clear_restart_required_if_unchanged() {
+  local expected_marker="$1"
+  [ -n "${expected_marker}" ] || return 0
+  [ -f "${RESTART_REQUIRED_FILE}" ] || return 0
+  (
+    if flock -w "${SYNC_LOCK_WAIT_SECONDS}" 8; then
+      local current_marker=""
+      if [ -f "${RESTART_REQUIRED_FILE}" ]; then
+        current_marker="$(cat "${RESTART_REQUIRED_FILE}" 2>/dev/null || true)"
+      fi
+      if [ "${current_marker}" = "${expected_marker}" ]; then
+        rm -f "${RESTART_REQUIRED_FILE}"
+      fi
+    fi
+  ) 8>"${SYNC_LOCK_FILE}" || true
+}
+
+stop_daemon_under_lock() {
+  if ! lody daemon stop 9>&- >/dev/null 2>&1; then
+    return 1
+  fi
+  for _ in $(seq 1 20); do
+    if ! lody daemon status 9>&- >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "${stop_requested}" -ne 0 ]; then
+      return 1
+    fi
+    interruptible_sleep "${STOP_POLL_INTERVAL_SECONDS}"
+  done
+  ! lody daemon status 9>&- >/dev/null 2>&1
+}
 
 mkdir -p "${DATA_DIR}"
 chmod 0700 "${DATA_DIR}"
@@ -70,53 +147,123 @@ while [ "${stop_requested}" -eq 0 ]; do
     break
   fi
 
-  exec 9>"${LIFECYCLE_LOCK_FILE}"
-  lock_acquired=0
-  lock_waited=0
-  while [ "${stop_requested}" -eq 0 ] && [ "${lock_waited}" -lt "${LIFECYCLE_LOCK_WAIT_SECONDS}" ]; do
-    if flock -n 9; then
-      lock_acquired=1
+  daemon_state="UNKNOWN"
+  quick_probe_rc=0
+  probe_daemon_health || quick_probe_rc=$?
+  if [ "${quick_probe_rc}" -eq 0 ] && [ ! -f "${RESTART_REQUIRED_FILE}" ]; then
+    daemon_state="HEALTHY"
+  elif [ "${quick_probe_rc}" -eq 1 ] && [ ! -f "${DATA_DIR}/credentials.json" ] && [ ! -f "${RESTART_REQUIRED_FILE}" ]; then
+    daemon_state="MISSING_CREDS"
+  else
+    exec 9>"${LIFECYCLE_LOCK_FILE}"
+    lock_acquired=0
+    lock_waited=0
+    while [ "${stop_requested}" -eq 0 ] && [ "${lock_waited}" -lt "${LIFECYCLE_LOCK_WAIT_SECONDS}" ]; do
+      if flock -n 9; then
+        lock_acquired=1
+        break
+      fi
+      if [ ! -f "${RESTART_REQUIRED_FILE}" ]; then
+        wait_probe_rc=0
+        probe_daemon_health || wait_probe_rc=$?
+        if [ "${wait_probe_rc}" -eq 0 ]; then
+          daemon_state="HEALTHY"
+          break
+        fi
+      fi
+      interruptible_sleep "${LIFECYCLE_LOCK_POLL_SECONDS}"
+      lock_waited=$((lock_waited + 1))
+    done
+
+    if [ "${stop_requested}" -ne 0 ]; then
+      exec 9>&-
       break
     fi
-    interruptible_sleep 1
-    lock_waited=$((lock_waited + 1))
-  done
 
-  if [ "${stop_requested}" -ne 0 ]; then
-    exec 9>&-
-    break
-  fi
-
-  if [ "${lock_acquired}" -ne 1 ]; then
-    exec 9>&-
-    echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
-    interruptible_sleep "${backoff_seconds}"
-    bump_backoff
-    continue
-  fi
-
-  daemon_state="UNKNOWN"
-  if lody daemon status 9>&- >/dev/null 2>&1; then
-    daemon_state="HEALTHY"
-  elif [ "${last_healthy_since}" -ne 0 ] && [ $(( $(date +%s) - last_healthy_since )) -lt 30 ]; then
-    daemon_state="CRASH_LOOP"
-  elif [ ! -f "${DATA_DIR}/credentials.json" ]; then
-    daemon_state="MISSING_CREDS"
-  elif [ "${stop_requested}" -ne 0 ]; then
-    exec 9>&-
-    break
-  else
-    daemon_args=(daemon start --skip-auth-check)
-    if [ -n "${LODY_MACHINE_NAME:-}" ]; then
-      daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
-    fi
-    if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
-      daemon_state="STARTED"
+    if [ "${lock_acquired}" -eq 1 ]; then
+      locked_probe_rc=0
+      probe_daemon_health || locked_probe_rc=$?
+      restart_marker_snapshot="$(read_restart_required_marker)"
+      if [ "${locked_probe_rc}" -eq 0 ] && [ -z "${restart_marker_snapshot}" ]; then
+        daemon_state="HEALTHY"
+      elif [ "${locked_probe_rc}" -eq 0 ] && [ -n "${restart_marker_snapshot}" ]; then
+        if ! stop_daemon_under_lock; then
+          daemon_state="STOP_FAILED"
+        elif [ "${stop_requested}" -ne 0 ]; then
+          exec 9>&-
+          break
+        else
+          clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+          if [ ! -f "${DATA_DIR}/credentials.json" ]; then
+            daemon_state="MISSING_CREDS"
+          else
+            daemon_args=(daemon start --skip-auth-check)
+            if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+              daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+            fi
+            if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
+              daemon_state="STARTED"
+            else
+              daemon_state="START_FAILED"
+            fi
+          fi
+        fi
+      elif [ "${locked_probe_rc}" -eq 2 ]; then
+        if ! stop_daemon_under_lock; then
+          daemon_state="STOP_FAILED"
+        elif [ "${stop_requested}" -ne 0 ]; then
+          exec 9>&-
+          break
+        elif [ -z "${restart_marker_snapshot}" ] && [ "${last_healthy_since}" -ne 0 ] && [ $(( $(date +%s) - last_healthy_since )) -lt 30 ]; then
+          daemon_state="FATAL_BACKOFF"
+        else
+          clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+          if [ ! -f "${DATA_DIR}/credentials.json" ]; then
+            daemon_state="MISSING_CREDS"
+          else
+            daemon_args=(daemon start --skip-auth-check)
+            if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+              daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+            fi
+            if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
+              daemon_state="STARTED"
+            else
+              daemon_state="START_FAILED"
+            fi
+          fi
+        fi
+      elif [ "${last_healthy_since}" -ne 0 ] && [ $(( $(date +%s) - last_healthy_since )) -lt 30 ]; then
+        clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+        daemon_state="CRASH_LOOP"
+      elif [ ! -f "${DATA_DIR}/credentials.json" ]; then
+        clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+        daemon_state="MISSING_CREDS"
+      elif [ "${stop_requested}" -ne 0 ]; then
+        exec 9>&-
+        break
+      else
+        clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+        daemon_args=(daemon start --skip-auth-check)
+        if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+          daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+        fi
+        if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
+          daemon_state="STARTED"
+        else
+          daemon_state="START_FAILED"
+        fi
+      fi
+      exec 9>&-
     else
-      daemon_state="START_FAILED"
+      exec 9>&-
+      if [ "${daemon_state}" != "HEALTHY" ]; then
+        echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
+        interruptible_sleep "${backoff_seconds}"
+        bump_backoff
+        continue
+      fi
     fi
   fi
-  exec 9>&-
 
   case "${daemon_state}" in
     HEALTHY)
@@ -127,7 +274,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       elif [ $((now_epoch - last_healthy_since)) -ge 30 ]; then
         backoff_seconds=2
       fi
-      interruptible_sleep 5
+      interruptible_sleep "${SUPERVISION_INTERVAL_SECONDS}"
       continue
       ;;
     CRASH_LOOP)
@@ -135,6 +282,22 @@ while [ "${stop_requested}" -eq 0 ]; do
       uptime_seconds=$((now_epoch - last_healthy_since))
       last_healthy_since=0
       echo "[lody-cloud-entrypoint] lody daemon exited after ${uptime_seconds}s; restarting in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
+    FATAL_BACKOFF)
+      now_epoch="$(date +%s)"
+      uptime_seconds=$((now_epoch - last_healthy_since))
+      last_healthy_since=0
+      echo "[lody-cloud-entrypoint] lody daemon entered fatal state after ${uptime_seconds}s; restarting in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
+    STOP_FAILED)
+      last_healthy_since=0
+      echo "[lody-cloud-entrypoint] failed to stop fatal lody daemon; retrying in ${backoff_seconds}s" >&2
       interruptible_sleep "${backoff_seconds}"
       bump_backoff
       continue
@@ -158,7 +321,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       fi
       missing_creds_logged=0
       last_healthy_since="$(date +%s)"
-      interruptible_sleep 5
+      interruptible_sleep "${SUPERVISION_INTERVAL_SECONDS}"
       ;;
     START_FAILED)
       if [ "${last_healthy_since}" -ne 0 ]; then

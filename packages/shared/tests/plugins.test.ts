@@ -2,7 +2,10 @@ import { LocalMachineRpcRequestSchema } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod } from '../src/e2ee-rpc';
 import { pluginInspectionSchema, pluginRpcResultSchema } from '../src/plugins/machine-rpc';
 import { describe, it, expect } from 'vitest';
-import { pluginManifestSchema } from '../src/plugins/manifest-schema';
+import {
+  normalizePluginAuthor,
+  pluginManifestSchema,
+} from '../src/plugins/manifest-schema';
 const manifest = {
   id: 'sample',
   sdk: '^1.0.0' as const,
@@ -94,5 +97,38 @@ describe('plugin wire boundaries', () => {
         phase: 'unknown_phase',
       }).success
     ).toBe(false);
+  });
+
+  it('validates author and stage metadata and normalizes creator vs official authors', () => {
+    const personal = pluginManifestSchema.parse({
+      ...manifest,
+      author: '@wibus',
+      stage: 'experimental',
+    });
+    expect(personal.stage).toBe('experimental');
+    expect(normalizePluginAuthor(personal.author)).toEqual({
+      name: '@wibus',
+      official: false,
+    });
+
+    const official = pluginManifestSchema.parse({
+      ...manifest,
+      author: { name: 'Lody', official: true, url: 'https://lody.ai' },
+      stage: 'beta',
+    });
+    expect(normalizePluginAuthor(official.author)).toEqual({
+      name: 'Lody',
+      url: 'https://lody.ai',
+      official: true,
+    });
+
+    expect(pluginManifestSchema.safeParse({ ...manifest, author: '' }).success).toBe(false);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        author: { name: 'Lody', url: 'not-a-url' },
+      }).success
+    ).toBe(false);
+    expect(pluginManifestSchema.safeParse({ ...manifest, stage: 'alpha' }).success).toBe(false);
   });
 });

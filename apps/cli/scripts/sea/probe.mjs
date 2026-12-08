@@ -122,11 +122,11 @@ try {
     sorbetProxyOutcome.code === 0 &&
     sorbetProxyOutcome.initResponse?.result?.agentInfo?.name === 'sorbet-acp' &&
     sorbetProxyOutcome.initResponse?.result?.agentInfo?.version === sorbetManifest.version;
-  const sorbetLinuxSandboxUnavailable =
-    process.platform === 'linux' &&
+  const sorbetHostSandboxUnavailable =
+    (process.platform === 'linux' || process.platform === 'win32') &&
     sorbetProxyOutcome.stderr.includes('Required OS sandbox is unavailable') &&
     !/^\s*TypeError:/m.test(sorbetProxyOutcome.stderr);
-  if (!sorbetProxyInitOk && !sorbetLinuxSandboxUnavailable) {
+  if (!sorbetProxyInitOk && !sorbetHostSandboxUnavailable) {
     throw new Error(
       `Sorbet proxy ACP initialize failed (exit ${String(sorbetProxyOutcome.code)}):\n${sorbetProxyOutcome.stderr}`
     );

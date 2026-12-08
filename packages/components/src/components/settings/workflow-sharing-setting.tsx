@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
+import { Switch } from '@lody/ui/switch';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -11,6 +15,113 @@ import { usePromptShortcuts } from '../../providers/prompt-shortcut-provider';
 import { machineSupportsSchedulesProtocol, type MachineId } from '@lody/shared';
 import { parseRecipe, recipeZip, type Recipe } from '@/lib/workflow-sharing/portable';
 import { WorkflowSharing, type Receipt } from '@/lib/workflow-sharing/workspace';
+import { AlertDialog } from '@/ui/dialog';
+import { Spinner } from '@lody/ui/spinner';
+import { CompactRow, CompactSection } from './compact-layout';
+import { settingsType as type } from './type.stylex';
+
+const styles = stylex.create({
+  /** One workflow entry or the recipe preview, laid out as the card's own block. */
+  block: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingInline: space[4],
+    paddingBlock: space[3],
+    minWidth: 0,
+  },
+  blockTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: type.leading,
+    fontWeight: type.headingWeight,
+    color: colors.label,
+  },
+  blockText: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  resourceList: {
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[1.5],
+  },
+  resourceChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    paddingBlock: '2px',
+    paddingInline: space[1.5],
+    borderRadius: radius.mini,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: shadow.inset,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+  },
+  resourceKind: { color: colors.secondaryLabel },
+  choiceRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+  },
+  choiceLabel: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.label,
+  },
+  configChoices: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[1.5],
+  },
+  actions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[2],
+  },
+  recommendations: {
+    margin: 0,
+    padding: space[2],
+    maxHeight: '160px',
+    overflow: 'auto',
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: shadow.inset,
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  },
+  authorField: { width: '240px', maxWidth: '100%' },
+  receiptMeta: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  alert: {
+    margin: 0,
+    paddingInline: space[4],
+    paddingBlock: space[2],
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.destructive,
+  },
+});
 
 export function WorkflowSharingSetting() {
   const { t } = useTranslation();
@@ -63,6 +174,9 @@ export function WorkflowSharingSetting() {
   const receipts = listing.rows;
   const selected = configs.find((entry) => entry.id === selection);
   const machine = selected ? machines.get(selected.machineId as MachineId) : undefined;
+  const ownedConfigs = configs.filter(
+    (entry) => machines.get(entry.machineId as MachineId)?.ownerUserId === userId
+  );
   async function act(run: () => Promise<void>) {
     setBusy(true);
     setError('');
@@ -108,15 +222,15 @@ export function WorkflowSharingSetting() {
     anchor.click();
     URL.revokeObjectURL(url);
   }
+  const removingReceipt = removing ? receipts.find((r) => r.id === removing) : undefined;
   return (
-    <section>
-      <h3>{t('workflow.title', 'Workflow sharing')}</h3>
-      <p>
-        {t(
-          'workflow.help',
-          'Import awesome-lody v1 recipes containing Roles, Prompt Shortcuts and recurring Schedules. Skills and MCP resources are not supported.'
-        )}
-      </p>
+    <CompactSection
+      title={t('workflow.title', 'Workflow sharing')}
+      description={t(
+        'workflow.help',
+        'Import awesome-lody v1 recipes containing Roles, Prompt Shortcuts and recurring Schedules. Skills and MCP resources are not supported.'
+      )}
+    >
       <input
         ref={picker}
         type="file"
@@ -129,50 +243,52 @@ export function WorkflowSharingSetting() {
           event.currentTarget.value = '';
         }}
       />
-      <Button disabled={busy || !service} onClick={() => picker.current?.click()}>
-        {t('workflow.choose', 'Choose recipe folder')}
-      </Button>
-      {recipe && (
-        <div>
-          <h4>{recipe.title}</h4>
-          <ul>
+      {recipe ? (
+        <div {...stylex.props(styles.block)}>
+          <p {...stylex.props(styles.blockTitle)}>{recipe.title}</p>
+          <ul {...stylex.props(styles.resourceList)}>
             {recipe.resources.map((resource) => (
-              <li key={resource.path}>
-                {resource.definition.name} ({resource.definition.kind})
+              <li key={resource.path} {...stylex.props(styles.resourceChip)}>
+                {resource.definition.name}
+                <span {...stylex.props(styles.resourceKind)}>{resource.definition.kind}</span>
               </li>
             ))}
           </ul>
-          <p>
+          <p {...stylex.props(styles.blockText)}>
             {t(
               'workflow.bindingHelp',
               'Choose an existing Agent configuration. Existing resources are never overwritten. Imported Schedules are paused; enable them in Schedules when ready. The selected machine’s time zone and the current time supply omitted timing bindings.'
             )}
           </p>
-          <Button
-            disabled={busy}
-            aria-pressed={applyRecommendations}
-            onClick={() => setApplyRecommendations((value) => !value)}
-          >
-            {applyRecommendations
-              ? t('workflow.useRecommendations', 'Use recipe model, mode and options')
-              : t('workflow.useDefaults', 'Use selected Agent defaults instead of recommendations')}
-          </Button>
-          <pre data-text-selectable>
-            {JSON.stringify(
-              recipe.resources.flatMap((r) =>
-                'recommended' in r.definition && r.definition.recommended
-                  ? [{ resource: r.definition.name, ...r.definition.recommended }]
-                  : []
-              ),
-              null,
-              2
-            )}
-          </pre>
-          {configs
-            .filter((entry) => machines.get(entry.machineId as MachineId)?.ownerUserId === userId)
-            .map((entry) => (
+          <div {...stylex.props(styles.choiceRow)}>
+            <p {...stylex.props(styles.choiceLabel)}>
+              {t('workflow.useRecommendations', 'Use recipe model, mode and options')}
+            </p>
+            <Switch
+              checked={applyRecommendations}
+              onCheckedChange={setApplyRecommendations}
+              aria-label={t('workflow.useRecommendations', 'Use recipe model, mode and options')}
+            />
+          </div>
+          {applyRecommendations && (
+            <pre data-text-selectable {...stylex.props(styles.recommendations)}>
+              {JSON.stringify(
+                recipe.resources.flatMap((r) =>
+                  'recommended' in r.definition && r.definition.recommended
+                    ? [{ resource: r.definition.name, ...r.definition.recommended }]
+                    : []
+                ),
+                null,
+                2
+              )}
+            </pre>
+          )}
+          <div {...stylex.props(styles.configChoices)}>
+            {ownedConfigs.map((entry) => (
               <Button
                 key={entry.id}
+                size="small"
+                variant={selection === entry.id ? 'primary' : 'secondary'}
                 disabled={busy}
                 aria-pressed={selection === entry.id}
                 onClick={() => setSelection(entry.id)}
@@ -180,103 +296,162 @@ export function WorkflowSharingSetting() {
                 {machines.get(entry.machineId as MachineId)?.name} / {entry.name}
               </Button>
             ))}
-          <Button
-            disabled={busy || !service || !selected || !machine}
-            onClick={() =>
-              void act(async () => {
-                if (!service || !selected || !machine || machine.ownerUserId !== userId)
-                  throw Error(t('workflow.bindingRequired', 'Choose an owned machine and Agent.'));
-                if (
-                  recipe.resources.some((r) => r.definition.kind === 'schedule') &&
-                  !machineSupportsSchedulesProtocol(machine)
-                )
-                  throw Error(
-                    t('workflow.upgrade', 'Update the target machine to import Schedules.')
-                  );
-                await service.install(recipe, {
-                  machineId: selected.machineId,
-                  agentConfigId: selected.id,
-                  applyRecommendations,
-                  timeZone: machine.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
-                });
-                setRecipe(null);
-              })
-            }
-          >
-            {t('workflow.import', 'Import workflow')}
-          </Button>
+          </div>
+          <div {...stylex.props(styles.actions)}>
+            <Button size="small" variant="secondary" disabled={busy} onClick={() => setRecipe(null)}>
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button
+              size="small"
+              disabled={busy || !service || !selected || !machine}
+              onClick={() =>
+                void act(async () => {
+                  if (!service || !selected || !machine || machine.ownerUserId !== userId)
+                    throw Error(t('workflow.bindingRequired', 'Choose an owned machine and Agent.'));
+                  if (
+                    recipe.resources.some((r) => r.definition.kind === 'schedule') &&
+                    !machineSupportsSchedulesProtocol(machine)
+                  )
+                    throw Error(
+                      t('workflow.upgrade', 'Update the target machine to import Schedules.')
+                    );
+                  await service.install(recipe, {
+                    machineId: selected.machineId,
+                    agentConfigId: selected.id,
+                    applyRecommendations,
+                    timeZone: machine.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+                  });
+                  setRecipe(null);
+                })
+              }
+            >
+              {t('workflow.import', 'Import workflow')}
+            </Button>
+          </div>
         </div>
+      ) : (
+        <CompactRow
+          label={t('workflow.importRow', 'Import a recipe')}
+          helper={t(
+            'workflow.importRowHelper',
+            'A recipe folder adds its Roles, Prompt Shortcuts and Schedules to one of your agents.'
+          )}
+        >
+          <Button
+            size="small"
+            variant="secondary"
+            disabled={busy || !service}
+            onClick={() => picker.current?.click()}
+          >
+            {t('workflow.choose', 'Choose recipe folder')}
+          </Button>
+        </CompactRow>
       )}
-      <Input
-        aria-label={t('workflow.author', 'Public export author')}
-        placeholder={t('workflow.author', 'Public export author')}
-        value={author}
-        onChange={(event) => setAuthor(event.target.value)}
-      />
-      <p>
-        {t(
+      <CompactRow
+        label={t('workflow.exportRow', 'Export a workflow')}
+        helper={t(
           'workflow.exportHelp',
           'Exports contain current resource text, not credentials, machine IDs or runtime state. Review prompt text before sharing; text may contain information you entered yourself.'
         )}
-      </p>
-      {receipts.map((receipt) => (
-        <div key={receipt.id}>
-          <strong>{receipt.title}</strong>
-          <span>
-            {' '}
-            {receipt.rows.filter((r) => r.state === 'pending').length}{' '}
-            {t('workflow.pending', 'pending; choose the same folder and bindings to retry')}
-          </span>{' '}
-          <span>{receipt.source}</span>
-          <span>
-            {' '}
-            {receipt.rows.filter((r) => r.state === 'created').length}{' '}
-            {t('workflow.installed', 'installed')} /{' '}
-            {receipt.rows.filter((r) => r.state === 'preserved').length}{' '}
-            {t('workflow.preserved', 'preserved')}
-          </span>
-          <Button disabled={busy} onClick={() => void act(() => download(receipt))}>
-            {t('workflow.export', 'Export current resources')}
-          </Button>
-          {removing !== receipt.id ? (
-            <Button disabled={busy} onClick={() => setRemoving(receipt.id)}>
+      >
+        <div {...stylex.props(styles.authorField)}>
+          <Input
+            aria-label={t('workflow.author', 'Public export author')}
+            placeholder={t('workflow.author', 'Public export author')}
+            value={author}
+            onChange={(event) => setAuthor(event.target.value)}
+          />
+        </div>
+      </CompactRow>
+      {receipts.map((receipt) => {
+        const pending = receipt.rows.filter((r) => r.state === 'pending').length;
+        const installed = receipt.rows.filter((r) => r.state === 'created').length;
+        const preserved = receipt.rows.filter((r) => r.state === 'preserved').length;
+        return (
+          <CompactRow
+            key={receipt.id}
+            label={receipt.title}
+            helper={
+              <>
+                {pending > 0
+                  ? `${pending} ${t('workflow.pending', 'pending; choose the same folder and bindings to retry')} · `
+                  : ''}
+                {installed} {t('workflow.installed', 'installed')} / {preserved}{' '}
+                {t('workflow.preserved', 'preserved')}
+                {receipt.source ? ` · ${receipt.source}` : ''}
+              </>
+            }
+          >
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void act(() => download(receipt))}
+            >
+              {t('workflow.export', 'Export current resources')}
+            </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => setRemoving(receipt.id)}
+            >
               {t('workflow.remove', 'Remove workflow')}
             </Button>
-          ) : (
-            <>
-              <p>
-                {t(
-                  'workflow.removeHelp',
-                  'Remove only unchanged resources created by this import. Modified resources are kept.'
-                )}
-              </p>
-              <Button
-                disabled={busy}
-                onClick={() =>
-                  void act(async () => {
-                    await service?.remove(receipt.id);
-                    setRemoving(null);
-                  })
-                }
-              >
-                {t('workflow.confirmRemove', 'Confirm removal')}
-              </Button>
-              <Button disabled={busy} onClick={() => setRemoving(null)}>
-                {t('common.cancel', 'Cancel')}
-              </Button>
-            </>
-          )}
-        </div>
-      ))}
+          </CompactRow>
+        );
+      })}
       {listing.failed && (
-        <p role="alert">
+        <p role="alert" {...stylex.props(styles.alert)}>
           {t(
             'workflow.receiptError',
             'Installation records could not be read. They were not replaced or removed.'
           )}
         </p>
       )}
-      {error && <p role="alert">{error}</p>}
-    </section>
+      {error && (
+        <p role="alert" {...stylex.props(styles.alert)}>
+          {error}
+        </p>
+      )}
+      <AlertDialog.Root
+        open={removingReceipt !== undefined}
+        onOpenChange={(open) => {
+          if (!open && !busy) setRemoving(null);
+        }}
+      >
+        <AlertDialog.Content>
+          <AlertDialog.Header>
+            <AlertDialog.Title>
+              {t('workflow.remove', 'Remove workflow')}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t(
+                'workflow.removeHelp',
+                'Remove only unchanged resources created by this import. Modified resources are kept.'
+              )}
+            </AlertDialog.Description>
+          </AlertDialog.Header>
+          <AlertDialog.Footer>
+            <AlertDialog.Cancel disabled={busy}>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+            <Button
+              disabled={busy}
+              variant="destructive"
+              onClick={() => {
+                const receipt = removingReceipt;
+                if (!receipt) return;
+                void act(async () => {
+                  await service?.remove(receipt.id);
+                  setRemoving(null);
+                });
+              }}
+            >
+              {busy ? <Spinner size="small" /> : null}
+              {t('workflow.confirmRemove', 'Confirm removal')}
+            </Button>
+          </AlertDialog.Footer>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
+    </CompactSection>
   );
 }

@@ -688,11 +688,14 @@ describe('project Default MCP tab', () => {
     machineOwnerUserId: 'user-1',
   };
 
-  const renderTab = (access: ProjectMcpDefaultAccess) =>
+  const renderTab = (
+    access: ProjectMcpDefaultAccess,
+    onManageMcp?: (target?: { serverId?: McpServerId }) => void
+  ) =>
     act(() =>
       root.render(
         <Provider store={store}>
-          <ProjectDefaultMcpTab target={target} access={access} />
+          <ProjectDefaultMcpTab target={target} access={access} onManageMcp={onManageMcp} />
         </Provider>
       )
     );
@@ -723,7 +726,6 @@ describe('project Default MCP tab', () => {
     expect(switches().map(({ checked }) => checked)).toEqual([false, true, true, false]);
     expect(container.textContent).toContain('Following the workspace defaults');
     expect(container.textContent).toContain('No connection is configured');
-
     const search = switches().find(({ label }) => label?.includes('Search'))!;
     await act(async () => search.element.click());
     await settle();

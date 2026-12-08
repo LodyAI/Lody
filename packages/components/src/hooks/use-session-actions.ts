@@ -135,7 +135,12 @@ export function countSessionMentions(items: SessionHistoryInput['items']): Sessi
   for (const item of items ?? []) {
     if (item.type !== 'text' || typeof item.text !== 'string') continue;
     for (const span of sanitizeMessageTextSpans(item.text, item.spans) ?? []) {
-      if (span.kind === 'pasted_text' || span.kind === 'message_quote') continue;
+      if (
+        span.kind === 'pasted_text' ||
+        span.kind === 'message_quote' ||
+        span.kind === 'attachment'
+      )
+        continue;
       counts[span.kind] += 1;
     }
   }

@@ -28,6 +28,8 @@ import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
 import { openExternalUrl } from '@/lib/native-browser';
 import { AlertDialog } from '@/ui/dialog';
+import { useVisibleSettingsTabs } from './settings-tabs';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 // Relative: the consuming apps only alias a curated set of `@/` prefixes
 // (ui, components, lib, hooks, atoms), and `providers` is not one of them.
 import { useAuthClient } from '../../providers/convex-provider';
@@ -96,6 +98,8 @@ function BillingSettingsScope() {
 
 function CloudBillingSettings() {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const visibleSettingsTabs = useVisibleSettingsTabs();
   const postHog = usePostHog();
   const { authSessionId } = useAuthenticatedConvex();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
@@ -842,6 +846,16 @@ function CloudBillingSettings() {
         externalCheckoutPending={externalCheckoutPending}
         onIntervalChange={setInterval}
         onPaymentMethod={() => void handlePaymentMethod()}
+        onOpenPeopleSettings={
+          visibleSettingsTabs.some((tab) => tab.id === 'people')
+            ? () => openSettings('people')
+            : undefined
+        }
+        onOpenUsageSettings={
+          visibleSettingsTabs.some((tab) => tab.id === 'ai-usage')
+            ? () => openSettings('ai-usage')
+            : undefined
+        }
         onBillingDetails={() => void handleBillingDetails()}
         onUpgrade={() => void handleUpgrade()}
         onSwitchInterval={() => {
