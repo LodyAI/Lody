@@ -112,11 +112,13 @@ and captured its title prompt as a Source. Lody appends its MCP-tool instruction
 connected agent's prompt hooks capture that instruction with each prompt and send it as part of
 the recall query.
 
-Doctor runs every host's own command. OpenCode's check starts `opencode serve` and waits up to
-15 s for the plugin, so it is slow whenever PowerContext is not active in OpenCode. In a
-throwaway home with network, `doctor opencode` took 17.6 s before setup and 3.1–4.9 s once setup
-had activated the plugin, and a five-host doctor with OpenCode connected took 4.2 s. Offline,
-where the plugin dependency could not install, a five-host doctor took about 19 s. Each other
+Doctor runs every host's own command. Up to PowerContext 1.6.1, OpenCode's check starts
+`opencode serve` and waits up to 15 s for the plugin whenever PowerContext is not active in
+OpenCode; 1.6.2 skips that wait until the plugin is configured. At oceanbase/powercontext#2889
+(c67226e93), in a throwaway home with network, `doctor opencode` took 17.6 s before setup and
+3.1–4.9 s once setup had activated the plugin, and a five-host doctor with OpenCode connected
+took 4.2 s; offline, where the plugin dependency could not install, a five-host doctor took about
+19 s. Offline with 1.6.2, `doctor opencode` took 2.5 s and a five-host doctor 2.8 s. Each other
 host took 1.6–2.8 s. The panel asks on a 30 s interval and on focus, so the provider caches the
 result for five minutes while ready and one minute otherwise, shares one in-flight read between
 overlapping asks, and re-reads only the hosts a job touched. A missing CLI is never cached: that
@@ -157,7 +159,12 @@ The commands ran against PowerContext at oceanbase/powercontext#2889 (c67226e93)
 Code 2.1.277, Codex 0.167.2, Kimi Code 0.6.0, OpenCode 1.19.5 and Pi 0.82.1 and 1.6.1, in a
 throwaway home with an enforced-auth Server on loopback. Setup, doctor and removal produced the
 check names above; PowerContext 1.4.1 rejected `--remove` with exit 2. Offline, OpenCode could
-not install its plugin dependency and Codex could not build its plugin runtime. With network,
+not install its plugin dependency and Codex could not build its plugin runtime. An offline rerun
+against the `powercontext-v1.6.2` release (e1dc57bde), the first release with `setup --remove`,
+with OpenCode 1.19.6 and Pi 1.6.1, reported the same check names. After setup, Claude Code,
+Codex and Pi reported every check `ok`, Kimi Code failed only `scope` without its token, and
+OpenCode failed `plugin`, since `opencode serve` could not start offline. Every removal succeeded,
+and removing again reported `not_set_up`. With network,
 OpenCode setup exited 0 in 50.9 s, and doctor then reported `ok` for `opencode`,
 `plugin_memory_protocol`, `plugin`, `skill`, `service_support`, `service_registration`,
 `server_liveness`, `server_readiness` and `server_memory_protocol`. With the plugin dependency

@@ -96,11 +96,13 @@ Pi 的标题 Agent 是单独的 Pi 进程，会加载已选中的扩展，并把
 Lody 会在每条用户提示词后附加它的 MCP 工具说明，
 所以已连接 Agent 的提示词 hook 会把这段说明随每条提示词一起采集，并作为召回查询的一部分发送。
 
-doctor 会运行每个宿主自己的命令。OpenCode 的检查先启动 `opencode serve`，最多等待 15 秒来查找插件，
-所以只要 PowerContext 在 OpenCode 中没有生效，这项检查就很慢。在联网的临时 home 中，
-`doctor opencode` 在 setup 之前耗时 17.6 秒，setup 激活插件之后为 3.1–4.9 秒；OpenCode 已连接时，
-一次五个宿主的 doctor 耗时 4.2 秒。离线时插件依赖无法安装，一次五个宿主的 doctor 耗时约 19 秒。
-其他宿主各 1.6–2.8 秒。面板每 30 秒以及每次获得焦点时都会询问，所以
+doctor 会运行每个宿主自己的命令。到 PowerContext 1.6.1 为止，OpenCode 的检查都会先启动
+`opencode serve`，只要 PowerContext 在 OpenCode 中没有生效，就最多等待 15 秒来查找插件；
+1.6.2 在插件配置好之前跳过这段等待。在 oceanbase/powercontext#2889（c67226e93）上，
+在联网的临时 home 中，`doctor opencode` 在 setup 之前耗时 17.6 秒，
+setup 激活插件之后为 3.1–4.9 秒；OpenCode 已连接时，一次五个宿主的 doctor 耗时 4.2 秒；
+离线时插件依赖无法安装，一次五个宿主的 doctor 耗时约 19 秒。离线使用 1.6.2 时，
+`doctor opencode` 耗时 2.5 秒，一次五个宿主的 doctor 耗时 2.8 秒。其他宿主各 1.6–2.8 秒。面板每 30 秒以及每次获得焦点时都会询问，所以
 Provider 在就绪时缓存结果五分钟，其他状态缓存一分钟；重叠的询问共用一次正在进行的读取，任务只重新
 读取它涉及的宿主。CLI 缺失的结果从不缓存：这个回答是即时的，而安装之后通常会切回窗口。任务的
 重新读取失败或找不到 CLI 时会丢弃缓存，所以下一次读取会重新运行 doctor，而不是显示 setup 之前的行。
@@ -134,7 +136,11 @@ Agent 显示为未连接，只提供“连接”，它会再次运行 setup；Lo
 这些命令在 oceanbase/powercontext#2889（c67226e93）的 PowerContext 上实际运行过，宿主为 Claude
 Code 2.1.277、Codex 0.167.2、Kimi Code 0.6.0、OpenCode 1.19.5 以及 Pi 0.82.1 和 1.6.1，使用临时
 home 和回环地址上强制认证的 Server。setup、doctor 和移除给出了上述检查项名称；PowerContext 1.4.1
-以退出码 2 拒绝 `--remove`。离线时，OpenCode 无法安装插件依赖，Codex 无法构建插件运行时。联网时，
+以退出码 2 拒绝 `--remove`。离线时，OpenCode 无法安装插件依赖，Codex 无法构建插件运行时。
+针对第一个带有 `setup --remove` 的发布版本 `powercontext-v1.6.2`（e1dc57bde），
+用 OpenCode 1.19.6 和 Pi 1.6.1 离线重跑，检查项名称相同。setup 之后，
+Claude Code、Codex 和 Pi 的所有检查都是 `ok`，Kimi Code 没有令牌时只有 `scope` 失败，
+OpenCode 因为 `opencode serve` 离线时无法启动而 `plugin` 失败。每次移除都成功，再次移除报告 `not_set_up`。联网时，
 OpenCode 的 setup 用 50.9 秒以退出码 0 完成，之后 doctor 对 `opencode`、`plugin_memory_protocol`、
 `plugin`、`skill`、`service_support`、`service_registration`、`server_liveness`、`server_readiness`
 和 `server_memory_protocol` 都报告 `ok`。随后移除插件依赖，doctor 报告 `plugin` 为 `failed`，
