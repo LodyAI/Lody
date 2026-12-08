@@ -26,7 +26,6 @@ export const shell = stylex.create({
     fontSize: '13px',
     lineHeight: 1.45,
     fontFeatureSettings: "'cv11', 'ss01', 'ss03'",
-    WebkitFontSmoothing: 'antialiased',
     /**
      * The clip belongs to the padded column, not to the content column inside
      * it: a card's edge is a 1px ring drawn outside its box, and clipping at
@@ -45,17 +44,20 @@ export const shell = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '8px',
-    padding: '0 8px 0 6px',
+    padding: '0 9px 0 6px',
     borderRadius: '9px',
-    backgroundColor: hx.page,
-    boxShadow: `inset 0 0 0 1px ${hx.line}`,
+    backgroundColor: hx.panel,
+    boxShadow: `${hx.raise}, inset 0 0 0 1px ${hx.lineSoft}`,
     color: hx.ink,
-    fontWeight: 500,
-    transitionProperty: 'box-shadow, transform',
-    transitionDuration: '0.2s, 0.12s',
+    fontWeight: 520,
+    transitionProperty: 'box-shadow, transform, background-color',
+    transitionDuration: '0.16s, 0.12s, 0.16s',
     transitionTimingFunction: hx.ease,
-    ':hover': { boxShadow: `inset 0 0 0 1px ${hx.line}, 0 0 0 3px ${hx.hover}` },
-    ':active': { transform: 'scale(0.98)' },
+    ':hover': {
+      backgroundColor: `color-mix(in oklab, ${hx.ink} 3%, ${hx.panel})`,
+      boxShadow: `${hx.raise}, inset 0 0 0 1px ${hx.line}`,
+    },
+    ':active': { transform: 'scale(0.985)' },
   },
   switcherGlyph: {
     position: 'relative',
@@ -82,12 +84,13 @@ export const shell = stylex.create({
     width: '290px',
     transformOrigin: 'top right',
   },
-  /** A dot on a glyph's corner: the panel's own fill keeps it readable. */
+  /** A dot on a glyph's corner. */
   dotOnGlyph: {
     position: 'absolute',
     insetInlineEnd: '-2px',
     bottom: '-2px',
-    boxShadow: `0 0 0 2px ${hx.panel}`,
+    display: 'grid',
+    lineHeight: 0,
   },
 
   /* ── the confirmation chip ───────────────────────────────────────────── */

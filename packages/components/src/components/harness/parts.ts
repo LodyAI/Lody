@@ -1,6 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import { hx } from './harness.tokens.stylex';
 
+const hxBreathe = stylex.keyframes({
+  '0%, 100%': { opacity: 1, transform: 'scale(1)' },
+  '50%': { opacity: 0.68, transform: 'scale(0.9)' },
+});
+
 /**
  * What every harness view draws, ported rule for rule from the design source
  * (`~/dev/ui/app/features/harness/harness.css`): the panel column, a card of
@@ -35,7 +40,8 @@ export const parts = stylex.create({
   list: {
     display: 'grid',
     borderRadius: '12px',
-    boxShadow: `0 0 0 1px ${hx.line}`,
+    backgroundColor: hx.panel,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
     overflow: 'hidden',
   },
   /** The rule between two records: longhands, because a shorthand whose colour
@@ -46,21 +52,22 @@ export const parts = stylex.create({
   rows: {
     display: 'grid',
     borderRadius: '12px',
-    boxShadow: `0 0 0 1px ${hx.line}`,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
     backgroundColor: hx.panel,
+    overflow: 'hidden',
   },
   row: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: '20px',
-    padding: '13px 14px',
+    padding: '13px 16px',
     minHeight: '58px',
   },
   rowTitle: { display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 540, color: hx.ink },
   rowTitleGlyph: { color: hx.muted },
-  rowHint: { marginTop: '1px', fontSize: '12px', color: hx.muted },
-  rowControl: { flex: 'none' },
+  rowHint: { marginTop: '2px', fontSize: '12px', lineHeight: 1.45, color: hx.muted },
+  rowControl: { flex: 'none', display: 'inline-flex', alignItems: 'center', gap: '8px' },
 
   /** A provider: its mark, what it is and how it is reached, then its one action. */
   prov: {
@@ -68,13 +75,17 @@ export const parts = stylex.create({
     gridTemplateColumns: 'auto 1fr auto',
     alignItems: 'center',
     columnGap: '12px',
-    padding: '12px 12px 12px 14px',
-    backgroundColor: hx.panel,
-    transitionProperty: 'background',
-    transitionDuration: '0.2s',
+    padding: '12px 14px',
+    minHeight: '58px',
+    backgroundColor: {
+      default: hx.panel,
+      ':hover': `color-mix(in oklab, ${hx.ink} 2.5%, ${hx.panel})`,
+    },
+    transitionProperty: 'background-color',
+    transitionDuration: '0.15s',
   },
   provConnected: {
-    backgroundImage: `linear-gradient(90deg, ${hx.okSoft}, transparent 45%)`,
+    backgroundImage: `linear-gradient(90deg, color-mix(in oklab, ${hx.ok} 8%, transparent), transparent 42%)`,
   },
   provText: { minWidth: 0 },
   provName: { display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 560, color: hx.ink },
@@ -99,13 +110,110 @@ export const parts = stylex.create({
 
   /** A group that has nothing in it yet. */
   emptyInline: {
-    padding: '22px',
+    padding: '22px 20px',
     borderRadius: '12px',
     textAlign: 'center',
-    fontSize: '13px',
+    fontSize: '12.5px',
+    lineHeight: 1.5,
     color: hx.muted,
-    outline: `1.5px dashed ${hx.guide}`,
-    outlineOffset: '-1.5px',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
+
+  /** Machined inline notice banner replacing raw unstyled status/error text. */
+  notice: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '12px',
+    padding: '10px 12px 10px 13px',
+    borderRadius: '11px',
+    fontSize: '12.5px',
+    lineHeight: 1.45,
+    color: hx.muted,
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
+  noticeInfo: {
+    color: hx.text,
+    backgroundColor: `color-mix(in oklab, ${hx.accent} 6%, ${hx.sunken})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.accent} 22%, ${hx.lineSoft})`,
+  },
+  noticeWarning: {
+    color: hx.text,
+    backgroundColor: `color-mix(in oklab, ${hx.warn} 8%, ${hx.sunken})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 26%, ${hx.lineSoft})`,
+  },
+  noticeDanger: {
+    color: hx.err,
+    backgroundColor: `color-mix(in oklab, ${hx.err} 7%, ${hx.sunken})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.err} 25%, ${hx.lineSoft})`,
+  },
+  noticeLead: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '9px',
+    minWidth: 0,
+    flex: 1,
+  },
+  noticeIcon: {
+    flexShrink: 0,
+    marginTop: '1.5px',
+    display: 'inline-grid',
+    placeItems: 'center',
+    color: 'inherit',
+    opacity: 0.85,
+  },
+  noticeBody: { minWidth: 0, flex: 1 },
+  noticeTitle: { display: 'block', fontWeight: 560, color: hx.ink, marginBottom: '1px' },
+  noticeAction: { flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' },
+
+  /** Calm architectural loading placeholders preserving exact row geometry. */
+  skeletonWrap: { display: 'grid', gap: '8px' },
+  skeletonCaption: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '7px',
+    paddingInline: '2px',
+    fontSize: '12px',
+    color: hx.muted,
+  },
+  skeletonRow: {
+    display: 'grid',
+    gridTemplateColumns: 'auto 1fr auto',
+    alignItems: 'center',
+    columnGap: '12px',
+    padding: '12px 14px',
+    minHeight: '58px',
+  },
+  skeletonMark: {
+    width: '30px',
+    height: '30px',
+    borderRadius: '8px',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
+  skeletonLines: { display: 'grid', gap: '6px', minWidth: 0 },
+  skeletonTitle: {
+    height: '11px',
+    width: '34%',
+    minWidth: '88px',
+    borderRadius: '5px',
+    backgroundColor: `color-mix(in oklab, ${hx.ink} 8%, transparent)`,
+  },
+  skeletonSub: {
+    height: '9px',
+    width: '56%',
+    minWidth: '132px',
+    borderRadius: '4px',
+    backgroundColor: `color-mix(in oklab, ${hx.ink} 5%, transparent)`,
+  },
+  skeletonPill: {
+    height: '26px',
+    width: '74px',
+    borderRadius: '7px',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
   },
 
   /** A value this device sets differently from the profile, and its reset. */
@@ -166,7 +274,7 @@ export const parts = stylex.create({
   dotLive: {
     backgroundColor: hx.ok,
     boxShadow: `0 0 0 3px ${hx.okSoft}`,
-    animationName: 'hx-breathe',
+    animationName: hxBreathe,
     animationDuration: '2s',
     animationIterationCount: 'infinite',
     animationTimingFunction: 'ease-in-out',

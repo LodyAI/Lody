@@ -45,6 +45,22 @@ export function createSorbetCredentialsHandler(
 
   const dataDirectory = join(getLodyDataDir(), 'sorbet');
 
+  function formatAuthenticationMethods(
+    methods: Awaited<
+      ReturnType<Awaited<ReturnType<typeof openSorbetControl>>['authentication']['methods']>
+    >,
+    customs: Awaited<
+      ReturnType<Awaited<ReturnType<typeof openSorbetControl>>['providers']['listCustom']>
+    >
+  ) {
+    const customIds = new Set(customs.map((provider) => provider.id));
+    return methods.map((method) => ({
+      ...method,
+      id: `sorbet:${method.providerId}:${method.type}`,
+      isCustom: customIds.has(method.providerId),
+    }));
+  }
+
   return {
     async catalog(signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
@@ -53,14 +69,26 @@ export function createSorbetCredentialsHandler(
           control.authentication.methods({ signal }),
           control.providers.listCustom({ signal }),
         ]);
-        const customIds = new Set(customs.map((provider) => provider.id));
         return {
           credentials: [],
-          authenticationMethods: methods.map((method) => ({
-            ...method,
-            id: `sorbet:${method.providerId}:${method.type}`,
-            isCustom: customIds.has(method.providerId),
-          })),
+          authenticationMethods: formatAuthenticationMethods(methods, customs),
+        };
+      } finally {
+        await control.close();
+      }
+    },
+    async listWithCatalog(configId: AgentConfigId, signal?: AbortSignal) {
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const [credentials, methods, customs] = await Promise.all([
+          control.credentials.list({ signal }),
+          control.authentication.methods({ signal }),
+          control.providers.listCustom({ signal }),
+        ]);
+        return {
+          credentials: [...credentials],
+          authenticationMethods: formatAuthenticationMethods(methods, customs),
         };
       } finally {
         await control.close();

@@ -38,8 +38,9 @@ import {
   MachineProviderRateLimitsRefreshResponseSchema,
 } from './message-schemas';
 import {
-  AnyRpcSecretEnvelopeSchema,
   AnyRpcSecretPublicKeySchema,
+  RPC_SECRET_V2_MAX_SEALED_CHARS,
+  RpcSecretEnvelopeSchema,
   RpcSecretEnvelopeV2Schema,
   RpcSecretPublicKeyV2Schema,
 } from './rpc-secret';
@@ -411,6 +412,25 @@ export const SorbetRemoteControlResultSchema = z.union([
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
 
+export const SorbetRemoteResultEnvelopeSchema = z.discriminatedUnion('type', [
+  RpcSecretEnvelopeSchema.extend({
+    ciphertext: z
+      .string()
+      .trim()
+      .min(1)
+      .max(524_288)
+      .regex(/^[A-Za-z0-9_-]+$/),
+  }),
+  RpcSecretEnvelopeV2Schema.extend({
+    sealed: z
+      .string()
+      .trim()
+      .min(1579)
+      .max(524_288 + (RPC_SECRET_V2_MAX_SEALED_CHARS - 16_384))
+      .regex(/^[A-Za-z0-9_-]+$/),
+  }),
+]);
+
 export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', [
   z
     .object({
@@ -432,7 +452,7 @@ export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', 
       action: z.literal('execute'),
       requestId: z.string().uuid(),
       runtimeNonce: z.string().uuid(),
-      resultEnvelope: AnyRpcSecretEnvelopeSchema,
+      resultEnvelope: SorbetRemoteResultEnvelopeSchema,
     })
     .strict(),
 ]);

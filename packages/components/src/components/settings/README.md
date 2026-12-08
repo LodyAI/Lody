@@ -121,10 +121,13 @@ without creating another endpoint.
 Preparation, failure and retry stay in the current Provider section; they never
 replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
-Skipping the wizard does not mark it complete. Review retains its progressive
-check display, but completion also requires an online device, a published config,
-a readable connected provider and an available selected model. Optional MCP
-synchronization remains visible without blocking completion.
+Skipping the wizard does not mark it complete. Opening a fresh browser session
+against a machine that already has a published Sorbet config and at least one
+saved credential marks local setup complete and enters Settings directly. Review
+retains its progressive check display, but completion also requires an online
+device, a published config, a readable connected provider and an available
+selected model. Optional MCP synchronization remains visible without blocking
+completion.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,
@@ -143,16 +146,20 @@ initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
 successful verification publishes the Agent config. Runtime preparation and
 verification do not mount connection-management probes. Selecting a sign-in method
-opens a dialog for its progress, input and errors. A custom endpoint offers the
+opens a dialog for its progress, input and errors; connected rows retain that
+action for re-authentication or API-key rotation. A custom endpoint offers the
 API key action advertised by the machine; the daemon validates that method
 before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
 IPC. Remote access requires the operation's encrypted `Remote` capability or its
 ordinary capability together with `sorbetRemoteRpc`. The existing transport retains
-its workspace, machine and authorization checks. Credentials protocol v2 allows
-catalog discovery without a published config; credential reads for an existing
-config and mutations still validate their target.
+its workspace, machine and authorization checks; `machine/sorbet-control` result
+envelopes allow up to 512 KiB of base64url ciphertext for multi-provider model and
+authentication catalogs while keeping request envelopes bounded at 16 KiB. Credentials
+protocol v2 allows catalog discovery without a published config; credential reads for
+an existing config and mutations still validate their target across a single Sorbet
+Control session.
 A custom endpoint row lists the models Sorbet discovered for it (`sorbet/models-list`),
 refreshes discovery for that endpoint alone, and edits its name, protocol and base URL
 through `sorbet/providers-update` (Providers protocol v3). The daemon applies an edit

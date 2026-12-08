@@ -5037,6 +5037,90 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     }
   });
 
+  it.each([
+    { name: 'v1 envelope', caps: {}, wasm: false, v: 1 as const },
+    { name: 'v2 envelope', caps: updatedMachine, wasm: true, v: 2 as const },
+  ])(
+    'Sorbet control delivers large remote model catalogs (>30 KB) without dropping the reply: $name',
+    async (scenario) => {
+      setXWingHpkeWasmEnabled(scenario.wasm);
+      const largeModels = Array.from({ length: 240 }, (_, index) => ({
+        selector: `gateway/enterprise-model-${index}`,
+        providerId: 'gateway',
+        modelId: `enterprise-model-${index}`,
+        displayName: `Enterprise Reasoning Model ${index} (200K Context Window)`,
+      }));
+      const { serverStream, clientStream } = wire();
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId,
+        machineId,
+        streamClient: serverStream,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        controlSorbet: async () => ({
+          type: 'sorbet/models-list',
+          models: largeModels,
+        }),
+      });
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId,
+        machineId,
+        streamClient: clientStream,
+      });
+      await server.start();
+      try {
+        const version = await selectRpcSecretVersion(scenario.caps);
+        expect(version).toBe(scenario.v);
+        const requestId = crypto.randomUUID();
+        const prepared = await client.requestMachineSorbetControl({
+          action: 'prepare',
+          requestId,
+          ...(version === 2 ? { rpcSecretVersion: 2 as const } : {}),
+        });
+        if (prepared?.action !== 'prepare') throw new Error('not prepared');
+        const context = JSON.stringify([
+          'machine/sorbet-control',
+          workspaceId,
+          machineId,
+          requestId,
+          prepared.runtimeNonce,
+        ]);
+        const responseRecipient = await createRpcSecretRecipient(version);
+        const executed = await client.requestMachineSorbetControl({
+          action: 'execute',
+          requestId,
+          runtimeNonce: prepared.runtimeNonce,
+          operationEnvelope: await encryptRpcSecret(
+            prepared.operationPublicKey,
+            JSON.stringify({ method: 'sorbet/models-list', params: { configId } }),
+            context
+          ),
+          responseKey: responseRecipient.publicKey,
+        });
+        if (executed?.action !== 'execute') throw new Error('not executed');
+        expect(JSON.stringify(executed.resultEnvelope).length).toBeGreaterThan(36_000);
+        const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
+        const decrypted = JSON.parse(
+          await responseRecipient.decrypt(
+            executed.resultEnvelope,
+            context,
+            SorbetRemoteResultEnvelopeSchema
+          )
+        );
+        expect(decrypted).toEqual({
+          result: {
+            type: 'sorbet/models-list',
+            models: largeModels,
+          },
+        });
+      } finally {
+        client.stop();
+        server.stop();
+      }
+    }
+  );
+
   it.each(cases)(
     'ACP authorization code reaches the machine (request direction): $name',
     async (scenario) => {
