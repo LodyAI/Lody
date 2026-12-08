@@ -3,8 +3,12 @@ import { SiGithubcopilot, SiGooglegemini, SiXiaomi } from 'react-icons/si';
 import { AnthropicIcon } from '@/components/icons/anthropic-icon';
 import { DeepSeekIcon } from '@/components/icons/deepseek-icon';
 import { GlmIcon } from '@/components/icons/glm-icon';
+import { KimiIcon } from '@/components/icons/kimi-icon';
+import { MetaIcon } from '@/components/icons/meta-icon';
 import { MinimaxIcon } from '@/components/icons/minimax-icon';
 import { OpenAIIcon } from '@/components/icons/openai-icon';
+import { OpenRouterIcon } from '@/components/icons/openrouter-icon';
+import { XaiIcon } from '@/components/icons/xai-icon';
 
 const icons: Record<string, (props: { className?: string }) => ReactNode> = {
   anthropic: AnthropicIcon,
@@ -23,6 +27,10 @@ const icons: Record<string, (props: { className?: string }) => ReactNode> = {
   deepseek: DeepSeekIcon,
   minimax: MinimaxIcon,
   zai: GlmIcon,
+  'kimi-coding': KimiIcon,
+  meta: MetaIcon,
+  openrouter: OpenRouterIcon,
+  xai: XaiIcon,
 };
 
 const tints: Record<string, string> = {
@@ -40,6 +48,10 @@ const tints: Record<string, string> = {
   zai: '#0ea5a4',
   'zai-coding-cn': '#0ea5a4',
   ollama: '#71717a',
+  'kimi-coding': '#0f172a',
+  meta: '#0467df',
+  openrouter: '#475569',
+  xai: '#0f172a',
 };
 
 /** Brand colour only; this lookup never selects or rewrites a provider identity. */
