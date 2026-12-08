@@ -1641,6 +1641,8 @@ type ResolvedPluginRow = {
   activeInspection?: PluginInspection;
   phase?: PluginLifecyclePhase;
   canControlMachine: boolean;
+  machineName?: string;
+  machineVisible: boolean;
   performMachine: (
     action: InspectorAction,
     changes?: Record<string, Value>,
@@ -1786,12 +1788,16 @@ function PluginCatalogCard({
 function MachinePluginInspectorSection({
   activeInspection,
   machineId,
+  machineName,
+  machineVisible,
   initialForm,
   canControlMachine,
   performMachine,
 }: {
   activeInspection: PluginInspection;
   machineId: string;
+  machineName?: string;
+  machineVisible: boolean;
   initialForm?: 'enable' | 'configure';
   canControlMachine: boolean;
   performMachine: ResolvedPluginRow['performMachine'];
@@ -1804,10 +1810,6 @@ function MachinePluginInspectorSection({
         .map(({ project }) => ({ id: project.id, name: project.name })),
     [machineId, projects]
   );
-  const { machines } = useVisibleMachineMetas({
-    includeMachineFlock: false,
-    syncMachineFlock: false,
-  });
   return (
     <PluginInspector
       hideHeader
@@ -1816,8 +1818,8 @@ function MachinePluginInspectorSection({
       projects={machineProjects}
       canControl={canControlMachine}
       machineId={machineId as MachineId}
-      machineName={machines.get(machineId as MachineId)?.name}
-      machineVisible={machines.has(machineId as MachineId)}
+      machineName={machineName}
+      machineVisible={machineVisible}
       perform={performMachine}
     />
   );
@@ -1843,10 +1845,6 @@ function PluginDetailBody({
   const manifest = entry.dev.manifest;
   const author = normalizePluginAuthor(manifest.author);
   const description = useLocalizedPluginDescription(manifest);
-  const { machines } = useVisibleMachineMetas({
-    includeMachineFlock: false,
-    syncMachineFlock: false,
-  });
   const isWorkspaceClient = entry.sourceKey === 'workspace';
   const isEnabled = isWorkspaceClient
     ? entry.enabled
@@ -1954,16 +1952,15 @@ function PluginDetailBody({
       {entry.enabled ? <PluginInstallationSettings entry={entry} page={page} /> : null}
 
       {entry.workflowApproval ? (
-        <WorkflowApproval
-          entry={entry}
-          machineName={machines.get(entry.machineId as MachineId)?.name}
-        />
+        <WorkflowApproval entry={entry} machineName={row.machineName} />
       ) : null}
 
       {activeInspection ? (
         <MachinePluginInspectorSection
           activeInspection={activeInspection}
           machineId={entry.dev.machineId}
+          machineName={row.machineName}
+          machineVisible={row.machineVisible}
           initialForm={initialForm}
           canControlMachine={canControlMachine}
           performMachine={performMachine}
@@ -1989,6 +1986,10 @@ function WorkspacePluginsSettings({
   const { t } = useTranslation();
   const settingsPane = useSettingsPane();
   const [overrides, setOverrides] = useState<Record<string, InspectionOverride>>({});
+  const { machines } = useVisibleMachineMetas({
+    includeMachineFlock: false,
+    syncMachineFlock: false,
+  });
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [filterMode, setFilterMode] = useState<'all' | 'enabled'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -2065,10 +2066,12 @@ function WorkspacePluginsSettings({
           activeInspection,
           phase,
           canControlMachine,
+          machineName: machines.get(entry.machineId as MachineId)?.name,
+          machineVisible: machines.has(entry.machineId as MachineId),
           performMachine,
         };
       });
-  }, [catalogRevision, diagRevision, machineId, overrides, owner, pluginId]);
+  }, [catalogRevision, diagRevision, machineId, machines, overrides, owner, pluginId]);
 
   const handleHostToggle = (row: ResolvedPluginRow, nextChecked: boolean) => {
     const { entry, activeInspection, selectionId, performMachine } = row;

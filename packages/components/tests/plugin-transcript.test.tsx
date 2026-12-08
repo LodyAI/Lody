@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
+vi.mock('../src/hooks/use-visible-machine-metas', () => ({
+  useVisibleMachineMetas: () => ({
+    machines: new Map(),
+    accessByMachineId: new Map(),
+  }),
+}));
 import {
   createTranscriptSurfaces,
   TranscriptMarkdown,
@@ -489,19 +495,13 @@ it('surfaces unfinished work separately from failed cleanup and wires recovery a
 it('renders plugin cards with author/stage badges, toggles host switch, and opens preferences dialog with secondary switch', async () => {
   await import('../src/i18n');
   const { Provider, createStore } = await import('jotai');
-  const {
-    developerModeEnabledAtom,
-    internalExtensionsBetaEnabledAtom,
-  } = await import('../src/atoms/settings');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
   const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
-  const {
-    WorkspaceClientPlugins,
-    WorkspaceClientPluginsContext,
-  } = await import('../src/plugins/client-host-provider');
-  const {
-    builtinClientCatalog,
-    setBuiltinClientPluginEnabled,
-  } = await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
   const { createWorkspacePluginRegistry } =
     await import('../src/plugins/workspace-plugin-registry');
   const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
