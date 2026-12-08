@@ -44,6 +44,11 @@ rules live in [AGENTS.md](AGENTS.md); the pipeline and its reasoning live in
   composer can reach any authorized machine. It reads the visible-machine index,
   so a test that renders a composer stubs it the same way it stubs the session
   source.
+- `mention-attachment-source.tsx` owns inline composer attachment chips, `@`
+  menu current-attachment candidates, duplicate-filename size disambiguation,
+  before-send positional rewrites (`[Image #N: …]` / `[File #N: …]` with
+  0-based `attachment` spans), and edit-draft reconstruction when the internal
+  `inline-attachments` client extension is active.
 - `issue-pr-hash-mention.tsx` provides cached GitHub issue/PR lookup, ranking,
   hydration, and post-insert title hints.
 - `mention-skill-source.tsx` provides `$` skill discovery (`￥` and `¥` are menu aliases), provider directory

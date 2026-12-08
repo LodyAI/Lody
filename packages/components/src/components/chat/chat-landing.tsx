@@ -492,6 +492,15 @@ import {
   useKnownIssuePrItems,
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useMentionPromptExpansion } from '@/components/mentions/mention-expansion';
+import {
+  buildComposerAttachmentMentionItems,
+  isPureAttachmentMentionDraft,
+} from '@/components/mentions/mention-attachment-source';
+import { getComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
+import {
+  machineSupportsInlineAttachments,
+  stripInlineAttachmentSpansFromInputBlocks,
+} from '@lody/shared';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 import {
   arePersistedMentionRangesEqual,
@@ -3589,10 +3598,10 @@ function WorkspaceChatLanding({
     (files: File[]) => {
       const { images, attachments } = splitImageAndFileAttachments(files);
       if (images.length > 0) {
-        addFiles(images);
+        addFiles(images, 'paste');
       }
       if (attachments.length > 0) {
-        addFileAttachments(attachments);
+        addFileAttachments(attachments, 'paste');
       }
     },
     [addFileAttachments, addFiles]
@@ -3650,10 +3659,10 @@ function WorkspaceChatLanding({
     (files: File[]) => {
       const { images, attachments } = splitImageAndFileAttachments(files);
       if (images.length > 0) {
-        addFiles(images);
+        addFiles(images, 'drop');
       }
       if (attachments.length > 0) {
-        addFileAttachments(attachments);
+        addFileAttachments(attachments, 'drop');
       }
     },
     [addFileAttachments, addFiles]
@@ -3662,11 +3671,17 @@ function WorkspaceChatLanding({
     (event: ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(event.target.files ?? []);
       if (files.length > 0) {
-        handleImageDrop(files);
+        const { images, attachments } = splitImageAndFileAttachments(files);
+        if (images.length > 0) {
+          addFiles(images, 'picker');
+        }
+        if (attachments.length > 0) {
+          addFileAttachments(attachments, 'picker');
+        }
       }
       event.target.value = '';
     },
-    [handleImageDrop]
+    [addFileAttachments, addFiles]
   );
   const handleOpenAttachmentPicker = useCallback(() => {
     attachmentInputRef.current?.click();
@@ -3745,15 +3760,26 @@ function WorkspaceChatLanding({
       return;
     }
 
+    const inlinePolicy = getComposerInlineAttachmentsPolicy(workspaceId);
+    const sendAttachmentItems = inlinePolicy
+      ? buildComposerAttachmentMentionItems(imageItems, fileItems)
+      : undefined;
+    const pureAttachmentDraft =
+      Boolean(inlinePolicy) &&
+      (imageItems.length > 0 || fileItems.length > 0) &&
+      isPureAttachmentMentionDraft(prompt, persistedMentionRanges ?? []);
     // One pass: pasted placeholders, `$skill`, `@session:`, and the mentions
     // that need no rewrite all resolve against the same original text, and the
     // spans record where each landed. `normalizeSessionInputBlocks` re-anchors
     // them across its trim.
-    const expandedPrompt = expandSkillMentionsForPrompt({
-      text: prompt,
-      mentions: persistedMentionRanges ?? [],
-      pastedTextDrafts,
-    });
+    const expandedPrompt = pureAttachmentDraft
+      ? { text: '', spans: undefined }
+      : expandSkillMentionsForPrompt({
+          text: prompt,
+          mentions: persistedMentionRanges ?? [],
+          pastedTextDrafts,
+          attachmentItems: sendAttachmentItems,
+        });
     let inputBlocks = normalizeSessionInputBlocks(
       buildInputBlocks(expandedPrompt.text, buildFileInputBlocks(), expandedPrompt.spans),
       ''
@@ -3803,6 +3829,10 @@ function WorkspaceChatLanding({
       captureSessionInputBlocked('missing_machine');
       setComposerError(t('chat.validation.missingMachine'));
       return;
+    }
+    if (!machineSupportsInlineAttachments(machine)) {
+      inputBlocks = stripInlineAttachmentSpansFromInputBlocks(inputBlocks);
+      promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
     }
     if ((!currentUser && runtime?.contentMode !== 'e2ee') || !userId || !workspaceId) {
       captureSessionInputBlocked('missing_context');

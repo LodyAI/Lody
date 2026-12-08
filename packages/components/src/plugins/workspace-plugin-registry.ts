@@ -155,6 +155,7 @@ export function createWorkspacePluginRegistry(
               actions: { add: ignore },
               slashCommands: { add: ignore },
               beforeSend: ignore,
+              inlineAttachments: { configure: ignore },
             },
             tools: { ...surfaces.tools, matchRender: ignore },
             messages: { actions: { add: ignore }, renderBlock: ignore },

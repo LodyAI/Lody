@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
+vi.mock('../src/hooks/use-visible-machine-metas', () => ({
+  useVisibleMachineMetas: () => ({
+    machines: new Map(),
+    accessByMachineId: new Map(),
+  }),
+}));
 import {
   createTranscriptSurfaces,
   TranscriptMarkdown,
@@ -483,5 +489,96 @@ it('surfaces unfinished work separately from failed cleanup and wires recovery a
   } finally {
     await act(async () => root.unmount());
     container.remove();
+  }
+});
+
+it('renders plugin cards with author/stage badges, toggles host switch, and opens preferences dialog with secondary switch', async () => {
+  await import('../src/i18n');
+  const { Provider, createStore } = await import('jotai');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+  const workspace = 'ws-plugins-ui-test';
+  setBuiltinClientPluginEnabled(workspace, 'inline-attachments', true);
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+
+  const owner = new WorkspaceClientPlugins(workspace, 'ui-test');
+  const reads = new WorkspacePluginReads(workspace);
+  const entries = builtinClientCatalog(workspace, 'm', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  await owner.update(entries);
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <WorkspaceClientPluginsContext.Provider value={owner}>
+            <PluginsSettings machineId="m" />
+          </WorkspaceClientPluginsContext.Provider>
+        </Provider>
+      )
+    );
+
+    const inlineCard = container.querySelector<HTMLElement>(
+      '[data-plugin-card="inline-attachments"]'
+    );
+    expect(inlineCard).not.toBeNull();
+    expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('true');
+    expect(inlineCard?.textContent).toContain('Inline Attachments');
+    expect(inlineCard?.textContent).toContain('@wibus');
+    expect(inlineCard?.textContent).toContain('Experimental');
+
+    const worktreesCard = container.querySelector<HTMLElement>('[data-plugin-card="worktrees"]');
+    expect(worktreesCard?.textContent).toContain('Lody');
+    expect(worktreesCard?.textContent).toContain('Internal');
+
+    // Toggle the host-level master Switch OFF directly on the card
+    const hostSwitch = container.querySelector<HTMLElement>(
+      '[data-plugin-host-switch="inline-attachments"]'
+    );
+    expect(hostSwitch).not.toBeNull();
+    await act(async () => {
+      hostSwitch?.click();
+    });
+    expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('false');
+
+    // Toggle the host-level master Switch back ON, then open the detail dialog
+    await act(async () => {
+      hostSwitch?.click();
+    });
+    expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('true');
+
+    const mainButton = inlineCard?.querySelector('button');
+    await act(async () => {
+      mainButton?.click();
+    });
+
+    const dialog = document.body.querySelector('[data-lody-dialog-content]');
+    expect(dialog).not.toBeNull();
+    expect(
+      dialog?.querySelector('[data-plugin-detail-host-switch="inline-attachments"]')
+    ).not.toBeNull();
+    // Both the host switch AND the plugin's internal secondary switch are present
+    expect(dialog?.textContent).toContain('Enabled in workspace');
+    expect(dialog?.textContent).toContain('Enable inline attachments');
+  } finally {
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
   }
 });

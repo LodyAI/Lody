@@ -288,6 +288,7 @@ describe('MessageHandler machine registration', () => {
         sessionAutomations: 1,
         preparedSessionInput: 1,
         messageQuotes: 1,
+        inlineAttachments: 1,
         sessionInputAttachments: 1,
         sessionCollaborationControl: 1,
         sessionDirectoryListing: 1,

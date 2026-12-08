@@ -11,6 +11,7 @@ import {
   File,
   GitPullRequest,
   MessageSquare,
+  Paperclip,
   ScrollText,
   Terminal,
   UserRoundCog,
@@ -209,6 +210,13 @@ const styles = stylex.create({
   glyphSvg: { display: 'block', flexShrink: 0, width: '16px', height: '16px' },
   /** An emoji standing for a Role: text, sized like a glyph. */
   emoji: { fontSize: text.subheadlineSize, lineHeight: 1 },
+  thumbnail: {
+    display: 'block',
+    width: '16px',
+    height: '16px',
+    borderRadius: '3px',
+    objectFit: 'cover',
+  },
   text: {
     display: 'flex',
     flexDirection: 'column',
@@ -459,13 +467,25 @@ const keepComposerFocus = (event: React.PointerEvent) => event.preventDefault();
 function CandidateIcon({
   icon,
   emoji,
+  thumbnailUrl,
   path,
 }: {
   icon: MentionIcon;
   /** A candidate's own mark, shown INSTEAD of the category glyph. */
   emoji?: string;
+  thumbnailUrl?: string;
   path?: string;
 }) {
+  if (thumbnailUrl) {
+    return (
+      <img
+        src={thumbnailUrl}
+        alt=""
+        draggable={false}
+        {...stylex.props(styles.thumbnail)}
+      />
+    );
+  }
   if (emoji) {
     return (
       <span aria-hidden="true" {...stylex.props(styles.emoji)}>
@@ -475,6 +495,8 @@ function CandidateIcon({
   }
   const className = stylex.props(styles.glyphSvg).className;
   switch (icon) {
+    case 'attachment':
+      return <Paperclip className={className} strokeWidth={1.75} />;
     case 'file':
       return <FileIcon filePath={path ?? ''} className={className} />;
     case 'dir':
@@ -506,6 +528,7 @@ function CandidateIcon({
  */
 function carriesOwnMark(candidate: MentionCandidate, category: MentionCategory): boolean {
   return (
+    Boolean(candidate.iconThumbnailUrl) ||
     Boolean(candidate.iconEmoji) ||
     candidate.icon === 'file' ||
     // A saved Prompt keeps one fixed glyph on every row, so the `/` list reads
@@ -648,6 +671,7 @@ function CandidateRow({
           <CandidateIcon
             icon={candidate.icon}
             emoji={candidate.iconEmoji}
+            thumbnailUrl={candidate.iconThumbnailUrl}
             path={candidate.iconPath}
           />
         </RowGlyph>
@@ -981,6 +1005,28 @@ export function MentionTwoLevelMenuBody({
     if (view.level === 'categories') {
       return (
         <div {...stylex.props(listStyle)}>
+          {view.pinnedGroups?.map((group) => (
+            <React.Fragment key={`pinned:${group.category.id}`}>
+              <GroupLabel>{group.category.label}</GroupLabel>
+              {group.candidates.map((candidate, rank) => (
+                <CandidateRow
+                  key={candidate.value}
+                  candidate={candidate}
+                  lead="mark"
+                  term=""
+                  now={now}
+                  onSelect={() => onCandidateSelect?.(group.category, rank)}
+                />
+              ))}
+              {group.hasMore ? (
+                <CategoryRow
+                  key={`more:${group.category.id}`}
+                  category={group.category}
+                  onNavigate={onCategoryNavigate}
+                />
+              ) : null}
+            </React.Fragment>
+          ))}
           {view.categories.map((category) => (
             <CategoryRow key={category.id} category={category} onNavigate={onCategoryNavigate} />
           ))}
@@ -1180,7 +1226,7 @@ export function MentionTwoLevelMenu({
     view === null
       ? null
       : view.level === 'categories'
-        ? `categories:${view.categories.length}`
+        ? `categories:${view.categories.length}:${view.pinnedGroups?.map((group) => `${group.category.id}:${group.candidates.map((c) => c.value).join(',')}`).join('|') ?? ''}`
         : view.level === 'aggregate'
           ? `aggregate:${view.term}:${view.groups.map((group) => `${group.category.id}:${group.candidates.length}`).join(',')}`
           : `category:${view.category.id}:${view.term}:${view.candidates.length}`;

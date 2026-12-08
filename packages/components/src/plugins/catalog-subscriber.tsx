@@ -1,4 +1,8 @@
-import { builtinClientCatalog } from './builtins/catalog';
+import {
+  builtinClientCatalog,
+  isBuiltinClientPluginEnabled,
+  subscribeBuiltinClientPluginEnabled,
+} from './builtins/catalog';
 import { usePlatform } from '@lody/platform/react';
 import { useStore } from 'jotai';
 import { userAtom } from '../atoms';
@@ -401,12 +405,18 @@ export function PluginCatalogSubscriber() {
     const publish = async () => {
       if (!active) return;
       try {
+        for (const entry of entries) {
+          entry.enabled = isBuiltinClientPluginEnabled(runtime.workspaceId, entry.pluginId);
+        }
         await owner!.update([...entries, ...snapshots.values()].flat());
         if (active) owner!.finishCatalogPoll();
       } catch (error) {
         console.error('Built-in extension registration failed', error);
       }
     };
+    const unsubscribeBuiltins = subscribeBuiltinClientPluginEnabled(() => {
+      void publish();
+    });
     void publish();
     async function refresh() {
       await Promise.all(
@@ -432,6 +442,7 @@ export function PluginCatalogSubscriber() {
     void refresh();
     return () => {
       active = false;
+      unsubscribeBuiltins();
       clearTimeout(timer);
     };
   }, [owner, runtime, targets, reads]);
