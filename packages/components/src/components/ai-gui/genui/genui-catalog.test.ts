@@ -1,8 +1,10 @@
+import { compileSurface, type UiNode } from '@lody/genui';
 import { createElement } from 'react';
 import type { ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { GENUI_CATALOG, resolveIcon } from './genui-catalog';
+import { GenuiSurface } from './genui-surface';
 
 describe('resolveIcon', () => {
   it('resolves current kebab-case names directly', () => {
@@ -130,5 +132,117 @@ describe('Mock', () => {
       ...svg.matchAll(/<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)"[^>]*fill-opacity/g),
     ].map((m) => parseFloat(m[1]));
     expect(widths).toEqual([30, 19.5, 38.5]);
+  });
+
+  it('renders auto-sized multi-root Mock trees end-to-end through GenuiSurface', () => {
+    const code = `<Mock>
+  <Mock:Row>
+    <Mock:Box tone="mid" label="Desktop" sub="Electron shell" />
+    <Mock:Box tone="mid" label="CLI" sub="Local daemon" />
+  </Mock:Row>
+  <Mock:Box tone="band" label="Platform Contracts" />
+  <Mock:Row>
+    <Mock:Box tone="faint" label="SQLite" sub="Local WAL" hint="fts5" />
+    <Mock:Lines />
+  </Mock:Row>
+</Mock>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    const viewBox = /viewBox="0 0 (\d+) (\d+)"/.exec(html);
+    expect(viewBox?.[1]).toBe('480');
+    expect(Number(viewBox?.[2])).toBeGreaterThan(132);
+    for (const text of [
+      'Desktop',
+      'Electron shell',
+      'CLI',
+      'Platform Contracts',
+      'SQLite',
+      'Local WAL',
+      'fts5',
+    ]) {
+      expect(html).toContain(`>${text}<`);
+    }
+  });
+
+  it('normalizes all-fixed siblings proportionally and clamps overflowing fixed tracks', () => {
+    const proportionalCode = `<Mock w={200} h={40} pad={0}>
+  <Mock:Row pad={0} gap={0}>
+    <Mock:Cell w={33} />
+    <Mock:Cell w={33} />
+    <Mock:Cell w={34} />
+  </Mock:Row>
+</Mock>`;
+    const proportionalHtml = renderToStaticMarkup(
+      createElement(GenuiSurface, { code: proportionalCode })
+    );
+    const proportionalWidths = [
+      ...proportionalHtml.matchAll(
+        /<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)"[^>]*fill-opacity/g
+      ),
+    ].map((m) => parseFloat(m[1]));
+    expect(proportionalWidths).toEqual([66, 66, 68]);
+
+    const overflowCode = `<Mock w={100} h={40} pad={0}>
+  <Mock:Row pad={0} gap={0}>
+    <Mock:Cell w={150} />
+    <Mock:Cell w={150} />
+  </Mock:Row>
+</Mock>`;
+    const overflowHtml = renderToStaticMarkup(createElement(GenuiSurface, { code: overflowCode }));
+    const overflowWidths = [
+      ...overflowHtml.matchAll(/<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)"[^>]*fill-opacity/g),
+    ].map((m) => parseFloat(m[1]));
+    expect(overflowWidths).toEqual([50, 50]);
+  });
+});
+
+describe('GenuiSurface JSX ergonomics and skill contract', () => {
+  it('renders inline whitespace, boolean short-circuits, and mapped JSX elements', () => {
+    const code = `{@state const [n, setN] = useState(3)}
+{@state const [items, setItems] = useState(['api', 'web'])}
+<Card>
+  <Text>Reserved: {n} seats</Text>
+  {false && <Badge>hidden</Badge>}
+  {true && <Badge tone="success">shown</Badge>}
+  <Row>{items.map((id) => <Badge key={id}>{id}</Badge>)}</Row>
+</Card>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Reserved: 3 seats');
+    expect(html).toContain('>shown<');
+    expect(html).toContain('>api<');
+    expect(html).toContain('>web<');
+    expect(html).not.toContain('hidden');
+    expect(html).not.toContain('false');
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it('compiles and renders every ```genui example in the bundled genui skill without diagnostics', () => {
+    const skillDocs = import.meta.glob<string>(
+      '../../../../../../apps/cli/src/mcp/skills/genui/**/*.md',
+      { query: '?raw', import: 'default', eager: true }
+    );
+
+    function checkStaticTags(node: UiNode, file: string) {
+      if (node.kind !== 'element') return;
+      if (node.tag !== '#fragment') {
+        expect(GENUI_CATALOG[node.tag], `Unknown tag <${node.tag}> in ${file}`).toBeDefined();
+      }
+      for (const child of node.children) checkStaticTags(child, file);
+    }
+
+    const entries = Object.entries(skillDocs);
+    expect(entries.length).toBeGreaterThanOrEqual(5);
+    let blockCount = 0;
+    for (const [file, text] of entries) {
+      for (const match of text.matchAll(/```genui\n([\s\S]*?)\n```/g)) {
+        blockCount += 1;
+        const block = match[1];
+        const program = compileSurface(block);
+        expect(program.diagnostics, `Compile diagnostics in ${file}:\n${block}`).toEqual([]);
+        checkStaticTags(program.view, file);
+        const html = renderToStaticMarkup(createElement(GenuiSurface, { code: block }));
+        expect(html, `Render diagnostic alert in ${file}:\n${block}`).not.toContain('role="alert"');
+      }
+    }
+    expect(blockCount).toBeGreaterThan(0);
   });
 });

@@ -15,6 +15,7 @@ import {
   compileSurfacePartial,
   createSurface,
   evaluate,
+  isEvaluatedElement,
   isInterpretedFunction,
   SurfaceState,
   surfaceScope,
@@ -104,29 +105,98 @@ function evalUiValue(value: UiValue, ctx: RenderContext): unknown {
   }
 }
 
-function renderUiNode(node: UiNode, ctx: RenderContext, key: number): ReactNode {
-  if (node.kind === 'text') {
-    return node.parts
-      .map((part) => (typeof part === 'string' ? part : evalUiValue(part, ctx)))
-      .map((part) => (part === undefined || part === null ? '' : String(part)))
-      .join('');
+function wrapPropValue(value: unknown, ctx: RenderContext): unknown {
+  if (!isInterpretedFunction(value)) return value;
+  return (...args: unknown[]) => {
+    try {
+      return callValue(value, undefined, args);
+    } catch (error) {
+      ctx.report({
+        phase: 'eval',
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  };
+}
+
+function containsEvaluatedElement(value: unknown): boolean {
+  if (isEvaluatedElement(value)) return true;
+  if (Array.isArray(value)) return value.some(containsEvaluatedElement);
+  return false;
+}
+
+function stringifyTextPart(value: unknown): string {
+  if (value === undefined || value === null || typeof value === 'boolean') return '';
+  if (Array.isArray(value)) return value.map(stringifyTextPart).join('');
+  return String(value);
+}
+
+function dynamicChildKey(value: unknown, fallback: number): string | number {
+  if (isEvaluatedElement(value)) {
+    const k = value.props.key;
+    if (typeof k === 'string' || typeof k === 'number') return k;
   }
-  const renderer = GENUI_CATALOG[node.tag];
-  if (node.tag === '#fragment') {
-    return node.children.map((child, index) => (
-      <Fragment key={index}>{renderUiNode(child, ctx, index)}</Fragment>
-    ));
-  }
+  return fallback;
+}
+
+function renderCatalogTag(
+  tag: string,
+  rawProps: Record<string, unknown>,
+  children: ReactNode[],
+  ctx: RenderContext,
+  key: number | string
+): ReactNode {
+  if (tag === '#fragment') return children;
+  const renderer = GENUI_CATALOG[tag];
   if (!renderer) {
-    ctx.diagnostics.push({ phase: 'catalog', message: `unknown component '${node.tag}'` });
+    ctx.diagnostics.push({ phase: 'catalog', message: `unknown component '${tag}'` });
     return (
       <span key={key} {...stylex.props(styles.unknownTag)}>
-        {`<${node.tag}>`}
-        {node.children.map((child, index) => (
-          <Fragment key={index}>{renderUiNode(child, ctx, index)}</Fragment>
-        ))}
+        {`<${tag}>`}
+        {children}
       </span>
     );
+  }
+  const props: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawProps)) {
+    if (k === 'key') continue;
+    props[k] = wrapPropValue(v, ctx);
+  }
+  return renderer({ ...props, children });
+}
+
+function renderDynamicValue(value: unknown, ctx: RenderContext, key: number | string): ReactNode {
+  if (value === undefined || value === null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) {
+    return value.map((item, index) => {
+      const itemKey = dynamicChildKey(item, index);
+      return <Fragment key={itemKey}>{renderDynamicValue(item, ctx, itemKey)}</Fragment>;
+    });
+  }
+  if (isEvaluatedElement(value)) {
+    const children = value.children.map((child, index) => {
+      const childKey = dynamicChildKey(child, index);
+      return <Fragment key={childKey}>{renderDynamicValue(child, ctx, childKey)}</Fragment>;
+    });
+    return renderCatalogTag(value.tag, value.props, children, ctx, key);
+  }
+  return String(value);
+}
+
+function renderUiNode(node: UiNode, ctx: RenderContext, key: number | string): ReactNode {
+  if (node.kind === 'text') {
+    const evaluated = node.parts.map((part) =>
+      typeof part === 'string' ? part : evalUiValue(part, ctx)
+    );
+    if (!evaluated.some(containsEvaluatedElement)) {
+      return evaluated.map(stringifyTextPart).join('');
+    }
+    return evaluated.map((part, index) => {
+      const partKey = dynamicChildKey(part, index);
+      return <Fragment key={partKey}>{renderDynamicValue(part, ctx, partKey)}</Fragment>;
+    });
   }
   const props: Record<string, unknown> = {};
   for (const prop of node.props) {
@@ -135,24 +205,12 @@ function renderUiNode(node: UiNode, ctx: RenderContext, key: number): ReactNode 
       if (typeof value === 'object' && value !== null) Object.assign(props, value);
       continue;
     }
-    props[prop.name] = isInterpretedFunction(value)
-      ? (...args: unknown[]) => {
-          try {
-            return callValue(value, undefined, args);
-          } catch (error) {
-            ctx.report({
-              phase: 'eval',
-              message: error instanceof Error ? error.message : String(error),
-            });
-            return undefined;
-          }
-        }
-      : value;
+    props[prop.name] = value;
   }
   const children = node.children.map((child, index) => (
     <Fragment key={index}>{renderUiNode(child, ctx, index)}</Fragment>
   ));
-  return renderer({ ...props, children });
+  return renderCatalogTag(node.tag, props, children, ctx, key);
 }
 
 export interface GenuiSurfaceProps {
@@ -191,7 +249,11 @@ export function GenuiSurface({
     () => createSurface(key, program, { state: stateFor(key) }),
     [key, program]
   );
-  useSyncExternalStore(surface.state.subscribe.bind(surface.state), () => surface.state.version);
+  useSyncExternalStore(
+    surface.state.subscribe.bind(surface.state),
+    () => surface.state.version,
+    () => surface.state.version
+  );
   const eventDiagnostics = useRef<GenuiDiagnostic[]>([]);
   const [, reportEvent] = useReducer((n: number) => n + 1, 0);
   const lastKey = useRef(key);
