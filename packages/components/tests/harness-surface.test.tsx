@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { initI18n } from '../src/i18n';
+import { MotionConfig } from 'framer-motion';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,12 +14,14 @@ import type {
 } from '@lody/shared';
 
 import { __agentConfigs } from '../src/atoms/agents';
+import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
 import {
   ModelsPanel,
   PermissionsPanel,
   PluginsPanel,
   ProvidersPanel,
 } from '../src/components/harness/panels';
+import { Settings } from '../src/components/harness/settings';
 import { getHarness, harness, type HarnessState } from '../src/components/harness/store';
 import type { DeviceCapabilities } from '../src/components/harness/device-capabilities';
 
@@ -133,7 +136,24 @@ vi.mock('../src/components/harness/machines', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/components/harness/machines')>()),
   useActiveDevice: () => ({
     device: { id: 'machine-a', name: 'MyMac', kind: 'laptop', status: 'online' },
-    devices: [],
+    devices: [{ id: 'machine-a', name: 'MyMac', kind: 'laptop', status: 'online' }],
+  }),
+  useHarnessDevices: () => ({
+    devices: [
+      {
+        id: 'machine-a',
+        name: 'MyMac',
+        kind: 'laptop',
+        status: 'online',
+        os: 'macOS',
+        host: 'MyMac.local',
+        version: '0.76.0',
+      },
+    ],
+    machines: new Map(),
+    activeDevice: 'machine-a',
+    select: () => {},
+    isLoading: false,
   }),
 }));
 const mcp = vi.hoisted(() => ({ servers: [] as WorkspaceMcpServerMeta[] }));
@@ -196,7 +216,8 @@ describe('harness models page', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await initI18n('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
@@ -525,7 +546,8 @@ describe('harness permissions and plugins pages', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await initI18n('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
@@ -609,5 +631,89 @@ describe('harness permissions and plugins pages', () => {
       (container.querySelector('[aria-label="Attach GitHub by default"]') as HTMLElement).click();
     });
     expect(mcp.servers[0]?.enabledByDefault).toBe(true);
+  });
+
+  it('localizes the Settings navigation and Providers surface in Chinese without leaking Sorbet codenames', async () => {
+    await initI18n('zh_CN');
+    harness.applyAuthentication(
+      [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude subscription',
+          isCustom: false,
+        },
+      ],
+      'ready'
+    );
+    harness.applyRemote({
+      credentials: {},
+      customs: [],
+      models: [],
+      status: 'ready',
+    });
+
+    await act(async () => {
+      root.render(
+        <Settings stage="settings" page="providers" onPage={() => {}} onPair={() => {}} />
+      );
+    });
+
+    const text = container.textContent ?? '';
+    for (const tab of ['服务商', '模型', '插件', '权限', '设备', '支持']) {
+      expect(text).toContain(tab);
+    }
+    expect(text).toContain('订阅账号');
+    expect(text).toContain('自定义网关');
+    expect(text).toContain('凭据仅保存在所选设备的 Lody Agent 本地存储中');
+    expect(text).not.toContain('Sorbet');
+  });
+
+  it('renders the Lody Agent spotlight stage interactively without mutating persisted harness storage', async () => {
+    await initI18n('zh_CN');
+    window.localStorage.removeItem('lody-harness-v1');
+    let opened = true;
+    let configured = 0;
+
+    await act(async () => {
+      root.render(
+        <MotionConfig reducedMotion="always">
+          <LodyAgentSpotlightDialog
+            open={opened}
+            onOpenChange={(next) => {
+              opened = next;
+            }}
+            onConfigure={() => {
+              configured += 1;
+            }}
+          />
+        </MotionConfig>
+      );
+    });
+
+    const dialog = document.body.querySelector('[data-lody-dialog-content]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('认识 Lody Agent');
+    expect(dialog?.textContent).not.toContain('·');
+
+    const modelsTab = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === '模型'
+    );
+    await act(async () => {
+      modelsTab?.click();
+    });
+    expect(dialog?.textContent).toContain('主模型');
+    expect(window.localStorage.getItem('lody-harness-v1')).toBeNull();
+
+    const configureButton = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === '开始配置'
+    );
+    await act(async () => {
+      configureButton?.click();
+    });
+    expect(configured).toBe(1);
+    expect(opened).toBe(false);
   });
 });

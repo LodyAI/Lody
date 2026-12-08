@@ -291,6 +291,7 @@ const FEATURED_SHOWCASE_REGISTRY_IDS = new Set(
  * Claude) and `kimi-code` (a Kimi alias) are dropped as redundant.
  */
 const MORE_SHOWCASE_AGENTS: ShowcaseAgent[] = [
+  builtinShowcase('minimax', 'MiniMax Code'),
   presetShowcase(MIMO_CLAUDE_PRESET_ID, 'MiMo', 'mimo'),
   presetShowcase(MINIMAX_CLAUDE_PRESET_ID, 'MiniMax', 'minimax'),
   presetShowcase(GLM_CLAUDE_PRESET_ID, 'GLM', 'glm'),

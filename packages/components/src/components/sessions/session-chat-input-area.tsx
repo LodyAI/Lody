@@ -19,7 +19,15 @@ import {
 } from '../../lib/session-composer-drafts';
 import { pluginAttachmentFile } from '../../plugins/workspace-drafts';
 import type { DraftItem } from '@lody/plugin-sdk/client';
-import { slashContributions } from '../../plugins/composer-contributions';
+import {
+  getComposerInlineAttachmentsPolicy,
+  slashContributions,
+} from '../../plugins/composer-contributions';
+import {
+  isPureAttachmentMentionDraft,
+  type ComposerAttachmentAddSource,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { PluginComposerActions } from '../../plugins/shell-surfaces';
 import { eventRefs } from '../../plugins/session-events';
 import { messageSubmitted } from '../../plugins/session-events';
@@ -31,6 +39,7 @@ export { setSessionChatInputTextDraft };
 import { McpDefaultsRecovery } from '../chat/mcp-defaults-recovery';
 import { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
 export { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
+import { getKeptAttachmentMentionId } from './message-queue/queued-message-edit';
 import { useScheduledMessage } from '../schedules/use-scheduled-message';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import type { ConversationView } from '@/lib/conversation-view/types';
@@ -47,7 +56,12 @@ import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
-import { snapshotAgentRole, machineSupportsMessageQuotes } from '@lody/shared';
+import {
+  snapshotAgentRole,
+  machineSupportsInlineAttachments,
+  machineSupportsMessageQuotes,
+  stripInlineAttachmentSpansFromInputBlocks,
+} from '@lody/shared';
 import {
   conversationQuoteDraftKey,
   saveConversationQuoteDraft,
@@ -556,6 +570,7 @@ type PendingImage = {
   localId: string;
   previewUrl: string;
   file: File;
+  source?: ComposerAttachmentAddSource;
   status: 'draft' | 'uploading' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
@@ -886,7 +901,7 @@ export type SessionChatInputAreaHandle = {
     options?: { at?: number; replaceEnd?: number }
   ) => boolean;
   /** Stash the current draft and load a queued message's text for editing. */
-  beginQueueEdit: (text: string) => void;
+  beginQueueEdit: (text: string, mentions?: readonly PersistedMentionRange[]) => void;
   /** End the edit's hold on the draft; see `finishQueuedMessageEditDraft`. */
   finishQueueEdit: (mode: 'restore' | 'keep') => void;
   /** Role identity committed in the currently rendered composer. */
@@ -1526,7 +1541,7 @@ export const SessionChatInputArea = memo(
 
     /** Enqueue a batch of non-image (or oversize-image) files as attachments. */
     const enqueueFileAttachments = useCallback(
-      (files: File[]) => {
+      (files: File[], source?: ComposerAttachmentAddSource) => {
         if (isArchived || files.length === 0) {
           return;
         }
@@ -1557,6 +1572,7 @@ export const SessionChatInputArea = memo(
           nextEntries.push({
             localId: createLocalFileId(),
             file,
+            source,
             status: 'draft',
             progress: 0,
           });
@@ -1625,6 +1641,10 @@ export const SessionChatInputArea = memo(
             localId: createLocalImageId(),
             previewUrl: URL.createObjectURL(file),
             file,
+            source:
+              source === 'paste' || source === 'drop'
+                ? source
+                : 'picker',
             status: 'draft',
             progress: 0,
           };
@@ -1640,7 +1660,10 @@ export const SessionChatInputArea = memo(
               { count: oversizeImageFiles.length }
             )
           );
-          enqueueFileAttachments(oversizeImageFiles);
+          enqueueFileAttachments(
+            oversizeImageFiles,
+            source === 'paste' || source === 'drop' ? source : 'picker'
+          );
         }
 
         if (nextEntries.length === 0) {
@@ -1775,7 +1798,7 @@ export const SessionChatInputArea = memo(
             handleAddFiles(images, 'file_input');
           }
           if (attachments.length > 0) {
-            enqueueFileAttachments(attachments);
+            enqueueFileAttachments(attachments, 'picker');
           }
         }
         event.target.value = '';
@@ -1955,7 +1978,7 @@ export const SessionChatInputArea = memo(
           handleAddFiles(images, 'paste');
         }
         if (attachments.length > 0) {
-          enqueueFileAttachments(attachments);
+          enqueueFileAttachments(attachments, 'paste');
         }
       },
       [disableImageUpload, enqueueFileAttachments, handleAddFiles]
@@ -2066,7 +2089,7 @@ export const SessionChatInputArea = memo(
           handleAddFiles(images, 'drop');
         }
         if (attachments.length > 0) {
-          enqueueFileAttachments(attachments);
+          enqueueFileAttachments(attachments, 'drop');
         }
       },
       [disableImageUpload, enqueueFileAttachments, handleAddFiles, isArchived]
@@ -2137,6 +2160,7 @@ export const SessionChatInputArea = memo(
           mentionRangesRef.current = [];
           setPersistedMentionRanges(getSessionMentionRanges(id));
           setDraftMentionRevision((revision) => revision + 1);
+          mentionActionsRef.current?.resetMentionsForDraftSwap();
         }
         if (chips) {
           publishCommentReferences(
@@ -2155,7 +2179,7 @@ export const SessionChatInputArea = memo(
     );
 
     const beginQueueEdit = useCallback(
-      (text: string) => {
+      (text: string, mentions?: readonly PersistedMentionRange[]) => {
         const id = session.id;
         // One edit at a time: a second begin keeps the original stash.
         if (!sessionQueueEditStash.has(id))
@@ -2179,6 +2203,13 @@ export const SessionChatInputArea = memo(
         publishCommentReferences([]);
         publishVisualAnnotationReferences([]);
         setInputText(text);
+        if (mentions && mentions.length > 0) {
+          const seeded = [...mentions];
+          setSessionMentionRanges(id, seeded);
+          setPersistedMentionRanges(seeded);
+          setDraftMentionRevision((revision) => revision + 1);
+        }
+        mentionActionsRef.current?.resetMentionsForDraftSwap();
         const input = textareaRef.current;
         if (input) {
           input.focus();
@@ -2380,14 +2411,77 @@ export const SessionChatInputArea = memo(
           return;
         }
         const currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
+        const inlinePolicy = getComposerInlineAttachmentsPolicy(workspaceId);
+        const keptAttachmentBlocks = editing
+          ? (queueEditRef.current?.keptBlocks ?? []).filter(
+              (
+                block
+              ): block is Extract<
+                SessionInputBlock,
+                { type: 'image' | 'file' | 'local_attachment' }
+              > =>
+                block.type === 'image' || block.type === 'file' || block.type === 'local_attachment'
+            )
+          : [];
+        const sendAttachmentItems: ComposerAttachmentMentionItem[] | undefined = inlinePolicy
+          ? (() => {
+              const items: ComposerAttachmentMentionItem[] = [];
+              keptAttachmentBlocks.forEach((block) => {
+                const attachmentIndex = items.length;
+                const isImage =
+                  block.type === 'image' ||
+                  (block.type === 'local_attachment' && block.kind === 'image');
+                items.push({
+                  id: getKeptAttachmentMentionId(block),
+                  kind: isImage ? 'image' : 'file',
+                  name: block.fileName ?? `image-${attachmentIndex + 1}.png`,
+                  sizeLabel: formatFileSize(block.sizeBytes),
+                  ordinal: attachmentIndex + 1,
+                  attachmentIndex,
+                  source: 'restored',
+                });
+              });
+              for (const image of pendingImages) {
+                const attachmentIndex = items.length;
+                items.push({
+                  id: image.localId,
+                  kind: 'image',
+                  name: image.file.name || `image-${attachmentIndex + 1}.png`,
+                  sizeLabel: formatFileSize(image.file.size),
+                  previewUrl: image.previewUrl,
+                  ordinal: attachmentIndex + 1,
+                  attachmentIndex,
+                });
+              }
+              for (const file of pendingFiles) {
+                const attachmentIndex = items.length;
+                items.push({
+                  id: file.localId,
+                  kind: 'file',
+                  name: file.file.name || `file-${attachmentIndex + 1}`,
+                  sizeLabel: formatFileSize(file.file.size),
+                  ordinal: attachmentIndex + 1,
+                  attachmentIndex,
+                });
+              }
+              return items;
+            })()
+          : undefined;
+        const pureAttachmentDraft =
+          Boolean(inlinePolicy) &&
+          (sendAttachmentItems?.length ?? 0) > 0 &&
+          isPureAttachmentMentionDraft(currentValue, mentionRangesRef.current);
         // One pass: pasted placeholders, `$skill`, `@session:`, and the mentions
         // that need no rewrite all resolve against the same original text, and
         // the spans record where each landed.
-        const expandedPrompt = expandPromptMentionsRef.current({
-          text: currentValue,
-          mentions: mentionRangesRef.current,
-          pastedTextDrafts: currentPastedTextDrafts,
-        });
+        const expandedPrompt = pureAttachmentDraft
+          ? { text: '', spans: undefined }
+          : expandPromptMentionsRef.current({
+              text: currentValue,
+              mentions: mentionRangesRef.current,
+              pastedTextDrafts: currentPastedTextDrafts,
+              attachmentItems: sendAttachmentItems,
+            });
         let trimmedPrompt = expandedPrompt.text.trim();
         // The trim moves every character left; re-anchor before the offsets ship.
         let trimmedSpans = reanchorMessageTextSpansForTrim(
@@ -2499,7 +2593,7 @@ export const SessionChatInputArea = memo(
         try {
           const images = pendingImages;
           const files = pendingFiles;
-          const inputBlocks: SessionInputBlock[] = [
+          const rawInputBlocks: SessionInputBlock[] = [
             ...commentRefBlocks,
             ...visualAnnotationRefBlocks,
             ...images.flatMap((image) =>
@@ -2512,6 +2606,9 @@ export const SessionChatInputArea = memo(
             ),
             ...textBlocks,
           ];
+          const inputBlocks = !machineSupportsInlineAttachments(quoteMachineRef.current)
+            ? stripInlineAttachmentSpansFromInputBlocks(rawInputBlocks)
+            : rawInputBlocks;
           submittedDraft.images = sessionImageDraftsCache.get(session.id);
           submittedDraft.files = sessionFileDraftsCache.get(session.id);
           // Use the committed callback and Role after waiting: routing and run
@@ -2784,6 +2881,8 @@ export const SessionChatInputArea = memo(
           id: image.localId,
           name: image.file.name,
           previewUrl: image.previewUrl,
+          sizeLabel: formatFileSize(image.file.size),
+          source: image.source,
           status: image.status,
           progress: image.progress,
           error: image.error,
@@ -2796,12 +2895,58 @@ export const SessionChatInputArea = memo(
           id: file.localId,
           name: file.file.name,
           sizeLabel: formatFileSize(file.file.size),
+          source: file.source,
           status: file.status,
           progress: file.progress,
           error: file.error,
         })),
       [pendingFiles]
     );
+    const queueEditExtraAttachmentItems = useMemo<
+      ComposerAttachmentMentionItem[] | undefined
+    >(() => {
+      if (!queueEdit) return undefined;
+      const items: ComposerAttachmentMentionItem[] = [];
+      for (const block of queueEdit.keptBlocks) {
+        if (block.type !== 'image' && block.type !== 'file' && block.type !== 'local_attachment') {
+          continue;
+        }
+        const attachmentIndex = items.length;
+        const isImage =
+          block.type === 'image' ||
+          (block.type === 'local_attachment' && block.kind === 'image');
+        items.push({
+          id: getKeptAttachmentMentionId(block),
+          kind: isImage ? 'image' : 'file',
+          name: block.fileName ?? `image-${attachmentIndex + 1}.png`,
+          sizeLabel: formatFileSize(block.sizeBytes),
+          ordinal: attachmentIndex + 1,
+          attachmentIndex,
+          source: 'restored',
+        });
+      }
+      return items.length > 0 ? items : undefined;
+    }, [queueEdit]);
+    const queueEditWithInlineCleanup = useMemo<SessionComposerQueueEdit | null>(() => {
+      if (!queueEdit) return null;
+      return {
+        ...queueEdit,
+        onRemoveKeptBlock: (index: number) => {
+          const removed = queueEdit.keptBlocks[index];
+          if (
+            removed &&
+            (removed.type === 'image' ||
+              removed.type === 'file' ||
+              removed.type === 'local_attachment')
+          ) {
+            mentionActionsRef.current?.removeAttachmentMentions(
+              getKeptAttachmentMentionId(removed)
+            );
+          }
+          queueEdit.onRemoveKeptBlock(index);
+        },
+      };
+    }, [queueEdit]);
     /* Mobile consolidates every run knob (model / reasoning / permission
        mode / agent / Plan / Fast) into ONE compact button that opens the
        run-config sheet — the footer just holds that button next to the +
@@ -3256,6 +3401,7 @@ export const SessionChatInputArea = memo(
         }
         onImageRetry={submissionPending || isArchived ? undefined : handleRetryImage}
         fileItems={submissionPending ? [] : fileItems}
+        extraAttachmentMentionItems={submissionPending ? undefined : queueEditExtraAttachmentItems}
         mcp={mcp}
         onScheduleSend={
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
@@ -3280,8 +3426,12 @@ export const SessionChatInputArea = memo(
         maxRows={11}
         focusOnContainerClick
         headerStrip={
-          queueEdit ? (
-            <QueueEditBanner sessionId={session.id} edit={queueEdit} onCancel={cancelQueueEdit} />
+          queueEditWithInlineCleanup ? (
+            <QueueEditBanner
+              sessionId={session.id}
+              edit={queueEditWithInlineCleanup}
+              onCancel={cancelQueueEdit}
+            />
           ) : pendingAgentSwitch ? (
             <AgentSwitchBanner switchInfo={pendingAgentSwitch} />
           ) : undefined

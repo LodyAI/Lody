@@ -13,8 +13,10 @@
  * yet: the panel is drawn, but its action is inert rather than fake.
  */
 import { useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { ArrowRight, Terminal } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
@@ -34,6 +36,7 @@ import {
   Button,
   DeviceGlyph,
   DrawnCheck,
+  NoticeBanner,
   Spinner,
   StatusDot,
   soft,
@@ -84,7 +87,7 @@ function useLocalMachine(): MachineViewMeta | null {
  * `e2eeWorkspaces.runtime` carrying all four pairing methods. Anything less
  * leaves the card unavailable rather than faking a command.
  */
-function useE2eePairingPort(): {
+function useE2eePairingPort(t: TFunction): {
   runtime: RemotePairingRuntime | null;
   workspaceId: string | null;
   reason: string | null;
@@ -101,7 +104,43 @@ function useE2eePairingPort(): {
   return {
     runtime: ready ? (runtime as RemotePairingRuntime) : null,
     workspaceId: ready ? workspaceId : null,
-    reason: ready ? null : !workspaceId ? 'Not in a workspace' : 'E2EE workspaces only',
+    reason: ready
+      ? null
+      : !workspaceId
+        ? t('harness.pair.notInWorkspace', 'Not in a workspace')
+        : t('harness.pair.e2eeOnly', 'E2EE workspaces only'),
+  };
+}
+
+function localizePairMethod(
+  id: PairMethod,
+  t: TFunction
+): { title: string; body: string; tag?: string } {
+  if (id === 'local') {
+    return {
+      title: t('harness.pair.localTitle', 'This computer'),
+      body: t(
+        'harness.pair.localBody',
+        "Run agents next to your editor. Uses the desktop app that's already open."
+      ),
+      tag: t('harness.pair.detected', 'Detected'),
+    };
+  }
+  if (id === 'remote') {
+    return {
+      title: t('harness.pair.remoteTitle', 'Remote machine'),
+      body: t(
+        'harness.pair.remoteBody',
+        'A workstation, homelab box or VM. Pair it with one terminal command.'
+      ),
+    };
+  }
+  return {
+    title: t('harness.pair.cloudTitle', 'Cloud sandbox'),
+    body: t(
+      'harness.pair.cloudBody',
+      'An isolated VM we host for you. Ready in about 20 seconds.'
+    ),
   };
 }
 
@@ -115,11 +154,13 @@ export function PairPanel({
   onMethod?: (method: PairMethod | null) => void;
   onPhase?: (phase: Phase) => void;
 }) {
+  const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
   const [method, setMethod] = useState<PairMethod | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [pairedId, setPairedId] = useState<MachineId | null>(null);
   const localMachine = useLocalMachine();
-  const e2ee = useE2eePairingPort();
+  const e2ee = useE2eePairingPort(t);
   const localStatus = useMachineOnlineStatus(localMachine?.id);
 
   useEffect(() => onMethod?.(method), [method, onMethod]);
@@ -137,33 +178,38 @@ export function PairPanel({
   const localAvailable = !!localMachine;
   const availability = (option: PairMethod): string | null =>
     option === 'local' && !localAvailable
-      ? 'Desktop app only'
+      ? t('harness.pair.desktopOnly', 'Desktop app only')
       : option === 'remote' && !e2ee.runtime
-        ? (e2ee.reason ?? 'Unavailable')
+        ? (e2ee.reason ?? t('harness.pair.unavailable', 'Unavailable'))
         : option === 'cloud'
-          ? 'Not yet available'
+          ? t('harness.pair.notYetAvailable', 'Not yet available')
           : null;
 
   const pairedDevice =
     method === 'local' && localMachine
       ? {
           kind: machineKind(localMachine),
-          name: localMachine.name || 'This computer',
-          detail: 'this machine',
+          name: localMachine.name || t('harness.pair.localTitle', 'This computer'),
+          detail: t('harness.device.thisMachine', 'this machine'),
         }
       : {
           kind: 'server' as DeviceKind,
-          name: pairedId ?? 'Machine',
-          detail: 'end-to-end encrypted',
+          name: pairedId ?? t('harness.pair.machineFallback', 'Machine'),
+          detail: t('harness.pair.e2eeDetail', 'end-to-end encrypted'),
         };
 
   return (
     <div {...stylex.props(s.pair)}>
-      <div {...stylex.props(s.methods)} role="radiogroup" aria-label="Where should the agent run?">
+      <div
+        {...stylex.props(s.methods)}
+        role="radiogroup"
+        aria-label={t('harness.pair.whereAria', 'Where should the agent run?')}
+      >
         {PAIR_METHODS.filter((option) => !option.hidden).map((option, index) => {
           const active = method === option.id;
           const unavailable = availability(option.id);
           const disabled = (phase !== 'idle' && !active) || !!unavailable;
+          const copy = localizePairMethod(option.id, t);
           return (
             <motion.button
               key={option.id}
@@ -174,25 +220,25 @@ export function PairPanel({
               {...stylex.props(s.method, active && s.methodActive, disabled && s.methodDisabled)}
               disabled={disabled}
               onClick={() => phase === 'idle' && !unavailable && setMethod(option.id)}
-              initial={{ opacity: 0, y: 8 }}
+              initial={reducedMotion ? false : { opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
-              transition={{ ...soft, delay: 0.12 + index * 0.05 }}
+              transition={{ ...soft, delay: 0.08 + index * 0.04 }}
             >
               <span {...stylex.props(s.methodGlyph)}>
                 <DeviceGlyph kind={option.kind} size={26} />
               </span>
               <span {...stylex.props(s.methodTitle)}>
-                {option.title}
+                {copy.title}
                 {unavailable ? (
                   <span {...stylex.props(parts.tag)}>{unavailable}</span>
-                ) : option.tag ? (
+                ) : copy.tag ? (
                   <span {...stylex.props(parts.tag, parts.tagOk)}>
                     <StatusDot status="live" />
-                    {option.tag}
+                    {copy.tag}
                   </span>
                 ) : null}
               </span>
-              <span {...stylex.props(s.methodBody)}>{option.body}</span>
+              <span {...stylex.props(s.methodBody)}>{copy.body}</span>
               <span
                 {...stylex.props(s.methodRadio, active && s.methodRadioActive)}
                 aria-hidden="true"
@@ -202,15 +248,15 @@ export function PairPanel({
         })}
       </div>
 
-      <AnimatePresence mode="wait" initial={false}>
+      <AnimatePresence initial={false}>
         {method ? (
           <motion.div
             key={method}
             {...stylex.props(s.detail)}
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={soft}
+            initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reducedMotion ? undefined : { opacity: 0, y: 4 }}
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
           >
             <div {...stylex.props(s.inner)}>
               {phase === 'done' ? (
@@ -248,6 +294,7 @@ export function PairPanel({
 }
 
 function Paired({ kind, name, detail }: { kind: DeviceKind; name: string; detail: string }) {
+  const { t } = useTranslation();
   return (
     <motion.div
       {...stylex.props(s.paired)}
@@ -262,8 +309,12 @@ function Paired({ kind, name, detail }: { kind: DeviceKind; name: string; detail
         </span>
       </span>
       <span>
-        <strong {...stylex.props(s.pairedTitle)}>{name} is connected</strong>
-        <small {...stylex.props(s.pairedMeta)}>{detail} · setting up the harness…</small>
+        <strong {...stylex.props(s.pairedTitle)}>
+          {t('harness.pair.connectedTitle', '{{name}} is connected', { name })}
+        </strong>
+        <small {...stylex.props(s.pairedMeta)}>
+          {t('harness.pair.connectedMeta', '{{detail}} · setting up the harness…', { detail })}
+        </small>
       </span>
     </motion.div>
   );
@@ -282,6 +333,7 @@ function LocalPair({
   onStart: () => void;
   onDone: (machineId: MachineId) => void;
 }) {
+  const { t } = useTranslation();
   // The machine is already paired in reality — the card just selects it, so
   // the "working" beat is only long enough to let the check draw in.
   useEffect(() => {
@@ -294,7 +346,11 @@ function LocalPair({
   if (!machine) {
     return (
       <p {...stylex.props(s.lede)}>
-        This device can only run agents inside the {BRAND} desktop app.
+        {t(
+          'harness.pair.localDesktopOnlyHint',
+          'This device can only run agents inside the {{brand}} desktop app.',
+          { brand: BRAND }
+        )}
       </p>
     );
   }
@@ -303,18 +359,21 @@ function LocalPair({
   return (
     <div {...stylex.props(s.split)}>
       <div {...stylex.props(s.facts)}>
-        <Fact label="Device" value={device.name} />
-        <Fact label="System" value={device.os || '—'} />
-        <Fact label="Runtime" value={device.version ? `${BRAND} ${device.version}` : BRAND} />
+        <Fact label={t('harness.devices.deviceLabel', 'Device')} value={device.name} />
+        <Fact label={t('harness.devices.system', 'System')} value={device.os || '—'} />
+        <Fact
+          label={t('harness.devices.runtime', 'Runtime')}
+          value={device.version ? `${BRAND} ${device.version}` : BRAND}
+        />
       </div>
       <Button variant="primary" size="lg" onClick={onStart} disabled={phase === 'working'}>
         {phase === 'working' ? (
           <>
-            <Spinner /> Pairing
+            <Spinner /> {t('harness.pair.pairing', 'Pairing')}
           </>
         ) : (
           <>
-            Use this computer <ArrowRight size={14} />
+            {t('harness.pair.useThisComputer', 'Use this computer')} <ArrowRight size={14} />
           </>
         )}
       </Button>
@@ -341,6 +400,7 @@ function RemotePair({
   onStart: () => void;
   onDone: (machineId: MachineId) => void;
 }) {
+  const { t } = useTranslation();
   const [offer, setOffer] = useState<{
     pairingSessionId: string;
     command: string;
@@ -479,8 +539,6 @@ function RemotePair({
 
   const expiresAt = status?.expiresAt ?? null;
   const leftSeconds = expiresAt ? Math.max(0, Math.ceil((expiresAt - now) / 1000)) : null;
-  // The ring scales to the offer's own lifetime (expiry minus when it was
-  // issued), so it does not stretch as `now` ticks.
   const ttlTotal =
     offer && expiresAt ? Math.max(1, Math.ceil((expiresAt - offer.offeredAt) / 1000)) : 600;
   const mm = leftSeconds === null ? '--' : String(Math.floor(leftSeconds / 60)).padStart(2, '0');
@@ -488,14 +546,19 @@ function RemotePair({
 
   const claimed = !!status && ['claimed', 'admitting', 'admitted', 'ready'].includes(status.status);
   const machineLabel =
-    status?.material?.machineId ?? (status?.summary ? 'The claimed machine' : null);
+    status?.material?.machineId ??
+    (status?.summary ? t('harness.pair.claimedMachine', 'The claimed machine') : null);
   const locationText =
     [status?.location?.city, status?.location?.country].filter(Boolean).join(', ') || null;
 
   if (beginError) {
     return (
       <div {...stylex.props(s.remote)}>
-        <p {...stylex.props(s.lede)}>Could not create a pairing offer: {beginError.message}</p>
+        <NoticeBanner tone="danger" role="alert">
+          {t('harness.pair.offerFailed', 'Could not create a pairing offer: {{message}}', {
+            message: beginError.message,
+          })}
+        </NoticeBanner>
       </div>
     );
   }
@@ -503,9 +566,8 @@ function RemotePair({
   return (
     <div {...stylex.props(s.remote)}>
       <div {...stylex.props(s.remoteHead)}>
-        {/* The SSH sub-tab had no RPC behind it; one command is the only flow. */}
-        <span {...stylex.props(s.lede)}>One command</span>
-        <span {...stylex.props(s.ttl)} title="The offer expires">
+        <span {...stylex.props(s.lede)}>{t('harness.pair.oneCommand', 'One command')}</span>
+        <span {...stylex.props(s.ttl)} title={t('harness.pair.offerExpires', 'The offer expires')}>
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
             <circle
               cx="8"
@@ -533,17 +595,21 @@ function RemotePair({
       </div>
 
       <p {...stylex.props(s.lede)}>
-        Run this on the machine you want to add. It installs the runtime and claims this offer.
+        {t(
+          'harness.pair.commandHint',
+          'Run this on the machine you want to add. It installs the runtime and claims this offer.'
+        )}
       </p>
       <div {...stylex.props(s.cmd)}>
         <Terminal size={14} {...stylex.props(s.cmdIcon)} />
         <code {...stylex.props(s.cmdCode)}>
-          {offer?.command ?? 'Preparing the pairing command…'}
+          {offer?.command ??
+            t('harness.pair.preparingCommand', 'Preparing the pairing command…')}
         </code>
         <button
           type="button"
           {...stylex.props(parts.iconBtn, s.cmdAction)}
-          aria-label="Copy command"
+          aria-label={t('harness.pair.copyCommand', 'Copy command')}
           disabled={!offer}
           onClick={() => offer && copy(offer.command)}
         >
@@ -567,25 +633,36 @@ function RemotePair({
             transition={{ duration: 0.18 }}
           >
             {status?.status === 'expired' ? (
-              'This offer expired — close and reopen to get a new command.'
+              t(
+                'harness.pair.statusExpired',
+                'This offer expired — close and reopen to get a new command.'
+              )
             ) : status?.status === 'conflict' ? (
-              'Another admission is in progress — finish it first.'
+              t(
+                'harness.pair.statusConflict',
+                'Another admission is in progress — finish it first.'
+              )
             ) : status?.status === 'cancelled' ? (
-              'Offer cancelled.'
+              t('harness.pair.statusCancelled', 'Offer cancelled.')
             ) : status?.status === 'claimed' && status.macVerified !== true ? (
-              'Could not verify the pairing command — close and reopen to generate a new command.'
+              t(
+                'harness.pair.statusMacFailed',
+                'Could not verify the pairing command — close and reopen to generate a new command.'
+              )
             ) : claimed ? (
               <>
-                <b {...stylex.props(s.listenStrong)}>{machineLabel ?? 'Machine'}</b>
+                <b {...stylex.props(s.listenStrong)}>
+                  {machineLabel ?? t('harness.pair.machineFallback', 'Machine')}
+                </b>{' '}
                 {status?.status === 'ready'
-                  ? ' is admitted'
+                  ? t('harness.pair.statusReady', 'is admitted')
                   : status?.status === 'admitted'
-                    ? ' admitted · finishing…'
-                    : ' claimed this offer · admitting…'}
+                    ? t('harness.pair.statusAdmitted', 'admitted · finishing…')
+                    : t('harness.pair.statusClaimed', 'claimed this offer · admitting…')}
                 {locationText ? ` · ${locationText}` : ''}
               </>
             ) : (
-              'Listening for a machine to claim this offer'
+              t('harness.pair.statusListening', 'Listening for a machine to claim this offer')
             )}
           </motion.span>
         </AnimatePresence>
@@ -600,10 +677,14 @@ function RemotePair({
  * a boot sequence.
  */
 function CloudPair() {
+  const { t } = useTranslation();
   return (
     <div {...stylex.props(s.cloud)}>
       <p {...stylex.props(s.lede)}>
-        Cloud sandboxes are not available yet — this build cannot create one.
+        {t(
+          'harness.pair.cloudUnavailableHint',
+          'Cloud sandboxes are not available yet — this build cannot create one.'
+        )}
       </p>
     </div>
   );

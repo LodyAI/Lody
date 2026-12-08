@@ -805,7 +805,7 @@ describe('remote encrypted machine approval', () => {
         )
       );
       const remoteCard = Array.from(container.querySelectorAll('button[role="radio"]')).find(
-        (node) => node.textContent?.includes('Remote machine')
+        (node) => node.textContent?.includes('harness.pair.remoteTitle')
       ) as HTMLButtonElement | undefined;
       expect(remoteCard).toBeDefined();
       await act(async () => {
@@ -823,7 +823,7 @@ describe('remote encrypted machine approval', () => {
       const unverifiedFalse = await renderPair(false);
       expect(unverifiedFalse.inspectCount).toBe(1);
       expect(unverifiedFalse.approveCalls).toEqual([]);
-      expect(container.textContent).toContain('Could not verify the pairing command');
+      expect(container.textContent).toContain('harness.pair.statusMacFailed');
 
       await act(async () => root.render(<></>));
       const unverifiedOmitted = await renderPair(undefined);

@@ -86,6 +86,62 @@ describe('daemon Sorbet credentials', () => {
     expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
   });
 
+  it('lists credentials and catalog together in a single Sorbet control session', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => config as never) };
+    const owner = control({
+      credentials: {
+        list: vi.fn(async () => [{ providerId: 'anthropic', type: 'oauth' }]),
+        logout: vi.fn(async () => {}),
+      },
+      authentication: {
+        methods: vi.fn(async () => [
+          {
+            providerId: 'anthropic',
+            providerName: 'Anthropic',
+            type: 'oauth',
+            name: 'Claude subscription',
+          },
+          {
+            providerId: 'gateway',
+            providerName: 'Acme Gateway',
+            type: 'api_key',
+            name: 'Gateway key',
+          },
+        ]),
+      },
+      providers: { listCustom: vi.fn(async () => [{ id: 'gateway' }]) },
+    });
+    openSorbetControl.mockResolvedValueOnce(owner);
+
+    const result = await createSorbetCredentialsHandler(document, machine).listWithCatalog(id);
+
+    expect(document.getAgentConfigForMachineLaunch).toHaveBeenCalledWith(id, machine);
+    expect(openSorbetControl).toHaveBeenCalledOnce();
+    expect(owner.close).toHaveBeenCalledOnce();
+    expect(result).toEqual({
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+      authenticationMethods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude subscription',
+          isCustom: false,
+        },
+        {
+          id: 'sorbet:gateway:api_key',
+          providerId: 'gateway',
+          providerName: 'Acme Gateway',
+          type: 'api_key',
+          name: 'Gateway key',
+          isCustom: true,
+        },
+      ],
+    });
+  });
+
   it('uses only the selected local builtin identity and calls Sorbet control directly', async () => {
     const config = {
       id,
@@ -345,6 +401,7 @@ describe('daemon Sorbet credentials', () => {
     const document = { getAgentConfigForMachineLaunch: async () => config as never };
     const handler = createSorbetCredentialsHandler(document, machine);
     await expect(handler.list(id)).rejects.toThrow('configuration unavailable');
+    await expect(handler.listWithCatalog(id)).rejects.toThrow('configuration unavailable');
     await expect(handler.logout(id, 'x')).rejects.toThrow('configuration unavailable');
     await expect(handler.listProviders(id)).rejects.toThrow('configuration unavailable');
     await expect(

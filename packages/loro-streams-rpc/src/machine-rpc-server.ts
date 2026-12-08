@@ -23,6 +23,7 @@ import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
 import {
   SorbetRemoteControlOperationSchema,
+  SorbetRemoteResultEnvelopeSchema,
   type SessionWithdrawInputResponse,
   type SorbetRemoteControlOperation,
 } from '@lody/shared/local-machine-rpc';
@@ -1368,7 +1369,8 @@ export class LoroStreamsMachineRpcServer {
           const resultEnvelope = await encryptRpcSecret(
             params.responseKey,
             JSON.stringify({ result }),
-            context
+            context,
+            SorbetRemoteResultEnvelopeSchema
           );
           await appendResultResponse(request.replyTo, request.id, request.method, {
             type: 'machine/sorbet-control_response',

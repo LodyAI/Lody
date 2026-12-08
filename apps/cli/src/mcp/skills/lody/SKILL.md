@@ -45,7 +45,7 @@ Whenever a user asks how to configure, open, or set up something in Lody, make t
 
 | Destination | Canonical `lody://` URI | Notes & allowed parameters |
 | --- | --- | --- |
-| Create Agent Config (pre-selected) | `lody://settings/agents?create=<target>[&machine=<id>]` | `<target>`: `codex`, `claude`, `kimi`, `deepseek`, `pi`, `devin`, `grok`, `antigravity`, `bub`, `dimcode`, `glm-over-claude-code`, `mimo-over-claude-code`, `minimax-over-claude-code`, `custom`, or `registry:<id>` (e.g. `registry:opencode`) |
+| Create Agent Config (pre-selected) | `lody://settings/agents?create=<target>[&machine=<id>]` | `<target>`: `codex`, `claude`, `kimi`, `deepseek`, `pi`, `devin`, `grok`, `antigravity`, `bub`, `dimcode`, `minimax`, `glm-over-claude-code`, `mimo-over-claude-code`, `minimax-over-claude-code`, `custom`, or `registry:<id>` (e.g. `registry:opencode`) |
 | Edit / refresh existing Agent Config | `lody://settings/agents?config=<configId>[&machine=<id>]` | Opens that config's edit & capability-refresh dialog |
 | Agent Roles | `lody://settings/agent-roles[?create=1 \| ?role=<id>][&machine=<id>]` | Opens Role list, new-Role dialog, or an editable Role |
 | MCP Servers | `lody://settings/mcp[?create=1 \| ?server=<id>]` | Opens MCP list, add dialog, or a specific server's editor/auth |

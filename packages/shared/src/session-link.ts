@@ -172,6 +172,7 @@ export const AGENT_CREATE_BUILTIN_TARGETS = [
   'antigravity',
   'bub',
   'dimcode',
+  'minimax',
 ] as const;
 
 export const AGENT_CREATE_PRESET_TARGETS = [

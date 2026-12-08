@@ -981,7 +981,7 @@ describe('AcpAuthenticationManager', () => {
           mode: 'url',
           requestId,
           elicitationId: 'oauth-url',
-          message: 'Open the provider login page',
+          message: 'Open the provider login page. Verification code: ABCD-1234',
           url: 'https://provider.example.test/oauth',
         });
         elicitationReply.resolve(reply);
@@ -1026,6 +1026,7 @@ describe('AcpAuthenticationManager', () => {
       expect.objectContaining({
         status: 'authorization',
         authorizationUrl: 'https://provider.example.test/oauth',
+        userCode: 'ABCD-1234',
         requiresAuthorizationConsent: true,
       })
     );

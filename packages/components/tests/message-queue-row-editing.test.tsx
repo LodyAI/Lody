@@ -824,7 +824,13 @@ describe('composer edit of a queued message', () => {
     let accepted = false;
     await act(async () => {
       accepted = await current!.save({
-        composerBlocks: [{ type: 'text', text: ORIGINAL_TASK }],
+        composerBlocks: [
+          {
+            type: 'text',
+            text: ORIGINAL_TASK,
+            spans: [{ start: 0, end: 8, kind: 'file', label: '@Refactor', target: 'Refactor' }],
+          },
+        ],
         attachments: [],
         runConfig: queuedRunConfigOf(item),
         buildConfig: () => {

@@ -104,6 +104,7 @@ export const remoteAutomationWaitSchema = z
     ]),
     nextCheckAt: z.number(),
     expiresAt: z.number().optional(),
+    lastError: z.string().max(2000).optional(),
     continuation: z
       .object({ state: z.string(), reason: z.string().optional() })
       .strict()

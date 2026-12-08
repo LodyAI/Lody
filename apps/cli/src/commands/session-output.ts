@@ -1,12 +1,12 @@
 import type { MessageContent, SessionHistoryInput, SessionId } from '@lody/shared';
 import { readChatFailureNotice } from '@lody/shared';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionHistoryReadPort } from '@/session/session-backend';
 
 export type StructuredSessionOutputMode = 'json' | 'jsonl';
 
 type SessionDocForOutput = Pick<SessionDocument, 'sessionId'>;
-type SessionOutputBackend = Pick<SessionBackend, 'readTurnOutput' | 'subscribeHistory'>;
+type SessionOutputBackend = Pick<SessionHistoryReadPort, 'readTurnOutput' | 'subscribeHistory'>;
 
 export type SessionTurnOutputEvent =
   | {

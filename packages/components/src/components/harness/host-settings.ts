@@ -9,15 +9,21 @@ import { useCallback } from 'react';
 import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
 import { sorbet } from './sorbet';
-import { useHarness } from './store';
+import { useHarness, type HostSettingsStatus } from './store';
 
 export interface HostSettings {
   /** The machine's last answer; `null` until it reports (or read failed). */
   settings: SorbetHostSettings | null;
   /** Whether the machine speaks `sorbet/host-settings-*`; gates the controls. */
   supported: boolean;
+  /** Lifecycle of the `sorbet/host-settings-get` read so loading never flashes as unsupported. */
+  status: HostSettingsStatus;
+  /** Whether the machine advertises `harnessFeedback` (Host settings v2+). */
+  feedbackSupported: boolean;
   /** Merge a patch on the machine and re-read. */
   update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
+  /** Re-read Host settings after a transient network failure. */
+  retry: () => void;
 }
 
 export function useHostSettings(): HostSettings {
@@ -25,9 +31,15 @@ export function useHostSettings(): HostSettings {
   const update = useCallback(async (patch: SorbetHostSettingsUpdate) => {
     await sorbet.updateHostSettings(patch);
   }, []);
+  const retry = useCallback(() => {
+    sorbet.refreshHostSettings();
+  }, []);
   return {
     settings: state.hostSettings,
     supported: state.hostSettingsSupported,
+    status: state.hostSettingsStatus,
+    feedbackSupported: state.harnessFeedbackSupported,
     update,
+    retry,
   };
 }

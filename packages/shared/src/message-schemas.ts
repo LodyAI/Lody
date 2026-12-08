@@ -3994,6 +3994,8 @@ export const ToolCallMessageSchema = z.object({
   toolName: SharedOptionalStringSchema,
   schedulingTimeZone: SharedOptionalStringSchema,
   recordedAtMs: z.number().optional(),
+  startedAtMs: z.number().optional(),
+  endedAtMs: z.number().optional(),
   permissionRequest: PermissionRequestInfoSchema.optional(),
 });
 

@@ -104,6 +104,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   budget for the form.
 - A protocol agent's `initialize` methods are the sign-in entry point; record them on the
   Provider's capability row and let the reader pick one.
+- INVARIANT: every `@sorbetai/control` consumer evaluates `sorbet-oauth-flows.ts` first; see its
+  header comment ([decision](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)).
 - Machine RPC may name only a persisted Provider `configId`; the daemon freezes
   machine/CLI/agent/launch/env/runtime fields before spawning, capability refresh included, and
   later replies can never replace that launch target.

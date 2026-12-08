@@ -1,4 +1,5 @@
 import type { LucideIcon } from 'lucide-react';
+import { LodyAgentIcon } from '../icons/lody-agent-icon';
 import type { PlatformCapability } from '@lody/platform';
 import { useAtomValue } from 'jotai';
 import {
@@ -24,7 +25,6 @@ import {
   FileText,
   SlidersHorizontal,
   Share2,
-  Sparkles,
   UserRound,
   UserRoundCog,
   Users,
@@ -234,7 +234,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     section: 'agent',
     labelKey: 'settings.tabs.lodyAgent',
     descriptionKey: 'settings.categories.lodyAgent.description',
-    icon: Sparkles,
+    icon: LodyAgentIcon as LucideIcon,
     lodyAgent: true,
     path: '/$workspaceName/settings/lody-agent',
   },

@@ -1,5 +1,6 @@
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useCallback, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import type { AgentConfigMeta, AgentSessionDefaults, MachineId } from '@lody/shared';
 
 import { cmdUpdateAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
@@ -146,6 +147,7 @@ export interface SessionDefaults {
 }
 
 export function useSessionDefaults(scope: Scope): SessionDefaults {
+  const { t } = useTranslation();
   const state = useHarness();
   const { device } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
@@ -239,14 +241,20 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
         if (failed.length)
           setError(
             failed.length === targets.length
-              ? 'Could not save this setting.'
-              : `Saved, except on ${failed.length} device${failed.length > 1 ? 's' : ''}.`
+              ? t('harness.defaults.saveFailed', 'Could not save this setting.')
+              : failed.length > 1
+                ? t('harness.defaults.savePartialMany', 'Saved, except on {{count}} devices.', {
+                    count: failed.length,
+                  })
+                : t('harness.defaults.savePartialOne', 'Saved, except on {{count}} device.', {
+                    count: failed.length,
+                  })
           );
       } finally {
         setSaving((count) => count - 1);
       }
     },
-    [currentDeviceModel, device?.id, ids, refreshCapabilities, updateConfig]
+    [currentDeviceModel, device?.id, ids, refreshCapabilities, t, updateConfig]
   );
 
   const set = useCallback(

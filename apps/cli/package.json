@@ -94,6 +94,7 @@
     "acp-extension-devin": "workspace:*",
     "acp-extension-dsh": "workspace:*",
     "acp-extension-grok": "workspace:*",
+    "acp-extension-minimax-code": "workspace:*",
     "better-auth": "catalog:",
     "chalk": "^5.6.2",
     "cli-table3": "^0.6.5",
@@ -143,6 +144,7 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@earendil-works/pi-ai": "1.6.0",
     "@effect/platform-node-shared": "catalog:",
     "@lody/plugin-sdk": "workspace:^",
     "@loro-dev/roost-node": "0.4.0",

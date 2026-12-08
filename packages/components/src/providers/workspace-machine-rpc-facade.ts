@@ -40,6 +40,7 @@ import {
   SorbetProvidersResultSchema,
   SorbetRemoteControlOperationSchema,
   SorbetRemoteControlResultSchema,
+  SorbetRemoteResultEnvelopeSchema,
 } from '@lody/shared/local-machine-rpc';
 import {
   createRpcSecretRecipient,
@@ -2683,7 +2684,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       )
         throw new Error('Sorbet remote operation returned an invalid response.');
       const decoded = JSON.parse(
-        await responseRecipient.decrypt(executed.resultEnvelope, context)
+        await responseRecipient.decrypt(
+          executed.resultEnvelope,
+          context,
+          SorbetRemoteResultEnvelopeSchema
+        )
       ) as { result?: unknown };
       return SorbetRemoteControlResultSchema.parse(decoded.result);
     } finally {

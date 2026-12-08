@@ -166,6 +166,7 @@ const LEGACY_BUILTIN_AGENT_TYPES = new Set([
   'grok',
   'bub',
   'dimcode',
+  'minimax',
   'sorbet',
   'antigravity',
   'pi',

@@ -4,7 +4,7 @@
 Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also apply.
 
 - Settings > Lody Agent renders this surface in the desktop pane: pairing,
-  providers, models, plugins, permissions and the config file. The surface draws
+  providers, models, plugins, permissions, devices and support. The surface draws
   no chrome of its own — the pane owns the page title, close and scrolling, the
   device it is scoped to rides in that header, and the harness navigation is one
   tab row inside the pane.
