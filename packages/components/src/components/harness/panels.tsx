@@ -38,6 +38,7 @@ import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication
 import {
   AUTONOMY,
   // GUARDED_ACTIONS,
+  providerAppearance,
   providerRows,
   type AuthenticationMethod,
   type Autonomy,
@@ -1142,16 +1143,29 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
   const host = useHostSettings();
   const machineName =
     machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
-  // The Host's child-agent default, drawn as the pool's `provider/model` id.
-  const childModelId = host.settings?.defaultChildModel
-    ? `${host.settings.defaultChildModel.providerId}/${host.settings.defaultChildModel.modelId}`
+  // The Host's child-agent default, drawn through the pool's own selector:
+  // a stored reference resolves by its real providerId/modelId pair, never by
+  // splitting the encoded selector, whose segments are percent-encoded.
+  const storedChild = host.settings?.defaultChildModel;
+  const childPoolEntry = storedChild
+    ? capabilities.models.find(
+        (model) =>
+          model.providerId === storedChild.providerId && model.modelId === storedChild.modelId
+      )
+    : undefined;
+  const childModelId = storedChild
+    ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
     : '';
-  const setChildModel = (id: string) => {
-    const slash = id.indexOf('/');
+  const setChildModel = (id: string | null) => {
+    if (id === null) {
+      void host.update({ defaultChildModel: null });
+      return;
+    }
+    const entry = capabilities.models.find((model) => model.id === id);
     void host.update({
       defaultChildModel:
-        slash > 0
-          ? { providerId: id.slice(0, slash), modelId: id.slice(slash + 1) }
+        entry?.providerId && entry.modelId
+          ? { providerId: entry.providerId, modelId: entry.modelId }
           : { providerId: id, modelId: id },
     });
   };
@@ -1218,7 +1232,9 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             label={mainLabel}
             value={defaults.values.mainModel ?? ''}
             disabled={!defaults.available}
-            onChange={(id) => void defaults.set('mainModel', id)}
+            onChange={(id) => {
+              if (id !== null) void defaults.set('mainModel', id);
+            }}
           />
         </Row>
         <div {...stylex.props(parts.listRuled)}>
@@ -1234,6 +1250,8 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
               label={subagentLabel}
               value={childModelId}
               placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+              clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+              clearDisabled={!host.clearSupported}
               disabled={!host.supported || !host.settings}
               onChange={setChildModel}
             />
@@ -1290,12 +1308,16 @@ function ModelSelect({
   onChange,
   disabled,
   placeholder,
+  clearLabel,
+  clearDisabled,
 }: {
   label: string;
   value: string;
-  onChange: (id: string) => void;
+  onChange: (id: string | null) => void;
   disabled?: boolean;
   placeholder?: string;
+  clearLabel?: string;
+  clearDisabled?: boolean;
 }) {
   const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
@@ -1327,6 +1349,8 @@ function ModelSelect({
       value={value || null}
       disabled={disabled}
       placeholder={placeholder ?? t('harness.models.connectFirstShort', 'Connect a provider first')}
+      clearLabel={clearLabel}
+      clearDisabled={clearDisabled}
       onChange={onChange}
       groups={groups}
       searchText={modelOptionSearchText}
@@ -1352,40 +1376,85 @@ function ModelSelect({
 
 type ModelOption = { value: string; label: string; model: HarnessModel; group: ModelGroup };
 
-const modelOptionSearchText = ({ group }: ModelOption) => [group.label];
+const modelOptionSearchText = ({ group }: ModelOption) => [group.label, group.vendor];
 
 /**
- * Which catalogue provider a model id belongs to. Sorbet's ids are
- * `provider/model` (`anthropic/claude-opus-4-5`); a bare id still matches the
- * catalogue's own models. Ungrouped entries get one shared group — ACP does
- * not name the provider, so inventing one would be a guess.
+ * Which catalogue provider a model belongs to. The control's own rows know
+ * their `providerId` — the endpoint's id for a custom gateway, where the
+ * selector's first segment is a vendor prefix (`opencode-go/…`) and must not
+ * be read as a provider. Legacy ACP-folded entries without one fall back to
+ * the selector's prefix. Custom endpoints never join `providerRows`, so they
+ * resolve from the harness store with their own name.
  */
-const modelProvider = (id: string): Provider | undefined => {
-  const owner = id.includes('/') ? id.split('/')[0] : undefined;
-  return providerRows(getHarness().authenticationMethods).find((provider) => provider.id === owner);
+const modelProvider = (model: HarnessModel): Provider | undefined => {
+  const owner = model.providerId ?? (model.id.includes('/') ? model.id.split('/')[0] : undefined);
+  if (!owner) return undefined;
+  const row = providerRows(getHarness().authenticationMethods).find(
+    (provider) => provider.id === owner
+  );
+  if (row) return row;
+  const custom = getHarness().customs.find((endpoint) => endpoint.id === owner);
+  return custom
+    ? { ...providerAppearance(owner, custom.name), kind: 'custom' as const, methods: [] }
+    : undefined;
 };
 
-const modelGroupKey = (model: HarnessModel): string =>
-  model.group ?? modelProvider(model.id)?.id ?? 'models';
+/**
+ * The vendor a gateway-served model id names (`opencode-go` in
+ * `opencode-go/deepseek-v4.1-flash`). Only meaningful as a sub-group when one
+ * endpoint serves several vendors; a single-vendor endpoint stays one group
+ * under its own name.
+ */
+const modelVendor = (model: HarnessModel): string | undefined => {
+  const id = model.modelId ?? '';
+  const slash = id.indexOf('/');
+  return slash > 0 ? id.slice(0, slash) : undefined;
+};
 
 interface ModelGroup {
   key: string;
   label: string;
+  vendor?: string;
   provider?: Provider;
   models: HarnessModel[];
 }
 
 /** The select's groups, in pool order: real group names first, catalogue providers, then the rest. */
 function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[] {
+  // Whether each provider's pool mixes vendors decides if the vendor earns a
+  // sub-group of its own; counting first keeps single-vendor endpoints simple.
+  const providerVendors = new Map<string, Set<string>>();
+  for (const model of models) {
+    if (model.group) continue;
+    const provider = modelProvider(model);
+    const vendor = modelVendor(model);
+    if (!provider || !vendor) continue;
+    const vendors = providerVendors.get(provider.id) ?? new Set<string>();
+    vendors.add(vendor);
+    providerVendors.set(provider.id, vendors);
+  }
   const groups = new Map<string, ModelGroup>();
   for (const model of models) {
-    const key = modelGroupKey(model);
+    const provider = model.group ? undefined : modelProvider(model);
+    const vendor =
+      provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
+        ? modelVendor(model)
+        : undefined;
+    const key =
+      model.group ?? (provider ? `${provider.id}${vendor ? `:${vendor}` : ''}` : 'models');
     let group = groups.get(key);
     if (!group) {
       group = {
         key,
-        label: model.group ?? modelProvider(model.id)?.name ?? fallbackLabel,
-        provider: model.group ? undefined : modelProvider(model.id),
+        label:
+          model.group ??
+          (provider
+            ? vendor
+              ? `${provider.name} · ${vendor}`
+              : provider.name
+            : fallbackLabel),
+        vendor,
+        provider: model.group || vendor ? undefined : provider,
         models: [],
       };
       groups.set(key, group);
