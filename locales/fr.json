@@ -2792,6 +2792,7 @@
   "sessions.continuation.soon": "bientôt",
   "sessions.continuation.nextCheck": "Prochaine vérification",
   "sessions.continuation.lastChecked": "Dernière vérification",
+  "sessions.continuation.lastError": "Dernière erreur",
   "sessions.continuation.expires": "Expire à",
   "sessions.continuation.askAgent": "Demander à l’agent de vérifier",
   "sessions.continuation.askAgentShort": "Demander à l’agent",

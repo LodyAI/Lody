@@ -2966,6 +2966,7 @@
   "sessions.continuation.soon": "即將",
   "sessions.continuation.nextCheck": "下次檢查",
   "sessions.continuation.lastChecked": "上次檢查",
+  "sessions.continuation.lastError": "失敗原因",
   "sessions.continuation.expires": "到期時間",
   "sessions.continuation.askAgent": "請 Agent 檢查",
   "sessions.continuation.askAgentShort": "詢問 Agent",
