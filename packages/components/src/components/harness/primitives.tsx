@@ -6,9 +6,9 @@
  * The product's actions, keys, switches, spinners and inputs are the design
  * system's: a control it already owns is not redrawn here.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { motion, useReducedMotion } from 'framer-motion';
 import { AlertCircle, Info } from 'lucide-react';
 import { SorbetProviderIcon, sorbetProviderTint } from '../settings/sorbet-provider-icon';
 import {

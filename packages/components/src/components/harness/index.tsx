@@ -34,7 +34,6 @@ import { shell } from './shell.styles';
 export type { HarnessPage } from './settings';
 
 export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
-  const { t } = useTranslation();
   const state = useHarness();
   const { devices, isLoading: devicesLoading } = useHarnessDevices();
   const [page, setPage] = useState<HarnessPage>('providers');
