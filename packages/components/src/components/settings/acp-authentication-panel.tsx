@@ -1650,6 +1650,7 @@ function getAcpAuthenticationAccountName(agentType: string): string | undefined 
   if (agentType === 'codex') return 'ChatGPT';
   if (agentType === 'kimi') return 'Kimi';
   if (agentType === 'grok') return 'xAI';
+  if (agentType === 'minimax') return 'MiniMax';
   return undefined;
 }
 

@@ -1,5 +1,5 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
@@ -222,6 +222,17 @@ export function ProviderSetupRow({
       setActionPending(null);
     }
   };
+
+  // Auth stays dormant until the UI resumes it. Re-opening an already
+  // awaiting-auth row re-probes once so a sign-in completed outside Lody
+  // (terminal `mcode login` or API key setup) finishes without deleting the
+  // provider, while a freshly transitioning row never double-probes.
+  const recheckedAuthRef = useRef(setup.status !== 'awaiting-auth');
+  useEffect(() => {
+    if (setup.status !== 'awaiting-auth' || recheckedAuthRef.current) return;
+    recheckedAuthRef.current = true;
+    void runAction('retry', onRetry);
+  }, [onRetry, setup]);
 
   // A setup row sits in the same list as a published AgentConfig row, so it
   // borrows that row's geometry exactly: the same mark, the same two-line text

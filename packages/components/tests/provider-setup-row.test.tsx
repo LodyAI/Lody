@@ -26,6 +26,10 @@ vi.mock('../src/lib/native-browser', () => ({
   openExternalUrl: (url: string) => mocks.openExternalUrl(url),
 }));
 
+vi.mock('../src/components/settings/acp-authentication-panel', () => ({
+  AcpAuthenticationPanel: () => <div>Sign in with MiniMax</div>,
+}));
+
 const machineId = 'machine-bub-setup' as MachineId;
 const machine: MachineViewMeta = {
   id: machineId,
@@ -160,5 +164,121 @@ describe('ProviderSetupRow installation recovery', () => {
     });
     expect(mocks.writeClipboard).toHaveBeenCalledWith('npm install -g @minimax-ai/code');
     expect(container.querySelector('button[aria-label="Copied"]')).not.toBeNull();
+  });
+});
+
+function createSetupWithStatus(
+  status: ProviderSetupTask['status'],
+  agentType = 'minimax'
+): ProviderSetupTask {
+  const id = `provider-setup-${agentType}` as AgentConfigId;
+  return {
+    v: 1,
+    id,
+    machineId,
+    config: {
+      id,
+      machineId,
+      name: agentType === 'minimax' ? 'MiniMax Code' : agentType,
+      cliType: 'builtin',
+      agentType,
+      env: {},
+    },
+    status,
+    attempt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+describe('ProviderSetupRow awaiting-auth recheck', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('retries once when an already awaiting-auth row mounts, not again until remount', async () => {
+    const onRetry = vi.fn(async () => {});
+    const setup = createSetupWithStatus('awaiting-auth');
+
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={setup}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith(setup);
+    expect(container.textContent).toContain('Sign in to finish this provider setup.');
+
+    const laterRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={{ ...setup, attempt: 2, updatedAt: 2 }}
+          machine={machine}
+          onRetry={laterRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(laterRetry).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    const remountRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={setup}
+          machine={machine}
+          onRetry={remountRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(remountRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-retry when a row transitions from verifying into awaiting-auth', async () => {
+    const onRetry = vi.fn(async () => {});
+
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={createSetupWithStatus('verifying')}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={createSetupWithStatus('awaiting-auth')}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).not.toHaveBeenCalled();
   });
 });
