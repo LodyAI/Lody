@@ -22,6 +22,7 @@ import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex
 import type { MachinePairingView } from '@lody/shared';
 
 type ConvexApi = typeof import('@lody/cloud-api').api;
+type NativeEngineRemoteSwitch = import('@lody/cloud-api').NativeEngineRemoteSwitch;
 
 type QueryDescriptor<Reference extends FunctionReference<'query'>> = CloudQuery<
   FunctionArgs<Reference>,
@@ -120,6 +121,7 @@ function capabilityForOperation(name: string): PlatformCapability {
     return 'githubIntegration';
   if (name.startsWith('activity:')) return 'telemetry';
   if (name.startsWith('deviceAuth:') || name === 'auth:getUserById') return 'cloudAccount';
+  if (name.startsWith('cloudMachines:')) return 'cloudAccount';
   if (name.startsWith('auth:')) return 'multiWorkspace';
   if (name.startsWith('machineCredentials:') || name.startsWith('machinePairing:')) {
     return 'remoteMachines';
@@ -217,6 +219,76 @@ const VisibleMachineSchema = z
   })
   .passthrough();
 
+const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
+
+const CloudMachineProvisionStageSchema = z.enum([
+  'creating_volume',
+  'creating_machine',
+  'booting_daemon',
+  'waiting_for_online',
+]);
+
+const CloudMachineWorkspaceAccessSchema = z.object({
+  workspaceId: z.string(),
+  supported: z.boolean(),
+  unsupportedReason: z.literal('e2ee_workspace').optional(),
+  status: z.enum(['none', 'invited', 'active', 'revoked']),
+  maxMachines: z.number(),
+  activeMachineCount: z.number(),
+  readyMachineCount: z.number().optional(),
+  provisioningMachineCount: z.number().optional(),
+  defaultShape: CloudMachineShapeSchema,
+  allowedShapes: z.array(CloudMachineShapeSchema),
+  region: z.string().optional().default(''),
+  activatedAt: z.number().nullable(),
+});
+
+const CloudMachineSummarySchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string(),
+  lodyMachineId: z.string().min(1),
+  displayName: z.string(),
+  shape: CloudMachineShapeSchema,
+  appliedShape: CloudMachineShapeSchema.nullable(),
+  lifecycleState: z.enum([
+    'provisioning',
+    'ready',
+    'updating_spec',
+    'error',
+    'removing',
+    'removed',
+  ]),
+  powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+  provisionStage: CloudMachineProvisionStageSchema.optional().nullable().default(null),
+  provisionStartedAt: z.number().optional().nullable().default(null),
+  region: z.string().optional().default(''),
+  lastWokenAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const CloudMachineRedeemReplySchema = z
+  .object({
+    ok: z.literal(true),
+    access: CloudMachineWorkspaceAccessSchema,
+  })
+  .passthrough();
+
+const CloudMachineMutationReplySchema = z
+  .object({
+    machine: CloudMachineSummarySchema,
+  })
+  .passthrough();
+
+const CloudMachineEnsureAwakeReplySchema = z
+  .object({
+    status: z.enum(['awake', 'waking']),
+    powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+    machine: CloudMachineSummarySchema,
+  })
+  .passthrough();
+
 const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
@@ -307,19 +379,23 @@ const query = <Reference extends FunctionReference<'query'>>(
   );
 
 const mutation = <Reference extends FunctionReference<'mutation'>>(
-  name: string
+  name: string,
+  decode?: CloudOperationDecoder<FunctionReturnType<Reference>>
 ): MutationDescriptor<Reference> =>
   defineCloudMutation<FunctionArgs<Reference>, FunctionReturnType<Reference>>(
     capabilityForOperation(name),
-    name
+    name,
+    decode
   );
 
 const action = <Reference extends FunctionReference<'action'>>(
-  name: string
+  name: string,
+  decode?: CloudOperationDecoder<FunctionReturnType<Reference>>
 ): ActionDescriptor<Reference> =>
   defineCloudAction<FunctionArgs<Reference>, FunctionReturnType<Reference>>(
     capabilityForOperation(name),
-    name
+    name,
+    decode
   );
 
 /**
@@ -328,6 +404,18 @@ const action = <Reference extends FunctionReference<'action'>>(
  * public cloud client contract, never from generated server API declarations.
  */
 export const cloudOperations = {
+  nativeEngine: {
+    getSwitch: defineCloudQuery<Record<string, never>, NativeEngineRemoteSwitch>(
+      'cloudSync',
+      'nativeEngine:getSwitch',
+      (raw) =>
+        raw !== null &&
+        typeof raw === 'object' &&
+        typeof (raw as { disabled?: unknown }).disabled === 'boolean'
+          ? { ok: true, data: { disabled: (raw as NativeEngineRemoteSwitch).disabled } }
+          : { ok: false, error: new Error('nativeEngine:getSwitch returned an invalid switch') }
+    ),
+  },
   analytics: {
     getUsageSharing: defineCloudQuery<Record<string, never>, boolean>(
       'telemetry',
@@ -683,6 +771,47 @@ export const cloudOperations = {
     ),
     setMachineSharedWithTeam: mutation<ConvexApi['machines']['setMachineSharedWithTeam']>(
       'machines:setMachineSharedWithTeam'
+    ),
+  },
+  cloudMachines: {
+    getWorkspaceAccess: query<ConvexApi['cloudMachines']['getWorkspaceAccess']>(
+      'cloudMachines:getWorkspaceAccess',
+      objectDecoder('convex.cloudMachines.getWorkspaceAccess', CloudMachineWorkspaceAccessSchema)
+    ),
+    listReadyForWorkspace: query<ConvexApi['cloudMachines']['listReadyForWorkspace']>(
+      'cloudMachines:listReadyForWorkspace',
+      listDecoder('convex.cloudMachines.listReadyForWorkspace', CloudMachineSummarySchema)
+    ),
+    redeemAccessSignature: mutation<ConvexApi['cloudMachines']['redeemAccessSignature']>(
+      'cloudMachines:redeemAccessSignature',
+      objectDecoder('convex.cloudMachines.redeemAccessSignature', CloudMachineRedeemReplySchema)
+    ),
+    provision: action<ConvexApi['cloudMachines']['provision']>(
+      'cloudMachines:provision',
+      objectDecoder('convex.cloudMachines.provision', CloudMachineMutationReplySchema)
+    ),
+    startProvision: action<ConvexApi['cloudMachines']['startProvision']>(
+      'cloudMachines:startProvision',
+      objectDecoder('convex.cloudMachines.startProvision', CloudMachineMutationReplySchema)
+    ),
+    ensureAwake: action<ConvexApi['cloudMachines']['ensureAwake']>(
+      'cloudMachines:ensureAwake',
+      objectDecoder('convex.cloudMachines.ensureAwake', CloudMachineEnsureAwakeReplySchema)
+    ),
+    updateSpec: action<ConvexApi['cloudMachines']['updateSpec']>(
+      'cloudMachines:updateSpec',
+      objectDecoder('convex.cloudMachines.updateSpec', CloudMachineMutationReplySchema)
+    ),
+    sleep: action<ConvexApi['cloudMachines']['sleep']>(
+      'cloudMachines:sleep',
+      objectDecoder('convex.cloudMachines.sleep', CloudMachineMutationReplySchema)
+    ),
+    remove: action<ConvexApi['cloudMachines']['remove']>('cloudMachines:remove'),
+    upsertScheduleAlarm: mutation<ConvexApi['cloudMachines']['upsertScheduleAlarm']>(
+      'cloudMachines:upsertScheduleAlarm'
+    ),
+    deleteScheduleAlarm: mutation<ConvexApi['cloudMachines']['deleteScheduleAlarm']>(
+      'cloudMachines:deleteScheduleAlarm'
     ),
   },
   usage: {

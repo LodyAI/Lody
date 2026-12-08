@@ -1,6 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import { clearSessionImageCache } from '../lib/session-image-cache';
 import { roostHistoryDatabase } from '../lib/roost-history-cache';
+import { encryptedRoostReplicaDbName } from '../lib/roost-replica/db-names';
+import { ClientPluginHostProvider } from '../plugins/client-host-provider';
 import { subscribeAttachmentWorkspaceMode } from '@/lib/attachment-workspace-access';
 import { subscribeE2eeLedgerChanges } from './e2ee-runtime-notifications';
 import { onIpcEvent } from '@/lib/electron-ipc-client';
@@ -60,7 +62,7 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '@/at
 import {
   clearDocMetaCacheAtom,
   docMetaSubscriptionAtom,
-  readReadyDocMetaCache,
+  waitForDocMetaCache,
 } from '@/atoms/doc-meta';
 import {
   clearLodyPresenceStatesAtom,
@@ -97,6 +99,9 @@ import { maybeClearLodyCacheOnBoot } from '@/lib/clear-local-cache';
 import { describeErrorType } from '@/lib/workspace-data-scope';
 import { isElectronRenderer } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { personalHostFailureCode } from '@/lib/e2ee-control-failure';
+import { E2eeWebAssemblyUnavailableError } from './cloud-e2ee-workspaces';
 import { usePlatform } from '@lody/platform/react';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { subscribeLocalAuthStateCleared } from '@/lib/auth';
@@ -133,7 +138,8 @@ type SavedMode = {
   pendingCreation: boolean;
   error: unknown;
 };
-const FIRST_KEY_RECEPTION_RETRY_MS = [1_000, 2_000, 4_000] as const;
+const FIRST_KEY_RECEPTION_RETRY_MS = [1_000, 1_500, 2_000, 3_000, 5_000, 8_000] as const;
+const FIRST_KEY_RECEPTION_STEADY_MS = 10_000;
 const styles = stylex.create({
   waitingPage: {
     display: 'flex',
@@ -250,6 +256,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const currentUser = useAtomValue(userAtom);
   const retirements = useRef(createWorkspaceRuntimeRetirements());
   const runtime = useAtomValue(runtimeAtom);
+  const [pluginAdmission, setPluginAdmission] = useState<{
+    runtime: NonNullable<typeof runtime>;
+    workspaceId: string;
+    workspaceSlug: string;
+    accountId: string | null;
+    storageNamespace: string;
+    genesis?: string;
+    signal: AbortSignal;
+  } | null>(null);
   const setRuntime = useSetAtom(runtimeAtom);
   const setRuntimeInitFailure = useSetAtom(workspaceRuntimeInitFailureAtom);
   const runtimeInitFailure = useAtomValue(workspaceRuntimeInitFailureAtom);
@@ -774,6 +789,56 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       readProof();
     };
     let workspaceRuntime: Awaited<ReturnType<typeof createWorkspaceRuntime>> | null = null;
+    let pluginLease: AbortController | undefined;
+    const publishPluginAdmission = () => {
+      if (
+        !workspaceRuntime ||
+        pluginLease ||
+        initializationAbort.signal.aborted ||
+        !(
+          isLocalPlatform ||
+          verifiedOrdinary ||
+          (encryptedAccess && localIdentity && nativeHasUsableKey)
+        )
+      )
+        return;
+      const identity = platform.identity.session.get();
+      if (
+        !isLocalPlatform &&
+        (identity.status === 'unauthenticated' ||
+          (identity.status === 'authenticated' && identity.user.id !== accountId))
+      )
+        return;
+      pluginLease = new AbortController();
+      const signal = AbortSignal.any([pluginLease.signal, initializationAbort.signal]);
+      setPluginAdmission({
+        runtime: workspaceRuntime,
+        workspaceId: effectiveWorkspaceId,
+        workspaceSlug,
+        accountId,
+        storageNamespace: localIdentity
+          ? encryptedLocalInstance(localIdentity)
+          : JSON.stringify([accountId, effectiveWorkspaceId]),
+        genesis: localIdentity?.genesisHash,
+        signal,
+      });
+    };
+    // A logout and new login can be batched into one React render. Fence the old
+    // installation at the identity notification, not merely on the next commit.
+    const stopPluginIdentity = isLocalPlatform
+      ? () => {}
+      : platform.identity.session.subscribe(() => {
+          const identity = platform.identity.session.get();
+          if (
+            identity.status === 'unauthenticated' ||
+            (identity.status === 'authenticated' && identity.user.id !== accountId)
+          ) {
+            pluginLease?.abort();
+            pluginLease = undefined;
+            setPluginAdmission(null);
+          } else if (identity.status === 'authenticated') publishPluginAdmission();
+        });
+    initializationAbort.signal.addEventListener('abort', stopPluginIdentity, { once: true });
     let disposal: Promise<void> | null = null;
     let contentDisposal: Promise<void> | undefined;
     let contentClosed = false,
@@ -820,8 +885,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         firstKeyPollTimer !== undefined
       )
         return;
-      const delay = FIRST_KEY_RECEPTION_RETRY_MS[firstKeyPollAttempts];
-      if (delay === undefined) return;
+      const delay =
+        FIRST_KEY_RECEPTION_RETRY_MS[firstKeyPollAttempts] ?? FIRST_KEY_RECEPTION_STEADY_MS;
       firstKeyPollTimer = setTimeout(() => {
         firstKeyPollTimer = undefined;
         // A manual check or ledger hint may have started a check in the meantime.
@@ -833,10 +898,23 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
     let nativeLedgerStatus: import('@lody/platform').E2eeRuntimeStatus | undefined;
     let unsubscribeNativeLedger: (() => void) | undefined;
+    const matchesNativeIdentity = (status: import('@lody/platform').E2eeRuntimeStatus) => {
+      if (
+        localIdentity &&
+        (status.genesisHash !== localIdentity.genesisHash ||
+          status.signingPublicKey !== localIdentity.signingPublicKey)
+      ) {
+        retire();
+        retryAdmission((value) => value + 1);
+        return false;
+      }
+      return true;
+    };
     const acceptStatus = async (status: import('@lody/platform').E2eeRuntimeStatus) => {
       const native = encryptedRuntime;
       if (!native || !nativeLease || disposed || retired || firstKeySessionEnded) return;
       const leased = nativeLease;
+      if (!matchesNativeIdentity(status)) return;
       nativeLedgerStatus = status;
 
       encryptedAccess?.updateStatus(status);
@@ -889,9 +967,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           // Reception failure stays retryable. Local edits remain intact; new
           // seals still require the verified current epoch key.
           try {
-            encryptedAccess?.updateStatus(await native.status(leased));
-          } catch {
-            /* The next explicit/reconnect refresh can retry. */
+            const status = await native.status(leased);
+            if (!disposed && !retired && matchesNativeIdentity(status))
+              encryptedAccess?.updateStatus(status);
+          } catch (statusError) {
+            const statusLoss = e2eeAccessLoss(statusError);
+            if (statusLoss) handleMemberRemoval(statusLoss);
           }
         });
       nativeRefresh = pending;
@@ -941,8 +1022,33 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       : () => {};
     // Main recorded a credential-confirmed loss for this workspace. Revocation keeps
     // membership visible, so only this native refresh can surface the exact reason.
-    const unsubscribeAccessLost = onIpcEvent('e2ee.accessLost', ({ workspaceId }) => {
+    let nativeReopen: Promise<void> | null = null;
+    const reopenNative = () => {
+      const native = encryptedRuntime;
+      if (disposed || retired || firstKeySessionEnded || nativeReopen) return;
+      if (!native || !nativeLease || nativeLeasePreallocated) return;
+      const leased = nativeLease;
+      nativeReopen = native
+        .open(leased, undefined, accountId!)
+        .then(async (status) => {
+          nativeReaderOwner = status.readerOwner;
+          if (!disposed && !retired) await acceptStatus(status);
+        })
+        .catch((error: unknown) => {
+          const lost = e2eeAccessLoss(error);
+          if (lost && !disposed && !retired) handleMemberRemoval(lost);
+          else logRuntimeOperationError('encrypted reader reopen', error);
+        })
+        .finally(() => {
+          nativeReopen = null;
+        });
+    };
+    const unsubscribeAccessLost = onIpcEvent('e2ee.accessLost', ({ workspaceId, reason }) => {
       if (workspaceId !== effectiveWorkspaceId) return;
+      if (reason === 'reader-dropped') {
+        reopenNative();
+        return;
+      }
       nativeAccessLossReported = true;
       clearFirstKeyPoll();
       refreshNative();
@@ -963,16 +1069,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (!contentDisposal) {
           const contentAttempt = initialization.then(async () => {
             const results = await Promise.allSettled([
-              contentClosed ? undefined : encryptedAccess?.close(),
               workspaceClosed ? undefined : workspaceRuntime?.dispose(),
+              contentClosed ? undefined : encryptedAccess?.close(),
             ]);
             const failures: unknown[] = [];
             for (const [index, result] of results.entries()) {
               if (result.status === 'fulfilled') {
-                if (index === 0) contentClosed = true;
-                else workspaceClosed = true;
+                if (index === 0) workspaceClosed = true;
+                else contentClosed = true;
               } else {
-                const stage = index === 0 ? 'content' : 'runtime';
+                const stage = index === 0 ? 'runtime' : 'content';
                 if (!reportedCloseFailures.has(stage)) {
                   reportedCloseFailures.add(stage);
                   reportWorkspaceCloseFailure(stage, result.reason);
@@ -990,6 +1096,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           });
         }
         const contentAttempt = contentDisposal;
+        await nativeReopen;
         if (nativeLease) {
           await encryptedRuntime!.close(nativeLease, accountId!, nativeReaderOwner);
           // A legacy host counts every settled open once per window; closing it
@@ -1047,6 +1154,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         admissionFailed = false;
         verifiedOrdinary = true;
         plaintextAdmission.resolve();
+        publishPluginAdmission();
         if (recovering && workspaceRuntime && tokenRef.current)
           void workspaceRuntime.setAuthToken(tokenRef.current).catch((error: unknown) => {
             logRuntimeOperationError('resume remote sync after content admission', error);
@@ -1153,6 +1261,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (retired) return;
       retired = true;
       stopFirstKeyReception();
+      setPluginAdmission(null);
       initializationAbort.abort(new Error('Runtime disposed'));
       setRuntime(null);
       setRuntimeInitializing(false);
@@ -1198,6 +1307,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           admit(descriptor);
           admitting = false;
           if (isEncryptedDescriptor(descriptor)) {
+            if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+              throw new E2eeWebAssemblyUnavailableError();
+            }
             const native = encryptedRuntime;
             if (!native) {
               setRuntime(null);
@@ -1276,10 +1388,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             nativeHasUsableKey = status.hasCurrentKey || status.writeEpoch != null;
             if (status.genesisHash !== descriptor.genesisHash)
               throw new WorkspaceModeMismatchError();
-            const prefetchedStreamsToken =
-              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
-                ? native.contentStreamsToken(effectiveWorkspaceId).catch(() => null)
-                : undefined;
             localIdentity = {
               accountId: accountId!,
               workspaceId: effectiveWorkspaceId,
@@ -1290,6 +1398,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             // encrypted content opens. Never fall back to a workspace-only cache.
             retainEncryptedLocalIdentity(localIdentity);
             removalScope = { ...localIdentity, windowId: desktopWindowId() };
+            const prefetchedStreamsToken =
+              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
+                ? native.contentStreamsToken(effectiveWorkspaceId).catch((error: unknown) => {
+                    const lost = e2eeAccessLoss(error);
+                    if (lost) handleMemberRemoval(lost);
+                    return null;
+                  })
+                : undefined;
             await resumeEncryptedWorkspaceCleanup(removalScope);
             void retryRetiredEncryptedWorkspaceCleanup(removalScope).catch((error) => {
               logRuntimeOperationError('retired encrypted workspace cleanup', error);
@@ -1365,7 +1481,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // lody* IndexedDB + Cache Storage now — before the runtime opens the repo
         // DB, while nothing holds those databases open. No-op on normal boots.
         await maybeClearLodyCacheOnBoot([
-          ...(localIdentity ? [roostHistoryDatabase(encryptedLocalInstance(localIdentity))] : []),
+          ...(localIdentity
+            ? [
+                roostHistoryDatabase(encryptedLocalInstance(localIdentity)),
+                encryptedRoostReplicaDbName(encryptedLocalInstance(localIdentity)),
+              ]
+            : []),
           `lody-loro-repo-db-${effectiveWorkspaceId}`,
           `lody-loro-stream-cursors-${effectiveWorkspaceId}`,
         ]);
@@ -1409,7 +1530,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             const snapshot = authorizedMachineIdsRef.current;
             return snapshot?.workspaceId === effectiveWorkspaceId ? snapshot.machineIds : null;
           },
-          readDocMetaCache: (repo) => readReadyDocMetaCache(store, repo),
+          readDocMetaCache: (repo, signal) => waitForDocMetaCache(store, repo, signal),
           ...(telemetryEnabled
             ? {
                 onAnalyticsEvent: (event: {
@@ -1455,6 +1576,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         }
         markTodayWindowBoot('runtime-ready');
         setRuntime(workspaceRuntime);
+        publishPluginAdmission();
         // Local runtime (IndexedDB-backed Loro repo) is ready — unblock UI
         // rendering immediately. WebSocket sync state is tracked separately
         // via lodyControlConnectionStateAtom.
@@ -1481,7 +1603,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           handleMemberRemoval(lost);
           return;
         }
-        if (admitting) {
+        if (
+          error instanceof E2eeWebAssemblyUnavailableError ||
+          personalHostFailureCode(error) === 'wasm-unavailable'
+        ) {
+          setRuntimeInitFailure({
+            workspaceSlug,
+            errorType: E2eeWebAssemblyUnavailableError.name,
+            workspaceId: effectiveWorkspaceId,
+            modeAdmission: { workspaceId: effectiveWorkspaceId, knownEncrypted: true },
+          });
+        } else if (admitting) {
           // Only a failed admission withdraws the mode; an ordinary runtime
           // failure keeps the pre-E2EE workspace failure presentation.
           setContentMode(null);
@@ -1506,6 +1638,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       unsubscribeLedgerChange();
       unsubscribeAccessLost();
       initializationAbort.abort();
+      setPluginAdmission(null);
       setRuntime(null);
       setControlConnectionState('idle');
       // Reset to true for next initialization cycle
@@ -1740,7 +1873,24 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           onRetry={hostIdentityWait.retry}
         />
       )}
-      {children}
+      <ClientPluginHostProvider
+        admission={
+          pluginAdmission &&
+          pluginAdmission.runtime === runtime &&
+          pluginAdmission.accountId === accountId &&
+          pluginAdmission.workspaceSlug === workspaceSlug &&
+          pluginAdmission.workspaceId === effectiveWorkspaceId &&
+          !pluginAdmission.signal.aborted &&
+          !savedMode.error &&
+          (!verifiedDescriptor ||
+            !isEncryptedDescriptor(verifiedDescriptor) ||
+            pluginAdmission.genesis === verifiedDescriptor.genesisHash)
+            ? pluginAdmission
+            : null
+        }
+      >
+        {children}
+      </ClientPluginHostProvider>
       <SessionPendingSendsHost runtime={runtime} />
     </>
   );

@@ -7,7 +7,7 @@ import topLevelAwait from '../../packages/components/vite-top-level-await-fixed'
 import tsconfigPaths from 'vite-tsconfig-paths';
 import wasm from 'vite-plugin-wasm';
 import stylex from '@stylexjs/unplugin';
-import { stylexOptions } from '../../packages/ui/stylex-options';
+import { componentsStylexOptions } from '../../packages/components/stylex-options';
 import { execSync } from 'child_process';
 import {
   loroCrdtBundlerAlias,
@@ -18,6 +18,7 @@ import { mobileWorkerPolyfills } from './vite-worker-polyfills';
 import { diffCssCompatPlugin } from './vite-diff-css-compat';
 import { preservePdfWorkerExports } from '../../packages/components/vite-pdf-worker';
 import { pdfAbortCompatPlugin } from './vite-pdf-abort-compat';
+import { stylexEntryGuardPlugin } from './vite-stylex-entry-guard';
 
 // Get git commit hash (first 8 hex characters = 4 bytes)
 function getGitCommitHash(): string {
@@ -88,7 +89,8 @@ export default defineConfig(({ mode }) => {
       mobileWorkerPolyfills(),
       diffCssCompatPlugin(),
       pdfAbortCompatPlugin(),
-      stylex.vite(stylexOptions),
+      stylex.vite(componentsStylexOptions),
+      stylexEntryGuardPlugin(),
       tsconfigPaths({
         projects: [
           `${__dirname}/tsconfig.app.json`,

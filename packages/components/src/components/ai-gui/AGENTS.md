@@ -25,10 +25,10 @@ Ownership: [README.md](README.md).
   targets; never overlay or persist it.
 - Empty state stays outside the list even with an empty leading Fragment; zero-height
   caches can hide the first user row. Keep activity labels/tones and one header inset.
-- Creation cards: [contract](README.md#creation-progress). Bind status to the
-  target Turn and subscribe only to its title; `progressMessageId` prevents
-  duplicates. Share a five-card scroller; retain full hydration.
-  Keep concrete cards; hide contentless successes and their empty batch rows.
+- Progress cards: [contract](README.md#creation-progress). Bind status to the
+  target Turn and subscribe only to its title; `progressMessageId` deduplicates
+  creates only. Group same-kind cards (create or chat) in a five-card scroller;
+  retain hydration. Keep concrete cards; hide contentless successes and empty batches.
 - The scroll-to-latest control reveals its arrow during live work on hover or keyboard
   focus through StyleX ancestor selectors; never add presence state for that swap.
 
@@ -70,6 +70,7 @@ Ownership: [README.md](README.md).
   has no footer.
 - Streaming replies use a direct Copy action and turn-config info (set at open);
   Fork controls and loading need a finished turn.
+- Post-switch fork blocking (`lastAgentSwitchedTurnIndex`) reverse-scans hydrated `message` and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`, rendering `AgentSwitchedMeta` notices.
 - `ConversationColumn` owns the gutter; row shells add no horizontal pad. EVERY
   row shares one rail: prose, process labels/steps, live status and the mobile
   footer sit at `conversation.railInset`; thought prose aligns with its label.
@@ -129,7 +130,7 @@ Ownership: [README.md](README.md).
   dialog resends the same content as a new ordinary message, then marks the old
   entry `canceled` while retaining the marker as a tombstone. Never automatically
   dispatch or revive the old turn.
-- Frozen Agent/Role names/icons never use human profiles or live catalogs. Human names
+- Frozen Agent/Role and external authors never use human profiles or live catalogs. Human names
   sit right of time; only desktop avatars open accessible name/email cards.
 - Attachment layout, preview continuity, and mobile previews follow
   [session-files-rendering.md](session-files-rendering.md).
@@ -138,3 +139,4 @@ Ownership: [README.md](README.md).
 - Live file Markdown images and plain-text image links use the owning file provider:
   same-machine reads are automatic; remote ones need a per-image click. Anonymous
   shares never get this resolver. Release own Blob URLs; drop late reads.
+- Allowlist `lody://today/...` via `parseTodayLink` in `markdownUrlTransform`, rendering clickable chips only when `useTodayLinkNavigator()` is live and `!readonly` (inert `<span>` in read-only shares).

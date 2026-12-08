@@ -5,7 +5,12 @@ import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { isMemoryAgentReminder, providerConfirmsEveryChange, type MemoryAgent } from '@lody/shared';
+import {
+  isMemoryAgentReminder,
+  providerConfirmsEveryChange,
+  type MachineId,
+  type MemoryAgent,
+} from '@lody/shared';
 import { buildMemoryAgentRows, type MemoryAgentConfigSummary } from '@/lib/memory-agent-rows';
 import type { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -14,6 +19,7 @@ import { settingsType as type } from './type.stylex';
 import { SettingsEmptyList, settingsRecordsCard } from './compact-layout';
 import { MemoryProviderHeading } from './memory-provider-heading';
 import { useMemoryJobPoll } from './use-memory-job-poll';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const styles = stylex.create({
   stack: { display: 'flex', flexDirection: 'column', gap: space[3], minWidth: 0 },
@@ -54,6 +60,7 @@ export function MemoryAgentConnectList({
   logo,
   name,
   providerKey,
+  machineId,
   configs,
   agents: reported,
   state,
@@ -66,6 +73,7 @@ export function MemoryAgentConnectList({
   name: string;
   /** Picks the one-line copy that says how this provider divides a memory up. */
   providerKey: string;
+  machineId?: MachineId;
   /** This machine's agent configs; the rows are built from these. */
   configs: readonly MemoryAgentConfigSummary[];
   agents: readonly MemoryAgent[];
@@ -77,6 +85,7 @@ export function MemoryAgentConnectList({
   secondaryAction?: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const [pending, setPending] = useState<readonly string[]>([]);
   /** A click waiting on its notice; `null` while the dialog is closed. */
   const [confirming, setConfirming] = useState<{
@@ -189,7 +198,22 @@ export function MemoryAgentConnectList({
             <span {...stylex.props(catalog.meta)}>{t('settings.memory.everme.checking')}</span>
           ) : null
         ) : (
-          <SettingsEmptyList>{t('settings.memory.everme.noConfigs')}</SettingsEmptyList>
+          <SettingsEmptyList
+            action={
+              machineId ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="small"
+                  onClick={() => openSettings('agents', { machineId })}
+                >
+                  {t('settings.memory.configureAgents', 'Configure agents')}
+                </Button>
+              ) : undefined
+            }
+          >
+            {t('settings.memory.everme.noConfigs')}
+          </SettingsEmptyList>
         )
       ) : (
         <div {...stylex.props(settingsRecordsCard)}>

@@ -231,7 +231,7 @@ Lody code and is not a caller-authored rule graph.
 }
 ```
 
-Settings apply to future observations. Enabling capacity recovery also admits the current Session’s confirmed, still-current capacity failure when its work was recorded before the setting was enabled. Set a boolean feature or `compactWhenIdle`
+Enabling capacity recovery also admits the current Session’s confirmed, still-current capacity failure when its work was recorded before the setting was enabled. Set a boolean feature or `compactWhenIdle`
 to `false` to prevent new submissions. Use `cancel` for an already accepted input.
 
 - **Capacity recovery:** structured quota or Codex model-overload failure, the original native conversation,
@@ -246,11 +246,13 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   and 20 seconds; the Host persists the work and applies the same admission checks.
   New Claude scheduled continuations identify the failed Turn and share Session
   admission with this policy. Unassociated unprepared old shortcuts are skipped;
-  prepared or dispatched legacy work retains its Schedule owner. The [overload design](../../../../.agents/notes/proposed/feature/2026-10-27-codex-overload-automation.md) and [legacy overlap analysis](../../../../.agents/notes/proposed/bug-fix/2026-10-27-quota-recovery-legacy-schedule-overlap.md) record recovery trade-offs. The Claude failure banner enables this Session policy rather than creating a Schedule; the [shortcut history](../../../../.agents/notes/implemented/feature/2026-10-30-restore-quota-continue-shortcut.md) records the earlier decision.
-- **Merge archive:** the existing PR poller records transitions and durable merged
-  evidence. Archive waits for the entire Session group, including children, queues,
-  Goals and native/automation work, then rechecks under existing admission barriers
-  and commits the root last.
+  prepared or dispatched legacy work retains its Schedule owner. The [overload design](../../../../.agents/notes/proposed/feature/2026-10-27-codex-overload-automation.md) and [unassociated reservation cleanup](../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md) record recovery trade-offs. The Claude failure banner enables this Session policy rather than creating a Schedule; the [shortcut history](../../../../.agents/notes/implemented/feature/2026-10-30-restore-quota-continue-shortcut.md) records the earlier decision.
+- **Merge archive:** enabling the policy checks whether the currently linked PR has
+  already merged, using the stored provider observation rather than replaying past merge events. Whether the merge is found
+  at enablement or observed later, archive waits for the entire Session group,
+  including children, queues, Goals and native/automation work. Before archiving,
+  it rechecks that the same PR is still linked and merged under the existing
+  admission barriers, and commits the root last.
 - **Auto delivery:** the user's click or request turns it on for the Session's current
   pull request ([Spec](../../../../specs/session-auto-delivery.md)). [`policies/delivery.ts`](policies/delivery.ts)
   decides each step from PR poller checkpoints, which now record CI and merge state,
@@ -259,6 +261,8 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   so a crash repeats nothing. The policy turns the event into the existing Create PR,
   Fix CI, Resolve Conflicts or a merge request. Admission checks that the target
   Session and its contained Tabs are idle and that the PR head still matches.
+  A GitHub merge queue entry keeps delivery waiting without requesting another
+  merge. Only a provider-reported merge completes delivery.
   Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or

@@ -3,20 +3,25 @@ import { useCallback } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { MachineId } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
   settingsActiveTabAtom,
+  settingsActionIntentAtom,
   settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
-  settingsSelectedProjectKeyAtom,
+  nextSettingsActionIntent,
+  settingsContextAtom,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
-import { useAppCapability } from '@/lib/app-platform';
 import { useIsMobile } from './use-mobile';
 
-type OpenSettingsOptions = {
+export type SettingsLinkAction = Extract<AppActionLink, { kind: 'settings' }>;
+
+type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   machineId?: MachineId;
-  projectKey?: string;
+  projectKey?: T extends 'projects' | 'github' ? string : never;
+  machineOwnerUserId?: T extends 'machines' ? string : never;
+  action?: Extract<SettingsLinkAction, { tab: T }>;
 };
 
 /**
@@ -35,18 +40,27 @@ export function useOpenSettings() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
-  const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
-  const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
-  const cloudAccountAvailable = useAppCapability('cloudAccount');
+  const setContext = useSetAtom(settingsContextAtom);
+  const setActionIntent = useSetAtom(settingsActionIntentAtom);
 
   const openSettings = useCallback(
-    (tab?: SettingsTabId, options?: OpenSettingsOptions) => {
+    <T extends SettingsTabId>(tab?: T, options?: OpenSettingsOptions<T>) => {
       if (!workspaceSlug) return;
 
-      const resolvedTab = tab ?? (cloudAccountAvailable ? SETTINGS_DEFAULT_TAB : 'preferences');
-      if (options) {
-        setSelectedMachineId(options.machineId ?? null);
-        setSelectedProjectKey(options.projectKey ?? null);
+      const resolvedTab = tab ?? SETTINGS_DEFAULT_TAB;
+      // Every call rewrites all settings context; absent values reset to null.
+      // The machine defaults to the action's machine so deep links name one target.
+      const action = options?.action;
+      const machineId =
+        options?.machineId ??
+        (action && 'machineId' in action ? (action.machineId as MachineId | undefined) : undefined);
+      setContext({
+        machineId: machineId ?? null,
+        projectKey: options?.projectKey ?? null,
+        machineOwnerUserId: options?.machineOwnerUserId ?? null,
+      });
+      if (options?.action) {
+        setActionIntent(nextSettingsActionIntent(options.action));
       }
 
       if (!isMobile) {
@@ -65,9 +79,6 @@ export function useOpenSettings() {
         case 'preferences':
           void router.navigate({ to: '/$workspaceName/settings/preferences', params });
           return;
-        case 'appearance':
-          void router.navigate({ to: '/$workspaceName/settings/appearance', params });
-          return;
         case 'workspace':
           void router.navigate({ to: '/$workspaceName/settings/workspace', params });
           return;
@@ -82,7 +93,7 @@ export function useOpenSettings() {
             to: '/$workspaceName/settings/projects',
             params,
             search: {
-              machine: options?.machineId,
+              machine: machineId,
               project: options?.projectKey,
             },
           });
@@ -91,14 +102,14 @@ export function useOpenSettings() {
           void router.navigate({
             to: '/$workspaceName/settings/machines',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: machineId, owner: options?.machineOwnerUserId },
           });
           return;
         case 'agents':
           void router.navigate({
             to: '/$workspaceName/settings/agents',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: machineId },
           });
           return;
         case 'agent-roles':
@@ -128,6 +139,9 @@ export function useOpenSettings() {
         case 'keyboard-shortcuts':
           void router.navigate({ to: '/$workspaceName/settings/keyboard-shortcuts', params });
           return;
+        case 'plugins':
+          void router.navigate({ to: '/$workspaceName/settings/plugins', params });
+          return;
         case 'about':
           void router.navigate({ to: '/$workspaceName/settings/about', params });
           return;
@@ -138,16 +152,7 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings', params });
       }
     },
-    [
-      cloudAccountAvailable,
-      isMobile,
-      router,
-      setActiveTab,
-      setOpen,
-      setSelectedMachineId,
-      setSelectedProjectKey,
-      workspaceSlug,
-    ]
+    [isMobile, router, setActionIntent, setActiveTab, setOpen, setContext, workspaceSlug]
   );
 
   const closeSettings = useCallback(() => {
@@ -157,12 +162,9 @@ export function useOpenSettings() {
   const preloadSettings = useCallback(
     (tab?: SettingsTabId) => {
       if (!workspaceSlug) return;
-      void preloadSettingsCode(
-        tab ?? (cloudAccountAvailable ? SETTINGS_DEFAULT_TAB : 'preferences'),
-        isMobile
-      ).catch(() => {});
+      void preloadSettingsCode(tab ?? SETTINGS_DEFAULT_TAB, isMobile).catch(() => {});
     },
-    [workspaceSlug, cloudAccountAvailable, isMobile]
+    [workspaceSlug, isMobile]
   );
   return { openSettings, closeSettings, preloadSettings };
 }

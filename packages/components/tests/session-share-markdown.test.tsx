@@ -633,4 +633,42 @@ describe('Markdown session links', () => {
     expect(container.textContent).toContain('Review');
     expect(opened).toEqual([]);
   });
+
+  it('renders lody://today links with focus as clickable chips and keeps them inert in readonly share', async () => {
+    const todayUrl = 'lody://today/user-1/2026-12-07?workspace=ws_1&focus=12%40987';
+    const text = `Check [Today note](${todayUrl}).`;
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionLinkProvider enabled>
+            <MarkdownRenderer text={text} />
+          </SessionLinkProvider>,
+          testI18n
+        )
+      )
+    );
+    const chip = container.querySelector<HTMLButtonElement>('button[data-today-link]')!;
+    expect(chip).not.toBeNull();
+    expect(chip.textContent).toBe('Today note');
+    expect(container.querySelector('a')).toBeNull();
+    await act(async () => chip.click());
+    expect(opened).toEqual([todayUrl]);
+
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionReadonlyContext.Provider
+            value={{ renderImage: () => null, renderFiles: () => null }}
+          >
+            <SessionLinkProvider enabled>
+              <MarkdownRenderer text={text} />
+            </SessionLinkProvider>
+          </SessionReadonlyContext.Provider>,
+          testI18n
+        )
+      )
+    );
+    expect(container.querySelector('button[data-today-link]')).toBeNull();
+    expect(container.querySelector('[data-today-link]')?.textContent).toBe('Today note');
+  });
 });

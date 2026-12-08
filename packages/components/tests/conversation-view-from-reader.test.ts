@@ -2279,3 +2279,67 @@ it('cursor-addressed rebase emits structure on same IDs and same-ID refresh incl
     vi.useRealTimers();
   }
 });
+
+it('batches initial hydration through reader.readTurns when available', async () => {
+  const allTurns: SessionHistoryEntry[] = Array.from({ length: 12 }, (_, idx) => ({
+    id: `batch-${String(idx).padStart(2, '0')}`,
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
+    items: [{ type: 'text', text: `turn-${idx}` }],
+    fileDiff: [],
+  }));
+  const latestWindow = async () => ({
+    rows: allTurns.map((t, idx) => toCursorRow(t, hexCursor(100 + idx))),
+    hasMoreOlder: false,
+    cursor: null,
+  });
+  const harness = createCursorTestReader({
+    getAllTurns: () => allTurns,
+    readLatestDirectoryPage: latestWindow,
+    initialPage: latestWindow,
+    readOlderDirectoryPage: async () => ({
+      rows: [],
+      hasMoreOlder: false,
+      cursor: null,
+    }),
+  });
+  const batchCalls: string[][] = [];
+  const singleCalls: string[] = [];
+  const byId = new Map(allTurns.map((turn) => [turn.id, turn]));
+  const reader: SessionHistoryReader = {
+    ...harness.reader,
+    readTurn: async (id) => {
+      singleCalls.push(id);
+      return harness.reader.readTurn(id);
+    },
+    readTurns: async (ids) => {
+      batchCalls.push([...ids]);
+      return ids.map((id) => {
+        const turn = byId.get(id);
+        return turn ? { state: 'ready' as const, turn } : { state: 'missing' as const };
+      });
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await settle(idle, view);
+    const range = view.acquireRange(0, 12);
+    try {
+      await range.ready;
+      expect(batchCalls.length).toBeGreaterThan(0);
+      expect(singleCalls).toEqual([]);
+      expect(view.turnCount).toBe(12);
+      expect(view.turn(11)?.items).toEqual([{ type: 'text', text: 'turn-11' }]);
+    } finally {
+      range.release();
+    }
+  } finally {
+    view.dispose();
+  }
+});

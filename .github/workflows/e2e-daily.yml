@@ -51,8 +51,8 @@ jobs:
       - name: Check suite contract
         run: pnpm --filter @lody/e2e check
 
-      - name: Build OSS desktop and bundled CLI
-        run: pnpm --dir apps/electron build
+      - name: Build OSS desktop and bundled CLI for E2E
+        run: pnpm --dir apps/electron build:e2e
 
       - name: Run desktop journeys (Linux under Xvfb)
         if: runner.os == 'Linux'
@@ -62,7 +62,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p e2e/artifacts
-          xvfb-run -a pnpm --filter @lody/e2e "$SUITE" 2>&1 | tee e2e/artifacts/cucumber-output.log
+          xvfb-run -a -s "-screen 0 1440x900x24" pnpm --filter @lody/e2e "$SUITE" 2>&1 | tee e2e/artifacts/playwright-output.log
 
       - name: Run desktop journeys
         if: runner.os != 'Linux'
@@ -72,7 +72,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p e2e/artifacts
-          pnpm --filter @lody/e2e "$SUITE" 2>&1 | tee e2e/artifacts/cucumber-output.log
+          pnpm --filter @lody/e2e "$SUITE" 2>&1 | tee e2e/artifacts/playwright-output.log
 
       - name: Render failed journey videos
         if: failure()

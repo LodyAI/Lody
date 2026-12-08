@@ -59,12 +59,18 @@ import {
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { readPastedSessionLink } from '@/lib/session-deep-link';
+import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
 import { getInFlightSessionMentionPreviewOffsetX } from '@/lib/session-mention-drag';
 import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../today-dnd';
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
+import {
+  paintTodayLinks,
+  todayLinkAtPoint,
+  todayLinkRanges,
+  type TodayLinkRange,
+} from './link-highlights';
 
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
@@ -197,6 +203,8 @@ export class TodayEditorController {
   private pointerSelecting = false;
   /** Workspace whose session links may be pasted into a node. */
   workspaceId: string | null = null;
+  /** Workspace slug whose HTTP(S) conversation URLs may be pasted into a node. */
+  workspaceSlug: string | null = null;
   /** The viewer's local date (set by the host): where "Move to today" goes. */
   today: TodayDate | null = null;
   /** The last move between two days: one undo or redo steps both pages. */
@@ -219,6 +227,8 @@ export class TodayEditorController {
   private readonly listeners = new Set<() => void>();
   private version = 0;
   private readonly cleanups: Array<() => void> = [];
+  /** Links drawn in the node being edited, refreshed on every editor update. */
+  private links: TodayLinkRange[] = [];
 
   constructor(private readonly cache: TodayPageStoreCache) {
     this.editor = createEditor({
@@ -291,6 +301,7 @@ export class TodayEditorController {
         (event) => this.onEditorPaste(event),
         COMMAND_PRIORITY_HIGH
       ),
+      this.editor.registerUpdateListener(() => this.refreshLinks()),
       this.editor.registerUpdateListener(({ editorState }) => {
         const active = this.active;
         if (!active) return;
@@ -352,7 +363,6 @@ export class TodayEditorController {
     );
   }
 
-  // --- external store for React ------------------------------------------
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -497,6 +507,17 @@ export class TodayEditorController {
   getEditorRoot() {
     return this.root;
   }
+  /** The address of the link drawn under (x, y) in the node being edited. */
+  linkAtPoint(x: number, y: number): string | null {
+    return todayLinkAtPoint(this.links, x, y)?.href ?? null;
+  }
+
+  private refreshLinks() {
+    const root = this.root;
+    this.links = root && this.active ? todayLinkRanges(root) : [];
+    paintTodayLinks(root, this.links);
+  }
+
   getSurface() {
     return this.surface;
   }
@@ -510,7 +531,6 @@ export class TodayEditorController {
     return this.dragGhost;
   }
 
-  // --- drag and drop ------------------------------------------------------
   private dayRows(store: TodayPageStore, day: Element) {
     const nodes = new Map(this.rowsOf(store).map((node) => [node.id, node] as const));
     const rows: TodayDropRow[] = [];
@@ -595,6 +615,7 @@ export class TodayEditorController {
           ? siblings.length
           : siblings.indexOf(target.after as TodayNodeId) + 1;
     if (ids && source !== store) {
+      if (this.days.get(store.date) !== store) return;
       this.moveAcross(source, ids, store, { parentId, index }, target.expandParent);
       return;
     }
@@ -1123,7 +1144,6 @@ export class TodayEditorController {
     };
   }
 
-  // --- activation ---------------------------------------------------------
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
     if (!store.outline.getNode(nodeId)) return;
     this.selection = null;
@@ -1393,7 +1413,9 @@ export class TodayEditorController {
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
     const selection = this.selection;
-    const fragments = event.clipboardData && this.readPastedFragments(event.clipboardData);
+    const plainLinkPaste = isPlainLinkPasteShortcut(event);
+    const fragments =
+      event.clipboardData && this.readPastedFragments(event.clipboardData, plainLinkPaste);
     if (!selection || !fragments) return false;
     event.preventDefault();
     const { store } = selection;
@@ -1407,17 +1429,23 @@ export class TodayEditorController {
     return true;
   }
 
+  private resolvePastedSessionId(link: string): string | null {
+    return (
+      readPastedWorkspaceSessionLink(link, {
+        workspaceId: this.workspaceId,
+        workspaceSlug: this.workspaceSlug,
+      })?.sessionId ?? null
+    );
+  }
+
   /**
    * Clipboard blocks: our structured payload as is, or outline-parsed text
    * with this workspace's conversation links turned into mentions.
    */
-  private readPastedFragments(data: DataTransfer): TodayFragment[] | null {
+  private readPastedFragments(data: DataTransfer, plainLinkPaste = false): TodayFragment[] | null {
     const fragments = readClipboard(data);
-    if (!fragments || data.getData(TODAY_CLIPBOARD_MIME)) return fragments;
-    return linkifyTodayFragments(
-      fragments,
-      (link) => readPastedSessionLink(link, this.workspaceId)?.sessionId ?? null
-    );
+    if (!fragments || data.getData(TODAY_CLIPBOARD_MIME) || plainLinkPaste) return fragments;
+    return linkifyTodayFragments(fragments, (link) => this.resolvePastedSessionId(link));
   }
 
   private onEditorPaste(event: ClipboardEvent | InputEvent | KeyboardEvent | null): boolean {
@@ -1426,14 +1454,14 @@ export class TodayEditorController {
     const data = event.clipboardData;
     const structured = data.getData(TODAY_CLIPBOARD_MIME);
     const text = data.getData('text/plain');
-    const resolve = (link: string) =>
-      readPastedSessionLink(link, this.workspaceId)?.sessionId ?? null;
+    const plainLinkPaste = isPlainLinkPasteShortcut(event);
     let fragments: TodayFragment[] | null;
     if (structured || text.includes('\n')) {
-      fragments = this.readPastedFragments(data);
+      fragments = this.readPastedFragments(data, plainLinkPaste);
     } else {
+      if (plainLinkPaste) return false;
       // One line: keep it verbatim, only turning conversation links into mentions.
-      const rich = linkifyTodayText(text, resolve);
+      const rich = linkifyTodayText(text, (link) => this.resolvePastedSessionId(link));
       if (rich.mentions.length === 0 && rich.text === text) return false;
       fragments = [{ ...rich, children: [] }];
     }
@@ -1552,6 +1580,8 @@ export class TodayEditorController {
   }
 
   deactivate(notify = true) {
+    this.links = [];
+    paintTodayLinks(this.root, this.links);
     this.binding?.dispose();
     this.binding = null;
     this.active?.store.undo.endGroup();
@@ -1565,6 +1595,8 @@ export class TodayEditorController {
   /** Ref callback of the active row's editable element. */
   attachRoot = (element: HTMLElement | null) => {
     if (element === this.root) return;
+    this.links = [];
+    paintTodayLinks(this.root, this.links);
     this.binding?.dispose();
     this.binding = null;
     this.root = element;
@@ -1624,7 +1656,6 @@ export class TodayEditorController {
     this.apply(store, focus);
   }
 
-  // --- keys ---------------------------------------------------------------
   /**
    * The selection as offsets. The browser moves the DOM caret before Lexical
    * hears `selectionchange` (e.g. Home then Backspace): read the live DOM
@@ -1753,7 +1784,6 @@ export class TodayEditorController {
     return true;
   }
 
-  // --- keys (outline) -----------------------------------------------------
   private onKeyDown(event: KeyboardEvent): boolean {
     const active = this.active;
     const root = this.root;

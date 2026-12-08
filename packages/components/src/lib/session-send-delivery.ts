@@ -1,11 +1,18 @@
 import { requestFailureCode } from './e2ee-actionable-failure';
+import { commitSessionState } from './session-store-commit';
 import {
+  getMachineRoomId,
+  getSessionCancelRequestMarker,
   RoostCloudHistoryRequestError,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
   isSessionHistoryPendingForDispatch,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
+  machineSupportsSessionCancelPolicy,
   normalizeSessionTurnInputConfig,
+  OPERATION_INBOX_PROTOCOL_VERSION,
   queuedInputEvidence,
   type MachineId,
   type MessageQueueItem,
@@ -36,8 +43,10 @@ const log = debug('lody:session-send');
 export type SessionSendDelivery =
   | { kind: 'history' }
   | { kind: 'queue' }
-  | { kind: 'dispatch' }
+  | { kind: 'dispatch'; interruptTurnId?: string }
   | { kind: 'guide'; expectedTurnId: string };
+
+export type HistorySendDelivery = Exclude<SessionSendDelivery, { kind: 'queue' }>;
 
 export type UserTurnSend = {
   sessionId: SessionId;
@@ -59,13 +68,15 @@ export type SessionSendRuntime = Pick<
   WorkspaceRuntime,
   'writer' | 'sendResources' | 'requestSessionDispatchTurn' | 'requestSessionSteer'
 > & {
-  // Streams hosts await writes directly. A buffered Repo supplies its flush.
-  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'> &
-    Partial<Pick<WorkspaceRuntime['repo'], 'flush'>>;
+  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'>;
 } & Partial<
     Pick<
       WorkspaceRuntime,
-      'isMachineRpcUnreachable' | 'contentMode' | 'prepareEncryptedDispatch' | 'attachmentToken'
+      | 'isMachineRpcUnreachable'
+      | 'contentMode'
+      | 'prepareEncryptedDispatch'
+      | 'attachmentToken'
+      | 'requestSessionCancel'
     >
   >;
 
@@ -80,9 +91,9 @@ export async function persistHumanInputReceipt(
   if (!userId) throw new Error('Human input requires an explicit user identity');
   await runtime.sendResources.withSessionStore(
     sessionId,
-    (store) => {
+    async (store) => {
       if (store.getState().humanInputReceipts?.[entry.id]?.userId === userId) return;
-      store.setState((draft: SessionDocDraft) => {
+      await commitSessionState(store, (draft: SessionDocDraft) => {
         draft.humanInputReceipts ??= {};
         draft.humanInputReceipts[entry.id] = { userId };
       });
@@ -353,6 +364,8 @@ export async function prepareSignedIntent(
       throw notSent('sessions.sendError.e2eeNotReady');
     if (/^(?:e2ee_)?(?:revoked|unauthorized|device_revoked|member_removed)$/.test(code ?? ''))
       throw notSent('sessions.sendError.e2eeRevoked');
+    if (/^(?:e2ee_)?upgrade[-_]required$/.test(code ?? ''))
+      throw notSent('sessions.sendError.e2eeUpgradeRequired');
     throw notSent('sessions.sendError');
   }
 }
@@ -451,6 +464,8 @@ export async function dispatchUserTurn(
     entry?: SessionHistory;
     inputConfig?: SessionTurnInputConfig;
     machineId?: MachineId | null;
+    /** Skip re-persisting the human-input receipt when `writeUserTurn` just persisted it. */
+    receiptPersisted?: boolean;
     onAccepted?: () => void;
     /**
      * Present for direct browser Roost writes: wait for Streams upload ACK
@@ -461,11 +476,13 @@ export async function dispatchUserTurn(
     signal?: AbortSignal;
   }
 ): Promise<void> {
-  const entry = (await readUserTurn(runtime, sessionId, userTurnId)) ?? options?.entry;
+  const entry = options?.entry ?? (await readUserTurn(runtime, sessionId, userTurnId));
   const inputConfig = options?.inputConfig ?? normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
   const timestamp = entry?.timestamp;
-  if (userId) await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  if (userId && !options?.receiptPersisted) {
+    await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  }
   let allowPlaintextFastPath = true;
   if (options?.waitForUploadAck) {
     allowPlaintextFastPath = await awaitRoostUploadAck(
@@ -626,7 +643,6 @@ async function promoteGuideToFollowUp(
   // A started, terminal or removed turn is not repairable.
   if (!promoted) return;
   await dispatchUserTurn(runtime, sessionId, userTurnId, options);
-  await runtime.repo.flush?.();
 }
 
 /**
@@ -748,6 +764,86 @@ export async function steerUserTurn(
   }
 }
 
+/**
+ * Cancel an active turn with explicit `stop` (pauses drafts and Inbox) or
+ * `interrupt` (leaves queued input eligible to run next) semantics.
+ *
+ * Invariants:
+ * - Never writes a raw `lastCanceledTurn` marker for `interrupt` on daemons
+ *   lacking `sessionCancelPolicy` (older daemons treat raw markers as Stop).
+ * - Awaits local commits only, never `repo.flush()`.
+ */
+export async function cancelSessionTurn(
+  runtime: SessionSendRuntime,
+  sessionId: SessionId,
+  turnId: string,
+  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null }
+): Promise<void> {
+  const roomId = getSessionRoomId(sessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  const resolvedMachineId = options.machineId ?? (meta?.machineId as MachineId | undefined);
+  const machine = resolvedMachineId
+    ? await runtime.repo.getDocMeta(getMachineRoomId(resolvedMachineId))
+    : undefined;
+  const isInterrupt = options.mode === 'interrupt';
+  const supportsInbox = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
+    OPERATION_INBOX_PROTOCOL_VERSION
+  );
+  const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+  const persistControlRequest = Boolean(
+    cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
+  );
+
+  if (resolvedMachineId && runtime.requestSessionCancel) {
+    void runtime
+      .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
+        timeoutMs: 2_000,
+        ...(cancelId ? { cancelId } : {}),
+        ...(isInterrupt && supportsInbox ? { pauseInbox: false } : {}),
+      })
+      .then((response) => {
+        if (response && !response.success) {
+          log(
+            'session %s rpc failed for %s/%s: %s',
+            options.mode,
+            sessionId,
+            turnId,
+            response.error
+          );
+        }
+      })
+      .catch((error) => {
+        log('session %s rpc threw for %s/%s: %o', options.mode, sessionId, turnId, error);
+      });
+  }
+
+  if (!isInterrupt || persistControlRequest) {
+    await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
+      sessionStore.setState((draft: SessionDocDraft) => {
+        if (!isInterrupt) {
+          for (const item of draft.mq ?? []) item.paused = true;
+        }
+        if (persistControlRequest && cancelId) {
+          draft.cancelRequest = {
+            id: cancelId,
+            turnId,
+            // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
+            pauseInbox: isInterrupt ? false : undefined,
+          };
+        }
+      });
+    });
+    await runtime.writer.upsertDocMeta(roomId, {
+      lastCanceledTurn:
+        persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
+    } as Partial<SessionMeta>);
+  }
+}
+
 /** Delivery for a send that was held in memory until its attachments were ready. */
 export async function deliverUserTurn(
   runtime: SessionSendRuntime,
@@ -764,6 +860,12 @@ export async function deliverUserTurn(
   }
 ): Promise<void> {
   if (send.delivery.kind === 'dispatch') {
+    if (send.delivery.interruptTurnId) {
+      await cancelSessionTurn(runtime, send.sessionId, send.delivery.interruptTurnId, {
+        mode: 'interrupt',
+        machineId: send.targetMachineId ?? null,
+      });
+    }
     await dispatchUserTurn(runtime, send.sessionId, send.entry.id, {
       entry: send.entry,
       machineId: send.targetMachineId ?? null,

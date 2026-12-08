@@ -106,6 +106,7 @@ export default defineConfig((context) => {
             '@devframes/hub',
             '@devframes/json-render',
             '@lody/cli-supervisor',
+            '@lody/platform',
             '@lody/shared',
             'devframe',
             'effect'
@@ -182,6 +183,9 @@ export default defineConfig((context) => {
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
+                return 'decimal'
+              }
               // Keep the Pele diagram runtime in one guarded chunk.
               // Rejected: letting Rollup freely hoist these deps can mix
               // diagram-only runtime into ordinary renderer chunks.
@@ -194,7 +198,10 @@ export default defineConfig((context) => {
         }
       },
       plugins: [
-        stylex.vite(componentsStylexOptions),
+        stylex.vite({
+          ...componentsStylexOptions,
+          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+        }),
         loroCrdtWasmUrlWorkaround(),
         react(),
         wasm(),

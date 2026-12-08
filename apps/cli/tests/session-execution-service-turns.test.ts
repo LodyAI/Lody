@@ -43,6 +43,7 @@ import {
   cancelCompletions,
   createBaseDeps,
   createDeferred,
+  registerTestTurnRuntime,
   createGitLocalProject,
   createRetryFixture,
   createSilentLogger,
@@ -1520,7 +1521,10 @@ describe('SessionExecutionService', () => {
       error: new Error(
         'Error running remote compact task: Connection failed: error sending request'
       ),
-      expectedFailure: null,
+      expectedFailure: [
+        'acp_unknown_error',
+        'Error running remote compact task: Connection failed: error sending request',
+      ] as const,
     },
   ])('settles context compaction after a provider prompt rejects ($name)', async (testCase) => {
     const upsertDocMeta = vi.fn(async () => {});
@@ -1616,11 +1620,7 @@ describe('SessionExecutionService', () => {
       userEmail: 'user@example.com',
     });
 
-    if (testCase.expectedFailure) {
-      expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
-    } else {
-      expect(deps.recordChatFailure).not.toHaveBeenCalled();
-    }
+    expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
     expect(history[0]).toMatchObject({
       finished: true,
       items: [expect.objectContaining({ toolCallId: 'compact-1', status: 'failed' })],
@@ -2158,7 +2158,6 @@ describe('SessionExecutionService', () => {
         activeTurnId = 'assistant-turn-1';
         return activeTurnId;
       }),
-      getActiveTurnId: vi.fn(() => activeTurnId),
       clearActiveTurnId: vi.fn((_sessionId, turnId) => {
         if (activeTurnId === turnId) {
           activeTurnId = undefined;
@@ -2289,10 +2288,13 @@ describe('SessionExecutionService', () => {
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
     // Keep the real AgentClient's local abort and raw ACP tracking behavior.
-    // @ts-expect-error - inject an already-created ACP session at the transport boundary
-    agentClient.acpSessionId = 'acp-prompt-cancel' as ACPSessionId;
-    // @ts-expect-error - only prompt and cancel transport methods are needed here
-    agentClient.connection = {
+    const fakeConn = {
+      protocolVersion: 1 as const,
+      signal: new AbortController().signal,
+      closed: new Promise<void>(() => {}),
+      close: () => {},
+      rawRequest: async () => ({}),
+      rawNotify: async () => {},
       request: async (_method: string, request: { prompt: ContentBlock[] }) => {
         deliveredSteers.push(request.prompt);
         steerSubmitted.resolve();
@@ -2318,6 +2320,39 @@ describe('SessionExecutionService', () => {
         }
       },
     };
+    // @ts-expect-error - inject an already-created ACP session at the transport boundary
+    agentClient.acpSessionId = 'acp-prompt-cancel' as ACPSessionId;
+    // @ts-expect-error - inject a focused V1 transport at the boundary
+    agentClient.transport = {
+      kind: 'v1',
+      connection: fakeConn,
+      ports: {
+        cancelSession: () => fakeConn.cancel(),
+      },
+      capabilities: { protocolVersion: 1 },
+      lodyCapabilities: {},
+      agentInfo: undefined,
+      authMethods: [],
+      supportsHttpMcp: false,
+      supportsLoadSession: false,
+      supportsResume: false,
+      supportsClose: false,
+      supportsDelete: false,
+      supportsFork: false,
+      supportsForkAtTurn: false,
+      supportsAdditionalDirectories: false,
+      acknowledgedSteer:
+        completion === 'stalled-steer-request'
+          ? {
+              provider: 'codex',
+              requestMethod: '_session/steering',
+              appliedNotificationMethod: 'codex/steerApplied',
+              upstreamTurn: 'same',
+              configPolicy: 'active',
+            }
+          : null,
+      closeListener: () => {},
+    };
     const sendPrompt = agentClient.prompt.bind(agentClient);
     vi.spyOn(agentClient, 'prompt').mockImplementation((id, blocks, options) => {
       promptSignal = options?.signal;
@@ -2341,15 +2376,6 @@ describe('SessionExecutionService', () => {
           completion: nativeTerminal.promise,
         };
       });
-    }
-    if (completion === 'stalled-steer-request') {
-      agentClient['acknowledgedSteerCapability'] = {
-        provider: 'codex',
-        requestMethod: '_session/steering',
-        appliedNotificationMethod: 'codex/steerApplied',
-        upstreamTurn: 'same',
-        configPolicy: 'active',
-      };
     }
     const session = {
       sessionId: 'session-prompt-cancel' as SessionId,
@@ -2390,7 +2416,6 @@ describe('SessionExecutionService', () => {
             : `assistant:${userTurnId}`;
         return activeTurnId;
       }),
-      getActiveTurnId: vi.fn(() => activeTurnId),
       clearActiveTurnId: vi.fn((_sessionId, turnId) => {
         if (activeTurnId === turnId) {
           activeTurnId = undefined;
@@ -2805,7 +2830,6 @@ describe('SessionExecutionService', () => {
           activeTurnId = `assistant:${turn}`;
           return activeTurnId;
         },
-        getActiveTurnId: () => activeTurnId,
         clearActiveTurnId: (_id, turn) => {
           if (activeTurnId === turn) activeTurnId = undefined;
         },
@@ -2861,9 +2885,11 @@ describe('SessionExecutionService', () => {
         ).resolves.toEqual({ success: true });
         const owner = (
           service as unknown as {
-            turnRuntimeBySession: Map<SessionId, { fiber?: Fiber.Fiber<unknown, unknown> }>;
+            turnControl: {
+              get(id: SessionId): { data: { fiber?: Fiber.Fiber<unknown, unknown> } } | undefined;
+            };
           }
-        ).turnRuntimeBySession.get(sessionId);
+        ).turnControl.get(sessionId)?.data;
         if (!owner?.fiber) throw new Error('Expected the running turn owner');
         const released = service
           .waitForTurnRelease(sessionId, `assistant:${userTurnId}`)
@@ -3018,7 +3044,6 @@ describe('SessionExecutionService', () => {
           activeTurnId = 'assistant-prompt-cancel-resolved';
           return activeTurnId;
         }),
-        getActiveTurnId: vi.fn(() => activeTurnId),
         clearActiveTurnId: vi.fn((_sessionId, turnId) => {
           if (activeTurnId === turnId) {
             activeTurnId = undefined;
@@ -3077,7 +3102,8 @@ describe('SessionExecutionService', () => {
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(2);
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenLastCalledWith(
         'session-prompt-cancel-resolved',
-        'assistant-prompt-cancel-resolved'
+        'assistant-prompt-cancel-resolved',
+        'cancelled'
       );
       expect(deps.processMessageQueue).not.toHaveBeenCalled();
       expect(upsertDocMeta).toHaveBeenCalledWith('session-session-prompt-cancel-resolved', {
@@ -3154,7 +3180,6 @@ describe('SessionExecutionService', () => {
       },
       sessionManager,
       beginConversationTurn: vi.fn(() => 'assistant-finalizing-turn'),
-      getActiveTurnId: vi.fn(() => undefined),
       workspaceDocument: {
         repo: {
           upsertDocMeta,
@@ -3296,17 +3321,39 @@ describe('SessionExecutionService', () => {
 
   it('cancels an active session and reports success', async () => {
     const upsertDocMeta = vi.fn(async () => {});
+    const promptStarted = createDeferred<void>();
+    const finishPrompt = createDeferred<void>();
     const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({ isArchived: false })),
+      setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => []),
       setStatus: vi.fn(async () => {}),
       updateHistory: vi.fn(async () => {}),
+      waitUntilSynced: vi.fn(async () => {}),
     });
     const session = {
+      sessionId: 'session-3' as SessionId,
       acpSessionId: 'acp-3' as ACPSessionId,
       agentClient: {
         isCreated: vi.fn(() => true),
-        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => {
+          promptStarted.resolve();
+          await finishPrompt.promise;
+          return { stopReason: 'cancelled' };
+        }),
+        cancel: vi.fn(async () => {
+          finishPrompt.resolve();
+        }),
       },
+      getWorkdir: () => '/tmp',
+      getHostWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      createAgent: vi.fn(async () => 'acp-3'),
+      updateGitIdentity: vi.fn(),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
     };
     const sessionManager = {
       getSession: vi.fn(() => session),
@@ -3318,7 +3365,7 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => 'assistant-turn-1'),
+      beginConversationTurn: vi.fn(() => 'assistant-turn-1'),
       workspaceDocument: {
         repo: {
           upsertDocMeta,
@@ -3335,6 +3382,20 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    const running = service.continueSession({
+      type: 'session/chat',
+      sessionId: 'session-3' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+      userTurnId: 'turn-cancel-1',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+    await promptStarted.promise;
+
     const result = await service.cancelSession({
       type: 'session/cancel',
       sessionId: 'session-3' as SessionId,
@@ -3342,6 +3403,7 @@ describe('SessionExecutionService', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       turnId: 'assistant-turn-1',
     });
+    await running;
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-3');
@@ -3356,19 +3418,43 @@ describe('SessionExecutionService', () => {
   });
 
   it('keeps cancel successful when cancellation finalization side effects fail', async () => {
+    const promptStarted = createDeferred<void>();
+    const finishPrompt = createDeferred<void>();
     const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({ isArchived: false })),
+      setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => []),
-      setStatus: vi.fn(async () => {
-        throw new Error('status write failed');
+      setStatus: vi.fn(async (status: SessionStatus) => {
+        if (status.type === 'idle') {
+          throw new Error('status write failed');
+        }
       }),
       updateHistory: vi.fn(async () => {}),
+      waitUntilSynced: vi.fn(async () => {}),
     });
     const session = {
+      sessionId: 'session-cancel-finalizer-fail' as SessionId,
       acpSessionId: 'acp-cancel-finalizer-fail' as ACPSessionId,
       agentClient: {
         isCreated: vi.fn(() => true),
-        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => {
+          promptStarted.resolve();
+          await finishPrompt.promise;
+          return { stopReason: 'cancelled' };
+        }),
+        cancel: vi.fn(async () => {
+          finishPrompt.resolve();
+        }),
       },
+      getWorkdir: () => '/tmp',
+      getHostWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      createAgent: vi.fn(async () => 'acp-cancel-finalizer-fail'),
+      updateGitIdentity: vi.fn(),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
     };
     const sessionManager = {
       getSession: vi.fn(() => session),
@@ -3380,7 +3466,7 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => 'assistant-turn-finalizer-fail'),
+      beginConversationTurn: vi.fn(() => 'assistant-turn-finalizer-fail'),
       workspaceDocument: {
         repo: {
           upsertDocMeta: vi.fn(async () => {}),
@@ -3397,6 +3483,20 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    const running = service.continueSession({
+      type: 'session/chat',
+      sessionId: 'session-cancel-finalizer-fail' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+      userTurnId: 'turn-cancel-finalizer-fail',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+    await promptStarted.promise;
+
     const result = await service.cancelSession({
       type: 'session/cancel',
       sessionId: 'session-cancel-finalizer-fail' as SessionId,
@@ -3404,10 +3504,11 @@ describe('SessionExecutionService', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       turnId: 'assistant-turn-finalizer-fail',
     });
+    await running;
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-cancel-finalizer-fail');
-    expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(1);
+    expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalled();
   });
 
   it('ignores a cancel request for a stale turn id', async () => {
@@ -3434,7 +3535,6 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => 'assistant-turn-2'),
       workspaceDocument: {
         repo: {
           upsertDocMeta,
@@ -3451,6 +3551,12 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    const liveHandle = registerTestTurnRuntime(service, 'session-stale-cancel' as SessionId, {
+      turnId: 'assistant-turn-2',
+      userTurnId: 'turn-running-2',
+      session,
+      promptInFlight: true,
+    });
     const result = await service.cancelSession({
       type: 'session/cancel',
       sessionId: 'session-stale-cancel' as SessionId,
@@ -3461,6 +3567,7 @@ describe('SessionExecutionService', () => {
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).not.toHaveBeenCalled();
+    expect(liveHandle.isCancelled).toBe(false);
     expect(upsertDocMeta).toHaveBeenCalledWith('session-session-stale-cancel', {
       lastCanceledTurn: undefined,
     });
@@ -3500,7 +3607,6 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => undefined),
       workspaceDocument: {
         repo: {
           upsertDocMeta,

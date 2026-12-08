@@ -18,7 +18,7 @@ DSH 的、以团队 ID 签名并启用 hardened runtime 的 Lody Helper。宿主
 
 ## 原因与决策
 
-[使用 Lody 内置 Node 运行 DSH](2026-09-16-dsh-bundled-node-runtime.zh.md) 让宿主通过
+使用 Lody 内置 Node 运行 DSH 让宿主通过
 `process.execPath` 启动 DSH，而打包后的桌面端中它就是 Lody Helper。那个决策修好了在用户
 Node 上静默退出的问题，但同时把 DSH 挪进了一个以产品团队 ID 签名、并且
 `hardenedRuntime: true` 的进程。DSH 的本地插件（`dsh-subprocess-local`、
@@ -75,4 +75,4 @@ Apple 文档中的例外清单推断，而非在 Lody 的产物上观察到；�
 ## 集成
 
 - [Lody PR #776](https://github.com/LodyAI/Lody/pull/776)
-- 承接[使用 Lody 内置 Node 运行 DSH](2026-09-16-dsh-bundled-node-runtime.zh.md)
+- 承接使用 Lody 内置 Node 运行 DSH

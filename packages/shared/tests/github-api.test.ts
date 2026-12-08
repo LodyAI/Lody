@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GitHubFileTooLargeError,
   githubCreatePRReviewComment,
+  githubEnablePullRequestAutoMerge,
   githubFetchBranches,
   githubFetchBranchesFirstPage,
   githubFetchBranchesPage,
@@ -16,8 +17,147 @@ import {
   githubFetchPullRequestDetails,
   githubFetchPullRequestReviews,
   githubSearchBranches,
+  githubMergePullRequest,
+  isGitHubAutoMergeCleanStatusError,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
+
+describe('GitHub pull request merge', () => {
+  const base = 'https://api.github.com/repos/owner/repo/pulls/42/merge';
+  const uuid = '630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42';
+  const sha = 'a'.repeat(40);
+  const input = { method: 'squash', sha } as const;
+  const requiresQueue = () =>
+    Response.json({ message: 'Changes must be made through the merge queue' }, { status: 405 });
+  const pending = {
+    status: 'pending',
+    details: { uuid, message: 'Pending', merge_action: 'merge_queue', expected_head_sha: sha },
+  };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([202, 409])('confirms actual enqueue after a %s pending response', async (status) => {
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url === base && options.method === 'PUT') return requiresQueue();
+      if (url === `${base}-async` && options.method === 'PUT') {
+        expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        return Response.json(pending, { status });
+      }
+      if (url === `${base}-async/${uuid}` && options.method === undefined) {
+        return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).resolves.toEqual({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+  });
+
+  it('preserves a confirmed direct merge and never retries unrelated GitHub errors as enqueue', async () => {
+    let response = Response.json({ sha, merged: true, message: 'Merged' });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url !== base) throw new Error(`Unexpected request to ${url}`);
+      return response;
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).resolves.toEqual({
+      sha,
+      merged: true,
+      message: 'Merged',
+    });
+    for (const status of [403, 405, 409]) {
+      response = Response.json({ message: 'Head not eligible' }, { status });
+      await expect(
+        githubMergePullRequest('fake-token', 'owner/repo', 42, input)
+      ).rejects.toMatchObject({ status, message: 'Head not eligible' });
+    }
+  });
+
+  it('surfaces queue rejection and never follows a pending request for a different head', async () => {
+    let existing = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === base) return requiresQueue();
+      if (url === `${base}-async`) {
+        return existing
+          ? Response.json(
+              { ...pending, details: { ...pending.details, expected_head_sha: 'b'.repeat(40) } },
+              { status: 409 }
+            )
+          : Response.json(pending, { status: 202 });
+      }
+      if (!existing && url === `${base}-async/${uuid}`) {
+        return Response.json({ status: 'failed', details: { message: 'Required review missing' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).rejects.toThrow(
+      'Required review missing'
+    );
+    existing = true;
+    await expect(
+      githubMergePullRequest('fake-token', 'owner/repo', 42, input)
+    ).rejects.toMatchObject({ status: 409, message: 'Pending' });
+  });
+
+  it('enqueues directly via merge-async when mergeQueue is true without hitting /merge first', async () => {
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      if (url === `${base}-async` && options?.method === 'PUT') {
+        expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(
+      githubMergePullRequest('fake-token', 'owner/repo', 42, { ...input, mergeQueue: true })
+    ).resolves.toEqual({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+  });
+
+  it('shapes GraphQL auto-merge requests and classifies clean-status errors', async () => {
+    const requests: Array<{ variables: Record<string, unknown> }> = [];
+    let returnCleanStatusError = false;
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      expect(url).toBe('https://api.github.com/graphql');
+      const body = JSON.parse(String(options?.body)) as { variables: Record<string, unknown> };
+      requests.push(body);
+      if (returnCleanStatusError) {
+        return Response.json({ errors: [{ message: 'Pull request is in clean status' }] });
+      }
+      return Response.json({
+        data: {
+          enablePullRequestAutoMerge: {
+            pullRequest: {
+              isInMergeQueue: false,
+              mergeQueueEntry: null,
+              autoMergeRequest: { mergeMethod: 'SQUASH' },
+            },
+          },
+        },
+      });
+    });
+
+    await expect(
+      githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+        method: 'squash',
+        expectedHeadOid: sha,
+      })
+    ).resolves.toEqual({ enabled: true, queued: false, mergeMethod: 'squash' });
+    expect(requests[0]?.variables).toEqual({
+      input: { pullRequestId: 'PR_42', mergeMethod: 'SQUASH', expectedHeadOid: sha },
+    });
+
+    returnCleanStatusError = true;
+    const error = await githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+      method: 'squash',
+      expectedHeadOid: sha,
+    }).catch((err: unknown) => err);
+    expect(isGitHubAutoMergeCleanStatusError(error)).toBe(true);
+  });
+});
 
 describe('GitHub PR live reads', () => {
   afterEach(() => {
@@ -111,6 +251,28 @@ describe('GitHub PR live reads', () => {
           })
         );
       }
+      if (url === 'https://api.github.com/graphql') {
+        return new Response(
+          JSON.stringify({
+            data: {
+              repository: {
+                autoMergeAllowed: true,
+                mergeCommitAllowed: false,
+                squashMergeAllowed: true,
+                rebaseMergeAllowed: false,
+                mergeQueue: { id: 'MQ_1', configuration: { mergeMethod: 'SQUASH' } },
+                pullRequest: {
+                  isInMergeQueue: false,
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                  viewerCanEnableAutoMerge: true,
+                  viewerCanDisableAutoMerge: false,
+                },
+              },
+            },
+          })
+        );
+      }
       if (url.includes('/check-runs')) {
         return new Response(JSON.stringify({ check_runs: [] }));
       }
@@ -127,8 +289,9 @@ describe('GitHub PR live reads', () => {
       githubFetchCheckRuns('token', 'owner/repo', 'head-sha', options),
     ]);
 
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual([
+      'reload',
       'reload',
       'reload',
       'reload',
@@ -137,6 +300,15 @@ describe('GitHub PR live reads', () => {
     ]);
     await expect(githubFetchPullRequestDetails('token', 'owner/repo', 42)).resolves.toMatchObject({
       baseSha: 'base-sha',
+      allowedMergeMethods: ['squash'],
+      mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
+      autoMerge: {
+        enabled: false,
+        mergeMethod: null,
+        allowed: true,
+        viewerCanEnable: true,
+        viewerCanDisable: false,
+      },
     });
   });
 });

@@ -212,6 +212,19 @@ export function getSkillMentionReferencePath(item: SkillMentionItem): string {
   return item.skill.relativePath;
 }
 
+export function hasSkillMentionTarget(
+  items: readonly SkillMentionItem[],
+  allowedDirs: ReadonlySet<string> | null,
+  target: { source: ProjectSkillScope; path: string }
+): boolean {
+  return items.some(
+    (item) =>
+      item.scope === target.source &&
+      getSkillMentionReferencePath(item) === target.path &&
+      (!allowedDirs || isSkillMentionDirAllowed(item.dir, allowedDirs))
+  );
+}
+
 function formatSkillPathMarkdownDestination(path: string): string {
   return path.replace(/\\/g, '\\\\').replace(/\)/g, '\\)');
 }

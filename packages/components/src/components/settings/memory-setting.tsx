@@ -45,6 +45,8 @@ import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { MachineSettingsLink } from './machine-settings-link';
+import { useRequestedMachineSelection } from './machine-selection-request';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { useMemoryAssociations } from '@/hooks/use-memory-associations';
 import { useAppCapability } from '@/lib/app-platform';
@@ -71,6 +73,13 @@ type ProviderDefinition = {
 };
 const styles = stylex.create({
   stack: { display: 'flex', flexDirection: 'column', gap: space[4], minWidth: 0 },
+  statusWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+  },
   row: { display: 'flex', alignItems: 'center', gap: space[2] },
   machineDot: {
     flexShrink: 0,
@@ -212,10 +221,22 @@ export function MemoryProviderLogo({
   ) : null;
 }
 
-function MemoryRoleAvatar({ role }: { role: AgentRole }) {
+function MemoryRoleAvatar({ role, machineId }: { role: AgentRole; machineId: MachineId }) {
   const mobile = useIsMobile();
+  const { openSettings } = useOpenSettings();
   const trigger = (
-    <Button type="button" variant="ghost" size="small" icon aria-label={role.name}>
+    <Button
+      type="button"
+      variant="ghost"
+      size="small"
+      icon
+      aria-label={role.name}
+      onClick={() =>
+        openSettings('agent-roles', {
+          action: { kind: 'settings', tab: 'agent-roles', machineId, roleId: role.id },
+        })
+      }
+    >
       <span aria-hidden="true">{getAgentRoleEmoji(role)}</span>
     </Button>
   );
@@ -290,6 +311,7 @@ function MemorySearch({ value, onChange }: { value: string; onChange: (value: st
 
 /** The list is Lody's saved associations, never the complete external inventory. */
 export function MemoryAssociationList({
+  machineId,
   entries,
   inventory,
   onEdit,
@@ -299,6 +321,7 @@ export function MemoryAssociationList({
   onAssociateRole,
   getAssignedRoles,
 }: {
+  machineId?: MachineId;
   onAssociateRole?: (entry: MemoryAssociation) => void;
   getAssignedRoles?: (entry: MemoryAssociation) => readonly AgentRole[];
   entries: MemoryAssociation[];
@@ -374,7 +397,11 @@ export function MemoryAssociationList({
                         decides the row's height, and the row is not where that
                         list is read — the roles page is. */}
                     {assignedRoles.slice(0, SHOWN_ROLES).map((role) => (
-                      <MemoryRoleAvatar key={role.id} role={role} />
+                      <MemoryRoleAvatar
+                        key={role.id}
+                        role={role}
+                        machineId={machineId ?? role.machineId}
+                      />
                     ))}
                     {assignedRoles.length > SHOWN_ROLES ? (
                       <span
@@ -518,14 +545,11 @@ export function MemorySetting() {
   const onlineIds = useOnlineMachineIds();
   const remote = useAppCapability('remoteMachines');
   const inPane = useInSettingsPane();
-  const [selected, setSelected] = useState<MachineId | null>(null);
-  const machineId = remote
-    ? selected && machines.has(selected)
-      ? selected
-      : localId
-        ? localId
-        : (machines.keys().next().value ?? null)
-    : localId;
+  const [selected, setSelected] = useRequestedMachineSelection({
+    available: (machineId) => machines.has(machineId),
+    fallback: localId ?? machines.keys().next().value ?? null,
+  });
+  const machineId = remote ? selected : localId;
   const pills = useMemo(
     () =>
       [...machines.values()]
@@ -810,6 +834,7 @@ function ProviderRecords({
             }
           )}
         </span>
+        <MachineSettingsLink machineId={machineId} />
       </div>
     );
   // Each card below answers one unready state itself, naming the provider and
@@ -831,6 +856,7 @@ function ProviderRecords({
         supported={supported}
         busy={false}
         result={state.result}
+        machineId={machineId}
       />
     ) : null;
   // Only a provider this machine is known to have can be removed from it.
@@ -867,6 +893,7 @@ function ProviderRecords({
           logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
           name={provider.name}
           providerKey={provider.id}
+          machineId={machineId}
           configs={agentConfigs}
           agents={state.result?.agents ?? []}
           state={state}
@@ -914,6 +941,7 @@ function ProviderRecords({
             <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
           ) : entries.length ? (
             <MemoryAssociationList
+              machineId={machineId}
               entries={shown}
               inventory={state.result}
               getAssignedRoles={getAssignedRoles}
@@ -965,17 +993,30 @@ export function MemoryProviderStatus({
   supported,
   busy,
   result,
+  machineId,
 }: {
   provider: ProviderDefinition;
   online: boolean;
   supported: boolean;
   busy: boolean;
   result?: MemoryProviderResponse;
+  machineId?: MachineId;
 }) {
   const { t } = useTranslation();
-  if (!online) return <span {...stylex.props(catalog.meta)}>{t('settings.memory.offline')}</span>;
+  if (!online)
+    return (
+      <div {...stylex.props(styles.statusWithAction)}>
+        <span {...stylex.props(catalog.meta)}>{t('settings.memory.offline')}</span>
+        {machineId ? <MachineSettingsLink machineId={machineId} /> : null}
+      </div>
+    );
   if (!supported)
-    return <span {...stylex.props(catalog.meta)}>{t('settings.memory.unsupported')}</span>;
+    return (
+      <div {...stylex.props(styles.statusWithAction)}>
+        <span {...stylex.props(catalog.meta)}>{t('settings.memory.unsupported')}</span>
+        {machineId ? <MachineSettingsLink machineId={machineId} /> : null}
+      </div>
+    );
   if (busy) return <Spinner size="small" />;
   if (result?.status === 'ready') return null;
   return (
@@ -1181,6 +1222,7 @@ export function MemoryEditor({
                     supported={supported}
                     busy={state.busy}
                     result={state.result}
+                    machineId={machineId}
                   />
                 ) : null}
                 {entry || (available && tab === 'create') ? (
@@ -1292,10 +1334,12 @@ export function RoleMemoryPicker({
   machineId,
   value,
   onChange,
+  onAddMemory,
 }: {
   machineId: MachineId;
   value?: MemoryBinding;
   onChange: (value?: MemoryBinding) => void;
+  onAddMemory?: () => void;
 }) {
   const { t } = useTranslation();
   const { entries: saved } = useMemoryAssociations(machineId);
@@ -1328,7 +1372,14 @@ export function RoleMemoryPicker({
         <MemorySearch value={query} onChange={setQuery} />
       ) : null}
       {!entries.length ? (
-        <p {...stylex.props(catalog.meta)}>{t('settings.memory.emptyRole')}</p>
+        <div {...stylex.props(styles.stack)}>
+          <p {...stylex.props(catalog.meta)}>{t('settings.memory.emptyRole')}</p>
+          {onAddMemory ? (
+            <Button type="button" size="small" variant="secondary" onClick={onAddMemory}>
+              {t('settings.memory.addMemory', 'Add a memory')}
+            </Button>
+          ) : null}
+        </div>
       ) : (
         MEMORY_PROVIDERS.filter((provider) => !isAgentConnectProvider(provider.id)).map(
           (provider) => (

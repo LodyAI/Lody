@@ -82,10 +82,15 @@ export type FileWorkspaceHostLivenessSnapshot = {
 
 export interface FileWorkspaceProvider {
   readonly kind: CodeCollabProviderKind;
+  readonly supportsOnDemandQueries?: boolean;
   getState(): FileWorkspaceProviderState;
   listFiles(): Promise<readonly FileWorkspaceProviderEntry[]>;
   subscribeFiles?(callback: (files: readonly FileWorkspaceProviderEntry[]) => void): () => void;
   initializeDirectory?(directoryId: string): Promise<void>;
+  checkPaths?(paths: readonly string[]): Promise<{
+    readonly existing: readonly string[];
+    readonly directories?: readonly string[];
+  } | null>;
   searchFiles(query: string): Promise<readonly FileWorkspaceProviderEntry[]>;
   getFile(pathOrFileId: string): Promise<FileWorkspaceProviderEntry | null>;
   openFile(pathOrFileId: string): Promise<FileWorkspaceOpenResult>;

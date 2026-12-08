@@ -40,7 +40,7 @@ export class SessionForkPage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: 'Agents', exact: true }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });
@@ -143,18 +143,29 @@ export class SessionForkPage {
   }
 
   async verifyOriginAndCleanup(resources: SessionForkResources): Promise<void> {
+    const hideTerminal = this.page.getByRole('button', {
+      name: /^(Hide terminal panel|隐藏终端面板)$/u,
+    });
+    if (await hideTerminal.isVisible().catch(() => false)) {
+      await hideTerminal.click();
+      await expect(this.page.locator('.lody-terminal-panel')).toBeHidden();
+    }
     const originPrefix = this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u);
-    await originPrefix.locator('..').getByRole('button').click();
+    const originButton = originPrefix.locator('..').getByRole('button');
+    await originButton.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await originButton.click();
     await expect.poll(() => this.currentSessionId()).toBe(resources.sourceSessionId);
     await expect(this.page.getByText(SOURCE_PROMPT, { exact: true })).toBeVisible();
     await expect(this.assistantResponse()).toBeVisible();
 
     await this.navigateToSession(resources.targetSessionId);
     await expect
-      .poll(
-        () => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath),
-        { intervals: [1_000, 2_000] }
-      )
+      .poll(() => this.listTerminalsDuringCleanup(resources.targetSessionId))
+      .not.toEqual([]);
+    await expect
+      .poll(() => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath), {
+        intervals: [1_000, 2_000],
+      })
       .toBe(true);
     await this.archiveAndDeleteCurrentSession(resources.targetSessionId);
     await expect
@@ -177,10 +188,10 @@ export class SessionForkPage {
     await expect(this.assistantResponse()).toBeVisible();
     await this.archiveAndDeleteCurrentSession(resources.sourceSessionId);
     await expect
-      .poll(
-        () => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath),
-        { timeout: 30_000, intervals: [1_000, 2_000] }
-      )
+      .poll(() => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath), {
+        timeout: 30_000,
+        intervals: [1_000, 2_000],
+      })
       .toBe(false);
   }
 
@@ -229,6 +240,15 @@ export class SessionForkPage {
       })
       .not.toBe(sourceSessionId);
     const targetSessionId = this.currentSessionId();
+    await expect(this.page.getByText(SOURCE_PROMPT, { exact: true })).toBeVisible();
+    await expect(this.assistantResponse()).toBeVisible();
+    await expect(
+      this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u)
+    ).toBeVisible();
+    await this.page
+      .locator('[data-keyboard-nav="composer"]')
+      .fill('Continue the fork to materialize its ACP session.');
+    await this.page.getByRole('button', { name: /^(Send|发送)$/u }).click();
     await expect
       .poll(
         () => this.fixture.readEvents().filter((entry) => entry.event === 'session-fork').length,
@@ -245,11 +265,6 @@ export class SessionForkPage {
     expect(forkEvent.pid).not.toBe(source.agentPid);
     expect(forkEvent.cwd).toEqual(expect.any(String));
 
-    await expect(this.page.getByText(SOURCE_PROMPT, { exact: true })).toBeVisible();
-    await expect(this.assistantResponse()).toBeVisible();
-    await expect(
-      this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u)
-    ).toBeVisible();
     await expect.poll(() => existsSync(forkEvent.cwd!)).toBe(true);
 
     return {

@@ -47,6 +47,9 @@ vi.mock('../src/components/settings/settings-data-cache', async (importOriginal)
     usageCalendar: null,
   }),
   useSettingsUsageDay: () => ({ day: undefined, loading: false }),
+  useSettingsUsageTimeline: (range: 'day' | 'week' | 'month' | 'total' | null) =>
+    range ? usageCache.value?.usageTimelineByRange[range] : undefined,
+  useSettingsUsageCalendar: () => undefined,
 }));
 
 const route = vi.hoisted(() => ({ pathname: '/acme/settings/ai-usage' }));
@@ -54,6 +57,7 @@ const navigateMock = vi.fn();
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
+  useRouter: () => ({ navigate: navigateMock }),
   useParams: () => ({ workspaceName: 'acme' }),
   useLocation: () => ({ pathname: route.pathname }),
 }));
@@ -188,9 +192,11 @@ describe('SettingsCategoryList', () => {
     root = createRoot(container);
     await act(async () =>
       root?.render(
-        <Provider store={store}>
-          <BetaFeaturesSection />
-        </Provider>
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <BetaFeaturesSection />
+          </Provider>
+        </TestCloudPlatformProvider>
       )
     );
     const control = container.querySelector<HTMLElement>(
@@ -233,10 +239,12 @@ describe('SettingsCategoryList', () => {
     root = createRoot(container);
     await act(async () => {
       root?.render(
-        <Provider store={store}>
-          <ExperimentalFeaturesSection />
-          <BetaFeaturesSection />
-        </Provider>
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ExperimentalFeaturesSection />
+            <BetaFeaturesSection />
+          </Provider>
+        </TestCloudPlatformProvider>
       );
     });
     expect(container.textContent).not.toContain('Review agent');
@@ -347,6 +355,35 @@ describe('SettingsCategoryList', () => {
       params: { workspaceName: 'acme' },
       search: expect.any(Function),
     });
+  });
+
+  it('groups the mobile list like the desktop nav, without sub-pages', async () => {
+    await renderList();
+
+    const groups = [...container!.querySelectorAll('section')].map((section) => ({
+      heading: section.querySelector('h2')?.textContent ?? null,
+      items: [...section.querySelectorAll<HTMLElement>('[data-settings-tab-id]')].map(
+        (item) => item.dataset.settingsTabId
+      ),
+    }));
+    expect(groups).toEqual([
+      { heading: null, items: ['preferences'] },
+      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects'] },
+      { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
+      { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
+      { heading: null, items: ['about'] },
+    ]);
+  });
+
+  it('keeps the usage group when the native app hides billing', async () => {
+    Object.defineProperty(window, 'Capacitor', {
+      configurable: true,
+      value: { getPlatform: () => 'ios' },
+    });
+    await renderList();
+
+    const usage = container!.querySelector<HTMLElement>('[data-settings-tab-id="ai-usage"]');
+    expect(usage?.closest('section')?.querySelector('h2')?.textContent).toBe('Usage & billing');
   });
 
   it('lists Machines in a workspace without other members', async () => {

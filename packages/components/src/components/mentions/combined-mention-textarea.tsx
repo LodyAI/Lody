@@ -2,10 +2,14 @@ import { cn } from '@/lib/utils';
 import * as stylex from '@stylexjs/stylex';
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { useMentionFileSearch } from './file-search/use-file-search';
+import { createShortcutDependencyResolver } from './mention-prompt-shortcut-source';
 import { useShortcutMentionSource } from './use-shortcut-mention-source';
 import { shortcutComposerScope } from './shortcut-composer-state';
 import * as React from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import {
   type MentionFileSourceKind,
   type MentionSurface,
@@ -838,13 +842,6 @@ export const CombinedMentionTextarea = React.forwardRef<
     },
     ref
   ) => {
-    const liveShortcutSource = useShortcutMentionSource(
-      enablePromptShortcuts && !templateScope
-        ? shortcutComposerScope(mentionSource, skillAgent)
-        : null,
-      draftKey
-    );
-    const promptShortcutSource = promptShortcutSourceProp ?? liveShortcutSource;
     const githubRepoFullName =
       mentionSource?.kind === 'github'
         ? mentionSource.repoFullName
@@ -908,7 +905,11 @@ export const CombinedMentionTextarea = React.forwardRef<
 
     const [filesRequested, setFilesRequested] = React.useState(false);
     const activateFiles = React.useCallback(() => setFilesRequested(true), []);
-    const filesActive = filesRequested || value.includes(MENTION_TRIGGER);
+    const hasMentionTrigger = value.includes(MENTION_TRIGGER);
+    React.useEffect(() => {
+      if (!hasMentionTrigger) setFilesRequested(false);
+    }, [hasMentionTrigger]);
+    const filesActive = hasMentionTrigger || filesRequested;
     const { fileData, initializeLazyDirectory, getKnownFileTokens, searchRemoteFiles } =
       useMentionProjectFiles(mentionSource, { active: filesActive, hydrationText: value });
     // `initializeLazyDirectory` is async, but the menu's `onLazyDirectoryOpen`
@@ -957,6 +958,47 @@ export const CombinedMentionTextarea = React.forwardRef<
       () => getAllowedSkillMentionDirs(skillAgent),
       [skillAgent]
     );
+    const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+    const workspaceCatalog = useWorkspaceCatalog();
+    const agentRolesSynced = !workspaceRuntime || workspaceCatalog.synced;
+    const shortcutScope = React.useMemo(
+      () =>
+        enablePromptShortcuts && !templateScope
+          ? shortcutComposerScope(mentionSource, skillAgent)
+          : null,
+      [enablePromptShortcuts, mentionSource, skillAgent, templateScope]
+    );
+    const resolveShortcutDependency = React.useMemo(
+      () =>
+        createShortcutDependencyResolver({
+          enableFileMentions,
+          enableIssueMentions,
+          issuePrUnavailable: issuePrData.status === 'unavailable',
+          enableSkillMentions,
+          skillStateStatus: skillState.status,
+          skillItems,
+          allowedSkillDirs,
+          agentRoleItems,
+          agentRolesSynced,
+        }),
+      [
+        agentRoleItems,
+        agentRolesSynced,
+        allowedSkillDirs,
+        enableFileMentions,
+        enableIssueMentions,
+        enableSkillMentions,
+        issuePrData.status,
+        skillItems,
+        skillState.status,
+      ]
+    );
+    const liveShortcutSource = useShortcutMentionSource(
+      shortcutScope,
+      draftKey,
+      resolveShortcutDependency
+    );
+    const promptShortcutSource = promptShortcutSourceProp ?? liveShortcutSource;
 
     const [uncontrolledMentionValues, setUncontrolledMentionValues] = React.useState<string[]>([]);
     const mentionValues = mentionValuesProp ?? uncontrolledMentionValues;
@@ -1050,14 +1092,15 @@ export const CombinedMentionTextarea = React.forwardRef<
     // filtered by visibility, so an empty one means there is nothing this
     // composer could offer.
     const enableAgentRoleMentions = agentRoleItems.length > 0;
+    const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
     const enableAtMentions =
       !!templateScope ||
       enableFileMentions ||
       enableIssueMentions ||
       enableSkillMentions ||
       enableSessionMentions ||
-      enableAgentRoleMentions;
-    const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
+      enableAgentRoleMentions ||
+      enableShortcutMentions;
     const enableMentions =
       enableAtMentions ||
       enableCommandMentions ||

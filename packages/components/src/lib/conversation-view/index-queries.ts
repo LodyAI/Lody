@@ -1,4 +1,12 @@
-import { resolveActiveAssistantTurnId, type SessionHistory } from '@lody/shared';
+import {
+  isAgentSwitchedEntry,
+  isMissingHistoryUserTurn,
+  isSessionHistoryPendingForDispatch,
+  resolveActiveAssistantTurnId,
+  type AgentConfigId,
+  type SessionHistory,
+  type SessionMeta,
+} from '@lody/shared';
 import { isEmptyAssistantIndexRow } from './index-row';
 import {
   conversationTailStart,
@@ -180,4 +188,51 @@ export function collectConversationConfigSources(
   }
   previousConfigSources.set(view, sources);
   return sources;
+}
+
+/**
+ * Whether an `agent_switched` notice follows the latest completed assistant turn
+ * in the indexed conversation view, without forcing body hydration.
+ */
+export function isLatestAssistantForkBlockedByAgentSwitch(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'turn' | 'indexOf' | 'loadedFrom'>
+): boolean {
+  const { lastCompletedAssistantMessageId } = resolveLastAssistantTurnIds(view);
+  if (!lastCompletedAssistantMessageId) return false;
+  const idx = view.indexOf(lastCompletedAssistantMessageId);
+  const start = idx < 0 ? loadedStart(view) : idx + 1;
+  for (let i = start; i < view.turnCount; i += 1) {
+    const row = view.index(i);
+    if (!row || isUnloadedTurnId(row.id)) continue;
+    if (isAgentSwitchedEntry(view.turn(i) ?? row)) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve the target `agentConfigId` from the latest in-flight user turn index row
+ * (pending/seen/processing, excluding missing-history tombstones) so queue removal
+ * during switch startup never temporarily falls back to the old session agent.
+ */
+export function resolveInFlightTurnAgentConfigId(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>,
+  missingHistoryMeta?: Pick<
+    SessionMeta,
+    'lastMissingHistoryUserMsgId' | 'missingHistoryUserMsgIds'
+  >
+): AgentConfigId | undefined {
+  const index = lastUserTurnIndex(view);
+  if (index < 0) return undefined;
+  const row = view.index(index);
+  if (!row || isUnloadedTurnId(row.id)) return undefined;
+  if (!isSessionHistoryPendingForDispatch({ role: row.role, status: row.status })) {
+    return undefined;
+  }
+  if (isMissingHistoryUserTurn(missingHistoryMeta, row.id)) {
+    return undefined;
+  }
+  const candidate = row.inputConfig?.agentConfigId;
+  return typeof candidate === 'string' && candidate.trim().length > 0
+    ? (candidate as AgentConfigId)
+    : undefined;
 }

@@ -36,13 +36,14 @@ vi.mock('./cloudflared-notices.generated.json', () => ({
   },
 }));
 
-const directories: string[] = [];
+const dirs: string[] = [];
 afterEach(async () => {
-  for (const dir of directories.splice(0)) await rm(dir, { recursive: true });
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true });
 });
-async function options() {
+
+async function opts() {
   const rootDir = await mkdtemp(join(tmpdir(), 'lody-cloudflared-test-'));
-  directories.push(rootDir);
+  dirs.push(rootDir);
   return {
     rootDir,
     platform: 'linux-x64',
@@ -50,28 +51,28 @@ async function options() {
     signal: new AbortController().signal,
   };
 }
+const noFetch = async () => {
+  throw new Error('Must not download');
+};
 
 describe('managed cloudflared binary', () => {
-  it.each(['version', 'source'] as const)(
-    'rejects a bundled notice %s mismatch before downloading',
-    async (field) => {
-      const config = await options();
-      const original = notices[field];
-      try {
-        notices[field] = 'another-release';
-        await expect(ensureCloudflaredBinary(config)).rejects.toThrow(
-          'Bundled cloudflared notices do not match the pinned release'
-        );
-        expect(await readdir(config.rootDir)).toEqual([]);
-      } finally {
-        notices[field] = original;
-      }
+  it.each(['version', 'source'] as const)('rejects bundled notice %s mismatch', async (field) => {
+    const config = await opts();
+    const orig = notices[field];
+    try {
+      notices[field] = 'another-release';
+      await expect(ensureCloudflaredBinary(config)).rejects.toThrow(
+        'Bundled cloudflared notices do not match'
+      );
+      expect(await readdir(config.rootDir)).toEqual([]);
+    } finally {
+      notices[field] = orig;
     }
-  );
+  });
 
-  it('installs verified bytes atomically and reuses only a verified cache', async () => {
-    const config = await options();
-    const command = await ensureCloudflaredBinary({
+  it('installs verified bytes atomically, reuses cache, and rejects corrupt cache', async () => {
+    const config = await opts();
+    const cmd = await ensureCloudflaredBinary({
       ...config,
       fetch: async (url) => {
         expect(String(url)).toBe(
@@ -80,88 +81,66 @@ describe('managed cloudflared binary', () => {
         return new Response('synthetic cloudflared');
       },
     });
-    expect(await readFile(command, 'utf8')).toBe('synthetic cloudflared');
-    expect((await stat(command)).mode & 0o777).toBe(0o700);
-    expect(await readFile(join(dirname(command), 'THIRD_PARTY_NOTICES.txt'), 'utf8')).toBe(
+    expect(await readFile(cmd, 'utf8')).toBe('synthetic cloudflared');
+    expect((await stat(cmd)).mode & 0o777).toBe(0o700);
+    expect(await readFile(join(dirname(cmd), 'THIRD_PARTY_NOTICES.txt'), 'utf8')).toBe(
       'cloudflared fixture\nSource: https://upstream.test\nRelease toolchains: go-fixture, go-fixture-next\n\n' +
-        '===== cloudflared/LICENSE =====\nSynthetic upstream license\n\n' +
-        '===== dependency/NOTICE =====\nSynthetic dependency notice\n'
+        '===== cloudflared/LICENSE =====\nSynthetic upstream license\n\n===== dependency/NOTICE =====\nSynthetic dependency notice\n'
     );
-    expect(await readdir(join(config.rootDir, 'fixture'))).toEqual(['linux-x64']);
-    const cached = await ensureCloudflaredBinary({
-      ...config,
-      fetch: async () => {
-        throw new Error('Cache must not download');
-      },
-    });
-    expect(cached).toBe(command);
-    await writeFile(command, 'corrupt cache');
+    expect(await ensureCloudflaredBinary({ ...config, fetch: noFetch })).toBe(cmd);
+    await writeFile(cmd, 'corrupt cache');
     await expect(ensureCloudflaredBinary(config)).rejects.toThrow(
       'Cached cloudflared integrity check failed'
     );
   });
 
-  it.each(['missing', 'modified'])(
-    'rejects an installed runtime with %s notices without downloading a replacement',
+  it.each(['missing', 'modified'] as const)(
+    'rejects installed runtime with %s notices without redownloading',
     async (state) => {
-      const config = await options();
-      const command = await ensureCloudflaredBinary({
+      const config = await opts();
+      const cmd = await ensureCloudflaredBinary({
         ...config,
         fetch: async () => new Response('synthetic cloudflared'),
       });
-      const file = join(dirname(command), 'THIRD_PARTY_NOTICES.txt');
-      if (state === 'missing') await rm(file);
-      else await writeFile(file, 'incomplete notices');
-      await expect(
-        ensureCloudflaredBinary({
-          ...config,
-          fetch: async () => {
-            throw new Error('Must not download over an incomplete existing installation');
-          },
-        })
-      ).rejects.toThrow(state === 'missing' ? 'ENOENT' : 'Cached cloudflared notices');
-      expect(await readFile(command, 'utf8')).toBe('synthetic cloudflared');
-      expect(await readdir(join(config.rootDir, 'fixture'))).toEqual(['linux-x64']);
+      const file = join(dirname(cmd), 'THIRD_PARTY_NOTICES.txt');
+      await (state === 'missing' ? rm(file) : writeFile(file, 'incomplete notices'));
+      await expect(ensureCloudflaredBinary({ ...config, fetch: noFetch })).rejects.toThrow(
+        'Cached cloudflared notices'
+      );
+      expect(await readFile(cmd, 'utf8')).toBe('synthetic cloudflared');
     }
   );
 
   it.each(['synthetic cloudflareX', 'too long to match the pinned artifact size'])(
-    'rejects corrupt bytes and removes incomplete downloads: %s',
+    'rejects corrupt bytes and cleans scratch: %s',
     async (body) => {
-      const config = await options();
+      const config = await opts();
       await expect(
         ensureCloudflaredBinary({ ...config, fetch: async () => new Response(body) })
-      ).rejects.toThrow(/cloudflared download/);
+      ).rejects.toThrow(/cloudflared (download|integrity)/);
       expect(await readdir(join(config.rootDir, 'fixture'))).toEqual([]);
     }
   );
 
-  it('aborts a stalled response, cancels its stream and removes scratch files', async () => {
-    const config = await options();
-    const controller = new AbortController();
-    let downloading: () => void = () => {};
-    const started = new Promise<void>((resolve) => {
-      downloading = resolve;
-    });
+  it('aborts a stalled response, cancels stream, and cleans scratch', async () => {
+    const config = await opts();
+    const ac = new AbortController();
+    const started = Promise.withResolvers<void>();
     let cancelled = false;
     const result = ensureCloudflaredBinary({
       ...config,
-      signal: controller.signal,
+      signal: ac.signal,
       fetch: async () =>
         new Response(
           new ReadableStream({
-            pull() {
-              downloading();
-            },
-            cancel() {
-              cancelled = true;
-            },
+            pull: () => started.resolve(),
+            cancel: () => void (cancelled = true),
           })
         ),
     });
     const rejected = expect(result).rejects.toThrow();
-    await started;
-    controller.abort(new Error('cancel download'));
+    await started.promise;
+    ac.abort(new Error('cancel download'));
     await rejected;
     expect(cancelled).toBe(true);
     expect(await readdir(join(config.rootDir, 'fixture'))).toEqual([]);

@@ -59,8 +59,8 @@ const replies = {
 
 const agent = acp
   .agent({ name: 'lody-turn-lifecycle-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {},
     agentInfo: { name: 'Lody Turn Lifecycle E2E Agent', version: '1' },
   }))

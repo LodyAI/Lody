@@ -42,6 +42,7 @@ export function getWorktreeSetupScriptForShell(
 }
 
 export type LocalProjectWorkingTreeState = {
+  upstream?: { ahead: number; behind: number };
   clean: boolean;
   staged: boolean;
   unstaged: boolean;
@@ -165,6 +166,7 @@ export type ProjectRef =
     };
 
 export type LocalProjectMeta = {
+  annotations?: import('./plugins/annotations').PluginAnnotations;
   id: LocalProjectId;
   name: string;
   rootPath: string;

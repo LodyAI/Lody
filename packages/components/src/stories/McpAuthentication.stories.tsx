@@ -41,6 +41,24 @@ export const Waiting: Story = {
     },
   },
 };
+/** A browser elsewhere could not reach this machine; the address it ended on is pasted back. */
+export const WaitingWithCallbackPaste: Story = {
+  args: {
+    ...Waiting.args,
+    callback: { value: '', rejected: false, onChange: () => {}, onSubmit: () => {} },
+  },
+};
+export const CallbackRejected: Story = {
+  args: {
+    ...Waiting.args,
+    callback: {
+      value: 'http://127.0.0.1:41234/callback?code=…&state=old',
+      rejected: true,
+      onChange: () => {},
+      onSubmit: () => {},
+    },
+  },
+};
 export const Authorized: Story = {
   args: {
     status: {

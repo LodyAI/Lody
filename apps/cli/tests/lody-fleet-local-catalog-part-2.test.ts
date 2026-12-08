@@ -319,6 +319,63 @@ describe('LodyFleet encrypted access loss', () => {
       restore();
     }
   });
+
+  it('completes Fleet cleanup phases when encrypted removal races a deferred Roost stopWorkspace failure', async () => {
+    const deferredError = new AggregateError(
+      [new Error('Roost cloud history drain timed out')],
+      'Workspace cleanup failed: Roost cloud history drain timed out'
+    );
+    const drainGate = Promise.withResolvers<void>();
+    let drained = false;
+    let prDisposed = 0;
+    let cleanupCalls = 0;
+    const owner = {
+      ...runtimeStub(),
+      cleanup: async () => {
+        cleanupCalls += 1;
+        if (!drained) throw deferredError;
+      },
+      documentManager: {
+        canDrainDeferredEncryptedCleanup: (cause: unknown) => cause === deferredError,
+        waitForDeferredEncryptedCleanup: async (cause: unknown) => {
+          if (cause !== deferredError) throw cause;
+          await drainGate.promise;
+          drained = true;
+        },
+      },
+    };
+    const { fleet, accessLost, restore } = await revocableFleet(async () => owner);
+    const fleetInternal = fleet as unknown as {
+      cleanupOwners: Map<string, unknown>;
+      stopWorkspace(workspaceId: string): Promise<void>;
+      runtimes: Map<string, { prPollerWorkspace?: { dispose: () => Promise<void> } }>;
+    };
+    try {
+      await fleet.startWorkspace(encrypted as never);
+      const state = fleetInternal.runtimes.get(encrypted.id)!;
+      state.prPollerWorkspace = {
+        dispose: async () => {
+          prDisposed += 1;
+        },
+      };
+
+      await expect(fleetInternal.stopWorkspace(encrypted.id)).rejects.toBe(deferredError);
+      expect(fleet.runtimes.has(encrypted.id)).toBe(true);
+      expect(fleetInternal.cleanupOwners.has(encrypted.id)).toBe(true);
+      expect(prDisposed).toBe(0);
+
+      const removal = accessLost()(owner, 'member-removed');
+      drainGate.resolve();
+      await removal;
+
+      expect(cleanupCalls).toBe(2);
+      expect(prDisposed).toBe(1);
+      expect(fleet.runtimes.has(encrypted.id)).toBe(false);
+      expect(fleetInternal.cleanupOwners.has(encrypted.id)).toBe(false);
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe('LodyFleet shutdown ordering', () => {

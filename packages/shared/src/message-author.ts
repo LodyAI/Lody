@@ -48,6 +48,18 @@ export const AgentMessageAuthorSchema = z.object({
   planMode: z.boolean().optional(),
 });
 
+const short = (value: string | undefined): string | undefined =>
+  value?.trim().slice(0, 256) || undefined;
+
+export const ExternalMessageAuthorSchema = z.object({
+  v: z.literal(1),
+  kind: z.literal('external'),
+  source: id,
+  label: label.optional(),
+  artifact: label.optional(),
+  eventType: label.optional(),
+});
+
 export const MessageAuthorSchema = z.discriminatedUnion('kind', [
   z.object({
     v: z.literal(1),
@@ -57,13 +69,43 @@ export const MessageAuthorSchema = z.discriminatedUnion('kind', [
     name: label.optional(),
   }),
   AgentMessageAuthorSchema,
+  ExternalMessageAuthorSchema,
   z.object({ v: z.literal(1), kind: z.literal('system') }),
 ]);
 export type MessageAuthor = z.infer<typeof MessageAuthorSchema>;
 export type AgentMessageAuthor = z.infer<typeof AgentMessageAuthorSchema>;
+export type ExternalMessageAuthor = z.infer<typeof ExternalMessageAuthorSchema>;
 
-const short = (value: string | undefined): string | undefined =>
-  value?.trim().slice(0, 256) || undefined;
+export function buildExternalMessageAuthor(input: {
+  source: string;
+  label?: string;
+  artifact?: string;
+  eventType?: string;
+}): ExternalMessageAuthor {
+  const source = short(input.source) ?? input.source;
+  const displayLabel = short(input.label);
+  const artifact = short(input.artifact);
+  const eventType = short(input.eventType);
+  return ExternalMessageAuthorSchema.parse({
+    v: 1,
+    kind: 'external',
+    source,
+    ...(displayLabel ? { label: displayLabel } : {}),
+    ...(artifact ? { artifact } : {}),
+    ...(eventType ? { eventType } : {}),
+  });
+}
+
+/** True for legacy unauthored user turns and explicit human turns; unknown future kinds return false. */
+export function isHumanOrLegacyMessageAuthor(value: unknown): boolean {
+  return value === undefined || readMessageAuthor(value)?.kind === 'human';
+}
+
+export function formatExternalMessageAuthorName(
+  author: Pick<ExternalMessageAuthor, 'source' | 'label'>
+): string {
+  return author.label ?? author.source;
+}
 
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;
 
@@ -236,7 +278,11 @@ export function readMessageAuthor(value: unknown): MessageAuthor | undefined {
  * the recorded author at execution time, never stored, so relayed text cannot
  * claim human authority. Human and system inputs get no header.
  */
-export function formatAgentSenderHeader(author: AgentMessageAuthor, sourceTitle?: string): string {
+export function formatAgentSenderHeader(
+  author: AgentMessageAuthor,
+  sourceTitle?: string,
+  options?: { crossMachine?: boolean }
+): string {
   const source = sourceTitle ? `"${sourceTitle}" (${author.sessionId})` : author.sessionId;
   const agent = [author.name, author.role ? `Agent Role "${author.role.name}"` : undefined]
     .filter(Boolean)
@@ -244,6 +290,11 @@ export function formatAgentSenderHeader(author: AgentMessageAuthor, sourceTitle?
   return [
     '[Lody] This message was sent by another agent, not by a human.',
     `Source Session: ${source}${agent ? `, ${agent}` : ''}`,
+    ...(options?.crossMachine
+      ? [
+          'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).',
+        ]
+      : []),
   ].join('\n');
 }
 

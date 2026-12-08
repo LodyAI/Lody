@@ -259,7 +259,10 @@ it.each(['chromium', 'webkit'] as const)(
             tx.onabort = () => reject(tx.error);
           });
           const old = saved.marker.value.probe as Uint8Array,
-            additionalData = bytes(v.vectors[2].aadHex);
+            additionalData = bytes(
+              v.vectors.find((row: { purpose: string }) => row.purpose === 'device-credential')!
+                .aadHex
+            );
           const plaintext = await crypto.subtle.decrypt(
             { name: 'AES-GCM', iv: old.slice(1, 13), additionalData, tagLength: 128 },
             saved.key.value.key,
@@ -526,7 +529,7 @@ it.each(['chromium', 'webkit'] as const)(
       await page.goto(pathToFileURL(file).href);
       await boot(page, 'unknown-install', 'open-existing');
       expect((await call(page, 'read')).value.phase).toBe('prepared');
-      expect((await call(page, 'identityOriginals')).value).toHaveLength(3);
+      expect((await call(page, 'identityOriginals')).value).toHaveLength(4);
       expect((await call(page, 'restoreProtected')).ok).toBe(true);
       expect((await call(page, 'open')).ok).toBe(true);
       await stop(page);
@@ -697,7 +700,7 @@ it.each(['chromium', 'webkit'] as const)(
         expect((await call(page, action)).ok).toBe(true);
       const receipt = await call(page, 'read'),
         originals = await call(page, 'identityOriginals');
-      expect(originals.value).toHaveLength(3);
+      expect(originals.value).toHaveLength(4);
       await stop(page);
       await page.evaluate(
         () =>

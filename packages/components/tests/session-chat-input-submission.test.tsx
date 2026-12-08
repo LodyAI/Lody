@@ -1,5 +1,6 @@
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 // @vitest-environment jsdom
+import { clientPluginEvents } from '../src/plugins/client-events';
 import { LoroDoc } from 'loro-crdt';
 import { type MachineMeta, type ScheduleRepositoryPort } from '@lody/shared';
 import { userAtom } from '../src/atoms';
@@ -320,6 +321,7 @@ describe('SessionChatInputArea submission feedback', () => {
     getDefaultStore().set(sessionMetaCacheAtom, {});
     getDefaultStore().set(setWorkspaceContextAtom, { slug: null, workspaceId: null });
     vi.restoreAllMocks();
+    localStorage.removeItem('lody-mobile-keyboard-action');
     Reflect.deleteProperty(window, '__LODY_NATIVE__');
     Reflect.deleteProperty(window.navigator, 'userAgent');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
@@ -516,6 +518,15 @@ describe('SessionChatInputArea submission feedback', () => {
     });
     const accept = deferredBoolean();
     const submitted: unknown[] = [];
+    const controller = new AbortController();
+    const notices: string[] = [];
+    clientPluginEvents
+      .subscribe('workspace-upload', controller.signal, (error) => {
+        throw error;
+      })
+      .on('ui.message.submitted', (event) => {
+        notices.push(event.session.sessionId);
+      });
     const textarea = await renderComposer({
       sessionId: 'suggestion-send',
       onSendMessage: (blocks) => {
@@ -538,7 +549,10 @@ describe('SessionChatInputArea submission feedback', () => {
       );
     });
     expect(submitted).toHaveLength(1);
+    expect(notices).toEqual([]);
     await act(async () => accept.resolve(true));
+    controller.abort();
+    expect(notices).toEqual(['suggestion-send']);
     // The previous turn is still running: the daemon has not replaced the suggestion yet.
     await act(async () => publish?.('Run the tests'));
     expect(textarea.value).toBe('');
@@ -1634,7 +1648,8 @@ describe('SessionChatInputArea submission feedback', () => {
   );
 
   for (const mobilePlatform of ['mobile-browser', 'wide-native'] as const) {
-    function setMobilePlatform() {
+    function setMobilePlatform(returnKey: 'send' | 'default' = 'send') {
+      if (returnKey === 'send') localStorage.setItem('lody-mobile-keyboard-action', '"send"');
       let id = 0;
       const frames = new Map<number, FrameRequestCallback>();
       vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -1687,11 +1702,13 @@ describe('SessionChatInputArea submission feedback', () => {
       }
     );
     it(`keeps ${mobilePlatform} open if the user resumes editing before dismissal`, async () => {
-      const paint = setMobilePlatform();
+      const paint = setMobilePlatform('default');
       const acceptance = deferredBoolean();
       const textarea = await renderComposer({ onSendMessage: () => acceptance.promise });
       textarea.focus();
       await submit('keyboard');
+      expect(textarea.value).toContain('\n');
+      await submit('button');
       await act(async () => acceptance.resolve(true));
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
       await paint();

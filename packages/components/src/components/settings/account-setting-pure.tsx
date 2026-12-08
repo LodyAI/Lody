@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { Invitation } from 'better-auth/plugins';
@@ -31,6 +31,7 @@ import { settingsSurface } from './surface';
 import { describeCliApiKey, partitionCliApiKeys } from './cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Badge } from '@lody/ui/badge';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 
 const styles = stylex.create({
   loading: {
@@ -144,7 +145,7 @@ export function deriveWorkspaceDeleteBillingGuard(
   };
 }
 
-export type AccountSettingsSurface = 'account' | 'workspace';
+export type AccountSettingsSurface = 'account' | 'workspace' | 'members';
 
 export interface AccountSettingsPureProps {
   surface?: AccountSettingsSurface;
@@ -165,6 +166,8 @@ export interface AccountSettingsPureProps {
   members: AccountMember[];
   pendingInvitations: Invitation[];
   workspaceJoinRequestsSlot?: ReactNode;
+  /** Encrypted workspaces: the row that opens member management in the encryption console. */
+  encryptedMembersSlot?: ReactNode;
   workspaceOwnershipSlot?: ReactNode;
   /**
    * The encrypted workspace's security entry. It opens the workspace page inside
@@ -227,6 +230,9 @@ export interface AccountSettingsPureProps {
   onCopyGeneratedCliApiKey?: () => Promise<void> | void;
   onClearGeneratedCliApiKey?: () => void;
   onRevokeCliApiKey?: (keyId: string) => Promise<void> | void;
+  onOpenCliApiKeyMachine?: (machineId: string) => void;
+  machineCountsByOwnerId?: ReadonlyMap<string, number>;
+  onOpenMachinesForOwner?: (ownerUserId: string) => void;
 }
 
 export function AccountSettingsPure({
@@ -238,6 +244,7 @@ export function AccountSettingsPure({
   members,
   pendingInvitations: initialPendingInvitations,
   workspaceJoinRequestsSlot,
+  encryptedMembersSlot,
   workspaceOwnershipSlot,
   workspaceSecuritySlot,
   encryptedWorkspace = false,
@@ -284,10 +291,15 @@ export function AccountSettingsPure({
   onCopyGeneratedCliApiKey,
   onClearGeneratedCliApiKey,
   onRevokeCliApiKey,
+  onOpenCliApiKeyMachine,
+  machineCountsByOwnerId,
+  onOpenMachinesForOwner,
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [deleteUserDialogOpen, setDeleteUserDialogOpen] = useState(false);
   const [userToDelete, setUserToDelete] = useState<string | null>(null);
@@ -324,19 +336,44 @@ export function AccountSettingsPure({
   const [signInCliApiKeysOpen, setSignInCliApiKeysOpen] = useState(false);
   const renderCliApiKeyRow = (apiKey: CliApiKeyRecord) => {
     const display = describeApiKey(apiKey);
+    const machineIds = apiKey.machineIds ?? [];
+    const linkedMachineId =
+      machineIds.length === 1 && cliApiKeyMachineNames.has(machineIds[0]!)
+        ? machineIds[0]!
+        : undefined;
     return (
       <CompactRow
         key={apiKey.id}
         label={display.title}
-        helper={[
-          apiKey.keyPreview,
-          display.sourceLabel,
-          display.lifetime,
-          display.createdAt,
-          display.lastUsed,
-        ]
-          .filter(Boolean)
-          .join(' · ')}
+        helper={
+          <span>
+            {[
+              apiKey.keyPreview,
+              linkedMachineId && onOpenCliApiKeyMachine ? (
+                <Button
+                  key="machine"
+                  type="button"
+                  variant="link"
+                  size="small"
+                  onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
+                >
+                  {cliApiKeyMachineNames.get(linkedMachineId)}
+                </Button>
+              ) : null,
+              display.sourceLabel,
+              display.lifetime,
+              display.createdAt,
+              display.lastUsed,
+            ]
+              .filter(Boolean)
+              .map((part, index) => (
+                <Fragment key={index}>
+                  {index > 0 ? ' · ' : null}
+                  {part}
+                </Fragment>
+              ))}
+          </span>
+        }
       >
         <span {...stylex.props(styles.tokenControls)}>
           {display.isCurrentMachine ? (
@@ -643,6 +680,9 @@ export function AccountSettingsPure({
           onCopyGeneratedCliApiKey={onCopyGeneratedCliApiKey}
           onClearGeneratedCliApiKey={onClearGeneratedCliApiKey}
           onRevokeCliApiKey={onRevokeCliApiKey}
+          onOpenCliApiKeyMachine={onOpenCliApiKeyMachine}
+          machineCountsByOwnerId={machineCountsByOwnerId}
+          onOpenMachinesForOwner={onOpenMachinesForOwner}
           accountMachinesSlot={accountMachinesSlot}
           accountBillingSlot={accountBillingSlot}
         />
@@ -908,7 +948,7 @@ export function AccountSettingsPure({
       ) : null}
 
       {/* Members: each a row answered by their role; the role menu also removes them. */}
-      {isWorkspaceSurface ? (
+      {isMembersSurface ? (
         <CompactSection
           title={t('workspace.members.title')}
           actions={
@@ -935,6 +975,20 @@ export function AccountSettingsPure({
                 label={label}
                 helper={member.user?.name ? member.user?.email : undefined}
               >
+                {!encryptedWorkspace &&
+                onOpenMachinesForOwner &&
+                (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="small"
+                    onClick={() => onOpenMachinesForOwner(member.userId)}
+                  >
+                    {t('workspace.members.machineCount', '{{count}} machines', {
+                      count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                    })}
+                  </Button>
+                ) : null}
                 {isEditable ? (
                   <Menu.Root>
                     <Menu.Trigger render={<Button variant="secondary" size="small" />}>
@@ -979,11 +1033,12 @@ export function AccountSettingsPure({
               </CompactRow>
             );
           })}
+          {encryptedMembersSlot}
         </CompactSection>
       ) : null}
 
       {/* Pending invitations: each answered by its status; the menu copies or withdraws it. */}
-      {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+      {isMembersSurface && pendingInvitations.length > 0 ? (
         <CompactSection title={t('workspace.invitations.title')}>
           {pendingInvitations.map((invitation) => {
             const status = t(`workspace.invitations.${invitation.status.toLowerCase()}`);
@@ -1034,7 +1089,7 @@ export function AccountSettingsPure({
         </CompactSection>
       ) : null}
 
-      {isWorkspaceSurface ? workspaceJoinRequestsSlot : null}
+      {isMembersSurface ? workspaceJoinRequestsSlot : null}
 
       {/* CLI tokens: each a row saying what it is and when it was used, answered by Revoke. */}
       {surface === 'account' && canGenerateCliApiKey ? (
@@ -1172,6 +1227,14 @@ export function AccountSettingsPure({
               {t('settings.account.signOutShort')}
             </Button>
           </CompactRow>
+        </CompactSection>
+      ) : null}
+
+      {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+        <CompactSection title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}>
+          {workspaceSubpages.map((tabId) => (
+            <SettingsSubpageRow key={tabId} tabId={tabId} />
+          ))}
         </CompactSection>
       ) : null}
 
@@ -1392,6 +1455,9 @@ export function AccountSettingsPure({
               <Input
                 id="confirmText"
                 value={deleteConfirmText}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
                 placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
               />

@@ -201,6 +201,8 @@ export type AgentRoleFormProps = {
    * with nothing selected.
    */
   addMachineItem?: ComponentType<AddMachineItemProps>;
+  /** Guarded navigation into Agents settings when the active machine has no configs. */
+  onAddAgent?: (machineId: MachineId) => void;
 };
 
 export type AddMachineItemProps = {
@@ -238,6 +240,7 @@ export function AgentRoleForm({
   memoryPicker,
   targetAgentLabels = {},
   addMachineItem: AddMachineItem = PlainAddMachineItem,
+  onAddAgent,
 }: AgentRoleFormProps) {
   const { t } = useTranslation();
   const fieldId = useId();
@@ -337,6 +340,18 @@ export function AgentRoleForm({
       {agentConfigs.length === 0 ? (
         <div {...stylex.props(styles.span)}>
           <FormMessage tone="warning">{t('settings.agentRoles.form.noAgentConfigs')}</FormMessage>
+          {onAddAgent ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => onAddAgent(open.machineId)}
+            >
+              {t('settings.agentRoles.form.addAgentOnMachine', 'Add an agent on {{machine}}', {
+                machine: machineOf(open.machineId).label,
+              })}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {multiTarget
@@ -605,7 +620,17 @@ export function AgentRoleForm({
             )}
             {hasError('agent_config_required') && target?.agentConfigId ? (
               <FormMessage tone="error">
-                {t('settings.agentRoles.errors.otherMachineIncomplete')}
+                <Button
+                  type="button"
+                  variant="link"
+                  size="small"
+                  onClick={() => {
+                    const incomplete = value.targets.find((candidate) => !candidate.agentConfigId);
+                    if (incomplete) update({ activeMachineId: incomplete.machineId });
+                  }}
+                >
+                  {t('settings.agentRoles.errors.otherMachineIncomplete')}
+                </Button>
               </FormMessage>
             ) : null}
           </section>

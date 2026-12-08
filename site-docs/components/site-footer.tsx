@@ -1,4 +1,3 @@
-import { OPEN_COOKIE_CONSENT_EVENT } from '@site/components/cookie-consent-banner';
 import { SiteAnchor } from '@site/components/site-anchor';
 /**
  * Shared site footer — same structure as the homepage underwater footer:
@@ -21,7 +20,6 @@ type SiteFooterCopy = {
   bookCall: string;
   terms: string;
   privacy: string;
-  cookies: string;
 };
 
 const copy: Record<SiteLocale, SiteFooterCopy> = {
@@ -32,7 +30,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: 'Book a founder call',
     terms: 'Terms',
     privacy: 'Privacy',
-    cookies: 'Cookie settings',
   },
   zh: {
     rights: '© 2026 Lody',
@@ -41,7 +38,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: '和创始人聊聊',
     terms: '条款',
     privacy: '隐私',
-    cookies: 'Cookie 设置',
   },
   'zh-hant': {
     rights: '© 2026 Lody',
@@ -50,7 +46,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: '與創辦人聊聊',
     terms: '條款',
     privacy: '隱私',
-    cookies: 'Cookie 設定',
   },
   ja: {
     rights: '© 2026 Lody',
@@ -59,7 +54,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: '創業者と話す',
     terms: '利用規約',
     privacy: 'プライバシー',
-    cookies: 'Cookie 設定',
   },
   ko: {
     rights: '© 2026 Lody',
@@ -68,7 +62,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: '창업자와 통화 예약',
     terms: '이용약관',
     privacy: '개인정보처리방침',
-    cookies: '쿠키 설정',
   },
   es: {
     rights: '© 2026 Lody',
@@ -77,7 +70,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: 'Hablar con un fundador',
     terms: 'Términos',
     privacy: 'Privacidad',
-    cookies: 'Configuración de cookies',
   },
   fr: {
     rights: '© 2026 Lody',
@@ -86,7 +78,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: 'Échanger avec un fondateur',
     terms: 'Conditions',
     privacy: 'Confidentialité',
-    cookies: 'Paramètres des cookies',
   },
   ru: {
     rights: '© 2026 Lody',
@@ -95,7 +86,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     bookCall: 'Созвониться с основателем',
     terms: 'Условия',
     privacy: 'Конфиденциальность',
-    cookies: 'Настройки cookie',
   },
 };
 
@@ -113,13 +103,6 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
           </SiteAnchor>
           <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
           <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
-          <button
-            type="button"
-            onClick={() => window.dispatchEvent(new Event(OPEN_COOKIE_CONSENT_EVENT))}
-            className="cursor-pointer bg-transparent p-0 text-inherit hover:underline"
-          >
-            {t.cookies}
-          </button>
           <SiteAnchor href={GITHUB_REPO_URL} rel="noreferrer" target="_blank">
             GitHub
           </SiteAnchor>

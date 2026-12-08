@@ -50,6 +50,7 @@ vi.mock('../src/hooks/use-code-collab-requested-role', () => ({
 vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
   useCodeCollabSessionFileProvider: ({ sessionId }: { sessionId: string }) =>
     fileSources.get(sessionId) ?? { provider: null, status: 'loading' },
+  useMachineOnDemandQueriesSupported: () => false,
 }));
 
 const requestFilePreview = vi.fn();

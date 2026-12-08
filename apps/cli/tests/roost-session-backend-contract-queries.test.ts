@@ -24,7 +24,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRoostHistoryCache } from '../../../packages/components/src/lib/roost-history-cache';
-import { createRemoteRoostSessionDataFactory } from '../../../packages/components/src/lib/roost-session-bridge';
+import { createLocalRoostSessionDataFactory } from '../../../packages/components/src/lib/roost-session-bridge';
 import { AGENT_RECEIPTS_TABLE } from '../src/session/roost-content-patches';
 import { RoostHistoryCatchup } from '../src/session/roost-history-catchup';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
@@ -278,7 +278,7 @@ describe('Production Roost history semantics (replica sync and bounded stream)',
         machineId,
         streamClient: streams,
       });
-      const peers: ReturnType<ReturnType<typeof createRemoteRoostSessionDataFactory>>[] = [];
+      const peers: ReturnType<ReturnType<typeof createLocalRoostSessionDataFactory>>[] = [];
       let receivedContentPatches = false;
       const peerDocs = [new LoroDoc(), new LoroDoc()];
       const stops: (() => void)[] = [];
@@ -351,48 +351,98 @@ describe('Production Roost history semantics (replica sync and bounded stream)',
           }
         };
         for (const [index, peerDoc] of peerDocs.entries()) {
-          const peer = createRemoteRoostSessionDataFactory({
+          const openSubscriptions = new Map<string, AbortController>();
+          const peer = createLocalRoostSessionDataFactory({
             accountId: `synthetic-peer-${index}`,
             workspaceId,
             machineId,
             incremental: true,
             live: true,
             patches: index === 0,
-            subscribeHistory: async (_machine, id, subscription, publish, signal) => {
-              await client.requestSessionHistorySubscription({
-                sessionId: id,
-                readProof: 'synthetic-proof',
-                subscription,
-                signal,
-                onPublication: (publication) => {
-                  const { delta, ...checkpoint } = publication;
-                  if (delta && !lostReadReplies) {
-                    const change = SessionHistoryChangesSchema.parse(delta.response.result);
-                    if (change.state === 'ready' && change.patches) {
-                      expect(index).toBe(0);
-                      receivedContentPatches = true;
-                    }
-                  }
-                  publish(lostReadReplies ? checkpoint : publication);
-                },
-              });
-            },
-            requestHistoryRead: async (_machine, id, query) => {
-              if (query.kind === 'readChanges')
-                expect(query.withPatches).toBe(index === 0 ? true : undefined);
-              const result = await client.requestSessionHistoryRead({ sessionId: id, query });
-              if (!result) throw new Error('Missing history read response');
-              const remaining = remainingReadFailures[index] ?? 0;
-              if (query.kind === 'readChanges' && remaining > 0) {
-                remainingReadFailures[index] = remaining - 1;
-                throw new Error('Synthetic history read reply loss');
+            sendControl: async (request, onEvent) => {
+              if (request.type === 'session/history-subscription') {
+                if (request.subscription.action === 'close') {
+                  openSubscriptions.get(request.subscription.id)?.abort();
+                  openSubscriptions.delete(request.subscription.id);
+                  return {
+                    ok: true,
+                    responses: [
+                      {
+                        type: 'session/history-subscription_response',
+                        sessionId: request.sessionId,
+                        subscriptionId: request.subscription.id,
+                        event: 'closed',
+                      },
+                    ],
+                  };
+                }
+                const controller = new AbortController();
+                openSubscriptions.set(request.subscription.id, controller);
+                try {
+                  await client.requestSessionHistorySubscription({
+                    sessionId: request.sessionId,
+                    readProof: 'synthetic-proof',
+                    subscription: request.subscription,
+                    signal: controller.signal,
+                    onPublication: (publication) => {
+                      const { delta, ...checkpoint } = publication;
+                      if (delta && !lostReadReplies) {
+                        const change = SessionHistoryChangesSchema.parse(delta.response.result);
+                        if (change.state === 'ready' && change.patches) {
+                          expect(index).toBe(0);
+                          receivedContentPatches = true;
+                        }
+                      }
+                      onEvent?.({
+                        type: 'session/history-subscription_response',
+                        sessionId: request.sessionId,
+                        subscriptionId: request.subscription.id,
+                        event: 'publication',
+                        publication: lostReadReplies ? checkpoint : publication,
+                      });
+                    },
+                  });
+                } finally {
+                  openSubscriptions.delete(request.subscription.id);
+                }
+                return {
+                  ok: true,
+                  responses: [
+                    {
+                      type: 'session/history-subscription_response',
+                      sessionId: request.sessionId,
+                      subscriptionId: request.subscription.id,
+                      event: 'closed',
+                    },
+                  ],
+                };
               }
-              return result;
-            },
-            requestHistoryWrite: async (args) => {
-              const result = await client.requestSessionHistoryWrite(args);
-              if (!result) throw new Error('Missing history write response');
-              return result;
+              if (request.type === 'session/history-read') {
+                if (request.query.kind === 'readChanges')
+                  expect(request.query.withPatches).toBe(index === 0 ? true : undefined);
+                const result = await client.requestSessionHistoryRead({
+                  sessionId: request.sessionId,
+                  query: request.query,
+                });
+                if (!result) throw new Error('Missing history read response');
+                const remaining = remainingReadFailures[index] ?? 0;
+                if (request.query.kind === 'readChanges' && remaining > 0) {
+                  remainingReadFailures[index] = remaining - 1;
+                  throw new Error('Synthetic history read reply loss');
+                }
+                return { ok: true, responses: [result] };
+              }
+              if (request.type === 'session/history-write') {
+                const result = await client.requestSessionHistoryWrite({
+                  machineId: request.machineId,
+                  sessionId: request.sessionId,
+                  operation: request.operation,
+                  payload: request.payload,
+                });
+                if (!result) throw new Error('Missing history write response');
+                return { ok: true, responses: [result] };
+              }
+              throw new Error(`Unexpected control request: ${request.type}`);
             },
           })({ sessionId, doc: peerDoc, backendKind: 'roost' });
           peers.push(peer);
@@ -813,7 +863,11 @@ describe('Production Roost dispatch projection', () => {
     expect(directoryRows).toMatchObject(
       expected.slice(0, 3).map((turn, position) => createRoostDirectoryRow(position, turn))
     );
-    expect(directoryRows.every((row) => typeof row.cursor === 'string' && /^[0-9a-f]{32}$/.test(row.cursor))).toBe(true);
+    expect(
+      directoryRows.every(
+        (row) => typeof row.cursor === 'string' && /^[0-9a-f]{32}$/.test(row.cursor)
+      )
+    ).toBe(true);
     const selected = await reopened.backend.history.readRange(0, 3);
     expect(selected.map((read) => (read.state === 'ready' ? read.turn : undefined))).toEqual(
       expected.slice(0, 3)
@@ -1292,18 +1346,21 @@ describe('Production Roost dispatch projection', () => {
       if (!target) throw new Error('Missing recovery target');
       const committed = Promise.withResolvers<void>();
       let online = true;
-      const reader = createRemoteRoostSessionDataFactory({
+      const reader = createLocalRoostSessionDataFactory({
         accountId,
         workspaceId,
         machineId,
         incremental: true,
         patches: true,
-        requestHistoryRead: async (_machine, id, query) => {
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected write');
           if (!online) throw new Error('Synthetic reader offline');
-          return fixture.rpc.readSessionHistoryForRpc(id, query);
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected write');
+          return {
+            ok: true,
+            responses: [
+              await fixture.rpc.readSessionHistoryForRpc(request.sessionId, request.query),
+            ],
+          };
         },
       })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
       const observation = reader.history.observe(() => {

@@ -2,8 +2,17 @@ import { describe, expect, it } from 'vitest';
 
 import type { McpServerId } from '../src/ids';
 import {
+  OFFICIAL_MCP_LOCALES,
+  OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
+  describeMcpServer,
+  findOfficialMcpTemplate,
+} from '../src/official-mcp-catalog';
+import { assertPublicMcpServer } from '../src/mcp-authentication';
+import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
+  toggleMcpDefaultId,
   normalizeMcpServerIdSelection,
   resolveSessionMcpServers,
   type WorkspaceMcpServerMeta,
@@ -183,15 +192,46 @@ describe('project default selection', () => {
   it('inherits only absent preferences and filters deleted ids without re-enabling defaults', () => {
     const catalog = [stdioServer('a', { enabledByDefault: true }), stdioServer('b')];
     expect(getEffectiveDefaultMcpIds(catalog)).toEqual(['a']);
-    expect(getEffectiveDefaultMcpIds(catalog, { ids: [] })).toEqual([]);
+    expect(getEffectiveDefaultMcpIds(catalog, { project: { ids: [] } })).toEqual([]);
     expect(
-      getEffectiveDefaultMcpIds(catalog, { ids: [serverId('b'), serverId('gone'), serverId('b')] })
+      getEffectiveDefaultMcpIds(catalog, {
+        project: { ids: [serverId('b'), serverId('gone'), serverId('b')] },
+      })
     ).toEqual(['b']);
     expect(
       getEffectiveDefaultMcpIds([...catalog, stdioServer('new', { enabledByDefault: true })], {
-        ids: [serverId('b')],
+        project: { ids: [serverId('b')] },
       })
     ).toEqual(['b']);
+  });
+
+  it('prefers project defaults over machine defaults, and machine defaults over workspace defaults', () => {
+    const catalog = [
+      stdioServer('workspace', { enabledByDefault: true }),
+      stdioServer('mac'),
+      stdioServer('win'),
+      stdioServer('project'),
+    ];
+    expect(getEffectiveDefaultMcpIds(catalog, { machine: { ids: [serverId('mac')] } })).toEqual([
+      'mac',
+    ]);
+    expect(getEffectiveDefaultMcpIds(catalog, { machine: { ids: [] } })).toEqual([]);
+    expect(
+      getEffectiveDefaultMcpIds(catalog, {
+        project: { ids: [serverId('project')] },
+        machine: { ids: [serverId('mac')] },
+      })
+    ).toEqual(['project']);
+    expect(
+      getEffectiveDefaultMcpIds(catalog, {
+        project: { ids: [] },
+        machine: { ids: [serverId('mac')] },
+      })
+    ).toEqual([]);
+    expect(toggleMcpDefaultId([serverId('mac')], serverId('win'), true)).toEqual(['mac', 'win']);
+    expect(toggleMcpDefaultId([serverId('mac'), serverId('win')], serverId('mac'), false)).toEqual([
+      'win',
+    ]);
   });
 
   it('shares project defaults across branches but isolates project kinds and machines', () => {
@@ -210,5 +250,82 @@ describe('project default selection', () => {
       getProjectMcpKey({ ...github, repoFullName: 'example/repo', branch: 'feature' })
     );
     expect(getProjectMcpKey(github)).not.toBe(getProjectMcpKey(local, 'a'));
+  });
+});
+
+describe('official MCP catalog', () => {
+  it('produces entries every shared writer accepts and recognises them again', () => {
+    for (const template of OFFICIAL_MCP_TEMPLATES) {
+      const entry = createMcpServerFromOfficialTemplate(template, {
+        id: serverId(`official-${template.id}`),
+        now: 1,
+      });
+      expect(() => assertPublicMcpServer(entry)).not.toThrow();
+      expect(entry.enabledByDefault).toBe(false);
+      expect(findOfficialMcpTemplate(entry.connection)?.id).toBe(template.id);
+      // Only OAuth templates need this machine's sign-in before they can start.
+      expect(entry.connection?.authentication === 'local').toBe(
+        template.authentication === 'oauth'
+      );
+    }
+  });
+
+  it('keeps every entry complete on its own: unique id, every language, a usable logo', () => {
+    const ids = OFFICIAL_MCP_TEMPLATES.map((template) => template.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const template of OFFICIAL_MCP_TEMPLATES) {
+      for (const locale of OFFICIAL_MCP_LOCALES)
+        expect(template.description[locale]?.trim(), `${template.id} ${locale}`).toBeTruthy();
+      if (!template.logo) continue;
+      expect(template.logo.viewBox).toMatch(/^[\d.]+ [\d.]+ [\d.]+ [\d.]+$/);
+      expect(template.logo.shapes.length).toBeGreaterThan(0);
+      for (const shape of template.logo.shapes)
+        expect(shape.fill).toMatch(/^(#[0-9A-Fa-f]{3,8}|currentColor|white)$/);
+    }
+  });
+
+  it('recognises edited endpoints by host, path and package, not by exact text', () => {
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://MCP.LINEAR.APP/mcp/' })?.id
+    ).toBe('linear');
+    expect(
+      findOfficialMcpTemplate({
+        transport: 'http',
+        url: 'https://api.githubcopilot.com/mcp',
+        bearerToken: '${GITHUB_PERSONAL_ACCESS_TOKEN}',
+      })?.id
+    ).toBe('github');
+    expect(
+      findOfficialMcpTemplate({
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@playwright/mcp@0.0.40', '--headless'],
+      })?.id
+    ).toBe('playwright');
+    expect(findOfficialMcpTemplate({ transport: 'http', url: 'http://mcp.linear.app/mcp' })).toBe(
+      undefined
+    );
+    // Desktop apps serve plain HTTP on each machine's loopback; nothing else may be plain HTTP.
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'http://127.0.0.1:3845/mcp/' })?.id
+    ).toBe('figma-desktop');
+    expect(findOfficialMcpTemplate({ transport: 'http', url: 'http://192.168.1.5:3845/mcp' })).toBe(
+      undefined
+    );
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://mcp.linear.app/other' })
+    ).toBe(undefined);
+  });
+
+  it('describes official entries in the reader language and keeps authored descriptions', () => {
+    const linear = OFFICIAL_MCP_TEMPLATES.find((template) => template.id === 'linear')!;
+    const entry = createMcpServerFromOfficialTemplate(linear, { id: serverId('l'), now: 1 });
+    expect(entry.description).toBeUndefined();
+    expect(describeMcpServer(entry, 'zh_CN')).toBe(linear.description.zh_CN);
+    expect(describeMcpServer(entry, 'xx')).toBe(linear.description.en);
+    expect(describeMcpServer({ ...entry, description: ' Team tracker ' }, 'zh_CN')).toBe(
+      'Team tracker'
+    );
+    expect(describeMcpServer(stdioServer('custom'), 'zh_CN')).toBeUndefined();
   });
 });

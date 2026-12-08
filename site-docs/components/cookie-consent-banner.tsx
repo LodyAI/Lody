@@ -8,7 +8,6 @@ import { SiteAnchor } from './site-anchor';
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'lody:cookie-consent';
 export { COOKIE_CONSENT_REGION_COOKIE };
-export const OPEN_COOKIE_CONSENT_EVENT = 'lody:open-cookie-consent';
 
 export function requiresRegionalCookieConsent(): boolean {
   if (typeof document === 'undefined') return false;
@@ -147,9 +146,6 @@ export function CookieConsentBanner({ locale }: { locale: SiteLocale }) {
 
   useEffect(() => {
     setVisible(readCookieConsent() === null && requiresRegionalCookieConsent());
-    const open = () => setVisible(true);
-    window.addEventListener(OPEN_COOKIE_CONSENT_EVENT, open);
-    return () => window.removeEventListener(OPEN_COOKIE_CONSENT_EVENT, open);
   }, []);
 
   if (!visible) return null;

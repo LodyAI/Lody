@@ -33,7 +33,10 @@ class Harness {
     // When set, the meta room resolves here instead of `resolveFlockDoc('meta')`,
     // mirroring the CLI wiring where the meta room is the repo's internal
     // metaFlock (the dispatch-critical path), not a named flock doc.
-    metaFlock?: MemoryFlock
+    metaFlock?: MemoryFlock,
+    presenceSource?: ConstructorParameters<
+      typeof LocalLoroDataPlaneServerLegacy
+    >[0]['presenceSource']
   ) {
     this.server = new LocalLoroDataPlaneServerLegacy({
       writerLegacy,
@@ -41,6 +44,7 @@ class Harness {
       resolveDoc: async (docId) => this.serverDoc(docId),
       resolveFlockDoc: async (flockDocId) => this.serverFlock(flockDocId),
       resolveMetaFlock: metaFlock ? async () => metaFlock : undefined,
+      presenceSource,
     });
   }
 
@@ -340,6 +344,25 @@ describe('LocalLoroTransportAdapter push+delta sync', () => {
     expect(harness.serverFlock('meta').get('latestUserMsgId')).toBeUndefined();
   });
 
+  it('delivers presence to an adapter that joins no room, again after a redial', async () => {
+    const presenceStore = new EphemeralStore(30_000);
+    presenceStore.set('machine:m1', { kind: 'machine', machineId: 'm1' });
+    const harness = new Harness('ws', undefined, {
+      encodeLocalOrigin: () => presenceStore.encodeAll(),
+      subscribeLocalOrigin: () => () => {},
+    });
+    const client = harness.createClient('renderer');
+    await client.adapter.connect();
+    await harness.settle();
+    const presence = () => client.received.filter((m) => m.type === 'presence').length;
+    expect(presence()).toBe(1);
+    client.setConnected(false);
+    client.setConnected(true);
+    await harness.settle();
+    expect(presence()).toBe(2);
+    await client.adapter.close();
+  });
+
   it('pushes presence on connect and on every presence change', async () => {
     const presenceStore = new EphemeralStore(30_000);
     const listeners = new Set<() => void>();
@@ -529,6 +552,68 @@ describe('local data plane doc-update chunking', () => {
     expect(errorFrames(harness.pushed)).toEqual([]);
     expect(text(docB)).toBe(text(docA));
     expect(text(harness.serverDoc('doc-1'))).toBe(text(docA));
+  });
+});
+
+describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
+  it('retries workspace subscribe after workspace_runtime_unavailable and stops once presence arrives', async () => {
+    const sent: LocalLoroDataPlaneClientMessage[] = [];
+    const messageListeners = new Set<(m: LocalLoroDataPlaneServerMessage) => void>();
+    const statusListeners = new Set<(connected: boolean) => void>();
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:native',
+      connection: {
+        send: (message) => void sent.push(message),
+        onMessage: (listener) => {
+          messageListeners.add(listener);
+          return () => messageListeners.delete(listener);
+        },
+        onStatusChange: (listener) => {
+          statusListeners.add(listener);
+          listener(true);
+          return () => statusListeners.delete(listener);
+        },
+        isConnected: () => true,
+      },
+    });
+    const deliver = (message: LocalLoroDataPlaneServerMessage) => {
+      for (const listener of messageListeners) listener(message);
+    };
+    try {
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(1);
+      deliver({
+        type: 'error',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        code: 'workspace_runtime_unavailable',
+        message: 'ws',
+        workspaceId: 'ws',
+        peerId: 'renderer:native',
+      });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(2);
+
+      deliver({
+        type: 'error',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        code: 'workspace_runtime_unavailable',
+        message: 'ws',
+        workspaceId: 'ws',
+        peerId: 'renderer:native',
+      });
+      deliver({
+        type: 'presence',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: 'ws',
+        dataBase64: 'AA==',
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(2);
+    } finally {
+      await adapter.close();
+    }
   });
 });
 

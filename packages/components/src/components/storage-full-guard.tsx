@@ -35,9 +35,9 @@ function useElectronStorageGuardState(): ElectronStorageGuardState | null {
 
 /**
  * Stops the desktop once the main process confirms the disk holding Lody data is
- * full (`services/storage-guard.ts`). The dialog cannot be dismissed: the way out
- * is freeing space and relaunching, or quitting. Background agents keep running
- * until then.
+ * full (`services/storage-guard.ts`). Escape does not close it; the user frees
+ * space and relaunches, quits, or explicitly ignores it for a while. Background
+ * agents keep running until a relaunch or quit.
  */
 export function StorageFullGuard() {
   const state = useElectronStorageGuardState();
@@ -47,7 +47,7 @@ export function StorageFullGuard() {
 
 export function StorageFullDialogView({ state }: { state: ElectronStorageGuardState }) {
   const { t } = useTranslation();
-  const [pending, setPending] = useState<'relaunch' | 'quit' | null>(null);
+  const [pending, setPending] = useState<'relaunch' | 'quit' | 'ignore' | null>(null);
   const [stillLow, setStillLow] = useState(false);
   const [checkFailed, setCheckFailed] = useState(false);
   const space = state.volume
@@ -69,6 +69,16 @@ export function StorageFullDialogView({ state }: { state: ElectronStorageGuardSt
         setCheckFailed(outcome === 'check_failed');
       })
       .catch(() => setCheckFailed(true))
+      .finally(() => setPending(null));
+  };
+
+  const ignore = () => {
+    const services = getIpcServices();
+    if (!services) return;
+    setPending('ignore');
+    void services.storageGuard
+      .ignore()
+      .catch(() => undefined)
       .finally(() => setPending(null));
   };
 
@@ -105,6 +115,9 @@ export function StorageFullDialogView({ state }: { state: ElectronStorageGuardSt
           ) : null}
         </AlertDialog.Header>
         <AlertDialog.Footer>
+          <Button variant="ghost" disabled={pending !== null} onClick={ignore}>
+            {t('storageGuard.ignore')}
+          </Button>
           <Button variant="secondary" disabled={pending !== null} onClick={quit}>
             {t('storageGuard.quit')}
           </Button>

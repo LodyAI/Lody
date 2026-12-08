@@ -26,6 +26,11 @@ export type IpcPushMap = {
     | { type: 'error'; code: string; message: string };
   'loro.event': LocalLoroDataPlaneServerMessage;
   'loro.status': boolean;
+  'nativeWorkspaceMeta.update': import('./native-workspace-meta-ipc').NativeMetaEvent;
+  'nativeWorkspaceMeta.flock': import('./native-workspace-meta-ipc').NativeFlockEvent;
+  'nativeWorkspaceMeta.doc': import('./native-workspace-meta-ipc').NativeDocEvent;
+  'nativeWorkspaceMeta.docPaths': import('./native-workspace-meta-ipc').NativeDocPathsEvent;
+  'nativeWorkspaceMeta.fileIndex': import('./native-workspace-meta-ipc').NativeFileIndexEvent;
   'cli.state': ElectronCliState;
   'updater.state': ElectronUpdaterState;
   'storageGuard.state': ElectronStorageGuardState;
@@ -36,7 +41,7 @@ export type IpcPushMap = {
   'auth.loginState': ElectronLoginState;
   'app.menuAction': string;
   'app.fullscreen': boolean;
-  'app.todayCompanionFullscreen': { name: string; fullscreen: boolean };
+  'app.companionFullscreen': { name: string; fullscreen: boolean };
   'app.nativeTheme': 'light' | 'dark';
   'app.globalShortcut': GlobalShortcutTriggeredPayload;
   'app.sessionCompletionClick': SessionCompletionNotificationClickPayload;
@@ -45,8 +50,9 @@ export type IpcPushMap = {
   'app.activatePreparedWindow': PreparedWindowTarget;
   /** The parked Today window's next day to show, or null to park (leave its workspace). */
   'app.todayWindowTarget': { member?: string; date?: string; bindingId: number } | null;
-  /** Re-read hint only: the renderer learns the exact reason from its own refresh. */
-  'e2ee.accessLost': { workspaceId: string };
+  /** Re-read hint only: the renderer learns the exact reason from its own refresh.
+   * `reader-dropped`: the window's reader closed with its account owner; open it again. */
+  'e2ee.accessLost': { workspaceId: string; reason?: 'reader-dropped' };
   /** OS sleep/lock transitions; lock events exist on macOS and Windows only. */
   'app.powerState': ElectronPowerState;
   /** Only the requesting document receives these adopted, non-secret outcomes. */
@@ -74,6 +80,11 @@ export const IPC_PUSH_CHANNELS = {
   terminalEvent: 'terminal.event',
   loroEvent: 'loro.event',
   loroStatus: 'loro.status',
+  nativeWorkspaceMeta: 'nativeWorkspaceMeta.update',
+  nativeFlockDoc: 'nativeWorkspaceMeta.flock',
+  nativeDoc: 'nativeWorkspaceMeta.doc',
+  nativeDocPaths: 'nativeWorkspaceMeta.docPaths',
+  nativeFileIndex: 'nativeWorkspaceMeta.fileIndex',
   cliState: 'cli.state',
   updaterState: 'updater.state',
   storageGuardState: 'storageGuard.state',
@@ -84,7 +95,7 @@ export const IPC_PUSH_CHANNELS = {
   authLoginState: 'auth.loginState',
   appMenuAction: 'app.menuAction',
   appFullscreen: 'app.fullscreen',
-  appTodayCompanionFullscreen: 'app.todayCompanionFullscreen',
+  appCompanionFullscreen: 'app.companionFullscreen',
   appNativeTheme: 'app.nativeTheme',
   appGlobalShortcut: 'app.globalShortcut',
   appSessionCompletionClick: 'app.sessionCompletionClick',
@@ -120,6 +131,8 @@ export const E2EE_CLIENT_LOSS_PROBE = {
   inspect: 'e2ee.inspectClientLoss',
   effects: 'e2ee.clientLossEffects',
 } as const;
+
+export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
 
 const PUSH_CHANNEL_VALUES: readonly string[] = Object.values(IPC_PUSH_CHANNELS);
 const SEND_CHANNEL_VALUES: readonly string[] = Object.values(IPC_SEND_CHANNELS);

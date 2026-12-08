@@ -88,6 +88,10 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
 - `sessionControl.send` streams intermediate responses on `sessionControl.response`
   keyed by request id. The renderer subscribes before `invoke`, removes the
   listener after settlement, and treats only the final response as completion.
+- Product renderers frame only Today's YouTube no-cookie and X post players beyond local
+  previews (`frame-src`); a Today companion window admits only those subframe navigations
+  and sends their popups to the system browser. YouTube player requests carry the app id
+  as Referer because a packaged `file:` renderer sends none (`embed-frames-core.ts`).
 - Before changing public-browser routing, isolation or its callers, read
   [the service boundary](main/services/AGENTS.md#public-browser).
 - Image preview export (`services/image-export-service.ts`) keeps the native

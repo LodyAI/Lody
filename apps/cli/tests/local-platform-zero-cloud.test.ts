@@ -86,6 +86,7 @@ describe('local platform zero-cloud integration', () => {
     const trapUrl = `http://127.0.0.1:${address.port}`;
     process.env.LODY_PLATFORM = 'local';
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_AUTH_URL = trapUrl;
     process.env.LODY_AUTH_SITE_URL = trapUrl;
     process.env.LODY_SERVER_URL = trapUrl;
@@ -492,11 +493,9 @@ describe('local platform zero-cloud integration', () => {
       expect(deniedUser.allowed).toBe(false);
       await expect(
         runWithSessionCommandEnvironment(environment, () =>
-          executeDaemonSessionTool(
-            { ...context, workspaceId: 'wrong-workspace' },
-            'lody_catalog',
-            { action: 'agent_roles' }
-          )
+          executeDaemonSessionTool({ ...context, workspaceId: 'wrong-workspace' }, 'lody_catalog', {
+            action: 'agent_roles',
+          })
         )
       ).rejects.toThrow('scope mismatch');
       await expect(

@@ -205,6 +205,7 @@ export function LodyAgentConnectionsController({
   return (
     <>
       <LodyAgentConnections
+        machineId={machineId}
         status={
           !available
             ? 'unsupported'

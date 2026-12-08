@@ -345,7 +345,7 @@ export function MessageSelectionRow({
               if (event.button !== 0 || event.pointerType === 'touch') return;
               const target = event.target as HTMLElement;
               if (
-                !target.closest('[data-message-selection-checkbox]') &&
+                !target.closest('[data-message-selection-checkbox], [data-message-selection-pass]') &&
                 target.closest('button, a, input, textarea, select, summary, [role="button"]')
               )
                 return;
@@ -371,9 +371,10 @@ export function MessageSelectionRow({
                 return;
               }
               if (
-                (event.target as HTMLElement).closest(
-                  'button, a, input, textarea, select, summary, [role="button"], [role="checkbox"]'
-                ) ||
+                (!(event.target as HTMLElement).closest('[data-message-selection-pass]') &&
+                  (event.target as HTMLElement).closest(
+                    'button, a, input, textarea, select, summary, [role="button"], [role="checkbox"]'
+                  )) ||
                 window.getSelection()?.toString()
               )
                 return;

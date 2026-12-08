@@ -44,11 +44,12 @@ const normalizeShutdownRequest = (
   request?: StartShutdownRequest
 ): { signal?: NodeJS.Signals; exitCode: number; reason?: string } => {
   if (typeof request === 'string') {
-    return { signal: request, exitCode: 0 };
+    return { signal: request, exitCode: getExitCodeForSignal(request) };
   }
+  const signal = request?.signal;
   return {
-    signal: request?.signal,
-    exitCode: request?.exitCode ?? 0,
+    signal,
+    exitCode: request?.exitCode ?? getExitCodeForSignal(signal),
     reason: request?.reason,
   };
 };

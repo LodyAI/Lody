@@ -13,6 +13,10 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 | Session controls    | [`shared/workdir-mode-selector.tsx`](shared/workdir-mode-selector.tsx), [`shared/session-relation-card.tsx`](shared/session-relation-card.tsx) | Selects workdir mode and navigates session provenance.           |
 | Conversation access | [`session-sharing.tsx`](session-sharing.tsx), [`sharing/`](sharing/)                                                                           | Presents team visibility and static sharing controls.            |
 
+## Workspace code warm-up
+
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+
 ## About notices
 
 [`settings/open-source-attributions-dialog.tsx`](settings/open-source-attributions-dialog.tsx)
@@ -48,8 +52,11 @@ ghost Button: 24px square, 6px corner radius, and shared colors and hover treatm
 The filter accepts `triggerSize` so callers use the Button size contract rather than
 overriding its dimensions with CSS.
 
-Section labels scroll with their rows, per the
-[sidebar section scrolling Spec](../../../../specs/sidebar-section-scrolling.md).
+Section headers stick to the top while their rows scroll, with project folders and
+repositories pinned directly below them, and the next section's header pushes them out, per the
+[sidebar section scrolling Spec](../../../../specs/sidebar-section-scrolling.md);
+the [sticky header note](../../../../.agents/notes/implemented/feature/2026-12-02-sticky-sidebar-section-headers.md)
+explains why each header must be a direct child of its section's container.
 
 GitHub repository groups and local project folders both expose a desktop drag handle.
 Their orders are persisted per workspace; local project keys also include the owning
@@ -61,14 +68,38 @@ explains why exact opener navigation and root-row indentation use separate ids.
 A child Tab may open an independent Session: the row sits under the root, but its
 navigation must still return to the precise creating Tab.
 
-Updated organize mode is a mixed recency list. The sidebar view popover hosts a
-`Details` group under the View and Tasks groups with a switch per second-line
-segment: `Show Project` (folder / muted GitHub owner mark + project name) and
+Updated organize mode is a flat mixed-recency list; Status uses the same rows
+split into status groups. Unlike Workspace mode, neither includes per-repository
+collapse/reorder groups, project headers with rename/remove, per-group new-session
+buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+that structure select Workspace through the sidebar filter popover;
+`sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
+actions remain available in every mode: rename, pin, archive, copy URL, copy
+branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
+to the corresponding row lists.
+
+The sidebar filter menu is one flat list: the View and Tasks pickers open submenus that carry the current
+value beside their labels, and each second-line segment has a switch row —
+`Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay
 interactive in every organize mode — each segment appears on the rows that
 carry it, and the Workspace branch/time line collapses entirely when the
-branch switch is off. A new or unset branch preference starts off; a previously
-saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
+branch switch is off. In the Project (Workspace) view a third switch, `Hide
+Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default), renders only
+while that view is active: on, a project is listed only while it has Session
+rows after pinned-tree separation and opener placement, and an emptied machine
+section is hidden unless it still holds a multi-repository project with
+conversations; off, every registered project under each machine stays listed.
+The selection lives in `selectVisibleLocalProjectSections`
+(`lib/project-group-placement.ts`); multi-repository projects that run anywhere
+sit with the GitHub repositories and stay listed only while they have
+conversations, whatever the switch says. `Mark all as read` closes the menu
+without a section heading — one caption row in the menu's uniform rhythm reads
+as dead air.
+It writes a read receipt for every unread row in the
+current task scope (in either organize mode, including collapsed groups) and
+stays disabled while nothing is unread. A new or unset branch preference
+starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
 60% opacity in every row state. Nested opened Sessions stay one title line so
 the tree trunk still meets. Workspace-mode Pinned omits the project line.
@@ -150,7 +181,7 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   layout action; the mounted desktop Session publishes its right-panel controls.
 
 - Sidebar Search, immediately below New Chat, opens the shared command palette
-  through `lib/commands/palette-state.ts`; see the [Spec](../../../../specs/sidebar-search.md).
+  through `lib/commands/palette-state.ts`; see the [sidebar search note](../../../../.agents/notes/implemented/feature/2026-09-11-sidebar-search.md).
 - Chat landing: `chat/chat-landing.tsx`.
 - Desktop Settings: [`settings/desktop-settings-modal.tsx`](settings/desktop-settings-modal.tsx)
   collapses its sidebar to an icon rail when the panel is at most 720px wide:

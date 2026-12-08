@@ -3,516 +3,402 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  MachineId,
-  ElectronPublicBrowserState,
-  PreviewConnection,
-  PreviewTarget,
-  SessionId,
-  SessionMeta,
-  SessionPreviewDocState,
-  SessionPreviewCreateResponse,
-  SessionPreviewStatusResponse,
-  SessionPreviewEndpoint,
-  WorkspaceId,
-} from '@lody/shared';
+import type * as S from '@lody/shared';
+import { getMachineRoomId, parseBrowserAddress } from '@lody/shared';
+import { LOCAL_PLATFORM_CAPABILITIES } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 
 import { runtimeAtom, userAtom, type WorkspaceRuntime } from '../src/atoms';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
-import { getMachineRoomId, parseBrowserAddress } from '@lody/shared';
 import { SessionBrowserPanel } from '../src/components/sessions/session-browser-panel';
 import { SessionPreviewPreload } from '../src/components/sessions/session-preview-preload';
 import { clearManagedPreviewFrame } from '../src/components/sessions/managed-preview-frame-cache';
-import { PlatformContext } from '@lody/platform/react';
-import { LOCAL_PLATFORM_CAPABILITIES } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { writeTextToClipboard } from '../src/lib/clipboard';
-import {
-  clearSessionBrowserResumeState,
-  nextBackgroundBrowserExpiryDelay,
-  reconcileBackgroundBrowserSessions,
-  rememberSessionBrowserResumeState,
-  rememberSessionRemotePreview,
-  removeBackgroundBrowserSession,
-} from '../src/components/sessions/session-browser-resume-state';
+import * as Resume from '../src/components/sessions/session-browser-resume-state';
 
-const publicBrowserSurfaceRender = vi.hoisted(() => vi.fn());
+const pubRender = vi.hoisted(() => vi.fn());
+let lastMgdNav: ((url: string) => void) | null = null;
+const noop = () => () => {};
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (
-      _key: string,
-      fallback?: string | { defaultValue?: string },
-      values?: Record<string, string>
-    ) => {
-      const template = typeof fallback === 'string' ? fallback : (fallback?.defaultValue ?? _key);
-      return template.replace(
+    t: (_k: string, fb?: string | { defaultValue?: string }, v?: Record<string, string>) =>
+      (typeof fb === 'string' ? fb : (fb?.defaultValue ?? _k)).replace(
         /\{\{(\w+)\}\}/g,
-        (placeholder, key: string) => values?.[key] ?? placeholder
-      );
-    },
+        (m, k: string) => v?.[k] ?? m
+      ),
   }),
 }));
-
 vi.mock('../src/components/sessions/public-browser-surface', () => ({
-  PublicBrowserSurface: (props: {
+  PublicBrowserSurface: (p: {
     navigationRequest: { id: number; url: string } | null;
-    onStateChange: (state: ElectronPublicBrowserState) => void;
-    onNavigationRequestConsumed: (request: { id: number; url: string }) => void;
-  }) => {
-    publicBrowserSurfaceRender(props);
-    return createElement('div', {
+    onStateChange: (s: S.ElectronPublicBrowserState) => void;
+  }) => (
+    pubRender(p),
+    createElement('div', {
       'data-testid': 'public-browser',
-      'data-url': props.navigationRequest?.url ?? '',
-      'data-navigation-request-id': props.navigationRequest?.id ?? 'restore',
-    });
-  },
+      'data-url': p.navigationRequest?.url ?? '',
+      'data-navigation-request-id': p.navigationRequest?.id ?? 'restore',
+    })
+  ),
 }));
-
 vi.mock('../src/components/sessions/managed-preview-surface', () => ({
-  ManagedPreviewSurface: ({
-    viewerUrl,
-    logicalUrl,
-    onNavigationRequest,
-  }: {
+  ManagedPreviewSurface: (p: {
     viewerUrl: string;
     logicalUrl: string;
-    onNavigationRequest: (url: string) => void;
-  }) => {
-    // The real surface calls this when the agent-authored page inside the preview posts
-    // a navigation request up. Capturing it lets a test drive that path directly.
-    lastManagedNavigationRequest = onNavigationRequest;
-    return createElement('div', {
+    onNavigationRequest: (u: string) => void;
+  }) => (
+    (lastMgdNav = p.onNavigationRequest),
+    createElement('div', {
       'data-testid': 'managed-preview',
-      'data-viewer-url': viewerUrl,
-      'data-logical-url': logicalUrl,
-    });
-  },
+      'data-viewer-url': p.viewerUrl,
+      'data-logical-url': p.logicalUrl,
+    })
+  ),
 }));
+vi.mock('../src/lib/clipboard', () => ({ writeTextToClipboard: vi.fn(async () => true) }));
+vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
-let lastManagedNavigationRequest: ((url: string) => void) | null = null;
-
-vi.mock('../src/lib/clipboard', () => ({
-  writeTextToClipboard: vi.fn(async () => true),
-}));
-
-vi.mock('@/lib/toast', () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
-}));
-
-const session: SessionMeta = {
-  id: 'session-browser-controller' as SessionId,
-  machineId: 'machine-browser-controller' as MachineId,
+const sid = 'session-browser-controller' as S.SessionId;
+const mid = 'machine-browser-controller' as S.MachineId;
+const session: S.SessionMeta = {
+  id: sid,
+  machineId: mid,
   createdAt: '2026-07-20T00:00:00.000Z',
   userId: 'user-1',
   status: { type: 'idle' },
   cliType: 'builtin',
   agentType: 'codex',
 };
-
-const secondSession: SessionMeta = {
-  ...session,
-  id: 'session-browser-controller-2' as SessionId,
-};
-
-const localTarget: PreviewTarget = {
+const session2: S.SessionMeta = { ...session, id: 'session-browser-controller-2' as S.SessionId };
+const tgt: S.PreviewTarget = {
   protocol: 'http',
   host: '127.0.0.1',
   port: 5173,
   path: '/dashboard?mode=dev',
 };
-
-const localEndpoint: SessionPreviewEndpoint = {
+const DASH = 'http://127.0.0.1:5173/dashboard?mode=dev';
+const qUrl = (p: string, h = 'browser-preview', tok = 'remote-token') =>
+  `https://${h}.trycloudflare.com${p}${p.includes('?') ? '&' : '?'}__lody_preview_token=${tok}`;
+const localEp: S.SessionPreviewEndpoint = {
   endpointId: 'endpoint-local-browser',
   kind: 'local-proxy',
-  viewerUrl: 'http://127.0.0.1:61234/dashboard?mode=dev&__lody_preview_token=local-token',
-  target: localTarget,
-  capabilities: { visualAnnotation: true, shareable: false },
+  target: tgt,
   createdAt: 1,
+  viewerUrl: 'http://127.0.0.1:61234/dashboard?mode=dev&__lody_preview_token=local-token',
+  capabilities: { visualAnnotation: true, shareable: false },
 };
-
-const remoteConnection: PreviewConnection = {
+const remConn: S.PreviewConnection = {
   status: 'active',
   endpointId: 'endpoint-browser',
-  publicUrl: 'https://browser-preview.trycloudflare.com/?__lody_preview_token=remote-token',
-  target: localTarget,
+  publicUrl: qUrl('/'),
+  target: tgt,
   updatedAt: 1,
 };
-
-const createSessionStore = (sessionId: SessionId, preview?: SessionPreviewDocState) => ({
-  sessionId,
-  roomId: `session:${sessionId}`,
+const expConn: S.PreviewConnection = {
+  ...remConn,
+  status: 'closed',
+  closedReason: 'idle_timeout',
+  publicUrl: undefined,
+};
+const reported: S.SessionPreviewDocState = {
+  candidate: {
+    candidateId: 'cand-1',
+    status: 'available',
+    target: tgt,
+    reportedAt: 1,
+    updatedAt: 1,
+  },
+  connection: remConn,
+};
+const okStatus = (
+  connection?: S.PreviewConnection,
+  extra?: Partial<S.SessionPreviewStatusResponse>
+) =>
+  ({
+    type: 'session/preview-status_response',
+    sessionId: sid,
+    success: true,
+    connection,
+    ...extra,
+  }) as S.SessionPreviewStatusResponse;
+const mkUser = (id: string) => ({ id, name: id, email: `${id}@example.com` });
+const mkStore = (id: S.SessionId, preview?: S.SessionPreviewDocState) => ({
+  sessionId: id,
+  roomId: `session:${id}`,
   doc: null,
   firstSynced: Promise.resolve(),
-  acquireSync: () => () => {},
+  acquireSync: noop,
   getSyncState: () => 'synced' as const,
-  subscribeSyncState: () => () => {},
-  getState: () => ({ session: { id: sessionId }, history: [], mq: [], preview }),
+  subscribeSyncState: noop,
+  getState: () => ({ session: { id }, history: [], mq: [], preview }),
   setState: () => {},
-  subscribe: () => () => {},
+  subscribe: noop,
   dispose: () => {},
   waitUntilSynced: async () => {},
 });
-
-/**
- * A store that starts out still catching up with no preview state, so a test can
- * deliver the candidate the way the machine does: doc write first, sync state
- * after.
- */
-const createCatchingUpSessionStore = (sessionId: SessionId) => {
-  let state: Record<string, unknown> = { session: { id: sessionId }, history: [], mq: [] };
-  let syncState: 'syncing' | 'synced' = 'syncing';
-  const stateListeners = new Set<(next: Record<string, unknown>) => void>();
-  const syncListeners = new Set<(next: 'syncing' | 'synced') => void>();
+const mkCatchUp = (id: S.SessionId) => {
+  let state: Record<string, unknown> = { session: { id }, history: [], mq: [] };
+  let sync: 'syncing' | 'synced' = 'syncing';
+  const sL = new Set<(n: Record<string, unknown>) => void>();
+  const yL = new Set<(n: 'syncing' | 'synced') => void>();
+  const store = {
+    ...mkStore(id),
+    getSyncState: () => sync,
+    getState: () => state,
+    subscribeSyncState: (l: (n: 'syncing' | 'synced') => void) => (yL.add(l), () => yL.delete(l)),
+    subscribe: (l: (n: Record<string, unknown>) => void) => (sL.add(l), () => sL.delete(l)),
+  };
   return {
-    store: {
-      sessionId,
-      roomId: `session:${sessionId}`,
-      doc: null,
-      firstSynced: Promise.resolve(),
-      acquireSync: () => () => {},
-      getSyncState: () => syncState,
-      subscribeSyncState: (listener: (next: 'syncing' | 'synced') => void) => {
-        syncListeners.add(listener);
-        return () => syncListeners.delete(listener);
-      },
-      getState: () => state,
-      setState: () => {},
-      subscribe: (listener: (next: Record<string, unknown>) => void) => {
-        stateListeners.add(listener);
-        return () => stateListeners.delete(listener);
-      },
-      dispose: () => {},
-      waitUntilSynced: async () => {},
-    },
-    deliverPreview: (preview: SessionPreviewDocState) => {
+    store,
+    deliver: (preview: S.SessionPreviewDocState) => {
       state = { ...state, preview };
-      for (const listener of stateListeners) listener(state);
+      sL.forEach((l) => l(state));
     },
-    finishSync: () => {
-      syncState = 'synced';
-      for (const listener of syncListeners) listener(syncState);
+    finish: () => {
+      sync = 'synced';
+      yL.forEach((l) => l(sync));
     },
   };
 };
-
-const createRuntime = (options?: {
+const mkRt = (o?: {
   plane?: 'local' | 'cloud';
-  endpoint?: SessionPreviewEndpoint;
-  connection?: PreviewConnection;
-  preview?: SessionPreviewDocState;
+  connection?: S.PreviewConnection;
+  preview?: S.SessionPreviewDocState;
   sessionStore?: unknown;
-  createPreview?: () => Promise<SessionPreviewCreateResponse | null>;
+  createPreview?: () => Promise<S.SessionPreviewCreateResponse | null>;
 }) => {
-  let observedConnection = options?.preview?.connection;
-  const requestSessionPreviewCreate = vi.fn(
-    options?.createPreview ??
-      (async () => {
-        observedConnection = options?.connection ?? remoteConnection;
-        return {
-          type: 'session/preview-create_response' as const,
-          sessionId: session.id,
-          success: true as const,
-          connection: observedConnection,
-        };
-      })
-  );
-  const requestSessionPreviewEndpointAcquire = vi.fn(async () => ({
-    type: 'session/preview-endpoint-acquire_response' as const,
-    sessionId: session.id,
-    success: true as const,
-    endpoint: options?.endpoint ?? localEndpoint,
-  }));
-  const requestSessionPreviewEndpointRelease = vi.fn(
-    async (_machineId, _sessionId, endpointId) => ({
-      type: 'session/preview-endpoint-release_response' as const,
-      sessionId: session.id,
-      endpointId,
-      success: true as const,
-    })
-  );
-  const requestSessionPreviewStatus = vi.fn(async (): Promise<SessionPreviewStatusResponse> => ({
-    type: 'session/preview-status_response' as const,
-    sessionId: session.id,
+  let obs = o?.preview?.connection;
+  const ok = (k: string, ex: Record<string, unknown>) => ({
+    type: `session/preview-${k}_response`,
+    sessionId: sid,
     success: true,
-    connection: observedConnection,
-  }));
-  const requestSessionPreviewRevoke = vi.fn(async () => ({
-    type: 'session/preview-revoke_response' as const,
-    sessionId: session.id,
-    success: true as const,
-    connection: {
-      ...remoteConnection,
-      status: 'closed' as const,
-      closedReason: 'revoked' as const,
-    },
-  }));
+    ...ex,
+  });
+  const create = vi.fn(
+    o?.createPreview ??
+      (async () =>
+        ok('create', {
+          connection: (obs = o?.connection ?? remConn),
+        }) as S.SessionPreviewCreateResponse)
+  );
+  const acq = vi.fn(async () => ok('endpoint-acquire', { endpoint: localEp }));
+  const rel = vi.fn(async (_m, _s, endpointId) => ok('endpoint-release', { endpointId }));
+  const status = vi.fn(async () => okStatus(obs));
+  const revoke = vi.fn(async () =>
+    ok('revoke', { connection: { ...remConn, status: 'closed', closedReason: 'revoked' } })
+  );
   const runtime = {
-    workspaceSlug: 'workspace-browser',
-    workspaceId: 'workspace-browser-id' as WorkspaceId,
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-id' as S.WorkspaceId,
     acquireSessionStore: vi.fn(
-      async (sessionId: SessionId) =>
-        options?.sessionStore ?? createSessionStore(sessionId, options?.preview)
+      async (id: S.SessionId) => o?.sessionStore ?? mkStore(id, o?.preview)
     ),
     releaseSessionStoreRef: vi.fn(),
-    resolveMachineTargetPlane: vi.fn(async () => options?.plane ?? 'cloud'),
-    requestSessionPreviewCreate,
-    requestSessionPreviewEndpointAcquire,
-    requestSessionPreviewEndpointRelease,
-    requestSessionPreviewStatus,
-    requestSessionPreviewRevoke,
+    resolveMachineTargetPlane: vi.fn(async () => o?.plane ?? 'cloud'),
+    requestSessionPreviewCreate: create,
+    requestSessionPreviewEndpointAcquire: acq,
+    requestSessionPreviewEndpointRelease: rel,
+    requestSessionPreviewStatus: status,
+    requestSessionPreviewRevoke: revoke,
   } as unknown as WorkspaceRuntime;
   return {
     runtime,
-    observeConnection: (connection: PreviewConnection) => {
-      observedConnection = connection;
-    },
-    requestSessionPreviewStatus,
-    requestSessionPreviewCreate,
-    requestSessionPreviewEndpointAcquire,
-    requestSessionPreviewEndpointRelease,
-    requestSessionPreviewRevoke,
+    observe: (c: S.PreviewConnection) => (obs = c),
+    status,
+    create,
+    acq,
+    rel,
+    revoke,
   };
 };
 
-const flushMicrotasks = async () => {
+const flush = async () => {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
 };
+const actFlush = (fn: () => void | Promise<unknown>) =>
+  act(async () => (await fn(), await flush()));
+const seed = (url = DASH, off = 60_000) => (
+  Resume.rememberSessionBrowserResumeState(sid, {
+    currentAddress: parseBrowserAddress(url),
+    machinePlane: 'cloud',
+  }),
+  Resume.rememberSessionRemotePreview(sid, remConn, Date.now() + off)
+);
+const stubHealth = (endpointId: string, calls?: string[]) =>
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      calls?.push(String(input));
+      return new Response(
+        JSON.stringify({ ok: true, endpointId, expiresAt: Date.now() + 3_600_000 }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    })
+  );
 
 describe('SessionBrowserPanel controller', () => {
   let root: Root | undefined;
-  let container: HTMLDivElement | undefined;
+  let box: HTMLDivElement | undefined;
+  let restoreMove: (() => void) | undefined;
+  const q = <T extends Element = HTMLElement>(el: ParentNode, sel: string) =>
+    el.querySelector<T>(sel);
+  const mgd = (el: ParentNode) => q(el, '[data-testid="managed-preview"]');
+  const pub = (el: ParentNode) => q(el, '[data-testid="public-browser"]');
+  const viewer = (el: ParentNode) => mgd(el)?.getAttribute('data-viewer-url');
+  const addr = (el: ParentNode) => q<HTMLInputElement>(el, 'input[aria-label="Address"]')?.value;
+  const btnText = (el: ParentNode, t: string) =>
+    [...el.querySelectorAll('button')].find((b) => b.textContent?.includes(t));
+  const unmount = async () => {
+    if (root) await act(async () => root?.unmount());
+    ((root = undefined), box?.remove(), (box = undefined));
+  };
+  const reset = async () => (await unmount(), Resume.clearSessionBrowserResumeState(sid));
 
   beforeEach(() => {
-    (
-      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
-    ).IS_REACT_ACT_ENVIRONMENT = true;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 404 }))
+    );
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
-    vi.spyOn(console, 'info').mockImplementation(() => {});
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    (['info', 'warn', 'error'] as const).forEach((k) =>
+      vi.spyOn(console, k).mockImplementation(() => {})
+    );
   });
-
   afterEach(async () => {
-    if (root) await act(async () => root?.unmount());
-    root = undefined;
-    container?.remove();
-    container = undefined;
+    await reset();
+    restoreMove?.();
+    restoreMove = undefined;
     delete window.__LODY_ELECTRON__;
-    clearSessionBrowserResumeState(session.id);
-    clearSessionBrowserResumeState(secondSession.id);
-    clearManagedPreviewFrame(session.id);
-    vi.restoreAllMocks();
-    vi.useRealTimers();
+    Resume.clearSessionBrowserResumeState(session2.id);
+    clearManagedPreviewFrame(sid);
+    (vi.unstubAllGlobals(), vi.restoreAllMocks(), vi.useRealTimers());
   });
 
-  const reportedPreview: SessionPreviewDocState = {
-    candidate: {
-      candidateId: 'candidate-preload',
-      status: 'available',
-      target: localTarget,
-      reportedAt: 1,
-      updatedAt: 1,
-    },
-    connection: remoteConnection,
-  };
-
-  const renderPreload = async (runtime: WorkspaceRuntime, cloud = true) => {
-    vi.useFakeTimers();
-    const moveBefore = (HTMLElement.prototype as HTMLElement & { moveBefore?: unknown }).moveBefore;
-    Object.defineProperty(HTMLElement.prototype, 'moveBefore', {
-      configurable: true,
-      value: function (this: HTMLElement, node: Node, child: Node | null) {
-        this.insertBefore(node, child);
-      },
-    });
-    const store = createStore();
-    store.set(userAtom, { id: 'user-1', name: 'Browser User', email: 'browser@example.com' });
-    store.set(runtimeAtom, runtime);
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    const render = async (preview: SessionPreviewDocState) => {
-      await act(async () => {
-        root?.render(
-          <PlatformContext.Provider
-            value={
-              cloud
-                ? TEST_CLOUD_PLATFORM
-                : {
-                    ...TEST_CLOUD_PLATFORM,
-                    capabilities: LOCAL_PLATFORM_CAPABILITIES,
-                  }
-            }
-          >
-            <Provider store={store}>
-              <SessionPreviewPreload session={session} preview={preview} />
-            </Provider>
-          </PlatformContext.Provider>
-        );
-      });
-    };
-    await render(reportedPreview);
-    return {
-      render,
-      restore: () => {
-        if (moveBefore === undefined)
-          delete (HTMLElement.prototype as HTMLElement & { moveBefore?: unknown }).moveBefore;
-        else
-          Object.defineProperty(HTMLElement.prototype, 'moveBefore', {
-            configurable: true,
-            value: moveBefore,
-          });
-      },
-    };
-  };
-
-  it('invalidates preloading on endpoint closure and does not revive a late status result', async () => {
-    const { runtime, requestSessionPreviewStatus } = createRuntime({ preview: reportedPreview });
-    const pending = Promise.withResolvers<SessionPreviewStatusResponse>();
-    requestSessionPreviewStatus.mockReturnValueOnce(pending.promise);
-    const mounted = await renderPreload(runtime);
-    try {
-      await mounted.render({
-        ...reportedPreview,
-        connection: { ...remoteConnection, status: 'closed' },
-      });
-      await act(async () => {
-        pending.resolve({
-          type: 'session/preview-status_response',
-          sessionId: session.id,
-          success: true,
-          connection: remoteConnection,
-        });
-      });
-      expect(document.querySelector('[data-lody-preview-preload]')).toBeNull();
-      await mounted.render(reportedPreview);
-      const frame = document.querySelector('[data-lody-preview-preload] iframe');
-      expect(frame?.isConnected).toBe(true);
-      await mounted.render({
-        ...reportedPreview,
-        connection: { ...remoteConnection, status: 'closed' },
-      });
-      expect(frame?.isConnected).toBe(false);
-    } finally {
-      mounted.restore();
-    }
-  });
-
-  it.each(['local-platform', 'local-machine', 'failed-status', 'replaced-endpoint'] as const)(
-    'does not load a remote page for %s',
-    async (condition) => {
-      const { runtime, requestSessionPreviewStatus } = createRuntime({
-        preview: reportedPreview,
-        plane: 'local',
-      });
-      if (condition === 'local-machine') window.__LODY_ELECTRON__ = true;
-      if (condition === 'failed-status')
-        requestSessionPreviewStatus.mockRejectedValueOnce(new Error('offline'));
-      if (condition === 'replaced-endpoint')
-        requestSessionPreviewStatus.mockResolvedValueOnce({
-          type: 'session/preview-status_response',
-          sessionId: session.id,
-          success: true,
-          connection: { ...remoteConnection, endpointId: 'replacement' },
-        });
-      const mounted = await renderPreload(runtime, condition !== 'local-platform');
-      try {
-        expect(document.querySelector('[data-lody-preview-preload]')).toBeNull();
-      } finally {
-        mounted.restore();
-      }
-    }
-  );
-
-  const renderPanel = async (
-    runtime: WorkspaceRuntime,
-    options?: {
-      candidateNavigationRequestId?: number;
-      panelSession?: SessionMeta;
-      onCandidateNavigationRequestHandled?: (requestId: number) => void;
-      protocolCapabilities?: Record<string, number>;
-    }
+  const initHost = (
+    rt: WorkspaceRuntime,
+    user = mkUser('user-1'),
+    caps?: Record<string, number>,
+    s = session
   ) => {
     const store = createStore();
-    store.set(userAtom, { id: 'user-1', name: 'Browser User', email: 'browser@example.com' });
-    store.set(runtimeAtom, runtime);
-    if (options?.protocolCapabilities) {
-      const targetSession = options.panelSession ?? session;
+    (store.set(userAtom, user), store.set(runtimeAtom, rt));
+    if (caps)
       store.set(machineMetaCacheAtom, {
-        [getMachineRoomId(targetSession.machineId)]: {
-          id: targetSession.machineId,
+        [getMachineRoomId(s.machineId)]: {
+          id: s.machineId,
           name: 'Dev Mac',
           cliVersion: '9.9.9',
           os: 'darwin',
           sessions: [],
-          protocolCapabilities: options.protocolCapabilities,
+          protocolCapabilities: caps,
         },
       });
-    }
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root?.render(
-        createElement(
-          Provider,
-          { store },
-          createElement(SessionBrowserPanel, {
-            session: options?.panelSession ?? session,
-            candidateNavigationRequestId: options?.candidateNavigationRequestId,
-            onCandidateNavigationRequestHandled: options?.onCandidateNavigationRequestHandled,
-          })
+    ((box = document.body.appendChild(document.createElement('div'))), (root = createRoot(box)));
+    return store;
+  };
+  const mountPreload = async (rt: WorkspaceRuntime, { cloud = true, fakeTimers = true } = {}) => {
+    if (fakeTimers) vi.useFakeTimers();
+    const proto = HTMLElement.prototype as HTMLElement & { moveBefore?: unknown };
+    const prev = proto.moveBefore;
+    Object.defineProperty(proto, 'moveBefore', {
+      configurable: true,
+      value: function (this: HTMLElement, n: Node, c: Node | null) {
+        this.insertBefore(n, c);
+      },
+    });
+    restoreMove = () =>
+      prev === undefined
+        ? delete proto.moveBefore
+        : Object.defineProperty(proto, 'moveBefore', { configurable: true, value: prev });
+    const store = initHost(rt);
+    const plat = cloud
+      ? TEST_CLOUD_PLATFORM
+      : { ...TEST_CLOUD_PLATFORM, capabilities: LOCAL_PLATFORM_CAPABILITIES };
+    const render = (preview: S.SessionPreviewDocState) =>
+      actFlush(() =>
+        root?.render(
+          <PlatformContext.Provider value={plat}>
+            <Provider store={store}>
+              <SessionPreviewPreload session={session} preview={preview} />
+            </Provider>
+          </PlatformContext.Provider>
         )
       );
-      await flushMicrotasks();
-    });
-    return container;
+    await render(reported);
+    return render;
   };
-
-  const enterAddress = async (host: HTMLElement, value: string) => {
-    const input = host.querySelector('input[aria-label="Address"]') as HTMLInputElement | null;
-    if (!input) throw new Error('Expected Browser address input');
+  const mountPanel = async (
+    rt: WorkspaceRuntime,
+    o?: {
+      reqId?: number;
+      s?: S.SessionMeta;
+      onHandled?: (id: number) => void;
+      caps?: Record<string, number>;
+      user?: ReturnType<typeof mkUser>;
+    }
+  ) => {
+    const s = o?.s ?? session;
+    const store = initHost(rt, o?.user, o?.caps, s);
+    await actFlush(() =>
+      root?.render(
+        <Provider store={store}>
+          <SessionBrowserPanel
+            session={s}
+            candidateNavigationRequestId={o?.reqId}
+            onCandidateNavigationRequestHandled={o?.onHandled}
+          />
+        </Provider>
+      )
+    );
+    return box!;
+  };
+  const enterAddr = async (el: HTMLElement, v: string) => {
+    const input = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-      setter?.call(input, value);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, v);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () => {
-      input
-        .closest('form')
-        ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await flushMicrotasks();
-    });
-  };
-
-  const clickButton = async (host: ParentNode, label: string) => {
-    const button = host.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
-    if (!button) throw new Error(`Expected button: ${label}`);
-    await act(async () => {
-      button.click();
-      await flushMicrotasks();
-    });
-  };
-
-  const clickRestore = async (host: ParentNode) => {
-    const button = [...host.querySelectorAll('button')].find(
-      (node) => node.textContent === 'Restore preview'
+    await actFlush(() =>
+      input.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     );
-    if (!button) throw new Error('Expected restore action');
-    await act(async () => {
-      button.click();
-      await flushMicrotasks();
-    });
   };
+  const clickBtn = (el: ParentNode, label: string) =>
+    actFlush(() => q<HTMLButtonElement>(el, `button[aria-label="${label}"]`)!.click());
+  const clickText = (el: ParentNode, text: string) => actFlush(() => btnText(el, text)!.click());
+  const tick = () => act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
 
-  const nextStatus = async () => {
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60_000);
-    });
-  };
+  it('invalidates preloading on endpoint closure and does not revive a late status result', async () => {
+    const { runtime, status } = mkRt({ preview: reported });
+    const pending = Promise.withResolvers<S.SessionPreviewStatusResponse>();
+    status.mockReturnValueOnce(pending.promise);
+    const render = await mountPreload(runtime);
+    await render({ ...reported, connection: { ...remConn, status: 'closed' } });
+    await act(async () => pending.resolve(okStatus(remConn)));
+    expect(q(document, '[data-lody-preview-preload]')).toBeNull();
+    await render(reported);
+    const f = q(document, '[data-lody-preview-preload] iframe');
+    expect(f?.isConnected).toBe(true);
+    await render({ ...reported, connection: { ...remConn, status: 'closed' } });
+    expect(f?.isConnected).toBe(false);
+  });
+
+  it.each(['local-platform', 'local-machine', 'failed-status', 'replaced-endpoint'] as const)(
+    'does not preload a remote page for %s',
+    async (cond) => {
+      const { runtime, status } = mkRt({ preview: reported, plane: 'local' });
+      if (cond === 'local-machine') window.__LODY_ELECTRON__ = true;
+      if (cond === 'failed-status') status.mockRejectedValueOnce(new Error('offline'));
+      if (cond === 'replaced-endpoint')
+        status.mockResolvedValueOnce(okStatus({ ...remConn, endpointId: 'rep' }));
+      await mountPreload(runtime, { cloud: cond !== 'local-platform' });
+      expect(q(document, '[data-lody-preview-preload]')).toBeNull();
+    }
+  );
 
   it.each([
     { publicUrl: 'https://app.example.test/?__lody_preview_token=synthetic' },
@@ -521,965 +407,514 @@ describe('SessionBrowserPanel controller', () => {
         'https://user:secret@browser-preview.trycloudflare.com/?__lody_preview_token=synthetic',
     },
     { publicUrl: 'http://browser-preview.trycloudflare.com/?__lody_preview_token=synthetic' },
-    { target: { ...localTarget, port: 9000 } },
-  ])(
-    'rejects an untrusted encrypted preview endpoint before loading page bytes: %j',
-    async (replacement) => {
-      const test = createRuntime({ connection: { ...remoteConnection, ...replacement } });
-      Object.assign(test.runtime, { contentMode: 'e2ee' });
-      const rendered = await renderPanel(test.runtime);
-      await enterAddress(rendered, 'http://127.0.0.1:5173/dashboard?mode=dev');
-      expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-      expect(rendered.textContent).toContain('Remote preview returned no trusted viewer URL.');
-    }
-  );
-  it('explains the plaintext tunnel boundary for an encrypted remote preview without a local agent', async () => {
-    const test = createRuntime();
-    Object.assign(test.runtime, { contentMode: 'e2ee' });
-    const rendered = await renderPanel(test.runtime);
-    expect(rendered.textContent).toContain(
+    { target: { ...tgt, port: 9000 } },
+  ])('rejects untrusted encrypted preview endpoint: %j', async (rep) => {
+    const t = mkRt({ connection: { ...remConn, ...rep } });
+    Object.assign(t.runtime, { contentMode: 'e2ee' });
+    const el = await mountPanel(t.runtime);
+    await enterAddr(el, DASH);
+    expect([
+      mgd(el),
+      el.textContent?.includes('Remote preview returned no trusted viewer URL.'),
+    ]).toEqual([null, true]);
+  });
+
+  it('explains plaintext tunnel boundary for encrypted remote preview and keeps target on status failure', async () => {
+    const t1 = mkRt();
+    Object.assign(t1.runtime, { contentMode: 'e2ee' });
+    const el1 = await mountPanel(t1.runtime);
+    expect(el1.textContent).toContain(
       'Page content passes through the tunnel service as plaintext'
     );
-    await enterAddress(rendered, 'http://127.0.0.1:5173/dashboard?mode=dev');
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
-  });
-  it('keeps the persisted target but never loads its old URL when status cannot be verified', async () => {
-    const testRuntime = createRuntime({ preview: { connection: remoteConnection } });
-    testRuntime.requestSessionPreviewStatus.mockRejectedValue(
-      new Error('Session machine is unreachable')
-    );
-    const rendered = await renderPanel(testRuntime.runtime);
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-    expect(rendered.textContent).toContain('Session machine is unreachable');
-    expect((rendered.querySelector('input') as HTMLInputElement).value).toBe(
-      'http://127.0.0.1:5173/dashboard?mode=dev'
-    );
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
+    await enterAddr(el1, DASH);
+    expect(mgd(el1)).not.toBeNull();
+
+    await reset();
+    const t2 = mkRt({ preview: { connection: remConn } });
+    t2.status.mockRejectedValue(new Error('Session machine is unreachable'));
+    const el2 = await mountPanel(t2.runtime);
+    expect([mgd(el2), addr(el2), t2.create.mock.calls.length]).toEqual([null, DASH, 0]);
+    expect(el2.textContent).toContain('Session machine is unreachable');
   });
 
   it('expires visibly and restores the exact page with a new share capability', async () => {
     vi.useFakeTimers();
-    const replacement = {
-      ...remoteConnection,
+    const rep = {
+      ...remConn,
       endpointId: 'restored',
-      publicUrl: 'https://restored.trycloudflare.com/?__lody_preview_token=new-token',
+      publicUrl: qUrl('/', 'restored', 'new-token'),
     };
-    const testRuntime = createRuntime({
-      preview: { connection: remoteConnection },
-      connection: replacement,
-    });
-    const rendered = await renderPanel(testRuntime.runtime);
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe(
-      'https://browser-preview.trycloudflare.com/dashboard?mode=dev&__lody_preview_token=remote-token'
-    );
-    testRuntime.observeConnection({
-      ...remoteConnection,
-      status: 'closed',
-      closedReason: 'idle_timeout',
-      publicUrl: undefined,
-    });
-    await nextStatus();
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-    expect(rendered.textContent).toContain('Preview link expired');
-    expect((rendered.querySelector('input') as HTMLInputElement).value).toBe(
-      'http://127.0.0.1:5173/dashboard?mode=dev'
-    );
-    await clickRestore(rendered);
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenLastCalledWith(
-      session.machineId,
-      session.id,
+    const t = mkRt({ preview: { connection: remConn }, connection: rep });
+    const el = await mountPanel(t.runtime);
+    expect([t.create.mock.calls.length, viewer(el)]).toEqual([0, qUrl('/dashboard?mode=dev')]);
+    t.observe(expConn);
+    await tick();
+    expect([mgd(el), addr(el), el.textContent?.includes('Preview link expired')]).toEqual([
+      null,
+      DASH,
+      true,
+    ]);
+    await clickText(el, 'Restore preview');
+    expect(t.create).toHaveBeenLastCalledWith(
+      mid,
+      sid,
       'user-1',
-      localTarget,
-      expect.objectContaining({ target: localTarget }),
+      tgt,
+      expect.objectContaining({ target: tgt }),
       { restart: true }
     );
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe('https://restored.trycloudflare.com/dashboard?mode=dev&__lody_preview_token=new-token');
+    expect(viewer(el)).toBe(qUrl('/dashboard?mode=dev', 'restored', 'new-token'));
   });
 
-  it('renews only the foreground remote endpoint and rechecks without renewal on return', async () => {
+  it('renews foreground remote endpoint, skips while hidden, rechecks on return, and keeps local viewing intact', async () => {
     vi.useFakeTimers();
-    const testRuntime = createRuntime({ preview: { connection: remoteConnection } });
-    const rendered = await renderPanel(testRuntime.runtime);
-    await nextStatus();
-    expect(testRuntime.requestSessionPreviewStatus).toHaveBeenLastCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      { renewEndpointId: remoteConnection.endpointId }
-    );
+    const t = mkRt({ preview: { connection: remConn } });
+    const el = await mountPanel(t.runtime);
+    await tick();
+    expect(t.status).toHaveBeenLastCalledWith(mid, sid, 'user-1', {
+      renewEndpointId: remConn.endpointId,
+    });
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    testRuntime.requestSessionPreviewStatus.mockClear();
-    testRuntime.observeConnection({
-      ...remoteConnection,
-      status: 'closed',
-      closedReason: 'idle_timeout',
-      publicUrl: undefined,
-    });
-    await nextStatus();
-    expect(testRuntime.requestSessionPreviewStatus).not.toHaveBeenCalled();
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    (t.status.mockClear(), t.observe(expConn));
+    await tick();
+    expect(t.status).not.toHaveBeenCalled();
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await flushMicrotasks();
-    });
-    expect(testRuntime.requestSessionPreviewStatus).toHaveBeenLastCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      { renewEndpointId: undefined }
-    );
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-  });
+    await actFlush(() => document.dispatchEvent(new Event('visibilitychange')));
+    expect(t.status).toHaveBeenLastCalledWith(mid, sid, 'user-1', { renewEndpointId: undefined });
+    expect([mgd(el), t.create.mock.calls.length]).toEqual([null, 0]);
 
-  it('keeps local viewing intact without renewing expired remote sharing', async () => {
-    vi.useFakeTimers();
+    await reset();
     window.__LODY_ELECTRON__ = true;
-    const testRuntime = createRuntime({
-      plane: 'local',
-      preview: { connection: remoteConnection },
-    });
-    const rendered = await renderPanel(testRuntime.runtime);
-    testRuntime.observeConnection({
-      ...remoteConnection,
-      status: 'closed',
-      closedReason: 'idle_timeout',
-      publicUrl: undefined,
-    });
-    await nextStatus();
-    expect(testRuntime.requestSessionPreviewStatus).toHaveBeenLastCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      { renewEndpointId: undefined }
-    );
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe(localEndpoint.viewerUrl);
-    expect(testRuntime.requestSessionPreviewEndpointRelease).not.toHaveBeenCalled();
+    const tl = mkRt({ plane: 'local', preview: { connection: remConn } });
+    const ell = await mountPanel(tl.runtime);
+    tl.observe(expConn);
+    await tick();
+    expect(tl.status).toHaveBeenLastCalledWith(mid, sid, 'user-1', { renewEndpointId: undefined });
+    expect([viewer(ell), tl.rel.mock.calls.length]).toEqual([localEp.viewerUrl, 0]);
   });
 
-  it('ignores a stale status response after an explicit restore', async () => {
+  it('ignores stale status after restore and keeps page on restore failure without auto-retry', async () => {
     vi.useFakeTimers();
-    const expired: PreviewConnection = {
-      ...remoteConnection,
-      status: 'closed',
-      closedReason: 'idle_timeout',
-      publicUrl: undefined,
-    };
-    const testRuntime = createRuntime({ preview: { connection: expired } });
-    const rendered = await renderPanel(testRuntime.runtime);
-    let resolveStatus!: (response: SessionPreviewStatusResponse) => void;
-    testRuntime.requestSessionPreviewStatus.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveStatus = resolve;
-        })
-    );
-    await nextStatus();
-    await clickRestore(rendered);
-    await act(async () => {
-      resolveStatus({
-        type: 'session/preview-status_response',
-        sessionId: session.id,
-        success: true,
-        connection: expired,
-      });
-      await flushMicrotasks();
-    });
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
-  });
+    const t1 = mkRt({ preview: { connection: expConn } });
+    const el1 = await mountPanel(t1.runtime);
+    const pending = Promise.withResolvers<S.SessionPreviewStatusResponse>();
+    t1.status.mockImplementationOnce(() => pending.promise);
+    await tick();
+    await clickText(el1, 'Restore preview');
+    await actFlush(() => pending.resolve(okStatus(expConn)));
+    expect(mgd(el1)).not.toBeNull();
 
-  it('shows restore failure without losing the requested page or retrying automatically', async () => {
-    vi.useFakeTimers();
-    const testRuntime = createRuntime({
-      preview: {
-        connection: {
-          ...remoteConnection,
-          status: 'closed',
-          closedReason: 'idle_timeout',
-          publicUrl: undefined,
-        },
-      },
+    await reset();
+    const t2 = mkRt({
+      preview: { connection: expConn },
       createPreview: async () => {
         throw new Error('Development server is not listening on port 5173');
       },
     });
-    const rendered = await renderPanel(testRuntime.runtime);
-    await clickRestore(rendered);
-    expect(rendered.textContent).toContain('Development server is not listening on port 5173');
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-    expect((rendered.querySelector('input') as HTMLInputElement).value).toBe(
-      'http://127.0.0.1:5173/dashboard?mode=dev'
-    );
-    await nextStatus();
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledTimes(1);
+    const el2 = await mountPanel(t2.runtime);
+    await clickText(el2, 'Restore preview');
+    expect([
+      mgd(el2),
+      addr(el2),
+      el2.textContent?.includes('Development server is not listening on port 5173'),
+    ]).toEqual([null, DASH, true]);
+    await tick();
+    expect(t2.create).toHaveBeenCalledTimes(1);
   });
 
-  it('opens public URLs without sending them to the session runtime', async () => {
-    const testRuntime = createRuntime();
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    await enterAddress(rendered, 'example.com/docs');
-
-    const surface = rendered.querySelector('[data-testid="public-browser"]');
-    expect(surface?.getAttribute('data-url')).toBe('https://example.com/docs');
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-    expect(testRuntime.requestSessionPreviewEndpointAcquire).not.toHaveBeenCalled();
-    const annotationButton = rendered.querySelector(
-      'button[aria-label="Annotation is available only for local and private-network pages"]'
-    ) as HTMLButtonElement | null;
-    expect(annotationButton?.disabled).toBe(true);
-  });
-
-  it('does not turn an observed public URL into a new navigation request', async () => {
-    const testRuntime = createRuntime();
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    await enterAddress(rendered, 'example.com/docs');
-
-    const firstProps = publicBrowserSurfaceRender.mock.calls.at(-1)?.[0] as {
+  it('opens public URLs without runtime, ignores observed redirects, reattaches, and isolates session switches', async () => {
+    const t = mkRt();
+    const el = await mountPanel(t.runtime);
+    await enterAddr(el, 'example.com/docs');
+    expect([
+      pub(el)?.getAttribute('data-url'),
+      pub(el)?.getAttribute('data-navigation-request-id'),
+      t.create.mock.calls.length,
+      t.acq.mock.calls.length,
+    ]).toEqual(['https://example.com/docs', '1', 0, 0]);
+    expect(
+      q<HTMLButtonElement>(
+        el,
+        'button[aria-label="Annotation is available only for local and private-network pages"]'
+      )?.disabled
+    ).toBe(true);
+    const p1 = pubRender.mock.calls.at(-1)?.[0] as {
       navigationRequest: { id: number; url: string } | null;
-      onStateChange: (state: ElectronPublicBrowserState) => void;
+      onStateChange: (s: S.ElectronPublicBrowserState) => void;
     };
-    expect(firstProps.navigationRequest).toEqual({ id: 1, url: 'https://example.com/docs' });
-
-    await act(async () => {
-      firstProps.onStateChange({
-        browserId: 'session-browser-session-browser-controller',
+    expect(p1.navigationRequest).toEqual({ id: 1, url: 'https://example.com/docs' });
+    await actFlush(() =>
+      p1.onStateChange({
+        browserId: `session-browser-${sid}`,
         phase: 'ready',
         url: 'https://example.com/redirected',
         canGoBack: true,
         canGoForward: false,
-      });
-      await flushMicrotasks();
-    });
-
-    const latestProps = publicBrowserSurfaceRender.mock.calls.at(-1)?.[0] as typeof firstProps;
-    expect(latestProps.navigationRequest).toBe(firstProps.navigationRequest);
-    expect(latestProps.navigationRequest).toEqual({ id: 1, url: 'https://example.com/docs' });
-    expect((rendered.querySelector('input[aria-label="Address"]') as HTMLInputElement).value).toBe(
-      'https://example.com/redirected'
+      })
     );
-  });
+    expect([(pubRender.mock.calls.at(-1)?.[0] as typeof p1).navigationRequest, addr(el)]).toEqual([
+      p1.navigationRequest,
+      'https://example.com/redirected',
+    ]);
+    await unmount();
+    expect(pub(await mountPanel(t.runtime))?.getAttribute('data-navigation-request-id')).toBe(
+      'restore'
+    );
 
-  it('reattaches a public browser without navigating again after remount', async () => {
-    const testRuntime = createRuntime();
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    await enterAddress(rendered, 'example.com/docs');
-    expect(
-      rendered
-        .querySelector('[data-testid="public-browser"]')
-        ?.getAttribute('data-navigation-request-id')
-    ).toBe('1');
-
-    await act(async () => root?.unmount());
-    root = undefined;
-    container?.remove();
-    container = undefined;
-
-    const resumed = await renderPanel(testRuntime.runtime);
-
-    expect(
-      resumed
-        .querySelector('[data-testid="public-browser"]')
-        ?.getAttribute('data-navigation-request-id')
-    ).toBe('restore');
-  });
-
-  it('isolates browser state when the mounted panel switches sessions in place', async () => {
-    const testRuntime = createRuntime();
-    const store = createStore();
-    store.set(userAtom, { id: 'user-1', name: 'Browser User', email: 'browser@example.com' });
-    store.set(runtimeAtom, testRuntime.runtime);
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    const renderSession = async (nextSession: SessionMeta) => {
-      await act(async () => {
+    await reset();
+    const store = initHost(t.runtime);
+    const renderS = (next: S.SessionMeta) =>
+      actFlush(() =>
         root?.render(
-          createElement(
-            Provider,
-            { store },
-            createElement(SessionBrowserPanel, { session: nextSession })
-          )
-        );
-        await flushMicrotasks();
-      });
-    };
-
-    await renderSession(session);
-    await enterAddress(container, 'example.com/docs');
-    expect(container.querySelector('[data-testid="public-browser"]')).not.toBeNull();
-
-    publicBrowserSurfaceRender.mockClear();
-    await renderSession(secondSession);
-
-    expect(publicBrowserSurfaceRender).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-testid="public-browser"]')).toBeNull();
-    expect((container.querySelector('input[aria-label="Address"]') as HTMLInputElement).value).toBe(
-      ''
-    );
-
+          <Provider store={store}>
+            <SessionBrowserPanel session={next} />
+          </Provider>
+        )
+      );
+    await renderS(session);
+    await enterAddr(box!, 'example.com/docs');
+    pubRender.mockClear();
+    await renderS(session2);
+    expect([pubRender.mock.calls.length, pub(box!), addr(box!)]).toEqual([0, null, '']);
     await act(async () => root?.unmount());
-    root = createRoot(container);
-    await renderSession(secondSession);
-
-    expect(container.querySelector('[data-testid="public-browser"]')).toBeNull();
-    expect((container.querySelector('input[aria-label="Address"]') as HTMLInputElement).value).toBe(
-      ''
-    );
+    root = createRoot(box!);
+    await renderS(session2);
+    expect([pub(box!), addr(box!)]).toEqual([null, '']);
   });
 
-  it('treats Enter as exact-target authorization with no confirmation dialog', async () => {
-    const testRuntime = createRuntime({ plane: 'cloud' });
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    await enterAddress(rendered, '127.0.0.1:5173/dashboard?mode=dev');
-
-    expect(testRuntime.requestSessionPreviewEndpointAcquire).not.toHaveBeenCalled();
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      localTarget,
-      expect.objectContaining({
-        source: 'browser_address',
-        targetClass: 'loopback',
-        target: localTarget,
-        confirmedByUserId: 'user-1',
-      }),
-      expect.objectContaining({ restart: undefined })
-    );
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
-  });
-
-  it('refuses a private-LAN destination requested by the page, but not one the user types', async () => {
-    const testRuntime = createRuntime({ plane: 'cloud' });
-    const rendered = await renderPanel(testRuntime.runtime);
-    lastManagedNavigationRequest = null;
-
-    await enterAddress(rendered, '127.0.0.1:5173');
-    expect(lastManagedNavigationRequest).not.toBeNull();
-    publicBrowserSurfaceRender.mockClear();
-
-    // The page inside the preview is served by the agent machine, so this request is
-    // agent-authored. A LAN address would otherwise open silently on the USER's network.
-    await act(async () => {
-      lastManagedNavigationRequest?.('http://192.168.1.10:3000/admin');
-      await flushMicrotasks();
+  it('treats Enter as exact-target authorization and blocks page-initiated private-LAN navigation', async () => {
+    const t = mkRt({ plane: 'cloud' });
+    const el = await mountPanel(t.runtime);
+    lastMgdNav = null;
+    await enterAddr(el, '127.0.0.1:5173/dashboard?mode=dev');
+    expect([
+      t.acq.mock.calls.length,
+      q(document, '[role="alertdialog"]'),
+      Boolean(mgd(el)),
+    ]).toEqual([0, null, true]);
+    const ap = {
+      source: 'browser_address',
+      targetClass: 'loopback',
+      target: tgt,
+      confirmedByUserId: 'user-1',
+    };
+    expect(t.create).toHaveBeenCalledWith(mid, sid, 'user-1', tgt, expect.objectContaining(ap), {
+      restart: undefined,
     });
-
-    expect(document.body.textContent).toContain('The page asked to open a private network');
-    expect(publicBrowserSurfaceRender).not.toHaveBeenCalled();
-    expect(rendered.querySelector('[data-testid="public-browser"]')).toBeNull();
-
-    // A public destination from the same source is an ordinary external link.
-    await act(async () => {
-      lastManagedNavigationRequest?.('https://example.com/docs');
-      await flushMicrotasks();
-    });
-    expect(rendered.querySelector('[data-testid="public-browser"]')?.getAttribute('data-url')).toBe(
-      'https://example.com/docs'
-    );
-
-    // The person typing the same LAN address is still allowed.
-    await enterAddress(rendered, '192.168.1.10:3000/admin');
-    expect(rendered.querySelector('[data-testid="public-browser"]')?.getAttribute('data-url')).toBe(
-      'http://192.168.1.10:3000/admin'
-    );
+    pubRender.mockClear();
+    await actFlush(() => lastMgdNav?.('http://192.168.1.10:3000/admin'));
+    expect([
+      document.body.textContent?.includes('The page asked to open a private network'),
+      pubRender.mock.calls.length,
+      pub(el),
+    ]).toEqual([true, 0, null]);
+    await actFlush(() => lastMgdNav?.('https://example.com/docs'));
+    expect(pub(el)?.getAttribute('data-url')).toBe('https://example.com/docs');
+    await enterAddr(el, '192.168.1.10:3000/admin');
+    expect(pub(el)?.getAttribute('data-url')).toBe('http://192.168.1.10:3000/admin');
   });
 
-  it('joins initial live status before opening a prepared candidate', async () => {
-    const pending = Promise.withResolvers<SessionPreviewStatusResponse>();
-    const testRuntime = createRuntime({
-      preview: reportedPreview,
-      createPreview: async () => ({
+  it('joins live status for prepared candidates and waits for catching-up session docs', async () => {
+    const pending = Promise.withResolvers<S.SessionPreviewStatusResponse>();
+    const failCreate = async () =>
+      ({
         type: 'session/preview-create_response',
-        sessionId: session.id,
+        sessionId: sid,
         success: false,
         error: 'tunnel_not_configured',
         message: 'Unexpected create',
-      }),
-    });
-    testRuntime.requestSessionPreviewStatus.mockReturnValue(pending.promise);
-    const rendered = await renderPanel(testRuntime.runtime, { candidateNavigationRequestId: 1 });
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-    await act(async () => {
-      pending.resolve({
-        type: 'session/preview-status_response',
-        sessionId: session.id,
-        success: true,
-        connection: remoteConnection,
-      });
-    });
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe(
-      'https://browser-preview.trycloudflare.com/dashboard?mode=dev&__lody_preview_token=remote-token'
+      }) as const;
+    const t1 = mkRt({ preview: reported, createPreview: failCreate });
+    t1.status.mockReturnValue(pending.promise);
+    const el1 = await mountPanel(t1.runtime, { reqId: 1 });
+    expect(mgd(el1)).toBeNull();
+    await act(async () => pending.resolve(okStatus(remConn)));
+    expect([viewer(el1), el1.textContent?.includes('Unexpected create')]).toEqual([
+      qUrl('/dashboard?mode=dev'),
+      false,
+    ]);
+
+    await reset();
+    const onH = vi.fn();
+    const sMeta = { ...session, previewCandidate: { status: 'available' as const, updatedAt: 1 } };
+    const cu1 = mkCatchUp(sid);
+    const t2 = mkRt({ plane: 'cloud', sessionStore: cu1.store });
+    const el2 = await mountPanel(t2.runtime, { reqId: 1, onHandled: onH, s: sMeta });
+    expect([onH.mock.calls.length, t2.create.mock.calls.length]).toEqual([0, 0]);
+    await actFlush(() =>
+      cu1.deliver({
+        candidate: { status: 'available', candidateId: 'c2', target: tgt, updatedAt: 2 },
+      })
     );
-    expect(rendered.textContent).not.toContain('Unexpected create');
+    expect([onH.mock.lastCall, t2.create.mock.calls.length, Boolean(mgd(el2))]).toEqual([
+      [1],
+      1,
+      true,
+    ]);
+
+    await reset();
+    onH.mockClear();
+    const cu2 = mkCatchUp(sid);
+    const t3 = mkRt({ plane: 'cloud', sessionStore: cu2.store });
+    await mountPanel(t3.runtime, { reqId: 1, onHandled: onH, s: sMeta });
+    expect(onH).not.toHaveBeenCalled();
+    await actFlush(() => cu2.finish());
+    expect([onH.mock.lastCall, t3.create.mock.calls.length]).toEqual([[1], 0]);
   });
 
-  it('keeps a composer bar request pending until a reported candidate reaches the session doc', async () => {
-    const onCandidateNavigationRequestHandled = vi.fn();
-    const catchingUp = createCatchingUpSessionStore(session.id);
-    const testRuntime = createRuntime({ plane: 'cloud', sessionStore: catchingUp.store });
-    const rendered = await renderPanel(testRuntime.runtime, {
-      candidateNavigationRequestId: 1,
-      onCandidateNavigationRequestHandled,
-      // Meta says a candidate exists; its target has not synced yet.
-      panelSession: { ...session, previewCandidate: { status: 'available', updatedAt: 1 } },
-    });
-
-    expect(onCandidateNavigationRequestHandled).not.toHaveBeenCalled();
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-
-    await act(async () => {
-      catchingUp.deliverPreview({
-        candidate: {
-          status: 'available',
-          candidateId: 'candidate-late',
-          target: localTarget,
-          updatedAt: 2,
-        },
-      });
-      await flushMicrotasks();
-    });
-
-    expect(onCandidateNavigationRequestHandled).toHaveBeenCalledWith(1);
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledOnce();
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
-  });
-
-  it('stops waiting for a candidate once the session doc has caught up without one', async () => {
-    const onCandidateNavigationRequestHandled = vi.fn();
-    const catchingUp = createCatchingUpSessionStore(session.id);
-    const testRuntime = createRuntime({ plane: 'cloud', sessionStore: catchingUp.store });
-    await renderPanel(testRuntime.runtime, {
-      candidateNavigationRequestId: 1,
-      onCandidateNavigationRequestHandled,
-      panelSession: { ...session, previewCandidate: { status: 'available', updatedAt: 1 } },
-    });
-
-    expect(onCandidateNavigationRequestHandled).not.toHaveBeenCalled();
-
-    await act(async () => {
-      catchingUp.finishSync();
-      await flushMicrotasks();
-    });
-
-    expect(onCandidateNavigationRequestHandled).toHaveBeenCalledWith(1);
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-  });
-
-  it('keeps a local session endpoint alive across panel unmount and resumes it on remount', async () => {
+  it('keeps local endpoint alive across unmount, resumes it, and shares without replacing local viewer', async () => {
     window.__LODY_ELECTRON__ = true;
-    const testRuntime = createRuntime({ plane: 'local' });
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    await enterAddress(rendered, '127.0.0.1:5173/dashboard?mode=dev');
-    await act(async () => root?.unmount());
-    root = undefined;
-    container?.remove();
-    container = undefined;
-
-    expect(testRuntime.requestSessionPreviewEndpointRelease).not.toHaveBeenCalled();
-
-    const resumed = await renderPanel(testRuntime.runtime);
-
-    expect(testRuntime.requestSessionPreviewEndpointAcquire).toHaveBeenCalledTimes(2);
-    expect(testRuntime.requestSessionPreviewEndpointRelease).not.toHaveBeenCalled();
-    expect(
-      resumed.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe(localEndpoint.viewerUrl);
+    const t = mkRt({ plane: 'local' });
+    const el = await mountPanel(t.runtime);
+    await enterAddr(el, '127.0.0.1:5173/dashboard?mode=dev');
+    expect(t.acq).toHaveBeenCalledWith(mid, sid, 'user-1', tgt);
+    const lv = mgd(el);
+    expect([t.create.mock.calls.length, lv?.getAttribute('data-viewer-url')]).toEqual([
+      0,
+      localEp.viewerUrl,
+    ]);
+    await clickBtn(el, 'Share preview');
+    expect(t.create).toHaveBeenCalledWith(
+      mid,
+      sid,
+      'user-1',
+      tgt,
+      expect.objectContaining({ source: 'share_action', target: tgt }),
+      { restart: undefined }
+    );
+    expect([
+      q(document, '[role="alertdialog"]'),
+      mgd(el),
+      lv?.getAttribute('data-viewer-url'),
+    ]).toEqual([null, lv, localEp.viewerUrl]);
+    await unmount();
+    expect(t.rel).not.toHaveBeenCalled();
+    const resumed = await mountPanel(t.runtime);
+    expect([t.acq.mock.calls.length, t.rel.mock.calls.length, viewer(resumed)]).toEqual([
+      2,
+      0,
+      localEp.viewerUrl,
+    ]);
   });
 
-  it('creates a share tunnel for a local preview without replacing its local viewer', async () => {
-    window.__LODY_ELECTRON__ = true;
-    const testRuntime = createRuntime({ plane: 'local' });
-    const rendered = await renderPanel(testRuntime.runtime);
-    await enterAddress(rendered, '127.0.0.1:5173/dashboard?mode=dev');
-    expect(testRuntime.requestSessionPreviewEndpointAcquire).toHaveBeenCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      localTarget
-    );
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-    const localViewer = rendered.querySelector('[data-testid="managed-preview"]');
-    expect(localViewer?.getAttribute('data-viewer-url')).toBe(localEndpoint.viewerUrl);
-
-    await clickButton(rendered, 'Share preview');
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      localTarget,
-      expect.objectContaining({ source: 'share_action', target: localTarget }),
-      expect.objectContaining({ restart: undefined })
-    );
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBe(localViewer);
-    expect(localViewer?.getAttribute('data-viewer-url')).toBe(localEndpoint.viewerUrl);
-  });
-
-  it('reuses a cached unexpired preview link immediately on reopen with a background check and zero machine-resolution stall', async () => {
-    const statusPending = Promise.withResolvers<SessionPreviewStatusResponse>();
-    const testRuntime = createRuntime({ plane: 'cloud' });
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    // 1. Initial load creates and caches the preview link + navigates to /settings
-    await enterAddress(rendered, '127.0.0.1:5173/settings');
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledTimes(1);
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
-
-    // 2. Unmount (simulate switching to another conversation)
-    await act(async () => root?.unmount());
-    root = undefined;
-    container?.remove();
-    container = undefined;
-
-    // 3. Reopen while status check is slow/pending
-    testRuntime.requestSessionPreviewCreate.mockClear();
-    testRuntime.requestSessionPreviewStatus.mockReturnValue(statusPending.promise);
-    const reopened = await renderPanel(testRuntime.runtime, { candidateNavigationRequestId: 1 });
-
-    // Preview is visible immediately from cache; never stalled on machine resolution or creating a new link
-    expect(
-      reopened.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe('https://browser-preview.trycloudflare.com/settings?__lody_preview_token=remote-token');
-    expect(reopened.textContent).not.toContain('Resolving the session machine');
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-
-    // Right side of address bar shows background check indicator while page stays visible
-    const statusButton = reopened.querySelector('button[aria-label*="Checking preview link"]');
-    expect(statusButton).not.toBeNull();
-
-    // Clicking copy link copies the cached URL immediately without waiting for any remote RPC
+  it('reuses cached unexpired link with background check and copy URL', async () => {
+    const pending = Promise.withResolvers<S.SessionPreviewStatusResponse>();
+    const t = mkRt({ plane: 'cloud' });
+    await enterAddr(await mountPanel(t.runtime), '127.0.0.1:5173/settings');
+    expect(t.create).toHaveBeenCalledTimes(1);
+    await unmount();
+    (t.create.mockClear(), t.status.mockReturnValue(pending.promise));
+    const re = await mountPanel(t.runtime, { reqId: 1 });
+    expect([
+      viewer(re),
+      re.textContent?.includes('Resolving the session machine'),
+      t.create.mock.calls.length,
+      Boolean(q(re, 'button[aria-label*="Checking preview link"]')),
+    ]).toEqual([qUrl('/settings'), false, 0, true]);
     vi.mocked(writeTextToClipboard).mockClear();
-    await clickButton(reopened, 'Copy share URL');
-    expect(writeTextToClipboard).toHaveBeenCalledWith(
-      'https://browser-preview.trycloudflare.com/settings?__lody_preview_token=remote-token'
-    );
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-
-    // Completing the background check clears the checking state cleanly
-    await act(async () => {
-      statusPending.resolve({
-        type: 'session/preview-status_response',
-        sessionId: session.id,
-        success: true,
-        connection: remoteConnection,
-      });
-      await flushMicrotasks();
-    });
-    expect(reopened.querySelector('button[aria-label*="Checking preview link"]')).toBeNull();
-    expect(reopened.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
+    await clickBtn(re, 'Copy share URL');
+    expect([vi.mocked(writeTextToClipboard).mock.lastCall, t.create.mock.calls.length]).toEqual([
+      [qUrl('/settings')],
+      0,
+    ]);
+    await actFlush(() => pending.resolve(okStatus(remConn)));
+    expect([q(re, 'button[aria-label*="Checking preview link"]'), Boolean(mgd(re))]).toEqual([
+      null,
+      true,
+    ]);
   });
 
-  it('shows a regenerate button when background check confirms link unavailable and returns to the last browsed page on click', async () => {
-    const regeneratedConnection: PreviewConnection = {
-      ...remoteConnection,
-      endpointId: 'endpoint-browser-regenerated',
-      publicUrl: 'https://fresh-preview.trycloudflare.com/?__lody_preview_token=fresh-token',
-      updatedAt: 2,
-    };
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      connection: regeneratedConnection,
-    });
-    rememberSessionBrowserResumeState(session.id, {
-      currentAddress: parseBrowserAddress('http://127.0.0.1:5173/settings'),
-      machinePlane: 'cloud',
-    });
-    rememberSessionRemotePreview(session.id, remoteConnection, Date.now() + 60_000);
+  it.each([
+    { name: 'background check confirms closed', off: 60_000, closed: true },
+    { name: 'cached link already expired', off: -1_000, closed: false },
+  ])(
+    'shows regenerate button when $name and restores last page on click',
+    async ({ off, closed }) => {
+      const fresh: S.PreviewConnection = {
+        ...remConn,
+        endpointId: 'ep-fresh',
+        publicUrl: qUrl('/', 'fresh-preview', 'fresh-token'),
+        updatedAt: 2,
+      };
+      const t = mkRt({ plane: 'cloud', connection: fresh });
+      seed('http://127.0.0.1:5173/settings', off);
+      if (closed) t.status.mockResolvedValue(okStatus({ ...remConn, status: 'closed' }));
+      const el = await mountPanel(t.runtime);
+      const regen = q<HTMLButtonElement>(el, '[data-testid="preview-regenerate-button"]');
+      expect([
+        t.create.mock.calls.length,
+        !closed && mgd(el),
+        regen?.getAttribute('aria-label'),
+      ]).toEqual([0, !closed ? null : false, 'Regenerate preview link']);
+      await actFlush(() => regen?.click());
+      expect([t.create.mock.calls.length, viewer(el)]).toEqual([
+        1,
+        qUrl('/settings', 'fresh-preview', 'fresh-token'),
+      ]);
+    }
+  );
 
-    testRuntime.requestSessionPreviewStatus.mockResolvedValue({
+  it('keeps cached preview visible as unconfirmed on timeout and reuses preloaded links immediately', async () => {
+    const t1 = mkRt({ plane: 'cloud' });
+    seed();
+    t1.status.mockResolvedValue({
       type: 'session/preview-status_response',
-      sessionId: session.id,
-      success: true,
-      connection: { ...remoteConnection, status: 'closed' },
-    });
-
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    // Must NOT auto-regenerate; shows regenerate icon on right of address bar
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-    const regenButton = rendered.querySelector<HTMLButtonElement>(
-      '[data-testid="preview-regenerate-button"]'
-    );
-    expect(regenButton).not.toBeNull();
-    expect(regenButton?.getAttribute('aria-label')).toBe('Regenerate preview link');
-
-    // Clicking regenerate creates a new link and navigates back to /settings
-    await act(async () => {
-      regenButton?.click();
-      await flushMicrotasks();
-    });
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledTimes(1);
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe('https://fresh-preview.trycloudflare.com/settings?__lody_preview_token=fresh-token');
-  });
-
-  it('shows regenerate action without auto-rebuilding when a cached preview link is already expired', async () => {
-    const regeneratedConnection: PreviewConnection = {
-      ...remoteConnection,
-      endpointId: 'endpoint-browser-after-expiry',
-      publicUrl: 'https://renewed-preview.trycloudflare.com/?__lody_preview_token=renewed-token',
-      updatedAt: 3,
-    };
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      connection: regeneratedConnection,
-    });
-    rememberSessionBrowserResumeState(session.id, {
-      currentAddress: parseBrowserAddress('http://127.0.0.1:5173/settings'),
-      machinePlane: 'cloud',
-    });
-    // Explicitly expired in the past
-    rememberSessionRemotePreview(session.id, remoteConnection, Date.now() - 1_000);
-
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
-    expect(rendered.querySelector('[data-testid="managed-preview"]')).toBeNull();
-    const regenButton = rendered.querySelector<HTMLButtonElement>(
-      '[data-testid="preview-regenerate-button"]'
-    );
-    expect(regenButton).not.toBeNull();
-
-    await act(async () => {
-      regenButton?.click();
-      await flushMicrotasks();
-    });
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledTimes(1);
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe('https://renewed-preview.trycloudflare.com/settings?__lody_preview_token=renewed-token');
-  });
-
-  it('keeps the cached preview visible and reports unconfirmed status when background check times out', async () => {
-    const testRuntime = createRuntime({ plane: 'cloud' });
-    rememberSessionBrowserResumeState(session.id, {
-      currentAddress: parseBrowserAddress('http://127.0.0.1:5173/dashboard?mode=dev'),
-      machinePlane: 'cloud',
-    });
-    rememberSessionRemotePreview(session.id, remoteConnection, Date.now() + 60_000);
-    testRuntime.requestSessionPreviewStatus.mockResolvedValue({
-      type: 'session/preview-status_response',
-      sessionId: session.id,
+      sessionId: sid,
       success: false,
       error: 'timeout',
       message: 'Request timed out',
     });
+    const el1 = await mountPanel(t1.runtime);
+    expect([
+      viewer(el1),
+      Boolean(q(el1, 'button[aria-label*="Unable to confirm connection right now"]')),
+      q(el1, '[data-testid="preview-regenerate-button"]'),
+    ]).toEqual([qUrl('/dashboard?mode=dev'), true, null]);
 
-    const rendered = await renderPanel(testRuntime.runtime);
-
-    // Current preview stays visible even though background check timed out
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe(
-      'https://browser-preview.trycloudflare.com/dashboard?mode=dev&__lody_preview_token=remote-token'
-    );
-    expect(
-      rendered.querySelector('button[aria-label*="Unable to confirm connection right now"]')
-    ).not.toBeNull();
-    expect(rendered.querySelector('[data-testid="preview-regenerate-button"]')).toBeNull();
+    await reset();
+    const pending = Promise.withResolvers<S.SessionPreviewStatusResponse>();
+    const t2 = mkRt({ plane: 'cloud', preview: reported });
+    t2.status.mockResolvedValueOnce(okStatus(remConn, { expiresAt: Date.now() + 60_000 }));
+    await mountPreload(t2.runtime, { fakeTimers: false });
+    expect(t2.status).toHaveBeenCalledTimes(1);
+    await unmount();
+    t2.status.mockReturnValue(pending.promise);
+    expect([
+      viewer(await mountPanel(t2.runtime, { reqId: 1 })),
+      t2.create.mock.calls.length,
+    ]).toEqual([qUrl('/dashboard?mode=dev'), 0]);
   });
 
-  it('caches the preloaded preview link so opening Preview immediately reuses it', async () => {
-    const statusPending = Promise.withResolvers<SessionPreviewStatusResponse>();
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      preview: reportedPreview,
-    });
-    testRuntime.requestSessionPreviewStatus.mockResolvedValueOnce({
-      type: 'session/preview-status_response',
-      sessionId: session.id,
-      success: true,
-      connection: remoteConnection,
-      expiresAt: Date.now() + 60_000,
-    });
-
-    const store = createStore();
-    store.set(runtimeAtom, testRuntime.runtime);
-    store.set(userAtom, { id: 'user-1', name: 'Preview User', email: 'preview@example.com' });
-    const preloadContainer = document.createElement('div');
-    document.body.appendChild(preloadContainer);
-    const preloadRoot = createRoot(preloadContainer);
-    await act(async () => {
-      preloadRoot.render(
-        createElement(
-          PlatformContext.Provider,
-          { value: TEST_CLOUD_PLATFORM },
-          createElement(Provider, { store }, createElement(SessionPreviewPreload, { session }))
-        )
-      );
-      await flushMicrotasks();
-    });
-    await act(async () => preloadRoot.unmount());
-    preloadContainer.remove();
-
-    // Now opening the browser panel while status check is slow should open immediately from cached preload link
-    testRuntime.requestSessionPreviewStatus.mockReturnValue(statusPending.promise);
-    const rendered = await renderPanel(testRuntime.runtime, { candidateNavigationRequestId: 1 });
-    expect(
-      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
-    ).toBe(
-      'https://browser-preview.trycloudflare.com/dashboard?mode=dev&__lody_preview_token=remote-token'
+  it('supports split disconnect options with safe primary click, stopProcess item, and capability gating', async () => {
+    const t = mkRt({ plane: 'cloud', preview: { connection: remConn } });
+    seed();
+    const el = await mountPanel(t.runtime, { caps: { previewStopProcess: 1 } });
+    expect(q(el, '[data-testid="browser-disconnect-button"]')).not.toBeNull();
+    await actFlush(() =>
+      q<HTMLButtonElement>(el, '[data-testid="browser-disconnect-button-menu"]')!.click()
     );
-    expect(testRuntime.requestSessionPreviewCreate).not.toHaveBeenCalled();
+    const stopItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) =>
+      n.textContent?.includes('Close preview and stop server')
+    );
+    expect(stopItem).toBeDefined();
+    await actFlush(() => stopItem!.click());
+    expect(t.revoke).toHaveBeenLastCalledWith(mid, sid, 'user-1', {
+      reason: 'user_revoked',
+      stopProcess: true,
+    });
+
+    await unmount();
+    seed();
+    const el2 = await mountPanel(t.runtime, { caps: { previewStopProcess: 1 } });
+    await actFlush(() =>
+      q<HTMLButtonElement>(el2, '[data-testid="browser-disconnect-button"]')!.click()
+    );
+    expect(t.revoke).toHaveBeenLastCalledWith(mid, sid, 'user-1', { reason: 'user_revoked' });
+
+    await unmount();
+    seed();
+    const el3 = await mountPanel(t.runtime, { caps: {} });
+    expect([
+      Boolean(q(el3, '[data-testid="browser-disconnect-button"]')),
+      q(el3, '[data-testid="browser-disconnect-button-menu"]'),
+    ]).toEqual([true, null]);
   });
 
-  it('offers split disconnect options when machine supports previewStopProcess and keeps primary click safe', async () => {
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      preview: { connection: remoteConnection },
-    });
-    rememberSessionBrowserResumeState(session.id, {
-      currentAddress: parseBrowserAddress('http://127.0.0.1:5173/dashboard?mode=dev'),
-      machinePlane: 'cloud',
-    });
-    rememberSessionRemotePreview(session.id, remoteConnection, Date.now() + 60_000);
-
-    const rendered = await renderPanel(testRuntime.runtime, {
-      protocolCapabilities: { previewStopProcess: 1 },
-    });
-
-    const primaryBtn = rendered.querySelector<HTMLButtonElement>(
-      '[data-testid="browser-disconnect-button"]'
-    );
-    const menuTrigger = rendered.querySelector<HTMLButtonElement>(
-      '[data-testid="browser-disconnect-button-menu"]'
-    );
-    expect(primaryBtn).not.toBeNull();
-    expect(menuTrigger).not.toBeNull();
-
-    await act(async () => {
-      primaryBtn?.click();
-      await flushMicrotasks();
-    });
-    expect(testRuntime.requestSessionPreviewRevoke).toHaveBeenCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      { reason: 'user_revoked' }
-    );
-  });
-
-  it('sends stopProcess: true when selecting Close preview and stop server from the disconnect menu', async () => {
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      preview: { connection: remoteConnection },
-    });
-    rememberSessionBrowserResumeState(session.id, {
-      currentAddress: parseBrowserAddress('http://127.0.0.1:5173/dashboard?mode=dev'),
-      machinePlane: 'cloud',
-    });
-    rememberSessionRemotePreview(session.id, remoteConnection, Date.now() + 60_000);
-
-    const rendered = await renderPanel(testRuntime.runtime, {
-      protocolCapabilities: { previewStopProcess: 1 },
-    });
-
-    const menuTrigger = rendered.querySelector<HTMLButtonElement>(
-      '[data-testid="browser-disconnect-button-menu"]'
-    );
-    expect(menuTrigger).not.toBeNull();
-    await act(async () => {
-      menuTrigger?.click();
-      await flushMicrotasks();
-    });
-
-    const stopServerItem = [...document.querySelectorAll('[role="menuitem"]')].find((node) =>
-      node.textContent?.includes('Close preview and stop server')
-    ) as HTMLElement | undefined;
-    expect(stopServerItem).toBeDefined();
-
-    await act(async () => {
-      stopServerItem?.click();
-      await flushMicrotasks();
-    });
-    expect(testRuntime.requestSessionPreviewRevoke).toHaveBeenCalledWith(
-      session.machineId,
-      session.id,
-      'user-1',
-      { reason: 'user_revoked', stopProcess: true }
-    );
-  });
-
-  it('hides the disconnect dropdown menu when the machine lacks previewStopProcess capability', async () => {
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      preview: { connection: remoteConnection },
-    });
-    rememberSessionBrowserResumeState(session.id, {
-      currentAddress: parseBrowserAddress('http://127.0.0.1:5173/dashboard?mode=dev'),
-      machinePlane: 'cloud',
-    });
-    rememberSessionRemotePreview(session.id, remoteConnection, Date.now() + 60_000);
-
-    const rendered = await renderPanel(testRuntime.runtime, {
-      protocolCapabilities: {},
-    });
-
-    expect(rendered.querySelector('[data-testid="browser-disconnect-button"]')).not.toBeNull();
-    expect(rendered.querySelector('[data-testid="browser-disconnect-button-menu"]')).toBeNull();
-  });
-
-  it('allows a team member who did not initiate the session to view and restore a remote preview', async () => {
-    const expiredConnection: PreviewConnection = {
-      ...remoteConnection,
-      status: 'closed',
-      closedReason: 'idle_timeout',
-      publicUrl: undefined,
-    };
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      preview: { connection: expiredConnection },
-    });
-    const store = createStore();
-    store.set(userAtom, { id: 'teammate-2', name: 'Teammate', email: 'teammate@example.com' });
-    store.set(runtimeAtom, testRuntime.runtime);
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root?.render(
-        <Provider store={store}>
-          <SessionBrowserPanel session={session} />
-        </Provider>
-      );
-      await flushMicrotasks();
-    });
-
-    expect(container.textContent).not.toContain('Only the session owner can restore this preview.');
-    const restoreButton = [...container.querySelectorAll('button')].find((button) =>
-      button.textContent?.includes('Restore preview')
-    ) as HTMLButtonElement | undefined;
-    expect(restoreButton).toBeDefined();
-    expect(restoreButton?.disabled).toBe(false);
-
-    await act(async () => {
-      restoreButton?.click();
-      await flushMicrotasks();
-    });
-
-    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledWith(
-      session.machineId,
-      session.id,
+  it('allows teammate restore but disables preview recovery for E2EE read-only guests', async () => {
+    const t1 = mkRt({ plane: 'cloud', preview: { connection: expConn } });
+    const el1 = await mountPanel(t1.runtime, { user: mkUser('teammate-2') });
+    expect([
+      el1.textContent?.includes('Only the session owner can restore this preview.'),
+      btnText(el1, 'Restore preview')?.disabled,
+    ]).toEqual([false, false]);
+    await clickText(el1, 'Restore preview');
+    expect(t1.create).toHaveBeenCalledWith(
+      mid,
+      sid,
       'teammate-2',
       expect.objectContaining({ host: '127.0.0.1', port: 5173 }),
       expect.objectContaining({ confirmedByUserId: 'teammate-2' }),
       { restart: true }
     );
-    expect(container.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
-  });
+    expect(mgd(el1)).not.toBeNull();
 
-  it('keeps preview recovery disabled for an encrypted workspace read-only guest', async () => {
-    const expiredConnection: PreviewConnection = {
-      ...remoteConnection,
-      status: 'closed',
-      closedReason: 'idle_timeout',
-      publicUrl: undefined,
-    };
-    const testRuntime = createRuntime({
-      plane: 'cloud',
-      preview: { connection: expiredConnection },
-    });
-    Object.assign(testRuntime.runtime, {
+    await reset();
+    const t2 = mkRt({ plane: 'cloud', preview: { connection: expConn } });
+    Object.assign(t2.runtime, {
       contentMode: 'e2ee',
-      protectedCodeCollabRole: { get: () => 'read' as const, subscribe: () => () => {} },
+      protectedCodeCollabRole: { get: () => 'read' as const, subscribe: noop },
     });
-    const store = createStore();
-    store.set(userAtom, { id: 'guest-1', name: 'Guest', email: 'guest@example.com' });
-    store.set(runtimeAtom, testRuntime.runtime);
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root?.render(
-        <Provider store={store}>
-          <SessionBrowserPanel session={session} />
-        </Provider>
-      );
-      await flushMicrotasks();
-    });
-
-    const restoreButton = [...container.querySelectorAll('button')].find((button) =>
-      button.textContent?.includes('Restore preview')
-    ) as HTMLButtonElement | undefined;
-    expect(restoreButton?.disabled).toBe(true);
-    expect(container.textContent).toContain('cannot create, renew or revoke remote previews');
+    const el2 = await mountPanel(t2.runtime, { user: mkUser('guest-1') });
+    expect([
+      btnText(el2, 'Restore preview')?.disabled,
+      el2.textContent?.includes('cannot create, renew or revoke remote previews'),
+    ]).toEqual([true, true]);
   });
 
-  it('keeps background browser sessions in stable DOM order across conversation switches until TTL or explicit close', () => {
+  it('keeps background browser sessions in stable DOM order until TTL or explicit close', () => {
     const ttlMs = 10 * 60 * 1000;
-    const makeSession = (id: string) => ({ id: id as SessionId });
-    let entries = reconcileBackgroundBrowserSessions([], makeSession('s1'), {
-      now: 1_000,
-      maxEntries: 3,
-      ttlMs,
-    });
-    entries = reconcileBackgroundBrowserSessions(entries, null, {
-      now: 2_000,
-      maxEntries: 3,
-      ttlMs,
-    });
-    expect(entries).toEqual([{ session: { id: 's1' }, parkedAt: 2_000, lastActiveAt: 1_000 }]);
-    expect(nextBackgroundBrowserExpiryDelay(entries, { now: 2_500, ttlMs })).toBe(ttlMs - 500);
+    const mk = (id: string) => ({ id: id as S.SessionId });
+    const step = (
+      e: ReturnType<typeof Resume.reconcileBackgroundBrowserSessions>,
+      n: { id: S.SessionId } | null,
+      now: number
+    ) => Resume.reconcileBackgroundBrowserSessions(e, n, { now, maxEntries: 3, ttlMs });
+    let e = step(step([], mk('s1'), 1_000), null, 2_000);
+    expect([e, Resume.nextBackgroundBrowserExpiryDelay(e, { now: 2_500, ttlMs })]).toEqual([
+      [{ session: { id: 's1' }, parkedAt: 2_000, lastActiveAt: 1_000 }],
+      ttlMs - 500,
+    ]);
+    e = step(step(e, mk('s2'), 3_000), mk('s1'), 4_000);
+    expect([e.map((x) => x.session.id), e.map((x) => x.parkedAt)]).toEqual([
+      ['s1', 's2'],
+      [null, 4_000],
+    ]);
+    e = Resume.removeBackgroundBrowserSession(
+      step(step(e, mk('s3'), 5_000), mk('s4'), 6_000),
+      's4' as S.SessionId
+    );
+    expect([e.map((x) => x.session.id), step(e, null, 6_000 + ttlMs)]).toEqual([['s1', 's3'], []]);
+  });
 
-    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s2'), {
-      now: 3_000,
-      maxEntries: 3,
-      ttlMs,
-    });
-    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's2']);
+  it('verifies, renews, and preloads live Quick Tunnels via /__lody_preview_health with zero status RPCs', async () => {
+    vi.useFakeTimers();
+    const clean: S.PreviewConnection = {
+      ...remConn,
+      publicUrl: 'https://fast-preview.trycloudflare.com/',
+    };
+    const calls: string[] = [];
+    stubHealth(clean.endpointId!, calls);
+    const t1 = mkRt({ preview: { connection: clean } });
+    const el = await mountPanel(t1.runtime);
+    expect([t1.status.mock.calls.length, calls, viewer(el)]).toEqual([
+      0,
+      ['https://fast-preview.trycloudflare.com/__lody_preview_health'],
+      'https://fast-preview.trycloudflare.com/dashboard?mode=dev',
+    ]);
+    await tick();
+    expect([t1.status.mock.calls.length, calls]).toEqual([
+      0,
+      [
+        'https://fast-preview.trycloudflare.com/__lody_preview_health',
+        'https://fast-preview.trycloudflare.com/__lody_preview_health?renew=1',
+      ],
+    ]);
 
-    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s1'), {
-      now: 4_000,
-      maxEntries: 3,
-      ttlMs,
-    });
-    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's2']);
-    expect(entries[0]?.parkedAt).toBeNull();
-    expect(entries[1]?.parkedAt).toBe(4_000);
-
-    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s3'), {
-      now: 5_000,
-      maxEntries: 3,
-      ttlMs,
-    });
-    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s4'), {
-      now: 6_000,
-      maxEntries: 3,
-      ttlMs,
-    });
-    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's3', 's4']);
-
-    entries = removeBackgroundBrowserSession(entries, 's4' as SessionId);
-    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's3']);
-
-    entries = reconcileBackgroundBrowserSessions(entries, null, {
-      now: 6_000 + ttlMs,
-      maxEntries: 3,
-      ttlMs,
-    });
-    expect(entries).toEqual([]);
+    await reset();
+    const pClean: S.PreviewConnection = {
+      ...remConn,
+      publicUrl: 'https://preload-fast.trycloudflare.com/',
+    };
+    stubHealth(pClean.endpointId!);
+    const t2 = mkRt({ preview: { ...reported, connection: pClean } });
+    const render = await mountPreload(t2.runtime);
+    await render({ ...reported, connection: pClean });
+    const f = q(document, '[data-lody-preview-preload] iframe');
+    expect([t2.status.mock.calls.length, f?.isConnected, f?.getAttribute('src')]).toEqual([
+      0,
+      true,
+      'https://preload-fast.trycloudflare.com/dashboard?mode=dev',
+    ]);
   });
 });

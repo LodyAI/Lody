@@ -26,8 +26,8 @@ import {
   type SessionTurnRead,
   type OpenAssistantTurnInput,
 } from '@lody/shared/session-data';
-import type { SessionDocument } from '@/lib/loro/doc';
-import type { AcpSessionNotification, MessageContent, ModelInfo } from '@lody/shared';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import type { AcpSessionNotification, MessageContent, ModelInfo, SessionId } from '@lody/shared';
 import type { SessionSnapshot } from '@lody/shared/session-data';
 import {
   readDispatchHistory,
@@ -62,8 +62,11 @@ export interface SessionBackend {
   readonly readHistoryReplay?: (
     excludeTurnId?: string
   ) => Promise<import('@lody/shared').ReplayPromptResult>;
+  /** The last `limit` visible turns; `hasMore` when an earlier visible turn exists. */
   readonly readHistoryTranscript?: (options: { limit?: number; reverse?: boolean }) => Promise<{
-    total: number;
+    /** Visible turns in all, when the reader knows them without reading every turn. */
+    total?: number;
+    hasMore: boolean;
     positions: number[];
     entries: SessionHistoryInput[];
   }>;
@@ -121,6 +124,16 @@ export interface SessionBackend {
     outcome: import('@lody/shared').PermissionOutcome,
     options?: { readonly turnId?: string }
   ): Promise<boolean>;
+  /**
+   * Read all candidate permission responses recorded for a request ID (e.g., all
+   * sealed multi-writer Roost response records), so encrypted execution owners can
+   * verify each candidate independently without an unauthorized record shadowing an
+   * authorized signer.
+   */
+  readPermissionResponses?(
+    requestId: string,
+    options?: { readonly turnId?: string }
+  ): Promise<import('@lody/shared').PermissionOutcome[]>;
   /**
    * Execution-machine authoritative permission persistence (Roost multi-writer):
    * writes the adopted outcome directly onto the assistant turn body (if
@@ -298,11 +311,10 @@ class LoroSessionBackend implements SessionBackend {
     to?: number;
     transcriptVisibility?: boolean;
   }): Promise<readonly HistoryQueryRow[]> {
-    return this.sessionDoc.sessionData.writer
-      .readQuery(options)
-      .slice(options?.from ?? 0, options?.to);
+    return this.sessionDoc.sessionData.writer.readQuery(options);
   }
 
+  /** Reads back from the tail only as far as the limit needs. */
   async readHistorySelection(
     select: (rows: readonly HistoryQueryRow[]) => readonly number[],
     options?: { transcriptVisibility?: boolean }
@@ -642,6 +654,42 @@ export type SessionBackendFactory = (
 type SessionBackendBinding = {
   readonly kind: SessionHistoryBackendKind;
   readonly backend: Promise<SessionBackend>;
+  disposal?: Promise<void>;
+  disposalAttempted?: boolean;
+};
+
+const disposeBinding = (
+  sessionDoc: SessionDocument,
+  binding: SessionBackendBinding
+): Promise<void> => {
+  binding.disposalAttempted = true;
+  if (!binding.disposal) {
+    let attempt: Promise<void> | undefined;
+    attempt = (async () => {
+      let backend: SessionBackend;
+      try {
+        backend = await binding.backend;
+      } catch (error) {
+        if (sessionBackendBindings.get(sessionDoc) === binding) {
+          sessionBackendBindings.delete(sessionDoc);
+        }
+        throw error;
+      }
+      try {
+        await backend.dispose?.();
+      } catch (error) {
+        if (binding.disposal === attempt) {
+          binding.disposal = undefined;
+        }
+        throw error;
+      }
+      if (sessionBackendBindings.get(sessionDoc) === binding) {
+        sessionBackendBindings.delete(sessionDoc);
+      }
+    })();
+    binding.disposal = attempt;
+  }
+  return binding.disposal;
 };
 
 /** One backend instance owns one opened session document for its whole lifetime. */
@@ -698,6 +746,9 @@ export async function createSessionBackend(
   sessionDoc: SessionDocument,
   meta?: Pick<SessionMeta, 'historyBackend'> | null
 ): Promise<SessionBackend> {
+  if (sessionDoc.isDestroyed) {
+    throw new Error(`Session doc ${sessionDoc.sessionId} is destroyed`);
+  }
   const existing = sessionBackendBindings.get(sessionDoc);
   if (existing) {
     if (meta !== undefined) {
@@ -708,10 +759,18 @@ export async function createSessionBackend(
         );
       }
     }
-    return await existing.backend;
+    const resolved = await existing.backend;
+    if (sessionDoc.isDestroyed) {
+      await disposeBinding(sessionDoc, existing).catch(() => undefined);
+      throw new Error(`Session doc ${sessionDoc.sessionId} is destroyed`);
+    }
+    return resolved;
   }
   const sessionMeta =
     meta === undefined ? await (sessionDoc.getMetaState?.() ?? Promise.resolve(undefined)) : meta;
+  if (sessionDoc.isDestroyed) {
+    throw new Error(`Session doc ${sessionDoc.sessionId} is destroyed`);
+  }
   const kind = resolveSessionBackendKind(sessionMeta);
   const factory =
     kind === 'roost'
@@ -719,10 +778,14 @@ export async function createSessionBackend(
       : sessionBackendFactories.get(kind);
   if (!factory) throw new SessionBackendUnavailableError(kind, sessionDoc.sessionId);
   const backend = Promise.resolve().then(() => factory(sessionDoc, sessionMeta));
-  const binding = { kind, backend };
+  const binding: SessionBackendBinding = { kind, backend };
   sessionBackendBindings.set(sessionDoc, binding);
   try {
     const resolved = await backend;
+    if (sessionDoc.isDestroyed) {
+      await disposeBinding(sessionDoc, binding);
+      throw new Error(`Session doc ${sessionDoc.sessionId} was destroyed during backend creation`);
+    }
     if (resolved.kind !== kind) {
       throw new Error(
         `Session backend factory returned ${resolved.kind} for ${sessionDoc.sessionId}; expected ${kind}`
@@ -730,7 +793,7 @@ export async function createSessionBackend(
     }
     return resolved;
   } catch (error) {
-    if (sessionBackendBindings.get(sessionDoc) === binding)
+    if (sessionBackendBindings.get(sessionDoc) === binding && !binding.disposalAttempted)
       sessionBackendBindings.delete(sessionDoc);
     throw error;
   }
@@ -740,9 +803,7 @@ export async function createSessionBackend(
 export async function disposeSessionBackend(sessionDoc: SessionDocument): Promise<void> {
   const binding = sessionBackendBindings.get(sessionDoc);
   if (!binding) return;
-  const backend = await binding.backend;
-  await backend.dispose?.();
-  if (sessionBackendBindings.get(sessionDoc) === binding) sessionBackendBindings.delete(sessionDoc);
+  await disposeBinding(sessionDoc, binding);
 }
 
 export {
@@ -751,3 +812,41 @@ export {
   type RoostSessionBackendServiceFactory,
   type RoostSessionBackendServices,
 } from './roost-session-backend';
+
+/** A transcript read: a direct transcript reader, or a selection over the stored history. */
+export type SessionTranscriptSource =
+  | Required<Pick<SessionBackend, 'readHistoryTranscript'>>
+  | Pick<SessionBackend, 'readHistorySelection' | 'readHistoryTranscript'>;
+
+/**
+ * What a read-only report needs from a Session: no write methods, so a
+ * check-then-write cannot be built on it (the daemon idle-read boundary).
+ */
+export type SessionReadPort = Pick<
+  SessionBackend,
+  | 'history'
+  | 'readHistoryDirectory'
+  | 'readTurn'
+  | 'readHistory'
+  | 'getMessageQueue'
+  | 'readLatestGoal'
+> &
+  SessionTranscriptSource;
+
+/**
+ * Read access for a report: an idle native Session is read from the engine
+ * without opening or caching its replica; otherwise the replica serves it.
+ */
+export async function openSessionReadPort(
+  manager: Pick<LoroDocumentManager, 'openIdleSessionReader' | 'getOrCreateSessionDoc'>,
+  sessionId: SessionId,
+  meta?: Pick<SessionMeta, 'historyBackend'> | null
+): Promise<SessionReadPort> {
+  const idle = await manager.openIdleSessionReader(sessionId);
+  if (idle) return idle;
+  const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
+  return await createSessionBackend(
+    sessionDoc,
+    meta === undefined ? await sessionDoc.getMetaState() : meta
+  );
+}

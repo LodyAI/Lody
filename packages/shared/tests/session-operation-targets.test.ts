@@ -1,9 +1,21 @@
-import { describe, expect, it } from 'vitest';
-import type { LoroRepo } from 'loro-repo';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  INCREMENTAL_EXTERNAL_METADATA_CAPABILITY,
+  LoroRepo,
+  type IncrementalExternalMetadataAdapter,
+  type JsonObject,
+} from 'loro-repo';
 import type { SessionId } from '../src/ids';
 import type { SessionMeta } from '../src/schema';
-import { collectSessionArchiveTargets } from '../src/session-archive-targets';
-import { readSessionOperationTargets } from '../src/session-operation-targets';
+import {
+  isSessionCollaborationStopped,
+  readSessionOperationTargets,
+} from '../src/session-operation-targets';
+import {
+  collectSessionArchiveTargets,
+  filterValidParentConversationCandidates,
+  validateSetParentConversation,
+} from '../src/session-relations';
 
 function session(id: string, relations: Partial<SessionMeta> = {}): SessionMeta {
   return { id: id as SessionId, ...relations } as SessionMeta;
@@ -126,5 +138,265 @@ describe('Session operation target ownership', () => {
         (target) => target.id
       )
     ).toEqual([tab.id, nested.id, root.id, opened.id, child.id]);
+  });
+
+  it('reads real LoroRepo targets from Flock without calling N+1 listDoc or hydrating unrelated sessions', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const tree = mixedTree();
+      for (const meta of Object.values(tree)) {
+        await repo.upsertDocMeta(`session-${meta.id}`, { ...meta, title: `Title ${meta.id}` });
+      }
+      await repo.upsertDocMeta('session-deleted-tab', {
+        id: 'deleted-tab' as SessionId,
+        parentSessionId: tree.root.id,
+      });
+      await repo.deleteDoc('session-deleted-tab');
+
+      const flock = repo.getMeta();
+      flock.put(['e', 'session-legacy-child'], true);
+      flock.put(['m', 'session-legacy-child'], {
+        title: 'Legacy child',
+        parentSessionId: tree.root.id,
+        removedField: 'stale',
+      });
+      flock.put(['m', 'session-legacy-child', 'removedField'], 'stale');
+      flock.delete(['m', 'session-legacy-child', 'removedField']);
+
+      await repo.upsertDocMeta('session-unrelated-archived', {
+        id: 'unrelated-archived' as SessionId,
+        isArchived: true,
+        steerOperationLedger: { huge: 'payload' } as never,
+      });
+
+      const listDocSpy = vi.spyOn(repo, 'listDoc');
+      const archiveTargets = await readSessionOperationTargets(repo, tree.root.id, 'archive');
+      expect(listDocSpy).not.toHaveBeenCalled();
+      expect(archiveTargets.map((s) => s.id)).toEqual([tree.root.id, 'legacy-child', tree.tab.id]);
+      const legacyTarget = archiveTargets.find((s) => s.id === 'legacy-child');
+      expect(legacyTarget).toMatchObject({
+        id: 'legacy-child',
+        title: 'Legacy child',
+        parentSessionId: tree.root.id,
+      });
+      expect(legacyTarget).not.toHaveProperty('removedField');
+
+      const collabTargets = await readSessionOperationTargets(
+        repo,
+        tree.fromTabChild.id,
+        'collaboration'
+      );
+      expect(listDocSpy).not.toHaveBeenCalled();
+      const baselineTargets = await readSessionOperationTargets(
+        { listDoc: repo.listDoc.bind(repo) },
+        tree.fromTabChild.id,
+        'collaboration'
+      );
+      expect(collabTargets.map((s) => s.id)).toEqual(baselineTargets.map((s) => s.id));
+      expect(collabTargets.filter((s) => s.id !== 'legacy-child')).toEqual(
+        baselineTargets.filter((s) => s.id !== 'legacy-child')
+      );
+
+      await expect(
+        readSessionOperationTargets(repo, 'deleted-tab' as SessionId, 'restore')
+      ).rejects.toThrow('Session metadata missing for deleted-tab');
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('reads external-metadata LoroRepo targets via listDoc instead of the empty internal meta Flock', async () => {
+    const tree = mixedTree();
+    const docs = Object.values(tree).map((meta) => ({
+      docId: `session-${meta.id}`,
+      deleted: false,
+      meta: { ...meta, title: `Title ${meta.id}` } as unknown as JsonObject,
+    }));
+    const adapter: IncrementalExternalMetadataAdapter<JsonObject> = {
+      capability: INCREMENTAL_EXTERNAL_METADATA_CAPABILITY,
+      open: async () => ({
+        snapshot: { revision: 1, docs, flockDocs: [] },
+        unsubscribe: () => {},
+      }),
+      commit: async () => ({ outcome: 'committed', revision: 1 }),
+      flush: async () => ({ outcome: 'committed', revision: 1 }),
+    };
+    const repo = await LoroRepo.createWithExternalMetadata<JsonObject>({}, adapter);
+    try {
+      expect(repo.metadataMode).toBe('external');
+      expect(() => repo.getMeta()).toThrow(
+        'Legacy Meta Flock is unavailable in external metadata mode'
+      );
+
+      expect(
+        (await readSessionOperationTargets(repo, tree.root.id, 'archive')).map((s) => s.id)
+      ).toEqual([tree.root.id, tree.tab.id]);
+      const collabIds = (
+        await readSessionOperationTargets(repo, tree.fromTabChild.id, 'collaboration')
+      ).map((s) => s.id);
+      expect(collabIds[0]).toBe(tree.root.id);
+      expect(new Set(collabIds)).toEqual(
+        new Set([
+          tree.root.id,
+          tree.tab.id,
+          tree.opened.id,
+          tree.fromTab.id,
+          tree.openedTab.id,
+          tree.furtherOpened.id,
+          tree.fromTabChild.id,
+        ])
+      );
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('follows mutable parentConversationId over openedBySessionId in Flock and listDoc snapshots', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const archivedParent = session('archived-parent', { isArchived: true });
+      const rootA = session('root-a', {
+        collaborationStopped: true,
+        openedBySessionId: archivedParent.id,
+      });
+      const rootB = session('root-b');
+      const detached = session('detached', {
+        openedBySessionId: rootA.id,
+        parentConversationId: null,
+      });
+      const reparented = session('reparented', {
+        openedBySessionId: rootA.id,
+        parentConversationId: rootB.id,
+      });
+      const attached = session('attached', {
+        parentConversationId: rootA.id,
+      });
+      const containedTab = session('contained-tab', {
+        parentSessionId: rootB.id,
+        parentConversationId: rootA.id,
+      });
+      for (const meta of [
+        archivedParent,
+        rootA,
+        rootB,
+        detached,
+        reparented,
+        attached,
+        containedTab,
+      ]) {
+        await repo.upsertDocMeta(`session-${meta.id}`, meta as unknown as JsonObject);
+      }
+
+      const listDocRepo = { listDoc: repo.listDoc.bind(repo) };
+      for (const targetRepo of [repo, listDocRepo]) {
+        const archiveTreeA = (
+          await readSessionOperationTargets(targetRepo, rootA.id, 'archive-tree')
+        ).map((s) => s.id);
+        expect(new Set(archiveTreeA)).toEqual(new Set([rootA.id, attached.id]));
+
+        const archiveTreeB = (
+          await readSessionOperationTargets(targetRepo, rootB.id, 'archive-tree')
+        ).map((s) => s.id);
+        expect(new Set(archiveTreeB)).toEqual(new Set([rootB.id, reparented.id, containedTab.id]));
+
+        const collabFromAttached = (
+          await readSessionOperationTargets(targetRepo, attached.id, 'collaboration')
+        ).map((s) => s.id);
+        expect(collabFromAttached[0]).toBe(rootA.id);
+        expect(new Set(collabFromAttached)).toEqual(new Set([rootA.id, attached.id]));
+      }
+
+      expect(await isSessionCollaborationStopped(repo, detached.id)).toBe(false);
+      expect(await isSessionCollaborationStopped(repo, reparented.id)).toBe(false);
+      expect(await isSessionCollaborationStopped(repo, attached.id)).toBe(true);
+      expect(await isSessionCollaborationStopped(repo, containedTab.id)).toBe(false);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('validates logical parent changes and computes valid candidates in one pass', () => {
+    const root = session('root');
+    const tab = session('tab', { parentSessionId: root.id });
+    const openedFromTab = session('opened-from-tab', { openedBySessionId: tab.id });
+    const child = session('child', { openedBySessionId: root.id });
+    const grandchild = session('grandchild', { parentConversationId: child.id });
+    const standalone = session('standalone', {
+      openedBySessionId: root.id,
+      parentConversationId: null,
+    });
+    const archived = session('archived', { isArchived: true });
+    const all = [root, tab, openedFromTab, child, grandchild, standalone, archived];
+    const byId = new Map(all.map((entry) => [entry.id, entry]));
+
+    expect(
+      validateSetParentConversation({
+        sessionId: child.id,
+        parentConversationId: null,
+        sessionsById: byId,
+      })
+    ).toEqual({ ok: true, resolvedParentId: null });
+
+    expect(
+      validateSetParentConversation({
+        sessionId: standalone.id,
+        parentConversationId: tab.id,
+        sessionsById: byId,
+      })
+    ).toEqual({ ok: true, resolvedParentId: root.id });
+
+    expect(
+      validateSetParentConversation({
+        sessionId: root.id,
+        parentConversationId: tab.id,
+        sessionsById: byId,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'self_parent' } });
+    expect(
+      validateSetParentConversation({
+        sessionId: root.id,
+        parentConversationId: grandchild.id,
+        sessionsById: byId,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'cycle' } });
+    expect(
+      validateSetParentConversation({
+        sessionId: root.id,
+        parentConversationId: openedFromTab.id,
+        sessionsById: byId,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'cycle' } });
+    expect(
+      validateSetParentConversation({
+        sessionId: tab.id,
+        parentConversationId: null,
+        sessionsById: byId,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'child_tab_unsupported' } });
+    expect(
+      validateSetParentConversation({
+        sessionId: archived.id,
+        parentConversationId: root.id,
+        sessionsById: byId,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'session_archived' } });
+    expect(
+      validateSetParentConversation({
+        sessionId: standalone.id,
+        parentConversationId: archived.id,
+        sessionsById: byId,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'parent_archived' } });
+
+    expect(filterValidParentConversationCandidates(root.id, all).map((s) => s.id)).toEqual([
+      standalone.id,
+    ]);
+    expect(filterValidParentConversationCandidates(standalone.id, all).map((s) => s.id)).toEqual([
+      root.id,
+      openedFromTab.id,
+      child.id,
+      grandchild.id,
+    ]);
+    expect(filterValidParentConversationCandidates(tab.id, all)).toEqual([]);
   });
 });

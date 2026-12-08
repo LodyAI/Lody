@@ -10,25 +10,28 @@ Agent 通过 Lody 委派异步工作时，每个委派目标都会从发起它�
 Turn 再发起命令时，会在创建 Operation 或目标 Session 之前被拒绝，并返回
 不可重试的 `CHAIN_DEPTH_EXCEEDED` 错误。
 
-这个深度统计自上一个人类 Turn 以来的机器成因输入数，既不是通用的
+这个深度统计自上一个人类 Turn 以来的链路式机器派发次数，既不是通用的
 `parentSessionId` 树深度，也不属于任何一种传输介质。创建 Session、向另一个
-Session 发送工作、投递 Operation 完成通知、以及投递自动化续航输入，都会让
-目标 Turn 增加一层，无论输入由何种机制送达；自动化账本也不例外
-（见[会话自动化事件](session-automation-events.zh.md)）。人类 Turn 将计数
-归零，普通人类 Turn 缺少深度时从零开始。这个上限仍是共享协议中的固定值；
-修改它必须同步更新所有生产者、恢复路径、可执行模型和本 Spec。
+Session 发送工作、以及投递自动化续航输入，都会让目标 Turn 增加一层，无论输入
+由何种机制送达；自动化账本也不例外
+（见[会话自动化事件](session-automation-events.zh.md)）。通过 Lody 投递
+Operation 完成回执（自动续跑）不增加跳数：它保留当前输入与成员的最大深度，
+因此 Agent 收到回执后继续与目标对话不会累积跳数，而链路式调用
+（`A -> B -> C -> ...`）仍按每跳加一计数。人类 Turn 将计数归零，普通人类 Turn
+缺少深度时从零开始。这个上限仍是共享协议中的固定值；修改它必须同步更新所有
+生产者、恢复路径、可执行模型和本 Spec。
 
 上限在到达之前和到达时都可见。从深度 8（软上限）开始，每个被接受的 create
 或 chat 回复都带 `chainBudget`：委派 Turn 所在的跳数、上限和剩余跳数。它只陈述
 事实，供发起派发的 Agent 安排后续工作。命令被拒绝时，调用方 Session 里会留下
 一条提示，让人类知道委派已停止，发送新消息会开始新的链。
 
-Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不能继续委派。会超过
-16 的续跑（例如结果在已处于上限的 Turn 之后到达）不会提交；这些结果保留到下一条
-人类输入，Session 中显示一条提示，说明有多少结果在等待。
+Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不能继续委派。深度已经
+超过 16 的续跑不会提交；这些结果保留到下一条人类输入，Session 中显示一条提示，
+说明有多少结果在等待。
 
 实验性的 Review agent 自动化已移除，不再在 MCP 委派链之外运行。
-参见 [Review agent 移除](review-agent-retirement.zh.md)。
+参见 [Review agent 移除](../.agents/notes/implemented/simplification/2026-10-10-remove-review-agent.zh.md)。
 
 ## 回复当前任务的发信人
 
@@ -44,10 +47,10 @@ Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不
 
 ## Agent chat 发给正在工作的会话
 
-编排 Agent 会向仍在工作的会话补充纠正或新信息。只要目标的 agent 接受 steer，无论在本机还是另一台
-Machine 上运行，`lody_session_chat` 和
-`lody_session_chat`（单条或批量模式）就把输入 steer 进当前 turn，不受用户排队或引导偏好
-影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
+编排 Agent 会向仍在工作的会话补充后续工作或纠正信息。`lody_session_chat`（单条或批量模式）默认使用
+`deliveryMode: "queue"`，安全排在活跃 turn 之后而不打断当前工作。显式传入 `deliveryMode: "steer"`
+时，只要目标 agent 接受 steer，无论在本机还是另一台 Machine 上运行，都会将输入 steer 进当前 turn，
+不受用户排队或引导偏好影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
 下一个普通 turn。被 steer 的输入有自己的回复，作为它自己的 Operation 结果。
 
 steer 是交接正在进行的工作，而不是让它失败。被委派的输入，其运行中的 turn 交接给
@@ -87,7 +90,8 @@ steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后�
   turn 开始时间、最近输出时间、当前动作和排队输入。这些数据不发布到 presence 通道。
   Machine 无法回答时，状态保留现有的 `idle`/`busy`，活动为 `unknown`。
 - **发送者来源。** Agent 发出的输入在交给目标 agent 时带一段 Lody 说明，写明来源
-  会话并声明它不是人类输入。人类输入不变。说明在执行时由记录的作者生成，不写入历史。
+  会话并声明它不是人类输入；当发起方与目标会话不在同一台 Machine 上时，头部同时说明
+  目标机器上的本地 `file://` 路径对发起方不可达。人类输入不变。说明在执行时由记录的作者生成，不写入历史。
 - **引用原话。** Agent 转述人类指令时可以引用原消息，Lody 附上从历史核对过的原文及
   其记录的作者。无法解析的引用标为未验证转述照常投递，而不是被拒绝。没有委托 token。
 - **失败原因。** 失败的目标保留顶层错误码，并附加带类型的原因：额度耗尽及来自既有
@@ -96,11 +100,18 @@ steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后�
 - **结果时间。** 完成结果带上输入的发送时间，以及期间目标又收到了几条输入。Lody 不
   把结果标为已作废；是否过时由协调 Agent 判断。
 - **历史读取。** `lody_session_history` 接受 `direction`（默认 `backward` 从新到旧分页，
-  或 `forward` 从最早开始）、`role`、`since` 和 `maxChars`。游标保存绝对位置，后来的
+  或 `forward` 从最早开始）、`role`、`since`、`maxChars`、`maxTokens`（默认 8,000、上限 32,000）
+  和 `format`（`json` 或 `compact`）。当 Turn 记录了结束时间时，历史条目同时提供 `timestamp` 与
+  `completedAt`。分页模式会对 `system` 的 `operation_completion` 做摘要而不是内联原始 JSON。游标保存绝对位置，后来的
   输入不会让分页错位。超过 `maxChars` 的文本被截断并带上 `truncated` 与原始长度，
   而不是被丢弃。`turnId` 从字符 `offset` 起读取单条记录，而不是读取一页。被截断的
   Operation 输出预览会写明省略的范围，以及读回该范围的 `turnId`/`offset` 读取方式，
   因此结果的任何部分都不会无法读取。
+- **回合中可见性与已读去重。** 当发起方会话存在未认领的已完成 Operation 时，`lody_session_status_many`
+  在对应目标项上附带 `unreadCompletedOperations`，且非错误的 Session MCP 工具回复会附加一条紧凑的
+  `[Lody Inbox]` 文本块。通过 `lody_operation`（`action: "get"`）读取已终态 Operation，或通过
+  `lody_session_history` 完整读取某条未认领 Operation 全部成功项的助手回复后，该未认领 Inbox 行会自动标为已消费，
+  避免回合结束时再触发重复唤醒，同时保留 Operation 快照供随时查询。自动投递批次预览采用结构化头部加未转义正文排版。
 - **短会话 ID。** 工作区内唯一的会话 ID 前缀解析为该会话。有歧义的前缀以
   `SESSION_ID_AMBIGUOUS` 失败，并列出最多八个带 ID 和标题的候选。
 - **排队输入。** 请求方可以列出、撤回或替换自己尚未开始的排队输入。已开始的输入
@@ -217,7 +228,7 @@ Stop、新输入接受和实际提交使用同一个会话准入。支持 Inbox 
 
 自动批次给提交前接受的新用户输入让位，成员与新绑定原子转移；正在准备的普通用户输入不因后来排队的新输入被取消。提交栅栏与实际 transport 启动间不释放准入，也不插入异步检查。Stop 后新输入解除暂停不能复活已取消的旧执行。执行 ID 与排队输入 ID 独立。
 
-批次成员与 batchId 固定。用户 prompt、附件、配置及深度独立，结果作为资料块；自动续跑深度为当前输入与成员最大深度再加一。禁止零成员自动批次。预览 64 KiB，完整内容通过绑定当前会话与用户的只读批次分页读取，每页至多 128 KiB；大单项用有序 JSON 分片，不另开模型轮次。
+批次成员与 batchId 固定。用户 prompt、附件、配置及深度独立，结果作为资料块；自动续跑深度保留当前输入与成员的最大深度，不额外加一。禁止零成员自动批次。预览 64 KiB，完整内容通过绑定当前会话与用户的只读批次分页读取，每页至多 128 KiB；大单项用有序 JSON 分片，不另开模型轮次。
 
 跨过提交栅栏后状态不明即 unknown，不能重发；用户消息只要携带批次，也禁止整份 stale-ACP 重发。失败写入只重试结算。原始请求与资源的真实释放不同于取消等待者或关闭 Scope；保留完整失败和共享关闭回执；恢复只使用旧句柄，不阻塞后继。
 
@@ -267,3 +278,10 @@ steer 交接完成依据会话 `steerOperationLedger` 中已应用的记录（`c
 ## 用户停止被委派的工作
 
 用户手动停止目标对话中被委派的那条输入后，该目标以取消状态结束，仍可查询；但它的取消不会自动回执给发起 Agent，也不会随之后的用户或自动批次派发。重启和 deadline 协调均不能补发。目标中后来的新用户消息属于独立工作，不恢复这条回执。批量 Operation 只从自动回执中排除被手动停止的目标，其他目标照常回传；全部被排除时，不产生回执或唤醒。错误、超时与发起方明确取消 Operation 的行为不变。
+
+## 子任务与独立对话创建、未读抑制与主动标记已完成
+
+- **回执对称性（`standalone: true`）**：默认情况下，`lody_session_create` 在当前对话下创建子对话并把完成回执返回给发起方。传入 `standalone: true` 会创建不等待回执的顶层独立对话（`parentConversationId: null`、`_lodyStandaloneCreate: true`，仍保留 `openedBySessionId` 来源）：目标输入落盘后 Operation 立即完成，不等待回复也不向发起方 Inbox 派发唤醒。`standalone: true` 与 `useCurrentSessionAsParent: true` 及 `parentConversationId` 互斥，且跳过 Role 默认同机自动开 Tab 的规则。
+- **显式父子关系调整（`parentConversationId`）**：`lody_session_create` 支持 `parentConversationId`（`SessionId | null`，与 `useCurrentSessionAsParent: true` 和 `standalone: true` 互斥）在创建时指定逻辑父对话或独立创建。`lody_session_manage` 提供 `action: "set_parent"` 供事后挂载、改挂或脱离（`null`），遵循 [Session 关系](session-relations.zh.md) 的共享校验规则；`lody_session_list` 新增 `parentConversation` 过滤条件及 `parentConversationId`、`settledAt` 字段。
+- **Agent 消费回合的未读抑制（`unreadMessageAt`）**：存在 Agent 回执消费方的回合（子任务创建及 `lody_session_chat`）完成时仍推进 `lastMessageAt`，但保持 `unreadMessageAt` 静默（保留此前已有的人类未读水位，不会抹除既有未读）。此类回合正常完成不点亮人类未读红点，但等待授权/提问（`Waiting`）与失败回合（红色感叹号 `hasFailedTurn`）仍会展示；独立创建（`_lodyStandaloneCreate: true`）以及人类发送的消息正常推进 `unreadMessageAt` 并点亮未读。
+- **主动标记已完成（`lody_session_manage(action: "settle")`）**：编排 Agent 可将单个或最多 20 个已完成的子对话（省略目标时默认当前对话）标记为已完成，写入 `settledAt = max(serverNow, lastMessageAt)` 并清除 `snoozedUntil` / `focusRestoredAt`。若对本机仍在运行的会话执行 settle，daemon 会在该回合结束时补写 `settledAt`，避免落盘时间将其弹回「进行中」。产品负责人明确批准的一句话指引记录于 MCP 帮助文本中，提示优先用原生 subagent 做轻量只读调研并主动将已完成子对话标记为 settled（[决策记录](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.zh.md)）。

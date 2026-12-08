@@ -22,8 +22,8 @@ converted into a task in one step.
   as 日记), since 今天 reads oddly as a noun and 日志 suggests logs; the current day's heading stays 今天 and the
   return button 回到今天.
 - The "Open Today" shortcut defaults to `⌘⇧D` (`Ctrl+Shift+D` on Windows/Linux; D for Daily, as Roam and Tana
-  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Keyboard
-  shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
+  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Preferences →
+  Keyboard shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
   column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.
@@ -80,8 +80,9 @@ converted into a task in one step.
 
 ### Outline editing
 
-- A node's content is plain text (no bold, links or other inline formatting in v1) and can be indented, folded
-  and reordered. Shift+Enter inserts a line break inside the node.
+- A node's content is plain text (no bold or other inline formatting in v1; web addresses show as links, see
+  [Links and embeds](#links-and-embeds)) and can be indented, folded and reordered. Shift+Enter inserts a line
+  break inside the node.
 - Keys (my call, following Logseq / BlockSuite conventions):
   - Enter splits at the caret; on an empty node that is nested and has no next sibling it outdents, otherwise it
     creates a sibling.
@@ -125,6 +126,23 @@ converted into a task in one step.
   peer folding or unfolding a node does not change the view of someone already looking at the page until they
   fold or unfold that node themselves (user decision). Folding is not an undo step.
 - While an IME composition is active, Enter, Tab, Backspace and the `@` menu do not react.
+
+### Links and embeds
+
+User decision (2026-12-02), after Notion.
+
+- Links are recognized when a node is shown, never stored: an `http://`, `https://` or `www.` address in a node's
+  text is a link, ending at whitespace, a mention, a line break, or CJK / full-width punctuation, without trailing
+  sentence punctuation or an unmatched closing bracket. The stored text and every client that reads it stay
+  unchanged; attaching a link to other text is out of scope.
+- A link keeps no accent colour: grey text over a lighter grey underline, the same in a static row and in the
+  node being edited. A click on a static row's link opens it in the system browser instead of editing the row;
+  in the node being edited a click places the caret and `Mod`+click opens the link.
+- On desktop, a node whose whole text (ignoring surrounding spaces) is one YouTube video address or one X/Twitter
+  post address also shows the video or post under its text; the address stays a link above it. An address that
+  shares its node with other text is only a link. Embeds load once their row scrolls near the view, in every
+  workspace, from YouTube's no-cookie player and X's post frame; links inside them open in the system browser.
+  Mobile shows links only.
 
 ### Focus view
 
@@ -368,16 +386,27 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   `Today/Stress` story holds the benchmark outline.
 - The sidebar's pinned-row pointer drag bridge currently delivers only on release; it needs a hover callback to
   draw the insertion line. The change runs through pinned-section dragging and needs regression coverage there.
-- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>` and register it in
-  [deep links](deep-links.md); its userId accepts normalized `%XX` encoding, a deliberate exception to session links.
-- No MCP tools are exposed; agents cannot read or write Today.
+- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>[&focus=<encodedFocus>]` and register it in
+  [deep links](deep-links.md); its `userId` and optional `focus` (`day` or `<counter>@<peer>`) accept normalized `%XX`
+  encoding, a deliberate exception to session links. Chat Markdown renders these links as clickable chips in live
+  workspaces and inert chips in read-only shares.
+- CLI and MCP access (owner decision 2026-12-07): expose `lody today` (`[read]`, `list`, `search`, `export`, `open`,
+  `add`, `edit`, `todo`, `move`, `rm`) and two thin daemon-routed MCP tools (`lody_today` read-only and
+  `lody_today_edit` write, plus `lody_catalog` `members`) over one shared `TodayCommandService`. Members may read and
+  write any workspace member's Today subject to workspace write authorization; session mentions respect
+  `resolveSessionVisibilityState` and redact deleted or inaccessible sessions to `Unavailable`. Reads never register
+  empty pages, `export`/`search`/`rm` traverse `getAllNodes()` (including folded subtrees), `add` creates a single node
+  unless `--outline` is passed, `move` is same-page only in v1, and `lody export` includes `today/` unless `--no-today`
+  is passed.
 
 ## Out of scope
 
-- Inline formatting, images. Hiding or archiving done nodes; completing a parent does not touch its children.
-- Moving to tomorrow or to a chosen date; a backlog area; rolling unfinished items over automatically.
+- Inline formatting, images, a link on text other than its address, embeds beyond YouTube and X, and embeds
+  on mobile. Hiding or archiving done nodes; completing a parent does not touch its children.
+- Moving to tomorrow or to a chosen date in CLI/MCP (`move` is same-page only in v1); CLI `convert` to task; a backlog
+  area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
-- Agents reading or writing Today; Today in encrypted workspaces on native iOS (ships with native E2EE).
+- Today in encrypted workspaces on native iOS (ships with native E2EE).
 
 ## Open question
 
@@ -402,3 +431,8 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   `createTodayLinkedHistory`), `packages/components/src/components/today/editor/today-editor-controller.ts`;
   validated by `packages/shared/tests/today-outline.test.ts` and `packages/components/tests/today-editor.test.ts`
   ("Today move between days", "Today moves between days")
+- Links and embeds: `packages/components/src/components/today/today-links.ts` (recognition),
+  `today-links-view.tsx`, `editor/link-highlights.ts`; Electron frame policy and the YouTube referrer:
+  `apps/electron/src/main/embed-frames-core.ts`, `apps/electron/src/renderer/index.html` (`frame-src`).
+  Validated by `packages/components/tests/today-links.test.ts`, `packages/components/tests/today-editor.test.ts`
+  ("Today links and embeds") and `apps/electron/src/main/embed-frames.test.mjs`.

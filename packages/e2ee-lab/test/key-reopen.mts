@@ -9,8 +9,10 @@ import { Bytes } from '@lody/e2ee-core';
 import { verifyLedger, epochHistoryPacket } from '@lody/e2ee-core/protocol';
 import { makeSqliteRecipientMailbox } from '@lody/e2ee-core/internal';
 import { makeLabMailboxRemote } from '../src/platform/key-mailbox';
+import { createEncryptionHandle } from '@lody/e2ee-core/internal';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const [directory, baseUrl, stage] = process.argv.slice(2);
 if (
   stage !== undefined &&
@@ -61,9 +63,19 @@ const signer = {
     )
   ),
   sign: (message: Uint8Array) =>
-    Effect.sync(() => {
+    Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
+};
+// The same synthetic seed the parent admitted; envelopes and reports name its deviceId.
+const device = testDevice(102, { encryptionPublicKey: bytes(fixture.publicKey) }).ledgerSigner;
+const ledgerSigner = {
+  deviceId: device.deviceId,
+  keyBundle: device.keyBundle,
+  signControl: device.signControl.bind(device),
+  // The installation report is the only device signature this receiver makes.
+  signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
+    Effect.suspend(() => {
       if (stage === 'crash-before-report' && crashArmed) process.exit(73);
-      return ok(Bytes.signature(new Uint8Array(sign(null, message, key))));
+      return device.signDevice(domain, encoding);
     }),
 };
 // Restricted A: local protected originals only. No sender eligibility check,
@@ -96,25 +108,20 @@ if (installedOnly) {
   );
   process.stdout.write(JSON.stringify({ commitments, localOnly: true }) + '\n');
 } else {
-  // Locked HPKE serializes the public handle to bind recipient bytes; private DH
-  // remains non-extractable. No algorithm/public-core change or custody claim.
-  const pair = {
-    privateKey: await crypto.subtle.importKey('pkcs8', bytes(fixture.privateKey), 'X25519', false, [
-      'deriveBits',
-    ]),
-    publicKey: await crypto.subtle.importKey('raw', bytes(fixture.publicKey), 'X25519', true, []),
-  };
+  const managed = ok(createEncryptionHandle(bytes(fixture.privateKey)));
+  const pair = managed.encryption;
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
         const identity = yield* makeLabHttpIdentity({ baseUrl: baseUrl!, genesis });
-        const session = yield* identity.authenticate(signer);
+        const session = yield* identity.authenticate({ publicKey: signer.publicKey, ledgerSigner });
         const remote = yield* makeLabMailboxRemote(session);
         const receiver = yield* makeSqliteRecipientMailbox({
           path: join(directory!, `${prefix}-receive.sqlite`),
           mode,
           genesis,
           signer,
+          ledgerSigner,
           pair,
           ledger: () => Effect.succeed(view),
           remote,

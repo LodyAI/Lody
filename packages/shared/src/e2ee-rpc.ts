@@ -1,3 +1,4 @@
+import { isPluginMachineRequest } from './plugins/machine-rpc';
 /** Narrow dispatch intent; the target validates inputConfig with its existing turn codec. */
 export type E2eeDispatchInput = {
   sessionId: string;
@@ -54,6 +55,7 @@ export type E2eeRpcPolicy = {
   readonly lane: 'read' | 'write';
   readonly scope: 'machine' | 'session-read' | 'session' | 'project';
   readonly remoteControl?: true;
+  readonly ownerOnly?: true;
 };
 const machineRead = { lane: 'read', scope: 'machine' } as const;
 const machineWrite = { lane: 'write', scope: 'machine' } as const;
@@ -61,25 +63,36 @@ const sessionRead = { lane: 'read', scope: 'session-read' } as const;
 const projectRead = { lane: 'read', scope: 'project' } as const;
 const sessionControl = { lane: 'write', scope: 'session', remoteControl: true } as const;
 export const E2EE_RPC_POLICIES = {
-  'session/history-read': sessionRead,
-  'session/history-write': { lane: 'write', scope: 'session' },
+  'plugin/control': machineWrite,
+  'plugin/catalog': machineWrite,
+  'plugin/session-create': machineWrite,
+  'plugin/query': machineWrite,
+  'plugin/mutate': machineWrite,
+  'plugin/attachment-search': machineWrite,
+  'plugin/attachment-resolve': machineWrite,
   'session/live-status': sessionRead,
   'code-collab/open-diff-manifest': sessionRead,
   'code-collab/read-blob': sessionRead,
   'machine/status': machineRead,
   'machine/ping': machineRead,
+  'machine/resolve-fork-claim': machineRead,
+  'machine/list-fork-conflicts': { ...machineRead, ownerOnly: true },
   'machine/acp-binary-status': machineRead,
   'file/preview': machineRead,
   'file/download-chunk': machineRead,
   'file/list-dir': { ...machineRead, remoteControl: true },
   'code-collab/open-text': machineRead,
   'code-collab/refresh-text': machineRead,
+  'code-collab/search-files': machineRead,
+  'code-collab/list-dir': machineRead,
+  'code-collab/check-paths': machineRead,
   'code-collab/lsp-definition': machineRead,
   'code-collab/lsp-references': machineRead,
   'local-project/list-branches': projectRead,
   'local-project/git-state': { ...projectRead, remoteControl: true },
   'project/probe-local-member': { ...projectRead, remoteControl: true },
   'session/fork': { lane: 'write', scope: 'session' },
+  'session/generate-title': { lane: 'write', scope: 'session' },
   'session/cancel': sessionControl,
   'session/terminate': sessionControl,
   'session/steer': sessionControl,
@@ -129,6 +142,11 @@ export type E2eeFeatureTarget =
   | { kind: 'machine' }
   | { kind: 'session-read' | 'session'; sessionId: string }
   | { kind: 'project'; localProjectId: string };
+export const isE2eeSharedPluginRequest = (request: LocalMachineRpcRequest): boolean =>
+  isPluginMachineRequest(request) &&
+  request.method !== 'plugin/control' &&
+  (!('scope' in request.params) || request.params.scope !== 'machine');
+
 export function e2eeFeatureTarget(request: LocalMachineRpcRequest): E2eeFeatureTarget {
   const scope = e2eeRpcPolicy(request.method)?.scope ?? 'machine';
   const params: object = request.params;

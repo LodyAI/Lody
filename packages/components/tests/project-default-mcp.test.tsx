@@ -13,12 +13,15 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
 import {
+  getMachineFlockDocId,
   getProjectMcpKey,
   buildPendingUserHistoryEntry,
   buildSessionTurnInputConfig,
+  machineFlockKeys,
   resolveSessionConversationConfig,
   workspaceFlockKeys,
   type LocalProjectId,
+  type MachineId,
   type McpServerId,
   type ProjectRef,
   type WorkspaceId,
@@ -65,38 +68,78 @@ const keyOf = (project: ProjectRef) => getProjectMcpKey(project, 'machine-1')!;
  * shared catalog room — not a mock of it — carries the change to every hook.
  * Opening the document waits on `open()`, so tests decide when it is readable.
  */
-function createWorkspace(workspaceId: string, rows: Array<[readonly string[], unknown]>) {
-  const store = new Map(rows.map(([key, value]) => [JSON.stringify(key), { key, value }]));
-  const listeners = new Set<(batch: unknown) => void>();
+function createWorkspace(
+  workspaceId: string,
+  rows: Array<[readonly string[], unknown]>,
+  machineRows: Record<string, Array<[readonly string[], unknown]>> = {}
+) {
+  const makeDoc = (initial: Array<[readonly string[], unknown]>) => {
+    const store = new Map(initial.map(([key, value]) => [JSON.stringify(key), { key, value }]));
+    const listeners = new Set<(batch: unknown) => void>();
+    const flock = {
+      scan: (options?: { prefix?: readonly unknown[] }) =>
+        [...store.values()].filter(
+          ({ key }) => !options?.prefix?.length || key[0] === options.prefix[0]
+        ),
+      subscribe: (listener: (batch: unknown) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const put = (key: readonly string[], value: unknown) => {
+      store.set(JSON.stringify(key), { key, value });
+      for (const listener of listeners) listener({ events: [{ key, value }] });
+    };
+    return { store, flock, put };
+  };
+  const workspaceDoc = makeDoc(rows);
+  const machineDocs = new Map(
+    Object.entries(machineRows).map(([machineId, initial]) => [
+      getMachineFlockDocId(workspaceId as WorkspaceId, machineId as MachineId),
+      makeDoc(initial),
+    ])
+  );
+  const getOrCreateMachineDoc = (docId: string) => {
+    let doc = machineDocs.get(docId);
+    if (!doc) {
+      doc = makeDoc([]);
+      machineDocs.set(docId, doc);
+    }
+    return doc;
+  };
   let open!: () => void;
   let fail!: (error: Error) => void;
   let opened = new Promise<void>((resolve, reject) => {
     open = resolve;
     fail = reject;
   });
+  const machineOpenGates = new Map<string, Promise<void>>();
+  const machineGateControls = new Map<string, { open: () => void; fail: (error: Error) => void }>();
   let sync!: () => void;
   const firstSyncedWithRemote = new Promise<void>((resolve) => {
     sync = resolve;
   });
-  const flock = {
-    scan: (options?: { prefix?: readonly unknown[] }) =>
-      [...store.values()].filter(({ key }) => key[0] === options?.prefix?.[0]),
-    subscribe: (listener: (batch: unknown) => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
-  const put = (key: readonly string[], value: unknown) => {
-    store.set(JSON.stringify(key), { key, value });
-    for (const listener of listeners) listener({ events: [{ key, value }] });
-  };
   const runtime = {
     workspaceId: workspaceId as WorkspaceId,
     repo: {
-      openFlockDoc: async () => {
+      openFlockDoc: async (docId: string) => {
+        if (docId.includes(':mf:')) {
+          const gate = machineOpenGates.get(docId);
+          if (gate) await gate;
+          else await opened;
+          const doc = getOrCreateMachineDoc(docId);
+          return {
+            flock: doc.flock,
+            joinRoom: async () => ({
+              unsubscribe: () => {},
+              firstSyncedWithRemote,
+            }),
+            syncOnce: async () => {},
+          };
+        }
         await opened;
         return {
-          flock,
+          flock: workspaceDoc.flock,
           joinRoom: async () => ({
             unsubscribe: () => {},
             firstSyncedWithRemote,
@@ -106,8 +149,10 @@ function createWorkspace(workspaceId: string, rows: Array<[readonly string[], un
       },
     },
     writer: {
-      flockRowPut: async (_docId: string, key: readonly string[], value: unknown) =>
-        put(key, value),
+      flockRowPut: async (docId: string, key: readonly string[], value: unknown) => {
+        const doc = docId.includes(':mf:') ? getOrCreateMachineDoc(docId) : workspaceDoc;
+        doc.put(key, value);
+      },
       flockRowDelete: async () => {},
     },
   } as unknown as WorkspaceRuntime;
@@ -118,9 +163,33 @@ function createWorkspace(workspaceId: string, rows: Array<[readonly string[], un
     recover: () => {
       opened = Promise.resolve();
     },
+    holdMachine: (machineId: string) => {
+      const docId = getMachineFlockDocId(workspaceId as WorkspaceId, machineId as MachineId);
+      let openMachine!: () => void;
+      let failMachine!: (error: Error) => void;
+      machineOpenGates.set(
+        docId,
+        new Promise<void>((resolve, reject) => {
+          openMachine = resolve;
+          failMachine = reject;
+        })
+      );
+      const controls = { open: openMachine, fail: failMachine };
+      machineGateControls.set(docId, controls);
+      return controls;
+    },
+    releaseMachine: (machineId: string) => {
+      const docId = getMachineFlockDocId(workspaceId as WorkspaceId, machineId as MachineId);
+      machineOpenGates.delete(docId);
+      machineGateControls.delete(docId);
+    },
     sync,
-    put,
-    rowOf: (key: readonly string[]) => store.get(JSON.stringify(key))?.value,
+    put: workspaceDoc.put,
+    rowOf: (key: readonly string[]) => workspaceDoc.store.get(JSON.stringify(key))?.value,
+    machineRowOf: (machineId: string, key: readonly string[]) =>
+      machineDocs
+        .get(getMachineFlockDocId(workspaceId as WorkspaceId, machineId as MachineId))
+        ?.store.get(JSON.stringify(key))?.value,
   };
 }
 
@@ -619,11 +688,14 @@ describe('project Default MCP tab', () => {
     machineOwnerUserId: 'user-1',
   };
 
-  const renderTab = (access: ProjectMcpDefaultAccess) =>
+  const renderTab = (
+    access: ProjectMcpDefaultAccess,
+    onManageMcp?: (target?: { serverId?: McpServerId }) => void
+  ) =>
     act(() =>
       root.render(
         <Provider store={store}>
-          <ProjectDefaultMcpTab target={target} access={access} />
+          <ProjectDefaultMcpTab target={target} access={access} onManageMcp={onManageMcp} />
         </Provider>
       )
     );
@@ -654,7 +726,6 @@ describe('project Default MCP tab', () => {
     expect(switches().map(({ checked }) => checked)).toEqual([false, true, true, false]);
     expect(container.textContent).toContain('Following the workspace defaults');
     expect(container.textContent).toContain('No connection is configured');
-
     const search = switches().find(({ label }) => label?.includes('Search'))!;
     await act(async () => search.element.click());
     await settle();
@@ -740,3 +811,104 @@ it.each(['e2ee', 'plaintext'] as const)(
     expect(view.current()).toMatchObject({ ready: true, selectedIds: ['db', 'files'] });
   }
 );
+
+describe('per-machine default MCP selection', () => {
+  it('switches composer defaults immediately when the target machine changes and drops stale draft overrides', async () => {
+    const workspace = createWorkspace('workspace-machines', catalogRows(), {
+      'mac-machine': [[machineFlockKeys.mcpDefault(), { ids: ['files'] }]],
+      'win-machine': [[machineFlockKeys.mcpDefault(), { ids: ['search'] }]],
+    });
+    store.set(runtimeAtom, workspace.runtime);
+    const githubProject: ProjectRef = { kind: 'github', repoFullName: 'Example/Repo', branch: '' };
+    const view = renderSelection({
+      defaultsTarget: { project: githubProject, machineId: 'mac-machine' },
+    });
+    workspace.open();
+    await settle();
+    expect(view.current().selectedIds).toEqual(['files']);
+
+    // Manual override on Mac is discarded as soon as the composer switches to Windows.
+    act(() => view.current().setSelectedIds(['db' as McpServerId]));
+    expect(view.current().selectedIds).toEqual(['db']);
+
+    view.render({
+      defaultsTarget: { project: githubProject, machineId: 'win-machine' },
+    });
+    await settle();
+    expect(view.current().selectedIds).toEqual(['search']);
+  });
+
+  it('blocks default-derived sends until the target machine Flock finishes loading and surfaces local read failures', async () => {
+    const workspace = createWorkspace('workspace-machine-gate', catalogRows(), {
+      'win-machine': [[machineFlockKeys.mcpDefault(), { ids: ['search'] }]],
+    });
+    const winGate = workspace.holdMachine('win-machine');
+    store.set(runtimeAtom, workspace.runtime);
+    const view = renderSelection({
+      defaultsTarget: { project: null, machineId: 'win-machine' },
+    });
+    workspace.open();
+    await settle();
+    // Workspace catalog is loaded, but win-machine's Machine Flock is still opening.
+    expect(view.current().ready).toBe(false);
+    expect(view.current().defaultsFailed).toBe(false);
+
+    // Local read failure surfaces defaultsFailed instead of silently falling back to workspace defaults.
+    winGate.fail(new Error('machine flock unreadable'));
+    await settle();
+    expect(view.current().ready).toBe(false);
+    expect(view.current().defaultsFailed).toBe(true);
+
+    // Retrying recovers once the Machine Flock opens and selects win-machine's defaults.
+    workspace.releaseMachine('win-machine');
+    act(() => view.current().retryDefaults());
+    await settle();
+    expect(view.current()).toMatchObject({
+      ready: true,
+      defaultsFailed: false,
+      selectedIds: ['search'],
+    });
+  });
+
+  it('snapshots inherited machine defaults (not workspace defaults) on the first ProjectDefaultMcpTab edit', async () => {
+    const workspace = createWorkspace('workspace-machine-tab', catalogRows(), {
+      'machine-1': [[machineFlockKeys.mcpDefault(), { ids: ['search'] }]],
+    });
+    store.set(runtimeAtom, workspace.runtime);
+    workspace.open();
+    const target: ProjectMcpDefaultTarget = {
+      workspaceId: 'workspace-machine-tab' as WorkspaceId,
+      project: projectA,
+      machineId: 'machine-1',
+    };
+    const owner: ProjectMcpDefaultAccess = {
+      kind: 'local',
+      currentUserId: 'user-1',
+      machineOwnerUserId: 'user-1',
+    };
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          <ProjectDefaultMcpTab target={target} access={owner} />
+        </Provider>
+      )
+    );
+    await settle();
+    expect(container.textContent).toContain('Following this machine’s defaults');
+    const filesSwitch = [...container.querySelectorAll<HTMLElement>('[role="switch"]')].find((el) =>
+      el.getAttribute('aria-label')?.includes('Files')
+    );
+    expect(filesSwitch?.getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => filesSwitch?.click());
+    await settle();
+    // First edit keeps the machine's inherited default ('search') plus toggled 'files',
+    // never pulling in workspace-only default 'db' or mutating machine-1's row.
+    expect(workspace.rowOf(workspaceFlockKeys.projectMcpDefault(keyOf(projectA)))).toEqual({
+      ids: ['search', 'files'],
+    });
+    expect(workspace.machineRowOf('machine-1', machineFlockKeys.mcpDefault())).toEqual({
+      ids: ['search'],
+    });
+  });
+});

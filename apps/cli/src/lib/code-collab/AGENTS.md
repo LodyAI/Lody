@@ -109,11 +109,15 @@ File-by-file responsibilities: [README.md](README.md).
 
 - Root-scoped file state shares the owner publication and physical-file save chains. Watch subscriptions include root identity; wire keys must be decoded before filesystem access.
 
-- Diff blob handlers are capability-gated reads. They do not start watches, initialize
-  a snapshot database or migrate it. Encrypted manifest/blob calls are session reads: a Guest needs a
+- Diff blob handlers and on-demand workspace queries (`code-collab/search-files`,
+  `code-collab/list-dir`, `code-collab/check-paths`, gated on `codeCollabOnDemandQueries`)
+  are capability-gated pure reads. They do not start watches, publish Flock, initialize
+  a snapshot database or migrate it. Encrypted manifest/blob/query calls are session reads: a Guest needs a
   current read grant for the Session, and saves stay refused; no execution claims or write-operation logs. Reauthorize each page and serve only session-issued handles;
   never resolve a caller's hash as global authority.
   Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
   Generation rows contain no content hashes. Disk identity and non-Git base metadata
   stay daemon-local and invalidate generations even when line counts are unchanged.
+  Read-only readers share the writer's `WorkspaceFileSearchCache` and
+  `getPublishedDiffGeneration` lookup.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).

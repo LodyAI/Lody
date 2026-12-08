@@ -316,6 +316,27 @@ describe('queued message editing commits', () => {
         .click();
     });
     expect(started).toEqual(['cid-0']);
+
+    const ryugiItem = {
+      ...makeItem(),
+      $cid: 'cid-ryugi',
+      userName: 'Ada',
+      author: {
+        v: 1,
+        kind: 'external',
+        source: 'ryugi',
+        label: 'Ryugi',
+        artifact: 'document/spec',
+      },
+    } as unknown as MessageQueueItem;
+    const ryugiView = await renderQueue({ items: [ryugiItem] });
+    expect(ryugiView.textContent).toContain('[From Ryugi]');
+    await act(async () => {
+      ryugiView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+    });
+    const ryugiDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(ryugiDetails?.textContent).toContain('Ryugi · document/spec');
+    expect(ryugiDetails?.textContent).not.toContain('Ada');
   });
 
   it('marks a row that runs differently, and leaves the hint out on phones', async () => {
@@ -586,6 +607,126 @@ describe('queued message images', () => {
     expect(preview).toBeTruthy();
     expect(preview?.style.display).not.toBe('-webkit-box');
   });
+
+  it.each(['ios', 'android'] as const)(
+    'uses touch More actions and drops drag handles in Capacitor %s landscape even when desktop layout is active',
+    async (platform) => {
+      const win = window as Window & {
+        Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+      };
+      const previousCapacitor = win.Capacitor;
+      const reordered: Array<[string, string]> = [];
+      win.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => platform,
+      };
+      try {
+        const first = { ...makeItem(), $cid: 'cid-1', task: 'First queued message' };
+        const second = { ...makeItem(), $cid: 'cid-2', task: 'Second queued message' };
+        await act(async () => {
+          root?.render(
+            createElement(MessageQueueDisplay, {
+              sessionId: 'session-test' as SessionId,
+              items: [first, second],
+              scheduledItems: [
+                {
+                  scheduleId: 'sched-1',
+                  content: 'Scheduled follow-up',
+                  at: 30,
+                  timeZone: 'UTC',
+                  state: 'pending',
+                },
+              ],
+              showSteerAction: true,
+              roomy: false,
+              footerPosition: 'below',
+              onOpenScheduled: () => undefined,
+              onEditScheduledTime: () => undefined,
+              onCancelScheduled: () => undefined,
+              onRemove: () => undefined,
+              onReorder: (activeCid, overCid) => {
+                reordered.push([activeCid, overCid]);
+              },
+              onEditStart: () => undefined,
+              onSteer: () => undefined,
+            })
+          );
+        });
+
+        // Every queued and scheduled row folds into a More trigger and omits desktop drag/inline controls.
+        const moreButtons = [
+          ...container!.querySelectorAll<HTMLButtonElement>('[aria-label="More"]'),
+        ];
+        expect(moreButtons).toHaveLength(3);
+        expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+        expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
+        expect(container!.querySelector('[aria-label="Remove from queue"]')).toBeNull();
+
+        // Previews stay single-line ellipsis in touch rows.
+        const preview = [...container!.querySelectorAll('div')].find(
+          (node) => node.textContent === second.task && node.style.whiteSpace === 'nowrap'
+        );
+        expect(preview).toBeTruthy();
+
+        // Opening the second row's More menu exposes Move to top so touch users can reorder without dragging.
+        await act(async () => {
+          moreButtons[1]!.click();
+        });
+        const moveToTop = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+          (item) => item.textContent?.includes('Move to top')
+        );
+        expect(moveToTop).toBeTruthy();
+        await act(async () => {
+          moveToTop!.click();
+        });
+        expect(reordered).toEqual([['cid-2', 'cid-1']]);
+      } finally {
+        if (previousCapacitor === undefined) {
+          delete win.Capacitor;
+        } else {
+          win.Capacitor = previousCapacitor;
+        }
+      }
+    }
+  );
+
+  it('uses touch More actions on coarse-pointer wide viewports without relying on roomy', async () => {
+    const previousMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const first = { ...makeItem(), $cid: 'cid-1', task: 'First item' };
+      const second = { ...makeItem(), $cid: 'cid-2', task: 'Second item' };
+      await act(async () => {
+        root?.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [first, second],
+            showSteerAction: true,
+            roomy: false,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+
+      expect(container!.querySelectorAll('[aria-label="More"]')).toHaveLength(2);
+      expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+      expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
+    } finally {
+      window.matchMedia = previousMatchMedia;
+    }
+  });
 });
 
 describe('composer edit of a queued message', () => {
@@ -675,7 +816,8 @@ describe('composer edit of a queued message', () => {
   });
 
   it('treats an untouched save as a cancel and keeps the author', async () => {
-    const item = makeItem();
+    const externalAuthor = { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi' } as const;
+    const item = { ...makeItem(), author: externalAuthor } as unknown as MessageQueueItem;
     await render([item]);
     await act(async () => current!.start(item));
     await render([locked(item)]);
@@ -692,19 +834,24 @@ describe('composer edit of a queued message', () => {
     });
     expect(accepted).toBe(true);
     expect(saves).toEqual([]);
-    expect(writes.at(-1)!.next).toMatchObject({ isEditing: false, userId: 'user-1' });
+    expect(writes.at(-1)!.next).toMatchObject({
+      isEditing: false,
+      userId: 'user-1',
+      author: externalAuthor,
+    });
     expect(current!.edit).toBeUndefined();
   });
 
   it('saves a real change under the editor and keeps the frozen Role revision', async () => {
     const item = {
       ...makeItem(),
+      author: { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi' },
       acpSessionConfig: {
         ...makeItem().acpSessionConfig!,
         agentRoleId: 'role-reviewer',
         agentRoleRevision: 3,
       },
-    } as MessageQueueItem;
+    } as unknown as MessageQueueItem;
     await render([item]);
     await act(async () => current!.start(item));
     await render([locked(item)]);
@@ -719,6 +866,8 @@ describe('composer edit of a queued message', () => {
       });
     });
     expect(saves).toHaveLength(1);
+    expect('author' in saves[0]!.patch).toBe(true);
+    expect(saves[0]!.patch.author).toBeUndefined();
     expect(saves[0]!.patch).toMatchObject({
       task: 'Refactor the queue, keep the order',
       userId: 'editor',

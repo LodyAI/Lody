@@ -22,9 +22,6 @@ import type {
   MachineId,
   SessionId,
   WorkspaceId,
-  RoostCloudHistoryBinding,
-  RoostCloudHistoryGrant,
-  RoostCloudHistoryTarget,
   createLoroStreamsTokenProviderLegacy,
   LoroStreamsTokenProvider,
 } from '@lody/shared';
@@ -70,6 +67,11 @@ export interface CloudE2eePort {
   readonly machineSharing?: import('./e2ee-machine-sharing').E2eeMachineSharingTransport;
   /** Absent: no iroh route; the host keeps Streams RPC and durable dispatch. */
   readonly irohRelays?: E2eeIrohRelays;
+  readonly snapshotRoutes?: {
+    readonly origin: string;
+    readonly cliToken?: string;
+    readonly fetch?: typeof fetch;
+  };
 
   /** Raw retained update messages, never a snapshot or an attribution verdict. */
   readExecutionOriginPage?(
@@ -213,22 +215,6 @@ export type CloudAccessSnapshot =
  * local catalog, the owner is always allowed, and no network I/O happens.
  */
 export interface CloudAccessPort {
-  /** Owner-only, exact-stream upload authority. */
-  roostHistory?: {
-    uploadGrant(
-      request: RoostCloudHistoryTarget & {
-        binding: RoostCloudHistoryBinding;
-      },
-      signal: AbortSignal
-    ): Promise<RoostCloudHistoryGrant>;
-    publish(
-      request: RoostCloudHistoryTarget & {
-        binding: RoostCloudHistoryBinding;
-      },
-      signal: AbortSignal
-    ): Promise<void>;
-    unpublish(request: RoostCloudHistoryTarget, signal: AbortSignal): Promise<void>;
-  };
   /** Online verification of a short-lived, purpose-bound ordinary history proof. */
   verifySessionHistoryRead?: (request: {
     workspaceId: string;

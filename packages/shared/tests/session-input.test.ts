@@ -26,7 +26,7 @@ import type {
   SessionInputBlock,
   VisualAnnotationReferencePayload,
 } from '../src/ai';
-import type { AgentRoleId, McpServerId } from '../src/ids';
+import type { AgentConfigId, AgentRoleId, McpServerId } from '../src/ids';
 
 const commentReference: CommentReferencePayload = {
   source: 'lody',
@@ -218,6 +218,8 @@ describe('session-input helpers', () => {
 
     expect(resolveSessionConversationConfig(history)).toEqual({
       sourceConfigKey: 'history:turn-3',
+      cliType: 'builtin',
+      agentType: 'codex',
       modelId: 'model-b',
       configOptionValues: { approval: 'never' },
     });
@@ -681,5 +683,29 @@ describe('session MCP selection CRDT round-trip', () => {
       ]
     );
     expect(resolveSessionConversationConfig(withNone.history, withNone.mq).agentRoleId).toBeNull();
+  });
+
+  it('round-trips agentConfigId when present and omits it when absent', () => {
+    const withoutAgentConfig = buildSessionTurnInputConfig({
+      inputBlocks: [{ type: 'text', text: 'hello' }],
+      cliType: 'builtin',
+      agentType: 'codex',
+    });
+    expect('agentConfigId' in withoutAgentConfig).toBe(false);
+
+    const switchedTurn = userTurn('turn-switched', undefined);
+    switchedTurn.inputConfig = buildSessionTurnInputConfig({
+      inputBlocks: [{ type: 'text', text: 'continue with claude' }],
+      agentConfigId: 'agent-cfg-claude' as AgentConfigId,
+      cliType: 'builtin',
+      agentType: 'claude',
+    });
+    const roundTripped = roundTrip([switchedTurn]);
+    expect(resolveSessionConversationConfig(roundTripped.history, roundTripped.mq)).toMatchObject({
+      agentConfigId: 'agent-cfg-claude',
+    });
+    expect(
+      normalizeSessionTurnInputConfig(roundTripped.history[0]?.inputConfig)?.agentConfigId
+    ).toBe('agent-cfg-claude');
   });
 });

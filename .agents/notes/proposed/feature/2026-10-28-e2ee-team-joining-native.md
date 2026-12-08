@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Personal-device pairing alone cannot admit another account to an encrypted workspace. This change gives the desktop host a separate signed member request, tied to its account crypto identity and independently transferred genesis pin. A current personal Owner/Admin device signs the Member admission; normal mailbox delivery then gives the new device the retained key history. Pending requests, signed attempts and verified history survive restarts; unavailable peers affect the joining member while the existing workspace remains usable.
+Personal-device pairing alone cannot admit another account to an encrypted workspace. This change gives the desktop host a separate signed member request, tied to its account crypto identity and independently transferred genesis pin. A current personal Owner/Admin device signs the Member admission; normal mailbox delivery then gives the new device the retained key history. Pending requests, signed attempts and verified history survive restarts; unavailable peers affect the joining member while the existing workspace remains usable. A [2026-12-03 proposal](../architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would have invited devices join from a checkpoint, pinned by the inviter for links and trusted on first use for email, instead of verifying full history from the genesis pin.
 
 ## Boundaries and decisions
 

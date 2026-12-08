@@ -11,7 +11,7 @@ export const LODY_OPERATION_DEFAULT_DEADLINE_SECONDS = 86_400;
 export const LODY_OPERATION_MIN_DEADLINE_SECONDS = 60;
 export const LODY_OPERATION_MAX_DEADLINE_SECONDS = 604_800;
 export const LODY_OPERATION_COMMAND_MAX_BYTES = 256 * 1024;
-export const LODY_OPERATION_COMPLETION_MAX_BYTES = 64 * 1024;
+export const LODY_OPERATION_COMPLETION_MAX_BYTES = 128 * 1024;
 export const LODY_MAX_CHAIN_DEPTH = 16;
 /** Dispatches from a Turn at or beyond this depth report the remaining chain budget. */
 export const LODY_CHAIN_DEPTH_SOFT_LIMIT = 8;
@@ -36,7 +36,7 @@ export const describeLodyChainBudget = (
     hop,
     max: LODY_MAX_CHAIN_DEPTH,
     remaining,
-    warning: `This delegation chain is at hop ${hop} of ${LODY_MAX_CHAIN_DEPTH}; ${remaining} hops remain. Each delegated Turn and each result returned to a Session uses one hop, and a Turn at hop ${LODY_MAX_CHAIN_DEPTH} cannot create Sessions or send chats.`,
+    warning: `This delegation chain is at hop ${hop} of ${LODY_MAX_CHAIN_DEPTH}; ${remaining} hops remain. Each delegated Turn uses one hop, and a Turn at hop ${LODY_MAX_CHAIN_DEPTH} cannot create Sessions or send chats.`,
   };
 };
 
@@ -83,15 +83,33 @@ const OperationOutputPreviewSchema = z
   })
   .strict();
 
-export const LodyOperationItemSchema = z.discriminatedUnion('status', [
-  z
-    .object({
-      status: z.literal('active'),
-      label: z.string().optional(),
-      target: OperationTargetSchema,
-      inputDurable: z.boolean(),
-    })
-    .strict(),
+export const LodyOperationItemSchema = z.union([
+  z.discriminatedUnion('status', [
+    z
+      .object({
+        status: z.literal('active'),
+        label: z.string().optional(),
+        target: OperationTargetSchema,
+        inputDurable: z.boolean(),
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('failed'),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+        error: LodyErrorSchema,
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('cancelled'),
+        cancellationReason: z.literal('user_stop').optional(),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+      })
+      .strict(),
+  ]),
   z
     .object({
       status: z.literal('succeeded'),
@@ -103,18 +121,10 @@ export const LodyOperationItemSchema = z.discriminatedUnion('status', [
     .strict(),
   z
     .object({
-      status: z.literal('failed'),
+      status: z.literal('succeeded'),
       label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
-      error: LodyErrorSchema,
-    })
-    .strict(),
-  z
-    .object({
-      status: z.literal('cancelled'),
-      cancellationReason: z.literal('user_stop').optional(),
-      label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
+      target: OperationTargetSchema,
+      standalone: z.literal(true),
     })
     .strict(),
 ]);
@@ -153,10 +163,7 @@ export type LodyOperationKind =
   | 'session_chat'
   | 'session_chat_many';
 
-export type OperationProgressKind = Extract<
-  LodyOperationKind,
-  'session_create' | 'session_create_many'
->;
+export type OperationProgressKind = LodyOperationKind;
 
 export type OperationProgressStatus = 'created' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
@@ -212,8 +219,18 @@ export type LodyOperationItemResult =
       status: 'succeeded';
       label?: string;
       target: LodyOperationItemTarget;
+      standalone?: undefined;
       assistantTurnId: string;
       output?: LodyOperationOutputPreview;
+    }
+  | {
+      status: 'succeeded';
+      label?: string;
+      target: LodyOperationItemTarget;
+      /** True when a standalone create finished upon durable dispatch without waiting for turn completion. */
+      standalone: true;
+      assistantTurnId?: undefined;
+      output?: undefined;
     }
   | {
       status: 'failed';

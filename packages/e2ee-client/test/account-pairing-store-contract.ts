@@ -35,7 +35,6 @@ export function accountPairingStoreChecks(
     lookupId: 'l1',
     requestId,
     record: new Uint8Array([1, 2, 3]),
-    invitation: null,
   });
 
   it('keeps the first terminal state and never revives it', async () => {
@@ -79,12 +78,7 @@ export function accountPairingStoreChecks(
     await run(store.insertAdmission(admission('r1')));
     const duplicate = await Effect.runPromiseExit(store.insertAdmission(admission('r2')));
     expect(Exit.isFailure(duplicate)).toBe(true);
-    await run(store.setAdmissionInvitation('w1', '11'.repeat(32), new Uint8Array([7])));
-    await run(store.setAdmissionInvitation('w1', '11'.repeat(32), new Uint8Array([8])));
-    expect(await run(store.admission('w1', '11'.repeat(32)))).toEqual({
-      ...admission('r1'),
-      invitation: new Uint8Array([7]),
-    });
+    expect(await run(store.admission('w1', '11'.repeat(32)))).toEqual(admission('r1'));
     expect(await run(store.admissionCount('l1'))).toBe(1);
     await run(store.deleteAdmission('w1', '11'.repeat(32), 'r2'));
     expect(await run(store.admissionCount('l1'))).toBe(1);

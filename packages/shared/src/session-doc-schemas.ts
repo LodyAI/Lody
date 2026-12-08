@@ -16,6 +16,7 @@ import { schema } from 'loro-mirror';
 import type {
   ACPSessionId,
   AgentConfigCliType,
+  AgentConfigId,
   AgentRoleId,
   IssuePRMention,
   MessageContent,
@@ -187,7 +188,10 @@ const historyMessageItemSchema = schema
             return typeof v.name === 'string' ? true : 'Missing name';
           case 'operation_progress':
             return typeof v.operationId === 'string' &&
-              (v.operationKind === 'session_create' || v.operationKind === 'session_create_many') &&
+              (v.operationKind === 'session_create' ||
+                v.operationKind === 'session_create_many' ||
+                v.operationKind === 'session_chat' ||
+                v.operationKind === 'session_chat_many') &&
               Array.isArray(v.items) &&
               v.items.every(
                 (item) =>
@@ -281,6 +285,7 @@ const acpSessionConfigSchema = schema
     {
       prompt: schema.String(),
       inputBlocks: schema.Any({ required: false }),
+      agentConfigId: schema.String<AgentConfigId>({ required: false }),
       cliType: schema.String<AgentConfigCliType>(),
       agentType: schema.String(),
       modeId: schema.String({ required: false }),
@@ -408,6 +413,12 @@ export const messageQueueItemSchema = schema.LoroMap({
   // killed tab). See `popMessageQueue` in `apps/cli/src/lib/loro/doc.ts`.
   editingStartedAt: schema.Number({ required: false }),
   acpSessionConfig: acpSessionConfigSchema,
+  /** Optional origin metadata preserved when the queued item promotes to history. */
+  author: schema.Any({ required: false }),
+  derivedFrom: schema.LoroMap(
+    { sessionId: schema.String(), userTurnId: schema.String() },
+    { required: false }
+  ),
   /** Encrypted only: the author's signed execution intent; promotion copies it. */
   e2eeIntent: schema.String({ required: false }),
 });
@@ -450,6 +461,8 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
       schema.LoroMap({
         name: schema.String(),
         description: schema.String({ required: false }),
+        kind: schema.String<'command' | 'skill'>({ required: false }),
+        inputHint: schema.String({ required: false }),
       }),
       undefined,
       { required: false }
@@ -480,9 +493,14 @@ export const sessionDocSchema = schema({
   humanInputReceipts: schema
     .LoroMap({}, { required: false })
     .catchall(schema.LoroMap({ userId: schema.String() })),
-  /** Latest Stop only; metadata carries its marker, not its payload. */
+  /** Latest cancellation only; metadata carries its marker, not its payload. */
   cancelRequest: schema.LoroMap(
-    { id: schema.String(), turnId: schema.String() },
+    {
+      id: schema.String(),
+      turnId: schema.String(),
+      /** `false` is interrupt-and-send rather than Stop; absent keeps legacy Stop semantics. */
+      pauseInbox: schema.Boolean({ required: false }),
+    },
     { required: false }
   ),
   /** Temporary durable state for an asynchronous Session fork. Removed on success. */

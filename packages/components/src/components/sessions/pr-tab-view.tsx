@@ -26,6 +26,7 @@ import type {
   GitHubCheckRunsSummary,
   GitHubIssueComment,
   GitHubMergeMethod,
+  GitHubMergeQueueEntryState,
   GitHubPullRequestDetails,
   GitHubReview,
   GitHubReviewThread,
@@ -55,6 +56,7 @@ import {
 } from '@/ui/diff-viewer/github-comment-thread';
 import { PR_STATUS_META, PullRequestBadge } from '@/components/sessions/pull-request-badge';
 import { Menu } from '@/ui/menu';
+import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
 import type { PrCommitSelection } from '@/lib/github-pr-diff';
@@ -624,6 +626,7 @@ export interface PrTabViewProps {
   leadingSlot?: React.ReactNode;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
+  isUpdatingMergeQueue?: boolean;
   isUpdatingState?: boolean;
   isMarkingReady?: boolean;
   isDeletingBranch?: boolean;
@@ -636,6 +639,9 @@ export interface PrTabViewProps {
   onGrantChecksPermission?: () => void;
   onSelectMergeMethod?: (method: GitHubMergeMethod) => void;
   onMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onEnableAutoMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onDisableAutoMerge?: () => void | Promise<void>;
+  onDequeuePullRequest?: () => void | Promise<void>;
   onSetState?: (state: 'open' | 'closed') => void | Promise<void>;
   onMarkReadyForReview?: () => void | Promise<void>;
   onDeleteBranch?: () => void | Promise<void>;
@@ -1119,28 +1125,6 @@ function buildConversation(
   return items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-const HEADER_MERGE_METHODS: Array<{
-  value: GitHubMergeMethod;
-  labelKey: string;
-  labelFallback: string;
-}> = [
-  {
-    value: 'merge',
-    labelKey: 'sessions.prTab.mergeMerge',
-    labelFallback: 'Create a merge commit',
-  },
-  {
-    value: 'squash',
-    labelKey: 'sessions.prTab.mergeSquash',
-    labelFallback: 'Squash and merge',
-  },
-  {
-    value: 'rebase',
-    labelKey: 'sessions.prTab.mergeRebase',
-    labelFallback: 'Rebase and merge',
-  },
-];
-
 function mergeMethodShortLabel(method: GitHubMergeMethod, t: RelativeTimeT): string {
   if (method === 'squash') return t('sessions.prTab.mergeShortSquash', 'Squash');
   if (method === 'rebase') return t('sessions.prTab.mergeShortRebase', 'Rebase');
@@ -1151,11 +1135,15 @@ interface PrPrimaryActionProps {
   pr: GitHubPullRequestDetails;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
+  isUpdatingMergeQueue?: boolean;
   isUpdatingState?: boolean;
   isMarkingReady?: boolean;
   isDeletingBranch?: boolean;
   branchExists?: boolean | null;
   onMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onEnableAutoMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onDisableAutoMerge?: () => void | Promise<void>;
+  onDequeuePullRequest?: () => void | Promise<void>;
   onSelectMergeMethod?: (method: GitHubMergeMethod) => void;
   onSetState?: (state: 'open' | 'closed') => void | Promise<void>;
   onMarkReadyForReview?: () => void | Promise<void>;
@@ -1169,10 +1157,16 @@ interface PrPrimaryActionProps {
 function isPrBusy(
   p: Pick<
     PrPrimaryActionProps,
-    'isMerging' | 'isUpdatingState' | 'isMarkingReady' | 'isDeletingBranch'
+    'isMerging' | 'isUpdatingMergeQueue' | 'isUpdatingState' | 'isMarkingReady' | 'isDeletingBranch'
   >
 ): boolean {
-  return Boolean(p.isMerging || p.isUpdatingState || p.isMarkingReady || p.isDeletingBranch);
+  return Boolean(
+    p.isMerging ||
+      p.isUpdatingMergeQueue ||
+      p.isUpdatingState ||
+      p.isMarkingReady ||
+      p.isDeletingBranch
+  );
 }
 
 type Tone = 'success' | 'warning' | 'danger' | 'muted' | 'merged';
@@ -1235,11 +1229,15 @@ function PrPrimaryAction({
   checks,
   mergeMethod = 'merge',
   isMerging,
+  isUpdatingMergeQueue,
   isUpdatingState,
   isMarkingReady,
   isDeletingBranch,
   branchExists,
   onMerge,
+  onEnableAutoMerge,
+  onDisableAutoMerge,
+  onDequeuePullRequest,
   onSelectMergeMethod,
   onSetState,
   onMarkReadyForReview,
@@ -1250,8 +1248,15 @@ function PrPrimaryAction({
 }: PrPrimaryActionProps & { checks: GitHubCheckRunsSummary | null }) {
   const { t } = useTranslation();
   const kind = resolveMergeKind(pr);
-  const busy = isPrBusy({ isMerging, isUpdatingState, isMarkingReady, isDeletingBranch });
+  const busy = isPrBusy({
+    isMerging,
+    isUpdatingMergeQueue,
+    isUpdatingState,
+    isMarkingReady,
+    isDeletingBranch,
+  });
   const canClose = Boolean(onSetState) && !pr.merged && pr.state !== 'closed';
+  const mergeQueueEnabled = Boolean(pr.mergeQueue?.enabled);
 
   const closeItem = canClose ? (
     <Menu.Item
@@ -1296,6 +1301,69 @@ function PrPrimaryAction({
       command
     );
 
+  const mergeMethodMenu = (
+    <>
+      <Menu.GroupLabel>
+        {t('sessions.prTab.chooseMergeMethod', 'Choose merge method')}
+      </Menu.GroupLabel>
+      <Menu.RadioGroup
+        value={mergeMethod}
+        onValueChange={(value: string) => onSelectMergeMethod?.(value as GitHubMergeMethod)}
+      >
+        {PR_MERGE_METHODS.map((method) => (
+          <Menu.RadioItem key={method.value} value={method.value}>
+            {t(method.labelKey, method.labelFallback)}
+          </Menu.RadioItem>
+        ))}
+      </Menu.RadioGroup>
+      {closeItem && (
+        <>
+          <Menu.Separator />
+          {closeItem}
+        </>
+      )}
+    </>
+  );
+
+  const joinMenu = (primaryItem: React.ReactNode) =>
+    primaryItem || closeItem ? (
+      <>
+        {primaryItem}
+        {primaryItem && closeItem ? <Menu.Separator /> : null}
+        {closeItem}
+      </>
+    ) : null;
+
+  if (kind === 'queued' || kind === 'auto-merge') {
+    const queued = kind === 'queued';
+    const menuItem = queued
+      ? onDequeuePullRequest && (
+          <Menu.Item onClick={() => void onDequeuePullRequest()}>
+            {t('sessions.prTab.removeFromQueue', 'Remove from queue')}
+          </Menu.Item>
+        )
+      : onDisableAutoMerge &&
+        pr.autoMerge?.viewerCanDisable !== false && (
+          <Menu.Item onClick={() => void onDisableAutoMerge()}>
+            {t('sessions.prTab.disableAutoMerge', 'Cancel auto-merge')}
+          </Menu.Item>
+        );
+    return split(
+      <Button type="button" size="small" variant="secondary" disabled>
+        {isUpdatingMergeQueue ? (
+          <Spinner {...stylex.props(styles.glyph14)} />
+        ) : (
+          <GitMerge {...stylex.props(styles.glyph14, queued ? styles.merged : styles.warning)} />
+        )}
+        {queued
+          ? t('sessions.prTab.queuedToMerge', 'Queued to merge')
+          : t('sessions.prTab.autoMergeEnabled', 'Auto-merge on')}
+      </Button>,
+      joinMenu(menuItem),
+      true
+    );
+  }
+
   if (kind === 'ready' && onMerge) {
     return split(
       <Button
@@ -1312,29 +1380,34 @@ function PrPrimaryAction({
             {...stylex.props(styles.glyph14, TONE_STYLES[readyTone(tallyChecks(checks))])}
           />
         )}
-        {mergeMethodShortLabel(mergeMethod, t)}
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : mergeMethodShortLabel(mergeMethod, t)}
       </Button>,
-      <>
-        <Menu.GroupLabel>
-          {t('sessions.prTab.chooseMergeMethod', 'Choose merge method')}
-        </Menu.GroupLabel>
-        <Menu.RadioGroup
-          value={mergeMethod}
-          onValueChange={(value: string) => onSelectMergeMethod?.(value as GitHubMergeMethod)}
-        >
-          {HEADER_MERGE_METHODS.map((method) => (
-            <Menu.RadioItem key={method.value} value={method.value}>
-              {t(method.labelKey, method.labelFallback)}
-            </Menu.RadioItem>
-          ))}
-        </Menu.RadioGroup>
-        {closeItem && (
-          <>
-            <Menu.Separator />
-            {closeItem}
-          </>
+      mergeQueueEnabled ? closeItem : mergeMethodMenu,
+      true
+    );
+  }
+
+  if (kind === 'blocked' && pr.autoMerge?.viewerCanEnable && onEnableAutoMerge) {
+    return split(
+      <Button
+        type="button"
+        size="small"
+        variant="secondary"
+        onClick={() => void onEnableAutoMerge(mergeMethod)}
+        disabled={busy}
+      >
+        {isUpdatingMergeQueue ? (
+          <Spinner {...stylex.props(styles.glyph14)} />
+        ) : (
+          <GitMerge {...stylex.props(styles.glyph14, styles.warning)} />
         )}
-      </>,
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : t('sessions.prTab.enableAutoMerge', 'Enable auto-merge')}
+      </Button>,
+      mergeQueueEnabled ? closeItem : mergeMethodMenu,
       true
     );
   }
@@ -1383,7 +1456,9 @@ function PrPrimaryAction({
         }
       >
         <GitMerge {...stylex.props(styles.glyph14)} />
-        {mergeMethodShortLabel(mergeMethod, t)}
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : mergeMethodShortLabel(mergeMethod, t)}
       </Button>,
       closeItem
     );
@@ -1578,11 +1653,90 @@ function readyVerdict(tally: ChecksTally, t: RelativeTimeT): Verdict {
   };
 }
 
-function mergeVerdict(kind: MergeKind, tally: ChecksTally, t: RelativeTimeT): Verdict {
+function mergeQueueEntryStateDetail(
+  state: GitHubMergeQueueEntryState | null | undefined,
+  t: RelativeTimeT
+): string {
+  switch (state) {
+    case 'AWAITING_CHECKS':
+      return t('sessions.prTab.verdictQueuedAwaitingChecks', 'Waiting for merge queue checks');
+    case 'MERGEABLE':
+      return t('sessions.prTab.verdictQueuedMergeable', 'Checks passed — waiting to merge');
+    case 'LOCKED':
+      return t('sessions.prTab.verdictQueuedLocked', 'Locked while merging');
+    case 'UNMERGEABLE':
+      return t(
+        'sessions.prTab.verdictQueuedUnmergeable',
+        'Merge queue checks failed — removing from queue'
+      );
+    default:
+      return t('sessions.prTab.verdictQueuedDetail', 'Waiting in the merge queue');
+  }
+}
+
+function withQueueMergeMethod(
+  detail: string | null,
+  pr: GitHubPullRequestDetails,
+  t: RelativeTimeT
+): string | null {
+  const queueMethod = pr.mergeQueue?.enabled ? pr.mergeQueue.mergeMethod : null;
+  if (!queueMethod) return detail;
+  const methodLabel = mergeMethodShortLabel(queueMethod, t);
+  return detail ? `${methodLabel} · ${detail}` : methodLabel;
+}
+
+function mergeVerdict(
+  kind: MergeKind,
+  tally: ChecksTally,
+  t: RelativeTimeT,
+  pr: GitHubPullRequestDetails
+): Verdict {
   const detail = checksContext(tally, t);
   switch (kind) {
-    case 'ready':
-      return readyVerdict(tally, t);
+    case 'ready': {
+      const verdict = readyVerdict(tally, t);
+      return pr.mergeQueue?.enabled
+        ? { ...verdict, detail: withQueueMergeMethod(verdict.detail, pr, t) }
+        : verdict;
+    }
+    case 'queued': {
+      const position = pr.mergeQueue?.entry?.position;
+      const stateDetail = mergeQueueEntryStateDetail(pr.mergeQueue?.entry?.state ?? null, t);
+      return {
+        mark: markOf(
+          GitMerge,
+          pr.mergeQueue?.entry?.state === 'UNMERGEABLE' ? 'danger' : 'merged'
+        ),
+        title:
+          position != null
+            ? t('sessions.prTab.verdictQueuedPosition', 'Queued to merge (#{{position}})', {
+                position,
+              })
+            : t('sessions.prTab.verdictQueued', 'Queued to merge'),
+        detail: withQueueMergeMethod(stateDetail, pr, t),
+      };
+    }
+    case 'auto-merge':
+      return {
+        mark: markOf(GitMerge, 'warning'),
+        title: pr.mergeQueue?.enabled
+          ? t('sessions.prTab.verdictAutoMerge', 'Will merge when ready')
+          : t('sessions.prTab.verdictAutoMergeStandard', 'Auto-merge enabled'),
+        detail: withQueueMergeMethod(
+          detail ??
+            (pr.mergeQueue?.enabled
+              ? t(
+                  'sessions.prTab.verdictAutoMergeQueueDetail',
+                  'Will enter the merge queue once requirements are met'
+                )
+              : t(
+                  'sessions.prTab.verdictAutoMergeDetail',
+                  'Will merge automatically once requirements are met'
+                )),
+          pr,
+          t
+        ),
+      };
     case 'conflict':
       return {
         mark: markOf(AlertCircle, 'danger'),
@@ -1645,7 +1799,7 @@ function MergeCard({
   const kind = resolveMergeKind(pr);
   const tally = tallyChecks(checks);
   const total = tally.total;
-  const verdict = mergeVerdict(kind, tally, t);
+  const verdict = mergeVerdict(kind, tally, t, pr);
   // Collapse the run list once everything is green — the detail line already
   // says so; expand by default when something needs attention.
   const [open, setOpen] = useState(tally.state !== 'passed');
@@ -1924,15 +2078,27 @@ function PrDetailsUnavailable({
   );
 }
 
-type MergeKind = 'ready' | 'conflict' | 'checking' | 'blocked' | 'draft' | 'merged' | 'closed';
+type MergeKind =
+  | 'ready'
+  | 'queued'
+  | 'auto-merge'
+  | 'conflict'
+  | 'checking'
+  | 'blocked'
+  | 'draft'
+  | 'merged'
+  | 'closed';
 
 function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
   if (pr.merged) return 'merged';
   if (pr.state === 'closed') return 'closed';
   if (isDraftPr(pr)) return 'draft';
+  if (pr.mergeQueue?.inQueue) return 'queued';
+  if (pr.autoMerge?.enabled) return 'auto-merge';
   if (isPullRequestMergeabilityPending(pr)) return 'checking';
   if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
-  if (pr.mergeableState === 'blocked' || pr.mergeableState === 'behind') return 'blocked';
+  if (pr.mergeableState === 'blocked') return 'blocked';
+  if (pr.mergeableState === 'behind') return pr.mergeQueue?.enabled ? 'ready' : 'blocked';
   return 'ready';
 }
 
@@ -1987,6 +2153,7 @@ export const PrTabView = memo(function PrTabView({
   leadingSlot,
   mergeMethod,
   isMerging,
+  isUpdatingMergeQueue,
   isUpdatingState,
   isMarkingReady,
   isDeletingBranch,
@@ -1996,6 +2163,9 @@ export const PrTabView = memo(function PrTabView({
   onGrantChecksPermission,
   onSelectMergeMethod,
   onMerge,
+  onEnableAutoMerge,
+  onDisableAutoMerge,
+  onDequeuePullRequest,
   onSetState,
   onMarkReadyForReview,
   onDeleteBranch,
@@ -2035,11 +2205,15 @@ export const PrTabView = memo(function PrTabView({
         checks={checksPermissionError ? null : (data?.checkRuns ?? null)}
         mergeMethod={mergeMethod}
         isMerging={isMerging}
+        isUpdatingMergeQueue={isUpdatingMergeQueue}
         isUpdatingState={isUpdatingState}
         isMarkingReady={isMarkingReady}
         isDeletingBranch={isDeletingBranch}
         branchExists={branchExists}
         onMerge={onMerge}
+        onEnableAutoMerge={onEnableAutoMerge}
+        onDisableAutoMerge={onDisableAutoMerge}
+        onDequeuePullRequest={onDequeuePullRequest}
         onSelectMergeMethod={onSelectMergeMethod}
         onSetState={onSetState}
         onMarkReadyForReview={onMarkReadyForReview}
