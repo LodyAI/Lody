@@ -20,14 +20,27 @@ export const SORBET_MODEL_CONFIG_ID = 'model';
 export const SORBET_THOUGHT_LEVEL_CONFIG_ID = 'thought_level';
 export const SORBET_PERMISSION_MODE_CONFIG_ID = 'permission_mode';
 
-/** The three autonomy cards are Sorbet's three selectable permission modes. */
+/**
+ * The three autonomy cards are Sorbet's three selectable permission modes, as
+ * its ACP adapter advertises them: full access carries the warning-mode id
+ * `agent-full-access` (Sorbet #445), not the runtime's internal mode name.
+ */
 export const AUTONOMY_PERMISSION_MODE: Record<Autonomy, string> = {
   ask: 'ask',
   smart: 'auto',
-  auto: 'full-access',
+  auto: 'agent-full-access',
 };
+/** The internal name runtimes before that rename still advertise and store. */
+export const SORBET_LEGACY_FULL_ACCESS_PERMISSION_MODE = 'full-access';
 const PERMISSION_MODE_AUTONOMY = Object.fromEntries(
-  Object.entries(AUTONOMY_PERMISSION_MODE).map(([autonomy, mode]) => [mode, autonomy])
+  Object.entries(AUTONOMY_PERMISSION_MODE).flatMap(([autonomy, mode]) =>
+    autonomy === 'auto'
+      ? [
+          [mode, autonomy],
+          [SORBET_LEGACY_FULL_ACCESS_PERMISSION_MODE, autonomy],
+        ]
+      : [[mode, autonomy]]
+  )
 ) as Record<string, Autonomy>;
 
 const isSorbet = (config: Pick<AgentConfigMeta, 'cliType' | 'agentType'>) =>

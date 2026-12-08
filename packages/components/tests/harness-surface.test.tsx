@@ -565,9 +565,12 @@ describe('harness permissions and plugins pages', () => {
             name: 'Permissions',
             type: 'select',
             currentValue: 'ask',
+            // The adapter advertises the warning-mode id, not the runtime's
+            // internal `full-access` name (Sorbet #445).
             options: [
               { value: 'ask', name: 'Ask' },
-              { value: 'full-access', name: 'Full access' },
+              { value: 'auto', name: 'Automatic review' },
+              { value: 'agent-full-access', name: 'Full access' },
             ],
           },
         ],
@@ -593,20 +596,60 @@ describe('harness permissions and plugins pages', () => {
       root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
     });
     expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
-    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(false);
 
     await act(async () => {
       card('Full access').click();
     });
 
     expect(defaultsOn('machine-a')).toEqual({
-      configOptionValues: { permission_mode: 'full-access' },
+      configOptionValues: { permission_mode: 'agent-full-access' },
     });
     expect(defaultsOn('machine-b')).toBeUndefined();
     expect(reprobed).toEqual(['machine-a']);
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
     for (const chip of container.querySelectorAll('[aria-pressed]'))
       expect((chip as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('still reads the internal full-access name runtimes before the rename stored', async () => {
+    const [first] = configs();
+    getDefaultStore().set(__agentConfigs, [
+      {
+        ...first!,
+        sessionDefaults: { configOptionValues: { permission_mode: 'full-access' } },
+      },
+      ...configs().slice(1),
+    ]);
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Full access').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('disables a card the runtime does not advertise', async () => {
+    capabilities.current = {
+      ...capabilities.current,
+      capability: sorbetEntry({
+        configOptions: [
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            type: 'select',
+            currentValue: 'ask',
+            options: [
+              { value: 'ask', name: 'Ask' },
+              { value: 'agent-full-access', name: 'Full access' },
+            ],
+          },
+        ],
+      }),
+    };
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(false);
   });
 
   it('attaches a workspace MCP server to new conversations by default', async () => {
