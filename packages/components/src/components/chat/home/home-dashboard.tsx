@@ -19,7 +19,6 @@ import type { HomeNowModel } from '@/lib/home-now';
 import { HOME_NOW_COLUMN, layoutHomeNow, solveHomeNowColumn } from '@/lib/home-now-layout';
 import type { HomeWeekAgent, HomeWeekModel } from '@/lib/home-week';
 import { LANDING_STAGE_BREATHING_PX, useLandingRoom } from '../landing-stage';
-import { morph, type MorphKind } from './morph';
 import { NowBoard, NowSummary, homeNowTotals } from './now-board';
 import type { AgentIconRenderer, UsageProps } from './tiles';
 import { WeekBento, WeekSummary } from './week-bento';
@@ -77,7 +76,7 @@ const styles = stylex.create({
     ':focus-visible': { boxShadow: `none` },
   },
   /* The open board's segment sits on a pill in the tiles' own material: the tab the board hangs
-     from. There is one pill, and switching glides it to the other segment. */
+     from. */
   segmentOpen: { backgroundColor: { default: 'transparent', ':hover': 'transparent' } },
   pill: {
     position: 'absolute',
@@ -260,7 +259,6 @@ export function HomeDashboard({
   const [lastOpen, setLastOpen] = useState<HomeBoard>(open ?? DEFAULT_HOME_BOARD);
 
   const sectionRef = useRef<HTMLElement>(null);
-  const lineRef = useRef<HTMLDivElement>(null);
   const boardRef = useRef<HTMLDivElement>(null);
   const dashboardRoom = useLandingRoom(sectionRef);
   const room = dashboardRoom == null ? null : Math.max(0, dashboardRoom - LINE_AND_GAP_PX);
@@ -323,45 +321,11 @@ export function HomeDashboard({
     }
   }, [room, shown, nowFits, slackRows, maxRows, boardHeight]);
 
-  // What the line showed when the last render committed, one commit behind
-  // `shown`. The pill keeps its own transition name only while it continues
-  // across one: a board switch has it on both sides, so its snapshot glides
-  // between the segments. Unfolding or folding it is new or gone, so an own
-  // name lands it settled in place; leaving it unnamed it rides its segment's
-  // snapshot, which already moves with the board.
-  const lastShown = useRef<HomeBoard | null>(null);
-  useLayoutEffect(() => {
-    lastShown.current = shown;
-  });
-  const pillTravels = shown != null && lastShown.current != null;
-
   const show = (next: HomeBoard | null) => {
-    if (next == null) {
-      // Folding: take the pill's own name off before the transition captures
-      // the open state, so it isn't a snapshot of its own fading away where the
-      // open board was; it leaves as part of its segment, which travels home.
-      const pill = sectionRef.current?.querySelector<HTMLElement>('[data-home-pill]');
-      if (pill) pill.style.viewTransitionName = 'none';
-    }
-    const order: HomeBoard[] = ['now', 'week'];
-    const kind: MorphKind =
-      next == null
-        ? 'fold'
-        : shown == null
-          ? 'unfold'
-          : order.indexOf(next) > order.indexOf(shown)
-            ? 'next'
-            : 'previous';
-    morph(
-      kind,
-      () => {
-        if (next) setLastOpen(next);
-        setForced(next === 'now' && !nowFits);
-        if (board === undefined) setOwnBoard(next);
-        onBoardChange?.(next);
-      },
-      lineRef.current
-    );
+    if (next) setLastOpen(next);
+    setForced(next === 'now' && !nowFits);
+    if (board === undefined) setOwnBoard(next);
+    onBoardChange?.(next);
   };
 
   // Escape folds the open board from wherever the landing's focus then sits:
@@ -425,7 +389,7 @@ export function HomeDashboard({
       {...stylex.props(styles.dashboard)}
       style={margin !== 0 ? { marginBottom: margin } : undefined}
     >
-      <div ref={lineRef} data-testid="home-dashboard-line" {...stylex.props(styles.line)}>
+      <div data-testid="home-dashboard-line" {...stylex.props(styles.line)}>
         {segments.map((segment, index) => {
           const isOpen = shown === segment.id;
           return (
@@ -442,21 +406,10 @@ export function HomeDashboard({
                 aria-expanded={isOpen}
                 aria-controls={isOpen ? boardId : undefined}
                 onClick={() => show(isOpen ? null : segment.id)}
-                style={{ viewTransitionName: `home-${segment.id}-segment` }}
                 {...stylex.props(styles.segment, isOpen && styles.segmentOpen)}
               >
-                {isOpen ? (
-                  <span
-                    aria-hidden="true"
-                    data-home-pill=""
-                    {...stylex.props(styles.pill)}
-                    style={{ viewTransitionName: pillTravels ? 'home-pill' : undefined }}
-                  />
-                ) : null}
-                <span
-                  style={{ viewTransitionName: `home-${segment.id}-label` }}
-                  {...stylex.props(styles.segmentLabel, isOpen && styles.segmentLabelOpen)}
-                >
+                {isOpen ? <span aria-hidden="true" {...stylex.props(styles.pill)} /> : null}
+                <span {...stylex.props(styles.segmentLabel, isOpen && styles.segmentLabelOpen)}>
                   {segment.label}
                 </span>
                 {/* Open or folded, the summary stays, so the segments never change width. */}
@@ -465,11 +418,7 @@ export function HomeDashboard({
             </Fragment>
           );
         })}
-        <span
-          data-testid="home-dashboard-fold-slot"
-          style={{ viewTransitionName: 'home-fold' }}
-          {...stylex.props(styles.end)}
-        >
+        <span data-testid="home-dashboard-fold-slot" {...stylex.props(styles.end)}>
           <Tooltip.Root>
             <Tooltip.Trigger
               data-testid="home-dashboard-fold"
@@ -496,12 +445,7 @@ export function HomeDashboard({
           data-testid="home-dashboard-slot"
           style={slot == null ? undefined : { minHeight: slot }}
         >
-          <div
-            id={boardId}
-            ref={boardRef}
-            data-testid="home-dashboard-board"
-            style={{ viewTransitionName: 'home-board' }}
-          >
+          <div id={boardId} ref={boardRef} data-testid="home-dashboard-board">
             {shown === 'now' ? (
               <NowBoard
                 model={now}
