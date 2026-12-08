@@ -559,6 +559,37 @@ describe('coordinator conversation bubbles and search', () => {
     expect(reactions.get('u-override')).toEqual({ emoji: '👌', source: 'explicit' });
     // Dispatch created during a child-completion wake must not react onto an unrelated earlier user bubble.
     expect(reactions.get('u-question')).toBeUndefined();
+
+    const watchdogWakeUser = wrap(
+      makeMessage(
+        'u-watchdog-1',
+        'user',
+        [
+          {
+            type: 'text',
+            text: '<coordinator_watchdog_wake>\nchild_session_id: child-1\nuser_turn_id: cu-1\nreason: runtime_dead\nsilent_minutes: 2\n</coordinator_watchdog_wake>',
+          },
+        ],
+        true
+      )
+    );
+    const watchdogReply = wrap(
+      makeMessage(
+        'assistant:u-watchdog-1',
+        'assistant',
+        [{ type: 'coordinator_message', id: 'b-watchdog', body: '子对话进程已停止，请确认是否重试。' }],
+        true
+      )
+    );
+    const watchdogRows = buildChatVirtualRows({
+      items: [watchdogWakeUser, watchdogReply],
+      lastAssistantMessageId: 'assistant:u-watchdog-1',
+      expansionVersion: 0,
+      coordinatorBubbles: true,
+    });
+    expect(watchdogRows.map((row) => row.key)).toEqual([
+      'assistant:assistant:u-watchdog-1:bubble:b-watchdog',
+    ]);
   });
 
   it('collects unresolved coordinator decisions including standalone non-child questions and drops resolved or superseded items', () => {

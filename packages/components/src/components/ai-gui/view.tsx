@@ -13,6 +13,7 @@ import {
   isHumanOrLegacyMessageAuthor,
   normalizeSessionTurnInputConfig,
   parseCoordinatorTriggerWakePrompt,
+  parseCoordinatorWatchdogWakePrompt,
   readMessageAuthor,
   readSessionBotProfile,
   type AgentSwitchedMeta,
@@ -2608,8 +2609,11 @@ export function buildCoordinatorUserReactionsByTurnId(
     if (item.type !== 'message') continue;
     const msg = item.message;
     if (msg.role === 'user') {
-      const triggerWake = parseCoordinatorTriggerWakePrompt(getTextContentFromMessageItems(msg.items));
-      activeUserTurnId = triggerWake ? null : msg.id;
+      const userText = getTextContentFromMessageItems(msg.items);
+      const isSyntheticWake =
+        Boolean(parseCoordinatorTriggerWakePrompt(userText)) ||
+        Boolean(parseCoordinatorWatchdogWakePrompt(userText));
+      activeUserTurnId = isSyntheticWake ? null : msg.id;
       continue;
     }
     if (msg.role === 'assistant') {
@@ -2854,6 +2858,12 @@ export const buildChatVirtualRows = ({
     // Rows speak in absolute turn indexes so outline anchors and scroll
     // targets are independent of which turns happen to be hydrated.
     const messageIndex = item.turnIndex;
+    if (
+      item.message.role === 'user' &&
+      coordinatorBubbles &&
+      parseCoordinatorWatchdogWakePrompt(getTextContentFromMessageItems(item.message.items))
+    )
+      continue;
     if (
       item.message.role === 'system' &&
       ((item.message.items.length > 0 && !item.message.items.some(hasVisibleOperationContent)) ||
@@ -6886,6 +6896,15 @@ const UserMessageRowView = ({
     () => parseCoordinatorTriggerWakePrompt(getTextContentFromMessageItems(message.items)),
     [message.items]
   );
+
+  const watchdogWakeHeader = useMemo(
+    () => parseCoordinatorWatchdogWakePrompt(getTextContentFromMessageItems(message.items)),
+    [message.items]
+  );
+
+  if (watchdogWakeHeader) {
+    return null;
+  }
 
   if (triggerWakeHeader) {
     return (
