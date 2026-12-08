@@ -22,9 +22,9 @@ import { REGISTRY_AGENT_ICON_SVGS } from './registry-agent-icons';
 import { ICON_GLYPH_BOX_CLASS, iconSurface } from './surface';
 import bubSvg from '@/assets/bub.svg?raw';
 import dimcodeSvg from '@/assets/dimcode.svg?raw';
-import lodySvg from '@/assets/lody.svg?raw';
+import lodyAgentMarkSvg from '@/assets/lody-agent.svg?raw';
 
-const lodyAgentSvg = lodySvg.replace('fill="#E2E8F0"', 'fill="currentColor"');
+const lodyAgentSvg = lodyAgentMarkSvg.replaceAll('fill="#E2E8F0"', 'fill="currentColor"');
 
 let registryNameMap: Map<string, string> | undefined;
 const getRegistryNameMap = (): Map<string, string> => {
