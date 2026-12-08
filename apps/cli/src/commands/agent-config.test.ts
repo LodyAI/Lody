@@ -137,6 +137,23 @@ describe('agent-config command helpers', () => {
   it('classifies Sorbet as a builtin agent', () => {
     expect(inferAgentConfigCliType('sorbet')).toBe('builtin');
   });
+
+  it.each(['antigravity', 'pi', 'deepseek'] as const)(
+    'infers the unambiguous built-in type %s as builtin',
+    (agentType) => {
+      expect(inferAgentConfigCliType(agentType)).toBe('builtin');
+    },
+  );
+
+  it.each([
+    ['kimi', 'registry'],
+    ['kimi-cli', 'registry'],
+    ['devin', 'registry'],
+    ['antigravity-acp', 'registry'],
+    ['pi-acp', 'registry'],
+  ] as const)('keeps the legacy ACP alias %s on the registry path', (agentType, expected) => {
+    expect(inferAgentConfigCliType(agentType)).toBe(expected);
+  });
 });
 
 describe('Magpie provider imports', () => {
