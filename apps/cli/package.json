@@ -144,6 +144,7 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@earendil-works/pi-ai": "1.6.0",
     "@effect/platform-node-shared": "catalog:",
     "@lody/plugin-sdk": "workspace:^",
     "@loro-dev/roost-node": "0.4.0",

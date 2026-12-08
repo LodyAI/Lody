@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import '@/agent/sorbet-oauth-flows';
 import {
   openSorbetControl,
   type SorbetHostSettings,

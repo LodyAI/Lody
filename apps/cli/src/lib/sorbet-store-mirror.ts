@@ -5,6 +5,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { openSorbetControl, type CustomProviderDefinition } from '@sorbetai/control';
+import '@/agent/sorbet-oauth-flows';
 import type {
   MachineId,
   SorbetMirrorModel,

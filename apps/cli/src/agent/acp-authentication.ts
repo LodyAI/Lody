@@ -4,6 +4,7 @@ import os from 'os';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { openSorbetControl, type AuthEvent, type AuthPrompt } from '@sorbetai/control';
+import './sorbet-oauth-flows';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
