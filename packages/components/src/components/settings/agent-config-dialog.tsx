@@ -1088,6 +1088,16 @@ const BUILTIN_OPTIONS: AgentTypeOption[] = [
   },
   {
     kind: 'builtin',
+    value: 'builtin:minimax',
+    label: 'MiniMax Code',
+    descriptionKey: 'settings.agent.dialog.option.minimax.description',
+    descriptionDefault: 'Use your installed MiniMax Code CLI (you manage its version)',
+    cliType: 'builtin',
+    agentType: 'minimax',
+    searchKeys: 'minimax mcode minimax-code acp',
+  },
+  {
+    kind: 'builtin',
     value: 'builtin:sorbet',
     label: 'Lody Agent',
     descriptionKey: 'settings.agent.dialog.option.sorbet.description',
@@ -1655,6 +1665,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     publishedConfig.cliType === 'builtin' &&
     (publishedConfig.agentType === 'bub' ||
       publishedConfig.agentType === 'dimcode' ||
+      publishedConfig.agentType === 'minimax' ||
       publishedConfig.agentType === 'sorbet');
   const builtinSetup = testingBuiltinSetup
     ? setups.find((setup) => setup.id === agentConfigId)
@@ -1808,7 +1819,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const isQueuedBuiltin =
     isBubBuiltin ||
     (formData.cliType === 'builtin' &&
-      (formData.agentType === 'dimcode' || formData.agentType === 'sorbet'));
+      (formData.agentType === 'dimcode' ||
+        formData.agentType === 'minimax' ||
+        formData.agentType === 'sorbet'));
   const deepseekEndpointMode = getDeepSeekEndpointMode(formData);
   const isManagedBuiltin =
     formData.cliType === 'builtin' && isManagedBuiltinAgentType(formData.agentType);

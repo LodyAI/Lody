@@ -110,6 +110,7 @@ export function AgentIcon({
     if (agentType === 'claude') return <AnthropicIcon className={cls} />;
     if (agentType === 'codex') return <OpenAIIcon className={cls} />;
     if (agentType === 'deepseek') return <DeepSeekIcon className={cls} />;
+    if (agentType === 'minimax') return <MinimaxIcon className={cls} />;
     if (agentType === 'bub' || agentType === 'dimcode' || agentType === 'sorbet') {
       return (
         <InlineSvg

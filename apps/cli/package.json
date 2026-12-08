@@ -94,6 +94,7 @@
     "acp-extension-devin": "workspace:*",
     "acp-extension-dsh": "workspace:*",
     "acp-extension-grok": "workspace:*",
+    "acp-extension-minimax-code": "workspace:*",
     "better-auth": "catalog:",
     "chalk": "^5.6.2",
     "cli-table3": "^0.6.5",

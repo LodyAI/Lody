@@ -144,4 +144,21 @@ describe('ProviderSetupRow installation recovery', () => {
     expect(container.querySelector('button[aria-label="Copied"]') !== null).toBe(success);
     expect(container.querySelector('button[aria-label="Copy"]') !== null).toBe(!success);
   });
+
+  it('shows MiniMax Code install hint and copies npm command', async () => {
+    mocks.writeClipboard.mockResolvedValue(true);
+    await renderSetup('runtime-unavailable', 'minimax');
+
+    expect(container.querySelector('code')?.textContent).toBe('npm install -g @minimax-ai/code');
+    expect(container.textContent).toContain(
+      'MiniMax Code CLI (mcode) not detected. Install it with npm install -g @minimax-ai/code'
+    );
+    const copy = container.querySelector<HTMLButtonElement>('button[aria-label="Copy"]');
+    expect(copy).not.toBeNull();
+    await act(async () => {
+      copy?.click();
+    });
+    expect(mocks.writeClipboard).toHaveBeenCalledWith('npm install -g @minimax-ai/code');
+    expect(container.querySelector('button[aria-label="Copied"]')).not.toBeNull();
+  });
 });

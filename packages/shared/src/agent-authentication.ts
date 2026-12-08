@@ -85,7 +85,8 @@ export const usesAcpProtocolAuthentication = (
 ): boolean =>
   cliType === 'registry' ||
   cliType === 'custom' ||
-  (cliType === 'builtin' && (agentType === 'devin' || agentType === 'sorbet'));
+  (cliType === 'builtin' &&
+    (agentType === 'devin' || agentType === 'minimax' || agentType === 'sorbet'));
 
 /**
  * True when Lody has any sign-in flow to offer for this config after the agent
