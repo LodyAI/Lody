@@ -142,7 +142,7 @@ describe('selectSkillMentionCandidates', () => {
     expect(tokens).not.toContain('qwen-only');
   });
 
-  it('offers Antigravity its config, workspace and built-in skills but not other providers', () => {
+  it('offers Antigravity its config, shared ~/.agents, workspace and built-in skills but not other providers', () => {
     const groups: ProjectSkillGroup[] = [
       ...GROUPS,
       {
@@ -162,6 +162,17 @@ describe('selectSkillMentionCandidates', () => {
         ],
       },
       {
+        scope: 'global',
+        dir: '~/.agents/skills',
+        truncated: false,
+        skills: [
+          skill({
+            name: 'shared-agent-skill',
+            relativePath: '~/.agents/skills/shared-agent-skill/SKILL.md',
+          }),
+        ],
+      },
+      {
         scope: 'system',
         dir: '~/.gemini/antigravity-cli/builtin/skills',
         truncated: false,
@@ -178,7 +189,14 @@ describe('selectSkillMentionCandidates', () => {
       (item) => item.token
     );
     expect(tokens.sort()).toEqual(
-      ['browser', 'code-review', 'deep-research', 'pr-writer', 'workspace-agy'].sort()
+      [
+        'browser',
+        'code-review',
+        'deep-research',
+        'pr-writer',
+        'shared-agent-skill',
+        'workspace-agy',
+      ].sort()
     );
   });
 

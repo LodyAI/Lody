@@ -28,11 +28,17 @@ function skillDirs(
 }
 
 /** Antigravity CLI (`agy`) reads workspace skills from `.agents/skills` or `.agent/skills`,
-   user skills from the App-shared `~/.gemini/config/skills` and its CLI-only dirs, and
-   ships built-in skills under `~/.gemini/antigravity-cli/builtin/skills`. */
+   user skills from the App-shared `~/.gemini/config/skills`, its CLI-only dirs, and
+   `~/.agents/skills` (added in `agy` 1.5.16 / App 2.36.0), and ships built-in skills under
+   `~/.gemini/antigravity-cli/builtin/skills`. */
 const ANTIGRAVITY_SKILL_DIRS = skillDirs(
   [DEFAULT_PROJECT_SKILL_DIR, FACTORY_COMPAT_PROJECT_SKILL_DIR],
-  ['~/.gemini/config/skills', '~/.gemini/antigravity-cli/skills', '~/.gemini/skills'],
+  [
+    '~/.gemini/config/skills',
+    '~/.gemini/antigravity-cli/skills',
+    '~/.gemini/skills',
+    DEFAULT_AGENTS_GLOBAL_SKILL_DIR,
+  ],
   ['~/.gemini/antigravity-cli/builtin/skills']
 );
 
@@ -246,8 +252,9 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
    (`~/.agents/skills` for both, `.kimi-code` for kimi's brand dirs).
    v11: Sorbet is registered with its workspace and user skill dirs.
    v12: Antigravity adds `.agent/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`
-   and its built-in `system` dir. */
-export const KNOWN_SKILL_DIRS_VERSION = 12;
+   and its built-in `system` dir.
+   v13: Antigravity adds `~/.agents/skills` to its user global dirs. */
+export const KNOWN_SKILL_DIRS_VERSION = 13;
 
 export const DEFAULT_PROJECT_SKILLS_CONTENT_BUDGET_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_PROJECT_SKILLS_RESULT_MAX_SKILLS = 5_000;
