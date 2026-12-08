@@ -17,10 +17,14 @@ import {
 import {
   createSessionBackend,
   disposeSessionBackend,
+  readHistoryEntry,
   registerSessionBackendFactory,
   SessionBackendUnavailableError,
   resolveSessionBackendKind,
   type SessionBackend,
+  type SessionControlPort,
+  type SessionHistoryReadPort,
+  type SessionHistoryWritePort,
 } from './session-backend';
 import {
   defineSessionBackendContract,
@@ -616,6 +620,9 @@ describe('Loro transcript reads', () => {
     );
     await sessionDoc.initOffline(undefined, { historyBackend: 'loro' });
     const backend = await createSessionBackend(sessionDoc, { historyBackend: 'loro' });
+    const controlPort: SessionControlPort = backend;
+    const readPort: SessionHistoryReadPort = backend;
+    const writePort: SessionHistoryWritePort = backend;
     const { commands } = sessionDoc.sessionData;
     try {
       for (let i = 0; i < 400; i++)
@@ -626,12 +633,15 @@ describe('Loro transcript reads', () => {
           items: [{ type: 'text', text: i % 5 === 0 ? '  ' : `body ${i}` }],
           ...(i % 2 === 0 ? {} : { userTurnId: `turn-${i - 1}` }),
         } as never);
-      const every = toSessionTranscriptEntries(await backend.readHistory());
-      expect(await readSessionTranscript(backend, { limit: 50 })).toEqual({
+      const every = toSessionTranscriptEntries(await readPort.readHistory());
+      expect(await readSessionTranscript(readPort, { limit: 50 })).toEqual({
         total: every.length,
         hasMore: true,
         entries: every.slice(-50),
       });
+      expect((await readHistoryEntry(readPort, 'turn-1'))?.id).toBe('turn-1');
+      expect(await controlPort.getMessageQueue()).toEqual([]);
+      await writePort.flushLocalWrites();
     } finally {
       await repo.destroy();
     }

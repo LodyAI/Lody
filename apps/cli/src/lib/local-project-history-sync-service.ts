@@ -57,7 +57,7 @@ import {
 } from '@lody/shared';
 
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
-import { createSessionBackend, type SessionBackend } from '@/session/session-backend';
+import { createSessionBackend, type SessionHistoryWritePort } from '@/session/session-backend';
 import {
   readMachineLocalProjects,
   upsertMachineLocalProject,
@@ -147,7 +147,7 @@ export function materializeReplay(args: {
 
 /** The document rejects the imported runtime selection once a Lody turn is newer. */
 async function applyBoundHistoryImport(
-  backend: Pick<SessionBackend, 'applyHistoryImport' | 'applyAcpRuntimeConfigPatch'>,
+  backend: Pick<SessionHistoryWritePort, 'applyHistoryImport' | 'applyAcpRuntimeConfigPatch'>,
   input: HistoryImportInput & { replay: MaterializedReplay }
 ): Promise<number> {
   const result = await backend.applyHistoryImport(input);
