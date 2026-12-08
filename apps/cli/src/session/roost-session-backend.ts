@@ -554,13 +554,16 @@ export class RoostSessionBackend implements SessionBackend {
     await this.sessionDoc.flushLocalWrites();
   }
 
-  /** The local Node owner currently has no remote Roost transport. */
   async waitUntilSynced(options?: { timeoutMs?: number }): Promise<boolean> {
-    const [historySynced, controlSynced] = await Promise.all([
-      this.services.waitUntilSynced?.(options) ?? Promise.resolve(true),
-      this.sessionDoc.waitUntilSynced(options),
-    ]);
-    return historySynced && controlSynced;
+    await this.services.flushLocalWrites?.();
+    if (this.services.waitUntilSynced) {
+      const [historySynced, controlSynced] = await Promise.all([
+        this.services.waitUntilSynced(options),
+        this.sessionDoc.waitUntilSynced({ ...options, skipRoostHistory: true }),
+      ]);
+      return historySynced && controlSynced;
+    }
+    return await this.sessionDoc.waitUntilSynced(options);
   }
 
   async dispose(): Promise<void> {

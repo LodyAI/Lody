@@ -8,9 +8,11 @@ import {
 import {
   MIGRATIONS_ROOM,
   nativeRoomEncryption,
+  nativeSupportsRoost,
   setNativeNamespaceCloudSynced,
   setNativeNamespaceEncryption,
   setNativeNamespaceRemote,
+  withNativeRoostRoute,
 } from './native-repo';
 import { nativeLiveRooms } from './native-encrypted-workspace';
 import { recordNativeNamespace } from './native-diagnostics';
@@ -57,6 +59,23 @@ async function cloudRemoteStatuses(client: RepoClient, workspaceId: string) {
     .catch(() => [] as Awaited<ReturnType<RepoClient['getRemoteStatus']>>);
 }
 
+/**
+ * Records that a plaintext cloud namespace has local/migrated state before any
+ * `cloud-streams` remote is configured (e.g. `--offline` startup), so
+ * {@link nativeCloudPendingUpload} preserves backlog visibility until a remote attaches.
+ */
+export async function markNativeCloudRemoteUnconfigured(
+  client: RepoClient,
+  workspaceId: string
+): Promise<void> {
+  if ((await cloudRemoteStatuses(client, workspaceId)).length === 0) {
+    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
+    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
+    ]);
+  }
+}
+
 export async function nativeCloudPendingUpload(
   dataDir: string,
   workspaceId: string,
@@ -81,28 +100,69 @@ export interface NativeCloudWorkspace {
 }
 
 type TokenSource = NativeCloudWorkspaceOptions['streamsToken'];
-const tokenSlots = new WeakMap<RepoClient, Map<string, { source?: TokenSource }>>();
-async function serveCloudTokens(client: RepoClient, workspaceId: string, source: TokenSource) {
+const tokenSlots = new WeakMap<
+  RepoClient,
+  Map<string, { readonly slot: { source?: TokenSource }; readonly ready: Promise<void> }>
+>();
+async function serveCloudTokens(
+  client: RepoClient,
+  workspaceId: string,
+  source: TokenSource,
+  isAborted: () => boolean,
+  onSlotBound: (slot: { source?: TokenSource }) => void
+): Promise<{ source?: TokenSource } | undefined> {
   let slots = tokenSlots.get(client);
   if (!slots) tokenSlots.set(client, (slots = new Map()));
-  const known = slots.get(workspaceId);
-  if (known) {
-    known.source = source;
-    return known;
+  for (;;) {
+    if (isAborted()) return undefined;
+    const known = slots.get(workspaceId);
+    if (known) {
+      known.slot.source = source;
+      onSlotBound(known.slot);
+      try {
+        await known.ready;
+      } catch {
+        if (known.slot.source === source) known.slot.source = undefined;
+        if (isAborted()) return undefined;
+        continue;
+      }
+      if (isAborted()) {
+        if (known.slot.source === source) known.slot.source = undefined;
+        return undefined;
+      }
+      return known.slot;
+    }
+    const slot: { source?: TokenSource } = { source };
+    onSlotBound(slot);
+    const ready = client
+      .registerAuthProvider({
+        domains: [workspaceId],
+        remoteIds: [NATIVE_CLOUD_REMOTE_ID],
+        priority: CLOUD_TOKEN_PRIORITY,
+        getToken: async ({ rejectedToken }) => {
+          if (!slot.source) throw new Error('native_cloud_token_unavailable');
+          const grant = await slot.source(rejectedToken ?? undefined);
+          return { token: grant.token, expiresInMs: grant.expiresIn * 1000 };
+        },
+      })
+      .catch((error) => {
+        if (slots.get(workspaceId)?.slot === slot) slots.delete(workspaceId);
+        throw error;
+      });
+    slots.set(workspaceId, { slot, ready });
+    try {
+      await ready;
+    } catch (error) {
+      if (slot.source === source) slot.source = undefined;
+      if (isAborted()) return undefined;
+      throw error;
+    }
+    if (isAborted()) {
+      if (slot.source === source) slot.source = undefined;
+      return undefined;
+    }
+    return slot;
   }
-  const slot: { source?: TokenSource } = { source };
-  slots.set(workspaceId, slot);
-  await client.registerAuthProvider({
-    domains: [workspaceId],
-    remoteIds: [NATIVE_CLOUD_REMOTE_ID],
-    priority: CLOUD_TOKEN_PRIORITY,
-    getToken: async ({ rejectedToken }) => {
-      if (!slot.source) throw new Error('native_cloud_token_unavailable');
-      const grant = await slot.source(rejectedToken ?? undefined);
-      return { token: grant.token, expiresInMs: grant.expiresIn * 1000 };
-    },
-  });
-  return slot;
 }
 
 export async function attachNativeCloudWorkspace(
@@ -111,18 +171,15 @@ export async function attachNativeCloudWorkspace(
   const { client, workspaceId } = options;
   setNativeNamespaceEncryption(client, workspaceId, 'plaintext');
   setNativeNamespaceCloudSynced(client, workspaceId, true);
-  if ((await cloudRemoteStatuses(client, workspaceId)).length === 0) {
-    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
-    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
-      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
-    ]);
-  }
+  await markNativeCloudRemoteUnconfigured(client, workspaceId);
 
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
   let remoteConfigured = false;
+  let configuredRoostRoute: boolean | undefined;
+  let roostCapabilityChecked = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
@@ -134,20 +191,27 @@ export async function attachNativeCloudWorkspace(
     return client.holdRoomInterest(workspaceId, rooms);
   };
 
-  const configureCloudRemote = async () => {
+  const configureCloudRemote = async (includeRoost: boolean) => {
     const grant = await options.streamsToken();
+    if (closed) return;
     await client.configureRemote(workspaceId, {
       remote_id: NATIVE_CLOUD_REMOTE_ID,
       base_url: grant.gatewayBaseUrl,
       bucket: grant.bucketId ?? LORO_STREAMS_BUCKET_ID,
       encrypted: false,
       snapshot_zstd: true,
-      routes: createLodyWorkspaceRoutes(workspaceId, {
-        excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
-        excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
-      }),
+      routes: withNativeRoostRoute(
+        workspaceId,
+        createLodyWorkspaceRoutes(workspaceId, {
+          excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
+          excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
+        }),
+        includeRoost
+      ),
     });
+    if (closed) return;
     remoteConfigured = true;
+    configuredRoostRoute = includeRoost;
     await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
       { op: 'delete', key: REMOTE_UNCONFIGURED_KEY },
     ]);
@@ -161,9 +225,23 @@ export async function attachNativeCloudWorkspace(
     });
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
-    if (!closed) slot ??= await serveCloudTokens(client, workspaceId, options.streamsToken);
-    if (!closed && !remoteConfigured)
-      await configureCloudRemote().catch((error: unknown) =>
+    if (!closed) {
+      const boundSlot = await serveCloudTokens(
+        client,
+        workspaceId,
+        options.streamsToken,
+        () => closed,
+        (bound) => {
+          slot = bound;
+        }
+      );
+      if (!boundSlot) return;
+      slot = boundSlot;
+    }
+    const includeRoost = await nativeSupportsRoost(client);
+    roostCapabilityChecked = true;
+    if (!closed && (!remoteConfigured || configuredRoostRoute !== includeRoost))
+      await configureCloudRemote(includeRoost).catch((error: unknown) =>
         options.onRemoteConfigureFailure?.(error)
       );
     if (!closed && remoteConfigured)
@@ -180,7 +258,7 @@ export async function attachNativeCloudWorkspace(
   };
 
   const armRetry = () => {
-    if (closed || remoteConfigured || cancelRetry) return;
+    if (closed || (remoteConfigured && roostCapabilityChecked) || cancelRetry) return;
     const delay = retryDelay;
     retryDelay = Math.min(retryDelay * 2, REMOTE_RETRY_MAX_MS);
     cancelRetry = scheduleRetry(() => {
@@ -193,6 +271,9 @@ export async function attachNativeCloudWorkspace(
 
   const stopServing = () => {
     closed = true;
+    remoteConfigured = false;
+    configuredRoostRoute = undefined;
+    roostCapabilityChecked = false;
     cancelRetry?.();
     cancelRetry = undefined;
     offState();
@@ -207,7 +288,11 @@ export async function attachNativeCloudWorkspace(
   armRetry();
 
   const offState = client.onConnectionStateChange((state) => {
-    if (closed || state !== 'connected') return;
+    if (closed) return;
+    if (state !== 'connected') {
+      roostCapabilityChecked = false;
+      return;
+    }
     void reinstall().catch((error: unknown) => options.onRemoteConfigureFailure?.(error));
   });
 
