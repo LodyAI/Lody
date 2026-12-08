@@ -3880,6 +3880,22 @@ const SessionDetail = ({
     () => openedPanelInstances.filter((item) => item.kind === 'browser'),
     [openedPanelInstances]
   );
+  const openedDeviceInstances = useMemo(
+    () =>
+      openedPanelInstances.filter(
+        (instance) => instance.kind === 'ios-simulator' || instance.kind === 'android-emulator'
+      ),
+    [openedPanelInstances]
+  );
+  const primaryIosSimulatorTabId = useMemo(
+    () => openedDeviceInstances.find((instance) => instance.kind === 'ios-simulator')?.id ?? null,
+    [openedDeviceInstances]
+  );
+  const primaryAndroidEmulatorTabId = useMemo(
+    () =>
+      openedDeviceInstances.find((instance) => instance.kind === 'android-emulator')?.id ?? null,
+    [openedDeviceInstances]
+  );
   const openDesktopBrowserSession =
     !isMobile && previewAllowed && activeBrowserSession && openedBrowserInstances.length > 0
       ? activeBrowserSession
@@ -6826,6 +6842,7 @@ const SessionDetail = ({
   useLayoutEffect(() => {
     if (mobileSurfaceResolved) onMobilePresented?.(sessionId);
   }, [mobileSurfaceResolved, sessionId, onMobilePresented]);
+  const detachedPanelBridgeRef = useRef<DetachedPanelWindowBridge | null>(null);
 
   if (sessionPresenceState === 'loading') {
     return (
@@ -8168,23 +8185,6 @@ const SessionDetail = ({
       placement === 'hidden' && detailStyles.invisibleFill
     ).className;
 
-  const openedDeviceInstances = useMemo(
-    () =>
-      openedPanelInstances.filter(
-        (instance) => instance.kind === 'ios-simulator' || instance.kind === 'android-emulator'
-      ),
-    [openedPanelInstances]
-  );
-  const primaryIosSimulatorTabId = useMemo(
-    () => openedDeviceInstances.find((instance) => instance.kind === 'ios-simulator')?.id ?? null,
-    [openedDeviceInstances]
-  );
-  const primaryAndroidEmulatorTabId = useMemo(
-    () =>
-      openedDeviceInstances.find((instance) => instance.kind === 'android-emulator')?.id ?? null,
-    [openedDeviceInstances]
-  );
-
   const renderDevicePreviewSurface = (
     kind: SplittableSidePanelKind,
     instanceId: string,
@@ -8563,7 +8563,6 @@ const SessionDetail = ({
     });
   });
 
-  const detachedPanelBridgeRef = useRef<DetachedPanelWindowBridge | null>(null);
   detachedPanelBridgeRef.current = {
     openFile: openFileWithDestination,
     openChangesDiff: openChangesDiffWithDestination,

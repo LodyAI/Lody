@@ -1373,6 +1373,24 @@ describe('LoroSidebar pinned section', () => {
       defaultMenuSlot!.compareDocumentPosition(filterButton!) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
   });
+
+  it('keeps hook order stable when toggling desktop collapsed state on a mounted sidebar', () => {
+    renderSidebar({
+      collapsed: false,
+      pinnedItems: [pinnedItem],
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="pinned-session"]')).not.toBeNull();
+
+    flushSync(() => {
+      root?.render(<LoroSidebar {...baseProps} collapsed={true} pinnedItems={[pinnedItem]} />);
+    });
+    expect(container?.childNodes.length).toBe(0);
+
+    flushSync(() => {
+      root?.render(<LoroSidebar {...baseProps} collapsed={false} pinnedItems={[pinnedItem]} />);
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="pinned-session"]')).not.toBeNull();
+  });
 });
 
 describe('pinned row drag planning', () => {

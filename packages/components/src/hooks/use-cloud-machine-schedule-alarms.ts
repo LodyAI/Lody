@@ -1,13 +1,18 @@
-import { useCallback, useContext } from 'react';
+import { useCallback, useContext, useMemo } from 'react';
 import { useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { PlatformContext, useCloudMutation } from '@lody/platform/react';
+import type { CloudApi } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import type { ScheduleRecurrence, ScheduleTrigger } from '@lody/shared';
 import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { isHostedCloudMachineTarget } from '@/lib/cloud-machines';
-import { cloudPlatformApi, useHasConvexClient } from '../providers/cloud-platform-api';
+import {
+  cloudPlatformApi,
+  useCloudPlatformClient,
+  useHasConvexClient,
+} from '../providers/cloud-platform-api';
 
 export const CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MINUTES = 10;
 export const CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MS =
@@ -60,20 +65,38 @@ function isWorkspaceEncryptedInStore(
   );
 }
 
+const noopUseMutation: CloudApi['useMutation'] = () => () =>
+  Promise.reject(new Error('Cloud mutation unavailable'));
+
 export function useCloudMachineScheduleAlarms() {
   const platform = useContext(PlatformContext);
   const hasConvexClient = useHasConvexClient();
+  const cloudClient = useCloudPlatformClient();
   const hasCloudAccount = Boolean(platform?.capabilities.has('cloudAccount'));
-  const canInvokeCloudMutation =
+  const hasCustomCloudMutation = Boolean(
     hasCloudAccount &&
-    Boolean(platform?.cloudApi) &&
-    (platform?.cloudApi?.useMutation !== cloudPlatformApi.useMutation || hasConvexClient);
-  const upsertMutation = canInvokeCloudMutation
-    ? useCloudMutation(cloudOperations.cloudMachines.upsertScheduleAlarm)
-    : null;
-  const deleteMutation = canInvokeCloudMutation
-    ? useCloudMutation(cloudOperations.cloudMachines.deleteScheduleAlarm)
-    : null;
+    platform?.cloudApi &&
+    platform.cloudApi.useMutation !== cloudPlatformApi.useMutation
+  );
+  const useCustomMutation = hasCustomCloudMutation
+    ? platform!.cloudApi!.useMutation
+    : noopUseMutation;
+  const customUpsertMutation = useCustomMutation(cloudOperations.cloudMachines.upsertScheduleAlarm);
+  const customDeleteMutation = useCustomMutation(cloudOperations.cloudMachines.deleteScheduleAlarm);
+  const canInvokeCloudMutation =
+    hasCloudAccount && Boolean(platform?.cloudApi) && (hasCustomCloudMutation || hasConvexClient);
+  const upsertMutation = useMemo(() => {
+    if (!canInvokeCloudMutation) return null;
+    if (hasCustomCloudMutation) return customUpsertMutation;
+    return (args: Parameters<typeof customUpsertMutation>[0]) =>
+      cloudClient.mutation(cloudOperations.cloudMachines.upsertScheduleAlarm, args);
+  }, [canInvokeCloudMutation, cloudClient, customUpsertMutation, hasCustomCloudMutation]);
+  const deleteMutation = useMemo(() => {
+    if (!canInvokeCloudMutation) return null;
+    if (hasCustomCloudMutation) return customDeleteMutation;
+    return (args: Parameters<typeof customDeleteMutation>[0]) =>
+      cloudClient.mutation(cloudOperations.cloudMachines.deleteScheduleAlarm, args);
+  }, [canInvokeCloudMutation, cloudClient, customDeleteMutation, hasCustomCloudMutation]);
   const store = useStore();
   const { t } = useTranslation();
 
