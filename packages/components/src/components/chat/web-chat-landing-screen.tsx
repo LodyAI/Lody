@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode, type Ref } from 'react';
+import { useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -20,6 +20,7 @@ import { WORKSPACE_FOCUS_SCOPES } from '@/atoms';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeSpace } from '../../style/theme-scale.stylex';
 import { LandingStageContext, type LandingStage } from './landing-stage';
+import { useLandingCornerSlotPlacement } from './use-landing-corner-slot';
 
 /*
  * The stage above the docked composer: the heading, the ambient boards and the context switch
@@ -101,9 +102,12 @@ const stage = stylex.create({
     right: '16px',
     bottom: '16px',
     zIndex: 15,
+    // Below 1024px even the lifted position crowds the centered composer, so
+    // the slot yields entirely; wider panes are governed by
+    // `useLandingCornerSlotPlacement` against the real composer geometry.
     display: {
       default: 'block',
-      '@container (max-width: 1420px)': 'none',
+      '@container (max-width: 1023.5px)': 'none',
     },
   },
   cornerSlotHidden: { display: 'none' },
@@ -157,6 +161,8 @@ export function WebChatLandingScreen({
     [stageElement, groupElement]
   );
 
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const cornerPlacement = useLandingCornerSlotPlacement(screenRef);
   const screenStyle = stylex.props(stage.screen, isElectron && stage.selectNone);
   const screenClassName = screenStyle.className;
   const sidebarToggleProps = stylex.props(
@@ -168,7 +174,16 @@ export function WebChatLandingScreen({
   const cornerSlotProps = stylex.props(stage.cornerSlot, wideComposer && stage.cornerSlotHidden);
 
   return (
-    <div ref={dropRef} className={screenClassName} style={screenStyle.style} {...dropHandlers}>
+    <div
+      ref={(node) => {
+        screenRef.current = node;
+        if (typeof dropRef === 'function') dropRef(node);
+        else if (dropRef) dropRef.current = node;
+      }}
+      className={screenClassName}
+      style={screenStyle.style}
+      {...dropHandlers}
+    >
       <WindowDragStrip />
       <ConversationDropOverlay active={dropActive} kind={dropKind} />
       {leftSidebarExpandSlot != null ? (
@@ -230,7 +245,12 @@ export function WebChatLandingScreen({
           className={[cornerSlotProps.className, WINDOW_DRAG_EXEMPT_CLASS]
             .filter(Boolean)
             .join(' ')}
-          style={cornerSlotProps.style}
+          style={{
+            ...cornerSlotProps.style,
+            ...(cornerPlacement.mode === 'hidden'
+              ? { visibility: 'hidden' }
+              : { bottom: `${cornerPlacement.bottom}px` }),
+          }}
         >
           {cornerAccessory}
         </div>
