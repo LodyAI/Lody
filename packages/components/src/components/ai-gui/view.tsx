@@ -7024,7 +7024,6 @@ const UserMessageRowView = ({
                   viewStyles.userTextFrame,
                   isEditing && conversationSurface.userEditContent,
                   isEditing ? viewStyles.userTextFrameEditing : viewStyles.userTextFrameFitted,
-                  !isEditing && Boolean(userReaction) && coordinatorBubbleStyles.userTextAlignEnd,
                   hasWideContent && viewStyles.userTextFrameWide,
                   viewStyles.userTextFrameCapped
                 )}
@@ -7070,49 +7069,51 @@ const UserMessageRowView = ({
                       sessionId={sessionId}
                       message={message}
                       conversationFontSize={conversationFontSize}
+                      reactionBadge={
+                        coordinator && userReaction ? (
+                          <div
+                            data-coordinator-user-reaction-row=""
+                            {...stylex.props(
+                              coordinatorBubbleStyles.userReactionRow,
+                              !hasWideContent && coordinatorBubbleStyles.userReactionRowOverlapStart
+                            )}
+                          >
+                            <span
+                              role="status"
+                              data-coordinator-user-reaction={userReaction.emoji}
+                              data-coordinator-user-reaction-source={userReaction.source}
+                              title={t('projectMode.reaction.acknowledgedBy', {
+                                name: coordinator.botName ?? DEFAULT_BOT_NAME,
+                                defaultValue: '{{name}} acknowledged',
+                              })}
+                              {...stylex.props(
+                                coordinatorBubbleStyles.userReactionPill,
+                                Boolean(coordinator.botAvatarUrl) &&
+                                  coordinatorBubbleStyles.userReactionPillWithAvatar
+                              )}
+                            >
+                              {coordinator.botAvatarUrl ? (
+                                <img
+                                  src={coordinator.botAvatarUrl}
+                                  alt=""
+                                  aria-hidden="true"
+                                  {...stylex.props(coordinatorBubbleStyles.userReactionAvatar)}
+                                />
+                              ) : null}
+                              <span
+                                aria-hidden="true"
+                                {...stylex.props(coordinatorBubbleStyles.userReactionEmoji)}
+                              >
+                                {userReaction.emoji}
+                              </span>
+                            </span>
+                          </div>
+                        ) : undefined
+                      }
                     />
                   </div>
                 )}
               </div>
-              {coordinator && !isEditing && userReaction ? (
-                <div
-                  data-coordinator-user-reaction-row=""
-                  {...stylex.props(
-                    coordinatorBubbleStyles.userReactionRow,
-                    !hasWideContent && coordinatorBubbleStyles.userReactionRowOverlapStart
-                  )}
-                >
-                  <span
-                    role="status"
-                    data-coordinator-user-reaction={userReaction.emoji}
-                    data-coordinator-user-reaction-source={userReaction.source}
-                    title={t('projectMode.reaction.acknowledgedBy', {
-                      name: coordinator.botName ?? DEFAULT_BOT_NAME,
-                      defaultValue: '{{name}} acknowledged',
-                    })}
-                    {...stylex.props(
-                      coordinatorBubbleStyles.userReactionPill,
-                      Boolean(coordinator.botAvatarUrl) &&
-                        coordinatorBubbleStyles.userReactionPillWithAvatar
-                    )}
-                  >
-                    {coordinator.botAvatarUrl ? (
-                      <img
-                        src={coordinator.botAvatarUrl}
-                        alt=""
-                        aria-hidden="true"
-                        {...stylex.props(coordinatorBubbleStyles.userReactionAvatar)}
-                      />
-                    ) : null}
-                    <span
-                      aria-hidden="true"
-                      {...stylex.props(coordinatorBubbleStyles.userReactionEmoji)}
-                    >
-                      {userReaction.emoji}
-                    </span>
-                  </span>
-                </div>
-              ) : null}
             </div>
           </div>
         </div>
@@ -9369,11 +9370,13 @@ export const UserChatBubble = ({
    * so they must stay visible above the editor instead of silently disappearing.
    */
   variant = 'full',
+  reactionBadge,
 }: {
   message: Pick<SessionHistoryParsed, 'id' | 'items'>;
   sessionId: SessionId;
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
+  reactionBadge?: ReactNode;
 }) => {
   message = { ...message, items: useSelectionStableValue(message.items) };
   if (!message.items.length) {
@@ -9492,10 +9495,23 @@ export const UserChatBubble = ({
     );
   }
 
+  const allGroups = [...attachmentGroups, ...textGroups];
+  const lastGroupIndex = allGroups.length - 1;
+
   return (
     <div {...stylex.props(conversationSurface.attachments)} data-text-selectable>
-      {attachmentGroups.map(renderGroup)}
-      {textGroups.map(renderGroup)}
+      {allGroups.map((group, index) => {
+        const rendered = renderGroup(group);
+        if (!reactionBadge || index !== lastGroupIndex) {
+          return rendered;
+        }
+        return (
+          <div key={group.key} {...stylex.props(coordinatorBubbleStyles.userBubbleReactionAnchor)}>
+            {rendered}
+            {reactionBadge}
+          </div>
+        );
+      })}
     </div>
   );
 };
@@ -10116,12 +10132,18 @@ const coordinatorBubbleStyles = stylex.create({
     gap: 6,
     paddingTop: 4,
   },
-  userTextAlignEnd: {
-    marginInlineStart: 'auto',
+  userBubbleReactionAnchor: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    width: 'fit-content',
+    minWidth: 0,
+    maxWidth: '100%',
   },
   userReactionRow: {
     position: 'relative',
     zIndex: 1,
+    alignSelf: 'flex-start',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'flex-start',
