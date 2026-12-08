@@ -1,4 +1,6 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLocalCloudPort } from '@lody/platform';
 import {
+  getLoroSessionHistoryStreamId,
   createLoroStreamUrl,
   type SessionHistory,
   getCodeCollabFileIndexFlockDocId,
@@ -13,10 +16,15 @@ import {
   getScheduleRegistryFlockDocId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
+  LORO_STREAMS_BUCKET_ID,
   type MachineId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { RoostNativeClient } from '@loro-dev/roost-node';
+import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { RepoRoostNativeClient } from '../src/session/roost-native-repo-adapter';
+import { defaultRoostDatabasePath } from '../src/session/roost-node-session';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { getTodayDocId, openTodayOutline, type TodayDate } from '@lody/shared';
 import {
@@ -27,6 +35,7 @@ import {
 import {
   attachNativeCloudWorkspace,
   NATIVE_CLOUD_REMOTE_ID,
+  nativeCloudPendingUpload,
 } from '@lody/shared/node/native-cloud-workspace';
 import { createNativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
 import { LoroRepo, type JsonObject } from 'loro-repo';
@@ -37,6 +46,7 @@ import {
   importLegacyRoom,
   isLegacyRoomPublished,
   nativeRepoDataDir,
+  type NativeRoostRepoClient,
 } from '@lody/shared/node/native-repo';
 import {
   applyNativeEngineSwitch,
@@ -67,6 +77,7 @@ import {
   loadOrCreateLocalIdentity,
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
+import { createCloudStreamsTokenPort } from '../src/lib/cloud-cli-port';
 import {
   LegacyConfirmationUnavailableError,
   NativeMigrationDeferredError,
@@ -116,7 +127,11 @@ describe('native Workspace Meta in the CLI daemon', () => {
   let presence: ReturnType<typeof bindTestPresenceApplication>;
   /** Stops a host and returns once its process has exited, so nothing writes into a removed directory. */
   const stopHost = async (pid: number) => {
-    process.kill(pid, 'SIGTERM');
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      return;
+    }
     const alive = () => {
       try {
         process.kill(pid, 0);
@@ -1288,6 +1303,486 @@ describe('native Workspace Meta in the CLI daemon', () => {
       }
     } finally {
       await server.close();
+    }
+  }, 60_000);
+
+  it('migrates legacy Roost streams on openNativeWorkspaceMeta, writes them back on writeBackNativeWorkspaceMeta, and fails closed on transient nativeSupportsRoost IPC errors before writing/clearing markers', async () => {
+    const { workspace } = await setupWorkspace();
+    const ws = workspace.id as WorkspaceId;
+    const sessionId = 'session-roost-meta-roundtrip' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(ws, sessionId);
+    const roostDbPath = defaultRoostDatabasePath();
+    const seed = new Uint8Array(32).fill(0x55);
+    await loadRoostOwnerSeedLegacy(roostDbPath, seed);
+
+    // 1. Seed a legacy Roost stream before enabling native mode.
+    const legacyRoost = new RoostNativeClient({
+      dbPath: roostDbPath,
+      seed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacyRoost.ready;
+    let legacyTurnId!: Uint8Array;
+    try {
+      const created = await legacyRoost
+        .stream(streamId)
+        .create([], JSON.stringify({ phase: 'legacy-before-native' }));
+      legacyTurnId = created.updates[0]!.turnId;
+      await legacyRoost.stream(streamId).seal(legacyTurnId, 1n);
+    } finally {
+      await legacyRoost.close();
+    }
+
+    // Pre-open the process-wide native repo connection with a controllable real test host fixture.
+    const dataDir = nativeRepoDataDir('local');
+    let hostBlocked = false;
+    const sharedConn = await connectNativeRepo({
+      dataDir,
+      launcher: () =>
+        hostBlocked
+          ? { command: process.execPath, args: ['-e', 'process.exit(1)'] }
+          : { command: process.execPath, args: [hostScript] },
+    });
+
+    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    const store = await createCliSqliteRepoStore(ws);
+    const opened = await openNativeWorkspaceMeta(ws, store.storageAdapter, store.dbPath, logger());
+    expect(opened.roost).toBeDefined();
+    expect(await fs.readFile(markerPath(ws), 'utf8')).toBe(ws);
+
+    // Verify legacy Roost turn migrated into the native engine and write a second turn natively.
+    const nativeAdapter = new RepoRoostNativeClient(opened.roost!.client, ws, seed);
+    let nativeTurnId!: Uint8Array;
+    try {
+      expect((await nativeAdapter.stream(streamId).readTurnHeader(legacyTurnId)).kind).toBe(
+        'found'
+      );
+      const createdNative = await nativeAdapter
+        .stream(streamId)
+        .create([], JSON.stringify({ phase: 'written-in-native' }));
+      nativeTurnId = createdNative.updates[0]!.turnId;
+      await nativeAdapter.stream(streamId).seal(nativeTurnId, 1n);
+    } finally {
+      await nativeAdapter.closeAsync();
+      await opened.meta.close();
+    }
+
+    // 2. Transient IPC failure during writeBackNativeWorkspaceMeta (real host killed while blocked):
+    //    writeBackNativeWorkspaceMeta MUST reject BEFORE clearing migration markers or deleting
+    //    native-meta-published!
+    const pid = (
+      JSON.parse(await fs.readFile(path.join(dataDir, 'engine.json'), 'utf8')) as { pid: number }
+    ).pid;
+    hostBlocked = true;
+    process.kill(pid, 'SIGKILL');
+    await vi.waitFor(() => expect(sharedConn.client.connectionState).not.toBe('connected'), {
+      timeout: 15_000,
+    });
+
+    process.env.LODY_NATIVE_WORKSPACE_META = '0';
+    const failedBackStore = await createCliSqliteRepoStore(ws);
+    const failedBackRepo = await LoroRepo.create<JsonObject>({
+      storageAdapter: failedBackStore.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+    try {
+      await expect(
+        writeBackNativeWorkspaceMeta(
+          ws,
+          failedBackRepo,
+          failedBackStore.storageAdapter,
+          failedBackStore.dbPath,
+          logger(),
+          false
+        )
+      ).rejects.toThrow();
+    } finally {
+      await failedBackRepo.destroy();
+    }
+    expect(await fs.readFile(markerPath(ws), 'utf8')).toBe(ws);
+
+    // 3. Unblock real host, verify migration markers were NOT cleared by the failed write-back,
+    //    then re-run writeBackNativeWorkspaceMeta -> writes nativeTurnId back to legacy SQLite
+    //    and clears native-meta-published cleanly!
+    hostBlocked = false;
+    const recoveredConn = await connectNativeRepo({
+      dataDir,
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+    await vi.waitFor(() => expect(recoveredConn.client.connectionState).toBe('connected'), {
+      timeout: 30_000,
+    });
+    expect(
+      await isLegacyRoomPublished(
+        recoveredConn.client,
+        ws,
+        { kind: 'roost_stream', id: streamId },
+        'cli-sqlite'
+      )
+    ).toBe(true);
+
+    const backStore = await createCliSqliteRepoStore(ws);
+    const backRepo = await LoroRepo.create<JsonObject>({
+      storageAdapter: backStore.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+    try {
+      await writeBackNativeWorkspaceMeta(
+        ws,
+        backRepo,
+        backStore.storageAdapter,
+        backStore.dbPath,
+        logger(),
+        false
+      );
+    } finally {
+      await backRepo.destroy();
+    }
+    await expect(fs.stat(markerPath(ws))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const verifyLegacy = new RoostNativeClient({
+      dbPath: roostDbPath,
+      seed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await verifyLegacy.ready;
+    try {
+      expect((await verifyLegacy.stream(streamId).readTurnHeader(legacyTurnId)).kind).toBe('found');
+      expect((await verifyLegacy.stream(streamId).readTurnHeader(nativeTurnId)).kind).toBe('found');
+    } finally {
+      await verifyLegacy.close();
+    }
+  }, 60_000);
+
+  it('preserves enqueueOutbox on plaintext cloud --offline migration so offline legacy Roost turns upload once online', async () => {
+    const { workspace } = await setupWorkspace();
+    const ws = workspace.id as WorkspaceId;
+    const sessionId = 'session-roost-offline-cloud-mig' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(ws, sessionId);
+    const roostDbPath = defaultRoostDatabasePath();
+    const seedA = new Uint8Array(32).fill(0x58);
+    const seedB = new Uint8Array(32).fill(0x59);
+    await loadRoostOwnerSeedLegacy(roostDbPath, seedA);
+
+    // 1. Seed a legacy Roost turn while offline before enabling native mode.
+    const legacyRoost = new RoostNativeClient({
+      dbPath: roostDbPath,
+      seed: seedA,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacyRoost.ready;
+    let offlineTurnId!: Uint8Array;
+    try {
+      const created = await legacyRoost
+        .stream(streamId)
+        .create([], JSON.stringify({ phase: 'legacy-offline-cloud-turn' }));
+      offlineTurnId = created.updates[0]!.turnId;
+      await legacyRoost.stream(streamId).seal(offlineTurnId, 1n);
+    } finally {
+      await legacyRoost.close();
+    }
+
+    // 2. Start plaintext cloud workspace in `--offline` mode via `openNativeWorkspaceMeta`
+    //    with `remote.kind === 'cloud'` and NO `attachNativeEngine` (0 network calls!).
+    const dataDir = nativeRepoDataDir('local');
+    await connectNativeRepo({
+      dataDir,
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    const store = await createCliSqliteRepoStore(ws);
+    const opened = await openNativeWorkspaceMeta(ws, store.storageAdapter, store.dbPath, logger(), {
+      kind: 'cloud',
+      confirmed: cliLegacyConfirmedVersions(store, () => LORO_STREAMS_BUCKET_ID),
+    });
+    expect(opened.roost).toBeDefined();
+
+    // 3. Later come online against a real sqlite-riverrun server: the offline-migrated legacy turn
+    //    MUST already be queued in `lrepo_roost_imported` and upload automatically to Peer B!
+    const riverrunDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-offline-cloud-mig-rr-'));
+    const server = await startDevServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(riverrunDir, 'riverrun.sqlite'),
+      protocol: 'http1',
+    });
+    const peerDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-offline-cloud-mig-peer-'));
+    const peerConn = await connectNativeRepo({
+      dataDir: peerDir,
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+    try {
+      const putRes = await fetch(`${server.baseUrl}/ds/${LORO_STREAMS_BUCKET_ID}`, {
+        method: 'PUT',
+      });
+      expect(putRes.ok || putRes.status === 409).toBe(true);
+      const tokenSource = async () => ({
+        token: 'tok-offline-recover',
+        expiresIn: 300,
+        gatewayBaseUrl: server.baseUrl,
+        bucketId: LORO_STREAMS_BUCKET_ID,
+      });
+      const cloudA = await attachNativeCloudWorkspace({
+        client: opened.roost!.client,
+        workspaceId: ws,
+        streamsToken: tokenSource,
+        webSocket: false,
+      });
+      const cloudB = await attachNativeCloudWorkspace({
+        client: peerConn.client,
+        workspaceId: ws,
+        streamsToken: tokenSource,
+        webSocket: false,
+      });
+      const adapterA = new RepoRoostNativeClient(opened.roost!.client, ws, seedA, {
+        expectsCloudSync: true,
+      });
+      const adapterB = new RepoRoostNativeClient(
+        peerConn.client as NativeRoostRepoClient,
+        ws,
+        seedB,
+        { expectsCloudSync: true }
+      );
+      try {
+        expect(await adapterA.syncStream(streamId, { timeoutMs: 15_000 })).toBe(true);
+        expect(await adapterB.syncStream(streamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(
+          true
+        );
+        const readTurn = await adapterB.stream(streamId).readTurn(offlineTurnId);
+        expect(readTurn.kind).toBe('found');
+        if (readTurn.kind === 'found') {
+          expect(readTurn.turn.contentJson).toContain('legacy-offline-cloud-turn');
+        }
+      } finally {
+        await adapterA.closeAsync();
+        await adapterB.closeAsync();
+        cloudA.close();
+        cloudB.close();
+      }
+    } finally {
+      const peerPid = await fs
+        .readFile(path.join(peerDir, 'engine.json'), 'utf8')
+        .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
+        .catch(() => undefined);
+      await peerConn.close().catch(() => undefined);
+      if (peerPid) await stopHost(peerPid);
+      await server.close();
+      await opened.meta.close();
+      await fs.rm(riverrunDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await fs.rm(peerDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 60_000);
+
+  it('migrates offline plaintext cloud Roost via LoroDocumentManager.create (streamsTokens=undefined) and lazily attaches native cloud on deferred attachRemoteStreamsTransport', async () => {
+    const prevPlatform = process.env.LODY_PLATFORM;
+    const prevWs = process.env.LODY_LORO_STREAMS_WS_ENABLED;
+    const prevHttp = process.env.LODY_HTTP_TRANSPORT;
+    process.env.LODY_PLATFORM = 'cloud';
+    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    process.env.LODY_LORO_STREAMS_WS_ENABLED = '0';
+    process.env.LODY_HTTP_TRANSPORT = 'default';
+
+    const ws = 'ws-cloud-offline-then-deferred' as WorkspaceId;
+    const sessionId = 'session-cloud-offline-deferred' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(ws, sessionId);
+    const roostDbPath = defaultRoostDatabasePath();
+    const seedA = new Uint8Array(32).fill(0x5a);
+    const seedB = new Uint8Array(32).fill(0x5b);
+    await loadRoostOwnerSeedLegacy(roostDbPath, seedA);
+
+    const legacyRoost = new RoostNativeClient({
+      dbPath: roostDbPath,
+      seed: seedA,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacyRoost.ready;
+    let offlineTurnId!: Uint8Array;
+    try {
+      const created = await legacyRoost
+        .stream(streamId)
+        .create([], JSON.stringify({ phase: 'cli-offline-command-runtime-turn' }));
+      offlineTurnId = created.updates[0]!.turnId;
+      await legacyRoost.stream(streamId).seal(offlineTurnId, 1n);
+    } finally {
+      await legacyRoost.close();
+    }
+
+    const cloudDataDir = nativeRepoDataDir('cloud');
+    const sharedCloudConn = await connectNativeRepo({
+      dataDir: cloudDataDir,
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+
+    const riverrunDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-cloud-deferred-rr-'));
+    const server = await startDevServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(riverrunDir, 'riverrun.sqlite'),
+      protocol: 'http1',
+    });
+    const tokenServer = createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/api/loro-streams/token') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            token: 'tok-deferred-cloud',
+            expiresIn: 600,
+            gatewayBaseUrl: server.baseUrl,
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => tokenServer.listen(0, '127.0.0.1', resolve));
+    const tokenBaseUrl = `http://127.0.0.1:${(tokenServer.address() as AddressInfo).port}`;
+
+    const peerDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-cloud-deferred-peer-'));
+    const peerConn = await connectNativeRepo({
+      dataDir: peerDir,
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+
+    try {
+      const putRes = await fetch(`${server.baseUrl}/ds/${LORO_STREAMS_BUCKET_ID}`, {
+        method: 'PUT',
+      });
+      expect(putRes.ok || putRes.status === 409).toBe(true);
+
+      // 1. Exact `command-runtime.ts --offline` call shape: LODY_PLATFORM=cloud, offline=true,
+      //    streamsTokens=undefined! Must migrate with `isCloudSynced: true`, `enqueueOutbox: true`,
+      //    and set REMOTE_UNCONFIGURED_KEY with ZERO network calls.
+      const offlineMgr = await LoroDocumentManager.create(ws, 'user-cloud-offline', logger(), {
+        offline: true,
+        attachRemoteOnCreate: false,
+        streamsTokens: undefined,
+      });
+      try {
+        expect(offlineMgr.hasNativeRoostHistory()).toBe(true);
+        const pendingWhileOffline = await nativeCloudPendingUpload(
+          cloudDataDir,
+          ws,
+          async () => sharedCloudConn
+        );
+        expect(pendingWhileOffline).toBeGreaterThan(0);
+      } finally {
+        await offlineMgr.cleanUp({ fast: true, preserveSessionStatus: true });
+      }
+
+      // 2. Now open online with `attachRemoteOnCreate: false` + deferred
+      //    `attachRemoteStreamsTransport()`: native cloud workspace MUST attach lazily,
+      //    clear REMOTE_UNCONFIGURED_KEY, and upload the offline-migrated legacy turn!
+      const streamsTokens = createCloudStreamsTokenPort({
+        token: 'cli-auth-tok',
+        authBaseUrl: tokenBaseUrl,
+        authSiteUrl: tokenBaseUrl,
+        logger: logger(),
+      });
+      const deferredMgr = await LoroDocumentManager.create(ws, 'user-cloud-offline', logger(), {
+        offline: false,
+        attachRemoteOnCreate: false,
+        streamsTokens,
+      });
+      try {
+        await deferredMgr.attachRemoteStreamsTransport();
+        const adapterA = new RepoRoostNativeClient(
+          sharedCloudConn.client as NativeRoostRepoClient,
+          ws,
+          seedA,
+          { expectsCloudSync: true }
+        );
+        const cloudB = await attachNativeCloudWorkspace({
+          client: peerConn.client,
+          workspaceId: ws,
+          streamsToken: async () => ({
+            token: 'tok-peer-b',
+            expiresIn: 300,
+            gatewayBaseUrl: server.baseUrl,
+            bucketId: LORO_STREAMS_BUCKET_ID,
+          }),
+          webSocket: false,
+        });
+        const adapterB = new RepoRoostNativeClient(
+          peerConn.client as NativeRoostRepoClient,
+          ws,
+          seedB,
+          { expectsCloudSync: true }
+        );
+        try {
+          expect(await adapterA.syncStream(streamId, { timeoutMs: 15_000 })).toBe(true);
+          expect(await adapterB.syncStream(streamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(
+            true
+          );
+          const readTurn = await adapterB.stream(streamId).readTurn(offlineTurnId);
+          expect(readTurn.kind).toBe('found');
+          if (readTurn.kind === 'found') {
+            expect(readTurn.turn.contentJson).toContain('cli-offline-command-runtime-turn');
+          }
+          expect(
+            await nativeCloudPendingUpload(cloudDataDir, ws, async () => sharedCloudConn)
+          ).toBe(0);
+        } finally {
+          await adapterA.closeAsync();
+          await adapterB.closeAsync();
+          cloudB.close();
+        }
+      } finally {
+        await deferredMgr.cleanUp({ fast: true, preserveSessionStatus: true });
+      }
+    } finally {
+      const stopPid = async (pid: number | undefined) => {
+        if (!pid) return;
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          return;
+        }
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(pid, 0);
+          } catch {
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      };
+      const cloudPid = await fs
+        .readFile(path.join(cloudDataDir, 'engine.json'), 'utf8')
+        .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
+        .catch(() => undefined);
+      await sharedCloudConn.close().catch(() => undefined);
+      await stopPid(cloudPid);
+      const peerPid = await fs
+        .readFile(path.join(peerDir, 'engine.json'), 'utf8')
+        .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
+        .catch(() => undefined);
+      await peerConn.close().catch(() => undefined);
+      await stopPid(peerPid);
+      await new Promise<void>((resolve) => {
+        tokenServer.close(() => resolve());
+        tokenServer.closeAllConnections();
+      });
+      await server.close();
+      await fs.rm(riverrunDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await fs.rm(peerDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      if (prevPlatform === undefined) delete process.env.LODY_PLATFORM;
+      else process.env.LODY_PLATFORM = prevPlatform;
+      if (prevWs === undefined) delete process.env.LODY_LORO_STREAMS_WS_ENABLED;
+      else process.env.LODY_LORO_STREAMS_WS_ENABLED = prevWs;
+      if (prevHttp === undefined) delete process.env.LODY_HTTP_TRANSPORT;
+      else process.env.LODY_HTTP_TRANSPORT = prevHttp;
     }
   }, 60_000);
 });

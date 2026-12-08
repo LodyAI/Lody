@@ -44,11 +44,12 @@ export const isLegacyConfirmationUnavailable = (error: unknown) =>
 
 /**
  * A replica that cannot be imported on this start: its writer's keys are not
- * installed yet, and the engine refuses a local write until they are.
+ * installed yet or the writer is not bound for sealing (`read-only` / `retired`),
+ * and the engine refuses an unbound local write.
  */
 export class NativeMigrationDeferredError extends Error {
   override readonly name = 'NativeMigrationDeferredError';
-  constructor(readonly reason: 'keys_not_installed') {
+  constructor(readonly reason: 'keys_not_installed' | 'writer_not_bound') {
     super(`native_migration_deferred: ${reason}`);
   }
 }
