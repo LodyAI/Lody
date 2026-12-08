@@ -108,9 +108,7 @@ describe('GitHub pull request merge', () => {
     vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
       if (url === `${base}-async` && options?.method === 'PUT') {
         expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
-        // GitHub rejects a request that carries two API version headers (it joins
-        // them as "2022-11-28,2026-03-10") with a 400, so the enqueue request must
-        // send exactly the newer version once.
+        // A second, differently cased version header is joined by GitHub and rejected.
         const headers = new Headers(options.headers as HeadersInit);
         expect(headers.get('x-github-api-version')).toBe('2026-03-10');
         expect(headers.get('authorization')).toBe('Bearer fake-token');
