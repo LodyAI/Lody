@@ -7069,7 +7069,10 @@ const UserMessageRowView = ({
               {coordinator && !isEditing && userReaction ? (
                 <div
                   data-coordinator-user-reaction-row=""
-                  {...stylex.props(coordinatorBubbleStyles.userReactionRow)}
+                  {...stylex.props(
+                    coordinatorBubbleStyles.userReactionRow,
+                    !hasWideContent && coordinatorBubbleStyles.userReactionRowOverlapStart
+                  )}
                 >
                   <span
                     role="status"
@@ -10109,11 +10112,16 @@ const coordinatorBubbleStyles = stylex.create({
     marginInlineStart: 'auto',
   },
   userReactionRow: {
+    position: 'relative',
+    zIndex: 1,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'flex-start',
-    paddingTop: 4,
-    paddingInlineStart: 2,
+    marginTop: -9,
+    pointerEvents: 'none',
+  },
+  userReactionRowOverlapStart: {
+    marginInlineStart: -10,
   },
   userReactionPill: {
     display: 'inline-flex',
@@ -10127,7 +10135,8 @@ const coordinatorBubbleStyles = stylex.create({
     borderColor: colors.separator,
     borderRadius: radius.full,
     backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
+    boxShadow: `0 0 0 2px ${colors.background}, ${shadow.card}`,
+    pointerEvents: 'auto',
     userSelect: 'none',
   },
   userReactionPillWithAvatar: {
