@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
-import { AlertCircle, Check, Copy, Info } from 'lucide-react';
+import { AlertCircle, Info } from 'lucide-react';
 import { SorbetProviderIcon, sorbetProviderTint } from '../settings/sorbet-provider-icon';
 import {
   Button as AtomButton,
@@ -367,65 +367,6 @@ export function DeviceGlyph({ kind, size = 20 }: { kind: DeviceKind; size?: numb
         />
       )}
     </svg>
-  );
-}
-
-export function useCopy(timeout = 1600) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), timeout);
-    return () => window.clearTimeout(timer);
-  }, [copied, timeout]);
-  return {
-    copied,
-    copy: (text: string) => {
-      navigator.clipboard?.writeText(text).catch(() => {});
-      setCopied(true);
-    },
-  };
-}
-
-export function CopyIcon({ copied }: { copied: boolean }) {
-  return (
-    <AnimatePresence mode="popLayout" initial={false}>
-      <motion.span
-        key={copied ? 'y' : 'n'}
-        {...stylex.props(parts.copyIcon)}
-        initial={{ opacity: 0, scale: 0.72 }}
-        animate={{ opacity: 1, scale: 1 }}
-        exit={{ opacity: 0, scale: 0.72 }}
-        transition={{ duration: 0.14 }}
-      >
-        {copied ? <Check size={13} strokeWidth={2.4} /> : <Copy size={13} />}
-      </motion.span>
-    </AnimatePresence>
-  );
-}
-
-/** Copies what it is given, and shows that it did for a moment. */
-export function CopyButton({
-  text,
-  label,
-  onCopied,
-}: {
-  text: string;
-  label: string;
-  onCopied?: () => void;
-}) {
-  const { copied, copy } = useCopy();
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      {...stylex.props(parts.iconBtn)}
-      onClick={() => {
-        copy(text);
-        onCopied?.();
-      }}
-    >
-      <CopyIcon copied={copied} />
-    </button>
   );
 }
 

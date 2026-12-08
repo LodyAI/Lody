@@ -1,0 +1,16 @@
+fix(harness): drop the pair-device surface; machines join from their own side
+
+The harness pair sheet was never a real pairing flow: the local card only
+selected the machine the daemon already registered, the remote card was a
+third implementation of the encrypted pairing flow that only worked in
+E2EE cloud workspaces, and the cloud card had no backend. Ordinary cloud
+workspaces could not add a machine here at all, even though the CLI
+installer and encrypted pairing entries already cover device joining.
+
+Remove the sheet, the P shortcut and every pair action. The device
+switcher keeps Manage devices, the devices page lists and manages what
+joined, and the empty state now says why there is nothing to configure
+instead of offering a pairing it cannot perform. The MITM coverage stays
+with the real encrypted pairing component test in the same file.
+
+Model: claude-opus-4-5
