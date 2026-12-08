@@ -221,6 +221,13 @@ const VisibleMachineSchema = z
 
 const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
 
+const CloudMachineProvisionStageSchema = z.enum([
+  'creating_volume',
+  'creating_machine',
+  'booting_daemon',
+  'waiting_for_online',
+]);
+
 const CloudMachineWorkspaceAccessSchema = z.object({
   workspaceId: z.string(),
   supported: z.boolean(),
@@ -228,6 +235,8 @@ const CloudMachineWorkspaceAccessSchema = z.object({
   status: z.enum(['none', 'invited', 'active', 'revoked']),
   maxMachines: z.number(),
   activeMachineCount: z.number(),
+  readyMachineCount: z.number().optional(),
+  provisioningMachineCount: z.number().optional(),
   defaultShape: CloudMachineShapeSchema,
   allowedShapes: z.array(CloudMachineShapeSchema),
   region: z.string().optional().default(''),
@@ -250,6 +259,8 @@ const CloudMachineSummarySchema = z.object({
     'removed',
   ]),
   powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+  provisionStage: CloudMachineProvisionStageSchema.optional().nullable().default(null),
+  provisionStartedAt: z.number().optional().nullable().default(null),
   region: z.string().optional().default(''),
   lastWokenAt: z.number().nullable(),
   lastError: z.string().nullable(),
@@ -778,6 +789,10 @@ export const cloudOperations = {
     provision: action<ConvexApi['cloudMachines']['provision']>(
       'cloudMachines:provision',
       objectDecoder('convex.cloudMachines.provision', CloudMachineMutationReplySchema)
+    ),
+    startProvision: action<ConvexApi['cloudMachines']['startProvision']>(
+      'cloudMachines:startProvision',
+      objectDecoder('convex.cloudMachines.startProvision', CloudMachineMutationReplySchema)
     ),
     ensureAwake: action<ConvexApi['cloudMachines']['ensureAwake']>(
       'cloudMachines:ensureAwake',

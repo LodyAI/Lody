@@ -13,14 +13,13 @@ import {
   removeWakingCloudMachineIdAtom,
   workspaceCloudMachinesByIdAtom,
 } from '@/atoms/cloud-machines';
-import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { isCloudMachineWakeable } from '@/lib/cloud-machines';
 
 export const CLOUD_MACHINE_WAKE_COOLDOWN_MS = 5_000;
 export const CLOUD_MACHINE_WAKE_TIMEOUT_MS = 90_000;
 
-export type CloudMachineWakeReason = 'intent' | 'send' | 'manual';
+export type CloudMachineWakeReason = 'send' | 'manual';
 
 type WakeMachineState =
   | { kind: 'deferred_send' }
@@ -45,7 +44,6 @@ export type CloudMachineWakeCoordinator = {
     isReadyCloudMachine: boolean;
     lifecycleState?: CloudMachineLifecycleState | string | null;
     powerState?: CloudMachinePowerState;
-    isRealOnline: boolean;
     reason?: CloudMachineWakeReason;
     force?: boolean;
     requestEnsureAwake: () => Promise<unknown>;
@@ -175,8 +173,7 @@ export function createCloudMachineWakeCoordinator(options?: {
       isReadyCloudMachine,
       lifecycleState,
       powerState,
-      isRealOnline,
-      reason = 'intent',
+      reason = 'send',
       force = false,
       requestEnsureAwake,
       onMarkWaking,
@@ -188,14 +185,10 @@ export function createCloudMachineWakeCoordinator(options?: {
       const current = states.get(key);
       const isForced = force || reason === 'manual';
       const isExplicitSend = reason === 'send';
-      const explicitlySleeping = powerState === 'asleep' || powerState === 'stopping';
-      const skipAlreadyOnline = !isForced && !isExplicitSend && isRealOnline && !explicitlySleeping;
 
-      if (!isReadyCloudMachine || skipAlreadyOnline) {
+      if (!isReadyCloudMachine) {
         const shouldKeepDeferred =
-          current?.kind === 'deferred_send' &&
-          lifecycleState === 'updating_spec' &&
-          !skipAlreadyOnline;
+          current?.kind === 'deferred_send' && lifecycleState === 'updating_spec';
         clearStateTimers(current);
         if (isExplicitSend && lifecycleState === 'updating_spec') {
           states.set(key, { kind: 'deferred_send' });
@@ -296,13 +289,12 @@ export type EnsureCloudMachineAwakeOptions = {
   force?: boolean;
 };
 
-/** Debounced, non-blocking wake trigger for ready cloud machines. */
+/** Debounced, non-blocking wake trigger for ready cloud machines on explicit user actions. */
 export function useEnsureCloudMachineAwake() {
   const store = useStore();
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   const ensureAwakeAction = useCloudAction(cloudOperations.cloudMachines.ensureAwake);
   const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
-  const realOnlineMachineIds = useRealOnlineMachineIds();
 
   const cloudAccountAvailableRef = useRef(cloudAccountAvailable);
   cloudAccountAvailableRef.current = cloudAccountAvailable;
@@ -310,8 +302,6 @@ export function useEnsureCloudMachineAwake() {
   ensureAwakeActionRef.current = ensureAwakeAction;
   const cloudMachinesByIdRef = useRef(cloudMachinesById);
   cloudMachinesByIdRef.current = cloudMachinesById;
-  const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
-  realOnlineMachineIdsRef.current = realOnlineMachineIds;
 
   return useCallback(
     async (
@@ -325,7 +315,6 @@ export function useEnsureCloudMachineAwake() {
       const typedMachineId = machineId as MachineId;
       const cloudMachine = cloudMachinesByIdRef.current.get(typedMachineId);
       const isWakeable = isCloudMachineWakeable(cloudMachine);
-      const isRealOnline = realOnlineMachineIdsRef.current.has(typedMachineId);
 
       await sharedWakeCoordinator.ensureAwake({
         workspaceId,
@@ -333,7 +322,6 @@ export function useEnsureCloudMachineAwake() {
         isReadyCloudMachine: isWakeable,
         lifecycleState: cloudMachine?.lifecycleState,
         powerState: cloudMachine?.powerState,
-        isRealOnline,
         reason: options?.reason,
         force: options?.force,
         requestEnsureAwake: () =>
@@ -373,39 +361,4 @@ export function useFlushPendingCloudMachineSendWakes(): void {
       void ensureAwake(readyMachineId, { reason: 'send' });
     }
   }, [cloudAccountAvailable, cloudMachinesById, ensureAwake, workspaceId]);
-}
-
-/** Wakes a cloud machine only on user intent changes or initial catalog load, never on heartbeat expiry. */
-export function useAutoWakeCloudMachineOnIntent({
-  intentKey,
-  machineId,
-  enabled = true,
-}: {
-  intentKey: string | null | undefined;
-  machineId: MachineId | string | null | undefined;
-  enabled?: boolean;
-}): void {
-  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
-  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
-  const typedMachineId = machineId ? (machineId as MachineId) : null;
-  const cloudMachine = typedMachineId ? cloudMachinesById.get(typedMachineId) : undefined;
-  const isWakeable = isCloudMachineWakeable(cloudMachine);
-  const lastWokenIntentKeyRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    const resolvedKey = enabled && typedMachineId && intentKey ? intentKey : null;
-    if (!resolvedKey) {
-      lastWokenIntentKeyRef.current = null;
-      return;
-    }
-    if (lastWokenIntentKeyRef.current === resolvedKey) {
-      return;
-    }
-    if (!isWakeable) {
-      lastWokenIntentKeyRef.current = null;
-      return;
-    }
-    lastWokenIntentKeyRef.current = resolvedKey;
-    void ensureCloudMachineAwake(typedMachineId, { reason: 'intent' });
-  }, [enabled, ensureCloudMachineAwake, intentKey, isWakeable, typedMachineId]);
 }

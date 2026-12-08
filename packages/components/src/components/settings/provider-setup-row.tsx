@@ -22,6 +22,7 @@ import { writeTextToClipboard } from '@/lib/clipboard';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { MachineSettingsLink } from './machine-settings-link';
 import { AcpAuthenticationPanel } from './acp-authentication-panel';
 import { labelForAgent } from './provider-row';
 import { ProviderProgressButton } from './provider-progress-button';
@@ -136,6 +137,9 @@ export function ProviderSetupRow({
   const runtimeProgress = useMachineAcpBinaryProgress(runtime, setup.machineId, config.agentType);
   const machineOnline = useMachineOnlineStatus(setup.machineId) === 'online';
   const supportsSetupProtocol = machineSupportsProviderSetupProtocol(machine);
+  const machineSettingsActionVisible =
+    setup.status === 'queued' &&
+    (!machineOnline || (machine !== undefined && !supportsSetupProtocol));
   const active =
     setup.status === 'queued' ||
     setup.status === 'preparing-runtime' ||
@@ -327,6 +331,11 @@ export function ProviderSetupRow({
             {statusText}
           </p>
         )}
+        {machineSettingsActionVisible ? (
+          <div>
+            <MachineSettingsLink machineId={setup.machineId} size="small" />
+          </div>
+        ) : null}
         {showBubInstallCommand ? (
           <BubInstallGuide />
         ) : setup.status === 'failed' && installDocsUrl ? (

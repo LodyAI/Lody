@@ -2107,6 +2107,7 @@ export class AgentClient {
     const v1InitRequest: acp.InitializeRequest = {
       protocolVersion: acp.PROTOCOL_VERSION,
       ...(grokClientIdentifier ? { _meta: { clientIdentifier: grokClientIdentifier } } : {}),
+      clientInfo: { name: 'lody', title: 'Lody', version: '1' },
       clientCapabilities: {
         terminal: this.terminalEnabled,
         plan: {},

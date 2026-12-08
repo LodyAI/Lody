@@ -479,6 +479,80 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
     expect(underlyingCancelled || underlyingAborted).toBe(true);
   });
 
+  it('carries clientInfo on the V2 probe and V1 re-initialize so a V1 agent advertises acknowledged steering', async () => {
+    /**
+     * `bub_acp_server` only advertises `agentCapabilities._meta.lody.steering` when the
+     * initialize params carry `clientInfo.name === 'lody'`. Both V1 handshake paths must
+     * deliver it: the downgrade answer to the V2 probe (used without a V1 re-send) and the
+     * `-32022` re-initialize.
+     */
+    const makeSteeringV1Agent = (mode: 'downgrade' | 'reject') =>
+      v1
+        .agent({ name: 'steering-v1', version: '1.3.0' })
+        .onRequest(v1.methods.agent.initialize, async ({ params }) => {
+          if (mode === 'reject' && params.protocolVersion !== 1) {
+            throw new v1.RequestError(
+              -32022,
+              `Unsupported protocol version: ${params.protocolVersion}`
+            );
+          }
+          const isLodyClient = params.clientInfo?.name === 'lody';
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: 'steering-v1', version: '1.3.0' },
+            agentCapabilities: isLodyClient
+              ? {
+                  _meta: {
+                    lody: {
+                      steering: {
+                        version: 1,
+                        transport: 'request',
+                        upstreamTurn: 'same',
+                        configPolicy: 'active',
+                      },
+                    },
+                  },
+                }
+              : {},
+          };
+        })
+        .onRequest(v1.methods.agent.session.new, async () => ({ sessionId: 'steering-v1-sess' }))
+        .onRequest(v1.methods.agent.session.prompt, async () => ({ stopReason: 'end_turn' }))
+        .onNotification(v1.methods.agent.session.cancel, async () => {});
+
+    for (const mode of ['downgrade', 'reject'] as const) {
+      await withTestClient(
+        makeSteeringV1Agent(mode),
+        { sessionId: `lody-steering-${mode}` as SessionId },
+        async ({ client, clientStream, clientSentMessages }) => {
+          const res = await client.startSession(clientStream, '/workspace');
+          expect(client.getProtocolVersion()).toBe(1);
+          expect(res.sessionId).toBe('steering-v1-sess');
+
+          expect(client.supportsAcknowledgedSteer()).toBe(true);
+          expect(client.getAcknowledgedSteerCapability()).toMatchObject({
+            transport: 'request',
+            requestMethod: '_lody/session/steer',
+            upstreamTurn: 'same',
+            configPolicy: 'active',
+          });
+
+          const initMessages = clientSentMessages.filter(
+            (m) => 'method' in m && m.method === 'initialize'
+          ) as Array<{
+            params?: { protocolVersion?: number; clientInfo?: { name?: string } | null };
+          }>;
+          expect(initMessages.map((m) => m.params?.protocolVersion)).toEqual(
+            mode === 'downgrade' ? [2] : [2, 1]
+          );
+          expect(initMessages.map((m) => m.params?.clientInfo?.name)).toEqual(
+            mode === 'downgrade' ? ['lody'] : ['lody', 'lody']
+          );
+        }
+      );
+    }
+  });
+
   it('routes overlapping capabilities to V2 (P2 > P3), retains Lody-only goal, and falls back to P3 archive when V2 archive is omitted', async () => {
     const wireLog: string[] = [];
 

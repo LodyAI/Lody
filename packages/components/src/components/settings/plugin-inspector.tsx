@@ -43,8 +43,9 @@ import {
   type PluginManifest,
   type PluginStage,
 } from '@lody/shared/plugins/manifest-schema';
-import type { WorkspaceId } from '@lody/shared';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import {
   activatePluginTheme,
   deactivatePluginTheme,
@@ -62,6 +63,7 @@ import {
   useHasPluginInstallationSettings,
 } from '../../plugins/shell-surfaces';
 import { CompactRow, CompactSection } from './compact-layout';
+import { MachineSettingsLink } from './machine-settings-link';
 import { SettingsPageLead, useSettingsPane } from './settings-page-header';
 import { settingsEditorDialogStyles } from './surface';
 import { settingsType as type } from './type.stylex';
@@ -724,6 +726,9 @@ export function PluginInspector({
   clientConfig,
   hideHeader = false,
   initialForm,
+  machineId,
+  machineName,
+  machineVisible,
   perform,
 }: {
   inspection: PluginInspection;
@@ -732,6 +737,9 @@ export function PluginInspector({
   clientConfig?: boolean;
   hideHeader?: boolean;
   initialForm?: 'enable' | 'configure';
+  machineId?: MachineId;
+  machineName?: string;
+  machineVisible?: boolean;
   perform: (
     action: InspectorAction,
     changes?: Record<string, Value>,
@@ -747,6 +755,9 @@ export function PluginInspector({
       canControl={canControl}
       hideHeader={hideHeader}
       initialForm={initialForm}
+      machineId={machineId}
+      machineName={machineName}
+      machineVisible={machineVisible}
       perform={perform}
     />
   );
@@ -759,6 +770,9 @@ function Inspection({
   clientConfig,
   hideHeader = false,
   initialForm,
+  machineId,
+  machineName,
+  machineVisible,
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
@@ -1101,6 +1115,13 @@ function Inspection({
         ) : (
           <>
             <p {...stylex.props(styles.metaLine)}>{t('settings.plugins.localControl')}</p>
+            {machineVisible && machineId ? (
+              <MachineSettingsLink
+                machineId={machineId}
+                machineName={machineName ?? machineId}
+                size="small"
+              />
+            ) : null}
             <dl {...stylex.props(styles.factsList)}>
               {fields.flatMap(([key, field]) =>
                 field.type === 'secret' || field.scope === 'machine'
@@ -1263,7 +1284,13 @@ function Inspection({
   );
 }
 
-export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }) {
+export function WorkflowApproval({
+  entry,
+  machineName,
+}: {
+  entry: ClientCatalogInstallation;
+  machineName?: string;
+}) {
   const { t } = useTranslation();
   const owner = useWorkspaceClientPlugins();
   const { projects } = useVisibleLocalProjects({ workspaceId: entry.workspaceId as WorkspaceId });
@@ -1349,7 +1376,10 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
         </select>
       </label>
       <p>
-        {t('settings.plugins.workflowScope', { plugin: entry.pluginId, machine: entry.machineId })}
+        {t('settings.plugins.workflowScope', {
+          plugin: entry.pluginId,
+          machine: machineName ?? entry.machineId,
+        })}
       </p>
       <label>
         {t('settings.plugins.workflowProject')}{' '}
@@ -1409,7 +1439,9 @@ function ExtensionThemeRow({
           <span role="alert" {...stylex.props(styles.alertText)}>
             {t('settings.plugins.themeUnavailable')}
           </span>
-        ) : undefined
+        ) : (
+          t('settings.plugins.themeWindowHelp')
+        )
       }
     >
       <Switch
@@ -1773,6 +1805,10 @@ function MachinePluginInspectorSection({
         .map(({ project }) => ({ id: project.id, name: project.name })),
     [machineId, projects]
   );
+  const { machines } = useVisibleMachineMetas({
+    includeMachineFlock: false,
+    syncMachineFlock: false,
+  });
   return (
     <PluginInspector
       hideHeader
@@ -1780,6 +1816,9 @@ function MachinePluginInspectorSection({
       inspection={activeInspection}
       projects={machineProjects}
       canControl={canControlMachine}
+      machineId={machineId as MachineId}
+      machineName={machines.get(machineId as MachineId)?.name}
+      machineVisible={machines.has(machineId as MachineId)}
       perform={performMachine}
     />
   );
@@ -1805,6 +1844,10 @@ function PluginDetailBody({
   const manifest = entry.dev.manifest;
   const author = normalizePluginAuthor(manifest.author);
   const description = useLocalizedPluginDescription(manifest);
+  const { machines } = useVisibleMachineMetas({
+    includeMachineFlock: false,
+    syncMachineFlock: false,
+  });
   const isWorkspaceClient = entry.sourceKey === 'workspace';
   const isEnabled = isWorkspaceClient
     ? entry.enabled
@@ -1911,7 +1954,12 @@ function PluginDetailBody({
 
       {entry.enabled ? <PluginInstallationSettings entry={entry} page={page} /> : null}
 
-      {entry.workflowApproval ? <WorkflowApproval entry={entry} /> : null}
+      {entry.workflowApproval ? (
+        <WorkflowApproval
+          entry={entry}
+          machineName={machines.get(entry.machineId as MachineId)?.name}
+        />
+      ) : null}
 
       {activeInspection ? (
         <MachinePluginInspectorSection

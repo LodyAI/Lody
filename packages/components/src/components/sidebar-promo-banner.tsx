@@ -1,5 +1,5 @@
 import { Component, createElement, useCallback, useEffect, useState, type ReactNode } from 'react';
-import { atom, useAtom } from 'jotai';
+import { atom, useAtom, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -62,6 +62,9 @@ function writeStoredDismissedCampaignIds(ids: readonly string[]): void {
 }
 
 const dismissedPromoCampaignIdsAtom = atom<string[] | null>(null);
+
+/** True while a commercial promo banner is mounted on screen, so peer surfaces do not stack a second card. */
+export const sidebarPromoBannerVisibleAtom = atom(false);
 
 export function useDismissedPromoCampaigns() {
   const [atomValue, setAtomValue] = useAtom(dismissedPromoCampaignIdsAtom);
@@ -308,6 +311,11 @@ export function SidebarPromoBanner({
   onDismiss: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const setPromoVisible = useSetAtom(sidebarPromoBannerVisibleAtom);
+  useEffect(() => {
+    setPromoVisible(true);
+    return () => setPromoVisible(false);
+  }, [setPromoVisible]);
   const customTitle = resolvePromoCampaignName(offer.name, i18n.language);
   const badgeText =
     offer.kind === 'new_monthly'

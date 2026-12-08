@@ -18,7 +18,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { deriveMcpLocalState, liveMachineState } from '../src/components/settings/mcp-row-state';
-import { userAtom } from '../src/atoms';
+import { settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
 import { initI18n } from '../src/i18n';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -928,9 +928,9 @@ it('switches per-machine MCP defaults independently across Mac, Windows, and rea
     return found;
   };
   const pill = (label: string) => {
-    const found = [...container.querySelectorAll<HTMLButtonElement>('button[data-pill="true"]')].find(
-      (btn) => btn.textContent?.includes(label)
-    );
+    const found = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[data-pill="true"]'),
+    ].find((btn) => btn.textContent?.includes(label));
     if (!found) throw new Error(`Missing machine pill ${label}`);
     return found;
   };

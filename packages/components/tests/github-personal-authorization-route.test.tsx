@@ -40,6 +40,8 @@ vi.mock('../src/atoms', () => ({
   settingsDialogOpenAtom: 'open',
   settingsSelectedMachineIdAtom: 'machine',
   settingsSelectedProjectKeyAtom: 'project',
+  settingsMachineOwnerFilterAtom: 'owner',
+  settingsContextAtom: 'context',
 }));
 // The route fixture represents an admitted ordinary workspace; admission behavior
 // is exercised by workspace-legacy-queries.test.tsx, not the OAuth handoff assertions.

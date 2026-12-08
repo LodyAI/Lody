@@ -249,10 +249,7 @@ import {
 } from '@/atoms/doc-meta';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
-import {
-  useAutoWakeCloudMachineOnIntent,
-  useEnsureCloudMachineAwake,
-} from '@/hooks/use-ensure-cloud-machine-awake';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   CloudMachineScheduleAlarmError,
   useCloudMachineScheduleAlarms,
@@ -3310,11 +3307,6 @@ export const SessionChatInterface = memo(
       sessionCloudDisplay?.displayState === 'asleep' ||
       sessionCloudDisplay?.displayState === 'stopping';
 
-    useAutoWakeCloudMachineOnIntent({
-      intentKey: `${session.id}:${session.machineId}`,
-      machineId: session.machineId,
-      enabled: isVisible,
-    });
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
       ? t('sessions.externalHistorySyncing', {
@@ -3861,6 +3853,7 @@ export const SessionChatInterface = memo(
     // Session status strip above the composer: one priority-ordered slot for
     // "will my message run?" (self offline > machine removed > machine offline).
     const presenceAvailable = useWorkspaceFeature('presence');
+    const sessionMachineVisible = Boolean(sessionMachine);
     const statusStripState = useMemo(
       () =>
         resolveSessionStatusStripState({
@@ -3871,6 +3864,7 @@ export const SessionChatInterface = memo(
           cloudMachineWaking: isSessionCloudMachineWaking,
           cloudMachineSleeping: isSessionCloudMachineSleeping,
           machineName: sessionMachine?.name ?? null,
+          machineId: sessionMachineVisible ? session.machineId : undefined,
         }),
       [
         browserOnline,
@@ -3880,6 +3874,8 @@ export const SessionChatInterface = memo(
         isSessionCloudMachineSleeping,
         isSessionCloudMachineWaking,
         sessionMachine?.name,
+        sessionMachineVisible,
+        session.machineId,
       ]
     );
 
@@ -5790,6 +5786,7 @@ export const SessionChatInterface = memo(
           model_id: turnModelId ?? null,
           config_option_count: Object.keys(turnConfigOptionValues).length,
         });
+        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         const sharedTurnOptions = {
           modeIdOverride: turnModeId,
           modelIdOverride: turnModelId,
@@ -5884,10 +5881,12 @@ export const SessionChatInterface = memo(
       [
         runtime?.pendingSends,
         session.id,
+        session.machineId,
         captureSessionEvent,
         configOptionValues,
         activeAssistantTurnId,
         enqueueInputBlocks,
+        ensureCloudMachineAwake,
         isExternalHistoryRefreshing,
         isArchivedSession,
         isAgentBusy,
@@ -6039,13 +6038,11 @@ export const SessionChatInterface = memo(
             },
           });
         }
-        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
         buildTurnInputConfig,
         dispatchInputBlocks,
-        ensureCloudMachineAwake,
         queuedEdit,
         queuedEditResolved.configOptionValues,
         queuedEditResolved.selectedModeId,
@@ -6053,7 +6050,6 @@ export const SessionChatInterface = memo(
         saveQueuedMessageEdit,
         session.agentType,
         session.cliType,
-        session.machineId,
       ]
     );
 
@@ -7652,6 +7648,7 @@ export const SessionChatInterface = memo(
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
           });
+          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
           if (delivery.kind === 'guide') {
             await guideHistoryEntry(entry.id, delivery.expectedTurnId);
           } else {
@@ -7678,6 +7675,7 @@ export const SessionChatInterface = memo(
         addSessionHistory,
         anchorChatToMessage,
         currentUser?.id,
+        ensureCloudMachineAwake,
         guideHistoryEntry,
         isExternalHistoryRefreshing,
         isSessionActive,

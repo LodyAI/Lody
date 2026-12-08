@@ -1102,6 +1102,10 @@ export type CloudApi = {
       { workspaceId: string; displayName?: string; shape?: CloudMachineShape },
       { machine: CloudMachineSummary }
     >;
+    startProvision: Action<
+      { workspaceId: string; displayName?: string; shape?: CloudMachineShape },
+      { machine: CloudMachineSummary }
+    >;
     ensureAwake: Action<
       { workspaceId: string; lodyMachineId: string },
       {

@@ -24,6 +24,14 @@ export function getLocalProjectVisibilityKey(
   return `${machineId}:${localProjectId}`;
 }
 
+export function getGithubProjectKey(fullName: string): string {
+  return `github:${fullName}`;
+}
+
+export function parseGithubProjectKey(key: string): string | null {
+  return key.startsWith('github:') ? key.slice('github:'.length) : null;
+}
+
 export type SessionListEntry = SessionMeta & { id: SessionId };
 
 export type SessionMachineRecord = {

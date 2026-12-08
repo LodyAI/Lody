@@ -17,6 +17,7 @@ import { inspectMachineGitIdentityAsync, type MachineGitIdentity } from './git-i
 import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
   acquireSessionCredentialsLegacy,
+  createOwnerNativeSessionCredentials,
   nativeSessionCredentials,
   type SessionCredentials,
 } from './session-credentials';
@@ -480,6 +481,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly pendingTerminationPromises = new Map<SessionId, Promise<void>>();
   private readonly sessionSandboxFactory: SessionSandboxFactory;
   private readonly cloudPort: CloudPort;
+  private readonly cloudMachine: boolean;
   readonly mcpAuthentication: McpAuthenticationLegacy;
   capturePluginToolTurn?: (id: SessionId) =>
     | {
@@ -519,6 +521,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     options: {
       sessionSandboxFactory?: SessionSandboxFactory;
       cloudPort: CloudPort;
+      cloudMachine?: boolean;
       syncAgentSessionArchive?: typeof setLocalAcpSessionArchived;
       now?: () => number;
     }
@@ -532,6 +535,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       throw new Error('SessionManager requires an assembled CloudPort');
     }
     this.cloudPort = options.cloudPort;
+    this.cloudMachine = options.cloudMachine ?? false;
     this.syncAgentSessionArchive = options.syncAgentSessionArchive ?? setLocalAcpSessionArchived;
     this.now = options.now ?? Date.now;
     this.mcpAuthentication = new McpAuthenticationLegacy({
@@ -1525,11 +1529,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {
+    let parentProjectKind: ProjectRef['kind'] | undefined;
     if (config.parentSessionId && !config.projectRun) {
       const ownerDoc = await this.workspaceDocument.getOrCreateSessionDoc(
         config.parentSessionId ?? config.sessionId
       );
-      config.projectRun = (await ownerDoc.getMetaState())?.projectRun;
+      const ownerMeta = await ownerDoc.getMetaState();
+      config.projectRun = ownerMeta?.projectRun;
+      parentProjectKind = ownerMeta?.project?.kind;
       if (config.projectRun)
         await config.authorizeExecutionInputs?.({ projectRun: config.projectRun });
     }
@@ -1579,13 +1586,33 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         config.githubRepoUrl = buildGitHubCloneUrl(githubRepo);
       }
     }
-    const brokerEnv = await this.ensureGitCredentialBrokerEnv();
-    if (!brokerEnv) return nativeSessionCredentials;
+    const isGitHubSession = Boolean(
+      config.projectRun ||
+      config.project?.kind === 'github' ||
+      parentProjectKind === 'github' ||
+      githubRepo
+    );
+    if (!this.githubTokenManager && !this.cloudPort.githubTokens) return nativeSessionCredentials;
     if (!config.sessionId) throw new Error('SessionId is required for GitHub credentials');
     const credentialOwner = await this.resolveGitHubOwner(
       config.sessionId,
       config.resume ? undefined : config.requesterUserId
     );
+    const ownerUserId = this.cloudPort.identity.userId ?? undefined;
+    // Non-GitHub sessions (e.g. plain chat) on the machine owner's own non-cloud
+    // host use native local gh/git directly without installing the managed shim.
+    // Non-owners still enroll to isolate machine credentials, and Cloud Machines
+    // still enroll because they lack a local user gh login.
+    if (
+      !isGitHubSession &&
+      !this.cloudMachine &&
+      ownerUserId !== undefined &&
+      credentialOwner === ownerUserId
+    ) {
+      return createOwnerNativeSessionCredentials(credentialOwner);
+    }
+    const brokerEnv = await this.ensureGitCredentialBrokerEnv();
+    if (!brokerEnv) return nativeSessionCredentials;
     const broker = this.gitCredentialBroker;
     if (!broker) throw new Error('GitHub credential broker is required');
     const credentials = acquireSessionCredentialsLegacy(broker, {
@@ -1692,7 +1719,24 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   ): Promise<void | 'retired'> {
     await session.validateMcpRequester?.(requesterUserId);
     const credentials = session.getGitHubCredentials();
-    if (credentials.mode === 'native') return;
+    if (credentials.mode === 'native') {
+      if (!credentials.ownerUserId) return;
+      const owner = await this.resolveGitHubOwner(
+        session.sessionId,
+        credentials.ownerUserId === requesterUserId ? requesterUserId : undefined
+      );
+      if (credentials.ownerUserId !== owner) {
+        const replace =
+          ownerChange === 'replace-before-prompt' && this.getSession(session.sessionId) === session;
+        if (replace) {
+          await this.retireSessionForReconfiguration(session);
+          return 'retired';
+        }
+        await session.terminate(true);
+        throw new GitCredentialContextError({ message: 'github_owner_changed' });
+      }
+      return;
+    }
     const { lease } = credentials;
     if (
       !lease.active ||

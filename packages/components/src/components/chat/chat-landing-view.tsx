@@ -281,6 +281,8 @@ export interface ChatLandingViewProps {
   contextSwitch?: ReactNode;
   /** Shown under the desktop greeting; the mobile landing ignores it. */
   ambient?: ReactNode;
+  /** Quiet corner card on the desktop page landing; omitted on mobile and dialogs. */
+  cornerAccessory?: ReactNode;
   /** Whether the submit button is disabled */
   submitDisabled?: boolean;
   /** Draft is handed off for durable acceptance but remains restorable on failure. */
@@ -413,6 +415,7 @@ export function ChatLandingView({
   composerStatusTone = 'info',
   contextSwitch,
   ambient,
+  cornerAccessory,
   submitDisabled = false,
   submissionPending = false,
   onSubmit,
@@ -741,6 +744,13 @@ export function ChatLandingView({
           // The boards are optional; a failure there must never take the composer with it.
           <ErrorBoundary name="ChatLandingAmbient" variant="inline">
             {ambient}
+          </ErrorBoundary>
+        )
+      }
+      cornerAccessory={
+        cornerAccessory == null ? null : (
+          <ErrorBoundary name="ChatLandingStarCard" variant="inline">
+            {cornerAccessory}
           </ErrorBoundary>
         )
       }
