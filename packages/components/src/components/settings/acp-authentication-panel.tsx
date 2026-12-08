@@ -276,6 +276,7 @@ export function AcpAuthenticationPanel({
   customAcp,
   compact = false,
   layout = 'default',
+  actionVariant = 'secondary',
   onlyMethodId,
   onlyMethodType,
   autoStart = false,
@@ -296,6 +297,7 @@ export function AcpAuthenticationPanel({
   runtimeOverrides?: BuiltinRuntimeOverrides;
   env?: Record<string, string>;
   compact?: boolean;
+  actionVariant?: 'secondary' | 'ghost';
   /**
    * `rows` draws each advertised method as a record row whose own action becomes the
    * wait, for a surface that lists sign-ins beside what is already connected.
@@ -1029,17 +1031,19 @@ export function AcpAuthenticationPanel({
         ? 'api_key'
         : undefined);
   const actionLabel =
-    actionAuthType === 'oauth'
-      ? t('agents.authentication.signInShort', 'Sign in')
-      : actionAuthType === 'api_key'
-        ? t('lodyAgentConnections.addKey', 'Add API key')
+    actionAuthType === 'api_key'
+      ? reauthentication
+        ? t('lodyAgentConnections.updateKey', 'Update API key')
+        : t('lodyAgentConnections.addKey', 'Add API key')
+      : reauthentication
+        ? t('agents.authentication.signInAgain', 'Sign in again')
         : t('agents.authentication.signInShort', 'Sign in');
   const actionTitle =
-    actionAuthType === 'oauth'
-      ? t('agents.authentication.signInToProvider', 'Sign in to {{provider}}', { provider })
-      : actionAuthType === 'api_key'
-        ? t('lodyAgentConnections.addProviderKey', 'Add {{provider}} API key', { provider })
-        : t('agents.authentication.signInToProvider', 'Sign in to {{provider}}', { provider });
+    actionAuthType === 'api_key'
+      ? reauthentication
+        ? t('lodyAgentConnections.updateProviderKey', 'Update {{provider}} API key', { provider })
+        : t('lodyAgentConnections.addProviderKey', 'Add {{provider}} API key', { provider })
+      : t('agents.authentication.signInToProvider', 'Sign in to {{provider}}', { provider });
 
   const showAuthorization = phase === 'running' && !!authorization && !authorizationCodeUnknown;
   const details = (
@@ -1203,7 +1207,7 @@ export function AcpAuthenticationPanel({
         <Button
           type="button"
           size="small"
-          variant="secondary"
+          variant={actionVariant}
           disabled={waiting || !authArgs || !interactiveProtocolSupported || !canSelectAuthMethod}
           onClick={() => {
             setActionOpen(true);

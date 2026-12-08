@@ -64,37 +64,44 @@ export const settingsStyles = stylex.create({
     color: hx.faint,
   },
 
-  main: { minWidth: 0 },
-  scope: { overflow: 'hidden' },
+  main: { display: 'grid', gap: '16px', minWidth: 0 },
+  scope: { minWidth: 0 },
   scopeInner: {
     display: 'flex',
     alignItems: 'center',
     gap: '12px',
     flexWrap: 'wrap',
-    marginBlockEnd: '24px',
     padding: '8px 12px 8px 14px',
     borderRadius: '12px',
     backgroundColor: hx.panel,
-    boxShadow: `${hx.highlight}, ${hx.raise}`,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
   },
-  scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.faint },
-  scopeHint: { flex: 1, minWidth: '200px', fontSize: '12px', color: hx.muted },
+  scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.muted },
+  scopeHint: {
+    flex: 1,
+    minWidth: '180px',
+    textAlign: 'end',
+    fontSize: '12px',
+    color: hx.muted,
+  },
 
-  section: { display: 'grid', gap: '20px' },
+  section: { display: 'grid', gap: '14px' },
   sectionHead: {
     display: 'flex',
-    alignItems: 'flex-end',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: '16px',
+    flexWrap: 'wrap',
+    paddingInline: '2px',
   },
   sectionTitle: {
     margin: 0,
-    fontSize: '22px',
-    fontWeight: 620,
-    letterSpacing: '-0.02em',
+    fontSize: '15.5px',
+    fontWeight: 610,
+    letterSpacing: '-0.015em',
     color: hx.ink,
   },
-  sectionHint: { marginTop: '4px', fontSize: '13px', color: hx.muted },
+  sectionHint: { marginTop: '2px', fontSize: '12.5px', lineHeight: 1.45, color: hx.muted },
   sectionHintEmphasis: { fontWeight: 560, color: hx.ink },
 
   devices: {
@@ -109,10 +116,20 @@ export const settingsStyles = stylex.create({
     padding: '16px',
     borderRadius: hx.rLg,
     backgroundColor: hx.panel,
-    boxShadow: `${hx.highlight}, ${hx.card}`,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
+    transitionProperty: 'box-shadow, background-color',
+    transitionDuration: '0.16s',
+    transitionTimingFunction: hx.ease,
+  },
+  deviceInteractive: {
+    cursor: 'pointer',
+    ':hover': {
+      boxShadow: `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.ink} 20%, transparent)`,
+    },
   },
   deviceActive: {
-    boxShadow: `${hx.highlight}, 0 0 0 1.5px ${hx.ink}, 0 12px 28px -14px rgb(0 0 0 / 0.25)`,
+    backgroundImage: `linear-gradient(180deg, color-mix(in oklab, ${hx.accent} 6%, ${hx.panel}), ${hx.panel})`,
+    boxShadow: `${hx.selected}, 0 12px 28px -14px rgb(0 0 0 / 0.25)`,
   },
   deviceTop: {
     display: 'flex',
@@ -151,8 +168,16 @@ export const settingsStyles = stylex.create({
   },
   /** The name drawn as a button that enters rename mode. */
   deviceNameButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
     textAlign: 'start',
     cursor: 'text',
+  },
+  deviceRenameIcon: {
+    color: hx.faint,
+    opacity: 0.65,
+    flexShrink: 0,
   },
 
   deviceMeta: {
@@ -163,7 +188,11 @@ export const settingsStyles = stylex.create({
     fontSize: '11.5px',
     color: hx.muted,
   },
-  deviceMetaDot: { width: '6px', height: '6px', boxShadow: 'none' },
+  deviceMetaDot: {
+    display: 'inline-grid',
+    placeItems: 'center',
+    lineHeight: 0,
+  },
   deviceFacts: {
     display: 'grid',
     gap: '5px',
@@ -188,7 +217,7 @@ export const settingsStyles = stylex.create({
   },
   deviceFootText: { marginInlineEnd: 'auto' },
   deviceAdd: {
-    minHeight: '250px',
+    minHeight: '188px',
     placeContent: 'center',
     justifyItems: 'center',
     gap: '6px',

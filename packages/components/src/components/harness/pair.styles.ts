@@ -2,13 +2,22 @@ import { control } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { hx } from './harness.tokens.stylex';
 
+const hxPing = stylex.keyframes({
+  '0%': { transform: 'scale(0.85)', opacity: 0.72 },
+  '100%': { transform: 'scale(2.3)', opacity: 0 },
+});
+
 /**
  * Pairing: three ways in, the one thing the chosen way needs, and the moment
  * the device arrives. Ported from the design source; values unchanged.
  */
 export const pairStyles = stylex.create({
   pair: { width: '100%', display: 'grid', gap: '12px' },
-  methods: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' },
+  methods: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+    gap: '12px',
+  },
 
   method: {
     position: 'relative',
@@ -29,7 +38,8 @@ export const pairStyles = stylex.create({
     },
   },
   methodActive: {
-    boxShadow: `${hx.highlight}, 0 0 0 1.5px ${hx.ink}, 0 10px 24px -12px rgb(0 0 0 / 0.25)`,
+    backgroundImage: `linear-gradient(180deg, color-mix(in oklab, ${hx.accent} 6%, ${hx.panel}), ${hx.panel})`,
+    boxShadow: `${hx.highlight}, ${hx.selected}, 0 10px 24px -12px rgb(0 0 0 / 0.25)`,
   },
   methodDisabled: { opacity: control.disabledOpacity },
   methodGlyph: {
@@ -64,7 +74,7 @@ export const pairStyles = stylex.create({
     transitionDuration: '0.2s',
     transitionTimingFunction: hx.ease,
   },
-  methodRadioActive: { boxShadow: `inset 0 0 0 5px ${hx.ink}` },
+  methodRadioActive: { boxShadow: `inset 0 0 0 5px ${hx.accent}` },
 
   detail: { overflow: 'hidden' },
   inner: {
@@ -166,7 +176,7 @@ export const pairStyles = stylex.create({
     borderStyle: 'solid',
     borderColor: hx.ok,
     opacity: 0,
-    animationName: 'hx-ping',
+    animationName: hxPing,
     animationDuration: '2s',
     animationTimingFunction: hx.ease,
     animationIterationCount: 'infinite',

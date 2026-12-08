@@ -753,6 +753,13 @@ export interface MessageHandlerConfig {
       credentials: Array<{ providerId: string; type: string }>;
       authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
     }>;
+    listWithCatalog?: (
+      configId: AgentConfigId,
+      signal?: AbortSignal
+    ) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
     list: (
       configId: AgentConfigId,
       signal?: AbortSignal
@@ -9845,6 +9852,15 @@ export class MessageHandler {
           try {
             const { SorbetCredentialsResultSchema } =
               await import('@lody/shared/local-machine-rpc');
+            if (request.params.configId && this.sorbetCredentials.listWithCatalog) {
+              return SorbetCredentialsResultSchema.parse({
+                type: 'sorbet/credentials-list',
+                ...(await this.sorbetCredentials.listWithCatalog(
+                  request.params.configId as AgentConfigId,
+                  signal
+                )),
+              });
+            }
             const credentials = request.params.configId
               ? await this.sorbetCredentials.list(request.params.configId as AgentConfigId, signal)
               : [];

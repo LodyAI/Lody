@@ -7,18 +7,25 @@
  * Setup always writes the shared profile; per-device tweaks live in settings.
  */
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import type { AgentSelection } from '@/components/shared';
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { ArrowLeft, ArrowRight, Minus, X } from 'lucide-react';
 
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 
 import { AUTONOMY, providerRows } from './catalog';
 import { useDeviceCapabilities } from './device-capabilities';
-import { ModelsPanel, PermissionsPanel, PluginsPanel, ProvidersPanel } from './panels';
-import { Button, DrawnCheck, Kbd, Spinner, soft } from './primitives';
+import {
+  localizeAutonomy,
+  ModelsPanel,
+  PermissionsPanel,
+  PluginsPanel,
+  ProvidersPanel,
+} from './panels';
+import { Button, DrawnCheck, Kbd, NoticeBanner, Spinner, soft } from './primitives';
 import { parts } from './parts';
 import { panelStyles as panel } from './panels.styles';
 import { useActiveDevice } from './machines';
@@ -27,38 +34,55 @@ import { useSorbetTarget } from './sorbet';
 import { harness, storeMirrored, useHarness } from './store';
 import { setupStyles as s } from './setup.styles';
 
-const STEPS = [
-  {
-    id: 'providers',
-    nav: 'Sign in to a provider',
-    title: 'Connect a model provider',
-    lede: 'Sign in with a subscription or paste an API key.',
-  },
-  {
-    id: 'models',
-    nav: 'Choose models',
-    title: 'Pick a model for each role',
-    lede: 'We chose sensible defaults from what you connected. Change them any time.',
-  },
-  {
-    id: 'plugins',
-    nav: 'Inject plugins',
-    title: 'Choose what the agent carries',
-    lede: 'Everything here is injected into each session. Watch the context cost — less is often faster.',
-  },
-  {
-    id: 'permissions',
-    nav: 'Set permissions',
-    title: 'Decide what it can do alone',
-    lede: 'You can loosen this per device later, e.g. full auto on a cloud sandbox.',
-  },
-  {
-    id: 'review',
-    nav: 'Review and check',
-    title: 'Check the harness',
-    lede: 'Review the paired device’s readiness before the first real session.',
-  },
-] as const;
+const STEP_IDS = ['providers', 'models', 'plugins', 'permissions', 'review'] as const;
+type StepId = (typeof STEP_IDS)[number];
+
+function setupSteps(t: TFunction): { id: StepId; nav: string; title: string; lede: string }[] {
+  return [
+    {
+      id: 'providers',
+      nav: t('harness.setup.providersNav', 'Sign in to a provider'),
+      title: t('harness.setup.providersTitle', 'Connect a model provider'),
+      lede: t('harness.setup.providersLede', 'Sign in with a subscription or paste an API key.'),
+    },
+    {
+      id: 'models',
+      nav: t('harness.setup.modelsNav', 'Choose models'),
+      title: t('harness.setup.modelsTitle', 'Pick a model for each role'),
+      lede: t(
+        'harness.setup.modelsLede',
+        'We chose sensible defaults from what you connected. Change them any time.'
+      ),
+    },
+    {
+      id: 'plugins',
+      nav: t('harness.setup.pluginsNav', 'Inject plugins'),
+      title: t('harness.setup.pluginsTitle', 'Choose what the agent carries'),
+      lede: t(
+        'harness.setup.pluginsLede',
+        'Everything here is injected into each session. Watch the context cost — less is often faster.'
+      ),
+    },
+    {
+      id: 'permissions',
+      nav: t('harness.setup.permissionsNav', 'Set permissions'),
+      title: t('harness.setup.permissionsTitle', 'Decide what it can do alone'),
+      lede: t(
+        'harness.setup.permissionsLede',
+        'You can loosen this per device later, e.g. full auto on a cloud sandbox.'
+      ),
+    },
+    {
+      id: 'review',
+      nav: t('harness.setup.reviewNav', 'Review and check'),
+      title: t('harness.setup.reviewTitle', 'Check the harness'),
+      lede: t(
+        'harness.setup.reviewLede',
+        'Review the paired device’s readiness before the first real session.'
+      ),
+    },
+  ];
+}
 
 export interface SetupProps {
   onSkip?: () => void;
@@ -66,21 +90,23 @@ export interface SetupProps {
 }
 export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
   const state = useHarness();
+  const steps = setupSteps(t);
   const step = Number.isInteger(state.setupStep)
-    ? Math.max(0, Math.min(state.setupStep, STEPS.length - 1))
+    ? Math.max(0, Math.min(state.setupStep, steps.length - 1))
     : 0;
   const [dir, setDir] = useState(1);
   const checks = useSetupChecks();
   const [reviewRevealed, setReviewRevealed] = useState(false);
   const checked = reviewRevealed && checks.every((check) => check.required === false || check.ok);
   const { device } = useActiveDevice();
-  const current = STEPS[step];
-  const [measure, bodyHeight] = useHeight();
+  const current = steps[step]!;
   const foot = useFootShape();
 
   const publishedTarget = useSorbetTarget();
-  const connected = Object.keys(state.credentials).length > 0;
+  const connectedCount = Object.keys(state.credentials).length;
+  const connected = connectedCount > 0;
   const answered = state.status === 'ready' || storeMirrored(state);
   const canContinue =
     current.id === 'providers'
@@ -91,7 +117,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
 
   const go = (next: number) => {
     setDir(next > step ? 1 : -1);
-    harness.step(Math.max(0, Math.min(STEPS.length - 1, next)));
+    harness.step(Math.max(0, Math.min(steps.length - 1, next)));
   };
 
   const opening = useRef(false);
@@ -119,7 +145,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
-        advance();
+        void advance();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -137,20 +163,26 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.span
               key={step}
-              initial={{ y: 10 * dir, opacity: 0 }}
+              initial={reducedMotion ? false : { y: 10 * dir, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
-              exit={{ y: -10 * dir, opacity: 0 }}
+              exit={reducedMotion ? undefined : { y: -10 * dir, opacity: 0 }}
               transition={soft}
             >
               {step + 1}
             </motion.span>
           </AnimatePresence>
-          <i {...stylex.props(s.countTotal)}>/ {STEPS.length}</i>
+          <i {...stylex.props(s.countTotal)}>/ {steps.length}</i>
         </div>
 
-        <ol {...stylex.props(s.segments)} aria-label="Setup progress">
-          <li title="Pair a device" {...stylex.props(s.segment, s.segmentReached)} />
-          {STEPS.map((item, index) => (
+        <ol
+          {...stylex.props(s.segments)}
+          aria-label={t('harness.setup.progressAria', 'Setup progress')}
+        >
+          <li
+            title={t('harness.device.pairAction', 'Pair a device')}
+            {...stylex.props(s.segment, s.segmentReached)}
+          />
+          {steps.map((item, index) => (
             <li
               key={item.id}
               title={item.nav}
@@ -164,7 +196,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
         {onSkip ? (
           <span style={{ marginInlineStart: 'auto' }}>
             <Button size="sm" variant="ghost" onClick={onSkip}>
-              Skip for now
+              {t('harness.setup.skip', 'Skip for now')}
             </Button>
           </span>
         ) : null}
@@ -176,29 +208,25 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
           <span {...stylex.props(s.corner, s.cornerTopEnd)} aria-hidden="true" />
           <span {...stylex.props(s.corner, s.cornerBottomStart)} aria-hidden="true" />
           <span {...stylex.props(s.corner, s.cornerBottomEnd)} aria-hidden="true" />
-          <motion.div
-            {...stylex.props(s.body)}
-            animate={{ height: bodyHeight || 'auto' }}
-            transition={soft}
-          >
-            <div ref={measure} {...stylex.props(s.bodyInner)}>
+          <div {...stylex.props(s.body)}>
+            <div {...stylex.props(s.bodyInner)}>
               <AnimatePresence mode="popLayout" initial={false} custom={dir}>
                 <motion.div
                   key={current.id}
                   custom={dir}
-                  initial={{ opacity: 0, x: 24 * dir, filter: 'blur(4px)' }}
-                  animate={{ opacity: 1, x: 0, filter: 'blur(0px)' }}
-                  exit={{ opacity: 0, x: -24 * dir, filter: 'blur(4px)' }}
+                  initial={reducedMotion ? false : { opacity: 0, x: 18 * dir }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={reducedMotion ? undefined : { opacity: 0, x: -18 * dir }}
                   transition={soft}
                 >
                   <header {...stylex.props(s.head)}>
                     <h2 {...stylex.props(s.title)}>{current.title}</h2>
                     <p {...stylex.props(s.lede)}>{current.lede}</p>
-                    {openError && (
-                      <p role="alert">
+                    {openError ? (
+                      <NoticeBanner tone="danger" role="alert">
                         {t('lodyAgentSetting.openChatFailed', 'Could not open chat. Try again.')}
-                      </p>
-                    )}
+                      </NoticeBanner>
+                    ) : null}
                   </header>
                   {current.id === 'providers' ? <ProvidersPanel /> : null}
                   {current.id === 'models' ? <ModelsPanel scope="profile" /> : null}
@@ -214,7 +242,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                 </motion.div>
               </AnimatePresence>
             </div>
-          </motion.div>
+          </div>
           <footer {...stylex.props(s.foot)}>
             <svg {...stylex.props(s.footClipDefs)} aria-hidden="true">
               <defs>
@@ -232,21 +260,31 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
             />
             {step > 0 ? (
               <Button variant="ghost" onClick={() => go(step - 1)}>
-                <ArrowLeft size={14} /> Back
+                <ArrowLeft size={14} /> {t('harness.setup.back', 'Back')}
               </Button>
             ) : (
               <span {...stylex.props(s.footHint)}>
                 {connected
-                  ? `${Object.keys(state.credentials).length} connected`
+                  ? t('harness.setup.connectedCount', '{{count}} connected', {
+                      count: connectedCount,
+                    })
                   : storeMirrored(state)
-                    ? 'Read-only view · connect on that machine'
+                    ? t(
+                        'harness.setup.hintMirrored',
+                        'Read-only view · connect on that machine'
+                      )
                     : answered || state.status === 'no-agent'
-                      ? 'Connect one to continue'
-                      : 'This app cannot read this machine’s connections'}
+                      ? t('harness.setup.hintConnectOne', 'Connect one to continue')
+                      : t(
+                          'harness.setup.hintUnreadable',
+                          'This app cannot read this machine’s connections'
+                        )}
               </span>
             )}
-            <Button variant="primary" onClick={advance} disabled={!canContinue}>
-              {current.id === 'review' ? t('lodyAgentSetting.openChat', 'Open chat') : 'Continue'}
+            <Button variant="primary" onClick={() => void advance()} disabled={!canContinue}>
+              {current.id === 'review'
+                ? t('lodyAgentSetting.openChat', 'Open chat')
+                : t('harness.setup.continue', 'Continue')}
               {current.id === 'review' ? <ArrowRight size={14} /> : <Kbd>⌘↵</Kbd>}
             </Button>
           </footer>
@@ -256,29 +294,9 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   );
 }
 
-/** Track an element's height so the card can animate between steps. */
-function useHeight() {
-  const [height, setHeight] = useState(0);
-  const observer = useRef<ResizeObserver | null>(null);
-  const ref = useCallback((node: HTMLDivElement | null) => {
-    observer.current?.disconnect();
-    if (!node) return;
-    observer.current = new ResizeObserver(([entry]) => setHeight(entry.borderBoxSize[0].blockSize));
-    observer.current.observe(node);
-  }, []);
-  return [ref, height] as const;
-}
-
 /**
  * The footer's two outlines: `docked` once the bar rests on the card's bottom
  * edge, and the path that clips it to the card's own bottom corners.
- *
- * The card is the bar's containing block, so "resting" is exactly "the bar's
- * bottom edge is the card's": while a step is taller than the pane, its farthest
- * stuck position leaves the card's bottom below the scrollport. The corner radius
- * is read from the card rather than repeated, so the bar's outline cannot drift
- * from the card's, and the box is re-measured because a step change animates the
- * card's height while the pane scrolls the bar against it.
  */
 function useFootShape() {
   const card = useRef<HTMLDivElement | null>(null);
@@ -293,7 +311,8 @@ function useFootShape() {
       const fillEl = fill.current;
       if (!cardEl || !fillEl) return;
       const gap = cardEl.getBoundingClientRect().bottom - fillEl.getBoundingClientRect().bottom;
-      setDocked(gap <= 0.5);
+      const nextDocked = gap <= 0.5;
+      setDocked((prev) => (prev === nextDocked ? prev : nextDocked));
     };
     const shape = () => {
       const cardEl = card.current;
@@ -301,7 +320,18 @@ function useFootShape() {
       if (!cardEl || !fillEl) return;
       const rect = fillEl.getBoundingClientRect();
       const r = Number.parseFloat(getComputedStyle(cardEl).borderBottomLeftRadius);
-      setBox(Number.isFinite(r) ? { w: rect.width, h: rect.height, r } : null);
+      const nextBox = Number.isFinite(r)
+        ? { w: Math.round(rect.width), h: Math.round(rect.height), r }
+        : null;
+      setBox((prev) =>
+        prev &&
+        nextBox &&
+        prev.w === nextBox.w &&
+        prev.h === nextBox.h &&
+        prev.r === nextBox.r
+          ? prev
+          : nextBox
+      );
     };
     dock();
     shape();
@@ -323,11 +353,6 @@ function useFootShape() {
   return { card, fill, docked, clipId, path: box ? footClipPath(box) : null };
 }
 
-/**
- * The bar's outline: square at the top and sides, the card's corner arc at the
- * bottom. Coordinates are the bar's own box, which is what the `<clipPath>`
- * reads them in; `2` places of a pixel keep the path stable across scrolls.
- */
 function footClipPath({ w, h, r }: { w: number; h: number; r: number }) {
   const round = (value: number) => Math.round(value * 100) / 100;
   const radius = Math.max(0, Math.min(r, w / 2, h / 2));
@@ -348,9 +373,10 @@ function footClipPath({ w, h, r }: { w: number; h: number; r: number }) {
  * could not read is `unknown`, never a failure: the machine may be set up
  * behind a store this app cannot reach.
  */
-type SetupCheck = { label: string; ok: boolean; unknown?: boolean; required?: boolean };
+type SetupCheck = { id: string; label: string; ok: boolean; unknown?: boolean; required?: boolean };
 
 function useSetupChecks(): SetupCheck[] {
+  const { t } = useTranslation();
   const state = useHarness();
   const { device } = useActiveDevice();
   const target = useSorbetTarget();
@@ -363,19 +389,49 @@ function useSetupChecks(): SetupCheck[] {
       capabilities.models.some((model) => model.id === defaults.values.mainModel));
   const answered = state.status === 'ready' || storeMirrored(state);
   return [
-    { label: 'Device online', ok: device?.status === 'online' },
-    { label: 'Lody Agent set up on this device', ok: !!target },
+    {
+      id: 'online',
+      label: t('harness.review.checkOnline', 'Device online'),
+      ok: device?.status === 'online',
+    },
+    {
+      id: 'agent',
+      label: t('harness.review.checkAgent', 'Lody Agent set up on this device'),
+      ok: !!target,
+    },
     answered
-      ? { label: 'A provider is connected', ok: Object.keys(state.credentials).length > 0 }
+      ? {
+          id: 'provider',
+          label: t('harness.review.checkProvider', 'A provider is connected'),
+          ok: Object.keys(state.credentials).length > 0,
+        }
       : {
-          label: 'Provider connections readable from this app',
+          id: 'provider-readable',
+          label: t(
+            'harness.review.checkProviderReadable',
+            'Provider connections readable from this app'
+          ),
           ok: false,
           unknown: true,
         },
     answered
-      ? { label: 'Models available', ok: modelReady }
-      : { label: 'Models readable from this app', ok: false, unknown: true },
-    { label: 'Workspace MCP servers read', ok: synced, required: false },
+      ? {
+          id: 'models',
+          label: t('harness.review.checkModels', 'Models available'),
+          ok: modelReady,
+        }
+      : {
+          id: 'models-readable',
+          label: t('harness.review.checkModelsReadable', 'Models readable from this app'),
+          ok: false,
+          unknown: true,
+        },
+    {
+      id: 'mcp',
+      label: t('harness.review.checkMcp', 'Workspace MCP servers read'),
+      ok: synced,
+      required: false,
+    },
   ];
 }
 
@@ -388,6 +444,7 @@ function Review({
   onChecked: () => void;
   deviceName?: string;
 }) {
+  const { t } = useTranslation();
   const state = useHarness();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults('profile');
@@ -419,10 +476,11 @@ function Review({
   const providersValue = providers.length
     ? providers.join(', ')
     : state.status === 'ready' || storeMirrored(state)
-      ? 'None connected'
-      : 'Not readable from this app';
+      ? t('harness.review.noneConnected', 'None connected')
+      : t('harness.review.notReadable', 'Not readable from this app');
+  const agentDefaultLabel = t('harness.review.agentDefault', 'Agent default');
   const modelName = (id: string | undefined) =>
-    capabilities.models.find((m) => m.id === id)?.name ?? id ?? 'Agent default';
+    capabilities.models.find((m) => m.id === id)?.name ?? id ?? agentDefaultLabel;
   const effort = capabilities.effortOption?.options.find(
     (option) => option.value === defaults.values.effort
   )?.name;
@@ -430,25 +488,46 @@ function Review({
   const failed = checks.filter((check) => !check.ok && !check.unknown).length;
   const unknown = checks.filter((check) => check.unknown === true).length;
   const done = at >= checks.length;
+  const targetDevice = deviceName ?? t('harness.review.yourDevice', 'your device');
+
+  const autonomyEntry = AUTONOMY.find((a) => a.id === defaults.values.autonomy);
+  const autonomyTitle = autonomyEntry
+    ? localizeAutonomy(autonomyEntry.id, t).title
+    : agentDefaultLabel;
 
   const rows = [
-    { step: 0, label: 'Providers', value: providersValue },
+    { step: 0, label: t('harness.nav.providers', 'Providers'), value: providersValue },
     {
       step: 1,
-      label: 'Models',
-      value: `${modelName(defaults.values.mainModel)}${effort ? ` · ${effort} effort` : ''}`,
+      label: t('harness.nav.models', 'Models'),
+      value: effort
+        ? t('harness.review.modelWithEffort', '{{model}} · {{effort}} effort', {
+            model: modelName(defaults.values.mainModel),
+            effort,
+          })
+        : modelName(defaults.values.mainModel),
     },
     {
       step: 2,
-      label: 'Plugins',
+      label: t('harness.nav.plugins', 'Plugins'),
       value: servers.length
-        ? `${attached} of ${servers.length} MCP server${servers.length > 1 ? 's' : ''} attached by default`
-        : 'No MCP servers in this workspace',
+        ? servers.length > 1
+          ? t(
+              'harness.review.mcpAttachedMany',
+              '{{attached}} of {{total}} MCP servers attached by default',
+              { attached, total: servers.length }
+            )
+          : t(
+              'harness.review.mcpAttachedOne',
+              '{{attached}} of {{total}} MCP server attached by default',
+              { attached, total: servers.length }
+            )
+        : t('harness.review.noMcpServers', 'No MCP servers in this workspace'),
     },
     {
       step: 3,
-      label: 'Permissions',
-      value: AUTONOMY.find((a) => a.id === defaults.values.autonomy)?.title ?? 'Agent default',
+      label: t('harness.nav.permissions', 'Permissions'),
+      value: autonomyTitle,
     },
   ];
 
@@ -457,13 +536,13 @@ function Review({
       <dl {...stylex.props(panel.summary)}>
         {rows.map((row, index) => (
           <div
-            key={row.label}
+            key={row.step}
             {...stylex.props(panel.summaryRow, index > 0 && panel.summaryRowRuled)}
           >
             <dt {...stylex.props(panel.summaryTerm)}>{row.label}</dt>
             <dd {...stylex.props(panel.summaryValue)}>{row.value}</dd>
             <button type="button" {...stylex.props(parts.link)} onClick={() => onEdit(row.step)}>
-              Edit
+              {t('common.edit', 'Edit')}
             </button>
           </div>
         ))}
@@ -473,20 +552,30 @@ function Review({
         <div {...stylex.props(panel.checksHead)}>
           {!done ? (
             <>
-              <Spinner size={13} /> Checking {deviceName ?? 'your device'}
+              <Spinner size={13} />{' '}
+              {t('harness.review.checkingDevice', 'Checking {{device}}', { device: targetDevice })}
             </>
           ) : failed ? (
             <>
-              {failed} to fix on {deviceName ?? 'your device'}
+              {t('harness.review.toFixOnDevice', '{{count}} to fix on {{device}}', {
+                count: failed,
+                device: targetDevice,
+              })}
             </>
           ) : unknown ? (
-            <>Checked what this app can see on {deviceName ?? 'your device'}</>
+            <>
+              {t(
+                'harness.review.checkedPartialOnDevice',
+                'Checked what this app can see on {{device}}',
+                { device: targetDevice }
+              )}
+            </>
           ) : (
             <>
               <span {...stylex.props(panel.checksOk)}>
                 <DrawnCheck size={11} />
               </span>
-              Ready on {deviceName ?? 'your device'}
+              {t('harness.review.readyOnDevice', 'Ready on {{device}}', { device: targetDevice })}
             </>
           )}
           <span {...stylex.props(panel.checksCount)}>
@@ -497,13 +586,13 @@ function Review({
           {checks.map((check, index) => {
             const shown = index < at;
             const ok = shown && check.ok;
-            const unknown = shown && !check.ok && check.unknown === true;
+            const isUnknown = shown && !check.ok && check.unknown === true;
             return (
-              <li key={check.label} {...stylex.props(panel.checkRow, ok && panel.checkRowDone)}>
+              <li key={check.id} {...stylex.props(panel.checkRow, ok && panel.checkRowDone)}>
                 <span {...stylex.props(panel.checkIcon, ok && panel.checkIconDone)}>
                   {ok ? (
                     <DrawnCheck size={10} />
-                  ) : unknown ? (
+                  ) : isUnknown ? (
                     <Minus size={10} />
                   ) : shown ? (
                     <X size={10} />
