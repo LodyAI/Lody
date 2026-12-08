@@ -470,8 +470,8 @@ describe('visible access hooks', () => {
         },
       },
       sendResources: {
-        withSessionStore: async (_id: string, use: (value: unknown) => unknown) =>
-          use({
+        withSessionStore: async (_id: string, run: (value: unknown) => unknown) =>
+          run({
             getState: () => receiptDoc,
             setState: (write: (doc: object) => void) => write(receiptDoc),
           }),
