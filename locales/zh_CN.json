@@ -25,6 +25,8 @@
   "harness.support.unavailable": "这台设备上的此项设置不可用。",
   "harness.support.failed": "无法确认更改。请检查设置后重试。",
   "harness.bootstrap.failed": "无法完成设置操作，请重试。",
+  "sessions.browser.previewFocused": "预览聚焦",
+  "sessions.browser.previewFocusedHint": "快捷键已转发至预览页面。按 Esc 或点击其他区域返回 Lody。",
   "settings.beta.internalExtensions": "内部扩展",
   "workflow.receiptError": "无法读取安装记录，未覆盖或移除原有记录。",
   "workflow.failed": "工作流操作失败",

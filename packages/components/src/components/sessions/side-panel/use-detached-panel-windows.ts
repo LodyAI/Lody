@@ -129,6 +129,9 @@ export function useDetachedPanelWindows(options: {
             height: defaults.height,
             minWidth: defaults.minWidth,
             minHeight: defaults.minHeight,
+            ...(SIDE_PANEL_REGISTRY[kind].detachedShortcutPassthrough
+              ? { shortcutPassthrough: true }
+              : {}),
             ...(typeof coords?.screenX === 'number' && Number.isFinite(coords.screenX)
               ? { screenX: coords.screenX }
               : {}),

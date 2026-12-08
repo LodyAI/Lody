@@ -2,6 +2,7 @@ import { getCompanionWindowOwner, productWindows } from './window-state'
 import { requestRendererReload } from './renderer-recovery'
 import { app, BrowserWindow, Menu, shell } from 'electron'
 import { closeFocusedTabOrWindow } from './close-focused-tab-or-window'
+import { windowShortcuts, type WindowShortcutMode } from './window-shortcuts'
 import type { AppUpdaterService } from './services/app-updater-service'
 import {
   normalizeSupportedLanguage,
@@ -71,6 +72,10 @@ type SetupApplicationMenuOptions = {
 let currentLocale: SupportedLocale = 'en'
 let latestMenuLocaleRequest = 0
 let menuOptions: SetupApplicationMenuOptions | null = null
+let cachedNormalMenu: Menu | null = null
+let cachedPassthroughMenu: Menu | null = null
+let appliedMenuMode: WindowShortcutMode | null = null
+let menuModeSubscriptionInstalled = false
 
 function sendMenuAction(action: string): void {
   if (!menuOptions) {
@@ -110,16 +115,17 @@ function handleCloseFocusedTabOrWindow(targetWindow?: Electron.BaseWindow): void
   })
 }
 
-function buildAndSetMenu(): void {
-  if (!menuOptions) {
-    return
-  }
-  const { appUpdaterService } = menuOptions
-  const locale = currentLocale
+function buildMenuTemplate(
+  options: SetupApplicationMenuOptions,
+  locale: SupportedLocale,
+  passthrough: boolean
+): Electron.MenuItemConstructorOptions[] {
+  const { appUpdaterService } = options
   const isMac = process.platform === 'darwin'
   const appName = app.name
+  const passthroughRegister = passthrough ? { registerAccelerator: false as const } : {}
 
-  const template: Electron.MenuItemConstructorOptions[] = [
+  return [
     // App menu (Lody) — macOS only
     ...(isMac
       ? [
@@ -167,11 +173,13 @@ function buildAndSetMenu(): void {
         {
           label: t(locale, 'menu.openProject'),
           accelerator: 'CmdOrCtrl+O',
+          ...passthroughRegister,
           click: () => sendMenuAction('import-project')
         },
         {
           label: t(locale, 'menu.newSession'),
           accelerator: 'CmdOrCtrl+N',
+          ...passthroughRegister,
           click: () => sendMenuAction('new-session')
         },
         {
@@ -236,6 +244,7 @@ function buildAndSetMenu(): void {
         {
           label: t(locale, 'menu.reload'),
           accelerator: 'CmdOrCtrl+R',
+          ...passthroughRegister,
           click: (_item, window) => {
             if (window instanceof BrowserWindow) requestRendererReload(window)
           }
@@ -243,18 +252,19 @@ function buildAndSetMenu(): void {
         {
           label: t(locale, 'menu.forceReload'),
           accelerator: 'CmdOrCtrl+Shift+R',
+          ...passthroughRegister,
           click: (_item, window) => {
             if (window instanceof BrowserWindow)
               requestRendererReload(window, { ignoreCache: true })
           }
         },
-        { role: 'toggleDevTools' },
+        { role: 'toggleDevTools', ...passthroughRegister },
         { type: 'separator' },
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
+        { role: 'resetZoom', ...passthroughRegister },
+        { role: 'zoomIn', ...passthroughRegister },
+        { role: 'zoomOut', ...passthroughRegister },
         { type: 'separator' },
-        { role: 'togglefullscreen' }
+        { role: 'togglefullscreen', ...passthroughRegister }
       ]
     },
 
@@ -262,7 +272,7 @@ function buildAndSetMenu(): void {
     {
       label: t(locale, 'menu.window'),
       submenu: [
-        { role: 'minimize' },
+        { role: 'minimize', ...passthroughRegister },
         { role: 'zoom' },
         ...(isMac
           ? [
@@ -301,13 +311,32 @@ function buildAndSetMenu(): void {
       ]
     }
   ]
+}
 
-  const menu = Menu.buildFromTemplate(template)
-  Menu.setApplicationMenu(menu)
+function applyApplicationMenuMode(nextMode: WindowShortcutMode, force = false): void {
+  if (!cachedNormalMenu || !cachedPassthroughMenu) return
+  if (!force && appliedMenuMode === nextMode) return
+  appliedMenuMode = nextMode
+  Menu.setApplicationMenu(nextMode === 'passthrough' ? cachedPassthroughMenu : cachedNormalMenu)
+}
+
+function buildAndSetMenu(): void {
+  if (!menuOptions) {
+    return
+  }
+  cachedNormalMenu = Menu.buildFromTemplate(buildMenuTemplate(menuOptions, currentLocale, false))
+  cachedPassthroughMenu = Menu.buildFromTemplate(
+    buildMenuTemplate(menuOptions, currentLocale, true)
+  )
+  applyApplicationMenuMode(windowShortcuts.getActiveMenuMode(), true)
 }
 
 export function setupApplicationMenu(options: SetupApplicationMenuOptions): void {
   menuOptions = options
+  if (!menuModeSubscriptionInstalled) {
+    menuModeSubscriptionInstalled = true
+    windowShortcuts.subscribeActiveMenuMode((mode) => applyApplicationMenuMode(mode))
+  }
   buildAndSetMenu()
 }
 

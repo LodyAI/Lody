@@ -174,3 +174,13 @@ this page is the full text of the rules summarised there.
   Preview comment create/resolve/unresolve/submitted writes MUST go through
   `runtime.writer.mutatePreviewVisualComments`; never call the preview comment store's `setState`
   from UI code. Preview comments are renderer-authored user data on every platform.
+  Preview shortcut passthrough splits by host window: detached Browser windows
+  (`SIDE_PANEL_REGISTRY.browser.detachedShortcutPassthrough`) receive web-page shortcuts
+  directly while OS window focus owns escape (plain `Escape` reaches the page natively and
+  `Cmd/Ctrl+W` still closes the window); docked sidebar previews opt in via a single
+  `focusCapture` target (`useManagedPreviewFocus` for Managed Preview iframes and native
+  `publicBrowser.focus` leases for `PublicBrowserSurface`), showing a reserved 2px focus frame
+  and toolbar `Esc` pill without layout shift, yielding Lody shortcuts while focused, and
+  exiting on `Escape`, outside clicks, annotation mode, or any blocking overlay detected by
+  `lib/blocking-overlay.ts`. Static HTML file previews omit `focusCapture` and do not capture
+  shortcuts or `Escape`.

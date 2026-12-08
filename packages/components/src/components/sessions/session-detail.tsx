@@ -292,6 +292,7 @@ import {
 import { buildSessionLink } from '@lody/shared/session-link';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
+import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { useDesktopTabCloser } from '@/lib/desktop-tab-or-window-close';
 import { useSemanticActionRouter } from '@/lib/commands/use-semantic-action-router';
 import type { SemanticActionRouter } from '@/lib/commands/semantic-action-router';
@@ -4931,7 +4932,7 @@ const SessionDetail = ({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) {
+      if (event.defaultPrevented || isPreviewFocusCaptured()) {
         return;
       }
       const isMod = event.metaKey || event.ctrlKey;

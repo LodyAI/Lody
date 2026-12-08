@@ -19,6 +19,8 @@
   "harness.endpoint.checking": "正在讀取連線清單…",
   "harness.endpoint.checkFailed": "無法讀取連線清單，請重試。",
   "harness.endpoint.check": "重新讀取連線清單",
+  "sessions.browser.previewFocused": "預覽聚焦",
+  "sessions.browser.previewFocusedHint": "快捷鍵已轉發至預覽頁面。按 Esc 或點擊其他區域返回 Lody。",
   "settings.beta.internalExtensions": "內部擴充功能",
   "workflow.receiptError": "無法讀取安裝記錄，未覆寫或移除原有記錄。",
   "workflow.failed": "工作流程操作失敗",

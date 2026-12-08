@@ -54,6 +54,8 @@
   "schedules.filter.others": "Autres membres",
   "schedules.owner.you": "Vous",
   "schedules.owner.label": "Propriétaire : {{name}}",
+  "sessions.browser.previewFocused": "Aperçu actif",
+  "sessions.browser.previewFocusedHint": "Les raccourcis sont envoyés à l’aperçu. Appuyez sur Échap ou cliquez ailleurs pour revenir à Lody.",
   "settings.identityRestore.advanced": "Paramètres avancés",
   "settings.identityRestore.title": "Restaurer une ancienne identité de machine",
   "settings.identityRestore.help": "Reconnectez ce daemon à ses anciennes conversations après la perte de la configuration locale. Les fichiers supprimés et l'état de l'agent ne sont pas restaurés.",

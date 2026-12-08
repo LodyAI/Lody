@@ -54,6 +54,8 @@
   "schedules.filter.others": "Otros miembros",
   "schedules.owner.you": "Tú",
   "schedules.owner.label": "Propietario: {{name}}",
+  "sessions.browser.previewFocused": "Vista activa",
+  "sessions.browser.previewFocusedHint": "Los atajos se envían a la vista previa. Pulsa Esc o haz clic fuera para volver a Lody.",
   "settings.identityRestore.advanced": "Configuración avanzada",
   "settings.identityRestore.title": "Restaurar identidad de máquina anterior",
   "settings.identityRestore.help": "Vuelve a conectar este daemon a sus conversaciones anteriores tras perder la configuración local. Los archivos eliminados y el estado del agente no se restauran.",

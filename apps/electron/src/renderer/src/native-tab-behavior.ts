@@ -30,14 +30,21 @@ const INTERACTIVE_TAB_CONTEXT = [
   '[data-radix-focus-guard]'
 ].join(', ')
 
-export function installNativeTabBehavior(): void {
+export function installNativeTabBehavior(
+  options: { readonly isPreviewFocused?: () => boolean } = {}
+): void {
   if (typeof window === 'undefined') return
   window.addEventListener(
     'keydown',
     (event) => {
       if (event.key !== 'Tab' || event.defaultPrevented) return
+      if (options.isPreviewFocused?.()) return
       const target = event.target instanceof Element ? event.target : document.activeElement
-      if (target instanceof Element && target.closest(INTERACTIVE_TAB_CONTEXT)) return
+      if (
+        target instanceof Element &&
+        (target.tagName === 'IFRAME' || target.closest(INTERACTIVE_TAB_CONTEXT))
+      )
+        return
       // General app chrome: swallow the focus-traversal so it feels like a native window.
       event.preventDefault()
     },

@@ -137,3 +137,10 @@ preparations (`companion-window-policy.ts`) and navigation/redirect/nested-popup
 lockdown. Use `isOwnedCompanionWindow` (independent of live opener state) so
 quit-unload confirmation skips owned companions and reload shortcuts ignore them;
 use `CompanionWindowHandle.reveal()` for single-shot ready + timer cancellation.
+
+`window-shortcuts.ts` owns per-window shortcut passthrough (detached browser
+windows and docked preview focus), `before-input-event` routing, and application
+menu mode switching (`registerAccelerator: false` in passthrough mode). Keep
+`Cmd/Ctrl+W`, app `Hide`/`Quit`, and macOS `Edit` menu roles registered in
+passthrough mode, and clear docked renderer focus on `closed`,
+`render-process-gone`, and main-frame `did-start-navigation`.

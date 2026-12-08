@@ -54,6 +54,8 @@
   "schedules.filter.others": "다른 멤버",
   "schedules.owner.you": "나",
   "schedules.owner.label": "소유자: {{name}}",
+  "sessions.browser.previewFocused": "미리보기 활성",
+  "sessions.browser.previewFocusedHint": "단축키가 미리보기로 전달됩니다. Esc를 누르거나 바깥을 클릭하면 Lody로 돌아갑니다.",
   "settings.identityRestore.advanced": "고급 설정",
   "settings.identityRestore.title": "이전 머신 ID 복원",
   "settings.identityRestore.help": "로컬 설정을 분실한 후 이 데몬을 이전 대화에 다시 연결합니다. 삭제된 파일과 에이전트 상태는 복원되지 않습니다.",

@@ -25,6 +25,8 @@
   "harness.support.unavailable": "This setting is unavailable on this device.",
   "harness.support.failed": "Could not confirm the change. Check the setting and try again.",
   "harness.bootstrap.failed": "Could not complete setup action. Try again.",
+  "sessions.browser.previewFocused": "Preview active",
+  "sessions.browser.previewFocusedHint": "Shortcuts are active in preview. Press Esc or click outside to return to Lody.",
   "settings.beta.internalExtensions": "Internal extensions",
   "workflow.receiptError": "Installation records could not be read. They were not replaced or removed.",
   "workflow.failed": "Workflow operation failed",
