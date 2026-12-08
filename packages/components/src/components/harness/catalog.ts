@@ -111,7 +111,8 @@ export type Autonomy = 'ask' | 'smart' | 'auto';
 
 /**
  * The three cards are Sorbet's selectable permission modes (`ask`, `auto`,
- * `full-access`; see `AUTONOMY_PERMISSION_MODE`), described as Sorbet runs them.
+ * `agent-full-access` on the wire; see `AUTONOMY_PERMISSION_MODE`), described as
+ * Sorbet runs them.
  */
 export const AUTONOMY: { id: Autonomy; title: string; body: string; example: string }[] = [
   {

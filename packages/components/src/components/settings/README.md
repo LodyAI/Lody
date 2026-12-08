@@ -187,7 +187,8 @@ assembling a new Session, so changing it leaves existing tool lists intact.
 
 The Models and Permissions pages write the Sorbet Provider's `sessionDefaults`
 (`AgentConfigMeta`), keyed by Sorbet's own config ids: `model`, `thought_level` and
-`permission_mode` (`ask`, `auto`, `full-access`). They take effect in three places:
+`permission_mode` (`ask`, `auto`, `agent-full-access` — the ACP warning-mode id
+Sorbet #445 advertises for its internal `full-access` mode). They take effect in three places:
 the capability probe sets them on its session, so the advertised `currentValue` is
 the default; `readAgentStartDefaults` lets them win over the device's last-used run
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
