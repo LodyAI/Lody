@@ -2,7 +2,12 @@ import { getCompanionWindowOwner, productWindows } from './window-state'
 import { requestRendererReload } from './renderer-recovery'
 import { app, BrowserWindow, Menu, shell } from 'electron'
 import { closeFocusedTabOrWindow } from './close-focused-tab-or-window'
-import { windowShortcuts, type WindowShortcutMode } from './window-shortcuts'
+import {
+  toPassthroughMenuTemplate,
+  windowShortcuts,
+  type PassthroughRoleActions,
+  type WindowShortcutMode
+} from './window-shortcuts'
 import type { AppUpdaterService } from './services/app-updater-service'
 import {
   normalizeSupportedLanguage,
@@ -115,15 +120,59 @@ function handleCloseFocusedTabOrWindow(targetWindow?: Electron.BaseWindow): void
   })
 }
 
+function resolveMenuTargetWindow(window?: Electron.BaseWindow): BrowserWindow | null {
+  return window instanceof BrowserWindow ? window : BrowserWindow.getFocusedWindow()
+}
+
+const PASSTHROUGH_ROLE_ACTIONS: PassthroughRoleActions = {
+  toggleDevTools: {
+    label: 'Toggle Developer Tools',
+    click: (_item, window) => {
+      resolveMenuTargetWindow(window)?.webContents.toggleDevTools()
+    }
+  },
+  resetZoom: {
+    label: 'Actual Size',
+    click: (_item, window) => {
+      resolveMenuTargetWindow(window)?.webContents.setZoomLevel(0)
+    }
+  },
+  zoomIn: {
+    label: 'Zoom In',
+    click: (_item, window) => {
+      const target = resolveMenuTargetWindow(window)
+      if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() + 0.5)
+    }
+  },
+  zoomOut: {
+    label: 'Zoom Out',
+    click: (_item, window) => {
+      const target = resolveMenuTargetWindow(window)
+      if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() - 0.5)
+    }
+  },
+  togglefullscreen: {
+    label: 'Toggle Full Screen',
+    click: (_item, window) => {
+      const target = resolveMenuTargetWindow(window)
+      if (target) target.setFullScreen(!target.isFullScreen())
+    }
+  },
+  minimize: {
+    label: 'Minimize',
+    click: (_item, window) => {
+      resolveMenuTargetWindow(window)?.minimize()
+    }
+  }
+}
+
 function buildMenuTemplate(
   options: SetupApplicationMenuOptions,
-  locale: SupportedLocale,
-  passthrough: boolean
+  locale: SupportedLocale
 ): Electron.MenuItemConstructorOptions[] {
   const { appUpdaterService } = options
   const isMac = process.platform === 'darwin'
   const appName = app.name
-  const passthroughRegister = passthrough ? { registerAccelerator: false as const } : {}
 
   return [
     // App menu (Lody) — macOS only
@@ -173,13 +222,11 @@ function buildMenuTemplate(
         {
           label: t(locale, 'menu.openProject'),
           accelerator: 'CmdOrCtrl+O',
-          ...passthroughRegister,
           click: () => sendMenuAction('import-project')
         },
         {
           label: t(locale, 'menu.newSession'),
           accelerator: 'CmdOrCtrl+N',
-          ...passthroughRegister,
           click: () => sendMenuAction('new-session')
         },
         {
@@ -244,7 +291,6 @@ function buildMenuTemplate(
         {
           label: t(locale, 'menu.reload'),
           accelerator: 'CmdOrCtrl+R',
-          ...passthroughRegister,
           click: (_item, window) => {
             if (window instanceof BrowserWindow) requestRendererReload(window)
           }
@@ -252,19 +298,18 @@ function buildMenuTemplate(
         {
           label: t(locale, 'menu.forceReload'),
           accelerator: 'CmdOrCtrl+Shift+R',
-          ...passthroughRegister,
           click: (_item, window) => {
             if (window instanceof BrowserWindow)
               requestRendererReload(window, { ignoreCache: true })
           }
         },
-        { role: 'toggleDevTools', ...passthroughRegister },
+        { role: 'toggleDevTools' },
         { type: 'separator' },
-        { role: 'resetZoom', ...passthroughRegister },
-        { role: 'zoomIn', ...passthroughRegister },
-        { role: 'zoomOut', ...passthroughRegister },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
         { type: 'separator' },
-        { role: 'togglefullscreen', ...passthroughRegister }
+        { role: 'togglefullscreen' }
       ]
     },
 
@@ -272,7 +317,7 @@ function buildMenuTemplate(
     {
       label: t(locale, 'menu.window'),
       submenu: [
-        { role: 'minimize', ...passthroughRegister },
+        { role: 'minimize' },
         { role: 'zoom' },
         ...(isMac
           ? [
@@ -324,9 +369,10 @@ function buildAndSetMenu(): void {
   if (!menuOptions) {
     return
   }
-  cachedNormalMenu = Menu.buildFromTemplate(buildMenuTemplate(menuOptions, currentLocale, false))
+  const normalTemplate = buildMenuTemplate(menuOptions, currentLocale)
+  cachedNormalMenu = Menu.buildFromTemplate(normalTemplate)
   cachedPassthroughMenu = Menu.buildFromTemplate(
-    buildMenuTemplate(menuOptions, currentLocale, true)
+    toPassthroughMenuTemplate(normalTemplate, PASSTHROUGH_ROLE_ACTIONS)
   )
   applyApplicationMenuMode(windowShortcuts.getActiveMenuMode(), true)
 }

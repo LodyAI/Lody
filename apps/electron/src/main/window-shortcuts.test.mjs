@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
-import { createWindowShortcutController } from './window-shortcuts.ts'
+import { createWindowShortcutController, toPassthroughMenuTemplate } from './window-shortcuts.ts'
 
 function createFakeWindow() {
   const win = new EventEmitter()
@@ -186,4 +186,96 @@ void test('docked public browser focus leases revoke on Escape exit and stay act
   // Releasing an already-revoked lease is a no-op.
   lease.release()
   assert.equal(revokedCount, 1)
+})
+
+void test('toPassthroughMenuTemplate removes conflicting macOS/cross-platform accelerators while preserving close, app, and edit roles', () => {
+  const clicked = []
+  const makeAction = (name) => ({
+    label: name,
+    click: () => {
+      clicked.push(name)
+    }
+  })
+  const roleActions = {
+    toggleDevTools: makeAction('Toggle Developer Tools'),
+    resetZoom: makeAction('Actual Size'),
+    zoomIn: makeAction('Zoom In'),
+    zoomOut: makeAction('Zoom Out'),
+    togglefullscreen: makeAction('Toggle Full Screen'),
+    minimize: makeAction('Minimize')
+  }
+  const normalTemplate = [
+    {
+      label: 'Lody',
+      submenu: [
+        { label: 'Settings', accelerator: 'CmdOrCtrl+,', registerAccelerator: false },
+        { role: 'hide' },
+        { role: 'quit' }
+      ]
+    },
+    {
+      label: 'File',
+      submenu: [
+        { label: 'Open Project', accelerator: 'CmdOrCtrl+O' },
+        { label: 'New Session', accelerator: 'CmdOrCtrl+N' },
+        { label: 'Close', accelerator: 'CmdOrCtrl+W' }
+      ]
+    },
+    {
+      label: 'Edit',
+      submenu: [{ role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }]
+    },
+    {
+      label: 'View',
+      submenu: [
+        { label: 'Reload', accelerator: 'CmdOrCtrl+R' },
+        { label: 'Force Reload', accelerator: 'CmdOrCtrl+Shift+R' },
+        { role: 'toggleDevTools' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { role: 'togglefullscreen' }
+      ]
+    },
+    {
+      label: 'Window',
+      submenu: [{ role: 'minimize' }, { role: 'zoom' }]
+    }
+  ]
+
+  const passthrough = toPassthroughMenuTemplate(normalTemplate, roleActions)
+  const itemsByMenu = Object.fromEntries(passthrough.map((m) => [m.label, m.submenu]))
+
+  assert.equal('accelerator' in itemsByMenu.Lody[0], false)
+  assert.equal('registerAccelerator' in itemsByMenu.Lody[0], false)
+  assert.deepEqual(
+    itemsByMenu.Lody.slice(1).map((i) => i.role),
+    ['hide', 'quit']
+  )
+
+  assert.equal('accelerator' in itemsByMenu.File[0], false)
+  assert.equal('accelerator' in itemsByMenu.File[1], false)
+  assert.equal(itemsByMenu.File[2].accelerator, 'CmdOrCtrl+W')
+
+  assert.deepEqual(
+    itemsByMenu.Edit.map((i) => i.role),
+    ['copy', 'paste', 'selectAll']
+  )
+
+  assert.equal('accelerator' in itemsByMenu.View[0], false)
+  assert.equal('accelerator' in itemsByMenu.View[1], false)
+  for (const replaced of [...itemsByMenu.View.slice(2), itemsByMenu.Window[0]]) {
+    assert.equal('role' in replaced, false)
+    assert.equal('accelerator' in replaced, false)
+    replaced.click()
+  }
+  assert.deepEqual(clicked, [
+    'Toggle Developer Tools',
+    'Actual Size',
+    'Zoom In',
+    'Zoom Out',
+    'Toggle Full Screen',
+    'Minimize'
+  ])
+  assert.equal(itemsByMenu.Window[1].role, 'zoom')
 })

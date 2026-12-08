@@ -1,4 +1,4 @@
-import type { BrowserWindow } from 'electron'
+import type { BrowserWindow, MenuItemConstructorOptions } from 'electron'
 
 export type WindowShortcutMode = 'normal' | 'passthrough'
 
@@ -309,6 +309,63 @@ export function createWindowShortcutController<W extends ShortcutWindowLike = Br
       }
     }
   }
+}
+
+export type PassthroughReplacedMenuRole =
+  | 'toggleDevTools'
+  | 'resetZoom'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'togglefullscreen'
+  | 'minimize'
+
+export type PassthroughRoleActions = Record<
+  PassthroughReplacedMenuRole,
+  {
+    readonly label: string
+    readonly click: NonNullable<MenuItemConstructorOptions['click']>
+  }
+>
+
+function isPassthroughReplacedRole(
+  role: MenuItemConstructorOptions['role']
+): role is PassthroughReplacedMenuRole {
+  return (
+    role === 'toggleDevTools' ||
+    role === 'resetZoom' ||
+    role === 'zoomIn' ||
+    role === 'zoomOut' ||
+    role === 'togglefullscreen' ||
+    role === 'minimize'
+  )
+}
+
+function isPreservedPassthroughAccelerator(accelerator: string | undefined): boolean {
+  return typeof accelerator === 'string' && accelerator.toLowerCase() === 'cmdorctrl+w'
+}
+
+export function toPassthroughMenuTemplate(
+  template: readonly MenuItemConstructorOptions[],
+  roleActions: PassthroughRoleActions
+): MenuItemConstructorOptions[] {
+  return template.map((item) => {
+    if (isPassthroughReplacedRole(item.role)) {
+      const replacement = roleActions[item.role]
+      return { label: item.label ?? replacement.label, click: replacement.click }
+    }
+    const { accelerator, registerAccelerator, submenu, ...rest } = item
+    const next: MenuItemConstructorOptions = { ...rest }
+    if (isPreservedPassthroughAccelerator(accelerator)) {
+      next.accelerator = accelerator
+      if (registerAccelerator !== undefined) {
+        next.registerAccelerator = registerAccelerator
+      }
+    }
+    if (Array.isArray(submenu)) {
+      next.submenu = toPassthroughMenuTemplate(submenu, roleActions)
+    }
+    return next
+  })
 }
 
 export const windowShortcuts = createWindowShortcutController<BrowserWindow>()
