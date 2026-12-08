@@ -20,6 +20,8 @@ export interface HostSettings {
   status: HostSettingsStatus;
   /** Whether the machine advertises `harnessFeedback` (Host settings v2+). */
   feedbackSupported: boolean;
+  /** Whether updates may null a model reference to clear it (Host settings v3+). */
+  clearSupported: boolean;
   /** Merge a patch on the machine and re-read. */
   update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
   /** Re-read Host settings after a transient network failure. */
@@ -39,6 +41,7 @@ export function useHostSettings(): HostSettings {
     supported: state.hostSettingsSupported,
     status: state.hostSettingsStatus,
     feedbackSupported: state.harnessFeedbackSupported,
+    clearSupported: state.hostSettingsClearSupported,
     update,
     retry,
   };

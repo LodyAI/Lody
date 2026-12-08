@@ -432,7 +432,9 @@ export function AgentRoleForm({
                         ariaLabel={selector.label}
                         value={typeof value === 'string' ? value : null}
                         options={selector.options}
-                        onChange={onOptionChange}
+                        onChange={(next) => {
+                          if (next !== null) onOptionChange(next);
+                        }}
                         {...optionSearch}
                       />
                     ),
