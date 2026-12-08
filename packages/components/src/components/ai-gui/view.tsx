@@ -7016,6 +7016,7 @@ const UserMessageRowView = ({
                   viewStyles.userTextFrame,
                   isEditing && conversationSurface.userEditContent,
                   isEditing ? viewStyles.userTextFrameEditing : viewStyles.userTextFrameFitted,
+                  !isEditing && Boolean(userReaction) && coordinatorBubbleStyles.userTextAlignEnd,
                   hasWideContent && viewStyles.userTextFrameWide,
                   viewStyles.userTextFrameCapped
                 )}
@@ -7065,54 +7066,57 @@ const UserMessageRowView = ({
                   </div>
                 )}
               </div>
+              {coordinator && !isEditing && userReaction ? (
+                <div
+                  data-coordinator-user-reaction-row=""
+                  {...stylex.props(coordinatorBubbleStyles.userReactionRow)}
+                >
+                  <span
+                    role="status"
+                    data-coordinator-user-reaction={userReaction.emoji}
+                    data-coordinator-user-reaction-source={userReaction.source}
+                    title={t('projectMode.reaction.acknowledgedBy', {
+                      name: coordinator.botName ?? DEFAULT_BOT_NAME,
+                      defaultValue: '{{name}} acknowledged',
+                    })}
+                    {...stylex.props(
+                      coordinatorBubbleStyles.userReactionPill,
+                      Boolean(coordinator.botAvatarUrl) &&
+                        coordinatorBubbleStyles.userReactionPillWithAvatar
+                    )}
+                  >
+                    {coordinator.botAvatarUrl ? (
+                      <img
+                        src={coordinator.botAvatarUrl}
+                        alt=""
+                        aria-hidden="true"
+                        {...stylex.props(coordinatorBubbleStyles.userReactionAvatar)}
+                      />
+                    ) : null}
+                    <span
+                      aria-hidden="true"
+                      {...stylex.props(coordinatorBubbleStyles.userReactionEmoji)}
+                    >
+                      {userReaction.emoji}
+                    </span>
+                  </span>
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
         {coordinator && !isEditing ? (
-          userReaction || (userReplyCount > 0 && coordinator.onOpenThread) ? (
+          userReplyCount > 0 && coordinator.onOpenThread ? (
             <div {...stylex.props(coordinatorBubbleStyles.userReplyPillRow)}>
-              {userReplyCount > 0 && coordinator.onOpenThread ? (
-                <CoordinatorThreadReplyCountPill
-                  count={userReplyCount}
-                  onClick={() =>
-                    coordinator.onOpenThread!(
-                      userAnchorId,
-                      getCopyTextFromMessageItems(message.items, copyWorkspaceId)
-                    )
-                  }
-                />
-              ) : null}
-              {userReaction ? (
-                <span
-                  role="status"
-                  data-coordinator-user-reaction={userReaction.emoji}
-                  data-coordinator-user-reaction-source={userReaction.source}
-                  title={t('projectMode.reaction.acknowledgedBy', {
-                    name: coordinator.botName ?? DEFAULT_BOT_NAME,
-                    defaultValue: '{{name}} acknowledged',
-                  })}
-                  {...stylex.props(
-                    coordinatorBubbleStyles.userReactionPill,
-                    Boolean(coordinator.botAvatarUrl) &&
-                      coordinatorBubbleStyles.userReactionPillWithAvatar
-                  )}
-                >
-                  {coordinator.botAvatarUrl ? (
-                    <img
-                      src={coordinator.botAvatarUrl}
-                      alt=""
-                      aria-hidden="true"
-                      {...stylex.props(coordinatorBubbleStyles.userReactionAvatar)}
-                    />
-                  ) : null}
-                  <span
-                    aria-hidden="true"
-                    {...stylex.props(coordinatorBubbleStyles.userReactionEmoji)}
-                  >
-                    {userReaction.emoji}
-                  </span>
-                </span>
-              ) : null}
+              <CoordinatorThreadReplyCountPill
+                count={userReplyCount}
+                onClick={() =>
+                  coordinator.onOpenThread!(
+                    userAnchorId,
+                    getCopyTextFromMessageItems(message.items, copyWorkspaceId)
+                  )
+                }
+              />
             </div>
           ) : null
         ) : (hasTextContent ||
@@ -10100,6 +10104,16 @@ const coordinatorBubbleStyles = stylex.create({
     justifyContent: 'flex-end',
     gap: 6,
     paddingTop: 4,
+  },
+  userTextAlignEnd: {
+    marginInlineStart: 'auto',
+  },
+  userReactionRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    paddingTop: 4,
+    paddingInlineStart: 2,
   },
   userReactionPill: {
     display: 'inline-flex',
