@@ -13,7 +13,7 @@ import { handleWindowContentReady } from './window-target'
 import { installPowerStateBroadcast } from './power-state-broadcast'
 import { installLocalFileResourceProtocol } from './services/local-file-resource-protocol'
 import { app, BrowserWindow, dialog, safeStorage } from 'electron'
-import { electronApp, optimizer } from '@electron-toolkit/utils'
+import { electronApp, is } from '@electron-toolkit/utils'
 import dns from 'node:dns'
 import { writeHeapSnapshot } from 'node:v8'
 import icon from '../../resources/icon.png?asset'
@@ -70,8 +70,8 @@ import {
   bindWindowBadgeToBrowserWindows
 } from './services/window-badge-service'
 import { setupApplicationMenu, translateAppText } from './menu'
-import { isRendererReloadShortcut } from './reload-shortcut'
 import { requestRendererReload } from './renderer-recovery'
+import { windowShortcuts } from './window-shortcuts'
 import { closeProductWindowsForQuit } from './renderer-unload'
 import {
   flushElectronMainErrorReporting,
@@ -313,19 +313,16 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     const globalShortcutsService = createGlobalShortcutsService(icon)
     globalShortcutsService.registerAll()
     app.once('will-quit', () => globalShortcutsService.dispose())
-    app.on('browser-window-created', (_, window) => {
-      // Keep Electron's native Cmd/Ctrl zoom shortcuts available. The toolkit
-      // blocks Minus and shifted Equal by default when zoom is not enabled.
-      optimizer.watchWindowShortcuts(window, { zoom: true })
-      // electron-toolkit deliberately blocks the production reload shortcut.
-      // Restore the normal desktop-app behavior requested by the user while
-      // routing both reload shortcuts through the renderer reload path.
-      window.webContents.on('before-input-event', (event, input) => {
-        if (isRendererReloadShortcut(input, process.platform)) {
-          event.preventDefault()
-          requestRendererReload(window, { ignoreCache: input.shift })
+    windowShortcuts.install(app, {
+      getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
+      isDev: is.dev,
+      platform: process.platform,
+      onReload: (window, reload) => requestRendererReload(window, reload),
+      onDockedFocusExit: (window) => {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+          window.webContents.send(IPC_PUSH_CHANNELS.appPreviewFocusExit, null)
         }
-      })
+      }
     })
 
     const completeOnboarding = (window: BrowserWindow): void => {

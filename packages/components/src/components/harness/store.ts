@@ -109,6 +109,8 @@ export interface HarnessState {
   hostSettingsStatus: HostSettingsStatus;
   /** Whether the machine advertises `harnessFeedback` support (Host settings v2+). */
   harnessFeedbackSupported: boolean;
+  /** Whether the machine's Host-settings updates may null a field to clear it (v3+). */
+  hostSettingsClearSupported: boolean;
   profile: HarnessConfig;
   /**
    * Profile keys someone set through "Profile · all devices". Only these mark
@@ -148,6 +150,7 @@ const initial = (): HarnessState => ({
   hostSettingsSupported: false,
   hostSettingsStatus: 'unsupported',
   harnessFeedbackSupported: false,
+  hostSettingsClearSupported: false,
   mirroredAt: null,
   status: 'loading',
   profile: DEFAULT_PROFILE,
@@ -192,6 +195,7 @@ function hydrate() {
         hostSettingsSupported: false,
         hostSettingsStatus: 'unsupported',
         harnessFeedbackSupported: false,
+        hostSettingsClearSupported: false,
         mirroredAt: null,
         status: 'loading',
       };
@@ -212,6 +216,7 @@ function commit(next: HarnessState) {
       hostSettingsSupported: _hostSettingsSupported,
       hostSettingsStatus: _hostSettingsStatus,
       harnessFeedbackSupported: _harnessFeedbackSupported,
+      hostSettingsClearSupported: _hostSettingsClearSupported,
       mirroredAt: _mirroredAt,
       status: _status,
       ...persisted
@@ -271,6 +276,7 @@ export function availableModels(s: HarnessState) {
     return s.models.map((model) => ({
       id: model.selector,
       provider: model.providerId,
+      modelId: model.modelId,
       name: model.displayName,
       context: model.modelId,
       tier: 'balanced' as const,
@@ -334,6 +340,7 @@ export const harness = {
     options?: {
       status?: HostSettingsStatus;
       feedbackSupported?: boolean;
+      clearSupported?: boolean;
     }
   ) {
     commit({
@@ -343,6 +350,7 @@ export const harness = {
       hostSettingsStatus: options?.status ?? (supported ? 'ready' : 'unsupported'),
       harnessFeedbackSupported:
         options?.feedbackSupported ?? (supported && hostSettings?.harnessFeedback !== undefined),
+      hostSettingsClearSupported: options?.clearSupported ?? false,
     });
   },
 

@@ -4,7 +4,7 @@
 
 ## Single authority and type invariants
 
-- `SIDE_PANEL_REGISTRY` (`registry.ts`) is the single source of truth for panel cardinality (`singleton`, `keyed`, `multi`), split eligibility, detachability, `persistSelection`, `redockOnDetachedClose`, and detached window defaults. Derive kind subsets and persistence schemas from it rather than duplicating hardcoded kind sets.
+- `SIDE_PANEL_REGISTRY` (`registry.ts`) is the single source of truth for panel cardinality (`singleton`, `keyed`, `multi`), split eligibility, detachability, `persistSelection`, `redockOnDetachedClose`, `detachedShortcutPassthrough`, and detached window defaults. Derive kind subsets and persistence schemas from it rather than duplicating hardcoded kind sets.
 - Use `parseSidePanelTabId`, `createSidePanelInstance`, `normalizeSidePanelInstance`, and `groupSidePanelVisualSlots` so singleton kinds always use canonical bare IDs (`files`, `changes`, `pr`), multi-instance kinds use bare or `<kind>:<token>` IDs, `SidePanelTabSplit` only holds two distinct open docked splittable tab IDs, and tab-bar visual slots match `reorderSidePanelTabIds` (including `unsplit: true` slot mapping).
 - Keep the desktop side-panel shell (`desktopPanelShell` in `session-detail.tsx`) free of trapping stacking contexts (such as `isolation: 'isolate'` at `z-index: auto`) so `SessionSidePanelTabBar`'s `z-index: 20` header rises above `WebWorkspaceLayout`'s `z-index: 10` Electron `WindowDragStrip` and remains clickable.
 

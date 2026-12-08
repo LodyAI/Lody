@@ -15,38 +15,38 @@ type Story = StoryObj<typeof meta>;
 
 const interactive = `{@state const [value, setValue] = useState(65)}
 {@state const [enabled, setEnabled] = useState(true)}
-<card>
-  <column gap={8}>
-    <row>
-      <heading level={4}>Progress</heading>
-      <badge tone={enabled ? 'success' : 'neutral'}>{enabled ? 'On' : 'Off'}</badge>
-    </row>
-    <slider value={value} min={0} max={100} disabled={!enabled} onChange={(n) => setValue(n)} />
-    <row>
-      <switch checked={enabled} onCheckedChange={(v) => setEnabled(v)} />
-      <button onClick={() => setValue(65)}>Reset</button>
-    </row>
-  </column>
-</card>`;
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Progress</Heading>
+      <Badge tone={enabled ? 'success' : 'neutral'}>{enabled ? 'On' : 'Off'}</Badge>
+    </Row>
+    <Slider value={value} min={0} max={100} disabled={!enabled} onChange={(n) => setValue(n)} />
+    <Row>
+      <Switch checked={enabled} onCheckedChange={(v) => setEnabled(v)} />
+      <Button onClick={() => setValue(65)}>Reset</Button>
+    </Row>
+  </Column>
+</Card>`;
 
 export const Interactive: Story = {
   args: { code: interactive },
 };
 
 export const Broken: Story = {
-  args: { code: '<card><unclosed' },
+  args: { code: '<Card><unclosed' },
 };
 
 const streaming = `{@state const [value, setValue] = useState(65)}
-<card>
-  <column gap={8}>
-    <row>
-      <heading level={4}>Progress</heading>
-      <badge tone="success">live</badge>
-    </row>
-    <slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
-    <row>
-      <button onClick={() => setValue(65)}>Re`;
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Progress</Heading>
+      <Badge tone="success">live</Badge>
+    </Row>
+    <Slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
+    <Row>
+      <Button onClick={() => setValue(65)}>Re`;
 
 /** A fence still being written: committed nodes mount, the tail waits. */
 export const Streaming: Story = {
@@ -57,16 +57,16 @@ const streamingFence = `前缀文字。
 
 \`\`\`genui
 {@state const [value, setValue] = useState(65)}
-<card>
-  <column gap={8}>
-    <slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
-    <row>
-      <button onClick={() => setValue(6`;
+<Card>
+  <Column gap={8}>
+    <Slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
+    <Row>
+      <Button onClick={() => setValue(6`;
 
-const closedFence = `${streamingFence}5)}>Reset</button>
-    </row>
-  </column>
-</card>
+const closedFence = `${streamingFence}5)}>Reset</Button>
+    </Row>
+  </Column>
+</Card>
 \`\`\``;
 
 /** The real dispatch path: an unclosed ```genui fence inside markdown. */
@@ -83,7 +83,7 @@ export const InMarkdownClosed: Story = {
 const brokenFence = `前文。
 
 \`\`\`genui
-<card><slider value={v
+<Card><Slider value={v
 \`\`\`
 
 后文。`;
@@ -94,22 +94,44 @@ export const InMarkdownBroken: Story = {
   render: () => <MarkdownRenderer text={brokenFence} />,
 };
 
+const mockSchematicDoc = `分层架构示意图：
+
+\`\`\`genui
+<Mock>
+  <Mock:Row>
+    <Mock:Box tone="mid" label="Desktop" sub="Electron shell" />
+    <Mock:Box tone="mid" label="CLI & MCP" sub="Local daemon" />
+    <Mock:Box tone="mid" label="Mobile" sub="iOS & Android" />
+  </Mock:Row>
+  <Mock:Box tone="band" label="Platform Contracts & Shared UI" />
+  <Mock:Row>
+    <Mock:Box tone="soft" label="SQLite + Loro" sub="Local-first state" hint="Offline ready" />
+    <Mock:Box tone="faint" label="Cloud Relay" sub="Optional E2EE sync" hint="Zero-knowledge" />
+  </Mock:Row>
+</Mock>
+\`\`\``;
+
+export const MockSchematic: Story = {
+  args: { code: mockSchematicDoc },
+  render: () => <MarkdownRenderer text={mockSchematicDoc} />,
+};
+
 const liveDoc = `进度卡片：
 
 \`\`\`genui
 {@state const [value, setValue] = useState(65)}
-<card>
-  <column gap={8}>
-    <row>
-      <heading level={4}>Progress</heading>
-      <badge tone="success">live</badge>
-    </row>
-    <slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
-    <row>
-      <button onClick={() => setValue(65)}>Reset</button>
-    </row>
-  </column>
-</card>
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Progress</Heading>
+      <Badge tone="success">live</Badge>
+    </Row>
+    <Slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
+    <Row>
+      <Button onClick={() => setValue(65)}>Reset</Button>
+    </Row>
+  </Column>
+</Card>
 \`\`\`
 
 收尾文字。`;
@@ -134,15 +156,15 @@ export const StreamingLive: Story = {
 const sendPromptDoc = `试试下面的卡片：
 
 \`\`\`genui
-<card>
-  <column gap={8}>
-    <heading level={4}>Ask the agent</heading>
-    <row gap={8}>
-      <button onClick={() => lody.sendPrompt('Summarize this PR')}>Summarize PR</button>
-      <button onClick={() => lody.sendPrompt('Fix the failing checks')}>Fix CI</button>
-    </row>
-  </column>
-</card>
+<Card>
+  <Column gap={8}>
+    <Heading level={4}>Ask the agent</Heading>
+    <Row gap={8}>
+      <Button onClick={() => lody.sendPrompt('Summarize this PR')}>Summarize PR</Button>
+      <Button onClick={() => lody.sendPrompt('Fix the failing checks')}>Fix CI</Button>
+    </Row>
+  </Column>
+</Card>
 \`\`\``;
 
 /** `lody.sendPrompt` rides the host's ordinary send path (logged here). */

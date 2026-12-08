@@ -28,6 +28,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/desktop-log-core.test.mjs',
       'src/main/renderer-hang-watchdog.test.mjs',
       'src/main/close-focused-tab-or-window.test.mjs',
+      'src/main/window-shortcuts.test.mjs',
       'src/main/companion-window-policy.test.mjs',
       'src/main/today-window-lifecycle.test.mjs',
       'src/main/embed-frames.test.mjs',
