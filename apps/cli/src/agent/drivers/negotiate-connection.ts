@@ -119,6 +119,7 @@ const createDetachableNegotiationValve = (
   options: {
     readonly injectV1ClientCapabilities?: acp.ClientCapabilities;
     readonly injectV1TopLevelMeta?: Record<string, unknown>;
+    readonly injectV1ClientInfo?: acp.Implementation;
   }
 ): DetachableValve => {
   const rawReader = rawStream.readable.getReader();
@@ -293,7 +294,12 @@ const createDetachableNegotiationValve = (
         initRequestId = message.id as string | number | null;
         const msgParams =
           'params' in message && isPlainRecord(message.params) ? message.params : null;
-        if (msgParams && (options.injectV1ClientCapabilities || options.injectV1TopLevelMeta)) {
+        if (
+          msgParams &&
+          (options.injectV1ClientCapabilities ||
+            options.injectV1TopLevelMeta ||
+            options.injectV1ClientInfo)
+        ) {
           const existingMeta = isPlainRecord(msgParams._meta) ? msgParams._meta : undefined;
           const mergedMeta =
             existingMeta || options.injectV1TopLevelMeta
@@ -306,6 +312,7 @@ const createDetachableNegotiationValve = (
               ...(options.injectV1ClientCapabilities
                 ? { clientCapabilities: options.injectV1ClientCapabilities }
                 : {}),
+              ...(options.injectV1ClientInfo ? { clientInfo: options.injectV1ClientInfo } : {}),
               ...(mergedMeta ? { _meta: mergedMeta } : {}),
             },
           } as acp.AnyMessage;
@@ -457,6 +464,7 @@ export const negotiateWireDriverOnStream = async (
     injectV1TopLevelMeta: isPlainRecord(params.v1InitRequest._meta)
       ? params.v1InitRequest._meta
       : undefined,
+    injectV1ClientInfo: params.v1InitRequest.clientInfo ?? undefined,
   });
 
   const v2Conn = connectV2WireDriver(valve.valveStream, params.v2Callbacks);
