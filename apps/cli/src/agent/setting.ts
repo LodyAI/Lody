@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import minimaxPackageJson from '../../../../packages/acp-extension-minimax-code/package.json';
 
 import {
   type AgentConfigCliType,
@@ -182,6 +183,8 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 
 // User-managed version; refresh capabilities explicitly after upgrading.
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
+export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
+const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
 const SORBET_ACP_VERSION = '0.1.0-alpha.41';
@@ -278,6 +281,12 @@ registryAgentsById.dimcode = {
   name: 'DimCode',
   version: '0.5.12',
   distribution: { npx: { package: 'dimcode@0.5.12', args: ['acp'] } },
+};
+registryAgentsById['minimax-code'] = {
+  id: 'minimax-code',
+  name: 'MiniMax Code',
+  version: '0.7.9',
+  distribution: { npx: { package: '@minimax-ai/code-acp@0.7.9', args: ['acp'] } },
 };
 registryAgentsById.devin = {
   id: 'devin',
@@ -402,6 +411,9 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'dimcode') {
         return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'minimax') {
+        return BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -682,7 +694,7 @@ async function resolveManagedRuntimeForLaunch(
 }
 
 export function resolveCliAdapterEntry(
-  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp'
+  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp' | 'minimax-acp'
 ): [string] {
   const argvEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
   const candidates: string[] = [];
@@ -743,6 +755,14 @@ async function resolveBuiltinACPProcessLaunch(
       args: ['acp', ...(input.extraArgs ?? [])],
       // Version changes belong to the user, including standalone installations.
       env: { DIMCODE_DISABLE_AUTOUPDATE: '1', DIMCODE_AUTOUPDATE: '0' },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
+  if (input.agentType === 'minimax') {
+    const [adapterPath] = resolveCliAdapterEntry('minimax-acp');
+    return {
+      command: getCliNodeExecutable(),
+      args: [adapterPath, ...(input.extraArgs ?? [])],
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }

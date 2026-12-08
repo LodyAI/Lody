@@ -162,7 +162,8 @@ const acpAdapterRoots = [
   'packages/acp-extension-codex',
   'packages/acp-extension-devin',
   'packages/acp-extension-dsh',
-  'packages/acp-extension-grok'
+  'packages/acp-extension-grok',
+  'packages/acp-extension-minimax-code'
 ].map((p) => path.join(ossRoot, p))
 const acpAdaptersStamp = hashTree([...workspaceManifestInputs, ...acpAdapterRoots])
 const acpAdaptersBuilt =

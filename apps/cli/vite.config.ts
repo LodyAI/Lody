@@ -7,6 +7,7 @@ import { validateNightlyBuildIdentity } from '../electron/nightly-candidate.mjs'
 import { validateNightlyVersion } from '../electron/nightly-version.mjs';
 import { isLoroStreamsWebSocketEnabled } from '../../packages/shared/src/loro-streams-websocket';
 import { devinRuntimeContractPlugin } from './scripts/devin-runtime-contract.mjs';
+import { minimaxRuntimeContractPlugin } from './scripts/minimax-runtime-contract.mjs';
 import { externalWasmPlugin } from './scripts/external-wasm.mjs';
 import { inlinePackageManifestPlugin } from './scripts/inline-package-manifest.mjs';
 import { workspaceModuleSideEffects } from './scripts/workspace-module-side-effects.mjs';
@@ -134,6 +135,7 @@ const adapterEntries = {
   'deepseek-acp': path.resolve(__dirname, 'src/deepseek-acp-entry.ts'),
   'devin-acp': path.resolve(__dirname, 'src/devin-acp-entry.ts'),
   'grok-acp': path.resolve(__dirname, 'src/grok-acp-entry.ts'),
+  'minimax-acp': path.resolve(__dirname, 'src/minimax-acp-entry.ts'),
 };
 
 export default defineConfig(({ mode }) => ({
@@ -145,6 +147,7 @@ export default defineConfig(({ mode }) => ({
     externalWasmPlugin(),
     inlinePackageManifestPlugin(),
     devinRuntimeContractPlugin(),
+    minimaxRuntimeContractPlugin(),
     {
       name: 'lody-cli-desktop-provenance',
       generateBundle() {

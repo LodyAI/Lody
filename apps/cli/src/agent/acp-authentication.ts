@@ -1313,15 +1313,33 @@ export class AcpAuthenticationManager {
                     return { action: 'decline' };
                   }
                   const authorizationUrl = raw.url;
+                  const message =
+                    typeof raw.message === 'string'
+                      ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
+                      : undefined;
+                  const parsedUrlCode = (() => {
+                    try {
+                      const queryCode = new URL(authorizationUrl).searchParams
+                        .get('user_code')
+                        ?.trim();
+                      if (queryCode && queryCode.length <= 128) return queryCode;
+                    } catch {
+                      // URL already passed isAllowedAuthorizationUrl.
+                    }
+                    const msgCode =
+                      message &&
+                      /(?:verification|user)\s*code:\s*([A-Za-z0-9_-]{4,32})\b/iu.exec(
+                        message
+                      )?.[1];
+                    return msgCode?.trim() || undefined;
+                  })();
                   const input = await awaitElicitationInput(signal, (interactionId) => {
                     options.onProgress?.({
                       status: 'authorization',
                       authorizationUrl,
+                      ...(parsedUrlCode ? { userCode: parsedUrlCode } : {}),
                       interactionId,
-                      message:
-                        typeof raw.message === 'string'
-                          ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
-                          : undefined,
+                      message,
                       requiresAuthorizationConsent: true,
                     });
                   });
