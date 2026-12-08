@@ -466,20 +466,19 @@ export function PluginInstallationSettings({
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
   useSyncExternalStore(subscribe, snapshot, snapshot);
-  return installationSettingsSlots(entry, { workspacePages, page })
-    .map((s) => (
-      <section key={s.key}>
-        {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
-        {s.render({
-          workspace: { workspaceId: entry.workspaceId },
-          ...(s.kind === 'settings'
-            ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
-            : {}),
-          pluginId: entry.pluginId,
-          version: s.version ?? entry.dev.manifest.version,
-        })}
-      </section>
-    ));
+  return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
+    <section key={s.key}>
+      {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
+      {s.render({
+        workspace: { workspaceId: entry.workspaceId },
+        ...(s.kind === 'settings'
+          ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
+          : {}),
+        pluginId: entry.pluginId,
+        version: s.version ?? entry.dev.manifest.version,
+      })}
+    </section>
+  ));
 }
 
 export function usePluginSlot(

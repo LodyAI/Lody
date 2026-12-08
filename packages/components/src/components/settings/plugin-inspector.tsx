@@ -1551,7 +1551,12 @@ function PluginAuthorMeta({
   if (!author) return null;
   const content = author.official ? (
     <span {...stylex.props(styles.authorInline)}>
-      <BadgeCheck size={12} strokeWidth={2.1} aria-hidden="true" {...stylex.props(styles.officialCheck)} />
+      <BadgeCheck
+        size={12}
+        strokeWidth={2.1}
+        aria-hidden="true"
+        {...stylex.props(styles.officialCheck)}
+      />
       <span>{author.name}</span>
     </span>
   ) : (
@@ -1694,11 +1699,7 @@ function PluginCatalogCard({
       data-plugin-enabled={isEnabled ? 'true' : 'false'}
       {...stylex.props(styles.pluginCard)}
     >
-      <button
-        type="button"
-        onClick={() => onOpenDetail()}
-        {...stylex.props(styles.pluginCardMain)}
-      >
+      <button type="button" onClick={() => onOpenDetail()} {...stylex.props(styles.pluginCardMain)}>
         <PluginAppTile manifest={manifest} enabled={isEnabled} />
         <div {...stylex.props(styles.cardBody)}>
           <div {...stylex.props(styles.cardTitleRow)}>
@@ -1733,9 +1734,7 @@ function PluginCatalogCard({
             ) : null}
           </div>
 
-          {description ? (
-            <p {...stylex.props(styles.cardDescription)}>{description}</p>
-          ) : null}
+          {description ? <p {...stylex.props(styles.cardDescription)}>{description}</p> : null}
 
           <div {...stylex.props(styles.cardMetaRow)}>
             {author ? (
