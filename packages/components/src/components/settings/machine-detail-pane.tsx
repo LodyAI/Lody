@@ -1130,7 +1130,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                 agentConfigs={configs}
                 onOpenSession={onOpenMonitorSession}
                 onTerminateSession={onTerminateMonitorSession}
-              offlineActions={offlineSettingsActions}
+                offlineActions={offlineSettingsActions}
               />
             ) : null}
 
@@ -1737,7 +1737,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                     agentConfigs={configs}
                     onOpenSession={onOpenMonitorSession}
                     onTerminateSession={onTerminateMonitorSession}
-              offlineActions={offlineSettingsActions}
+                    offlineActions={offlineSettingsActions}
                   />
                 ) : null}
               </>
@@ -1905,14 +1905,12 @@ function AvailableProviders({
     () =>
       listAddableProviders(t).filter(
         (provider) =>
-          !configs.some((config) => {
-            const brandId = resolveAgentBrandId(config);
-            return provider.brandId
-              ? brandId === provider.brandId
-              : !brandId &&
-                  config.cliType === provider.cliType &&
-                  config.agentType === provider.agentType;
-          })
+          !configs.some(
+            (config) =>
+              !resolveAgentBrandId(config) &&
+              config.cliType === provider.cliType &&
+              config.agentType === provider.agentType
+          )
       ),
     [configs, t]
   );
@@ -1939,7 +1937,6 @@ function AvailableProviders({
               <AgentIcon
                 cliType={provider.cliType}
                 agentType={provider.agentType}
-                brandId={provider.brandId}
                 className={stylex.props(styles.wallGlyph).className}
               />
             </span>

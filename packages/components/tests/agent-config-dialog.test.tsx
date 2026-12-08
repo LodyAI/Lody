@@ -754,16 +754,7 @@ describe('AgentConfigDialog', () => {
     expect(
       getOptionButtons().some((option) => option.textContent?.includes('DeepSeek over Claude Code'))
     ).toBe(false);
-    expect(
-      getOptionButtons()
-        .slice(11, 15)
-        .map((option) => option.textContent)
-    ).toEqual([
-      expect.stringContaining('GLM over Claude Code'),
-      expect.stringContaining('MiMo over Claude Code'),
-      expect.stringContaining('MiniMax over Claude Code'),
-      expect.stringContaining('Custom command'),
-    ]);
+    expect(getOptionButtons()[11]?.textContent).toContain('Custom command');
     expect(
       listAddableProviders(i18next.t).some(
         (provider) =>
@@ -883,6 +874,37 @@ describe('AgentConfigDialog', () => {
     });
   });
 
+  it('offers no presets to browse while keeping manual provider types', async () => {
+    await renderDialog(
+      { kind: 'create' },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(document.body.textContent).not.toContain('Presets');
+    for (const name of ['GLM over', 'MiMo over', 'MiniMax over']) {
+      expect(getOptionButtons().some((option) => option.textContent?.includes(name))).toBe(false);
+    }
+    expect(listAddableProviders(i18next.t).every((p) => p.cliType === 'builtin')).toBe(true);
+
+    const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search"]');
+    expect(search).not.toBeNull();
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(search, 'glm');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getOptionButtons().some((option) => option.textContent?.includes('GLM over'))).toBe(
+      false
+    );
+
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(search, '');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => getOptionByText('Custom command').click());
+    expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
+  });
+
   it('leaves Lody Agent to its own settings page even while its beta is on', async () => {
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, true);
@@ -918,7 +940,8 @@ describe('AgentConfigDialog', () => {
       { kind: 'create', initialForm: glmForm ?? undefined },
       createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
     );
-    expect(getSelectedOption()?.textContent).toContain('GLM over Claude Code');
+    expect(getSelectedOption()).toBeUndefined();
+    expect(document.body.querySelector('#preset-token')).not.toBeNull();
 
     const customForm = buildCreateFormFromLinkTarget({ kind: 'custom' }, i18next.t);
     await renderDialog(

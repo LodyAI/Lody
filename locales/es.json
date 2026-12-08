@@ -3907,7 +3907,6 @@
   "settings.agent.dialog.runtimeOverride.test": "Probar runtime",
   "settings.agent.dialog.group.builtin": "Integrados",
   "settings.agent.dialog.group.custom": "Personalizado",
-  "settings.agent.dialog.group.presets": "Preestablecidos",
   "settings.agent.dialog.group.registry": "Proveedor ACP",
   "settings.agent.dialog.noResults": "Ningún proveedor coincide con esa búsqueda",
   "settings.agent.dialog.deepseek.apiKeyHelp": "Se guarda con este proveedor y se inyecta como DEEPSEEK_API_KEY cuando inicia DSH.",
