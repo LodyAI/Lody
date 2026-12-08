@@ -1,0 +1,81 @@
+---
+title: Lody Cloud Machine
+description: 'Un entorno Linux administrado en la nube integrado en tu espacio de trabajo de Lody: entra en suspensión en caliente tras 5 minutos de inactividad conservando memoria y disco, usa directamente tus repositorios autorizados de GitHub y avanzará hacia facturación por uso real de CPU y memoria.'
+---
+
+# Lody Cloud Machine
+
+**Lody Cloud Machine** es un entorno de desarrollo Linux en la nube integrado directamente en tu espacio de trabajo de Lody. Pertenece al espacio de trabajo —no al portátil ni a la cuenta personal de un miembro concreto—, de modo que cualquier integrante del equipo puede seleccionarlo y usarlo cuando lo necesite.
+
+Complementa o sustituye a las máquinas locales cuando:
+
+- **Falta capacidad local**: los agentes de programación consumen mucha CPU al compilar, comprobar tipos, ejecutar linters y correr suites completas de pruebas, sobre todo en sesiones paralelas. Un portátil se satura rápido, mientras que alquilar una VM potente en la nube 24/7 para picos intermitentes resulta caro.
+- **No depende de un portátil encendido**: puedes lanzar una corrección desde el móvil o [entregar una sesión activa a un compañero](/es/docs/session-handoff/) sin que el equipo de nadie tenga que permanecer despierto.
+- **Tareas programadas fiables**: ejecuta [tareas programadas](/es/docs/scheduled-tasks) en horarios fijos sin dejar un ordenador personal encendido toda la noche.
+
+## Tamaños de cómputo y entorno preinstalado
+
+Puedes elegir y ajustar la capacidad de cómputo según tu carga de trabajo:
+
+| Tamaño            | Ideal para                                        |
+| ----------------- | ------------------------------------------------- |
+| `4 vCPU · 8 GB`   | Tamaño predeterminado para desarrollo diario      |
+| `8 vCPU · 16 GB`  | Repositorios medianos y pruebas en paralelo       |
+| `16 vCPU · 32 GB` | Compilaciones pesadas y verificación multi-sesión |
+
+Puedes cambiar el tamaño en cualquier momento desde **Configuración → Máquinas**. El cambio realiza un reinicio breve de 10–20 segundos y conserva todos los archivos en disco.
+
+Cada Cloud Machine incluye almacenamiento persistente y viene con Node.js, pnpm, Git, GitHub CLI (`gh`), Python, ripgrep, `build-essential`, `jq` y Lody CLI preinstalados. Las dependencias, herramientas y cachés de compilación que instales permanecen en disco.
+
+## Suspensión en caliente automática y activación bajo demanda
+
+Lody Cloud Machine gestiona automáticamente la suspensión y la activación según si hay trabajo real en curso:
+
+- **Nunca se suspende a mitad de una tarea**: mientras un turno del agente siga ejecutándose —ya sea corriendo compilaciones y pruebas largas o esperando la respuesta del modelo— o haya operaciones remotas en curso (archivos, Git o sincronización de sesión), Lody mantiene la máquina despierta y **no** inicia el temporizador de inactividad.
+- **Cómo se determinan los «5 minutos de inactividad»**: la cuenta atrás de 5 minutos solo empieza cuando todas las tareas en ejecución han terminado (o el agente se ha detenido esperando tu aprobación) y no hay nuevos mensajes, aprobaciones ni interacciones. Cualquier nueva actividad reinicia el contador al instante; solo tras 5 minutos seguidos sin actividad entra automáticamente en suspensión en caliente.
+- **La suspensión en caliente conserva memoria y disco**: además de preservar los archivos en disco (repositorios clonados, [worktrees](/es/docs/worktrees), dependencias y cachés), **también conserva el estado en memoria y los procesos en ejecución**. Al despertar, continúa donde lo dejó en lugar de arrancar en frío desde cero.
+- **Activación automática sin fricción**: no hace falta encender una VM manualmente. Seleccionar la máquina en Lody, abrir una sesión existente, enviar un mensaje o aprobar una acción la despierta automáticamente.
+- **Las tareas programadas también la despiertan**: cuando una [tarea programada](/es/docs/scheduled-tasks) (cron, intervalo o ejecución única) apunta a una Cloud Machine, Lody la despierta justo antes de la hora programada y permite que vuelva a suspenderse al terminar.
+
+<Callout type="info">
+  Si un proceso breve en segundo plano (por ejemplo, un servidor de desarrollo temporal para vista previa) necesita mantener la máquina despierta tras terminar el turno, ejecútalo con `lody cloud-keepalive --for <duración> -- <comando>` (máximo 2 horas; se libera al salir el comando). También puedes despertarla o suspenderla manualmente en **Configuración → Máquinas**.
+</Callout>
+
+## Uso directo de tus repositorios autorizados de GitHub
+
+Lody Cloud Machine aprovecha directamente la [integración con GitHub](/es/docs/github) de Lody, sin tener que generar claves SSH, copiar Personal Access Tokens ni ejecutar `gh auth login` a mano:
+
+1. Una vez autorizados los repositorios del espacio de trabajo mediante la GitHub App de Lody, selecciona la Cloud Machine desde escritorio, web o móvil, elige repositorio y rama, y empieza una sesión.
+2. Lody clona automáticamente el repositorio en la máquina en la nube y crea un [worktree](/es/docs/worktrees) aislado para la rama elegida, evitando interferencias entre sesiones paralelas.
+3. Las credenciales se emiten bajo demanda mediante el agente de credenciales de Lody, usando por defecto tokens efímeros limitados a un solo repositorio en lugar de guardar `GH_TOKEN` permanentes o claves SSH privadas en disco.
+4. Si activas tu **identidad personal de GitHub** en configuración, los PRs, comentarios de revisión y fusiones se ejecutan con tu cuenta personal; los demás miembros del espacio de trabajo nunca heredan tus credenciales personales.
+
+Mencionar `@` Issues o Pull Requests, seguir el estado de CI, sincronizar [comentarios en línea del diff](/es/docs/diff-comments) con GitHub y hacer Commit & Push automático funcionan igual que en una máquina local.
+
+## Próxima facturación por uso real
+
+El trabajo de desarrollo y verificación con agentes es **intermitente por naturaleza**: compilar y correr suites completas exige mucha CPU y memoria, pero gran parte del tiempo la máquina espera respuestas del modelo, revisiones humanas o permanece inactiva fuera del horario laboral. Las VMs tradicionales en la nube cobran 24/7 por la especificación completa asignada.
+
+La futura facturación de Lody Cloud Machine será estrictamente **por uso**, vinculada únicamente al **consumo real de CPU y memoria**:
+
+- **Cero consumo de cómputo mientras duerme**: junto con la suspensión en caliente tras 5 minutos de inactividad, las noches, esperas de revisión y pausas entre tareas programadas no generan uso de cómputo.
+- **Pago por consumo real al estar despierta**: no hace falta elegir una máquina demasiado pequeña que sufra con las pruebas para ahorrar costes, ni pagar por capacidad ociosa mientras el agente espera al modelo.
+
+## Estado actual y limitaciones
+
+- **Beta**: Lody Cloud Machine está actualmente en fase Beta. La facturación por uso real de CPU y memoria llegará en una próxima versión.
+- **Tipo de espacio de trabajo**: actualmente compatible solo con espacios de trabajo estándar; el soporte para [espacios de trabajo cifrados](/es/docs/encrypted-workspaces) está previsto para una versión futura.
+
+## Preguntas frecuentes
+
+### ¿Se suspenderá la máquina en medio de una compilación o batería de pruebas larga?
+
+No. Mientras un turno del agente siga ejecutándose —incluidas compilaciones largas, pruebas o esperas de respuesta del modelo—, Lody mantiene la máquina despierta y no inicia el temporizador de 5 minutos. La cuenta atrás solo comienza cuando terminan todas las tareas activas (o el agente pausa esperando tu aprobación) y pasan 5 minutos seguidos sin nueva actividad.
+
+### ¿Se pierden las herramientas instaladas, los repositorios o los procesos al suspenderse?
+
+No. Los archivos en disco (repositorios clonados, worktrees, dependencias, cachés y herramientas) persisten entre suspensiones, y la suspensión en caliente conserva también la memoria y los procesos en ejecución para reanudar donde se quedó. Solo un cambio explícito de tamaño de cómputo reinicia los procesos en ejecución, manteniendo intactos los archivos en disco.
+
+### Si mi equipo comparte una Cloud Machine, ¿mis compañeros pueden usar mis credenciales personales de GitHub?
+
+No. El agente de credenciales emite tokens según el solicitante y el repositorio. Por defecto se usan tokens efímeros de un solo repositorio de la GitHub App del espacio de trabajo, e incluso si activas tu identidad personal de GitHub, ningún otro miembro hereda tus credenciales personales.
