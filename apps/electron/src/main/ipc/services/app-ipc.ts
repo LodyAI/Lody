@@ -26,6 +26,7 @@ import {
   updateTodayCompanion
 } from '../../today-windows'
 import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../detached-panel-windows'
+import { windowShortcuts } from '../../window-shortcuts'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
@@ -272,6 +273,15 @@ export class AppIpc extends ProductWindowIpcService {
       throw new Error('Invalid detached panel action')
     }
     return updateDetachedPanelWindow(owner, name, DetachedPanelWindowActionSchema.parse(rawAction))
+  }
+
+  /** Enables or disables docked preview shortcut passthrough for the calling window. */
+  @IpcMethod()
+  async setPreviewShortcutPassthrough(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('Invalid preview shortcut passthrough value')
+    }
+    windowShortcuts.setDockedRendererFocus(this.getSenderWindow(), enabled)
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */

@@ -4,6 +4,7 @@ import {
   type ElectronPublicBrowserBounds,
   type ElectronPublicBrowserState,
   type ElectronPublicBrowserInteraction,
+  type ElectronPublicBrowserFocusEvent,
   type IpcPushMap,
   type IpcSendMap,
   type SendLocalSessionControlResult,
@@ -73,7 +74,9 @@ const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPu
     'auth.loginState': ElectronLoginStateSchema,
     'app.deepLink': z.string(),
     'app.menuAction': z.string(),
+    'app.previewFocusExit': z.null(),
     'app.fullscreen': z.boolean(),
+    'publicBrowser.focus': z.object({ browserId: z.string().min(1), focused: z.boolean() }).strict(),
     'app.companionFullscreen': z
       .object({ name: z.string().min(1), fullscreen: z.boolean() })
       .strict(),
@@ -179,5 +182,7 @@ export function getPublicBrowserBridge() {
       onIpcEvent('publicBrowser.state', handler),
     onInteraction: (handler: (event: ElectronPublicBrowserInteraction) => void) =>
       onIpcEvent('publicBrowser.interaction', handler),
+    onFocus: (handler: (event: ElectronPublicBrowserFocusEvent) => void) =>
+      onIpcEvent('publicBrowser.focus', handler),
   };
 }

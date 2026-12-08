@@ -29,6 +29,10 @@ import {
   useManagedPreviewFrame,
   type ManagedPreviewFrameOptions,
 } from './use-managed-preview-frame';
+import {
+  useManagedPreviewFocus,
+  type DockedPreviewFocusTarget,
+} from './use-managed-preview-focus';
 
 const s = stylex.create({
   ta: {
@@ -105,7 +109,14 @@ const draftPos = (
 
 type Props = Omit<
   ManagedPreviewFrameOptions,
-  'hostRef' | 'sessionId' | 'title' | 'invalidRuntimeUrlMessage' | 'onRuntimeMessage'
+  | 'hostRef'
+  | 'sessionId'
+  | 'title'
+  | 'invalidRuntimeUrlMessage'
+  | 'onRuntimeMessage'
+  | 'captureEscape'
+  | 'onFrameFocus'
+  | 'onFrameExitFocus'
 > & {
   session: SessionMeta;
   cacheKey?: string;
@@ -113,6 +124,7 @@ type Props = Omit<
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (r: VisualAnnotationReferencePayload) => boolean | void;
   onToggleVisualAnnotationInChat?: (r: VisualAnnotationReferencePayload) => boolean | void;
+  focusCapture?: DockedPreviewFocusTarget;
 };
 
 export function ManagedPreviewSurface(p: Props) {
@@ -169,12 +181,20 @@ export function ManagedPreviewSurface(p: Props) {
     })
   );
   const tx = React.startTransition;
-  const { iframeLoaded, postToPreview, mapRuntimeUrl } = useManagedPreviewFrame({
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const { captureEscape, onFrameFocus, onFrameExitFocus } = useManagedPreviewFocus(
+    frameRef,
+    p.focusCapture
+  );
+  const { iframeRef, iframeLoaded, postToPreview, mapRuntimeUrl } = useManagedPreviewFrame({
     ...p,
     hostRef,
     sessionId: p.cacheKey ?? p.session.id,
     title: t('sessions.browser.managedFrameTitle', 'Managed preview'),
+    captureEscape,
     invalidRuntimeUrlMessage: invalidUrlMsg,
+    onFrameFocus,
+    onFrameExitFocus,
     onBrowserStateChange: (st) => (p.onBrowserStateChange?.(st), sendAnchors(tracked)),
     onRuntimeMessage: (data) => {
       if (isResolvedMsg(data)) {
@@ -191,6 +211,10 @@ export function ManagedPreviewSurface(p: Props) {
       }
     },
   });
+  useLayoutEffect(() => {
+    frameRef.current = iframeRef.current;
+  });
+
   useLayoutEffect(() => {
     const el = surfRef.current;
     if (!el) return;

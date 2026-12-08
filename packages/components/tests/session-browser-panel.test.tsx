@@ -16,6 +16,11 @@ import { clearManagedPreviewFrame } from '../src/components/sessions/managed-pre
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { writeTextToClipboard } from '../src/lib/clipboard';
 import * as Resume from '../src/components/sessions/session-browser-resume-state';
+import {
+  enterPreviewFocus,
+  isPreviewFocusCaptured,
+  resetPreviewFocusCaptureForTest,
+} from '../src/lib/commands/preview-focus-capture';
 
 const pubRender = vi.hoisted(() => vi.fn());
 let lastMgdNav: ((url: string) => void) | null = null;
@@ -34,12 +39,14 @@ vi.mock('../src/components/sessions/public-browser-surface', () => ({
   PublicBrowserSurface: (p: {
     navigationRequest: { id: number; url: string } | null;
     onStateChange: (s: S.ElectronPublicBrowserState) => void;
+    focusCapture?: { id: string };
   }) => (
     pubRender(p),
     createElement('div', {
       'data-testid': 'public-browser',
       'data-url': p.navigationRequest?.url ?? '',
       'data-navigation-request-id': p.navigationRequest?.id ?? 'restore',
+      'data-focus-capture-id': p.focusCapture?.id ?? '',
     })
   ),
 }));
@@ -48,12 +55,14 @@ vi.mock('../src/components/sessions/managed-preview-surface', () => ({
     viewerUrl: string;
     logicalUrl: string;
     onNavigationRequest: (u: string) => void;
+    focusCapture?: { id: string };
   }) => (
     (lastMgdNav = p.onNavigationRequest),
     createElement('div', {
       'data-testid': 'managed-preview',
       'data-viewer-url': p.viewerUrl,
       'data-logical-url': p.logicalUrl,
+      'data-focus-capture-id': p.focusCapture?.id ?? '',
     })
   ),
 }));
@@ -916,5 +925,37 @@ describe('SessionBrowserPanel controller', () => {
       true,
       'https://preload-fast.trycloudflare.com/dashboard?mode=dev',
     ]);
+  });
+
+  it('shows docked preview focus indicator, captures shortcuts, and exits via the Esc pill', async () => {
+    resetPreviewFocusCaptureForTest();
+    const t = mkRt({ plane: 'local' });
+    const el = await mountPanel(t.runtime);
+    await enterAddr(el, 'https://example.com/');
+
+    const latestPubProps = pubRender.mock.calls.at(-1)?.[0] as {
+      focusCapture?: { id: string };
+    };
+    const focusId = latestPubProps.focusCapture?.id;
+    expect(focusId).toBeTruthy();
+    expect(q(el, '[data-testid="preview-focus-indicator"]')).toBeNull();
+
+    const onExit = vi.fn();
+    await act(async () => {
+      enterPreviewFocus(focusId!, { source: 'native-web-contents', onExit });
+    });
+    const indicator = q<HTMLButtonElement>(el, '[data-testid="preview-focus-indicator"]');
+    expect(indicator).not.toBeNull();
+    expect(q(el, '[data-lody-preview-focused="true"]')).not.toBeNull();
+    expect(isPreviewFocusCaptured(focusId)).toBe(true);
+
+    await act(async () => {
+      indicator?.click();
+    });
+    expect(onExit).toHaveBeenCalledTimes(1);
+    expect(q(el, '[data-testid="preview-focus-indicator"]')).toBeNull();
+    expect(q(el, '[data-lody-preview-focused="true"]')).toBeNull();
+    expect(isPreviewFocusCaptured(focusId)).toBe(false);
+    resetPreviewFocusCaptureForTest();
   });
 });

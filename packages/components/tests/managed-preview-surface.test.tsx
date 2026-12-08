@@ -10,6 +10,10 @@ import * as VA from '@lody/shared/visual-annotation-types';
 import { userAtom } from '../src/atoms';
 import { ManagedPreviewSurface } from '../src/components/sessions/managed-preview-surface';
 import * as Cache from '../src/components/sessions/managed-preview-frame-cache';
+import {
+  isPreviewFocusCaptured,
+  resetPreviewFocusCaptureForTest,
+} from '../src/lib/commands/preview-focus-capture';
 
 const mocks = vi.hoisted(() => ({ comments: [], createComment: vi.fn() }));
 vi.mock('react-i18next', () => ({
@@ -173,6 +177,7 @@ describe('ManagedPreviewSurface', () => {
   afterEach(async () => {
     if (root) await act(async () => root?.unmount());
     Cache.clearManagedPreviewFrame(session.id);
+    resetPreviewFocusCaptureForTest();
     ((root = undefined), box?.remove(), (box = undefined));
     (vi.clearAllMocks(), vi.restoreAllMocks(), vi.useRealTimers());
   });
@@ -403,7 +408,7 @@ describe('ManagedPreviewSurface', () => {
     const pm = spyPost(f);
     await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_READY_MESSAGE_TYPE });
     expect(pm).toHaveBeenCalledWith(
-      { type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: false },
+      { type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: false, captureEscape: false },
       V_ORG
     );
     expect(out()).toBe('loading;unavailable;no error');
@@ -421,6 +426,74 @@ describe('ManagedPreviewSurface', () => {
     f.src = `${V_ORG}/error`;
     await act(async () => q<HTMLButtonElement>('button')?.click());
     expect(f.src).toBe(V_URL);
+  });
+
+  it('manages docked iframe focus capture across pointerdown, blocking overlays, and Escape', async () => {
+    const returnEl = document.body.appendChild(document.createElement('div'));
+    returnEl.tabIndex = -1;
+    const otherBtn = document.body.appendChild(document.createElement('button'));
+
+    try {
+      await mount(
+        <ManagedPreviewSurface
+          session={session}
+          viewerUrl={V_URL}
+          logicalUrl="http://localhost:5173/"
+          annotationEnabled={false}
+          onAnnotationAvailabilityChange={vi.fn()}
+          onLoadingChange={vi.fn()}
+          onRuntimeError={vi.fn()}
+          focusCapture={{ id: 'docked-test', returnFocusTo: { current: returnEl } }}
+        />
+      );
+      const f = q<HTMLIFrameElement>('iframe')!;
+      const pm = spyPost(f);
+      await load(f);
+
+      await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_READY_MESSAGE_TYPE });
+      expect(pm).toHaveBeenCalledWith(
+        { type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: false, captureEscape: true },
+        V_ORG
+      );
+
+      await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_FOCUS_MESSAGE_TYPE });
+      expect(isPreviewFocusCaptured('docked-test')).toBe(true);
+
+      // Clicking elsewhere releases capture passively without stealing focus from otherBtn.
+      await act(async () => {
+        otherBtn.focus();
+        otherBtn.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      });
+      expect(isPreviewFocusCaptured('docked-test')).toBe(false);
+      expect(document.activeElement).toBe(otherBtn);
+
+      // Opening a blocking Base UI dialog releases capture and blocks re-entry while open.
+      await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_FOCUS_MESSAGE_TYPE });
+      expect(isPreviewFocusCaptured('docked-test')).toBe(true);
+      const dialog = document.body.appendChild(document.createElement('div'));
+      dialog.setAttribute('role', 'dialog');
+      dialog.setAttribute('data-open', '');
+      try {
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(isPreviewFocusCaptured('docked-test')).toBe(false);
+        await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_FOCUS_MESSAGE_TYPE });
+        expect(isPreviewFocusCaptured('docked-test')).toBe(false);
+      } finally {
+        dialog.remove();
+      }
+
+      // Explicit Escape exit clears capture and returns focus to returnFocusTo.
+      await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_FOCUS_MESSAGE_TYPE });
+      expect(isPreviewFocusCaptured('docked-test')).toBe(true);
+      await send(V_ORG, f.contentWindow, { type: VA.MANAGED_BROWSER_EXIT_FOCUS_MESSAGE_TYPE });
+      expect(isPreviewFocusCaptured('docked-test')).toBe(false);
+      expect(document.activeElement).toBe(returnEl);
+    } finally {
+      returnEl.remove();
+      otherBtn.remove();
+    }
   });
 
   it('parks managed preview frames offscreen without display:none and evicts after TTL unless reacquired', async () => {

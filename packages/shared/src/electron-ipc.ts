@@ -161,6 +161,8 @@ export const DetachedPanelWindowOptionsSchema = z
     /** Optional cursor screen coordinates where the detached window should open. */
     screenX: z.number().finite().optional(),
     screenY: z.number().finite().optional(),
+    /** When true, main forwards conflicting app shortcuts directly to this window while keeping Cmd/Ctrl+W close. */
+    shortcutPassthrough: z.boolean().optional(),
   })
   .strict()
   .refine((value) => value.minWidth === undefined || value.minWidth <= value.width, {
@@ -182,6 +184,11 @@ export type DetachedPanelWindowAction = z.infer<typeof DetachedPanelWindowAction
 export type ElectronPublicBrowserInteraction = {
   browserId: string;
   source: 'pointer' | 'pointerdown' | 'pointerleave' | 'wheel' | 'keyboard';
+};
+
+export type ElectronPublicBrowserFocusEvent = {
+  browserId: string;
+  focused: boolean;
 };
 
 const LocalPathLauncherStringSchema = z

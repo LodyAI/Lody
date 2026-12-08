@@ -15,6 +15,7 @@ export type SidePanelDefinition = {
   readonly detachable: boolean;
   readonly persistSelection: boolean;
   readonly redockOnDetachedClose: boolean;
+  readonly detachedShortcutPassthrough: boolean;
   readonly detachedWindowDefaults: DetachedPanelWindowBoundsDefaults;
 };
 
@@ -46,6 +47,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
   changes: {
@@ -54,6 +56,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
   pr: {
@@ -62,6 +65,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   browser: {
@@ -70,6 +74,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: true,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   'ios-simulator': {
@@ -78,6 +83,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_DEVICE_WINDOW,
   },
   'android-emulator': {
@@ -86,6 +92,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_DEVICE_WINDOW,
   },
   session: {
@@ -94,6 +101,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: true,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
   file: {
@@ -102,6 +110,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   diff: {
@@ -110,6 +119,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: true,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   attachment: {
@@ -118,6 +128,7 @@ export const SIDE_PANEL_REGISTRY = {
     detachable: true,
     persistSelection: false,
     redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
 } as const satisfies Record<string, SidePanelDefinition>;
