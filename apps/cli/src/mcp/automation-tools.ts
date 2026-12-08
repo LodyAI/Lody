@@ -16,6 +16,7 @@ export function registerAutomationTools(
         'The lody-automations skill on this MCP server (skill://lody-automations/SKILL.md) documents the workflow, ctx resources, examples and Session settings.',
         'Use list/show/activities to inspect work, cancel to stop it, and settings/configure for built-in Session behavior.',
         'Use `run` only when a command must continue after the current turn ends and its exit should resume the Session; ordinary commands, builds and tests stay in the current turn. Lody owns the background process and delivers the exit code, log path and output tail in a new turn.',
+        "Inside a condition program, ctx.exec takes exactly one options object — ctx.exec({ command: 'gh', args: ['pr', 'view', '12'] }) — never positional arguments and never a shell command string; a wrong shape is rejected and fails the wait. For shell syntax pass it to a shell: ctx.exec({ command: 'sh', args: ['-c', '…'] }).",
         'Register conditions only for future behavior requested by the user. Agent continuation uses existing Session permissions and queue.',
       ].join(' '),
       inputSchema: z.object({ command: automationCommandSchema }).strict(),

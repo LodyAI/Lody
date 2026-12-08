@@ -26,6 +26,7 @@ type Wait = {
   state: string;
   nextCheckAt: number;
   expiresAt?: number;
+  lastError?: string;
   continuation?: { state: string; reason?: string };
 };
 
@@ -45,6 +46,7 @@ function toView(wait: Wait): SessionContinuationView {
   return {
     id: wait.id,
     reason: wait.reason ?? '',
+    ...(wait.lastError ? { lastError: wait.lastError } : {}),
     phase:
       phase === 'matched' && state === 'failed'
         ? 'failed'

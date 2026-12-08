@@ -2857,6 +2857,7 @@
   "sessions.continuation.soon": "马上",
   "sessions.continuation.nextCheck": "下次检查",
   "sessions.continuation.lastChecked": "上次检查",
+  "sessions.continuation.lastError": "失败原因",
   "sessions.continuation.expires": "截止时间",
   "sessions.continuation.askAgent": "请 Agent 检查",
   "sessions.continuation.askAgentShort": "请 Agent 检查",

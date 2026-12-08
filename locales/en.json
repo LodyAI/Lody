@@ -2857,6 +2857,7 @@
   "sessions.continuation.soon": "soon",
   "sessions.continuation.nextCheck": "Next check",
   "sessions.continuation.lastChecked": "Last check",
+  "sessions.continuation.lastError": "Last error",
   "sessions.continuation.expires": "Expires at",
   "sessions.continuation.askAgent": "Ask the Agent to check",
   "sessions.continuation.askAgentShort": "Ask the Agent",

@@ -2792,6 +2792,7 @@
   "sessions.continuation.soon": "곧",
   "sessions.continuation.nextCheck": "다음 확인",
   "sessions.continuation.lastChecked": "마지막 확인",
+  "sessions.continuation.lastError": "마지막 오류",
   "sessions.continuation.expires": "만료 시각",
   "sessions.continuation.askAgent": "에이전트에게 확인 요청",
   "sessions.continuation.askAgentShort": "에이전트에게 요청",

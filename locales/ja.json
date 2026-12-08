@@ -2792,6 +2792,7 @@
   "sessions.continuation.soon": "まもなく",
   "sessions.continuation.nextCheck": "次回チェック",
   "sessions.continuation.lastChecked": "最終チェック",
+  "sessions.continuation.lastError": "最後のエラー",
   "sessions.continuation.expires": "有効期限",
   "sessions.continuation.askAgent": "Agent に確認を依頼",
   "sessions.continuation.askAgentShort": "Agent に依頼",
