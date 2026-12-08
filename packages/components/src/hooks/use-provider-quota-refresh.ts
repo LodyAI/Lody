@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
@@ -9,22 +9,26 @@ export function useProviderQuotaRefresh(
   machineId: MachineId | null | undefined,
   configId: AgentConfigId | null | undefined,
   enabled: boolean
-) {
+): (() => Promise<boolean>) | undefined {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const online = useAtomValue(realOnlineMachineIdsAtom);
   const isOnline = !!machineId && online.has(machineId);
-  const refresh = useCallback(() => {
-    if (!enabled || !isOnline || !machineId || !configId || !runtime) return;
-    void runtime.requestProviderRateLimitsRefresh?.(machineId, configId);
-  }, [runtime, machineId, configId, enabled, isOnline]);
+  const requestRefresh = runtime?.requestProviderRateLimitsRefresh;
+  const refresh = useMemo(
+    () =>
+      enabled && isOnline && machineId && configId && requestRefresh
+        ? () => requestRefresh(machineId, configId)
+        : undefined,
+    [enabled, isOnline, machineId, configId, requestRefresh]
+  );
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!refresh) return undefined;
     const visibleRefresh = () => {
-      if (document.visibilityState === 'visible') refresh();
+      if (document.visibilityState === 'visible') void refresh();
     };
     visibleRefresh();
     document.addEventListener('visibilitychange', visibleRefresh);
     return () => document.removeEventListener('visibilitychange', visibleRefresh);
-  }, [enabled, refresh]);
+  }, [refresh]);
   return refresh;
 }

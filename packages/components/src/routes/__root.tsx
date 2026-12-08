@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { navigateToResolvedPath } from '@/lib/deep-link-path';
 import { receiveMagpieImportAtom } from '@/atoms/magpie-import';
 import { isMagpieImportLink } from '@lody/shared';
@@ -554,20 +555,23 @@ function SessionDeepLinkRouter() {
     const projectKey =
       pendingAction.tab === 'projects'
         ? pendingAction.repoFullName
-          ? `github:${pendingAction.repoFullName}`
+          ? getGithubProjectKey(pendingAction.repoFullName)
           : pendingAction.localProjectId && pendingAction.machineId
             ? getLocalProjectVisibilityKey(pendingAction.machineId, pendingAction.localProjectId)
             : undefined
         : undefined;
-    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     if (sameWorkspace) {
       // Appearance is part of Preferences; older links still name it.
+      // Dynamic deep-link dispatch: tab and action are correlated by construction,
+      // which the per-tab options type cannot express for a union-typed action.
       openSettings(pendingAction.tab === 'appearance' ? 'preferences' : pendingAction.tab, {
         machineId,
         projectKey,
-      });
+        action: pendingAction,
+      } as never);
       return;
     }
+    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     void navigate({
       to: `/$workspaceName/settings/${pendingAction.tab}`,
       params: { workspaceName: resolution.slug },
@@ -602,6 +606,7 @@ function SessionDeepLinkRouter() {
       sameWorkspace: resolution.workspaceId === currentWorkspaceId,
       member: pendingToday.userId,
       date: pendingToday.date,
+      focus: pendingToday.focus,
     });
   }, [currentWorkspaceId, openToday, pendingToday, workspaces]);
   useEffect(() => {

@@ -27,12 +27,19 @@ const styles = stylex.create({
     cornerShape: corner.round,
     backgroundColor: colors.tertiaryLabel,
   },
+  dotXs: {
+    width: '6px',
+    height: '6px',
+  },
   dotMedium: {
     width: '10px',
     height: '10px',
   },
   dotAwake: {
     backgroundColor: colors.success,
+  },
+  dotAwakeRingXs: {
+    boxShadow: `0 0 0 2px color-mix(in oklab, ${colors.success} 18%, transparent)`,
   },
   dotAwakeRingSmall: {
     boxShadow: `0 0 0 3px color-mix(in oklab, ${colors.success} 20%, transparent)`,
@@ -92,11 +99,15 @@ export function CloudMachineStatusIndicator({
 }: {
   displayState: CloudMachineDisplayState;
   label?: string;
-  size?: 'sm' | 'md';
+  size?: 'xs' | 'sm' | 'md';
   breathe?: boolean;
 }) {
   const decorative = !label;
-  if (displayState === 'waking' || displayState === 'updating_spec') {
+  if (
+    displayState === 'provisioning' ||
+    displayState === 'waking' ||
+    displayState === 'updating_spec'
+  ) {
     return (
       <span
         role={decorative ? undefined : 'img'}
@@ -140,9 +151,15 @@ export function CloudMachineStatusIndicator({
       title={label}
       {...stylex.props(
         styles.dot,
+        size === 'xs' && styles.dotXs,
         size === 'md' && styles.dotMedium,
         styles.dotAwake,
-        !breathe && (size === 'md' ? styles.dotAwakeRingMedium : styles.dotAwakeRingSmall)
+        !breathe &&
+          (size === 'md'
+            ? styles.dotAwakeRingMedium
+            : size === 'xs'
+              ? styles.dotAwakeRingXs
+              : styles.dotAwakeRingSmall)
       )}
     >
       {breathe ? <span aria-hidden {...stylex.props(styles.onlineHalo)} /> : null}
@@ -153,13 +170,15 @@ export function CloudMachineStatusIndicator({
 export function CloudMachineSpecBadge({
   shape,
   compact = true,
+  showIcon = true,
 }: {
   shape: CloudMachineShape;
   compact?: boolean;
+  showIcon?: boolean;
 }) {
   const { t } = useTranslation();
   return (
-    <Badge icon={<Cloud aria-hidden {...stylex.props(styles.iconFill)} />}>
+    <Badge icon={showIcon ? <Cloud aria-hidden {...stylex.props(styles.iconFill)} /> : undefined}>
       {compact
         ? formatCloudMachineShapeCompactLabel(shape, t)
         : formatCloudMachineShapeLabel(shape, t)}

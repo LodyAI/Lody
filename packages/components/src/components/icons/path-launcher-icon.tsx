@@ -4,6 +4,7 @@ import {
   AntigravityIcon,
   CursorIcon,
   DeltaIcon,
+  GhosttyIcon,
   SublimeIcon,
   TerminalIcon,
   VSCodeIcon,
@@ -26,6 +27,7 @@ const BUILTIN_PATH_LAUNCHER_ICONS: Record<BuiltinPathLauncherId, PathLauncherIco
   zed: ZedIcon,
   sublime: SublimeIcon,
   warp: WarpIcon,
+  ghostty: GhosttyIcon,
   xcode: XcodeIcon,
   delta: DeltaIcon,
 };

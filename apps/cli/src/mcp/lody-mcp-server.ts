@@ -252,6 +252,12 @@ import {
   OperationListQuerySchema,
 } from '@/orchestration/operation-store';
 import { registerScheduleTool, scheduleCatalogAction } from './schedule-tools';
+import {
+  createTodayEditActions,
+  createTodayMembersCatalogAction,
+  createTodayReadActions,
+  type RunTodayMcpContext,
+} from './today-tools';
 import { registerAutomationTools } from './automation-tools';
 import { LODY_SKILL_INSTRUCTIONS, registerLodySkills } from './skills/server';
 import {
@@ -338,6 +344,8 @@ const SESSION_STATUS_MANY_TOOL_NAME = 'lody_session_status_many';
 const SESSION_HISTORY_TOOL_NAME = 'lody_session_history';
 const OPERATION_TOOL_NAME = 'lody_operation';
 const CATALOG_TOOL_NAME = 'lody_catalog';
+const TODAY_TOOL_NAME = 'lody_today';
+const TODAY_EDIT_TOOL_NAME = 'lody_today_edit';
 const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
 const COORDINATOR_SEND_MESSAGE_TOOL_NAME = 'lody_coordinator_send_message';
@@ -980,7 +988,7 @@ const InputAttachmentPathsSchema = z
   .max(SESSION_FILE_MAX_COUNT)
   .optional()
   .describe(
-    'Caller-machine files inside its Session workspace (absolute/relative paths) or zero-copy attachment references ("image:<id>", "file:<id>") from this conversation or its delegated results.'
+    'Caller-machine files (absolute or session-workspace-relative paths) or zero-copy attachment references ("image:<id>", "file:<id>") from this conversation or its delegated results.'
   );
 const SessionCreateCommandInputShape = {
   attachments: InputAttachmentPathsSchema,
@@ -4821,7 +4829,6 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         inputAttachments = await resolveOrPrepareSessionAttachments({
           inputs: args.attachments,
           cwd: ctx.workdir,
-          containWithin: ctx.workdir,
           workspaceId: workspace.id as WorkspaceId,
           callerSessionId: ctx.sessionId,
           targetSessionId: preallocatedSessionId,
@@ -4849,7 +4856,6 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       inputAttachments = await resolveTurnInheritedAttachments({
         sourceTurn,
         cwd: ctx.workdir,
-        containWithin: ctx.workdir,
         workspaceId: workspace.id as WorkspaceId,
         callerSessionId: ctx.sessionId,
         targetSessionId: preallocatedSessionId,
@@ -5226,7 +5232,6 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
         inputAttachments = await resolveOrPrepareSessionAttachments({
           inputs: args.attachments,
           cwd: ctx.workdir,
-          containWithin: ctx.workdir,
           workspaceId: workspace.id as WorkspaceId,
           callerSessionId: ctx.sessionId,
           targetSessionId: targetSession.id,
@@ -5254,7 +5259,6 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       inputAttachments = await resolveTurnInheritedAttachments({
         sourceTurn,
         cwd: ctx.workdir,
-        containWithin: ctx.workdir,
         workspaceId: workspace.id as WorkspaceId,
         callerSessionId: ctx.sessionId,
         targetSessionId: targetSession.id,
@@ -6672,6 +6676,7 @@ export function buildSessionToolServer(
         'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',
         'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)], plus agentRoleMachineId when a target was chosen; pass the Role id, @mention, unique name, or ID prefix directly to lody_session_create without probing lody_catalog first—single-machine Roles resolve automatically, and multi-machine Roles return candidate machines if agentRoleMachineId is required.',
+        'Today outline links use lody://today/<encodedUserId>/<YYYY-MM-DD>?workspace=<workspaceId>[&focus=<encodedTreeId>]; read Today notes with lody_today and edit them with lody_today_edit.',
         LODY_HELP_INSTRUCTIONS,
         SESSION_COLLABORATION_GUIDANCE,
         LODY_SKILL_INSTRUCTIONS,
@@ -7410,14 +7415,29 @@ export function buildSessionToolServer(
     );
   }
 
+  const withMcpWorkspace = async <T>(
+    loggerName: string,
+    fn: (input: {
+      ctx: ReturnType<typeof getSessionContext>;
+      source: Awaited<ReturnType<typeof resolveInvokingTurnSource>>;
+      auth: ReturnType<typeof getCliAuthContextOrThrow>;
+      workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+      manager: LoroDocumentManager;
+    }) => Promise<T>
+  ): Promise<T> => {
+    const ctx = getSessionContext();
+    const source = await resolveInvokingTurnSource();
+    const auth = getCliAuthContextOrThrow('mcp');
+    const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+    return withWorkspaceManager(auth, workspace, loggerName, (manager) =>
+      fn({ ctx, source, auth, workspace, manager })
+    );
+  };
+
   registerAgentRoleTools(
     registerSessionTool,
-    async (command) => {
-      const ctx = getSessionContext();
-      const source = await resolveInvokingTurnSource();
-      const auth = getCliAuthContextOrThrow('mcp');
-      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-      return withWorkspaceManager(auth, workspace, 'agent-role-proposal', async (manager) =>
+    (command) =>
+      withMcpWorkspace('agent-role-proposal', ({ ctx, source, auth, workspace, manager }) =>
         proposeAgentRole({
           manager,
           workspaceId: workspace.id as WorkspaceId,
@@ -7438,18 +7458,24 @@ export function buildSessionToolServer(
               throw new Error('Agent configuration does not belong to the selected machine');
           },
         })
-      );
-    },
+      ),
     mcpErrorResult
   );
 
+  const runTodayMcpContext: RunTodayMcpContext = (fn) =>
+    withMcpWorkspace('mcp-today', ({ source, workspace, manager }) =>
+      fn({
+        manager,
+        workspace,
+        requesterUserId: source.userId,
+        offline: !!getSessionCommandEnvironment(),
+        origin: 'mcp:today',
+      })
+    );
+
   const catalogActions = {
-    ...discoveryCatalogActions(async (read) => {
-      const ctx = getSessionContext();
-      const source = await resolveInvokingTurnSource();
-      const auth = getCliAuthContextOrThrow('mcp');
-      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-      return withWorkspaceManager(auth, workspace, 'mcp-discovery', async (manager) =>
+    ...discoveryCatalogActions((read) =>
+      withMcpWorkspace('mcp-discovery', async ({ ctx, source, auth, workspace, manager }) =>
         read(
           await createResourceDiscovery({
             manager,
@@ -7460,25 +7486,56 @@ export function buildSessionToolServer(
             turnMentions: createSessionTurnMentionLookup(manager, ctx.sessionId, source.id),
           })
         )
-      );
-    }),
+      )
+    ),
     // Schedule reads use the schedule command client from this process, as before.
     schedules: scheduleCatalogAction(scheduleDeps),
+    members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
   };
   registerSessionTool(
     CATALOG_TOOL_NAME,
     {
       summary:
-        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles and Schedules.',
+        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.',
       title: 'Read the Lody workspace catalog',
       description:
-        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles and schedules. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
+        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles, schedules and members. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
       inputSchema: actionToolInputSchema(catalogActions, ['machines']),
       actions: catalogActions,
       annotations: { readOnlyHint: true },
       executeLocally: (input) => input.action === 'schedules',
     },
     (input) => runToolAction(catalogActions, input)
+  );
+
+  const todayReadActions = createTodayReadActions(runTodayMcpContext, mcpErrorResult);
+  registerSessionTool(
+    TODAY_TOOL_NAME,
+    {
+      summary: 'Read, list, or search workspace Today outline notes (read-only).',
+      title: 'Read Lody Today notes',
+      description:
+        'Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), and search (optional query and/or todo filter).',
+      inputSchema: actionToolInputSchema(todayReadActions, ['read', 'search']),
+      actions: todayReadActions,
+      annotations: { readOnlyHint: true },
+    },
+    (input) => runToolAction(todayReadActions, input)
+  );
+
+  const todayEditActions = createTodayEditActions(runTodayMcpContext, mcpErrorResult);
+  registerSessionTool(
+    TODAY_EDIT_TOOL_NAME,
+    {
+      summary:
+        'Add, edit, toggle to-dos, move (same page), or remove nodes in Today outline notes.',
+      title: 'Edit Lody Today notes',
+      description:
+        'Mutate workspace Today outline notes: add (single node or --outline subtree), edit (preserves newlines and protects existing mentions), todo (toggle/open/done/clear), move (same-page only), and rm (requires recursive:true for non-empty subtrees).',
+      inputSchema: actionToolInputSchema(todayEditActions, ['add', 'edit']),
+      actions: todayEditActions,
+    },
+    (input) => runToolAction(todayEditActions, input)
   );
 
   toolServer.registerTool(
@@ -7696,7 +7753,7 @@ export function buildSessionToolServer(
       summary:
         'Publish local images inline or attach local files for download in this chat, when the user asks to see or share them.',
       title: 'Upload images or files to Lody conversation',
-      description: `kind=images: Use this when the user explicitly asks you to send, attach, share, or show an image, screenshot, generated visual, or other image artifact in the current Lody chat. Upload 1-${SESSION_IMAGE_MAX_COUNT} local images (PNG, JPG, JPEG, WEBP, or GIF; max 5 MB each) so they appear inline for the user. Do not use this merely to inspect an image yourself; reading an image only helps you, while this tool publishes it to the conversation. Images are added to this conversation only; no reusable URL or attachment ID is returned, and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace, which can differ from shell cwd; resize or compress files over 5 MB before uploading. Missing, unreadable, unsupported, or oversized files are rejected with an error.\n\nkind=files: Use this when the user explicitly asks you to send, attach, share, or provide a downloadable file artifact in the current Lody chat (logs, reports, data, archives, binaries, documents, etc.). Do not use this merely because a file exists in the workspace: Lody can show ordinary workspace files through its file browser, so give a workspace-relative path when the user only needs to inspect one. Upload 1-${SESSION_FILE_MAX_COUNT} local files of any type (max ${SESSION_FILE_MAX_SIZE_MB} MB each). Each file is attached to this conversation as a downloadable attachment; the user can download it and, for plain-text files, preview it inline. No reusable URL is returned and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace (which can differ from shell cwd) but must point inside the session workspace; files elsewhere on the host are rejected. Missing, unreadable, oversized (> ${SESSION_FILE_MAX_SIZE_MB} MB), or empty files are rejected with an error identifying which path failed and why.`,
+      description: `kind=images: Use this when the user explicitly asks you to send, attach, share, or show an image, screenshot, generated visual, or other image artifact in the current Lody chat. Upload 1-${SESSION_IMAGE_MAX_COUNT} local images (PNG, JPG, JPEG, WEBP, or GIF; max 5 MB each) so they appear inline for the user. Do not use this merely to inspect an image yourself; reading an image only helps you, while this tool publishes it to the conversation. Images are added to this conversation only; no reusable URL or attachment ID is returned, and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace, which can differ from shell cwd; resize or compress files over 5 MB before uploading. Missing, unreadable, unsupported, or oversized files are rejected with an error.\n\nkind=files: Use this when the user explicitly asks you to send, attach, share, or provide a downloadable file artifact in the current Lody chat (logs, reports, data, archives, binaries, documents, etc.). Do not use this merely because a file exists in the workspace: Lody can show ordinary workspace files through its file browser, so give a workspace-relative path when the user only needs to inspect one. Upload 1-${SESSION_FILE_MAX_COUNT} local files of any type (max ${SESSION_FILE_MAX_SIZE_MB} MB each). Each file is attached to this conversation as a downloadable attachment; the user can download it and, for plain-text files, preview it inline. No reusable URL is returned and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace (which can differ from shell cwd). Missing, unreadable, oversized (> ${SESSION_FILE_MAX_SIZE_MB} MB), or empty files are rejected with an error identifying which path failed and why.`,
       inputSchema: UploadToolInputSchema,
     },
     async (input) => {

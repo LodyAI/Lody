@@ -5,10 +5,12 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   E2EE_INTENT_KIND,
+  E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
   encodeE2eeIntentRecord,
   getMachineRoomId,
   getWorkspaceFlockDocId,
   getSessionRoomId,
+  SESSION_HISTORY_PROTOCOL_VERSION,
   snapshotAgentRole,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
@@ -28,6 +30,8 @@ import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
 import { applyAgentRoleCreateTarget, resolveAgentRoleCreate } from '@/lib/agent-role-create';
 import {
   createLocalSessionCommandEnvironment,
+  runWithEncryptedCommandAccess,
+  runWithEncryptedCommandManager,
   runWithSessionCommandEnvironment,
 } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
@@ -727,6 +731,139 @@ describe.each(['create', 'chat'] as const)('%s inherited catalog fallback', (com
       });
     }
   );
+});
+
+it('gates standalone encrypted Roost session creation by target e2eeRoostStreams capability and allows cross-machine Roost when supported', async () => {
+  const fixture = createFixture('codex');
+  fixture.manager.isEncryptedWorkspace = () => true;
+  const e2eeIntent = encodeE2eeIntentRecord({
+    kind: E2EE_INTENT_KIND.machineInput,
+    signerDeviceId: new Uint8Array(32).fill(2),
+    ledgerPosition: 0,
+    ledgerHead: new Uint8Array(32).fill(1),
+    signature: new Uint8Array(96).fill(3),
+  });
+  Object.assign(fixture.manager, {
+    signMachineInput: async () => e2eeIntent,
+    recordClientInputOrigin: async () => undefined,
+  });
+  const machineMeta = fixture.metadata.get(getMachineRoomId(machineId)) as MachineMeta;
+  fixture.metadata.set(getMachineRoomId(machineId), {
+    ...machineMeta,
+    protocolCapabilities: {
+      sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION,
+    },
+  });
+  const auth = {
+    ...fixture.environment.auth,
+    machineId: 'standalone-machine' as MachineId,
+  };
+  await expect(
+    runWithEncryptedCommandAccess(
+      async () => ({ allowed: true }),
+      () =>
+        runWithEncryptedCommandManager({ workspaceId, manager: fixture.manager }, () =>
+          createSessionResult(
+            auth,
+            { ...fixture.environment.workspace, contentMode: 'e2ee' },
+            fixture.manager,
+            'Start on an older conversation machine',
+            {
+              machine: machineId,
+              agentConfig: fixture.agentConfig.id,
+              sessionId,
+              historyBackend: 'roost',
+              bypassSessionQuota: true,
+            },
+            {}
+          )
+        )
+    )
+  ).rejects.toThrow('Update Lody on the conversation machine to use encrypted Roost history.');
+  expect(fixture.metadata.has(getSessionRoomId(sessionId))).toBe(false);
+
+  const created = await runWithEncryptedCommandAccess(
+    async () => ({ allowed: true }),
+    () =>
+      runWithEncryptedCommandManager({ workspaceId, manager: fixture.manager }, () =>
+        createSessionResult(
+          auth,
+          { ...fixture.environment.workspace, contentMode: 'e2ee' },
+          fixture.manager,
+          'Start Loro session on a foreign machine',
+          {
+            machine: machineId,
+            agentConfig: fixture.agentConfig.id,
+            sessionId,
+            bypassSessionQuota: true,
+          },
+          {}
+        )
+      )
+  );
+  expect(created.sessionId).toBe(sessionId);
+  expect(fixture.metadata.get(getSessionRoomId(sessionId))).toMatchObject({
+    id: sessionId,
+    machineId,
+    historyBackend: 'loro',
+  });
+
+  const roostSessionId = 'default-fallback-roost-session' as SessionId;
+  fixture.metadata.set(getMachineRoomId(machineId), {
+    ...machineMeta,
+    protocolCapabilities: {
+      sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION,
+      e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
+    },
+  });
+  const roostTurns = new Map<string, SessionHistoryInput>();
+  const baseGetOrCreate = fixture.manager.getOrCreateSessionDoc.bind(fixture.manager);
+  fixture.manager.getOrCreateSessionDoc = async (id: SessionId) => {
+    const doc = await baseGetOrCreate(id);
+    if (id === roostSessionId) {
+      Object.assign(doc, {
+        historyBackendFactory: async () => ({
+          kind: 'roost' as const,
+          history: {
+            readMetadata: async () => [],
+          },
+          readHistoryEntry: async (turnId: string) => roostTurns.get(turnId),
+          appendHistoryTurn: async (entry: SessionHistoryInput) => {
+            roostTurns.set(entry.id, entry);
+          },
+          readHistory: async () => [...roostTurns.values()],
+          waitUntilSynced: async () => true,
+        }),
+      });
+    }
+    return doc;
+  };
+  const createdRoost = await runWithEncryptedCommandAccess(
+    async () => ({ allowed: true }),
+    () =>
+      runWithEncryptedCommandManager({ workspaceId, manager: fixture.manager }, () =>
+        createSessionResult(
+          auth,
+          { ...fixture.environment.workspace, contentMode: 'e2ee' },
+          fixture.manager,
+          'Start encrypted Roost session on a capable foreign machine',
+          {
+            machine: machineId,
+            agentConfig: fixture.agentConfig.id,
+            sessionId: roostSessionId,
+            historyBackend: 'roost',
+            bypassSessionQuota: true,
+          },
+          {}
+        )
+      )
+  );
+  expect(createdRoost.sessionId).toBe(roostSessionId);
+  expect(fixture.metadata.get(getSessionRoomId(roostSessionId))).toMatchObject({
+    id: roostSessionId,
+    machineId,
+    historyBackend: 'roost',
+  });
 });
 
 describe('create inherited configuration replay', () => {

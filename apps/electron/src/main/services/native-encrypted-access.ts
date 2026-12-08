@@ -89,7 +89,7 @@ export async function admitNativeEncryptedReader(
         (owner) =>
           owner.accountId === accountId && owner.readers.get(workspaceId)?.size
             ? Effect.succeed(
-                owner.host.readMachineSharing(
+                owner.host.readMachineSessionAccess(
                   workspaceId,
                   machineId,
                   cloud.client.machineSharing(),

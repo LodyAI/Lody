@@ -665,10 +665,10 @@ async function openMachineFlockDoc(
   runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'>,
   machineId: MachineId
 ): Promise<MachineFlockDocHandle> {
-  let handlesByMachineId = SHARED_MACHINE_FLOCK_HANDLES.get(runtime);
+  let handlesByMachineId = SHARED_MACHINE_FLOCK_HANDLES.get(runtime.repo);
   if (!handlesByMachineId) {
     handlesByMachineId = new Map();
-    SHARED_MACHINE_FLOCK_HANDLES.set(runtime, handlesByMachineId);
+    SHARED_MACHINE_FLOCK_HANDLES.set(runtime.repo, handlesByMachineId);
   }
 
   let handlePromise = handlesByMachineId.get(machineId);

@@ -417,6 +417,9 @@ export function MobileAccountSettings({
   onCopyGeneratedCliApiKey,
   onClearGeneratedCliApiKey,
   onRevokeCliApiKey,
+  onOpenCliApiKeyMachine,
+  machineCountsByOwnerId,
+  onOpenMachinesForOwner,
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
@@ -463,6 +466,11 @@ export function MobileAccountSettings({
   const renderCliApiKeyRow = (apiKey: CliApiKeyRecord, ruled: boolean) => {
     const display = describeApiKey(apiKey);
     const details = [display.lifetime, display.createdAt, display.lastUsed].filter(Boolean);
+    const machineIds = apiKey.machineIds ?? [];
+    const linkedMachineId =
+      machineIds.length === 1 && cliApiKeyMachineNames.has(machineIds[0]!)
+        ? machineIds[0]!
+        : undefined;
 
     return (
       <div key={apiKey.id} {...stylex.props(styles.listStack, ruled && styles.listRowDivider)}>
@@ -474,11 +482,21 @@ export function MobileAccountSettings({
             )}
             {display.sourceLabel && <Badge>{display.sourceLabel}</Badge>}
           </div>
-          {(apiKey.keyPreview || details.length > 0) && (
+          {(apiKey.keyPreview || details.length > 0 || linkedMachineId) && (
             <div {...stylex.props(styles.keyDetails)}>
               {apiKey.keyPreview && (
                 <span {...stylex.props(styles.keyPreview)}>{apiKey.keyPreview}</span>
               )}
+              {linkedMachineId && onOpenCliApiKeyMachine ? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="small"
+                  onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
+                >
+                  {cliApiKeyMachineNames.get(linkedMachineId)}
+                </Button>
+              ) : null}
               {details.map((detail) => (
                 <span key={detail}>{detail}</span>
               ))}
@@ -934,6 +952,20 @@ export function MobileAccountSettings({
                       ) : null}
                     </div>
                     <div {...stylex.props(styles.listActions)}>
+                      {!encryptedWorkspace &&
+                      onOpenMachinesForOwner &&
+                      (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="small"
+                          onClick={() => onOpenMachinesForOwner(member.userId)}
+                        >
+                          {t('workspace.members.machineCount', '{{count}} machines', {
+                            count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                          })}
+                        </Button>
+                      ) : null}
                       {isEditable ? (
                         <Menu.Root>
                           <Menu.Trigger render={<Button variant="ghost" size="mini" />}>

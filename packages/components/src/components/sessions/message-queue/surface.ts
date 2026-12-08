@@ -76,6 +76,22 @@ export const queueSurface = stylex.create({
     display: { default: 'flex', [TOUCH]: 'grid' },
     gridTemplateColumns: { default: null, [TOUCH]: `minmax(0, 1fr) ${TOUCH_MORE_WIDTH}px` },
   },
+  // Explicit touch row layout used by native Capacitor shells and coarse-pointer
+  // devices even in wide landscape viewports where `max-width: 600px` no longer matches.
+  touchRow: {
+    minHeight: TOUCH_ROW,
+    alignItems: 'center',
+    paddingInlineStart: space[1.5],
+    paddingInlineEnd: 0,
+    paddingBlock: 0,
+    columnGap: space[1],
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': { default: colors.hoverFill, [NO_HOVER]: 'transparent' },
+    },
+    display: 'grid',
+    gridTemplateColumns: `minmax(0, 1fr) ${TOUCH_MORE_WIDTH}px`,
+  },
   airyRow: { minHeight: 48, paddingInline: space[3], paddingBlock: space[1.5] },
   editingRow: { backgroundColor: { default: colors.hoverFill, ':hover': colors.hoverFill } },
   roomyBody: {
@@ -83,6 +99,7 @@ export const queueSurface = stylex.create({
     gridColumn: { default: null, [TOUCH]: 1 },
     gridRow: { default: null, [TOUCH]: 1 },
   },
+  touchBody: { minWidth: 0, gridColumn: 1, gridRow: 1 },
   inlineMeta: { gridColumn: { default: null, [TOUCH]: 1 }, gridRow: { default: null, [TOUCH]: 1 } },
   // Touch rows drop the index/gutter: the message starts the line.
   leading: { display: { default: 'contents', [TOUCH]: 'none' } },
@@ -120,6 +137,15 @@ export const queueSurface = stylex.create({
     marginInlineStart: 'auto',
     gridColumn: { default: null, [TOUCH]: 2 },
     gridRow: { default: null, [TOUCH]: 1 },
+  },
+  touchActions: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    height: 'auto',
+    gap: 0,
+    marginInlineStart: 'auto',
+    gridColumn: 2,
+    gridRow: 1,
   },
   roomyAction: {
     minHeight: { default: 32, [TOUCH]: TOUCH_ROW },

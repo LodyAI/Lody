@@ -295,7 +295,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       openOrFocusMainWindow: () => openOrFocusMainWindow({ icon })
     })
     const windowBadgeService = new WindowBadgeService()
-    const publicBrowserService = new PublicBrowserService(() => getMainWindow())
+    const publicBrowserService = new PublicBrowserService()
     bindWindowBadgeToBrowserWindows(windowBadgeService)
 
     if (!isLocalPlatform() && !safeStorage.isEncryptionAvailable()) {

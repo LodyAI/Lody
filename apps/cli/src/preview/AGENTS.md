@@ -119,3 +119,7 @@
   `local-preview-proxy.ts`): `terminate()` for 1006, code-less `close()` for 1005. Both
   directions, plus the local-socket `error` handler, which must not pre-empt that mirror once the
   connection is open.
+- `LocalPreviewProxyManager` keys listeners per `(sessionId, targetOrigin)` with an LRU cap of 8
+  per session so concurrent browser panels stay isolated. Serialize per-`(sessionId, origin)`
+  work through `KeyedSerializer`, fence acquires against `sessionGenerations`/`globalGeneration`,
+  and drain in-flight acquires on `closeSession` (`drainPrefix`) and `closeAll` (`drain`).

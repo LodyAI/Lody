@@ -16,7 +16,9 @@
     "apps/cli/src/commands/AGENTS.md": 1335,
     "packages/components/src/hooks/AGENTS.md": 1360,
     "packages/e2ee-client/AGENTS.md": 1400,
-    "apps/electron/src/main/services/AGENTS.md": 1340,
+    "apps/electron/src/main/AGENTS.md": 1270,
+    "apps/electron/src/main/services/AGENTS.md": 1410,
+    "apps/cli/src/preview/AGENTS.md": 1260,
     "apps/electron/AGENTS.md": 1250,
     "apps/electron/src/AGENTS.md": 1260,
     ".github/AGENTS.md": 1250,
@@ -25,7 +27,7 @@
     "packages/components/src/components/mobile/AGENTS.md": 1225,
     "packages/components/AGENTS.md": 1260,
     "packages/shared/AGENTS.md": 1390,
-    "packages/shared/src/AGENTS.md": 1315,
+    "packages/shared/src/AGENTS.md": 1365,
     "packages/shared/src/session-data/AGENTS.md": 1250,
     "apps/cli/AGENTS.md": 1350,
     "apps/cli/src/lib/loro/AGENTS.md": 1340,
@@ -33,6 +35,7 @@
     "packages/components/src/components/schedules/AGENTS.md": 1245,
     "packages/components/src/components/ai-gui/AGENTS.md": 1245,
     "packages/components/src/components/sessions/AGENTS.md": 1350,
-    "packages/shared/src/node/AGENTS.md": 1880
+    "packages/shared/src/node/AGENTS.md": 1880,
+    "packages/components/src/components/settings/AGENTS.md": 1350
   }
 }

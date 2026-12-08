@@ -139,3 +139,99 @@ it('validates simctl output, derives agent ingress user, and fences idle exterio
   expect(await remoteRes).toMatchObject({ success: false });
   expect(await ext.control(extReq, false)).toMatchObject({ success: true, exterior: asset });
 });
+
+it('streams multiple distinct iOS simulators concurrently for one session without aborting siblings', async () => {
+  const secondUdid = '6620DC22-82DA-47EA-BF00-84DA7F2215F1';
+  const devices: IosSimulatorDevice[] = [
+    device,
+    { ...device, udid: secondUdid, name: 'Phone 17', runtime: 'iOS 17' },
+  ];
+  const leases = new DeviceControlLeases();
+  let endpointSeq = 0;
+  const bothAcquired = deferred<void>();
+  const releasedEndpoints: string[] = [];
+  const service = new IosSimulatorService({
+    workspaceId: 'w',
+    leases,
+    logger,
+    runtimeBaseUrl: 'https://example.test',
+    authorize: async () => {},
+    list: async () => devices,
+    boot: async () => {},
+    binary: async () => '/managed/Baguette',
+    process: async () => {
+      const done = deferred<void>();
+      return {
+        port: 1,
+        closed: done.promise,
+        control: async () => {},
+        stop: async () => done.resolve(),
+      };
+    },
+    gateway: async ({ operationId }) => ({
+      port: 2 + endpointSeq,
+      path: `/simulator/${operationId}/`,
+      remotePath: `/simulator/${operationId}/remote/`,
+      close: async () => {},
+    }),
+    localProxy: {
+      acquire: async ({ sessionId, target }) => {
+        expect(sessionId).toBe('s');
+        const endpointId = `ep-${++endpointSeq}`;
+        if (endpointSeq === 2) bothAcquired.resolve();
+        return {
+          endpointId,
+          kind: 'local-proxy',
+          viewerUrl: `http://127.0.0.1:2${target.path}?token=${endpointId}`,
+          capabilities: { visualAnnotation: false, shareable: false },
+          createdAt: 0,
+        };
+      },
+      release: async (sessionId, endpointId) => {
+        expect(sessionId).toBe('s');
+        releasedEndpoints.push(endpointId);
+      },
+    },
+  });
+  services.push(service);
+
+  const first = await service.control(
+    { sessionId: 's', requestedByUserId: 'u', command: { action: 'start', udid } },
+    false
+  );
+  const second = await service.control(
+    { sessionId: 's', requestedByUserId: 'u', command: { action: 'start', udid: secondUdid } },
+    false
+  );
+  expect(first.success).toBe(true);
+  expect(second.success).toBe(true);
+  expect(first.preview?.operationId).not.toBe(second.preview?.operationId);
+
+  await bothAcquired.promise;
+
+  expect(leases.occupancy('ios:' + udid, 'other')).toBe('other-session');
+  expect(leases.occupancy('ios:' + secondUdid, 'other')).toBe('other-session');
+
+  await service.control(
+    {
+      sessionId: 's',
+      requestedByUserId: 'u',
+      command: { action: 'stop', operationId: second.preview!.operationId },
+    },
+    false
+  );
+  expect(leases.occupancy('ios:' + secondUdid, 'other')).toBe('available');
+  expect(leases.occupancy('ios:' + udid, 'other')).toBe('other-session');
+  expect(releasedEndpoints).toHaveLength(1);
+
+  const defaultStatus = await service.control(
+    { sessionId: 's', requestedByUserId: 'u', command: { action: 'status' } },
+    false
+  );
+  expect(defaultStatus.preview?.operationId).toBe(first.preview!.operationId);
+  expect(defaultStatus.preview?.phase).toBe('ready');
+
+  await service.closeSession('s');
+  expect(leases.occupancy('ios:' + udid, 'other')).toBe('available');
+  expect(releasedEndpoints).toHaveLength(2);
+});

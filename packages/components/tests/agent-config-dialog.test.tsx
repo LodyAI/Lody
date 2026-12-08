@@ -30,6 +30,9 @@ import {
 import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { getLodyMachinePresenceKey, type LodyPresenceInstanceId } from '@lody/shared';
 import {
   AgentConfigDialog,
   buildCreateFormFromLinkTarget,
@@ -1835,5 +1838,117 @@ describe('AgentConfigDialog', () => {
         },
       })
     );
+  });
+
+  it('blocks submit and skips binary probe when target cloud machine is still provisioning', async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-test',
+      machines: [
+        {
+          id: 'cm-prov',
+          workspaceId: 'ws-test',
+          lodyMachineId: machineId,
+          displayName: 'Cloud Box',
+          shape: 'm-4',
+          appliedShape: null,
+          lifecycleState: 'provisioning',
+          powerState: 'waking',
+          provisionStage: 'booting_daemon',
+          provisionStartedAt: 1,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Kimi on Cloud',
+          cliType: 'builtin',
+          agentType: 'kimi',
+        },
+      },
+      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      onSubmit,
+      onCheckBinaryStatus
+    );
+
+    expect(document.body.textContent).toContain('Starting Lody daemon…');
+    expect(document.body.textContent).toContain(
+      'Agent configuration will become available once this cloud machine finishes creating.'
+    );
+    expect(onCheckBinaryStatus).not.toHaveBeenCalled();
+    const createBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Create'
+    );
+    expect(createBtn?.disabled).toBe(true);
+  });
+
+  it('defers binary probe while a ready cloud machine is sleeping and runs it once real presence comes online', async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-test',
+      machines: [
+        {
+          id: 'cm-sleep',
+          workspaceId: 'ws-test',
+          lodyMachineId: machineId,
+          displayName: 'Cloud Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          provisionStage: null,
+          provisionStartedAt: null,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Kimi on Cloud',
+          cliType: 'builtin',
+          agentType: 'kimi',
+        },
+      },
+      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      onSubmit,
+      onCheckBinaryStatus
+    );
+
+    expect(document.body.textContent).toContain('Waking cloud machine…');
+    expect(onCheckBinaryStatus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      const instanceId = 'daemon' as LodyPresenceInstanceId;
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, instanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: Date.now(),
+        },
+      });
+    });
+
+    expect(onCheckBinaryStatus).toHaveBeenCalledWith({
+      machineId,
+      agentType: 'kimi',
+    });
   });
 });

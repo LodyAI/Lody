@@ -266,10 +266,7 @@ import {
 } from '@/atoms/doc-meta';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
-import {
-  useAutoWakeCloudMachineOnIntent,
-  useEnsureCloudMachineAwake,
-} from '@/hooks/use-ensure-cloud-machine-awake';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   CloudMachineScheduleAlarmError,
   useCloudMachineScheduleAlarms,
@@ -412,7 +409,11 @@ import {
 import { useSessionDocStaleReport } from './use-session-doc-stale-report';
 import { buildFixCiErrorsPrompt, buildResolvePrConflictsPrompt } from './session-pr-prompts';
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
-import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import {
+  notifyPrAutoMergeOutcome,
+  setPreferredPrMergeMethod,
+  usePreferredPrMergeMethod,
+} from './pr-merge-method';
 import {
   PrLinkProvider,
   parseGitHubPrLinkTarget,
@@ -3385,11 +3386,6 @@ export const SessionChatInterface = memo(
       sessionCloudDisplay?.displayState === 'asleep' ||
       sessionCloudDisplay?.displayState === 'stopping';
 
-    useAutoWakeCloudMachineOnIntent({
-      intentKey: `${session.id}:${session.machineId}`,
-      machineId: session.machineId,
-      enabled: isVisible,
-    });
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
       ? t('sessions.externalHistorySyncing', {
@@ -3585,6 +3581,8 @@ export const SessionChatInterface = memo(
       state: activePrState,
       mergePullRequest: mergeActivePullRequest,
       isMerging: isActivePrMerging,
+      enableAutoMerge: enableActivePrAutoMerge,
+      isUpdatingMergeQueue: isActivePrUpdatingMergeQueue,
       markReadyForReview: markActivePrReadyForReview,
       isMarkingReady: isActivePrMarkingReady,
     } = activePrDetails;
@@ -3935,6 +3933,7 @@ export const SessionChatInterface = memo(
     // Session status strip above the composer: one priority-ordered slot for
     // "will my message run?" (self offline > machine removed > machine offline).
     const presenceAvailable = useWorkspaceFeature('presence');
+    const sessionMachineVisible = Boolean(sessionMachine);
     const statusStripState = useMemo(
       () =>
         resolveSessionStatusStripState({
@@ -3945,6 +3944,7 @@ export const SessionChatInterface = memo(
           cloudMachineWaking: isSessionCloudMachineWaking,
           cloudMachineSleeping: isSessionCloudMachineSleeping,
           machineName: sessionMachine?.name ?? null,
+          machineId: sessionMachineVisible ? session.machineId : undefined,
         }),
       [
         browserOnline,
@@ -3954,6 +3954,8 @@ export const SessionChatInterface = memo(
         isSessionCloudMachineSleeping,
         isSessionCloudMachineWaking,
         sessionMachine?.name,
+        sessionMachineVisible,
+        session.machineId,
       ]
     );
 
@@ -5933,6 +5935,7 @@ export const SessionChatInterface = memo(
           model_id: turnModelId ?? null,
           config_option_count: Object.keys(turnConfigOptionValues).length,
         });
+        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         const sharedTurnOptions = {
           modeIdOverride: turnModeId,
           modelIdOverride: turnModelId,
@@ -6028,10 +6031,12 @@ export const SessionChatInterface = memo(
       [
         runtime?.pendingSends,
         session.id,
+        session.machineId,
         captureSessionEvent,
         configOptionValues,
         activeAssistantTurnId,
         enqueueInputBlocks,
+        ensureCloudMachineAwake,
         isExternalHistoryRefreshing,
         isArchivedSession,
         isAgentBusy,
@@ -6183,13 +6188,11 @@ export const SessionChatInterface = memo(
             },
           });
         }
-        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
         buildTurnInputConfig,
         dispatchInputBlocks,
-        ensureCloudMachineAwake,
         queuedEdit,
         queuedEditResolved.configOptionValues,
         queuedEditResolved.selectedModeId,
@@ -6197,7 +6200,6 @@ export const SessionChatInterface = memo(
         saveQueuedMessageEdit,
         session.agentType,
         session.cliType,
-        session.machineId,
       ]
     );
 
@@ -6748,7 +6750,12 @@ export const SessionChatInterface = memo(
           workspace_dirty: workspaceDirty,
         });
         try {
-          if (await mergeActivePullRequest(method)) awaitPrStatus(['merged']);
+          const result = await mergeActivePullRequest(method);
+          if (result === 'enqueued') {
+            toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
+            return;
+          }
+          if (result) awaitPrStatus(['merged']);
         } catch (error) {
           if (isGitHubOperationTokenConnectionLostError(error)) return;
           toast.error(
@@ -6771,6 +6778,25 @@ export const SessionChatInterface = memo(
         t,
         workspaceDirty,
       ]
+    );
+
+    const handleEnableAutoMerge = useCallback(
+      async (method: GitHubMergeMethod) => {
+        try {
+          const result = await enableActivePrAutoMerge(method);
+          if (result === 'merged') {
+            awaitPrStatus(['merged']);
+            return;
+          }
+          notifyPrAutoMergeOutcome(result, Boolean(activePrData?.pullRequest.mergeQueue?.enabled), t);
+        } catch (error) {
+          if (isGitHubOperationTokenConnectionLostError(error)) return;
+          toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
+            description: getErrorMessage(error),
+          });
+        }
+      },
+      [activePrData?.pullRequest.mergeQueue?.enabled, awaitPrStatus, enableActivePrAutoMerge, t]
     );
 
     const handleMarkReadyForReview = useCallback(async () => {
@@ -7251,6 +7277,13 @@ export const SessionChatInterface = memo(
       ? (selectedProjectMemberRow?.diff ?? null)
       : changesDiffStat;
 
+    const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
+    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
+    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
+    const activePrCanEnableAutoMerge = Boolean(
+      activePrData?.pullRequest.autoMerge?.viewerCanEnable && !activePrData?.pullRequest.stack
+    );
+
     const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
       return resolveSessionInfoBarGitHubActionIds({
         canShowGitHubActions,
@@ -7263,6 +7296,10 @@ export const SessionChatInterface = memo(
         prCiState: latestPrState?.s,
         prMergeState: latestPrState?.m,
         prStatus: effectivePrStatus,
+        prMergeQueueEnabled: activePrMergeQueueEnabled,
+        prQueuedForMerge: activePrQueuedForMerge,
+        prAutoMergeEnabled: activePrAutoMergeEnabled,
+        canEnableAutoMerge: activePrCanEnableAutoMerge,
         canAutoDeliver,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
@@ -7319,9 +7356,21 @@ export const SessionChatInterface = memo(
               kind: 'merge' as const,
               id: 'merge' as const,
               method: preferredMergeMethod,
+              mode: activePrMergeQueueEnabled ? ('merge-queue' as const) : ('merge' as const),
               isMerging: isMergeSettling,
               disabled: activePrState !== 'ready',
               onMerge: handleMergePullRequest,
+              onSelectMethod: setPreferredPrMergeMethod,
+            };
+          case 'merge-when-ready':
+            return {
+              kind: 'merge' as const,
+              id: 'merge' as const,
+              method: preferredMergeMethod,
+              mode: activePrMergeQueueEnabled ? ('merge-queue' as const) : ('auto-merge' as const),
+              isMerging: isActivePrUpdatingMergeQueue,
+              disabled: activePrState !== 'ready',
+              onMerge: handleEnableAutoMerge,
               onSelectMethod: setPreferredPrMergeMethod,
             };
           case 'auto-deliver':
@@ -7338,6 +7387,10 @@ export const SessionChatInterface = memo(
         }
       });
     }, [
+      activePrAutoMergeEnabled,
+      activePrCanEnableAutoMerge,
+      activePrMergeQueueEnabled,
+      activePrQueuedForMerge,
       canAutoDeliver,
       continuation.busy,
       continuation.settingsUnavailable,
@@ -7346,12 +7399,14 @@ export const SessionChatInterface = memo(
       handleCommitAndPush,
       handleCreateDraftPr,
       handleCreatePr,
+      handleEnableAutoMerge,
       handleFixCiErrors,
       handleMarkReadyForReview,
       handleMergePullRequest,
       handleResolveConflicts,
       hasExistingPr,
       effectivePrStatus,
+      isActivePrUpdatingMergeQueue,
       isAgentBusy,
       isPrActionPending,
       isResolvingConflicts,
@@ -7781,6 +7836,7 @@ export const SessionChatInterface = memo(
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
           });
+          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
           if (delivery.kind === 'guide') {
             await guideHistoryEntry(entry.id, delivery.expectedTurnId);
           } else {
@@ -7807,6 +7863,7 @@ export const SessionChatInterface = memo(
         addSessionHistory,
         anchorChatToMessage,
         currentUser?.id,
+        ensureCloudMachineAwake,
         guideHistoryEntry,
         isExternalHistoryRefreshing,
         isSessionActive,

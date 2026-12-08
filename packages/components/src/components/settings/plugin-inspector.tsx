@@ -15,7 +15,7 @@ import type {
   PluginRestartBlocker,
 } from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
-import type { WorkspaceId } from '@lody/shared';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import {
   activatePluginTheme,
@@ -29,9 +29,18 @@ import {
   type ClientCatalogInstallation,
 } from '../../plugins/client-host-provider';
 import { pluginSafeMode } from '../../plugins/safe-mode';
-import { PluginInstallationSettings } from '../../plugins/shell-surfaces';
+import {
+  installationSettingsSlots,
+  PluginInstallationSettings,
+} from '../../plugins/shell-surfaces';
+import { settingsSurface as surface } from './surface';
 import { settingsType as type } from './type.stylex';
+import { CompactRow, CompactSection } from './compact-layout';
+import { SettingsPageLead } from './settings-page-header';
+import { Switch } from '@lody/ui/switch';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { MachineSettingsLink } from './machine-settings-link';
 
 type Value = string | number | boolean;
 
@@ -249,6 +258,54 @@ const styles = stylex.create({
     flexWrap: 'wrap',
     gap: space[1.5],
   },
+  /** The workflow grant form, one block of its section card. */
+  approvalBlock: {
+    margin: 0,
+    borderWidth: 0,
+    paddingInline: space[4],
+    paddingBlock: space[3],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+  },
+  approvalTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: type.leading,
+    fontWeight: type.headingWeight,
+    color: colors.label,
+  },
+  approvalMeta: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  approvalGrid: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+  },
+  approvalField: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.label,
+  },
+  approvalLabel: {
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  approvalActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+  },
 });
 
 function resolvePhase(p: PluginInspection): PluginLifecyclePhase {
@@ -274,12 +331,18 @@ export function PluginInspector({
   projects,
   canControl,
   clientConfig,
+  machineId,
+  machineName,
+  machineVisible,
   perform,
 }: {
   inspection: PluginInspection;
   projects?: readonly { id: string; name: string }[];
   canControl: boolean;
   clientConfig?: boolean;
+  machineId?: MachineId;
+  machineName?: string;
+  machineVisible?: boolean;
   perform: (
     action: InspectorAction,
     changes?: Record<string, Value>,
@@ -293,6 +356,9 @@ export function PluginInspector({
       inspection={p}
       clientConfig={clientConfig}
       canControl={canControl}
+      machineId={machineId}
+      machineName={machineName}
+      machineVisible={machineVisible}
       perform={perform}
     />
   );
@@ -303,6 +369,9 @@ function Inspection({
   projects,
   canControl,
   clientConfig,
+  machineId,
+  machineName,
+  machineVisible,
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
@@ -641,6 +710,13 @@ function Inspection({
         ) : (
           <>
             <p {...stylex.props(styles.metaLine)}>{t('settings.plugins.localControl')}</p>
+            {machineVisible && machineId ? (
+              <MachineSettingsLink
+                machineId={machineId}
+                machineName={machineName ?? machineId}
+                size="small"
+              />
+            ) : null}
             <dl {...stylex.props(styles.factsList)}>
               {fields.flatMap(([key, field]) =>
                 field.type === 'secret' || field.scope === 'machine'
@@ -803,7 +879,13 @@ function Inspection({
   );
 }
 
-export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }) {
+export function WorkflowApproval({
+  entry,
+  machineName,
+}: {
+  entry: ClientCatalogInstallation;
+  machineName?: string;
+}) {
   const { t } = useTranslation();
   const owner = useWorkspaceClientPlugins();
   const { projects } = useVisibleLocalProjects({ workspaceId: entry.workspaceId as WorkspaceId });
@@ -844,85 +926,102 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
     }
   };
   return (
-    <fieldset disabled={busy || pluginSafeMode()}>
-      <legend>{t('settings.plugins.workflowTitle')}</legend>
+    <fieldset disabled={busy || pluginSafeMode()} {...stylex.props(styles.approvalBlock)}>
+      <p {...stylex.props(styles.approvalTitle)}>{t('settings.plugins.workflowTitle')}</p>
       {entry.declaredGrant && (
-        <p>
-          Active: {entry.declaredGrant.allowed_ops.join(', ')} · Projects:{' '}
-          {JSON.stringify(entry.declaredGrant.allowed_project_ids)} · Roles:{' '}
+        <p {...stylex.props(styles.approvalMeta)}>
+          {entry.declaredGrant.allowed_ops.join(', ')} ·{' '}
+          {JSON.stringify(entry.declaredGrant.allowed_project_ids)} ·{' '}
           {JSON.stringify(entry.declaredGrant.allowed_role_ids)}
         </p>
       )}
-      <label>
-        {t('settings.plugins.workflowOperation')}{' '}
-        <select value={op} onChange={(e) => setOp(e.target.value as typeof op)}>
-          {(
-            [
-              'sessions.create',
-              'sessions.send',
-              'sessions.respondInteraction',
-              'sessions.requestStop',
-              'sessions.requestArchive',
-              'sessionFork',
-            ] as const
-          )
-            .filter((o) =>
-              entry.dev.manifest.permissions?.includes(
-                o === 'sessions.respondInteraction' ? 'sessions.approve' : 'sessions.write'
-              )
-            )
-            .map((o) => (
-              <option key={o}>{o}</option>
-            ))}
-        </select>
-      </label>
-      <label>
-        {t('settings.plugins.workflowRole')}{' '}
-        <select value={role} onChange={(e) => setRole(e.target.value)}>
-          <option value="">{t('settings.plugins.workflowSelectRole')}</option>
-          <option value="*">{t('settings.plugins.workflowAllRoles')}</option>
-          {entry.dev.manifest.agentRoles?.map((r) => (
-            <option key={r.id} value={`plugin:${entry.pluginId}:${r.id}`}>
-              {r.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <p>
-        {t('settings.plugins.workflowScope', { plugin: entry.pluginId, machine: entry.machineId })}
+      <p {...stylex.props(styles.approvalMeta)}>
+        {t('settings.plugins.workflowScope', {
+          plugin: entry.pluginId,
+          machine: machineName ?? entry.machineId,
+        })}
       </p>
-      <label>
-        {t('settings.plugins.workflowProject')}{' '}
-        <select
-          value={id}
-          onChange={(e) => {
-            setId(e.target.value);
-            status('');
-          }}
+      <div {...stylex.props(styles.approvalGrid)}>
+        <label {...stylex.props(styles.approvalField)}>
+          <span {...stylex.props(styles.approvalLabel)}>
+            {t('settings.plugins.workflowOperation')}
+          </span>
+          <select value={op} onChange={(e) => setOp(e.target.value as typeof op)}>
+            {(
+              [
+                'sessions.create',
+                'sessions.send',
+                'sessions.respondInteraction',
+                'sessions.requestStop',
+                'sessions.requestArchive',
+                'sessionFork',
+              ] as const
+            )
+              .filter((o) =>
+                entry.dev.manifest.permissions?.includes(
+                  o === 'sessions.respondInteraction' ? 'sessions.approve' : 'sessions.write'
+                )
+              )
+              .map((o) => (
+                <option key={o}>{o}</option>
+              ))}
+          </select>
+        </label>
+        <label {...stylex.props(styles.approvalField)}>
+          <span {...stylex.props(styles.approvalLabel)}>{t('settings.plugins.workflowRole')}</span>
+          <select value={role} onChange={(e) => setRole(e.target.value)}>
+            <option value="">{t('settings.plugins.workflowSelectRole')}</option>
+            <option value="*">{t('settings.plugins.workflowAllRoles')}</option>
+            {entry.dev.manifest.agentRoles?.map((r) => (
+              <option key={r.id} value={`plugin:${entry.pluginId}:${r.id}`}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label {...stylex.props(styles.approvalField)}>
+          <span {...stylex.props(styles.approvalLabel)}>
+            {t('settings.plugins.workflowProject')}
+          </span>
+          <select
+            value={id}
+            onChange={(e) => {
+              setId(e.target.value);
+              status('');
+            }}
+          >
+            <option value="">{t('settings.plugins.workflowSelect')}</option>
+            <option value="*">{t('settings.plugins.workflowAllProjects')}</option>
+            {available.map(({ project }) => (
+              <option key={project.id} value={project.id}>
+                {project.name} ({project.id})
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div {...stylex.props(styles.approvalActions)}>
+        <Button
+          size="small"
+          disabled={!role || (id !== '*' && !available.some((p) => p.project.id === id))}
+          onClick={() => void change('grant')}
         >
-          <option value="">{t('settings.plugins.workflowSelect')}</option>
-          <option value="*">{t('settings.plugins.workflowAllProjects')}</option>
-          {available.map(({ project }) => (
-            <option key={project.id} value={project.id}>
-              {project.name} ({project.id})
-            </option>
-          ))}
-        </select>
-      </label>
-      <Button
-        disabled={!role || (id !== '*' && !available.some((p) => p.project.id === id))}
-        onClick={() => void change('grant')}
-      >
-        {t('settings.plugins.workflowGrant')}
-      </Button>
-      <Button
-        disabled={!entry.declaredGrant}
-        variant="secondary"
-        onClick={() => void change('revoke')}
-      >
-        {t('settings.plugins.workflowRevoke')}
-      </Button>
-      <p role="status">{message}</p>
+          {t('settings.plugins.workflowGrant')}
+        </Button>
+        <Button
+          size="small"
+          disabled={!entry.declaredGrant}
+          variant="secondary"
+          onClick={() => void change('revoke')}
+        >
+          {t('settings.plugins.workflowRevoke')}
+        </Button>
+        {message && (
+          <p role="status" {...stylex.props(styles.approvalMeta)}>
+            {message}
+          </p>
+        )}
+      </div>
     </fieldset>
   );
 }
@@ -942,25 +1041,27 @@ function ExtensionThemeToggle({
     () => false
   );
   return (
-    <>
-      <Button
-        variant={active ? 'primary' : 'secondary'}
-        aria-pressed={active}
+    <CompactRow
+      label={theme.label}
+      helper={
+        failed ? t('settings.plugins.themeUnavailable') : t('settings.plugins.themeWindowHelp')
+      }
+    >
+      <Switch
+        checked={active}
         disabled={pluginSafeMode()}
-        onClick={() => {
+        aria-label={theme.label}
+        onCheckedChange={(checked) => {
           try {
-            if (active) deactivatePluginTheme(entry, theme.id);
-            else activatePluginTheme(entry, theme.id);
+            if (checked) activatePluginTheme(entry, theme.id);
+            else deactivatePluginTheme(entry, theme.id);
             setFailed(false);
           } catch {
             setFailed(true);
           }
         }}
-      >
-        {theme.label}
-      </Button>
-      {failed && <span role="alert">{t('settings.plugins.themeUnavailable')}</span>}
-    </>
+      />
+    </CompactRow>
   );
 }
 
@@ -982,7 +1083,12 @@ function WorkspacePluginsSettings({
   machineId,
   owner,
 }: PluginsSettingsProps & { owner: NonNullable<ReturnType<typeof useWorkspaceClientPlugins>> }) {
+  const { t } = useTranslation();
   const { projects } = useVisibleLocalProjects();
+  const { machines } = useVisibleMachineMetas({
+    includeMachineFlock: false,
+    syncMachineFlock: false,
+  });
   const [overrides, setOverrides] = useState<Record<string, InspectionOverride>>({});
   useSyncExternalStore(owner.subscribe, owner.snapshot, owner.snapshot);
   useSyncExternalStore(
@@ -991,7 +1097,8 @@ function WorkspacePluginsSettings({
     clientDiagnostics.snapshot
   );
   return (
-    <>
+    <div {...stylex.props(surface.container)}>
+      {!pluginId && !machineId && <SettingsPageLead>{t('settings.plugins.lead')}</SettingsPageLead>}
       {!pluginId && !machineId && <WorkflowSharingSetting />}
       {owner
         .installations()
@@ -1006,8 +1113,34 @@ function WorkspacePluginsSettings({
           const activeInspection =
             stored && stored.baseline === entry.inspection ? stored.current : entry.inspection;
           const clientDiagLines = clientDiagnostics.read(entry);
-          return (
-            <section key={JSON.stringify([entry.sourceKey, entry.pluginId])}>
+          // A machine catalog row owns its inspector card; a built-in or
+          // unresolved installation is only its name and its contributions,
+          // so it sits in the page's ordinary section geometry.
+          const builtinOnly = !activeInspection;
+          // A section with no rows is a bare card sliver under its heading;
+          // entries without any contribution are left out of the page.
+          const hasPages = installationSettingsSlots(entry, { page }).length > 0;
+          const rows = [
+            ...(entry.enabled && entry.sourceKey === 'workspace'
+              ? (entry.dev.manifest.themes ?? []).map((theme) => (
+                  <ExtensionThemeToggle key={`theme:${theme.id}`} entry={entry} theme={theme} />
+                ))
+              : []),
+            ...(entry.workflowApproval
+              ? [
+                  <WorkflowApproval
+                    key="approval"
+                    entry={entry}
+                    machineName={machines.get(entry.machineId as MachineId)?.name}
+                  />,
+                ]
+              : []),
+            ...(hasPages
+              ? [<PluginInstallationSettings key="pages" entry={entry} page={page} />]
+              : []),
+          ];
+          const body = (
+            <>
               {activeInspection ? (
                 <PluginInspector
                   inspection={{
@@ -1022,9 +1155,16 @@ function WorkspacePluginsSettings({
                   projects={[...projects.values()]
                     .filter((project) => project.machineId === entry.machineId)
                     .map(({ project }) => ({ id: project.id, name: project.name }))}
+                  machineId={entry.machineId as MachineId}
+                  machineName={machines.get(entry.machineId as MachineId)?.name}
+                  machineVisible={machines.has(entry.machineId as MachineId)}
                   canControl={!!entry.control && entry.dev.owner}
                   perform={async (action, changes, projectId) => {
-                    if (!entry.control || !owner.installations().includes(entry) || !entry.dev.owner)
+                    if (
+                      !entry.control ||
+                      !owner.installations().includes(entry) ||
+                      !entry.dev.owner
+                    )
                       throw Error('Extension control unavailable');
                     try {
                       const next = await entry.control(action, changes, projectId);
@@ -1046,20 +1186,23 @@ function WorkspacePluginsSettings({
                     }
                   }}
                 />
-              ) : (
-                <h2>{entry.dev.manifest.title}</h2>
-              )}
-              {entry.enabled &&
-                entry.sourceKey === 'workspace' &&
-                entry.dev.manifest.themes?.map((theme) => (
-                  <ExtensionThemeToggle key={theme.id} entry={entry} theme={theme} />
-                ))}
-              {entry.workflowApproval && <WorkflowApproval entry={entry} />}
-              <PluginInstallationSettings entry={entry} page={page} />
-            </section>
+              ) : null}
+              {rows}
+            </>
+          );
+          if (!activeInspection && rows.length === 0) return null;
+          return builtinOnly ? (
+            <CompactSection
+              key={JSON.stringify([entry.sourceKey, entry.pluginId])}
+              title={entry.dev.manifest.title}
+            >
+              {body}
+            </CompactSection>
+          ) : (
+            <div key={JSON.stringify([entry.sourceKey, entry.pluginId])}>{body}</div>
           );
         })}
-    </>
+    </div>
   );
 }
 

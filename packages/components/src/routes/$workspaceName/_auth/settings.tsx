@@ -7,8 +7,7 @@ import {
   settingsPluginTargetAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
-  settingsSelectedProjectKeyAtom,
+  settingsContextAtom,
 } from '@/atoms';
 import type { MachineId } from '@lody/shared';
 import { AppThemeShell } from '@/components/app-theme-shell';
@@ -152,8 +151,7 @@ export function SettingsLayoutComponent() {
   const setSettingsModalOpen = useSetAtom(settingsDialogOpenAtom);
   const setPluginTarget = useSetAtom(settingsPluginTargetAtom);
   const setSettingsModalTab = useSetAtom(settingsActiveTabAtom);
-  const setSettingsMachineTarget = useSetAtom(settingsSelectedMachineIdAtom);
-  const setSettingsProjectTarget = useSetAtom(settingsSelectedProjectKeyAtom);
+  const setSettingsContext = useSetAtom(settingsContextAtom);
   useEffect(() => {
     if (isMobile || !isSettingsPath(location.pathname, workspaceName)) return;
     const plugin = location.pathname.match(/\/settings\/plugins\/([^/]+)\/?$/)?.[1];
@@ -166,12 +164,12 @@ export function SettingsLayoutComponent() {
         : null
     );
     setSettingsModalTab(activeTabId ?? SETTINGS_DEFAULT_TAB);
-    setSettingsMachineTarget(
-      typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null
-    );
-    setSettingsProjectTarget(
-      typeof locationSearch.project === 'string' ? locationSearch.project : null
-    );
+    setSettingsContext({
+      machineId:
+        typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null,
+      projectKey: typeof locationSearch.project === 'string' ? locationSearch.project : null,
+      machineOwnerUserId: typeof locationSearch.owner === 'string' ? locationSearch.owner : null,
+    });
     setSettingsModalOpen(true);
     // OAuth returns through this route before the desktop GitHub settings modal mounts.
     const hash =
@@ -209,10 +207,10 @@ export function SettingsLayoutComponent() {
     setPluginTarget,
     setSettingsModalOpen,
     setSettingsModalTab,
-    setSettingsMachineTarget,
-    setSettingsProjectTarget,
+    setSettingsContext,
     locationSearch.machine,
     locationSearch.project,
+    locationSearch.owner,
     location.hash,
     location.searchStr,
     location.pathname,

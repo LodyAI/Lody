@@ -454,4 +454,64 @@ describe('DesktopMachineMenu offline selection', () => {
   it('shows no offline mark for an available machine', () => {
     expect(renderTrigger(false)?.textContent).not.toContain('Offline');
   });
+
+  it('renders a joined cloud machine pill with clickable power/spec settings and no duplicate cloud icon', () => {
+    let openedFor: MachineId | null = null;
+    act(() =>
+      root.render(
+        <DesktopMachineMenu
+          value={machineId}
+          options={[
+            {
+              value: machineId,
+              label: 'Lody Cloud Machine',
+              cloud: { shape: 'b-16', region: 'us-east', displayState: 'awake' },
+            },
+          ]}
+          onChange={() => {}}
+          onOpenCloudMachineSettings={(id) => {
+            openedFor = id;
+          }}
+        />
+      )
+    );
+
+    const trigger = view.querySelector<HTMLElement>('[data-testid="chat-machine-trigger"]');
+    const settingsBtn = view.querySelector<HTMLButtonElement>(
+      '[data-testid="chat-cloud-machine-settings"]'
+    );
+    expect(trigger?.textContent).toContain('Lody Cloud Machine');
+    expect(trigger?.textContent).not.toContain('16C · 32G');
+    expect(settingsBtn?.textContent).toContain('16C · 32G');
+    // Only the leading cloud icon should render inside the joined pill (no duplicate icon on the spec).
+    expect(trigger?.querySelectorAll('svg').length).toBe(1);
+    expect(settingsBtn?.querySelectorAll('svg').length).toBe(0);
+
+    act(() => settingsBtn?.click());
+    expect(openedFor).toBe(machineId);
+  });
+
+  it('renders inline cloud spec without settings button when onOpenCloudMachineSettings is omitted', () => {
+    act(() =>
+      root.render(
+        <DesktopMachineMenu
+          value={machineId}
+          options={[
+            {
+              value: machineId,
+              label: 'Lody Cloud Machine',
+              cloud: { shape: 'm-8', region: 'us-east', displayState: 'awake' },
+            },
+          ]}
+          onChange={() => {}}
+        />
+      )
+    );
+
+    const trigger = view.querySelector<HTMLElement>('[data-testid="chat-machine-trigger"]');
+    expect(trigger?.textContent).toContain('Lody Cloud Machine');
+    expect(trigger?.textContent).toContain('8C · 16G');
+    expect(trigger?.querySelectorAll('svg').length).toBe(1);
+    expect(view.querySelector('[data-testid="chat-cloud-machine-settings"]')).toBeNull();
+  });
 });

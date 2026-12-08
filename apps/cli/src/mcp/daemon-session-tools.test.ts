@@ -3919,6 +3919,78 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     }
   });
 
+  it('routes lody_today, lody_today_edit, and lody_catalog(members) through the daemon with requester identity', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'member',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'syncDocOrThrow').mockResolvedValue();
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'member' },
+    });
+
+    const call = (name: string, args: Record<string, unknown>) =>
+      runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
+
+    // Default member resolves to the active Turn's requesterUserId ('synthetic-collaborator'), not daemon owner.
+    const added = await call('lody_today_edit', {
+      action: 'add',
+      arguments: {
+        date: '2026-12-07',
+        text: 'Check release pipeline',
+        todo: true,
+      },
+    });
+    expect(added.isError).not.toBe(true);
+    const addedBody = JSON.parse(added.content[0]?.text ?? '{}');
+    expect(addedBody.userId).toBe('synthetic-collaborator');
+    expect(addedBody.createdLinks).toHaveLength(1);
+    const nodeLink = addedBody.createdLinks[0] as string;
+    expect(nodeLink).toContain('lody://today/synthetic-collaborator/2026-12-07');
+
+    // Reading back returns the created todo node and canonical link.
+    const read = await call('lody_today', {
+      action: 'read',
+      arguments: { date: '2026-12-07' },
+    });
+    expect(read.isError).not.toBe(true);
+    const readBody = JSON.parse(read.content[0]?.text ?? '{}');
+    expect(readBody.userId).toBe('synthetic-collaborator');
+    expect(readBody.exists).toBe(true);
+    expect(readBody.nodes[0]).toMatchObject({
+      text: 'Check release pipeline',
+      todo: 'open',
+      link: nodeLink,
+    });
+
+    // All-member read/write (Decision 2B): collaborator can also write/read owner's Today page.
+    const ownerAdd = await call('lody_today_edit', {
+      action: 'add',
+      arguments: {
+        date: '2026-12-07',
+        member: ownerUserId,
+        text: 'Owner note from collaborator',
+      },
+    });
+    expect(ownerAdd.isError).not.toBe(true);
+    expect(JSON.parse(ownerAdd.content[0]?.text ?? '{}').userId).toBe(ownerUserId);
+
+    // lody_catalog(members) surfaces both members discovered from workspace metas.
+    const members = await call('lody_catalog', {
+      action: 'members',
+      arguments: {},
+    });
+    expect(members.isError).not.toBe(true);
+    const membersBody = JSON.parse(members.content[0]?.text ?? '{}');
+    const memberIds = (membersBody.members as Array<{ userId: string }>).map((m) => m.userId);
+    expect(memberIds).toEqual(expect.arrayContaining([ownerUserId, 'synthetic-collaborator']));
+  });
+
   it('supports set_parent, settle, standalone fire-and-forget creates, parentConversation filters, and quiet agent unread', async () => {
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({

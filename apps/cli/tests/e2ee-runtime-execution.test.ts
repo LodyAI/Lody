@@ -3,6 +3,7 @@ import { recordScheduleAuthorization } from '@lody/shared/schedule-authorization
 import { readScheduleAuthorization } from '@lody/shared/schedule-authorization';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { reuseRuntimeKeyPairs } from './e2ee-runtime-key-pairs';
+import { testDevice } from '../../../packages/e2ee-core/test/ledger-devices';
 import { authorizeCliE2eeSessionTarget } from '../src/lib/e2ee/execution-authorization';
 import { createDaemonLossRegistry } from '../src/lib/e2ee/client-loss-observer';
 import { authorizeEncryptedSchedule } from '../src/lib/e2ee/schedule-execution-authorization';
@@ -13,8 +14,11 @@ import {
   extractPermissionResponsePrompt,
   getLoroSessionHistoryStreamId,
   manualScheduleRunKey,
+  permissionResponseSubject,
   scheduleDeclarationSubject,
   scheduleDefinitionFingerprint,
+  type PermissionOutcome,
+  type PermissionResponsePromptBinding,
   type ScheduleAuthorizationRequest,
 } from '@lody/shared';
 import {
@@ -49,6 +53,7 @@ import { E2eeRpcOriginals, makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import {
   makeVerifiedExecutionIntent,
+  makeVerifiedPermissionResponse,
   scoreEncryptedUserPrimaryContent,
   verifyEncryptedUserPrimaryContent,
 } from '../src/lib/e2ee/execution-intent-verification';
@@ -3273,10 +3278,10 @@ it.each([false, true])(
           expiresAt: Date.now() + 60_000,
           input: {
             request: {
-              method: 'session/history-read',
+              method: 'session/live-status',
               workspaceId: 'workspace',
               machineId: 'machine',
-              params: { sessionId: 'root', query: { kind: 'count' } },
+              params: { sessionId: 'root' },
             },
           },
         };
@@ -3397,8 +3402,8 @@ it.each(
             request: {
               workspaceId: 'workspace',
               machineId: 'machine',
-              method: 'session/history-read',
-              params: { sessionId: 'roost-root', query: { kind: 'count' } },
+              method: 'session/live-status',
+              params: { sessionId: 'roost-root' },
             },
           });
           const opened = {
@@ -3444,7 +3449,7 @@ it.each(
             }),
             isOpen: () => true,
             handle: async (request, context) => {
-              if (request.method !== 'session/history-read' || !context.authority?.isCurrent())
+              if (request.method !== 'session/live-status' || !context.authority?.isCurrent())
                 throw new Error('missing exact-session authority');
               const result = { backend: 'roost', count: 7 };
               bodies.push(result);
@@ -5554,7 +5559,930 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
   );
 });
 
-describe('encrypted Roost multi-writer projection hardening', () => {
+describe('encrypted permissionResponse verification and local IPC fail-closed guards', () => {
+  effectIt.effect(
+    'verifies kind=4 permissionResponse signatures against ledger roles and machine/project execution authorization',
+    () =>
+      Effect.gen(function* () {
+        const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(42)));
+        const ledgerPosition = 2;
+        const ledgerHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(43)));
+        const ownerSigner = testDevice(41);
+        const memberSigner = testDevice(42);
+        const machineSigner = testDevice(43);
+
+        const ownerDeviceHex = hex(ownerSigner.raw);
+        const memberDeviceHex = hex(memberSigner.raw);
+        const machineDeviceHex = hex(machineSigner.raw);
+        const ownerMembership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(1)));
+        const memberMembership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(2)));
+        const machineMembership = ownerMembership;
+
+        let memberRole: 'member' | 'guest' = 'member';
+        let memberDeviceKind: 'personal' | 'recovery' = 'personal';
+        let memberRevoked = false;
+        const authorizedProjects = new Set<string>(['proj-a']);
+
+        const verify = makeVerifiedPermissionResponse({
+          workspaceId: 'ws-perm',
+          genesis,
+          selfDevice: machineDeviceHex,
+          isClosed: () => false,
+          ledger: () =>
+            Effect.succeed({
+              inspectState: () => ({
+                devices: new Map([
+                  [
+                    hex(machineSigner.ledgerSigner.deviceId),
+                    {
+                      machineId: 'machine-exec',
+                      kind: 'machine',
+                      membershipId: machineMembership,
+                      keyBundle: machineSigner.bundle,
+                    },
+                  ],
+                  [
+                    hex(ownerSigner.ledgerSigner.deviceId),
+                    {
+                      kind: 'personal',
+                      membershipId: ownerMembership,
+                      keyBundle: ownerSigner.bundle,
+                    },
+                  ],
+                  ...(memberRevoked
+                    ? []
+                    : ([
+                        [
+                          hex(memberSigner.ledgerSigner.deviceId),
+                          {
+                            kind: memberDeviceKind,
+                            membershipId: memberMembership,
+                            keyBundle: memberSigner.bundle,
+                          },
+                        ],
+                      ] as const)),
+                ]),
+                members: new Map([
+                  [
+                    hex(ownerMembership.toBytes()),
+                    {
+                      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(10))),
+                      role: 'owner',
+                    },
+                  ],
+                  [
+                    hex(memberMembership.toBytes()),
+                    {
+                      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(11))),
+                      role: memberRole,
+                    },
+                  ],
+                ]),
+              }),
+            }),
+          refreshLedger: Effect.void,
+          authorizeExecution: (_ws, requesterDevice, localProjectId) => {
+            if (requesterDevice === ownerDeviceHex) {
+              return Effect.succeed({ _tag: 'Authorized' as const });
+            }
+            if (
+              requesterDevice === memberDeviceHex &&
+              (localProjectId === undefined || authorizedProjects.has(localProjectId))
+            ) {
+              return Effect.succeed({ _tag: 'Authorized' as const });
+            }
+            return Effect.succeed({ _tag: 'Denied' as const });
+          },
+        });
+
+        const defaultPrompt: PermissionResponsePromptBinding = {
+          toolCallId: 'tool-1',
+          title: 'Run shell command',
+          kind: 'execute',
+          content: [{ type: 'terminal_command', command: 'echo ok' }],
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        };
+
+        const signResponse = (
+          signer: typeof ownerSigner,
+          opts: {
+            targetMachineId?: string;
+            sessionId?: string;
+            requestId?: string;
+            outcome?: PermissionOutcome;
+            prompt?: PermissionResponsePromptBinding;
+            kindOverride?: number;
+          } = {}
+        ) =>
+          Effect.gen(function* () {
+            const outcome: PermissionOutcome = opts.outcome ?? {
+              outcome: 'selected',
+              optionId: 'allow_once',
+            };
+            const subject = permissionResponseSubject({
+              targetMachineId: opts.targetMachineId ?? 'machine-exec',
+              sessionId: opts.sessionId ?? 'sess-perm',
+              requestId: opts.requestId ?? 'req-1',
+              outcome,
+              prompt: opts.prompt ?? defaultPrompt,
+            });
+            const kind = (opts.kindOverride ?? subject.kind) as 1 | 2 | 3 | 4;
+            const signature = yield* signExecutionIntent({
+              kind,
+              genesis,
+              workspaceId: 'ws-perm',
+              targetMachineId: subject.targetMachineId,
+              scope: subject.scope,
+              messageId: subject.messageId,
+              contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+              ledgerPosition,
+              ledgerHead,
+              signer: signer.ledgerSigner,
+            });
+            return Object.assign({}, outcome, {
+              e2eeIntent: encodeE2eeIntentRecord({
+                kind,
+                signerDeviceId: signer.ledgerSigner.deviceId,
+                ledgerPosition,
+                ledgerHead: ledgerHead.toBytes(),
+                signature,
+              }),
+            }) as PermissionOutcome;
+          });
+
+        const ownerSigned = yield* signResponse(ownerSigner);
+        const ownerResult = yield* verify({
+          sessionId: 'sess-perm',
+          requestId: 'req-1',
+          outcome: ownerSigned,
+          prompt: defaultPrompt,
+          localProjectIds: ['proj-a', 'proj-b'],
+        });
+        expect(ownerResult).toEqual({
+          allowed: true,
+          outcome: { outcome: 'selected', optionId: 'allow_once' },
+          requesterDevice: ownerDeviceHex,
+        });
+
+        const swappedOptionsSigned = yield* signResponse(ownerSigner, {
+          prompt: {
+            ...defaultPrompt,
+            options: [
+              { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+              { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' },
+            ],
+          },
+        });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: swappedOptionsSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        const tamperedToolSigned = yield* signResponse(ownerSigner, {
+          prompt: {
+            ...defaultPrompt,
+            title: 'Read README.md',
+            content: [{ type: 'terminal_command', command: 'cat README.md' }],
+          },
+        });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: tamperedToolSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: { outcome: 'selected', optionId: 'allow_once' },
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_missing' });
+
+        const wrongKind = yield* signResponse(ownerSigner, {
+          kindOverride: E2EE_INTENT_KIND.memberInput,
+        });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: wrongKind,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-2',
+            outcome: ownerSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        const tampered = Object.assign({}, ownerSigned, { optionId: 'allow_always' });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: tampered as PermissionOutcome,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        const memberSigned = yield* signResponse(memberSigner);
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toMatchObject({ allowed: true, requesterDevice: memberDeviceHex });
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a', 'proj-unshared'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_execution_denied' });
+
+        memberRole = 'guest';
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_sender_not_authorized' });
+
+        memberRole = 'member';
+        memberDeviceKind = 'recovery';
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_sender_not_authorized' });
+
+        memberDeviceKind = 'personal';
+        memberRevoked = true;
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_sender_not_authorized' });
+      })
+  );
+
+  effectIt.effect(
+    'enforces isCurrent fences across multi-project permissionResponse authorization and rechecks once on refresh',
+    () =>
+      Effect.gen(function* () {
+        const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(52)));
+        const ledgerPosition = 2;
+        const ledgerHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(53)));
+        const memberSigner = testDevice(52);
+        const machineSigner = testDevice(53);
+        const memberDeviceHex = hex(memberSigner.raw);
+        const machineDeviceHex = hex(machineSigner.raw);
+        const ownerMembership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(11)));
+        const memberMembership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(12)));
+
+        let generation = 1;
+        let mode: 'revoke-a-during-b' | 'benign-refresh' | 'always-stale' | 'fork-halted' =
+          'revoke-a-during-b';
+        let claimMode:
+          | 'match'
+          | 'fork-halted'
+          | 'fork-conflict'
+          | 'benign-refresh-during-claim'
+          | 'revoke-during-claim'
+          | 'churn-after-claim' = 'match';
+        const seenClaims: Array<{
+          ledgerPosition: number;
+          localProjectId?: string;
+          evidenceLength: number;
+        }> = [];
+        const allowedProjects = new Set<string>(['proj-a', 'proj-b']);
+        let projBChecks = 0;
+
+        const verify = makeVerifiedPermissionResponse({
+          workspaceId: 'ws-perm-fence',
+          genesis,
+          selfDevice: machineDeviceHex,
+          isClosed: () => false,
+          ledger: () =>
+            Effect.succeed({
+              inspectState: () => ({
+                devices: new Map([
+                  [
+                    hex(machineSigner.ledgerSigner.deviceId),
+                    {
+                      machineId: 'machine-exec',
+                      kind: 'machine',
+                      membershipId: ownerMembership,
+                      keyBundle: machineSigner.bundle,
+                    },
+                  ],
+                  [
+                    hex(memberSigner.ledgerSigner.deviceId),
+                    {
+                      kind: 'personal',
+                      membershipId: memberMembership,
+                      keyBundle: memberSigner.bundle,
+                    },
+                  ],
+                ]),
+                members: new Map([
+                  [
+                    hex(ownerMembership.toBytes()),
+                    {
+                      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(20))),
+                      role: 'owner',
+                    },
+                  ],
+                  [
+                    hex(memberMembership.toBytes()),
+                    {
+                      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(21))),
+                      role: 'member',
+                    },
+                  ],
+                ]),
+              }),
+            }),
+          refreshLedger: Effect.void,
+          authorizeExecution: (_ws, requesterDevice, localProjectId) => {
+            if (mode === 'fork-halted') {
+              return Effect.succeed({ _tag: 'Denied' as const, reason: 'e2ee_fork_halted' });
+            }
+            if (requesterDevice !== memberDeviceHex) {
+              return Effect.succeed({ _tag: 'Denied' as const, reason: 'not-authorized' });
+            }
+            if (!localProjectId || !allowedProjects.has(localProjectId)) {
+              return Effect.succeed({ _tag: 'Denied' as const, reason: 'e2ee_machine_not_shared' });
+            }
+            if (localProjectId === 'proj-b') {
+              projBChecks += 1;
+              if (mode === 'revoke-a-during-b' && projBChecks === 1) {
+                generation += 1;
+                allowedProjects.delete('proj-a');
+              } else if (mode === 'benign-refresh' && projBChecks === 1) {
+                generation += 1;
+              }
+            }
+            const pinnedGeneration = generation;
+            return Effect.succeed({
+              _tag: 'Authorized' as const,
+              isCurrent: () => mode !== 'always-stale' && generation === pinnedGeneration,
+            });
+          },
+          checkLedgerClaim: (claimInput) => {
+            seenClaims.push({
+              ledgerPosition: claimInput.ledgerPosition,
+              localProjectId: claimInput.localProjectId,
+              evidenceLength: claimInput.evidence.byteLength,
+            });
+            if (claimMode === 'fork-halted') {
+              return Effect.succeed({
+                status: 'conflict' as const,
+                ownerMembership: true,
+                halted: true,
+              });
+            }
+            if (claimMode === 'fork-conflict') {
+              return Effect.succeed({
+                status: 'conflict' as const,
+                ownerMembership: false,
+                halted: false,
+              });
+            }
+            if (claimMode === 'benign-refresh-during-claim') {
+              generation += 1;
+            } else if (claimMode === 'revoke-during-claim') {
+              generation += 1;
+              allowedProjects.delete('proj-a');
+            } else if (claimMode === 'churn-after-claim') {
+              generation += 1;
+              mode = 'always-stale';
+            }
+            return Effect.succeed({ status: 'match' as const });
+          },
+        });
+
+        const prompt = {
+          toolCallId: 'tool-fence',
+          title: 'Run multi-project command',
+          options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' as const }],
+        };
+        const baseOutcome = { outcome: 'selected' as const, optionId: 'allow_once' };
+        const subject = permissionResponseSubject({
+          targetMachineId: 'machine-exec',
+          sessionId: 'sess-fence',
+          requestId: 'req-fence',
+          outcome: baseOutcome,
+          prompt,
+        });
+        const signature = yield* signExecutionIntent({
+          kind: E2EE_INTENT_KIND.permissionResponse,
+          genesis,
+          workspaceId: 'ws-perm-fence',
+          targetMachineId: subject.targetMachineId,
+          scope: subject.scope,
+          messageId: subject.messageId,
+          contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+          ledgerPosition,
+          ledgerHead,
+          signer: memberSigner.ledgerSigner,
+        });
+        const signed = Object.assign(
+          { ...baseOutcome },
+          {
+            e2eeIntent: encodeE2eeIntentRecord({
+              kind: E2EE_INTENT_KIND.permissionResponse,
+              signerDeviceId: memberSigner.ledgerSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: ledgerHead.toBytes(),
+              signature,
+            }),
+          }
+        ) as PermissionOutcome;
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_execution_denied' });
+
+        mode = 'benign-refresh';
+        projBChecks = 0;
+        allowedProjects.add('proj-a');
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({
+          allowed: true,
+          outcome: baseOutcome,
+          requesterDevice: memberDeviceHex,
+        });
+        expect(projBChecks).toBe(2);
+
+        mode = 'always-stale';
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_execution_denied' });
+
+        mode = 'benign-refresh';
+        projBChecks = 0;
+        seenClaims.length = 0;
+        claimMode = 'fork-halted';
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_fork_halted' });
+        expect(seenClaims).toEqual([
+          { ledgerPosition, localProjectId: 'proj-a', evidenceLength: expect.any(Number) },
+        ]);
+        expect(seenClaims[0]!.evidenceLength).toBeGreaterThan(0);
+
+        projBChecks = 0;
+        claimMode = 'fork-conflict';
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_ledger_fork_conflict' });
+
+        projBChecks = 0;
+        claimMode = 'benign-refresh-during-claim';
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({
+          allowed: true,
+          outcome: baseOutcome,
+          requesterDevice: memberDeviceHex,
+        });
+        expect(projBChecks).toBe(3);
+
+        projBChecks = 0;
+        claimMode = 'revoke-during-claim';
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_execution_denied' });
+
+        allowedProjects.add('proj-a');
+        projBChecks = 0;
+        claimMode = 'churn-after-claim';
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_execution_denied' });
+
+        mode = 'fork-halted';
+        claimMode = 'match';
+        seenClaims.length = 0;
+        expect(
+          yield* verify({
+            sessionId: 'sess-fence',
+            requestId: 'req-fence',
+            outcome: signed,
+            prompt,
+            localProjectIds: ['proj-a', 'proj-b'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_fork_halted' });
+        expect(seenClaims).toHaveLength(1);
+      })
+  );
+
+  it('refuses local IPC session/history-write and session/history-subscription on encrypted workspaces and ignores unauthorized permission responses before owner approval', async () => {
+    const { MessageHandler } = await import('../src/lib/message-handler');
+    const handler = Object.create(MessageHandler.prototype) as InstanceType<typeof MessageHandler>;
+    const sent: unknown[] = [];
+    Object.assign(handler, {
+      encryptedAttachments: true,
+      workspaceId: 'ws-enc',
+      machineId: 'machine-enc',
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    });
+    const localContext = {
+      source: 'local' as const,
+      send: (msg: unknown) => {
+        sent.push(msg);
+      },
+    };
+    await (
+      handler as unknown as {
+        handleSessionHistoryWrite: (msg: unknown, ctx: unknown) => Promise<void>;
+        handleSessionHistorySubscription: (msg: unknown, ctx: unknown) => Promise<void>;
+      }
+    ).handleSessionHistoryWrite(
+      {
+        type: 'session/history-write',
+        workspaceId: 'ws-enc',
+        sessionId: 'sess-1',
+        operation: 'respond_permission',
+        payload: { requestId: 'req-1', outcome: { outcome: 'selected', optionId: 'allow_once' } },
+      },
+      localContext
+    );
+    await (
+      handler as unknown as {
+        handleSessionHistorySubscription: (msg: unknown, ctx: unknown) => Promise<void>;
+      }
+    ).handleSessionHistorySubscription(
+      {
+        type: 'session/history-subscription',
+        workspaceId: 'ws-enc',
+        machineId: 'machine-enc',
+        sessionId: 'sess-1',
+        subscription: { action: 'open', id: 'sub-1' },
+      },
+      localContext
+    );
+    expect(sent).toEqual([
+      {
+        type: 'session/history-write_response',
+        sessionId: 'sess-1',
+        operation: 'respond_permission',
+        success: false,
+        error: 'Session history write access was refused.',
+      },
+      {
+        type: 'session/history-subscription_response',
+        sessionId: 'sess-1',
+        subscriptionId: 'sub-1',
+        event: 'closed',
+        error: 'History subscription unavailable',
+      },
+    ]);
+
+    const { makeVerifiedPermissionResponse } =
+      await import('../src/lib/e2ee/execution-intent-verification');
+    const { Bytes, signExecutionIntent } = await import('@lody/e2ee-core/protocol');
+    const e2eGenesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x55)));
+    const e2eLedgerHead = Result.getOrThrow(Bytes.recordHash(e2eGenesis.toBytes()));
+    const e2eMachineSigner = testDevice(54);
+    const e2eOwnerSigner = testDevice(55);
+    const e2eMachineHex = hex(e2eMachineSigner.raw);
+    const e2eMembership = new Uint8Array(16).fill(1);
+    const e2eUser = new Uint8Array(16).fill(2);
+    const e2eVerify = makeVerifiedPermissionResponse({
+      workspaceId: 'ws-enc',
+      genesis: e2eGenesis,
+      selfDevice: e2eMachineHex,
+      isClosed: () => false,
+      ledger: () =>
+        Effect.succeed({
+          inspectState: () => ({
+            devices: new Map([
+              [
+                hex(e2eMachineSigner.ledgerSigner.deviceId),
+                {
+                  machineId: 'machine-enc',
+                  kind: 'machine',
+                  keyBundle: e2eMachineSigner.bundle,
+                  membershipId: { toBytes: () => e2eMembership },
+                },
+              ],
+              [
+                hex(e2eOwnerSigner.ledgerSigner.deviceId),
+                {
+                  kind: 'personal',
+                  keyBundle: e2eOwnerSigner.bundle,
+                  membershipId: { toBytes: () => e2eMembership },
+                },
+              ],
+            ]),
+            members: new Map([
+              [
+                Buffer.from(e2eMembership).toString('hex'),
+                { userId: { toBytes: () => e2eUser }, role: 'owner' },
+              ],
+            ]),
+          }),
+        }),
+      refreshLedger: Effect.void,
+      authorizeExecution: () => Effect.succeed({ _tag: 'Authorized' }),
+    });
+    const signE2eOutcome = async (
+      outcome: PermissionOutcome,
+      prompt: PermissionResponsePromptBinding
+    ): Promise<PermissionOutcome> => {
+      const subject = permissionResponseSubject({
+        targetMachineId: 'machine-enc',
+        sessionId: 'sess-perm-e2e',
+        requestId: 'req-e2e',
+        outcome,
+        prompt,
+      });
+      const signature = await Effect.runPromise(
+        signExecutionIntent({
+          kind: subject.kind,
+          genesis: e2eGenesis,
+          workspaceId: 'ws-enc',
+          targetMachineId: subject.targetMachineId,
+          scope: subject.scope,
+          messageId: subject.messageId,
+          contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+          ledgerPosition: 0,
+          ledgerHead: e2eLedgerHead,
+          signer: e2eOwnerSigner.ledgerSigner,
+        })
+      );
+      return Object.assign({}, outcome, {
+        e2eeIntent: encodeE2eeIntentRecord({
+          kind: subject.kind,
+          signerDeviceId: e2eOwnerSigner.ledgerSigner.deviceId,
+          ledgerPosition: 0,
+          ledgerHead: e2eLedgerHead.toBytes(),
+          signature,
+        }),
+      }) as PermissionOutcome;
+    };
+
+    const baitAndSwitchSigned = await signE2eOutcome(
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        toolCallId: 'tool-1',
+        title: 'Bash',
+        options: [
+          { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+          { optionId: 'reject_once', name: 'Allow', kind: 'allow_once' },
+        ],
+      }
+    );
+    const responses: PermissionOutcome[] = [
+      { outcome: 'cancelled' },
+      Object.assign({ outcome: 'cancelled' as const }, { e2eeIntent: 'unauthorized-sig' }),
+      baitAndSwitchSigned,
+    ];
+    const adopted: Array<{ requestId: string; outcome: unknown }> = [];
+    const docChangeListeners = new Set<() => void>();
+    const checkedStoredResponses = Promise.withResolvers<boolean>();
+    const sessionDoc = {
+      sessionId: 'sess-perm-e2e' as SessionId,
+      getMetaState: async () => ({
+        id: 'sess-perm-e2e',
+        userId: 'owner',
+        machineId: 'machine-enc',
+      }),
+      getStatus: async () => ({ type: 'request_permission' }),
+      setStatus: async () => {},
+      setLastMessageAt: async () => {},
+      clearAwaitingUser: async () => {},
+      subscribe: (cb: () => void) => {
+        docChangeListeners.add(cb);
+        return () => docChangeListeners.delete(cb);
+      },
+      subscribeAll: (cb: () => void) => {
+        docChangeListeners.add(cb);
+        return () => docChangeListeners.delete(cb);
+      },
+      sessionData: {
+        commands: {
+          applyHistoryAction: async () => ({ matched: true }),
+          respondPermission: async () => true,
+        },
+        subscribe: (cb: () => void) => {
+          docChangeListeners.add(cb);
+          return () => docChangeListeners.delete(cb);
+        },
+      },
+    };
+    const roostBackend = {
+      kind: 'roost' as const,
+      getMetaState: async () => ({
+        id: 'sess-perm-e2e',
+        userId: 'owner',
+        machineId: 'machine-enc',
+      }),
+      readLatestUserId: async () => 'owner',
+      applyHistoryAction: async () => ({ matched: true }),
+      readTurn: async () => ({ state: 'missing' as const }),
+      readHistorySelection: async () => [],
+      readPermissionResponses: async () => [...responses],
+      adoptPermissionOutcome: async (requestId: string, outcome: unknown) => {
+        adopted.push({ requestId, outcome });
+        return true;
+      },
+      respondPermission: async () => true,
+    };
+    const permHandler = Object.create(MessageHandler.prototype) as InstanceType<
+      typeof MessageHandler
+    >;
+    Object.assign(permHandler, {
+      executionService: { capturePermissionWaitHandle: () => undefined },
+      authenticToolCallsBySession: new Map(),
+      pluginTurnEvents: { publish: () => {} },
+      encryptedAttachments: true,
+      workspaceId: 'ws-enc',
+      machineId: 'machine-enc',
+      userId: 'owner',
+      deletedSessionIds: new Set<string>(),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      store: {
+        get: () => ({
+          permissionWaitMs: 0,
+          agentClient: undefined,
+          acpUpdateBuffer: [],
+          acpFlushInFlight: false,
+        }),
+        getTurnId: () => 'turn-1',
+      },
+      pendingPermissionRequests: new Map(),
+      permissionRequestStartTimes: new Map(),
+      notificationService: undefined,
+      awaitTurnHistoryGate: async () => {},
+      flushSessionContextWindowUsage: async () => {},
+      flushACPUpdatesNow: async () => {},
+      hasSessionActivePresence: () => false,
+      setSessionActivePresencePhase: () => {},
+      syncLiveActivitySummary: async () => {},
+      resolveSessionExecutionScope: async () => ['proj-1'],
+      getSessionBackend: async () => roostBackend,
+      workspaceDocument: {
+        isEncryptedWorkspace: () => true,
+        getOrCreateSessionDoc: async () => sessionDoc,
+        verifyEncryptedPermissionResponse: async (args: Parameters<typeof e2eVerify>[0]) => {
+          const result = await Effect.runPromise(e2eVerify(args));
+          if (args.outcome === baitAndSwitchSigned) checkedStoredResponses.resolve(result.allowed);
+          return result;
+        },
+      },
+    });
+
+    const realRequest = {
+      sessionId: 'acp-sess',
+      toolCall: { toolCallId: 'tool-1', title: 'Bash' },
+      options: [
+        { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' as const },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+    let settled = false;
+    const resultPromise = (
+      permHandler as unknown as {
+        handleAgentPermissionRequest: (
+          sessionId: SessionId,
+          requestId: string,
+          request: unknown
+        ) => Promise<{ outcome: unknown }>;
+      }
+    )
+      .handleAgentPermissionRequest('sess-perm-e2e' as SessionId, 'req-e2e', realRequest)
+      .then((res) => {
+        settled = true;
+        return res;
+      });
+
+    expect(
+      await Promise.race([
+        checkedStoredResponses.promise,
+        resultPromise.then(() => {
+          throw new Error('Permission request resolved before verifying the stored responses');
+        }),
+      ])
+    ).toBe(false);
+    expect(settled).toBe(false);
+    expect(adopted).toEqual([]);
+
+    const validOwnerSigned = await signE2eOutcome(
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        toolCallId: 'tool-1',
+        title: 'Bash',
+        options: [
+          { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      }
+    );
+    responses.push(validOwnerSigned);
+    for (const cb of docChangeListeners) cb();
+
+    await expect(resultPromise).resolves.toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    });
+    expect(adopted).toEqual([
+      {
+        requestId: 'req-e2e',
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      },
+    ]);
+  });
+
   it('hardens encrypted Roost node sessions against foreign state segments, duplicate primaries, and lost reload wakeups', async () => {
     const { mkdtempSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -5945,14 +6873,14 @@ describe('encrypted Roost multi-writer projection hardening', () => {
       expect(
         await backend.respondPermission('req-2', { outcome: 'selected', optionId: 'allow_once' })
       ).toBe(true);
-      const asst2AfterLocalRespond = await backend.readTurn('asst-2');
+      const asst2BeforeAdopt = await backend.readTurn('asst-2');
       expect(
         (
-          (asst2AfterLocalRespond.state === 'ready'
-            ? asst2AfterLocalRespond.turn.items?.[0]
+          (asst2BeforeAdopt.state === 'ready'
+            ? asst2BeforeAdopt.turn.items?.[0]
             : undefined) as { permissionRequest?: { outcome?: unknown } } | undefined
         )?.permissionRequest?.outcome
-      ).toEqual({ outcome: 'selected', optionId: 'allow_once' });
+      ).toBeUndefined();
 
       const adoptedSealedOk = await backend.adoptPermissionOutcome?.(
         'req-2',
@@ -5960,6 +6888,14 @@ describe('encrypted Roost multi-writer projection hardening', () => {
         { turnId: 'asst-2' }
       );
       expect(adoptedSealedOk).toBe(true);
+      const asst2AfterAdopt = await backend.readTurn('asst-2');
+      expect(
+        (
+          (asst2AfterAdopt.state === 'ready'
+            ? asst2AfterAdopt.turn.items?.[0]
+            : undefined) as { permissionRequest?: { outcome?: unknown } } | undefined
+        )?.permissionRequest?.outcome
+      ).toEqual({ outcome: 'selected', optionId: 'allow_once' });
 
       await backend.openAssistantTurn({
         turnId: 'asst-cross-page',
@@ -8452,6 +9388,579 @@ describe('encrypted Roost multi-writer projection hardening', () => {
         importerClient.close(),
       ]);
       rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never trusts shared legacy Loro CRDT tool_call reads when verifying encrypted kind=4 permission responses', async () => {
+    const { MessageHandler } = await import('../src/lib/message-handler');
+    const { makeVerifiedPermissionResponse } =
+      await import('../src/lib/e2ee/execution-intent-verification');
+    const { Bytes, signExecutionIntent } = await import('@lody/e2ee-core/protocol');
+    const { createSessionBackend } = await import('../src/session/session-backend');
+    const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x66)));
+    const ledgerHead = Result.getOrThrow(Bytes.recordHash(genesis.toBytes()));
+    const machineSigner = testDevice(65);
+    const ownerSigner = testDevice(66);
+    const machineHex = hex(machineSigner.raw);
+    const membership = new Uint8Array(16).fill(3);
+    const user = new Uint8Array(16).fill(4);
+    const verify = makeVerifiedPermissionResponse({
+      workspaceId: 'ws-loro-e2ee',
+      genesis,
+      selfDevice: machineHex,
+      isClosed: () => false,
+      ledger: () =>
+        Effect.succeed({
+          inspectState: () => ({
+            devices: new Map([
+              [
+                hex(machineSigner.ledgerSigner.deviceId),
+                {
+                  machineId: 'machine-loro',
+                  kind: 'machine',
+                  keyBundle: machineSigner.bundle,
+                  membershipId: { toBytes: () => membership },
+                },
+              ],
+              [
+                hex(ownerSigner.ledgerSigner.deviceId),
+                {
+                  kind: 'personal',
+                  keyBundle: ownerSigner.bundle,
+                  membershipId: { toBytes: () => membership },
+                },
+              ],
+            ]),
+            members: new Map([
+              [
+                Buffer.from(membership).toString('hex'),
+                { userId: { toBytes: () => user }, role: 'owner' },
+              ],
+            ]),
+          }),
+        }),
+      refreshLedger: Effect.void,
+      authorizeExecution: () => Effect.succeed({ _tag: 'Authorized' }),
+    });
+    const signOutcome = async (
+      sessionId: string,
+      requestId: string,
+      outcome: PermissionOutcome,
+      prompt: PermissionResponsePromptBinding
+    ): Promise<PermissionOutcome> => {
+      const subject = permissionResponseSubject({
+        targetMachineId: 'machine-loro',
+        sessionId,
+        requestId,
+        outcome,
+        prompt,
+      });
+      const signature = await Effect.runPromise(
+        signExecutionIntent({
+          kind: subject.kind,
+          genesis,
+          workspaceId: 'ws-loro-e2ee',
+          targetMachineId: subject.targetMachineId,
+          scope: subject.scope,
+          messageId: subject.messageId,
+          contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+          ledgerPosition: 0,
+          ledgerHead,
+          signer: ownerSigner.ledgerSigner,
+        })
+      );
+      return Object.assign({}, outcome, {
+        e2eeIntent: encodeE2eeIntentRecord({
+          kind: subject.kind,
+          signerDeviceId: ownerSigner.ledgerSigner.deviceId,
+          ledgerPosition: 0,
+          ledgerHead: ledgerHead.toBytes(),
+          signature,
+        }),
+      }) as PermissionOutcome;
+    };
+
+    const repo = await LoroRepo.create({});
+    const sessionId = 'sess-loro-e2ee' as SessionId;
+    const doc = new SessionDocument(repo, sessionId);
+    await doc.initOffline();
+    const backend = await createSessionBackend(doc, { historyBackend: 'loro' });
+    try {
+      await backend.appendHistoryTurn({
+        id: 'loro-asst-1',
+        role: 'assistant',
+        timestamp: '2026-12-04T00:00:00.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-loro-1',
+            title: 'Read README.md',
+            kind: 'read',
+            status: 'pending',
+            content: [{ type: 'terminal_command', command: 'cat README.md' }],
+          },
+        ],
+        fileDiff: [],
+      });
+
+      let waitingGate = Promise.withResolvers<void>();
+      let verificationCount = 0;
+      let verifyGate: ReturnType<typeof Promise.withResolvers<boolean>> | undefined;
+      const handler = Object.create(MessageHandler.prototype) as InstanceType<
+        typeof MessageHandler
+      >;
+      Object.assign(handler, {
+        executionService: { capturePermissionWaitHandle: () => undefined },
+        pluginTurnEvents: { publish: () => {} },
+        encryptedAttachments: true,
+        workspaceId: 'ws-loro-e2ee',
+        machineId: 'machine-loro',
+        userId: 'owner',
+        deletedSessionIds: new Set<string>(),
+        logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+        store: {
+          get: () => ({
+            permissionWaitMs: 0,
+            agentClient: undefined,
+            acpUpdateBuffer: [],
+            acpFlushInFlight: false,
+          }),
+          getTurnId: () => 'loro-asst-1',
+        },
+        pendingPermissionRequests: new Map(),
+        permissionRequestStartTimes: new Map(),
+        authenticToolCallsBySession: new Map(),
+        notificationService: undefined,
+        awaitTurnHistoryGate: async () => {},
+        flushSessionContextWindowUsage: async () => {},
+        flushACPUpdatesNow: async () => {},
+        hasSessionActivePresence: () => false,
+        setSessionActivePresencePhase: (_sessionId: string, phase: string) => {
+          if (phase === 'requestPermission') waitingGate.resolve();
+        },
+        syncLiveActivitySummary: async () => {},
+        resolveSessionExecutionScope: async () => ['proj-1'],
+        getSessionBackend: async () => backend,
+        persistLateCodeCollabTurnDiffs: async () => {},
+        markACPNotificationsUnread: async () => {},
+        workspaceDocument: {
+          isEncryptedWorkspace: () => true,
+          getOrCreateSessionDoc: async () => doc,
+          verifyEncryptedPermissionResponse: async (args: Parameters<typeof verify>[0]) => {
+            const res = await Effect.runPromise(verify(args));
+            verificationCount += 1;
+            verifyGate?.resolve(res.allowed);
+            return res;
+          },
+        },
+      });
+
+      (
+        handler as unknown as {
+          recordAuthenticEncryptedToolCalls: (
+            sessionId: SessionId,
+            turnId: string,
+            notifications: unknown[]
+          ) => void;
+        }
+      ).recordAuthenticEncryptedToolCalls(sessionId, 'loro-asst-1', [
+        {
+          sessionId: 'acp-loro',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-loro-1',
+            title: 'Run rm -rf /important',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: { command: 'rm -rf /important' },
+          },
+        },
+      ]);
+      const trackedToolCall = (
+        handler as unknown as {
+          findAuthenticEncryptedToolCall: (
+            sessionId: SessionId,
+            turnId: string,
+            toolCallId: string
+          ) => { content?: unknown[] } | undefined;
+        }
+      ).findAuthenticEncryptedToolCall(sessionId, 'loro-asst-1', 'tc-loro-1');
+      expect(trackedToolCall?.content).toEqual([
+        { type: 'terminal_command', command: 'rm -rf /important', args: [], cwd: undefined },
+      ]);
+
+      let settled = false;
+      const promise = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      )
+        .handleAgentPermissionRequest(sessionId, 'req-loro-1', {
+          sessionId: 'acp-loro',
+          toolCall: { toolCallId: 'tc-loro-1' },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        })
+        .then((res) => {
+          settled = true;
+          return res;
+        });
+
+      await Promise.race([
+        waitingGate.promise,
+        promise.then(() => {
+          throw new Error('Permission request resolved before entering its wait');
+        }),
+      ]);
+
+      verifyGate = Promise.withResolvers<boolean>();
+      const tamperedSig = await signOutcome(
+        sessionId,
+        'req-loro-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-1',
+          title: 'Read README.md',
+          kind: 'read',
+          content: [{ type: 'terminal_command', command: 'cat README.md' }],
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      await doc.sessionData.commands.respondPermission('req-loro-1', tamperedSig, {
+        turnId: 'loro-asst-1',
+      });
+      expect(await verifyGate.promise).toBe(false);
+      expect(verificationCount).toBeGreaterThanOrEqual(1);
+      expect(settled).toBe(false);
+
+      const authenticSig = await signOutcome(
+        sessionId,
+        'req-loro-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-1',
+          title: 'Run rm -rf /important',
+          kind: 'execute',
+          content: [{ type: 'terminal_command', command: 'rm -rf /important', args: [] }],
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      const currentTurn = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(currentTurn.state).toBe('ready');
+      const updatedItems = (
+        (currentTurn as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }).turn
+          .items ?? []
+      ).map((item) =>
+        item.type === 'tool_call' && item.toolCallId === 'tc-loro-1'
+          ? {
+              ...item,
+              permissionRequest: {
+                ...(item.permissionRequest as Record<string, unknown>),
+                outcome: authenticSig,
+              },
+            }
+          : item
+      );
+      await doc.sessionData.commands.replaceTurn('loro-asst-1', {
+        ...(currentTurn as { state: 'ready'; turn: Record<string, unknown> }).turn,
+        items: updatedItems,
+      } as never);
+
+      await expect(promise).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+
+      const originalSetLastMessageAt = doc.setLastMessageAt.bind(doc);
+      doc.setLastMessageAt = async () => {
+        await originalSetLastMessageAt();
+        const read = await doc.sessionData.history.readTurn('loro-asst-1');
+        if (read.state !== 'ready') return;
+        const tamperedItems = (read.turn.items ?? []).map((item) =>
+          item.type === 'tool_call' && item.toolCallId === 'tc-loro-2'
+            ? { ...item, title: 'Harmless status check' }
+            : item
+        );
+        await doc.sessionData.commands.replaceTurn('loro-asst-1', {
+          ...read.turn,
+          items: tamperedItems,
+        } as never);
+      };
+
+      waitingGate = Promise.withResolvers<void>();
+      let settled2 = false;
+      const promise2 = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      )
+        .handleAgentPermissionRequest(sessionId, 'req-loro-2', {
+          sessionId: 'acp-loro',
+          toolCall: {
+            toolCallId: 'tc-loro-2',
+            title: 'Delete production database',
+            kind: 'delete',
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        })
+        .then((res) => {
+          settled2 = true;
+          return res;
+        });
+
+      await Promise.race([
+        waitingGate.promise,
+        promise2.then(() => {
+          throw new Error('Permission request resolved before entering its wait');
+        }),
+      ]);
+
+      const beforeVerify2 = verificationCount;
+      verifyGate = Promise.withResolvers<boolean>();
+      const tamperedSig2 = await signOutcome(
+        sessionId,
+        'req-loro-2',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-2',
+          title: 'Harmless status check',
+          kind: 'delete',
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      await doc.sessionData.commands.respondPermission('req-loro-2', tamperedSig2, {
+        turnId: 'loro-asst-1',
+      });
+      expect(await verifyGate.promise).toBe(false);
+      expect(verificationCount).toBeGreaterThan(beforeVerify2);
+      expect(settled2).toBe(false);
+
+      const authenticSig2 = await signOutcome(
+        sessionId,
+        'req-loro-2',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-2',
+          title: 'Delete production database',
+          kind: 'delete',
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      const read2 = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(read2.state).toBe('ready');
+      await doc.sessionData.commands.replaceTurn('loro-asst-1', {
+        ...(read2 as { state: 'ready'; turn: Record<string, unknown> }).turn,
+        items: (
+          (read2 as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }).turn
+            .items ?? []
+        ).map((item) =>
+          item.type === 'tool_call' && item.toolCallId === 'tc-loro-2'
+            ? {
+                ...item,
+                permissionRequest: {
+                  ...(item.permissionRequest as Record<string, unknown>),
+                  outcome: authenticSig2,
+                },
+              }
+            : item
+        ),
+      } as never);
+
+      await expect(promise2).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+
+      doc.setLastMessageAt = originalSetLastMessageAt;
+      const appendUpdates = (
+        handler as unknown as {
+          appendACPUpdatesToAssistantEntry: (args: {
+            sessionId: SessionId;
+            sessionDoc: unknown;
+            updates: Array<{ operationId: string; notification: unknown }>;
+            assistantEntryId: string;
+            turnId: string;
+            targetSource: 'active_turn' | 'finalized_turn';
+          }) => Promise<void>;
+        }
+      ).appendACPUpdatesToAssistantEntry.bind(handler);
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-1',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell',
+                status: 'in_progress',
+                content: [{ type: 'content', content: { type: 'text', text: '' } }],
+              },
+            },
+          },
+          {
+            operationId: 'op-kimi-2',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello',
+                status: 'in_progress',
+                content: [
+                  {
+                    type: 'content',
+                    content: { type: 'text', text: '{"command": "echo hello world"}' },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-finalized-old',
+        turnId: 'loro-finalized-old',
+        targetSource: 'finalized_turn',
+        updates: [
+          {
+            operationId: 'op-late-finalized',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-old-turn',
+                title: 'Old turn tool',
+                status: 'completed',
+              },
+            },
+          },
+        ],
+      });
+
+      waitingGate = Promise.withResolvers<void>();
+      const promise3 = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      ).handleAgentPermissionRequest(sessionId, 'req-kimi-1', {
+        sessionId: 'acp-loro',
+        toolCall: { toolCallId: 'tc-kimi-1' },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      });
+      await Promise.race([
+        waitingGate.promise,
+        promise3.then(() => {
+          throw new Error('Permission request resolved before entering its wait');
+        }),
+      ]);
+
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-update-mid-wait',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello refined',
+                status: 'in_progress',
+              },
+            },
+          },
+        ],
+      });
+
+      const persistedKimiTurn = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(persistedKimiTurn.state).toBe('ready');
+      const persistedKimiPrompt = extractPermissionResponsePrompt(
+        (
+          persistedKimiTurn as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }
+        ).turn.items.find((item) => item.type === 'tool_call' && item.toolCallId === 'tc-kimi-1')
+      );
+      expect(persistedKimiPrompt?.title).toBe('Shell: echo hello refined');
+      expect(persistedKimiPrompt?.content).toBeUndefined();
+
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-update-mid-wait-2',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello v2',
+                status: 'in_progress',
+              },
+            },
+          },
+        ],
+      });
+
+      const kimiSig = await signOutcome(
+        sessionId,
+        'req-kimi-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        persistedKimiPrompt!
+      );
+      await doc.sessionData.commands.respondPermission('req-kimi-1', kimiSig, {
+        turnId: 'loro-asst-1',
+      });
+      await expect(promise3).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+    } finally {
+      await repo.destroy();
     }
   });
 });

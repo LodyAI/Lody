@@ -28,7 +28,11 @@ import {
   resolveCiAnalyticsStatus,
   resolvePrAnalyticsStatus,
 } from './diff-pr-analytics';
-import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import {
+  notifyPrAutoMergeOutcome,
+  setPreferredPrMergeMethod,
+  usePreferredPrMergeMethod,
+} from './pr-merge-method';
 
 export interface PrTabContainerProps {
   repoFullName: string;
@@ -79,6 +83,10 @@ export function PrTabContainer({
     isPostingComment,
     mergePullRequest,
     isMerging,
+    enableAutoMerge,
+    disableAutoMerge,
+    dequeuePullRequest,
+    isUpdatingMergeQueue,
     setPullRequestState,
     isUpdatingState,
     markReadyForReview,
@@ -188,6 +196,50 @@ export function PrTabContainer({
     },
     [analyticsBase, data?.checkRuns, data?.pullRequest, mergePullRequest, postHog, prNumber, t]
   );
+
+  const handleEnableAutoMerge = useCallback(
+    async (method: GitHubMergeMethod) => {
+      try {
+        const result = await enableAutoMerge(method);
+        notifyPrAutoMergeOutcome(result, Boolean(data?.pullRequest.mergeQueue?.enabled), t);
+      } catch (err) {
+        if (isGitHubOperationTokenConnectionLostError(err)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
+          description: message,
+        });
+      }
+    },
+    [data?.pullRequest.mergeQueue?.enabled, enableAutoMerge, t]
+  );
+
+  const handleDisableAutoMerge = useCallback(async () => {
+    try {
+      if (await disableAutoMerge()) {
+        toast.success(t('sessions.prTab.autoMergeDisabledToast', 'Auto-merge cancelled'));
+      }
+    } catch (err) {
+      if (isGitHubOperationTokenConnectionLostError(err)) return;
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(t('sessions.prTab.disableAutoMergeError', 'Failed to cancel auto-merge'), {
+        description: message,
+      });
+    }
+  }, [disableAutoMerge, t]);
+
+  const handleDequeuePullRequest = useCallback(async () => {
+    try {
+      if (await dequeuePullRequest()) {
+        toast.success(t('sessions.prTab.removedFromQueueToast', 'Removed from the merge queue'));
+      }
+    } catch (err) {
+      if (isGitHubOperationTokenConnectionLostError(err)) return;
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(t('sessions.prTab.dequeueError', 'Failed to remove from the merge queue'), {
+        description: message,
+      });
+    }
+  }, [dequeuePullRequest, t]);
 
   const handleSetState = useCallback(
     async (nextState: 'open' | 'closed') => {
@@ -305,12 +357,16 @@ export function PrTabContainer({
       leadingSlot={leadingSlot}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
+      isUpdatingMergeQueue={isUpdatingMergeQueue}
       isUpdatingState={isUpdatingState}
       isMarkingReady={isMarkingReady}
       isDeletingBranch={isDeletingBranch}
       branchExists={branchExists}
       onSelectMergeMethod={handleSelectMergeMethod}
       onMerge={canWrite && !pullRequest?.stack ? handleMerge : undefined}
+      onEnableAutoMerge={canWrite && !pullRequest?.stack ? handleEnableAutoMerge : undefined}
+      onDisableAutoMerge={canWrite ? handleDisableAutoMerge : undefined}
+      onDequeuePullRequest={canWrite ? handleDequeuePullRequest : undefined}
       onSetState={canWrite ? handleSetState : undefined}
       onMarkReadyForReview={canWrite ? handleMarkReadyForReview : undefined}
       onDeleteBranch={canWrite ? handleDeleteBranch : undefined}

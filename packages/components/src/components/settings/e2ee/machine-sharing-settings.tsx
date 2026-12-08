@@ -6,7 +6,7 @@ import type {
   E2eeMachineSharingView,
   E2eeWorkspaceRuntime,
 } from '@lody/platform';
-import type { WorkspaceId } from '@lody/shared';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
@@ -15,6 +15,8 @@ import {
   type WorkspaceContentMode,
 } from '@/atoms/workspace-content-mode';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { subscribeE2eeLedgerChanges } from '../../../providers/e2ee-runtime-notifications';
 import {
   MachineSharingPanel,
@@ -36,12 +38,14 @@ export function MachineSharingController({
   machineId,
   runtime,
   projects,
+  onOpenProject,
 }: {
   accountId: string;
   workspaceId: string;
   machineId: string;
   runtime?: E2eeWorkspaceRuntime;
   projects: readonly SharingProject[];
+  onOpenProject?: (localProjectId: string) => void;
 }) {
   const [view, setView] = useState<E2eeMachineSharingView>();
   const [issue, setIssue] = useState<SharingIssue>();
@@ -172,6 +176,7 @@ export function MachineSharingController({
     <MachineSharingPanel
       view={view}
       projects={projects}
+      onOpenProject={onOpenProject}
       busy={busy}
       loading={loading}
       issue={issue}
@@ -374,10 +379,12 @@ function ScopedMachineSharing({
   mode,
   machineId,
   projects,
+  onOpenProject,
 }: {
   mode: NonNullable<WorkspaceContentMode>;
   machineId: string;
   projects: readonly SharingProject[];
+  onOpenProject?: (localProjectId: string) => void;
 }) {
   const platform = usePlatform(),
     session = usePlatformSession();
@@ -401,6 +408,7 @@ function ScopedMachineSharing({
         machineId={machineId}
         runtime={platform.e2eeWorkspaces?.runtime}
         projects={projects}
+        onOpenProject={onOpenProject}
       />
     </>
   );
@@ -413,9 +421,20 @@ export function E2eeMachineSharingSettings({
   projects: readonly SharingProject[];
 }) {
   const mode = useAtomValue(workspaceContentModeAtom);
+  const { openSettings } = useOpenSettings();
+  const openProject = (localProjectId: string) =>
+    openSettings('projects', {
+      machineId: machineId as MachineId,
+      projectKey: getLocalProjectVisibilityKey(machineId as MachineId, localProjectId),
+    });
   return mode?.descriptor &&
     'contentMode' in mode.descriptor &&
     mode.descriptor.contentMode === 'e2ee' ? (
-    <ScopedMachineSharing mode={mode} machineId={machineId} projects={projects} />
+    <ScopedMachineSharing
+      mode={mode}
+      machineId={machineId}
+      projects={projects}
+      onOpenProject={openProject}
+    />
   ) : null;
 }

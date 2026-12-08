@@ -20,7 +20,7 @@ export type AttachmentHistoryTurn = {
 };
 import { type SessionInputAttachment } from './session-input-content';
 import { type SessionAttachmentTransfer } from './session-attachment-transfer';
-import { ATTACHMENTS_DIR_RELATIVE, resolveContainedUploadPath } from './session-file-attachments';
+import { ATTACHMENTS_DIR_RELATIVE } from './session-file-attachments';
 import { prepareSessionInputAttachments } from './session-input-attachments';
 
 export type ParsedAttachmentReference = {
@@ -256,10 +256,10 @@ export async function resolveTurnInheritedAttachments(args: {
       resolved.set(index, block);
       continue;
     }
-    if (args.containWithin && args.relay) {
+    if (args.relay) {
       const materializedRelativePath = await findMaterializedAttachmentPath({
         block,
-        containWithin: args.containWithin,
+        containWithin: args.containWithin ?? args.cwd,
       });
       if (materializedRelativePath) {
         uploadEntries.push({ index, input: materializedRelativePath });
@@ -271,7 +271,6 @@ export async function resolveTurnInheritedAttachments(args: {
     const uploaded = await prepareSessionInputAttachments({
       paths: uploadEntries.map((entry) => entry.input),
       cwd: args.cwd,
-      containWithin: args.containWithin,
       workspaceId: args.workspaceId,
       sessionId: args.targetSessionId,
       sourceMachineId: args.sourceMachineId,
@@ -299,7 +298,10 @@ const tryReuseMaterializedPath = async (args: {
   let absolutePath: string;
   let realContainWithin: string;
   try {
-    absolutePath = await resolveContainedUploadPath(args.input, args.containWithin);
+    const candidate = path.isAbsolute(args.input)
+      ? path.resolve(args.input)
+      : path.resolve(args.containWithin, args.input);
+    absolutePath = await fs.realpath(candidate);
     realContainWithin = await fs.realpath(args.containWithin);
   } catch {
     return undefined;
@@ -442,11 +444,11 @@ export async function resolveOrPrepareSessionAttachments(args: {
       continue;
     }
 
-    if (args.containWithin) {
+    {
       const history = await getCallerHistory();
       const reused = await tryReuseMaterializedPath({
         input: trimmed,
-        containWithin: args.containWithin,
+        containWithin: args.containWithin ?? args.cwd,
         callerSessionId: args.callerSessionId,
         callerHistory: history,
         targetMachineId: args.targetMachineId,
@@ -464,7 +466,6 @@ export async function resolveOrPrepareSessionAttachments(args: {
     const uploaded = await prepareSessionInputAttachments({
       paths: uploadEntries.map((entry) => entry.input),
       cwd: args.cwd,
-      containWithin: args.containWithin,
       workspaceId: args.workspaceId,
       sessionId: args.targetSessionId,
       sourceMachineId: args.sourceMachineId,

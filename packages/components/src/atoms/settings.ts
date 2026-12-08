@@ -199,6 +199,30 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string } | null>(null);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
+export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
+
+/**
+ * The ONLY writer for settings navigation context: machine, project key and
+ * owner filter are always replaced together (absent means null), so no stale
+ * context can leak into the next target. Any new settings context atom must be
+ * added here, nowhere else.
+ */
+export const settingsContextAtom = atom(
+  null,
+  (
+    _get,
+    set,
+    next: {
+      machineId?: MachineId | null;
+      projectKey?: string | null;
+      machineOwnerUserId?: string | null;
+    }
+  ) => {
+    set(settingsSelectedMachineIdAtom, next.machineId ?? null);
+    set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
+    set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+  }
+);
 
 export type SettingsActionIntent = {
   id: number;
@@ -439,4 +463,10 @@ export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
 );
 
-export const requestMachinePairingDialogAtom = atom(false);
+export type MachinePairingDialogRequest =
+  | boolean
+  | {
+      defaultTab?: 'cli' | 'desktop' | 'cloud';
+    };
+
+export const requestMachinePairingDialogAtom = atom<MachinePairingDialogRequest>(false);

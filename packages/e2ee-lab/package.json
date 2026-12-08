@@ -59,7 +59,7 @@
     "@lody/cloud-api": "workspace:*",
     "@lody/e2ee-core": "workspace:*",
     "@loro-dev/streams-client": "catalog:",
-    "@loro-dev/sqlite-riverrun": "0.3.0",
+    "@loro-dev/sqlite-riverrun": "0.5.0",
     "effect": "catalog:",
     "@loro-dev/streams-crdt": "catalog:",
     "loro-crdt": "catalog:",

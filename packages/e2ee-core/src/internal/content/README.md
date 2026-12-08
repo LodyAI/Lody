@@ -149,8 +149,9 @@ contains ciphertext/public identity only and supplies no ledger authority.
 
 The host also supplies an actual `snapshotBoundary` capability. It must prove the
 opaque offset exists at a native record boundary no later than head; neither string
-ordering nor an SDK HEAD echo proves this. The Lab's read-only Riverrun adapter
-checks actual row boundaries. Boundary validation is additional to signature/current
+ordering nor an SDK HEAD echo proves this. The Lab checks the last frame of a
+bounded Riverrun backward page or the backend's stored snapshot position at the
+retention floor. Boundary validation is additional to signature/current
 permission; it never establishes independent snapshot trust.
 
 The platform-neutral `SnapshotPublicationJournal` port now exposes the same local

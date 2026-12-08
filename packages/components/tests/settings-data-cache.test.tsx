@@ -46,7 +46,9 @@ import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
   SettingsDataCacheProvider,
   useSettingsDataCache,
+  useSettingsUsageCalendar,
   useSettingsUsageDay,
+  useSettingsUsageTimeline,
   type SettingsUsageDayData,
 } from '../src/components/settings/settings-data-cache';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -85,10 +87,21 @@ function usageDay(
   };
 }
 
-function Probe({ dayStartMs }: { dayStartMs: number | null }) {
+function Probe({
+  dayStartMs,
+  subscribeStats = false,
+}: {
+  dayStartMs: number | null;
+  subscribeStats?: boolean;
+}) {
   const { workspaceId, workspaceReposLoading, canManageGithub, repositories } =
     useSettingsDataCache();
   const { day, loading } = useSettingsUsageDay(dayStartMs);
+  useSettingsUsageTimeline(subscribeStats ? 'day' : null);
+  useSettingsUsageTimeline(subscribeStats ? 'week' : null);
+  useSettingsUsageTimeline(subscribeStats ? 'month' : null);
+  useSettingsUsageTimeline(subscribeStats ? 'total' : null);
+  useSettingsUsageCalendar(subscribeStats);
   return (
     <output>
       {JSON.stringify({
@@ -133,13 +146,17 @@ describe('settings usage day cache', () => {
     await act(async () => vi.advanceTimersByTime(ms));
   }
 
-  async function render(dayStartMs: number | null, platform = TEST_CLOUD_PLATFORM) {
+  async function render(
+    dayStartMs: number | null,
+    platform = TEST_CLOUD_PLATFORM,
+    subscribeStats = false
+  ) {
     await act(async () => {
       root.render(
         <PlatformContext.Provider value={platform}>
           <Provider store={store}>
             <SettingsDataCacheProvider>
-              <Probe dayStartMs={dayStartMs} />
+              <Probe dayStartMs={dayStartMs} subscribeStats={subscribeStats} />
             </SettingsDataCacheProvider>
           </Provider>
         </PlatformContext.Provider>
@@ -198,7 +215,15 @@ describe('settings usage day cache', () => {
           genesisHash: 'ab'.repeat(32),
         },
       });
-      const repository = [{ id: 7, fullName: 'owner/repo', name: 'repo', private: true }];
+      const repoWithStatus = [
+        {
+          repoFullName: 'owner/repo',
+          name: 'repo',
+          repositoryId: 7,
+          private: true,
+          enabled: true,
+        },
+      ];
       const empty: never[] = [];
       const numericUsage = usageDay();
       mocks.useQuery.mockImplementation((query, args) => {
@@ -206,7 +231,7 @@ describe('settings usage day cache', () => {
         const name = getFunctionName(query);
         if (name === 'usage:getWorkspaceUsageDay') return numericUsage;
         if (name.startsWith('usage:')) return undefined;
-        if (name === 'github:getWorkspaceRepositories') return repository;
+        if (name === 'github:listWorkspaceReposWithStatus') return repoWithStatus;
         return empty;
       });
       await render(FIRST_DAY);
@@ -260,7 +285,7 @@ describe('settings usage day cache', () => {
       },
     });
     result = usageDay();
-    await render(FIRST_DAY);
+    await render(FIRST_DAY, TEST_CLOUD_PLATFORM, true);
     expect(snapshot()).toMatchObject({
       workspaceId: 'workspace-1',
       day: usageDay(),

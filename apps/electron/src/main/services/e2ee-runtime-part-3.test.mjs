@@ -1489,6 +1489,33 @@ for (const advance of [false, true]) {
   })
 }
 
+void test('readMachineSessionAccess resolves owned machines from the verified ledger with zero network calls offline', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const f = yield* sharingCacheFixture(directory)
+      let remoteCalls = 0
+      const offlineRemote = {
+        ...f.remote,
+        readHead: () => {
+          remoteCalls += 1
+          return Effect.fail(new Error('offline'))
+        }
+      }
+      const status = yield* f.owner.host.status(workspaceId)
+      const ownedView = yield* f.owner.host.readMachineSessionAccess(
+        workspaceId,
+        'cache-machine',
+        offlineRemote
+      )
+      assert.equal(remoteCalls, 0)
+      assert.equal(ownedView.machineId, 'cache-machine')
+      assert.equal(ownedView.removed, false)
+      assert.equal(ownedView.ownerMembershipId, status.membershipId)
+    })
+  )
+})
+
 void test('an iroh call that outlives its budget is cancelled and rejects for Streams fallback', async (t) => {
   const { makeIrohRoute } = await import('./e2ee-iroh.mts')
   t.mock.timers.enable({ apis: ['setTimeout'] })

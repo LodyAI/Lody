@@ -221,3 +221,38 @@ it('discloses promotional seat-expansion discount before deadline and reverts im
     vi.useRealTimers();
   }
 });
+
+it('shows only the concise blocker while seat admission is blocked, and restores full cost disclosure once ready', async () => {
+  const basePreview = {
+    status: 'billed' as const,
+    interval: 'month' as const,
+    unitAmount: 1000,
+    proratedAmount: 567,
+    currentPeriodEnd: Date.UTC(2026, 11, 24),
+    invoiceAt: Date.UTC(2026, 11, 24),
+    seatCount: 28,
+    nextSeatCount: 29,
+    nextRenewalAmount: 29000,
+  };
+
+  await act(async () =>
+    root.render(
+      createElement(SeatCostNotice, {
+        preview: { ...basePreview, paymentAction: 'payment_required' },
+        mode: 'approve',
+      })
+    )
+  );
+  expect(container.textContent).toContain('You have an unpaid invoice.');
+  expect(container.textContent).not.toContain('Invites are free');
+  expect(container.textContent).not.toContain('Nothing is charged now');
+  expect(container.textContent).not.toContain('Covers service through');
+  expect(container.textContent).not.toContain('Scheduled collection');
+
+  await act(async () =>
+    root.render(createElement(SeatCostNotice, { preview: basePreview, mode: 'approve' }))
+  );
+  expect(container.textContent).toContain('Nothing is charged now');
+  expect(container.textContent).toContain('Covers service through');
+  expect(container.textContent).not.toContain('Invites are free');
+});

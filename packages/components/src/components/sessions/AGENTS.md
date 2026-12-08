@@ -33,6 +33,8 @@ Read parent rules and linked context.
 
 - Desktop file/diff/browser/PR viewers are closeable right-panel tabs; never split
   the conversation. `sidePanelTabs` owns order and close fallback neighbours.
+  Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
+  [side-panel/AGENTS.md](side-panel/AGENTS.md).
 - Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
   no top tab or sidebar row; rolls up into the parent row. Only tab close deletes it;
   mount lazily.

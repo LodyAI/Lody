@@ -128,6 +128,8 @@ export type TodayOutline = {
   moveTo(ids: readonly TodayNodeId[], target: TodayMoveTarget): boolean;
   cycleTodo(ids: readonly TodayNodeId[]): boolean;
   setTodo(ids: readonly TodayNodeId[], state: TodayTodoState | undefined): boolean;
+  /** Replace one node's rich text in a single commit, keeping its children, todo and fold. */
+  replaceText(id: TodayNodeId, rich: TodayRichText): boolean;
   /**
    * Fold or unfold a node for this viewer and in the document. Not an undo
    * step (its commit uses a `sys:` origin).
@@ -1026,6 +1028,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       for (const node of nodes) changed = writeTodo(node, state) || changed;
       if (changed) commit();
       return changed;
+    },
+
+    replaceText: (id, rich) => {
+      const node = live(id);
+      const text = node && textOf(node);
+      if (!text) return false;
+      if (sameTodayRich(readTodayText(text), rich)) return true;
+      if (text.length > 0) text.delete(0, text.length);
+      insertTodayRich(text, 0, rich);
+      commit();
+      return true;
     },
 
     setCollapsed: (id, collapsed) => {

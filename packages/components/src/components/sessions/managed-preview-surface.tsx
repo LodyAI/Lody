@@ -108,6 +108,7 @@ type Props = Omit<
   'hostRef' | 'sessionId' | 'title' | 'invalidRuntimeUrlMessage' | 'onRuntimeMessage'
 > & {
   session: SessionMeta;
+  cacheKey?: string;
   className?: string;
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (r: VisualAnnotationReferencePayload) => boolean | void;
@@ -171,7 +172,7 @@ export function ManagedPreviewSurface(p: Props) {
   const { iframeLoaded, postToPreview, mapRuntimeUrl } = useManagedPreviewFrame({
     ...p,
     hostRef,
-    sessionId: p.session.id,
+    sessionId: p.cacheKey ?? p.session.id,
     title: t('sessions.browser.managedFrameTitle', 'Managed preview'),
     invalidRuntimeUrlMessage: invalidUrlMsg,
     onBrowserStateChange: (st) => (p.onBrowserStateChange?.(st), sendAnchors(tracked)),

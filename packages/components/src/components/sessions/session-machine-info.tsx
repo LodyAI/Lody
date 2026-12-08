@@ -98,13 +98,15 @@ export function SessionMachineInfo({
           {machine.cloud ? (
             <>
               <Cloud aria-hidden="true" {...stylex.props(styles.icon)} />
-              <CloudMachineStatusIndicator displayState={machine.cloud.displayState} size="sm" />
+              <CloudMachineStatusIndicator displayState={machine.cloud.displayState} size="xs" />
             </>
           ) : (
             <Monitor aria-hidden="true" {...stylex.props(styles.icon)} />
           )}
           {compact ? null : <span {...stylex.props(styles.name)}>{name}</span>}
-          {!compact && machine.cloud ? <CloudMachineSpecBadge shape={machine.cloud.shape} /> : null}
+          {!compact && machine.cloud ? (
+            <CloudMachineSpecBadge shape={machine.cloud.shape} showIcon={false} />
+          ) : null}
         </span>
       </Popover.Trigger>
       <Popover.Content side="top" align="start" initialFocus={false}>

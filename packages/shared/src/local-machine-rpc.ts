@@ -36,9 +36,6 @@ import {
   LocalProjectGitStateSchema,
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
-  SessionHistoryReadQuerySchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
 } from './message-schemas';
 import {
   AnyRpcSecretEnvelopeSchema,
@@ -505,16 +502,6 @@ export const E2eeAcpInteractionResultSchema = z
 
 export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
-    method: z.literal('session/history-write'),
-    params: z
-      .object({
-        sessionId: SessionIdSchema,
-        operation: z.enum(['accept_input', 'accept_input_and_dispatch']),
-        payload: z.object({ entry: z.record(z.string(), z.unknown()) }).strict(),
-      })
-      .strict(),
-  }).strict(),
-  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('plugin/session-create'),
     params: pluginSessionCreateParams,
   }),
@@ -542,10 +529,6 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     method: z.literal('plugin/attachment-resolve'),
     params: pluginInvocationParams,
   }),
-  BaseLocalMachineRpcRequestSchema.extend({
-    method: z.literal('session/history-read'),
-    params: z.object({ sessionId: SessionIdSchema, query: SessionHistoryReadQuerySchema }).strict(),
-  }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-interaction'),
     params: E2eeAcpInteractionParamsSchema,
@@ -1129,8 +1112,6 @@ export type SessionLiveStatusResponse = z.infer<typeof SessionLiveStatusResponse
 
 export const LocalMachineRpcResultSchema = z.union([
   pluginRpcResultSchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
   E2eeAcpInteractionResultSchema,
   SorbetProvidersResultSchema,
   SorbetHostSettingsResultSchema,

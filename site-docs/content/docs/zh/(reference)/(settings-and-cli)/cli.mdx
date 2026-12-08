@@ -43,6 +43,7 @@ lody agent-config update --help
 | `project`                             | 管理本地项目注册                            | `lody project --help`      | [Project 命令](#project-命令)           |
 | `app`                                 | 打开桌面端，或在其卡死时重置本地缓存        | `lody app --help`          | [桌面端命令](#桌面端命令)               |
 | `session`                             | 创建、继续、查看、归档、恢复、删除 session  | `lody session --help`      | [Session 命令](#session-命令)           |
+| `today`                               | 读取、搜索、导出、打开与编辑每日 Today 大纲 | `lody today --help`        | [Today 命令](#today-命令)               |
 | `machine`                             | 查看 workspace 中已注册的机器               | `lody machine --help`      | [Machine 命令](#machine-命令)           |
 | `agent-config`                        | 管理 agent config，并刷新运行时能力         | `lody agent-config --help` | [Agent Config 命令](#agent-config-命令) |
 
@@ -148,18 +149,20 @@ npm 等安装切换渠道需要 `--channel <stable|next|nightly> --allow-channel
 
 当你需要精确的 workspace ID 或 slug 时，先用 workspace 命令查询。
 
-| 命令                  | 作用                           | 帮助命令                     |
-| --------------------- | ------------------------------ | ---------------------------- |
-| `lody workspace list` | 列出当前账号可访问的 workspace | `lody workspace list --help` |
+| 命令                     | 作用                                       | 帮助命令                        |
+| ------------------------ | ------------------------------------------ | ------------------------------- |
+| `lody workspace list`    | 列出当前账号可访问的 workspace             | `lody workspace list --help`    |
+| `lody workspace use`     | 设置、查看或清除当前账号的默认 CLI 工作区  | `lody workspace use --help`     |
+| `lody workspace members` | 列出已知工作区成员（用于 Today `--member`）| `lody workspace members --help` |
 
 ### workspace list
 
-`lody workspace list` 默认输出 `ID`、`Name`、`Slug` 三列，可直接用于后续
-`--workspace <idOrSlug>` 参数。
+`lody workspace list` 默认输出 `ID`、`Name`、`Slug` 三列（默认工作区以 `*` 标注）。可以用 `lody workspace use <idOrSlug>` 为一次性 CLI 命令保存按账号隔离的默认工作区，或在命令中显式传入 `--workspace <idOrSlug>`。
 
 ```bash
 lody workspace list
-lody workspace list --json
+lody workspace use my-team
+lody workspace members --workspace my-team
 ```
 
 ## GitHub 命令
@@ -519,6 +522,8 @@ lody session list --help
 
 读取一个 session 的“用户可见 transcript”。这个命令会过滤掉思考过程、工具调用等非用户可见内容。
 
+如果是加密 Roost 会话，请在该会话所属的机器上运行此命令。
+
 ```bash
 lody session history <sessionId> --limit 20
 lody session history <sessionId> --all --reverse
@@ -817,6 +822,32 @@ lody agent-config refresh-capabilities <idOrName> --workspace my-team
 ```bash
 lody agent-config refresh-capabilities --help
 ```
+
+## Today 命令
+
+`lody today` 用于读取、搜索、导出、打开和编辑每日 Today 大纲笔记。跨模块唯一节点地址为 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<workspaceId>&focus=<treeId>`（单页操作也接受裸 Loro `TreeID`）。
+
+| 命令                | 作用                                                | 帮助命令                  |
+| ------------------- | --------------------------------------------------- | ------------------------- |
+| `lody today [date]` | 读取 Today 页面（支持 `today`、`yesterday`、日期）  | `lody today read --help`  |
+| `lody today list`   | 列出日期范围内的非空 Today 页面                     | `lody today list --help`  |
+| `lody today search` | 按文本、待办状态或会话提及搜索 Today 节点           | `lody today search --help`|
+| `lody today add`    | 追加或插入节点（`--outline` 支持多级缩进列表）      | `lody today add --help`   |
+| `lody today edit`   | 修改节点正文（支持 `--expect-text` 与提及丢失保护） | `lody today edit --help`  |
+| `lody today todo`   | 设置待办状态（`done`、`open`、`clear`）             | `lody today todo --help`  |
+| `lody today move`   | 在同一天页面内重排或调整父子节点                    | `lody today move --help`  |
+| `lody today rm`     | 删除节点（含子节点时需 `--recursive`）              | `lody today rm --help`    |
+| `lody today export` | 将 Today 页面导出为 Markdown 或 JSON                | `lody today export --help`|
+| `lody today open`   | 在桌面端打开 Today 页面或聚焦到指定节点             | `lody today open --help`  |
+
+```bash
+lody today
+lody today add --todo "检查发版清单"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+```
+
+`lody export` 默认也会将工作区的 Today 笔记导出到 `<workspace>/today/`（传入 `--no-today` 可跳过）。在 Lody 会话中，Agent 也可以直接通过内置的 `lody_today` 和 `lody_today_edit` MCP 工具读写 Today。
 
 ## 常见示例
 

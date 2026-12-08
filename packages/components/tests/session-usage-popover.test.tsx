@@ -243,4 +243,99 @@ describe('SessionUsagePopover', () => {
     expect(trigger?.textContent).toBe('Compacting');
     expect(trigger?.getAttribute('aria-label')).toBe('Compacting context');
   });
+
+  it('shows refreshing feedback on open without a refresh button or failure notice', async () => {
+    let resolveFirst!: (value: boolean) => void;
+    let rejectSecond!: (error: Error) => void;
+    const onRefreshQuota = vi
+      .fn<() => Promise<boolean>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            rejectSecond = reject;
+          })
+      );
+
+    await renderUsage({
+      rateLimits,
+      showRateLimitWithoutContext: true,
+      onRefreshQuota,
+    });
+
+    const trigger = container.querySelector('button');
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRefreshQuota).toHaveBeenCalledTimes(1);
+
+    const popover = document.body.querySelector('[aria-label="Usage"]');
+    expect(popover?.querySelector('[role="status"]')?.textContent).toContain('Refreshing usage…');
+    expect(popover?.querySelectorAll('button').length).toBe(0);
+    // Existing quota bars remain visible while refreshing.
+    expect(popover?.querySelectorAll('[role="progressbar"]').length).toBe(1);
+
+    await act(async () => {
+      resolveFirst(false);
+    });
+    expect(popover?.querySelector('[role="status"]')).toBeNull();
+
+    // Reopening starts a fresh refresh; rejections clear silently too.
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRefreshQuota).toHaveBeenCalledTimes(2);
+    const reopened = document.body.querySelector('[aria-label="Usage"]');
+    expect(reopened?.querySelector('[role="status"]')?.textContent).toContain('Refreshing usage…');
+
+    await act(async () => {
+      rejectSecond(new Error('network error'));
+    });
+    expect(reopened?.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it('clears stale refreshing feedback when the refresh target changes or becomes unavailable', async () => {
+    let resolvePending!: (value: boolean) => void;
+    const onRefreshQuota = vi.fn<() => Promise<boolean>>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvePending = resolve;
+        })
+    );
+
+    await renderUsage({
+      agentType: 'antigravity',
+      agentConfigId: 'antigravity-provider' as AgentConfigId,
+      contextWindowUsage: { used: 100, size: 1000 },
+      onRefreshQuota,
+    });
+
+    await act(async () => {
+      container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const popover = document.body.querySelector('[aria-label="Usage"]');
+    expect(popover?.querySelector('[role="status"]')?.textContent).toContain('Refreshing usage…');
+
+    // Machine going offline / provider switching removes or replaces the refresh callback.
+    await renderUsage({
+      agentType: 'antigravity',
+      agentConfigId: 'antigravity-provider' as AgentConfigId,
+      contextWindowUsage: { used: 100, size: 1000 },
+      onRefreshQuota: undefined,
+    });
+    expect(popover?.querySelector('[role="status"]')).toBeNull();
+
+    await act(async () => {
+      resolvePending(true);
+    });
+    expect(popover?.querySelector('[role="status"]')).toBeNull();
+  });
 });

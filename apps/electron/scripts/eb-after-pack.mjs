@@ -516,7 +516,7 @@ async function probePackagedSorbetProxyStartup({
       return
     }
     if (
-      platform === 'linux' &&
+      (platform === 'linux' || platform === 'win32') &&
       outcome.stderr.includes('Required OS sandbox is unavailable') &&
       !/^\s*TypeError:/m.test(outcome.stderr)
     ) {

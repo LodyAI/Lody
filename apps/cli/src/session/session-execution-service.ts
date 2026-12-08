@@ -34,11 +34,19 @@ import {
   resolveOperationBatchDeliveryStatus,
   type PromptHandoffRun,
 } from './turn-prompt-lifecycle';
-import { isLoroRepoDocDeleted, normalizeSessionTurnInputConfig } from '@lody/shared';
+import {
+  isLoroRepoDocDeleted,
+  normalizeSessionTurnInputConfig,
+  redactFailureDetail,
+} from '@lody/shared';
 import {
   isSubscriptionQuotaEligible,
   type MachineProviderRateLimitsRefreshResponse,
 } from '@lody/shared';
+import {
+  PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS,
+  PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS,
+} from '@lody/shared/acp-startup-budget';
 import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
@@ -1604,7 +1612,7 @@ export class SessionExecutionService {
     const fingerprint = JSON.stringify(config);
     response.success = await this.providerQuotaRefresh.run(configId, fingerprint, async () => {
       const revision = this.providerQuotaUpdates.get(configId) ?? 0;
-      const signal = AbortSignal.timeout(45_000);
+      const signal = AbortSignal.timeout(PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS);
       let codexProfile: ResolvedCodexProfile | undefined;
       if (config.codexAuth) {
         // API-key profiles do not have a subscription quota.
@@ -1662,16 +1670,20 @@ export class SessionExecutionService {
       if (!latest || JSON.stringify(latest) !== fingerprint) return false;
       const unchanged = () =>
         (this.providerQuotaUpdates.get(configId) ?? 0) === revision && !signal.aborted;
-      for (const limit of snapshot.rateLimits) {
-        await this.deps.workspaceDocument.updateRateLimits(
-          this.deps.machineId,
-          configId,
-          config.agentType,
-          limit,
-          unchanged,
-          config
-        );
-      }
+      await this.deps.workspaceDocument.updateRateLimits(
+        this.deps.machineId,
+        configId,
+        config.agentType,
+        snapshot.rateLimits,
+        unchanged,
+        config,
+        {
+          awaitSync: {
+            reason: 'rate-limit-refresh',
+            timeoutMs: PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS,
+          },
+        }
+      );
       if (unchanged() && this.automationObservations) {
         await this.automationObservations
           .capacity(
@@ -4818,10 +4830,21 @@ export class SessionExecutionService {
       void this.deps.syncSessionBranchName(options.sessionId, options.runtime.session);
     }
     this.deps.logger.error(options.describe(options.error), options.error);
-    if (options.userTurnId) {
+    let markedFailed = false;
+    const markFailedOnce = async () => {
+      if (!options.userTurnId || markedFailed) return;
+      markedFailed = true;
       await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+    };
+    try {
+      await this.handleTurnError(options.sessionId, options.sessionDoc, options.error, {
+        recordFallbackFailure:
+          !options.runtime.prePromptFailureRecorded && !options.runtime.cancelRequested,
+        afterNoticeRecorded: markFailedOnce,
+      });
+    } finally {
+      await markFailedOnce();
     }
-    await this.handleTurnError(options.sessionId, options.sessionDoc, options.error);
     options.runtime.failureFinalized = true;
     await options.onUnhandledError?.(options.error);
   }
@@ -4948,23 +4971,25 @@ export class SessionExecutionService {
   private async handleTurnError(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
-    error?: unknown
+    error?: unknown,
+    options?: {
+      readonly recordFallbackFailure?: boolean;
+      readonly afterNoticeRecorded?: () => Promise<void>;
+    }
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
-    try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
-    } catch (finalizationError) {
-      // The normal path fails on unfinished history. Error settlement must still
-      // run independent status, failure attention and release bookkeeping.
-      this.deps.logger.warn(
-        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
-      );
-    }
-    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
-      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
-    );
+    const tryRecordChatFailure = async (reason: ChatFailedReason, message: string) => {
+      try {
+        await this.deps.recordChatFailure(sessionDoc, reason, message);
+      } catch (noticeError) {
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`
+        );
+      }
+    };
+    let terminateAfterFinalize: { readonly force: boolean; readonly label: string } | null = null;
 
     if (error) {
       if (acpError) {
@@ -4979,13 +5004,8 @@ export class SessionExecutionService {
           `[${sessionId}] ACP error occurred (code=${acpError.code} reason=${failureReason}): ${userMessage}`
         );
 
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          failureReason,
-          true
-        );
-        await this.deps.recordChatFailure(sessionDoc, failureReason, recordedMessage);
+        this.captureTurnFailed(sessionId, turnId, failureReason, true);
+        await tryRecordChatFailure(failureReason, recordedMessage);
 
         if (shouldTerminateOnACPError(acpError, failureReason)) {
           // Expired credentials leave a healthy agent process behind, so close
@@ -4995,45 +5015,63 @@ export class SessionExecutionService {
           // in — would have nothing left to resume into. Every other
           // terminating error means a wedged or disposed connection, where a
           // graceful close only stalls the teardown, so those stay forced.
-          const force = failureReason !== 'acp_auth_required';
-          this.deps.logger.debug(
-            `[${sessionId}] Terminating session due to ACP error (code=${acpError.code} force=${force})`
-          );
-          try {
-            await this.deps.sessionManager.terminateSession(sessionId, force);
-          } catch (terminateError) {
-            this.deps.logger.debug(
-              `[${sessionId}] Failed to terminate session after ACP error: ${formatErrorMessage(terminateError)}`
-            );
-          }
+          terminateAfterFinalize = {
+            force: failureReason !== 'acp_auth_required',
+            label: `ACP error (code=${acpError.code})`,
+          };
         }
       } else if (providerDisconnected) {
         this.deps.logger.warn(
           `[${sessionId}] Agent disconnected during chat, terminating session for clean restart`
         );
 
-        this.captureTurnFailed(
-          sessionId,
-          this.turnControl.get(sessionId)?.turnId,
-          'agent_disconnected',
-          true
-        );
-        await this.deps.recordChatFailure(
-          sessionDoc,
+        this.captureTurnFailed(sessionId, turnId, 'agent_disconnected', true);
+        await tryRecordChatFailure(
           'agent_disconnected',
           'The agent process disconnected unexpectedly. Please try again.'
         );
-
-        try {
-          await this.deps.sessionManager.terminateSession(sessionId, true);
-        } catch (terminateError) {
-          this.deps.logger.debug(
-            `[${sessionId}] Failed to terminate disconnected session: ${formatErrorMessage(terminateError)}`
-          );
-        }
+        terminateAfterFinalize = { force: true, label: 'disconnected session' };
+      } else if (options?.recordFallbackFailure) {
+        const rawText =
+          error instanceof Error
+            ? error.message.trim() || error.name
+            : typeof error === 'string'
+              ? error
+              : '';
+        const fallbackMessage = redactFailureDetail(rawText) || 'Turn execution failed.';
+        this.captureTurnFailed(sessionId, turnId, 'acp_unknown_error', false);
+        await tryRecordChatFailure('acp_unknown_error', fallbackMessage);
       } else {
         this.deps.logger.debug(
           `[${sessionId}] Turn error was not an ACP or disconnection error, not recording to history`
+        );
+      }
+    }
+
+    await options?.afterNoticeRecorded?.();
+
+    try {
+      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
+    } catch (finalizationError) {
+      // The normal path fails on unfinished history. Error settlement must still
+      // run independent status, failure attention and release bookkeeping.
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
+      );
+    }
+    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
+      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
+    );
+
+    if (terminateAfterFinalize) {
+      this.deps.logger.debug(
+        `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
+      );
+      try {
+        await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
+      } catch (terminateError) {
+        this.deps.logger.debug(
+          `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
         );
       }
     }
@@ -5196,6 +5234,8 @@ export class SessionExecutionService {
 
   private async finalizeTurn(ctx: FinalizeTurnContext): Promise<void> {
     const { sessionId, sessionDoc, turnId } = ctx;
+    const completedConfigId = ctx.session.getAgentIdentity?.()?.agentConfigId;
+    if (completedConfigId) this.providerQuotaRefresh.invalidate(completedConfigId);
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', () =>
       this.deps.turnFinalization.finalizeACPState(sessionId, turnId, ctx.stopReason)
     );

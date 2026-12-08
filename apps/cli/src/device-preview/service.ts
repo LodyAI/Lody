@@ -11,6 +11,7 @@ import {
 import type { Logger } from '@/utils/logger';
 import { deferred, type Deferred } from '@/utils/managed-runtime';
 import { LocalPreviewProxyManager } from '@/preview/local-preview-proxy';
+import { KeyedSerializer } from '@/preview/keyed-serializer';
 import { QuickTunnelSession } from '@/preview/quick-tunnel-session';
 import type { SimulatorIceServer } from './webrtc';
 
@@ -80,7 +81,7 @@ export type DevicePreviewDependencies = {
   onAgentPreviewStarted?: (sid: string, opId: string) => Promise<void>;
   leases?: DeviceControlLeases;
   now?: () => number;
-  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'closeSession'>;
+  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'release'>;
   tunnel?: TunnelFn;
 };
 type Op = {
@@ -113,13 +114,13 @@ const ERR_SHUT = 'Preview stopped, but the simulator could not be shut down.';
 
 /** Simulator state is ephemeral, never Browser metadata or a second durable owner. */
 export class DevicePreviewService {
-  private readonly ops = new Map<string, Op>();
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly ops = new Map<string, Map<string, Op>>();
+  private readonly serializer = new KeyedSerializer();
   private readonly extAbort = new AbortController();
   private readonly exteriors = new Map<string, Ext>();
   private readonly gens = new Map<string, number>();
   private readonly leases: DeviceControlLeases;
-  private readonly local: Pick<LocalPreviewProxyManager, 'acquire' | 'closeSession'>;
+  private readonly local: Pick<LocalPreviewProxyManager, 'acquire' | 'release'>;
   private readonly now: () => number;
   private disposed = false;
   private remoteGen = 0;
@@ -132,10 +133,47 @@ export class DevicePreviewService {
       deps.localProxy ?? new LocalPreviewProxyManager({ logger: deps.logger, now: this.now });
   }
   private key = (id: string) => `${this.deps.adapter.platform}:${this.deps.adapter.normalize(id)}`;
+  private isTerminal = (op: Op) =>
+    op.abort.signal.aborted || op.state.phase === 'failed' || op.state.phase === 'closed';
   private active = (op: Op) =>
     !op.abort.signal.aborted &&
     this.now() < op.deadline &&
     this.leases.owns(this.key(op.state.id), op.owner, op.state.operationId);
+  private touchOp(ownerSid: string, devKey: string, op: Op) {
+    let sessionOps = this.ops.get(ownerSid);
+    if (!sessionOps) {
+      sessionOps = new Map();
+      this.ops.set(ownerSid, sessionOps);
+    }
+    sessionOps.delete(devKey);
+    sessionOps.set(devKey, op);
+  }
+  private findOp(ownerSid: string, operationId?: string): Op | undefined {
+    const sessionOps = this.ops.get(ownerSid);
+    if (!sessionOps || sessionOps.size === 0) return undefined;
+    if (operationId) {
+      for (const op of sessionOps.values()) {
+        if (op.state.operationId === operationId) return op;
+      }
+      return undefined;
+    }
+    let active: Op | undefined;
+    let idle: Op | undefined;
+    let latest: Op | undefined;
+    for (const op of sessionOps.values()) {
+      latest = op;
+      if (!this.isTerminal(op)) active = op;
+      else if (op.resume) idle = op;
+    }
+    return active ?? idle ?? latest;
+  }
+  private allOps(): Op[] {
+    const out: Op[] = [];
+    for (const sessionOps of this.ops.values()) {
+      for (const op of sessionOps.values()) out.push(op);
+    }
+    return out;
+  }
   controlFromAgent = (req: DeviceRequest) => this.control(req, false, undefined, undefined, true);
 
   async control(
@@ -192,7 +230,7 @@ export class DevicePreviewService {
         const readExt = a.exterior;
         if (fromAgent || !readExt) return fail('unsupported');
         const { id } = cmd;
-        return await this.serialize('device-exterior', async () => {
+        return await this.serializer.run('device-exterior', async () => {
           if ((check(), !(await a.list()).some((d) => d.id === id))) return fail('unavailable');
           let ext = this.exteriors.get(id);
           if (!ext) {
@@ -207,7 +245,7 @@ export class DevicePreviewService {
         });
       }
       if (cmd.action === 'status') {
-        const op = this.ops.get(ownerSid);
+        const op = this.findOp(ownerSid, cmd.operationId);
         const match = op && (!cmd.operationId || op.state.operationId === cmd.operationId);
         if (match && !fromAgent && !op.abort.signal.aborted) this.attachViewer(op, remote);
         if (!match || fromAgent || cmd.operationId || !op.resume)
@@ -217,7 +255,7 @@ export class DevicePreviewService {
       if (cmd.action === 'stop') {
         if (cmd.shutdownDevice && fromAgent)
           return fail('denied', 'Agents cannot shut down simulators or emulators.');
-        const op = this.ops.get(ownerSid);
+        const op = this.findOp(ownerSid, cmd.operationId);
         if (op?.state.operationId !== cmd.operationId) return ok({ preview: undefined });
         ((op.resume = false),
           cmd.shutdownDevice && (op.shutdown = true),
@@ -227,14 +265,15 @@ export class DevicePreviewService {
         return op.shutdownErr ? fail('failed', op.shutdownErr, preview) : ok({ preview });
       }
       const startCmd = cmd;
-      return await this.serialize(ownerSid, async () => {
+      const devKey = this.key(startCmd.id);
+      return await this.serializer.run(`${ownerSid}:${devKey}`, async () => {
         check();
-        const cur = this.ops.get(ownerSid);
+        const cur = this.ops.get(ownerSid)?.get(devKey);
         if (resumeOp && cur !== resumeOp)
           return ok({ preview: cur ? this.snapshot(cur, remote) : undefined });
-        const same =
-          cur && !cur.abort.signal.aborted && this.key(cur.state.id) === this.key(startCmd.id);
+        const same = cur && !cur.abort.signal.aborted && this.key(cur.state.id) === devKey;
         if (same && cur.quality === (startCmd.quality ?? cur.quality)) {
+          this.touchOp(ownerSid, devKey, cur);
           if (!fromAgent) this.attachViewer(cur, remote, true);
           else await this.reportAgent(ownerSid, cur.state.operationId);
           return ok({ preview: this.snapshot(cur, plane) });
@@ -243,7 +282,7 @@ export class DevicePreviewService {
         if (resumeOp && (!resumeOp.resume || resumeOp.state.phase === 'failed'))
           return ok({ preview: this.snapshot(resumeOp, remote) });
         const operationId = randomUUID();
-        if (!this.leases.acquire(this.key(startCmd.id), owner, operationId))
+        if (!this.leases.acquire(devKey, owner, operationId))
           return fail('occupied', 'Another session is controlling this simulator.');
         const abort = new AbortController();
         const op: Op = {
@@ -266,7 +305,7 @@ export class DevicePreviewService {
           abort.signal.addEventListener('abort', () => op.wait?.resolve(), { once: true });
           op.timer = unrefTimer(IDLE_MS, () => abort.abort());
         } else this.attachViewer(op, remote);
-        (this.ops.set(ownerSid, op), (op.done = this.run(op)));
+        (this.touchOp(ownerSid, devKey, op), (op.done = this.run(op)));
         if (fromAgent) await this.reportAgent(ownerSid, operationId);
         return ok({ preview: this.snapshot(op, plane) });
       });
@@ -311,6 +350,7 @@ export class DevicePreviewService {
     };
     const base = { sessionId, target, visualAnnotation: false as const };
     let tunnel: ReturnType<TunnelFn> | undefined;
+    let localEndpointId: string | undefined;
     const cancel = () => tunnel?.cancel('revoked');
     try {
       signal.throwIfAborted();
@@ -322,10 +362,11 @@ export class DevicePreviewService {
         if (signal.aborted) cancel();
         ep.renew = () => void tunnel?.activity(true);
         ep.viewerUrl = (await tunnel.ready).viewerUrl;
-      } else
-        ep.viewerUrl = (
-          await this.local.acquire({ ...base, onActivity: () => this.active(op) })
-        ).viewerUrl;
+      } else {
+        const acquired = await this.local.acquire({ ...base, onActivity: () => this.active(op) });
+        localEndpointId = acquired.endpointId;
+        ep.viewerUrl = acquired.viewerUrl;
+      }
       (signal.throwIfAborted(),
         (ep.phase = 'ready'),
         await (tunnel ? tunnel.closed : waitAbort(signal)));
@@ -338,24 +379,19 @@ export class DevicePreviewService {
       tunnel.cancel('revoked');
       const closed = await tunnel.closed;
       if (closed.cleanupFailed) throw closed.error ?? Error('cleanup');
-    } else if (!remote) await this.local.closeSession(sessionId, 'Simulator stopped');
+    } else if (!remote && localEndpointId) await this.local.release(sessionId, localEndpointId);
   }
   private snapshot(op: Op, remote = op.state.transport === 'remote'): DevicePreview {
     const ep = op.eps.get(remote);
-    const p = op.state.phase;
-    const dead = op.abort.signal.aborted || p === 'failed' || p === 'closed';
+    const dead = this.isTerminal(op);
     return {
       ...op.state,
       transport: remote ? 'remote' : 'local',
-      ...(p === 'ready' && !dead ? { phase: ep?.phase ?? 'connecting', message: ep?.message } : {}),
+      ...(op.state.phase === 'ready' && !dead
+        ? { phase: ep?.phase ?? 'connecting', message: ep?.message }
+        : {}),
       viewerUrl: dead ? undefined : ep?.viewerUrl,
     };
-  }
-  private serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const p = (this.queues.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
-    this.queues.set(key, p);
-    void p.finally(() => this.queues.get(key) === p && this.queues.delete(key)).catch(() => {});
-    return p;
   }
   private async run(op: Op) {
     const { signal } = op.abort;
@@ -450,22 +486,33 @@ export class DevicePreviewService {
   }
   async closeSession(sid: string) {
     this.gens.set(sid, (this.gens.get(sid) ?? 0) + 1);
-    const op = this.ops.get(sid);
-    if (!op) return;
-    (op.abort.abort(), await op.done);
-    if (this.ops.get(sid) === op) this.ops.delete(sid);
+    const sessionOps = this.ops.get(sid);
+    if (sessionOps) {
+      const entries = [...sessionOps.entries()];
+      for (const [, op] of entries) op.abort.abort();
+      await Promise.all(entries.map(([, op]) => op.done));
+      const cur = this.ops.get(sid);
+      if (cur) {
+        for (const [k, op] of entries) {
+          if (cur.get(k) === op) cur.delete(k);
+        }
+        if (cur.size === 0) this.ops.delete(sid);
+      }
+    }
+    await this.serializer.drainPrefix(`${sid}:`);
   }
   enableRemote = () => (this.remoteGen++, (this.remoteEnabled = true));
   revokeRemote() {
     ((this.remoteEnabled = false), this.remoteGen++);
-    for (const op of this.ops.values())
+    for (const op of this.allOps())
       if (op.eps.has(true) || op.state.transport === 'remote')
         ((op.resume = false), op.abort.abort());
   }
   async closeAll() {
     ((this.disposed = true), this.extAbort.abort(), this.exteriors.clear());
-    for (const op of this.ops.values()) op.abort.abort();
-    await Promise.all([...this.ops.values()].map((op) => op.done));
-    (await Promise.allSettled(this.queues.values()), this.ops.clear());
+    const ops = this.allOps();
+    for (const op of ops) op.abort.abort();
+    await Promise.all(ops.map((op) => op.done));
+    (await this.serializer.drain(), this.ops.clear());
   }
 }

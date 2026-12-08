@@ -13,7 +13,9 @@ import {
   semanticShortcutsBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
-import { CompactRow, CompactSection } from './compact-layout';
+import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useVisibleSettingsTabs } from './settings-tabs';
 
 /**
  * Unfinished features the user can opt into. The whole section is hidden unless
@@ -31,6 +33,8 @@ import { CompactRow, CompactSection } from './compact-layout';
  */
 export function BetaFeaturesSection() {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const visibleTabs = useVisibleSettingsTabs();
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
@@ -50,20 +54,38 @@ export function BetaFeaturesSection() {
 
   return (
     <CompactSection title={t('settings.beta.title', 'Beta features')}>
-      <CompactRow label={t('settings.beta.internalExtensions', 'Internal extensions')}>
-        <Switch
-          checked={internalExtensions}
-          onCheckedChange={setInternalExtensions}
-          aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
-        />
-      </CompactRow>
-      <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
-        <Switch
-          checked={lodyAgentEnabled}
-          onCheckedChange={setLodyAgentEnabled}
-          aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
-        />
-      </CompactRow>
+      <div>
+        <CompactRow label={t('settings.beta.internalExtensions', 'Internal extensions')}>
+          <Switch
+            checked={internalExtensions}
+            onCheckedChange={setInternalExtensions}
+            aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+          />
+        </CompactRow>
+        {internalExtensions && visibleTabs.some((tab) => tab.id === 'plugins') ? (
+          <CompactLinkRow
+            to="open"
+            label={t('settings.beta.openPlugins', 'Open Plugins')}
+            onClick={() => openSettings('plugins')}
+          />
+        ) : null}
+      </div>
+      <div>
+        <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
+          <Switch
+            checked={lodyAgentEnabled}
+            onCheckedChange={setLodyAgentEnabled}
+            aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
+          />
+        </CompactRow>
+        {lodyAgentEnabled && visibleTabs.some((tab) => tab.id === 'lody-agent') ? (
+          <CompactLinkRow
+            to="open"
+            label={t('settings.beta.openLodyAgent', 'Open Lody Agent')}
+            onClick={() => openSettings('lody-agent')}
+          />
+        ) : null}
+      </div>
       <CompactRow
         label={t('settings.beta.bot', 'Bot')}
         info={t(

@@ -86,13 +86,14 @@ export function CommandPalette() {
   const openSession = useCallback(
     (sessionId: SessionId) => {
       if (!workspaceSlug) return;
+      setJumpTarget(null);
       handleOpenChange(false);
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId },
       });
     },
-    [handleOpenChange, router, workspaceSlug]
+    [handleOpenChange, router, setJumpTarget, workspaceSlug]
   );
 
   // Clicking a content hit opens that Session at the matched message while
@@ -262,6 +263,9 @@ export function CommandPalette() {
       onOrderChange: contentSearch.setOrder,
       status: contentSearch.status,
       loading: contentSearch.loading,
+      loadingMore: contentSearch.loadingMore,
+      hasMore: contentSearch.hasMore,
+      onLoadMore: contentSearch.loadMore,
       groups: contentGroups,
       activeHit: contentSearch.activeHit,
       activeHitPosition:
@@ -311,6 +315,9 @@ export function CommandPalette() {
         }),
         searching: t('commands.palette.conversationSearch.searching', {
           defaultValue: 'Searching...',
+        }),
+        loadMore: t('commands.palette.conversationSearch.loadMore', {
+          defaultValue: 'Load more results',
         }),
         coverage: (status) =>
           status.coveredSince != null

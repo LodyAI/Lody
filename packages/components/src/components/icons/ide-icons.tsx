@@ -1,6 +1,7 @@
 import type { SVGProps } from 'react';
 import xcodeIconUrl from '@/assets/xcode-icon.png';
 import sublimeIconUrl from '@/assets/sublime-icon.png';
+import ghosttyIconUrl from '@/assets/ghostty-icon.png';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
 import { iconSurface } from './surface';
@@ -52,6 +53,10 @@ export function XcodeIcon({ className }: { className?: string }) {
 
 export function SublimeIcon({ className }: { className?: string }) {
   return <AppIconImage src={sublimeIconUrl} className={className} />;
+}
+
+export function GhosttyIcon({ className }: { className?: string }) {
+  return <AppIconImage src={ghosttyIconUrl} className={className} />;
 }
 
 export function VSCodeIcon(props: SVGProps<SVGSVGElement>) {

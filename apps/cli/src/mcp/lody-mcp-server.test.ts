@@ -346,6 +346,8 @@ describe('Lody MCP tool catalog', () => {
       'lody_session_queue',
       'lody_session_status_many',
       'lody_simulator_preview',
+      'lody_today',
+      'lody_today_edit',
       'lody_upload',
     ]);
     expect(names.filter((name) => name.startsWith('lody_task_'))).toEqual([]);
@@ -399,7 +401,7 @@ describe('Lody MCP tool catalog', () => {
           .filter((tool) => tool.annotations?.readOnlyHint === true)
           .map((tool) => tool.name)
           .sort()
-      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation']);
+      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation', 'lody_today']);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

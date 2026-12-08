@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { Invitation } from 'better-auth/plugins';
@@ -230,6 +230,9 @@ export interface AccountSettingsPureProps {
   onCopyGeneratedCliApiKey?: () => Promise<void> | void;
   onClearGeneratedCliApiKey?: () => void;
   onRevokeCliApiKey?: (keyId: string) => Promise<void> | void;
+  onOpenCliApiKeyMachine?: (machineId: string) => void;
+  machineCountsByOwnerId?: ReadonlyMap<string, number>;
+  onOpenMachinesForOwner?: (ownerUserId: string) => void;
 }
 
 export function AccountSettingsPure({
@@ -288,6 +291,9 @@ export function AccountSettingsPure({
   onCopyGeneratedCliApiKey,
   onClearGeneratedCliApiKey,
   onRevokeCliApiKey,
+  onOpenCliApiKeyMachine,
+  machineCountsByOwnerId,
+  onOpenMachinesForOwner,
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
@@ -330,19 +336,44 @@ export function AccountSettingsPure({
   const [signInCliApiKeysOpen, setSignInCliApiKeysOpen] = useState(false);
   const renderCliApiKeyRow = (apiKey: CliApiKeyRecord) => {
     const display = describeApiKey(apiKey);
+    const machineIds = apiKey.machineIds ?? [];
+    const linkedMachineId =
+      machineIds.length === 1 && cliApiKeyMachineNames.has(machineIds[0]!)
+        ? machineIds[0]!
+        : undefined;
     return (
       <CompactRow
         key={apiKey.id}
         label={display.title}
-        helper={[
-          apiKey.keyPreview,
-          display.sourceLabel,
-          display.lifetime,
-          display.createdAt,
-          display.lastUsed,
-        ]
-          .filter(Boolean)
-          .join(' · ')}
+        helper={
+          <span>
+            {[
+              apiKey.keyPreview,
+              linkedMachineId && onOpenCliApiKeyMachine ? (
+                <Button
+                  key="machine"
+                  type="button"
+                  variant="link"
+                  size="small"
+                  onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
+                >
+                  {cliApiKeyMachineNames.get(linkedMachineId)}
+                </Button>
+              ) : null,
+              display.sourceLabel,
+              display.lifetime,
+              display.createdAt,
+              display.lastUsed,
+            ]
+              .filter(Boolean)
+              .map((part, index) => (
+                <Fragment key={index}>
+                  {index > 0 ? ' · ' : null}
+                  {part}
+                </Fragment>
+              ))}
+          </span>
+        }
       >
         <span {...stylex.props(styles.tokenControls)}>
           {display.isCurrentMachine ? (
@@ -649,6 +680,9 @@ export function AccountSettingsPure({
           onCopyGeneratedCliApiKey={onCopyGeneratedCliApiKey}
           onClearGeneratedCliApiKey={onClearGeneratedCliApiKey}
           onRevokeCliApiKey={onRevokeCliApiKey}
+          onOpenCliApiKeyMachine={onOpenCliApiKeyMachine}
+          machineCountsByOwnerId={machineCountsByOwnerId}
+          onOpenMachinesForOwner={onOpenMachinesForOwner}
           accountMachinesSlot={accountMachinesSlot}
           accountBillingSlot={accountBillingSlot}
         />
@@ -941,6 +975,20 @@ export function AccountSettingsPure({
                 label={label}
                 helper={member.user?.name ? member.user?.email : undefined}
               >
+                {!encryptedWorkspace &&
+                onOpenMachinesForOwner &&
+                (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="small"
+                    onClick={() => onOpenMachinesForOwner(member.userId)}
+                  >
+                    {t('workspace.members.machineCount', '{{count}} machines', {
+                      count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                    })}
+                  </Button>
+                ) : null}
                 {isEditable ? (
                   <Menu.Root>
                     <Menu.Trigger render={<Button variant="secondary" size="small" />}>

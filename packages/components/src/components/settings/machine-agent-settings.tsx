@@ -27,7 +27,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import { Check, ChevronDown, ChevronRight, Plus, Search } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Plus, Search, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
@@ -66,7 +66,7 @@ import {
 import { useOrganization } from '@/hooks/useOrganization';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useCloudAction } from '@lody/platform/react';
-import type { CloudMachineShape } from '@lody/cloud-api';
+import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
 import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
 import { cloudMachinesDeveloperGateAtom } from '@/atoms/settings';
 import { useOnlineMachineIds, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
@@ -83,12 +83,17 @@ import {
   buildCloudMachineDisplayInfo,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineDisplayStateShortLabel,
+  formatCloudMachineProvisionStage,
+  isErrorCloudMachineLifecycle,
+  isProvisioningCloudMachineLifecycle,
+  isReadyCloudMachineLifecycle,
 } from '@/lib/cloud-machines';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-capability';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -410,6 +415,8 @@ export type MachineAgentSettingsProps = {
   selectedMachineId: MachineId | null;
   onSelectedMachineChange: (next: MachineId | null) => void;
   mode?: 'agents' | 'machines';
+  ownerFilterUserId?: string | null;
+  onOwnerFilterClear?: () => void;
 };
 
 const createMachineRequestId = (): string =>
@@ -484,6 +491,8 @@ export function MachineAgentSettings({
   selectedMachineId,
   onSelectedMachineChange,
   mode = 'agents',
+  ownerFilterUserId = null,
+  onOwnerFilterClear,
 }: MachineAgentSettingsProps) {
   const { t } = useTranslation();
   const inSettingsPane = useInSettingsPane();
@@ -523,17 +532,71 @@ export function MachineAgentSettings({
   const onlineMachineIds = useOnlineMachineIds();
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const presumedOnlineMachineIds = useAtomValue(presumedOnlineMachineIdsAtom);
-  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
-    useWorkspaceCloudMachines();
+  const {
+    machines: cloudMachines,
+    machinesById: cloudMachinesById,
+    wakingMachineIds: wakingCloudMachineIds,
+  } = useWorkspaceCloudMachines();
   const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
   const { access: cloudMachineWorkspaceAccess } = useCloudMachineDeveloperAccess({
-    enabled: mode === 'machines' && cloudMachinesDeveloperGate,
+    enabled: mode === 'machines' && (cloudMachinesDeveloperGate || cloudMachines.length > 0),
     workspaceId,
   });
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const startProvisionCloudMachineAction = useCloudAction(
+    cloudOperations.cloudMachines.startProvision
+  );
   const sleepCloudMachineAction = useCloudAction(cloudOperations.cloudMachines.sleep);
   const updateCloudMachineSpecAction = useCloudAction(cloudOperations.cloudMachines.updateSpec);
   const removeCloudMachineAction = useCloudAction(cloudOperations.cloudMachines.remove);
+
+  const { effectiveMachines, effectiveAccessByMachineId } = useMemo(() => {
+    const nextMachines = new Map(machines);
+    const nextAccess = new Map(accessByMachineId);
+    const serviceOwnerId = workspaceId ? `svc_ws_${workspaceId}` : '';
+
+    const activeCloudIds = new Set<MachineId>();
+    for (const cm of cloudMachines) {
+      if (
+        isReadyCloudMachineLifecycle(cm.lifecycleState) ||
+        isProvisioningCloudMachineLifecycle(cm.lifecycleState)
+      ) {
+        activeCloudIds.add(cm.lodyMachineId as MachineId);
+      }
+    }
+
+    for (const cm of cloudMachines) {
+      const isProvisioning = isProvisioningCloudMachineLifecycle(cm.lifecycleState);
+      const isError = isErrorCloudMachineLifecycle(cm.lifecycleState);
+      if (!isProvisioning && !(mode === 'machines' && isError)) continue;
+      const machineId = cm.lodyMachineId as MachineId;
+      if (nextMachines.has(machineId)) continue;
+      if (isError && activeCloudIds.has(machineId)) continue;
+      nextMachines.set(machineId, {
+        id: machineId,
+        name: cm.displayName,
+        ownerUserId: serviceOwnerId,
+        hostType: 'cloud',
+        cliVersion: '',
+        os: 'linux',
+        sessions: [],
+        raceLimits: {},
+      });
+      if (!nextAccess.has(machineId)) {
+        nextAccess.set(machineId, {
+          machineId,
+          ownerUserId: serviceOwnerId,
+          sharedWithTeam: true,
+          updatedAt: cm.updatedAt,
+        });
+      }
+    }
+
+    return {
+      effectiveMachines: nextMachines,
+      effectiveAccessByMachineId: nextAccess,
+    };
+  }, [accessByMachineId, cloudMachines, machines, mode, workspaceId]);
 
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const allSetups = useAtomValue(getAllProviderSetupsAtom);
@@ -668,17 +731,17 @@ export function MachineAgentSettings({
   const isOwnMachine = useCallback(
     (machine: MachineViewMeta) => {
       if (localMachineId && machine.id === localMachineId) return true;
-      const access = accessByMachineId.get(machine.id);
+      const access = effectiveAccessByMachineId.get(machine.id);
       if (currentUserId && access?.ownerUserId === currentUserId) return true;
       return false;
     },
-    [accessByMachineId, currentUserId, localMachineId]
+    [currentUserId, effectiveAccessByMachineId, localMachineId]
   );
 
   const { items: tabItems } = useMemo(() => {
     return buildMachineTabItems({
-      machines,
-      accessByMachineId,
+      machines: effectiveMachines,
+      accessByMachineId: effectiveAccessByMachineId,
       onlineMachineIds,
       cloudMachinesById,
       realOnlineMachineIds,
@@ -687,8 +750,8 @@ export function MachineAgentSettings({
       filter: effectiveFilter,
     });
   }, [
-    machines,
-    accessByMachineId,
+    effectiveMachines,
+    effectiveAccessByMachineId,
     onlineMachineIds,
     cloudMachinesById,
     realOnlineMachineIds,
@@ -699,8 +762,8 @@ export function MachineAgentSettings({
 
   const allItems = useMemo(() => {
     return buildMachineTabItems({
-      machines,
-      accessByMachineId,
+      machines: effectiveMachines,
+      accessByMachineId: effectiveAccessByMachineId,
       onlineMachineIds,
       cloudMachinesById,
       realOnlineMachineIds,
@@ -709,8 +772,8 @@ export function MachineAgentSettings({
       filter: { onlineOnly: false, mineOnly: false },
     }).items;
   }, [
-    machines,
-    accessByMachineId,
+    effectiveMachines,
+    effectiveAccessByMachineId,
     onlineMachineIds,
     cloudMachinesById,
     realOnlineMachineIds,
@@ -755,7 +818,9 @@ export function MachineAgentSettings({
   const getAccordionMeta = useCallback(
     (item: MachineTabItem): WorkspaceMachineAccordionMeta => {
       const ownerUserId =
-        accessByMachineId.get(item.machine.id)?.ownerUserId ?? item.machine.ownerUserId ?? null;
+        effectiveAccessByMachineId.get(item.machine.id)?.ownerUserId ??
+        item.machine.ownerUserId ??
+        null;
       return {
         machine: item.machine,
         isOnline: item.isOnline,
@@ -768,9 +833,9 @@ export function MachineAgentSettings({
       };
     },
     [
-      accessByMachineId,
       agentCountByMachineId,
       directoryCountByMachineId,
+      effectiveAccessByMachineId,
       localMachineId,
       machineOwnerMap,
     ]
@@ -792,18 +857,9 @@ export function MachineAgentSettings({
   );
   const openAgentsForMachine = useCallback(
     (machineId: MachineId) => {
-      if (isMobile && workspaceSlug) {
-        void navigate({
-          to: '/$workspaceName/settings/agents',
-          params: { workspaceName: workspaceSlug },
-          search: { machine: machineId },
-        });
-        return;
-      }
-      onSelectedMachineChange(machineId);
-      openSettings('agents');
+      openSettings('agents', { machineId });
     },
-    [isMobile, navigate, onSelectedMachineChange, openSettings, workspaceSlug]
+    [openSettings]
   );
 
   // Remote-capable Machines stays inside the filtered visible pool. A local-only
@@ -837,7 +893,7 @@ export function MachineAgentSettings({
 
   useEffect(() => {
     if (isMobile) return;
-    if (machines.size === 0) return;
+    if (effectiveMachines.size === 0) return;
     if (mode === 'machines' && remoteMachinesAvailable && visibleSelectedMachineId === null) return;
     if (nextSelectedMachineId !== visibleSelectedMachineId) {
       if (usesDesktopMachineAccordion) {
@@ -847,8 +903,8 @@ export function MachineAgentSettings({
       }
     }
   }, [
+    effectiveMachines,
     isMobile,
-    machines,
     mode,
     nextSelectedMachineId,
     onSelectedMachineChange,
@@ -882,15 +938,15 @@ export function MachineAgentSettings({
   const resolvedSelectedMachine: MachineViewMeta | undefined = isMobile
     ? mode === 'agents'
       ? remoteMachinesAvailable
-        ? ((selectedMachineId ? machines.get(selectedMachineId) : undefined) ??
+        ? ((selectedMachineId ? effectiveMachines.get(selectedMachineId) : undefined) ??
           allItems[0]?.machine)
         : localMachineItems[0]?.machine
       : !remoteMachinesAvailable
         ? localMachineId
-          ? machines.get(localMachineId)
+          ? effectiveMachines.get(localMachineId)
           : undefined
         : selectedMachineId
-          ? machines.get(selectedMachineId)
+          ? effectiveMachines.get(selectedMachineId)
           : undefined
     : mode === 'machines' && remoteMachinesAvailable && visibleSelectedMachineId === null
       ? undefined
@@ -960,6 +1016,33 @@ export function MachineAgentSettings({
     [onSelectedMachineChange, removeCloudMachineAction, resolvedSelectedMachine?.id, workspaceId]
   );
 
+  const handleRetryCloudMachineProvision = useCallback(
+    async (cloudMachine: CloudMachineSummary) => {
+      if (!workspaceId) return;
+      const result = await startProvisionCloudMachineAction({
+        workspaceId,
+        displayName: cloudMachine.displayName,
+        shape: cloudMachine.shape,
+      });
+      const nextMachineId = result.machine.lodyMachineId as MachineId;
+      if (nextMachineId && nextMachineId !== resolvedSelectedMachine?.id) {
+        if (usesDesktopMachineAccordion) {
+          selectDesktopMachine(nextMachineId);
+        } else {
+          onSelectedMachineChange(nextMachineId);
+        }
+      }
+    },
+    [
+      onSelectedMachineChange,
+      resolvedSelectedMachine?.id,
+      selectDesktopMachine,
+      startProvisionCloudMachineAction,
+      usesDesktopMachineAccordion,
+      workspaceId,
+    ]
+  );
+
   const actions = useMachineActions({
     currentUserId,
     localMachineId,
@@ -995,7 +1078,7 @@ export function MachineAgentSettings({
   // The provider dialog targets whichever machine's accordion row opened it,
   // decoupled from any single "selected machine" now that desktop lists them all.
   const [dialogMachineId, setDialogMachineId] = useState<MachineId | null>(null);
-  const dialogMachine = dialogMachineId ? machines.get(dialogMachineId) : undefined;
+  const dialogMachine = dialogMachineId ? effectiveMachines.get(dialogMachineId) : undefined;
   // The dialog's open bit lives apart from its mode/machine: the root must be
   // mounted while closed for Base UI to report `starting`/`ending`, or neither
   // transition ever plays — a dialog mounted already-open renders in its final
@@ -1034,7 +1117,7 @@ export function MachineAgentSettings({
   );
 
   const sharedWithTeam = resolvedSelectedMachine
-    ? (accessByMachineId.get(resolvedSelectedMachine.id)?.sharedWithTeam ?? false)
+    ? (effectiveAccessByMachineId.get(resolvedSelectedMachine.id)?.sharedWithTeam ?? false)
     : false;
   const providerUnavailableReason = useMachineRpcFeatureReason(resolvedSelectedMachine?.id);
   const isLocal = !!resolvedSelectedMachine && resolvedSelectedMachine.id === localMachineId;
@@ -1048,6 +1131,9 @@ export function MachineAgentSettings({
     : null;
   const selectedIsCloudWaking =
     !!resolvedSelectedMachine && wakingCloudMachineIds.has(resolvedSelectedMachine.id);
+  const selectedIsCloudProvisioning = Boolean(
+    selectedCloudMachine && isProvisioningCloudMachineLifecycle(selectedCloudMachine.lifecycleState)
+  );
   const selectedCloudDisplay = selectedCloudMachine
     ? buildCloudMachineDisplayInfo({
         cloudMachine: selectedCloudMachine,
@@ -1055,26 +1141,26 @@ export function MachineAgentSettings({
         isWaking: selectedIsCloudWaking,
       })
     : null;
-  const selectedCloudMachineControlsEnabled =
-    cloudMachinesDeveloperGate && (isOwn || canManageOthers);
+
   const selectedEffectiveRpcOnline =
     selectedIsOnline && (!selectedCloudMachine || selectedRealIsOnline);
   const cloudMachineDetailProps = selectedCloudMachine
     ? {
         cloudMachine: selectedCloudMachine,
-        cloudMachineControlsEnabled: selectedCloudMachineControlsEnabled,
+        cloudMachineControlsEnabled: true,
         cloudAllowedShapes: cloudMachineWorkspaceAccess?.allowedShapes,
         isRealOnline: selectedRealIsOnline,
         isCloudWaking: selectedIsCloudWaking,
         onWakeCloudMachine: handleWakeCloudMachine,
-        onSleepCloudMachine: handleSleepCloudMachine,
-        onUpdateCloudMachineSpec: handleUpdateCloudMachineSpec,
-        onRemoveCloudMachine: handleRemoveCloudMachine,
+        onRetryCloudMachineProvision: handleRetryCloudMachineProvision,
+        onSleepCloudMachine: canManageOthers ? handleSleepCloudMachine : undefined,
+        onUpdateCloudMachineSpec: canManageOthers ? handleUpdateCloudMachineSpec : undefined,
+        onRemoveCloudMachine: canManageOthers ? handleRemoveCloudMachine : undefined,
       }
     : undefined;
   const ownerName = resolvedSelectedMachine
     ? (machineOwnerMap.get(
-        accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId ??
+        effectiveAccessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId ??
           resolvedSelectedMachine.ownerUserId ??
           ''
       )?.name ?? null)
@@ -1626,7 +1712,30 @@ export function MachineAgentSettings({
   );
 
   const showBanner = mode === 'agents' && migration.status === 'running';
-  const hasMachines = machines.size > 0;
+  const hasMachines = effectiveMachines.size > 0;
+
+  const cloudAgentStatusNotice =
+    mode === 'agents' && selectedCloudMachine && selectedIsCloudProvisioning ? (
+      <div {...stylex.props(surface.formBlock, styles.banner)}>
+        <Spinner size="small" />
+        <div>
+          <div>{formatCloudMachineProvisionStage(selectedCloudMachine.provisionStage, t)}</div>
+          <div>
+            {t(
+              'cloudMachines.provisioning.agentsPendingHint',
+              'Agent configuration will become available once this cloud machine finishes creating.'
+            )}
+          </div>
+        </div>
+      </div>
+    ) : mode === 'agents' &&
+      selectedCloudMachine &&
+      selectedCloudDisplay?.displayState === 'waking' ? (
+      <div {...stylex.props(surface.formBlock, styles.banner)}>
+        <Spinner size="small" />
+        {t('cloudMachines.wakingIndicator', 'Waking cloud machine…')}
+      </div>
+    ) : null;
 
   const banner = showBanner ? (
     <div {...stylex.props(surface.formBlock, styles.banner)}>
@@ -1747,7 +1856,10 @@ export function MachineAgentSettings({
               }
               lower={
                 <div {...stylex.props(styles.mobileBody)}>
-                  {resolvedSelectedMachine ? (
+                  {cloudAgentStatusNotice ? (
+                    <div {...stylex.props(styles.bannerSlot)}>{cloudAgentStatusNotice}</div>
+                  ) : null}
+                  {resolvedSelectedMachine && !selectedIsCloudProvisioning ? (
                     <MachineProvidersSection
                       key={resolvedSelectedMachine.id}
                       variant="mobile-list"
@@ -1984,6 +2096,7 @@ export function MachineAgentSettings({
   const header = inSettingsPane ? (
     <SettingsPageActions>
       {!resolvedSelectedMachine ? batchUpdateButton : null}
+      {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateButton /> : null}
       {batchUpdateDialog}
     </SettingsPageActions>
   ) : (
@@ -1991,6 +2104,7 @@ export function MachineAgentSettings({
       <div {...stylex.props(styles.headingLine)}>
         <h2 {...stylex.props(surface.pageTitle)}>{title}</h2>
         {!resolvedSelectedMachine ? batchUpdateButton : null}
+        {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateButton /> : null}
         {batchUpdateDialog}
       </div>
       <p {...stylex.props(styles.headingSubtitle)}>{subtitle}</p>
@@ -2042,11 +2156,17 @@ export function MachineAgentSettings({
         separatesPrivateMachines
           ? workspaceMachineSelectionPool.filter((item) => item.sharedWithTeam)
           : workspaceMachineSelectionPool,
-        { preset: fleetPreset, query: fleetQuery, ownerByUserId: machineOwnerMap }
+        {
+          preset: fleetPreset,
+          query: fleetQuery,
+          ownerUserId: ownerFilterUserId ?? undefined,
+          ownerByUserId: machineOwnerMap,
+        }
       ),
     [
       fleetPreset,
       fleetQuery,
+      ownerFilterUserId,
       machineOwnerMap,
       separatesPrivateMachines,
       workspaceMachineSelectionPool,
@@ -2058,10 +2178,18 @@ export function MachineAgentSettings({
         ? filterMachineFleetItems(ownPrivateItems, {
             preset: fleetPreset,
             query: fleetQuery,
+            ownerUserId: ownerFilterUserId ?? undefined,
             ownerByUserId: machineOwnerMap,
           })
         : [],
-    [fleetPreset, fleetQuery, machineOwnerMap, ownPrivateItems, separatesPrivateMachines]
+    [
+      fleetPreset,
+      fleetQuery,
+      ownerFilterUserId,
+      machineOwnerMap,
+      ownPrivateItems,
+      separatesPrivateMachines,
+    ]
   );
 
   const renderFleetRow = (item: MachineTabItem) => {
@@ -2220,7 +2348,11 @@ export function MachineAgentSettings({
       );
     }
 
-    const fleetHasFilter = fleetPreset !== 'all' || fleetQuery.trim().length > 0;
+    const fleetHasFilter =
+      fleetPreset !== 'all' || fleetQuery.trim().length > 0 || ownerFilterUserId !== null;
+    const ownerFilterName = ownerFilterUserId
+      ? (machineOwnerMap.get(ownerFilterUserId)?.name ?? ownerFilterUserId)
+      : null;
     const fleetEmpty = filteredFleetShared.length === 0 && filteredFleetPrivate.length === 0;
 
     return (
@@ -2265,6 +2397,19 @@ export function MachineAgentSettings({
               </button>
             ))}
           </div>
+          {ownerFilterUserId ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => onOwnerFilterClear?.()}
+            >
+              {t('settings.machines.ownerFilter', 'Owner: {{name}}', {
+                name: ownerFilterName,
+              })}
+              <X aria-hidden {...stylex.props(styles.fleetSearchIcon)} />
+            </Button>
+          ) : null}
         </div>
 
         {fleetEmpty ? (
@@ -2277,6 +2422,7 @@ export function MachineAgentSettings({
                   onClick={() => {
                     setFleetPreset('all');
                     setFleetQuery('');
+                    onOwnerFilterClear?.();
                   }}
                 >
                   {t('settings.agent.machineTabs.filter.reset', 'Clear filter')}
@@ -2367,8 +2513,12 @@ export function MachineAgentSettings({
               onClick={() => openCreateDialog(resolvedSelectedMachine)}
               data-testid="agent-provider-add"
               data-machine-id={resolvedSelectedMachine.id}
-              disabled={!!providerUnavailableReason}
-              title={providerUnavailableReason}
+              disabled={!!providerUnavailableReason || selectedIsCloudProvisioning}
+              title={
+                selectedIsCloudProvisioning
+                  ? formatCloudMachineProvisionStage(selectedCloudMachine?.provisionStage, t)
+                  : providerUnavailableReason
+              }
             >
               <Plus {...stylex.props(styles.addGlyph)} />
               {t('settings.agent.provider.addProvider', 'Add provider')}
@@ -2384,7 +2534,9 @@ export function MachineAgentSettings({
       )}
       {inSettingsPane ? machineTabs : null}
 
-      {resolvedSelectedMachine ? (
+      {cloudAgentStatusNotice}
+
+      {resolvedSelectedMachine && !selectedIsCloudProvisioning ? (
         <MachineProvidersSection
           key={resolvedSelectedMachine.id}
           bare={inSettingsPane}

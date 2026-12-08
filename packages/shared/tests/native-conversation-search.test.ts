@@ -7,6 +7,7 @@ import { LoroDoc } from 'loro-crdt';
 import { createHistoryWriter } from '../src/history-writer';
 import { connectNativeRepo, REQUIRED_NATIVE_ENGINE_CAPABILITIES } from '../src/node/native-repo';
 import { commitDocUpdates, createDocRoom } from '../src/node/native-docs';
+import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
 import {
   CONVERSATION_SEARCH_INDEX_NAME,
   conversationSearchPendingDropMarker,
@@ -329,6 +330,58 @@ describe('native conversation search (real engine)', () => {
       await dropConversationSearchIndex(client, dataDir, workspaceId);
       expect(await conversationSearchPendingDropMarker(dataDir, workspaceId).read()).toBe(false);
     } finally {
+      await conn.close();
+    }
+  });
+
+  it('handles concurrent ensureConversationSearchIndex calls and purges indexed session tokens on delete-doc', async () => {
+    const dataDir = await makeTempDir();
+    const workspaceId = 'ws-concurrent-delete';
+    const conn = await openTestRepo(dataDir);
+    const meta = createNativeWorkspaceMeta(conn.client, workspaceId, (reason) => new Error(reason));
+    try {
+      const { client } = conn;
+      const ensured = await Promise.all([
+        ensureConversationSearchIndex(client, dataDir, workspaceId),
+        ensureConversationSearchIndex(client, dataDir, workspaceId),
+        ensureConversationSearchIndex(client, dataDir, workspaceId),
+      ]);
+      expect(ensured).toEqual([true, true, true]);
+
+      await meta.commit({
+        kind: 'upsert-doc',
+        docId: 'session-del-1',
+        patch: { title: 'To be deleted' },
+      });
+      await createDocRoom(client, workspaceId, 'session-del-1');
+      await commitDocUpdates(client, workspaceId, 'session-del-1', [
+        buildSessionSnapshot([
+          {
+            id: 'm-del',
+            role: 'user',
+            timestamp: '2026-11-05T10:00:00.000Z',
+            items: [{ type: 'text', text: 'SoftDeletedUniqueSecretToken' }],
+            finished: true,
+          },
+        ]),
+      ]);
+      await client.textIndexFlush(workspaceId, CONVERSATION_SEARCH_INDEX_NAME);
+
+      const before = await queryConversationSearch(client, dataDir, workspaceId, new Set(['del-1']), {
+        query: 'SoftDeletedUniqueSecretToken',
+      });
+      expect(before.groups).toHaveLength(1);
+
+      await meta.commit({ kind: 'delete-doc', docId: 'session-del-1' });
+      await client.textIndexFlush(workspaceId, CONVERSATION_SEARCH_INDEX_NAME);
+
+      const after = await queryConversationSearch(client, dataDir, workspaceId, new Set(['del-1']), {
+        query: 'SoftDeletedUniqueSecretToken',
+      });
+      expect(after.groups).toEqual([]);
+      expect(after.status.indexedSessions).toBe(0);
+    } finally {
+      await meta.close();
       await conn.close();
     }
   });

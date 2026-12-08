@@ -64,10 +64,10 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   follow-up. CLI senders of an encrypted workspace use only its signed channel and never
   the plaintext Machine RPC token.
 
-Encrypted Roost owners advertise `e2eeRoostHistory: 1`. Use signed feature requests for
-`session/history-read` and `session/history-write`. Writes admit `accept_input` and
-`accept_input_and_dispatch` with `{sessionId, operation, payload: {entry}}`; the user
-entry carries its signed `e2eeIntent`. Read grants cannot authorize either write.
+Encrypted Roost syncs directly over `lody-ec` (`LSCE v2` `roost-update`, updates only),
+gated by `e2eeRoostStreams` v1; encrypted `session/history-read` and
+`session/history-write` RPCs are removed. User entries (`entry.e2eeIntent`) and
+permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Code Collab
 
@@ -120,6 +120,12 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 - Agent-switch contracts: `isAgentIdentityDifferent` intentionally tolerates omitted `agentConfigId` on `candidate`, whereas `areConcreteAgentIdentitiesEqual` is symmetric and trims IDs; every switch-boundary check (replay, fork, edit-and-resend, UI) uses `isAgentSwitchedEntry`. Cross-provider replay stays bounded in memory (`O(1)` retained turns and collected paths), strips `thought` blocks and raw tool/terminal bodies while leaving message prose unredacted (matching conversation export), escapes leading `/command` lines, and downgrades `resume` across `agent_switched` notices. `AgentSwitchedMeta.notSubmittedAcpSessionIds` remains mutable `string[]` for Immer sharing `AgentSwitchedMetaSchema`'s 32-entry cap, and `pendingAgentSwitchHandover` parses forward-compatibly via `resolvePendingAgentSwitchHandover`.
+
+## Today headless ops (`today-outline-ops.ts`, `today-types.ts`, `session-link.ts`)
+
+- Traverse `outline.getAllNodes()`, never `getSnapshot().visible`, so folded subtrees stay visible and guarded by `recursive`.
+- `hydrateTodayText` skips fenced code and rejects foreign-workspace links; `editTodayOutlineNode` blocks mention drops unless `allowDropMentions` is true.
+- `buildTodayLink` and `parseTodayLink` enforce canonical `userId` and `TodayFocus` encoding.
 
 ## Session relations and unread
 

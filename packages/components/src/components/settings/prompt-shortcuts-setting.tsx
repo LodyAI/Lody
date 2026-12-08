@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
@@ -49,6 +50,8 @@ import {
   type ShortcutScopeOptions,
 } from './prompt-shortcut-form';
 import { ScopePills } from './prompt-shortcut-scope';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import {
   settingsEditorDialogStyles,
   SETTINGS_EDITOR_DIALOG_WIDTH,
@@ -577,6 +580,7 @@ export function PromptShortcutReadOnlyView({
   className?: string;
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   return (
     <div {...withClassName(stylex.props(catalog.editorForm), className)}>
       <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
@@ -589,7 +593,32 @@ export function PromptShortcutReadOnlyView({
           <p {...stylex.props(styles.description)}>{shortcut.description}</p>
         ) : null}
         <Section title={t('settings.promptShortcuts.scope', 'Applies to')}>
-          <ScopePills scope={shortcut.scope} options={options} showUnscoped />
+          <ScopePills
+            scope={shortcut.scope}
+            options={options}
+            showUnscoped
+            onOpen={{
+              project: (project) => {
+                if (project.kind === 'local') {
+                  openSettings('projects', {
+                    machineId: project.machineId as MachineId,
+                    projectKey: getLocalProjectVisibilityKey(
+                      project.machineId as MachineId,
+                      project.id
+                    ),
+                  });
+                } else {
+                  openSettings('projects', { projectKey: getGithubProjectKey(project.repository) });
+                }
+              },
+              machine: (machineId) =>
+                openSettings('machines', { machineId: machineId as MachineId }),
+              agent: () =>
+                openSettings('agents', {
+                  machineId: (shortcut.scope.machineId as MachineId | undefined) ?? undefined,
+                }),
+            }}
+          />
         </Section>
         <Section title={t('settings.promptShortcuts.prompt', 'Prompt')}>
           {/* Same type as the editor's own prompt field: one Shortcut should not
