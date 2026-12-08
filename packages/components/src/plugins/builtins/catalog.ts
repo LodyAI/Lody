@@ -1,5 +1,6 @@
 import worktrees from './worktrees';
 import inlineAttachments from './inline-attachments';
+import pulse from './pulse';
 import { aquaManifest, aquaAssets } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
 
@@ -9,12 +10,14 @@ export const BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY =
   'lody:plugin-host:disabled-builtins:v1';
 
 /**
- * Personal / experimental built-ins stay opt-in (`false`) even when the user
- * unlocks `Internal extensions`, so enabling the host catalog for official
- * built-ins (`worktrees`, `aqua`) never alters composer behavior unprompted.
+ * Opt-in built-ins stay disabled (`false`) by default even when the user
+ * unlocks `Internal extensions`, so enabling the host catalog for core
+ * built-ins (`worktrees`, `aqua`) never injects extra shell or composer
+ * surfaces until explicitly turned on in Settings → Plugins.
  */
 const BUILTIN_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = Object.freeze({
   'inline-attachments': false,
+  pulse: false,
 });
 
 function defaultBuiltinEnabled(pluginId: string): boolean {
@@ -166,6 +169,18 @@ export function builtinClientCatalog(
         stage: 'experimental',
       },
       { definition: inlineAttachments }
+    ),
+    builtin(
+      {
+        id: 'pulse',
+        version: '0.1.0',
+        title: 'Pulse',
+        description:
+          'Local execution trace waterfalls, live delegation fleet view, and weekly setup diagnostics.',
+        author: { name: 'Lody', official: true },
+        stage: 'beta',
+      },
+      { definition: pulse }
     ),
   ];
 }

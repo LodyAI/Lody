@@ -812,6 +812,7 @@ it('toggles built-in client plugins at the host level while preserving the plugi
     expect(isBuiltinClientPluginEnabled(workspace, 'worktrees')).toBe(true);
     expect(isBuiltinClientPluginEnabled(workspace, 'aqua')).toBe(true);
     expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
+    expect(isBuiltinClientPluginEnabled(workspace, 'pulse')).toBe(false);
 
     writeInlineAttachmentsPreferences({
       enabled: true,

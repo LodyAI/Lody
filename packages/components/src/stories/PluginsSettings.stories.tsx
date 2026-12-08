@@ -21,14 +21,25 @@ import {
   setBuiltinClientPluginEnabled,
   subscribeBuiltinClientPluginEnabled,
 } from '@/plugins/builtins/catalog';
-import {
-  WorkspaceClientPlugins,
-  WorkspaceClientPluginsContext,
-  type ClientCatalogInstallation,
-} from '@/plugins/client-host-provider';
+import { WorkspaceClientPlugins, WorkspaceClientPluginsContext, type ClientCatalogInstallation } from '@/plugins/client-host-provider';
+import { RoutedSurface } from '@/plugins/shell-surfaces';
 import { WorkspacePluginReads } from '@/plugins/workspace-client';
 import { createWorkspacePluginRegistry } from '@/plugins/workspace-plugin-registry';
-import { SettingsStoryProviders } from './settings-story-shell';
+import { RoutedStory, SettingsStoryProviders } from './settings-story-shell';
+import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '@/hooks/use-authenticated-convex';
+
+const STORY_CONVEX_AUTH: AuthenticatedConvexContextValue = {
+  authSessionId: 'settings-story-session',
+  isAuthenticated: true,
+  isLoading: false,
+  isRecovering: false,
+  confirmedUnauthenticated: false,
+  claimAutomaticCommand: () => false,
+  requestAuthRecovery: () => {},
+};
 
 const STORY_WORKSPACE_ID = 'settings-story-workspace' as WorkspaceId;
 const STORY_MACHINE_ID = 'story-macbook-pro';
@@ -328,4 +339,262 @@ export const Catalog: Story = {};
 
 export const InlineAttachmentsComposer: Story = {
   render: () => <InlineAttachmentsComposerHarness />,
+};
+
+function PulseObservabilityHarness() {
+  const [store] = useState(() => {
+    const s = createStore();
+    s.set(currentWorkspaceIdAtom, STORY_WORKSPACE_ID);
+    s.set(developerModeEnabledAtom, true);
+    s.set(internalExtensionsBetaEnabledAtom, true);
+    return s;
+  });
+
+  const [owner] = useState(() => new WorkspaceClientPlugins(STORY_WORKSPACE_ID, 'pulse-story'));
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    setBuiltinClientPluginEnabled(STORY_WORKSPACE_ID, 'pulse', true);
+    const now = Date.now();
+    const reads = new WorkspacePluginReads(STORY_WORKSPACE_ID);
+    const rootRef = {
+      workspaceId: String(STORY_WORKSPACE_ID),
+      machineId: STORY_MACHINE_ID,
+      sessionId: 'story-root-session',
+      projectId: 'lody-core',
+    } as unknown as import('@lody/plugin-sdk').SessionRef;
+    const remoteRef = {
+      workspaceId: String(STORY_WORKSPACE_ID),
+      machineId: 'story-linux-runner',
+      sessionId: 'story-remote-child',
+      projectId: 'lody-core',
+    } as unknown as import('@lody/plugin-sdk').SessionRef;
+
+    reads.publish({
+      projects: [
+        {
+          project: {
+            workspaceId: String(STORY_WORKSPACE_ID),
+            machineId: STORY_MACHINE_ID,
+            projectId: 'lody-core',
+          } as unknown as import('@lody/plugin-sdk').ProjectRef,
+          name: 'LodyAI/Lody',
+          repository: 'LodyAI/Lody',
+        },
+      ],
+      agentRoles: {
+        synced: true,
+        items: [
+          {
+            roleId: 'role-architect',
+            name: 'Architect',
+            visibility: 'workspace',
+            availability: 'ready',
+          },
+          {
+            roleId: 'role-verifier',
+            name: 'Verifier',
+            visibility: 'workspace',
+            availability: 'ready',
+          },
+        ],
+      },
+      machines: [
+        {
+          machine: {
+            workspaceId: String(STORY_WORKSPACE_ID),
+            machineId: STORY_MACHINE_ID,
+          } as unknown as import('@lody/plugin-sdk').MachineRef,
+          name: 'MacBook Pro M4',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: {
+            workspaceId: String(STORY_WORKSPACE_ID),
+            machineId: 'story-linux-runner',
+          } as unknown as import('@lody/plugin-sdk').MachineRef,
+          name: 'Ubuntu Build VM',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      sessions: [
+        {
+          session: rootRef,
+          title: 'Plan search index rebuild and shard migration',
+          status: 'waiting',
+          machinePresence: 'online',
+          isMine: true,
+          userId: 'u-story',
+          archived: false,
+          createdAt: now - 110 * 60_000,
+          updatedAt: now - 2 * 60_000,
+          awaitingUserSince: now - 7 * 60_000,
+          agentRoleId: 'role-architect',
+          agentType: 'codex',
+          lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
+          contextWindowUsage: { usedTokens: 182_000, maxTokens: 200_000 },
+          unpublishedChanges: true,
+          pullRequests: [
+            { url: 'https://github.com/LodyAI/Lody/pull/2048', state: 'merged', draft: false },
+            { url: 'https://github.com/LodyAI/Lody/pull/2051', state: 'open', draft: false },
+          ],
+        },
+        {
+          session: remoteRef,
+          title: 'Run distributed Roost benchmark suite',
+          status: 'busy',
+          machinePresence: 'online',
+          isMine: true,
+          userId: 'u-story',
+          archived: false,
+          createdAt: now - 48 * 60_000,
+          updatedAt: now - 15_000,
+          openedBySessionId: 'story-root-session',
+          openedByRootSessionId: 'story-root-session',
+          agentRoleId: 'role-verifier',
+          agentType: 'claude',
+          lastModel: { modelId: 'opus-5.5', name: 'opus-5.5' },
+          contextWindowUsage: { usedTokens: 64_000, maxTokens: 200_000 },
+          pullRequests: [],
+        },
+      ],
+      history: async (s, id) => {
+        if (id !== 'sessionTurns') return null;
+        if (s.session.sessionId === 'story-root-session') {
+          return {
+            items: [
+              {
+                turnId: 'turn-1',
+                role: 'assistant',
+                createdAt: now - 95 * 60_000,
+                endedAt: now - 25 * 60_000,
+                permissionWaitMs: 8 * 60_000,
+                finished: true,
+                stopReason: 'end_turn',
+                previewText: 'Completed shard layout',
+                proseMarkdown: 'Completed shard layout',
+                toolCalls: [
+                  {
+                    toolCallId: 'tc-1',
+                    toolName: 'bash',
+                    acpKind: 'execute',
+                    title: 'python3 scripts/verify-index.py',
+                    command: 'python3 scripts/verify-index.py --shards 8',
+                    status: 'completed',
+                    locations: [],
+                    startedAt: now - 92 * 60_000,
+                    endedAt: now - 86 * 60_000,
+                  },
+                  {
+                    toolCallId: 'tc-2',
+                    toolName: 'bash',
+                    acpKind: 'execute',
+                    title: 'cargo test --package index-core',
+                    command: 'cargo test --package index-core',
+                    status: 'failed',
+                    locations: [{ path: 'crates/index-core/src/lib.rs', line: 128 }],
+                    startedAt: now - 82 * 60_000,
+                    endedAt: now - 74 * 60_000,
+                  },
+                  {
+                    toolCallId: 'tc-3',
+                    toolName: 'compact',
+                    acpKind: 'other',
+                    title: 'Context compacted',
+                    status: 'completed',
+                    locations: [],
+                    activityKind: 'context_compaction',
+                    startedAt: now - 56 * 60_000,
+                    endedAt: now - 56 * 60_000,
+                  },
+                  {
+                    toolCallId: 'tc-4',
+                    toolName: 'bash',
+                    acpKind: 'execute',
+                    title: 'pnpm check',
+                    command: 'pnpm check',
+                    status: 'completed',
+                    locations: [],
+                    startedAt: now - 40 * 60_000,
+                    endedAt: now - 31 * 60_000,
+                  },
+                ],
+                subagentRuns: [
+                  {
+                    runId: 'sub-audit',
+                    title: 'Find inverted index edge cases',
+                    status: 'completed',
+                    modelId: 'sonnet-5.5',
+                    startedAt: now - 70 * 60_000,
+                    endedAt: now - 58 * 60_000,
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return {
+          items: [
+            {
+              turnId: 'turn-r1',
+              role: 'assistant',
+              createdAt: now - 45 * 60_000,
+              endedAt: now - 10 * 60_000,
+              finished: false,
+              previewText: 'Running shard benchmarks',
+              proseMarkdown: 'Running shard benchmarks',
+              toolCalls: [
+                {
+                  toolCallId: 'tc-r1',
+                  toolName: 'bash',
+                  acpKind: 'execute',
+                  title: 'cargo bench',
+                  command: 'cargo bench --bench shard_scan',
+                  status: 'running',
+                  locations: [],
+                  startedAt: now - 20 * 60_000,
+                },
+              ],
+              subagentRuns: [],
+            },
+          ],
+        };
+      },
+    });
+
+    const entries = builtinClientCatalog(STORY_WORKSPACE_ID, STORY_MACHINE_ID, (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    void owner.update(entries).then(() => setReady(true));
+  }, [owner]);
+
+  return (
+    <SettingsStoryProviders>
+      <AuthenticatedConvexContext.Provider value={STORY_CONVEX_AUTH}>
+        <Provider store={store}>
+          <WorkspaceClientPluginsContext.Provider value={owner}>
+            <RoutedStory initialPath="/lody/p/pulse/overview">
+              <div style={{ height: '100vh' }}>
+                {ready ? (
+                  <RoutedSurface
+                    workspaceId={STORY_WORKSPACE_ID}
+                    pluginId="pulse"
+                    kind="screen"
+                    id="overview"
+                    params={{ range: '7d' }}
+                  />
+                ) : null}
+              </div>
+            </RoutedStory>
+          </WorkspaceClientPluginsContext.Provider>
+        </Provider>
+      </AuthenticatedConvexContext.Provider>
+    </SettingsStoryProviders>
+  );
+}
+
+export const PulseObservability: Story = {
+  render: () => <PulseObservabilityHarness />,
 };

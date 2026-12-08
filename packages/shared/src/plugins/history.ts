@@ -1,12 +1,28 @@
 import { readPluginAnnotations } from './annotations';
 import type { MessageContent } from '../ai';
+import { hasFailedLatestTurn, hasWorkspaceChanges } from '../schema';
 import type { SessionHistoryReader } from '../session-data/types';
 import { isAskUserQuestionPermissionMeta } from '../acp/ask-user-question';
 export function toolFact(item: Extract<MessageContent, { type: 'tool_call' }>) {
   const kind = item.kind;
+  const toolName = (item.toolName ?? item.title ?? '').slice(0, 256);
+  const nameParts = toolName.split('__');
+  const mcpServer = nameParts[0] === 'mcp' && nameParts[1] ? nameParts[1].slice(0, 128) : undefined;
+  const terminalBlock = item.content?.find(
+    (block): block is Extract<NonNullable<typeof item.content>[number], { type: 'terminal_command' }> =>
+      block.type === 'terminal_command'
+  );
+  const rawCommand =
+    terminalBlock
+      ? [terminalBlock.command, ...(terminalBlock.args ?? [])].filter(Boolean).join(' ')
+      : typeof item.rawInput?.command === 'string'
+        ? item.rawInput.command
+        : undefined;
+  const command = rawCommand ? rawCommand.trim().slice(0, 512) || undefined : undefined;
   return {
     toolCallId: item.toolCallId,
-    toolName: (item.toolName ?? item.title ?? '').slice(0, 256),
+    toolName,
+    ...(mcpServer ? { mcpServer } : {}),
     title: (item.title ?? '').slice(0, 256),
     status: item.status === 'completed' || item.status === 'failed' ? item.status : 'running',
     acpKind:
@@ -17,18 +33,42 @@ export function toolFact(item: Extract<MessageContent, { type: 'tool_call' }>) {
           : kind === 'computer' || kind === 'mcp'
             ? 'other'
             : (kind ?? 'other'),
+    ...(command ? { command } : {}),
     locations: (item.locations ?? [])
       .slice(0, 8)
       .map((l) => ({ path: l.path.slice(0, 512), line: l.line ?? undefined })),
+    ...(typeof item.startedAtMs === 'number' && Number.isFinite(item.startedAtMs)
+      ? { startedAt: item.startedAtMs }
+      : {}),
+    ...(typeof item.endedAtMs === 'number' && Number.isFinite(item.endedAtMs)
+      ? { endedAt: item.endedAtMs }
+      : {}),
+    ...(item.activityKind ? { activityKind: item.activityKind } : {}),
   } as const;
 }
 function runSummary(task: Extract<MessageContent, { type: 'subagent_task' }>) {
   const state = task.run?.snapshot.state ?? task.status;
+  const startedSeconds = task.run?.snapshot.startedAtEpochSeconds ?? task.startedAtEpochSeconds;
+  const endedSeconds = task.run?.snapshot.endedAtEpochSeconds ?? task.endedAtEpochSeconds;
+  const modelId = task.run?.snapshot.modelId ?? task.modelId;
+  const toolCallCount = task.run?.progress?.toolCallCount ?? task.usage?.toolUses;
+  const errorCount = task.run?.progress?.errorCount;
   return {
     runId: task.taskId,
     title: task.run?.snapshot.name ?? task.description ?? task.taskId,
     status: state === 'pending' || state === 'in_progress' ? 'running' : state,
     latestStepPreview: task.run?.progress?.summary ?? task.summary,
+    ...(modelId ? { modelId } : {}),
+    ...(typeof startedSeconds === 'number' && Number.isFinite(startedSeconds)
+      ? { startedAt: Math.round(startedSeconds * 1000) }
+      : {}),
+    ...(typeof endedSeconds === 'number' && Number.isFinite(endedSeconds)
+      ? { endedAt: Math.round(endedSeconds * 1000) }
+      : {}),
+    ...(typeof toolCallCount === 'number' && Number.isFinite(toolCallCount)
+      ? { toolCallCount }
+      : {}),
+    ...(typeof errorCount === 'number' && Number.isFinite(errorCount) ? { errorCount } : {}),
   } as const;
 }
 export async function readPluginSubagentRun(
@@ -151,6 +191,9 @@ export async function readPluginTurnPage(
           content.flatMap((x) => (x.type === 'thought' ? [x.text] : [])).join('\n') || undefined,
         toolCalls: tools.map(toolFact),
         endedAt: turn.endedAt ?? undefined,
+        ...(typeof turn.permissionWaitMs === 'number' && Number.isFinite(turn.permissionWaitMs)
+          ? { permissionWaitMs: turn.permissionWaitMs }
+          : {}),
         stopReason:
           finished && turn.role === 'assistant'
             ? turn.status === 'canceled'
@@ -203,6 +246,7 @@ export function sessionSummaryFacts<P>(
     agentRoleId: s.agentRoleId,
     agentRoleRevision: s.agentRoleRevision,
     cliType: s.cliType,
+    agentType: s.agentType,
     lastModel: s.lastModel,
     contextWindowUsage: s.contextWindowUsage
       ? { usedTokens: s.contextWindowUsage.used, maxTokens: s.contextWindowUsage.size }
@@ -216,6 +260,22 @@ export function sessionSummaryFacts<P>(
     snoozedUntil: s.snoozedUntil,
     settledAt: s.settledAt,
     scheduleId: s.scheduleId,
+    ...(typeof s.awaitingUserSince === 'number' && Number.isFinite(s.awaitingUserSince)
+      ? { awaitingUserSince: s.awaitingUserSince }
+      : {}),
+    ...(hasFailedLatestTurn(s) ? { failedLatestTurn: true } : {}),
+    ...(s.workspaceDirty || s.workspaceUnpushed ? { unpublishedChanges: true } : {}),
+    ...(hasWorkspaceChanges(s.diffStats?.allChange) && s.diffStats?.allChange
+      ? {
+          diffStats: {
+            additions: s.diffStats.allChange.add,
+            deletions: s.diffStats.allChange.del,
+            ...(s.diffStats.allChange.files !== undefined
+              ? { files: s.diffStats.allChange.files }
+              : {}),
+          },
+        }
+      : {}),
     pullRequests: (s.pullRequests ?? []).map((p) => ({
       url: p.url,
       state: p.status === 'draft' ? 'open' : p.status,

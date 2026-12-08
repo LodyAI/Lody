@@ -574,7 +574,10 @@ describe('stored history operations', () => {
       const options = { targetAssistantEntryId: 'active', now: () => '2026-01-01T00:00:02Z' };
       await writes.applyAgentBatch({ notifications, ...options });
       full.update((history) =>
-        applyNotificationOnHistory(history, notifications, undefined, options)
+        applyNotificationOnHistory(history, notifications, undefined, {
+          ...options,
+          stampToolTimings: true,
+        })
       );
       expect(writer.readStored()).toEqual(full.readStored());
     }
@@ -1043,7 +1046,10 @@ describe('stored history operations', () => {
         ...options,
       });
       whole.update((turns) =>
-        applyNotificationOnHistory(turns, notifications(batch), undefined, options)
+        applyNotificationOnHistory(turns, notifications(batch), undefined, {
+          ...options,
+          stampToolTimings: true,
+        })
       );
       expect(harness.readStored()).toEqual(whole.readStored());
     }
