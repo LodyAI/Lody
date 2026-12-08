@@ -5280,6 +5280,7 @@ const createNodeServicesForLease = async (
               ...(input.targetAssistantEntryId
                 ? { targetAssistantEntryId: input.targetAssistantEntryId }
                 : {}),
+              stampToolTimings: true,
             });
             const next = planned.history;
             if (

@@ -1603,6 +1603,13 @@ function useLocalizedPluginDescription(manifest: PluginManifest): string | undef
         'Classic macOS Aqua light appearance preview adapted for the current window.'
     );
   }
+  if (manifest.id === 'pulse') {
+    return t(
+      'extensions.pulse.description',
+      manifest.description ??
+        'Local execution trace waterfalls, live delegation fleet view, and weekly setup diagnostics.'
+    );
+  }
   return manifest.description;
 }
 
