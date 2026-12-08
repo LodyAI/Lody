@@ -1,6 +1,6 @@
 /*
- * First-run setup, after a device is paired. The pane is narrower than the
- * design's three-column page, so the rails fold into one row above the card:
+ * First-run setup, on the device the harness is scoped to. The pane is
+ * narrower than the design's three-column page, so the rails fold into one row above the card:
  * where you are, how far the path has gone, and the one decision in front of
  * you.
  *
@@ -78,7 +78,7 @@ function setupSteps(t: TFunction): { id: StepId; nav: string; title: string; led
       title: t('harness.setup.reviewTitle', 'Check the harness'),
       lede: t(
         'harness.setup.reviewLede',
-        'Review the paired device’s readiness before the first real session.'
+        'Review the device’s readiness before the first real session.'
       ),
     },
   ];
@@ -178,10 +178,6 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
           {...stylex.props(s.segments)}
           aria-label={t('harness.setup.progressAria', 'Setup progress')}
         >
-          <li
-            title={t('harness.device.pairAction', 'Pair a device')}
-            {...stylex.props(s.segment, s.segmentReached)}
-          />
           {steps.map((item, index) => (
             <li
               key={item.id}
@@ -269,10 +265,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                       count: connectedCount,
                     })
                   : storeMirrored(state)
-                    ? t(
-                        'harness.setup.hintMirrored',
-                        'Read-only view · connect on that machine'
-                      )
+                    ? t('harness.setup.hintMirrored', 'Read-only view · connect on that machine')
                     : answered || state.status === 'no-agent'
                       ? t('harness.setup.hintConnectOne', 'Connect one to continue')
                       : t(
@@ -324,11 +317,7 @@ function useFootShape() {
         ? { w: Math.round(rect.width), h: Math.round(rect.height), r }
         : null;
       setBox((prev) =>
-        prev &&
-        nextBox &&
-        prev.w === nextBox.w &&
-        prev.h === nextBox.h &&
-        prev.r === nextBox.r
+        prev && nextBox && prev.w === nextBox.w && prev.h === nextBox.h && prev.r === nextBox.r
           ? prev
           : nextBox
       );
