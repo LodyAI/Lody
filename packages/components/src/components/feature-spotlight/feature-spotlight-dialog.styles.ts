@@ -111,9 +111,8 @@ export const spotlightDialogStyles = stylex.create({
 
   description: {
     margin: 0,
-    maxWidth: '48ch',
     fontSize: '13.5px',
-    lineHeight: 1.58,
+    lineHeight: 1.6,
     fontWeight: 400,
     color: colors.secondaryLabel,
     textWrap: 'pretty',

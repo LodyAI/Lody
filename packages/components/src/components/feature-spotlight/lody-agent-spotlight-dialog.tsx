@@ -60,8 +60,8 @@ const OPENAI_PROVIDER = {
 
 const GATEWAY_PROVIDER = {
   id: 'custom-gateway',
-  name: 'Team AI Gateway',
-  mark: 'T',
+  name: 'Custom API Gateway',
+  mark: 'G',
   tint: '#64748b',
 } as const;
 
@@ -100,10 +100,10 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
   const [autonomy, setAutonomy] = useState<Autonomy>('ask');
   const [sandbox, setSandbox] = useState<'read' | 'write' | 'off'>('read');
   const [plugins, setPlugins] = useState({
+    codemode: true,
     github: true,
     linear: true,
-    context7: true,
-    sentry: false,
+    suggestions: false,
   });
   const [interacted, setInteracted] = useState(false);
   const [cycle, setCycle] = useState(0);
@@ -249,7 +249,9 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                       {t('harness.providers.methodSignedIn', 'Signed in')}
                     </span>
                   </div>
-                  <div {...stylex.props(styles.provSub)}>Claude Max</div>
+                  <div {...stylex.props(styles.provSub)}>
+                    {t('spotlight.lodyAgent.subAnthropic', 'Claude subscription')}
+                  </div>
                 </div>
                 <span {...stylex.props(styles.provCount)}>
                   {t('harness.providers.modelsCountMany', '{{count}} models', { count: 4 })}
@@ -287,8 +289,8 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                   </div>
                   <div {...stylex.props(styles.provSub)}>
                     {openaiPhase === 'connected'
-                      ? 'ChatGPT Pro'
-                      : t('spotlight.lodyAgent.oauthOrKey', 'OAuth or API key')}
+                      ? t('spotlight.lodyAgent.subOpenai', 'ChatGPT subscription')
+                      : t('spotlight.lodyAgent.oauthOrKey', 'Sign-in or API key')}
                   </div>
                 </div>
                 {openaiPhase === 'connected' ? (
@@ -315,7 +317,7 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                 <ProviderMark provider={GATEWAY_PROVIDER} size={28} />
                 <div {...stylex.props(styles.provText)}>
                   <div {...stylex.props(styles.provTitleRow)}>
-                    <span>Team AI Gateway</span>
+                    <span>{t('spotlight.lodyAgent.sampleGateway', 'Custom API Gateway')}</span>
                     <span {...stylex.props(styles.tagOk)}>
                       <DrawnCheck size={10} />
                       {t('harness.providers.methodApiKey', 'API key')}
@@ -362,7 +364,9 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                 />
                 <span {...stylex.props(styles.scopeMeta)}>
                   {scope === 'device'
-                    ? t('spotlight.lodyAgent.scopeDevice', 'Device override')
+                    ? t('spotlight.lodyAgent.scopeDeviceNamed', 'Only on {{device}}', {
+                        device: activeDevice.name,
+                      })
                     : t('harness.scope.hintAllMany', 'Applies to all {{count}} devices', {
                         count: 2,
                       })}
@@ -377,7 +381,10 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                   <button
                     type="button"
                     {...stylex.props(styles.modelButton)}
-                    onClick={() => setModelKey((current) => (current === 'opus' ? 'gpt' : 'opus'))}
+                    onClick={() => {
+                      setInteracted(true);
+                      setModelKey((current) => (current === 'opus' ? 'gpt' : 'opus'));
+                    }}
                   >
                     <ProviderMark provider={activeModel.provider} size={16} />
                     <span>{activeModel.name}</span>
@@ -397,7 +404,7 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                           exit={{ opacity: 0, scale: 0.92 }}
                           transition={stageTransition}
                         >
-                          {t('harness.defaults.thisDevice', 'This device')}
+                          {t('spotlight.lodyAgent.deviceOverride', 'Device override')}
                         </motion.span>
                       ) : null}
                     </AnimatePresence>
@@ -531,10 +538,29 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
             >
               {(
                 [
-                  { id: 'github' as const, name: 'GitHub', sub: 'PRs & Issues' },
-                  { id: 'linear' as const, name: 'Linear', sub: 'Workspace tasks' },
-                  { id: 'context7' as const, name: 'Context7', sub: 'Live library docs' },
-                  { id: 'sentry' as const, name: 'Sentry', sub: 'Production traces' },
+                  {
+                    id: 'codemode' as const,
+                    name: t('harness.plugins.codemode', 'CodeMode'),
+                    sub: t('spotlight.lodyAgent.pluginCodemode', 'Chain tool calls in one script'),
+                  },
+                  {
+                    id: 'github' as const,
+                    name: 'GitHub MCP',
+                    sub: t('spotlight.lodyAgent.pluginGithub', 'Workspace MCP attached by default'),
+                  },
+                  {
+                    id: 'linear' as const,
+                    name: 'Linear MCP',
+                    sub: t('spotlight.lodyAgent.pluginLinear', 'Synced across paired devices'),
+                  },
+                  {
+                    id: 'suggestions' as const,
+                    name: t('harness.plugins.promptSuggestions', 'Prompt suggestions'),
+                    sub: t(
+                      'spotlight.lodyAgent.pluginSuggestions',
+                      'Follow-up ideas after each turn'
+                    ),
+                  },
                 ] as const
               ).map((plugin) => (
                 <div key={plugin.id} {...stylex.props(styles.miniCard)}>
@@ -615,7 +641,7 @@ export function LodyAgentSpotlightDialog({
       title={t('spotlight.lodyAgent.title', 'Meet Lody Agent')}
       description={t(
         'spotlight.lodyAgent.description',
-        'Connect model providers and custom gateways across your paired devices, with shared defaults, per-device overrides, and workspace sandboxing.'
+        'Lody’s native built-in agent harness. Bring your existing model subscriptions or private gateways without installing external CLIs, uniting your paired devices, workspace MCP, and sandbox review.'
       )}
       dismissLabel={t('spotlight.lodyAgent.later', 'Later')}
       primaryActionLabel={t('spotlight.lodyAgent.configure', 'Set up Lody Agent')}
