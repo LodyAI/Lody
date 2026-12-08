@@ -31,7 +31,7 @@
     "packages/shared/src/session-data/AGENTS.md": 1250,
     "apps/cli/AGENTS.md": 1350,
     "apps/cli/src/lib/loro/AGENTS.md": 1340,
-    "apps/cli/src/agent/AGENTS.md": 1270,
+    "apps/cli/src/agent/AGENTS.md": 1320,
     "packages/components/src/components/schedules/AGENTS.md": 1245,
     "packages/components/src/components/ai-gui/AGENTS.md": 1245,
     "packages/components/src/components/sessions/AGENTS.md": 1350,

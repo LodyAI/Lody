@@ -17,6 +17,8 @@ Sorbet 登录调用 `control.authentication.methods()` 与 `control.authenticati
 
 `credentials.list()` 只返回 Provider ID 与凭据类型。登录持久化和登出都在 Sorbet 内部完成，因此原始 API key 与 OAuth 凭据不会跨越 Host 边界。Provider 定义和引用检查也由 Sorbet 管理；Lody 不读取或改写 `providers.json`。
 
+每个打开 control 的进程都先执行 `apps/cli/src/agent/sorbet-oauth-flows.ts`，由它调用 pi-ai 的 `registerLazyOAuthFlows()`。pi-ai 通过一个打包器无法静态分析的变量 `import(new URL(spec, import.meta.url))` 懒加载 OAuth flow；不注册时，运行时回退 import 会相对 vite vendor chunk 解析，`chunks/github-copilot.js` 等文件不存在而报 MODULE_NOT_FOUND（pi-ai 1.6.0，桌面打包实测）。`@sorbetai/acp` 不受此影响，因为它的 production composition 注册的是静态导入的 bun flows。发布包 smoke 检查会断言 pi-ai vendor chunk 中注册调用未被 tree-shake 掉。
+
 Lody 将随包 ACP runtime 和 Control 固定在同一发布版本（`0.1.0-alpha.34`）。
 
 Sorbet 状态目录继续归 Sorbet 所有。Lody 向 ACP 和 control 传入同一个 `<LodyDataDir>/sorbet` 路径；格式、跨进程 mutation lease、原子性、迁移与清理由 Sorbet 负责。Lody 不解析、导出、预览这些文件，也不声称数据重置会覆盖它们。

@@ -281,6 +281,9 @@ importers:
 
   apps/cli:
     dependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.6.0
+        version: 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@effect/platform-node-shared':
         specifier: 'catalog:'
         version: 4.0.2(effect@4.0.2)
