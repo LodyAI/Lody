@@ -3907,7 +3907,6 @@
   "settings.agent.dialog.runtimeOverride.test": "ランタイムをテスト",
   "settings.agent.dialog.group.builtin": "組み込み",
   "settings.agent.dialog.group.custom": "カスタム",
-  "settings.agent.dialog.group.presets": "プリセット",
   "settings.agent.dialog.group.registry": "ACP プロバイダー",
   "settings.agent.dialog.noResults": "検索条件に一致するプロバイダーがありません",
   "settings.agent.dialog.deepseek.apiKeyHelp": "このプロバイダーと共に保存され、DSH の起動時に DEEPSEEK_API_KEY として注入されます。",

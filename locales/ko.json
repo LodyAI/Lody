@@ -3907,7 +3907,6 @@
   "settings.agent.dialog.runtimeOverride.test": "런타임 테스트",
   "settings.agent.dialog.group.builtin": "내장",
   "settings.agent.dialog.group.custom": "사용자 지정",
-  "settings.agent.dialog.group.presets": "프리셋",
   "settings.agent.dialog.group.registry": "ACP 프로바이더",
   "settings.agent.dialog.noResults": "검색 결과와 일치하는 프로바이더가 없습니다",
   "settings.agent.dialog.deepseek.apiKeyHelp": "이 프로바이더와 함께 저장되며 DSH가 시작될 때 DEEPSEEK_API_KEY로 주입됩니다.",

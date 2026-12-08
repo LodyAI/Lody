@@ -3907,7 +3907,6 @@
   "settings.agent.dialog.runtimeOverride.test": "Проверить среду выполнения",
   "settings.agent.dialog.group.builtin": "Встроенные",
   "settings.agent.dialog.group.custom": "Пользовательские",
-  "settings.agent.dialog.group.presets": "Пресеты",
   "settings.agent.dialog.group.registry": "Провайдер ACP",
   "settings.agent.dialog.noResults": "По вашему запросу провайдеры не найдены",
   "settings.agent.dialog.deepseek.apiKeyHelp": "Сохраняется вместе с этим провайдером и передаётся как DEEPSEEK_API_KEY при запуске DSH.",

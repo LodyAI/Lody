@@ -4081,7 +4081,6 @@
   "settings.agent.dialog.runtimeOverride.test": "測試執行環境",
   "settings.agent.dialog.group.builtin": "內建",
   "settings.agent.dialog.group.custom": "自訂",
-  "settings.agent.dialog.group.presets": "預設",
   "settings.agent.dialog.group.registry": "ACP Provider",
   "settings.agent.dialog.noResults": "沒有符合搜尋條件的 Provider",
   "settings.agent.dialog.deepseek.apiKeyHelp": "會隨此 Provider 設定一併儲存，並在啟動 DSH 時注入為 DEEPSEEK_API_KEY。",
