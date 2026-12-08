@@ -678,14 +678,17 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     };
 
     const attemptCreateAgent = async (
-      startupTimeouts?: AcpStartupTimeoutOptions
+      startupTimeouts?: AcpStartupTimeoutOptions,
+      // npx startup recovery may rewrite the args (e.g. --prefer-online after
+      // stale package metadata), so each attempt spawns with the args it is given.
+      args: readonly string[] = callbacks.args ?? []
     ): Promise<string> => {
       lastStderrTail = '';
       lastAgentProcessHandle = null;
       this.logger.debug(
         `[${this.sessionId}] Starting ACP agent process (cwd=${this.getWorkdir()} cmd=${
           callbacks.command
-        } args=${JSON.stringify(callbacks.args ?? [])})`
+        } args=${JSON.stringify(args)})`
       );
       captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
@@ -694,7 +697,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         callbacks.abortSignal?.throwIfAborted();
         const managedProfile = this.config.managedProfile;
         let spawnEnv = env;
-        let spawnArgs = callbacks.args ?? [];
+        let spawnArgs = [...args];
         if (managedProfile) {
           preparedLaunch = await prepareProfileSpawn(toProfileExecution(managedProfile), env, {
             mode: 'acp',
@@ -849,7 +852,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       const startupMonitor = createAcpStartupMonitor(agentProcessHandle, {
         sessionId: this.sessionId,
         command: callbacks.command,
-        args: callbacks.args ?? [],
+        args: [...args],
         getStderrTail: () => stderrTail,
       });
       const externalAbort = createAbortPromise(callbacks.abortSignal);
@@ -983,7 +986,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             env,
             logger: this.logger,
             logPrefix: `[${this.sessionId}]`,
-            attempt: ({ startupTimeouts }) => attemptCreateAgent(startupTimeouts),
+            attempt: ({ args, startupTimeouts }) => attemptCreateAgent(startupTimeouts, args),
             cleanupFailedAttempt,
             getStderrTail: () => lastStderrTail,
           });
