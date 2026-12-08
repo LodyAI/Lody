@@ -168,6 +168,9 @@ const LEGACY_BUILTIN_AGENT_TYPES = new Set([
   'dimcode',
   'minimax',
   'sorbet',
+  'antigravity',
+  'pi',
+  'deepseek',
 ]);
 
 export function inferAgentConfigCliType(agentType: string): AgentConfigCliType {
