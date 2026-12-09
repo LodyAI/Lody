@@ -105,8 +105,6 @@ export function Settings({
   const { device, devices } = useActiveDevice();
   const [scopeKind, setScopeKind] = useState<'profile' | 'device'>('profile');
   const scope: Scope = scopeKind === 'device' && device ? { device: device.id } : 'profile';
-  const defaults = useSessionDefaults(scope);
-  const overrides = device ? defaults.overridesFor(device.id) : 0;
   const tabs = useSlidingSelection(page);
 
   const navItems: NavItem[] = [
@@ -117,47 +115,6 @@ export function Settings({
     { id: 'devices', label: t('harness.nav.devices', 'Devices'), icon: MonitorSmartphone },
     { id: 'support', label: t('harness.support.tab', 'Support'), icon: LifeBuoy },
   ];
-
-  const baseAllHint =
-    devices.length > 1
-      ? t('harness.scope.hintAllMany', 'Applies to all {{count}} devices', {
-          count: devices.length,
-        })
-      : t('harness.scope.hintAllOne', 'Applies to {{count}} device', {
-          count: Math.max(1, devices.length),
-        });
-  const scopeHint =
-    scopeKind === 'profile'
-      ? overrides && device
-        ? overrides > 1
-          ? t(
-              'harness.scope.hintAllWithOverridesMany',
-              '{{base}} · {{overrides}} overrides on {{device}}',
-              { base: baseAllHint, overrides, device: device.name }
-            )
-          : t(
-              'harness.scope.hintAllWithOverridesOne',
-              '{{base}} · {{overrides}} override on {{device}}',
-              { base: baseAllHint, overrides, device: device.name }
-            )
-        : baseAllHint
-      : overrides && device
-        ? overrides > 1
-          ? t(
-              'harness.scope.hintDeviceOverriddenMany',
-              '{{count}} overrides on {{device}} · inherits the rest',
-              { count: overrides, device: device.name }
-            )
-          : t(
-              'harness.scope.hintDeviceOverriddenOne',
-              '{{count}} override on {{device}} · inherits the rest',
-              { count: overrides, device: device.name }
-            )
-        : t(
-            'harness.scope.hintDeviceClean',
-            'Inheriting all defaults · changes apply only to {{device}}',
-            { device: device?.name ?? '' }
-          );
 
   return (
     <div {...stylex.props(settingsStyles.page)}>
@@ -221,7 +178,6 @@ export function Settings({
                   },
                 ]}
               />
-              <span {...stylex.props(settingsStyles.scopeHint)}>{scopeHint}</span>
             </div>
           </div>
         ) : null}

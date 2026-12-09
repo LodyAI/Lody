@@ -77,13 +77,6 @@ export const settingsStyles = stylex.create({
     boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
   },
   scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.muted },
-  scopeHint: {
-    flex: 1,
-    minWidth: '180px',
-    textAlign: 'end',
-    fontSize: '12px',
-    color: hx.muted,
-  },
 
   section: { display: 'grid', gap: '14px' },
   sectionHead: {

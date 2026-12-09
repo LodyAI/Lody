@@ -359,15 +359,13 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                     },
                   ]}
                 />
-                <span {...stylex.props(styles.scopeMeta)}>
-                  {scope === 'device'
-                    ? t('spotlight.lodyAgent.scopeDeviceNamed', 'Only on {{device}}', {
-                        device: activeDevice.name,
-                      })
-                    : t('harness.scope.hintAllMany', 'Applies to all {{count}} devices', {
-                        count: 2,
-                      })}
-                </span>
+                {scope === 'device' ? (
+                  <span {...stylex.props(styles.scopeMeta)}>
+                    {t('spotlight.lodyAgent.scopeDeviceNamed', 'Only on {{device}}', {
+                      device: activeDevice.name,
+                    })}
+                  </span>
+                ) : null}
               </div>
 
               <div {...stylex.props(styles.card)}>
