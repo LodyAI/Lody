@@ -36,7 +36,7 @@ Rules:
   so slow rooms still converge and no one-off read holds the room forever. A
   failed wrapper cleanup never replaces the completed read
   ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
-- Read-only reports on an idle native Session use `openIdleSessionReader`; check-then-write
+- Idle native Session read-only reports use `openIdleSessionReader`; check-then-write
   calls take a replica ([boundary](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions)).
 - To drop a doc you opened for inspection, first prove no other holder adopted
   it: `LoroDocumentManager.sessions` is a shared cache with **no refcounting**,
@@ -77,11 +77,10 @@ pages only with a disk-headroom check before full `VACUUM`. Test:
 ## Shared ACP runtime config contains no secrets
 
 `SessionDocument.applyAcpRuntimeConfigPatch` is the durable boundary for the
-workspace-shared runtime baseline. It must remove every option id matched by
-`isSensitiveAcpConfigOptionId`, even when an upstream caller already filtered the
-ACP response; otherwise a future agent can persist and broadcast credential-like
-selector values to collaborators.
-Store negotiated image support in that snapshot.
+workspace-shared runtime baseline. It must remove every option id
+`isSensitiveAcpConfigOptionId` matches, even if an upstream caller filtered the
+response; otherwise a future agent can persist and broadcast credential-like
+selector values to collaborators. Store negotiated image support there.
 
 One-shot command managers disable cloud ephemeral sinks while keeping durable Streams sync.
 
