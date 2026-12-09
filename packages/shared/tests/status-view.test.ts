@@ -8,6 +8,7 @@ import {
   computeActivityWatermarkPatch,
   formatSnoozeCountdown,
   planStatusViewCommand,
+  statusViewPatchToMeta,
   statusViewSessionsFromMetas,
   type StatusViewCommand,
   type StatusViewLayout,
@@ -275,5 +276,90 @@ describe('logical parent, quiet unread, and watermark planning', () => {
         }
       )
     ).toEqual({ lastMessageAt: 5_000, unreadMessageAt: 4_000 });
+  });
+
+  it('unpins a pinned session when settled, moves it to Settled, and returns it to Focus with its orderKey on newer activity', () => {
+    const sections = [{ id: 'work', name: 'Work', orderKey: '80' }];
+    const initialMetas: SessionMeta[] = [
+      {
+        id: 'pin-work' as SessionId,
+        title: 'Work task',
+        lastMessageAt: NOW - 10_000,
+        lastReadAt: NOW - 10_000,
+        isPinned: true,
+        pinSectionId: 'work',
+        orderKey: '80',
+        snoozedUntil: NOW + 60_000,
+      } as SessionMeta,
+      {
+        id: 'focus-other' as SessionId,
+        title: 'Other focus',
+        lastMessageAt: NOW - 20_000,
+        lastReadAt: NOW - 20_000,
+        orderKey: '8180',
+      } as SessionMeta,
+    ];
+
+    const writes = planStatusViewCommand(
+      {
+        sessions: statusViewSessionsFromMetas(initialMetas),
+        sections,
+        sectionsLoaded: true,
+        canManageSections: true,
+        nowMs: NOW,
+      },
+      { type: 'settle', sessionId: 'pin-work', includeOpened: false },
+      { nowMs: NOW, randomByte: () => 0 }
+    );
+    expect(writes).toEqual([
+      {
+        type: 'session',
+        sessionId: 'pin-work',
+        access: 'manage',
+        patch: {
+          settledAt: NOW,
+          snoozedUntil: null,
+          isPinned: false,
+          pinSectionId: null,
+        },
+      },
+    ]);
+
+    const settledMetas = initialMetas.map((meta) =>
+      meta.id === 'pin-work'
+        ? { ...meta, ...statusViewPatchToMeta(writes[0]!.type === 'session' ? writes[0]!.patch : {}) }
+        : meta
+    );
+    const settledTarget = settledMetas.find((meta) => meta.id === 'pin-work')!;
+    expect(settledTarget.isPinned).toBe(false);
+    expect(settledTarget.pinSectionId).toBeUndefined();
+    expect(settledTarget.orderKey).toBe('80');
+    expect(settledTarget.settledAt).toBe(NOW);
+    expect(settledTarget.snoozedUntil).toBeUndefined();
+
+    const settledLayout = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas(settledMetas),
+      sections,
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW,
+    });
+    expect(settledLayout.pinned.flatMap((section) => section.rows.map((r) => r.id))).toEqual([]);
+    expect(settledLayout.settled.map((row) => row.id)).toEqual(['pin-work']);
+    expect(settledLayout.focus.map((row) => row.id)).toEqual(['focus-other']);
+
+    const repliedMetas = settledMetas.map((meta) =>
+      meta.id === 'pin-work' ? { ...meta, lastMessageAt: NOW + 5_000 } : meta
+    );
+    const repliedLayout = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas(repliedMetas),
+      sections,
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW + 5_000,
+    });
+    expect(repliedLayout.pinned.flatMap((section) => section.rows.map((r) => r.id))).toEqual([]);
+    expect(repliedLayout.settled.map((row) => row.id)).toEqual([]);
+    expect(repliedLayout.focus.map((row) => row.id)).toEqual(['pin-work', 'focus-other']);
   });
 });
