@@ -483,6 +483,7 @@ function SupportedMachineProvidersSection({
 export type MachineDetailPaneProps = {
   mode?: 'agents' | 'devices';
   readOnly?: boolean;
+  showReadOnlyBadge?: boolean;
   machine: MachineViewMeta;
   configs: AgentConfigMeta[];
   setups?: ProviderSetupTask[];
@@ -553,6 +554,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     machine,
     mode = 'agents',
     readOnly = false,
+    showReadOnlyBadge,
     configs,
     setups = [],
     isOwn,
@@ -921,6 +923,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     />
   );
 
+  const readOnlyBadgeVisible = showReadOnlyBadge ?? !isOwn;
   const nestedTrailingBadges = (
     <>
       {manageableOwnMachine && !renaming ? (
@@ -938,7 +941,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
       {renameSaving ? <Spinner size="small" /> : null}
       {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
       {isLocal ? <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge> : null}
-      {!isOwn ? <Badge>{t('settings.machines.readOnly', 'Read-only')}</Badge> : null}
+      {readOnlyBadgeVisible ? <Badge>{t('settings.machines.readOnly', 'Read-only')}</Badge> : null}
     </>
   );
 

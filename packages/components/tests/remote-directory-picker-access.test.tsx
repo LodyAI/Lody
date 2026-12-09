@@ -19,16 +19,14 @@ const machines: RemoteDirectoryPickerMachine[] = [
     id: ownMachineId,
     name: 'My Mac',
     online: true,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
   {
     id: teammateMachineId,
     name: 'Build server',
     online: true,
-    ownerName: 'Alex Chen',
-    canAddProjects: false,
+    ownership: { kind: 'teammate', ownerName: 'Alex Chen' },
   },
 ];
 

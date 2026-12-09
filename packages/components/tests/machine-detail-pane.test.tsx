@@ -75,9 +75,6 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useOptionalAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
 }));
 
-vi.mock('../src/hooks/use-open-settings', () => ({
-  useOpenSettings: () => ({ openSettings: vi.fn() }),
-}));
 vi.mock('../src/components/settings/settings-tabs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/components/settings/settings-tabs')>();
   return { ...actual, useVisibleSettingsTabs: () => [] };
@@ -1609,6 +1606,13 @@ describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', ()
         machines: [{ ...cloudSummary, powerState: 'awake' }],
       });
     });
+
+    const initialEnsureAwake = capturedCallbacks[0]!;
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send', skipIfRealOnline: true });
+    });
+    expect(actionCalls).toHaveLength(0);
+
     await act(async () => {
       vi.advanceTimersByTime(10_000);
       store.set(setWorkspaceCloudMachinesAtom, {
@@ -1619,7 +1623,6 @@ describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', ()
     });
     expect(actionCalls).toHaveLength(0);
 
-    const initialEnsureAwake = capturedCallbacks[0]!;
     expect(capturedCallbacks[capturedCallbacks.length - 1]).toBe(initialEnsureAwake);
     await act(async () => {
       await initialEnsureAwake(machineId, { reason: 'send' });

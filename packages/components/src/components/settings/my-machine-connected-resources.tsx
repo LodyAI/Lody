@@ -20,7 +20,7 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { settingsSurface as surface } from './surface';
 import { settingsMaterial } from './material.stylex';
 import { settingsRecordsCard } from './compact-layout';
-import type { ProjectSettingsRow } from './project-settings';
+import { isLocalProjectSharingEnabled, type ProjectSettingsRow } from './project-settings';
 import { AgentIcon } from '@/components/icons/agent-icon';
 
 export type MachineConnectedProject = {
@@ -132,7 +132,7 @@ function ManageableMachineConnectedResources({
           key: row.key,
           name: row.project.name,
           rootPath: row.project.rootPath,
-          sharedWithTeam: row.sharedWithTeam,
+          sharedWithTeam: isLocalProjectSharingEnabled(row.sharing),
           adminRow: row,
         }))
       : preloadedProjects;
@@ -251,14 +251,18 @@ function MachineConnectedResourcesContent({
           </span>
           <ChevronRight aria-hidden {...stylex.props(styles.rowChevron)} />
         </button>
-        {!readOnly && adminRow && ordinarySharing && onSharedWithTeamChange ? (
+        {!readOnly &&
+        adminRow &&
+        adminRow.sharing.kind !== 'workspace_cloud_shared' &&
+        ordinarySharing &&
+        onSharedWithTeamChange ? (
           <>
             <span {...stylex.props(styles.access)}>
               {t('workspace.projects.shareToggle', 'Share project with team')}
             </span>
             <Switch
-              checked={project.sharedWithTeam}
-              disabled={adminRow.isUpdating || !adminRow.canUpdateSharing}
+              checked={adminRow.sharing.sharedWithTeam}
+              disabled={adminRow.sharing.kind !== 'toggleable' || adminRow.sharing.isUpdating}
               aria-label={t('workspace.projects.shareToggle', 'Share project with team')}
               onCheckedChange={(checked) => {
                 void onSharedWithTeamChange(adminRow, checked);
