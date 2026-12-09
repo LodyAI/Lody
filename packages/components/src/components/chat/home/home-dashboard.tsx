@@ -261,7 +261,6 @@ export function HomeDashboard({
   const dashboardRoom = useLandingRoom(sectionRef);
   const room = dashboardRoom == null ? null : Math.max(0, dashboardRoom - LINE_AND_GAP_PX);
   const [uiFontPx, setUiFontPx] = useState(14);
-  // The rows a column may show: what the window's room allows.
   const rowsRoom =
     room == null ? null : Math.floor((room - NOW_COLUMN_GAPS_PX) / nowRowPx(uiFontPx));
   // The slot is the measured board height, not a reserved tallest board, so an open board is
@@ -294,11 +293,9 @@ export function HomeDashboard({
   const [forced, setForced] = useState(false);
   if (forced && nowFits) setForced(false);
   const shown = open === 'now' && !nowFits && !forced ? null : open;
-  // The open board's gap and slot, hung below what the stage centres where there is room.
   const below = shown && slot != null ? LINE_AND_GAP_PX - LINE_PX + slot : 0;
   const hang = hangPx(dashboardRoom, below);
-  // Open, part of the board hangs below the centred group; folded, space is kept under the line.
-  // Both are the section's bottom margin.
+  // Both the open hang and the folded reserve are the section's bottom margin.
   const margin = shown ? -hang : foldedReservePx(dashboardRoom);
 
   useLayoutEffect(() => {
