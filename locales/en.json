@@ -3366,6 +3366,8 @@
   "sessions.browser.connection.closed": "Preview stopped",
   "sessions.browser.connection.closedDetail": "Remote sharing was stopped.",
   "sessions.browser.connection.connecting": "Creating preview link…",
+  "sessions.browser.connection.copyError": "Copy error",
+  "sessions.browser.connection.copyErrorFailed": "Failed to copy error",
   "sessions.browser.connection.copyNewLink": "Copy new link",
   "sessions.browser.connection.creatingDetail": "Opening a remote share link for this localhost target.",
   "sessions.browser.connection.enterConsent": "Enter authorizes this localhost target. Anyone with the link can access it.",

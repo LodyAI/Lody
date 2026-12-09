@@ -121,7 +121,9 @@ export function SessionBrowserPanelView(p: {
       {showErr && (
         <div role="alert" {...stylex.props(s.t12, s.err, s.errB, s.errC, s.errBg)}>
           <ShieldAlert size={14} {...stylex.props(s.errI)} />
-          <span {...stylex.props(s.errT)}>{p.error}</span>
+          <span data-text-selectable {...stylex.props(s.errT)}>
+            {p.error}
+          </span>
           <Button
             type="button"
             variant="ghost"

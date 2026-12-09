@@ -3301,6 +3301,8 @@
   "sessions.browser.connection.closed": "Vista previa detenida",
   "sessions.browser.connection.closedDetail": "Se detuvo el uso compartido remoto.",
   "sessions.browser.connection.connecting": "Creando enlace de vista previa…",
+  "sessions.browser.connection.copyError": "Copiar error",
+  "sessions.browser.connection.copyErrorFailed": "Error al copiar el error",
   "sessions.browser.connection.copyNewLink": "Copiar nuevo enlace",
   "sessions.browser.connection.creatingDetail": "Abriendo un enlace compartido remoto para este destino localhost.",
   "sessions.browser.connection.enterConsent": "Presiona Enter para autorizar este destino localhost. Cualquiera con el enlace podrá acceder a él.",

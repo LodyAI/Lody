@@ -3475,6 +3475,8 @@
   "sessions.browser.connection.closed": "預覽已停止",
   "sessions.browser.connection.closedDetail": "遠端分享已停止。",
   "sessions.browser.connection.connecting": "正在建立預覽連結…",
+  "sessions.browser.connection.copyError": "複製錯誤",
+  "sessions.browser.connection.copyErrorFailed": "複製錯誤失敗",
   "sessions.browser.connection.copyNewLink": "複製新連結",
   "sessions.browser.connection.creatingDetail": "正在為此 localhost 目標開啟遠端分享連結。",
   "sessions.browser.connection.enterConsent": "按下 Enter 即授權此 localhost 目標；任何擁有連結的人皆可存取。",

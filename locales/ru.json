@@ -3301,6 +3301,8 @@
   "sessions.browser.connection.closed": "Предпросмотр остановлен",
   "sessions.browser.connection.closedDetail": "Удалённый доступ остановлен.",
   "sessions.browser.connection.connecting": "Создание ссылки предпросмотра…",
+  "sessions.browser.connection.copyError": "Копировать ошибку",
+  "sessions.browser.connection.copyErrorFailed": "Не удалось скопировать ошибку",
   "sessions.browser.connection.copyNewLink": "Копировать новую ссылку",
   "sessions.browser.connection.creatingDetail": "Открытие удалённой ссылки общего доступа для этого локального адреса (localhost).",
   "sessions.browser.connection.enterConsent": "Нажатие Enter разрешает доступ к этому адресу localhost. Любой, у кого есть ссылка, сможет его открыть.",

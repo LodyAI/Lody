@@ -3301,6 +3301,8 @@
   "sessions.browser.connection.closed": "Aperçu arrêté",
   "sessions.browser.connection.closedDetail": "Le partage à distance a été arrêté.",
   "sessions.browser.connection.connecting": "Création du lien d’aperçu…",
+  "sessions.browser.connection.copyError": "Copier l’erreur",
+  "sessions.browser.connection.copyErrorFailed": "Échec de la copie de l’erreur",
   "sessions.browser.connection.copyNewLink": "Copier le nouveau lien",
   "sessions.browser.connection.creatingDetail": "Ouverture d’un lien de partage à distance pour cette cible localhost.",
   "sessions.browser.connection.enterConsent": "Appuyez sur Entrée pour autoriser cette cible localhost. Toute personne disposant du lien pourra y accéder.",
