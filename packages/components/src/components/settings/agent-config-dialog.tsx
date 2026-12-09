@@ -36,11 +36,8 @@ import {
   getDeepSeekHarnessProviderConfigPath,
   getMachineFlockDotlodyPath,
   MACHINE_PROTOCOL_CAPABILITIES,
-  AGENT_ACCOUNT_PROFILE_GUARD_OVERRIDE_KEY,
   AgentAccountProfileSchema,
   CodexAuthProfileSchema,
-  isManagedAccountProfileAgentType,
-  isMultiAccountRestrictedAgentType,
   machineSupportsAgentAccountProfiles,
   type AgentAccountProfile,
   type CodexAuthProfile,
@@ -141,6 +138,14 @@ import {
   radius,
   space,
 } from '@lody/ui/tokens/scales.stylex';
+import {
+  applyAccountModeSelection,
+  countExistingNativeBuiltinProviders,
+  effectiveRuntimeOverridesForAccountMode,
+  getRestrictedAccountModeMessage,
+  resolveBuiltinAccountModeState,
+  type BuiltinAccountModeSelection,
+} from './agent-account-mode';
 import { AcpAuthenticationPanel } from './acp-authentication-panel';
 import { LodyAgentConnectionsController } from './lody-agent-connections-controller';
 import { Field } from './form-primitives';
@@ -1696,11 +1701,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   }, [mode]);
 
   const [formData, setFormData] = useState<AgentConfigFormData>(initialForm);
-  const codexProfileId = useRef(uuidv4());
-  const accountProfileId = useRef(uuidv4());
-  const [explicitAccountMode, setExplicitAccountMode] = useState<
-    'default' | 'isolated' | 'api-key' | null
-  >(null);
+  const draftProfileIdRef = useRef(uuidv4());
+  const [explicitAccountMode, setExplicitAccountMode] =
+    useState<BuiltinAccountModeSelection | null>(null);
   const supportsCodexProfiles = machineSupportsProtocolCapability(machine, 'codexAuthProfiles');
   const supportsAgentProfiles = machineSupportsAgentAccountProfiles(machine);
   const isPresetDraft = !!formData.presetId;
@@ -1708,115 +1711,57 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     (formData.presetId ? PRESETS_BY_ID[formData.presetId]?.brandId : undefined) ??
     (mode.kind === 'edit' ? mode.config.brandId : undefined);
   const isMagpieDraft = mode.kind === 'edit' && Boolean(mode.config.magpieGatewayUrl);
-  const managedCodexForm =
-    formData.cliType === 'builtin' &&
-    formData.agentType === 'codex' &&
-    !isPresetDraft &&
-    !resolvedDraftBrandId &&
-    !isMagpieDraft &&
-    supportsCodexProfiles;
-  const managedAccountProfileForm =
-    formData.cliType === 'builtin' &&
-    isManagedAccountProfileAgentType(formData.agentType) &&
-    !isPresetDraft &&
-    !resolvedDraftBrandId &&
-    !isMagpieDraft &&
-    supportsAgentProfiles;
-  const multiAccountRestrictedForm =
-    formData.cliType === 'builtin' &&
-    isMultiAccountRestrictedAgentType(formData.agentType) &&
-    !isPresetDraft &&
-    !resolvedDraftBrandId &&
-    !isMagpieDraft;
-  const existingSameAgentCount = useMemo(() => {
-    if (mode.kind !== 'create' || formData.cliType !== 'builtin') return 0;
-    const seen = new Set<string>();
-    for (const config of resolvedExistingConfigs) {
-      if (
-        config.id !== agentConfigId &&
-        config.machineId === machine.id &&
-        config.cliType === 'builtin' &&
-        config.agentType === formData.agentType &&
-        !config.brandId &&
-        !config.magpieGatewayUrl
-      ) {
-        seen.add(config.id);
-      }
-    }
-    for (const setup of setups) {
-      const config = setup.config;
-      if (
-        setup.id !== agentConfigId &&
-        setup.machineId === machine.id &&
-        config.cliType === 'builtin' &&
-        config.agentType === formData.agentType &&
-        !config.brandId &&
-        !config.magpieGatewayUrl
-      ) {
-        seen.add(setup.id);
-      }
-    }
-    return seen.size;
-  }, [agentConfigId, formData.agentType, formData.cliType, machine.id, mode.kind, resolvedExistingConfigs, setups]);
+  const existingSameAgentCount = useMemo(
+    () =>
+      mode.kind === 'create' && formData.cliType === 'builtin'
+        ? countExistingNativeBuiltinProviders(
+            resolvedExistingConfigs,
+            setups,
+            machine.id,
+            formData.agentType,
+            agentConfigId
+          )
+        : 0,
+    [agentConfigId, formData.agentType, formData.cliType, machine.id, mode.kind, resolvedExistingConfigs, setups]
+  );
 
-  const codexAuth = useMemo(() => {
-    if (mode.kind === 'edit') return formData.codexAuth;
-    if (!managedCodexForm) return formData.codexAuth;
-    if (explicitAccountMode === 'default') return undefined;
-    if (explicitAccountMode === 'isolated') {
-      return formData.codexAuth?.mode === 'chatgpt'
-        ? formData.codexAuth
-        : { mode: 'chatgpt' as const, profileId: codexProfileId.current };
-    }
-    if (explicitAccountMode === 'api-key') {
-      return formData.codexAuth?.mode === 'api-key'
-        ? formData.codexAuth
-        : {
-            mode: 'api-key' as const,
-            profileId: codexProfileId.current,
-            baseUrl: 'https://api.openai.com/v1',
-          };
-    }
-    return (
-      formData.codexAuth ??
-      (existingSameAgentCount > 0
-        ? { mode: 'chatgpt' as const, profileId: codexProfileId.current }
-        : undefined)
-    );
-  }, [
-    explicitAccountMode,
-    existingSameAgentCount,
-    formData.codexAuth,
-    managedCodexForm,
-    mode.kind,
-  ]);
-
-  const accountProfile = useMemo(() => {
-    if (mode.kind === 'edit') return formData.accountProfile;
-    if (!managedAccountProfileForm) return formData.accountProfile;
-    if (explicitAccountMode === 'default') return undefined;
-    if (explicitAccountMode === 'isolated') {
-      return (
-        formData.accountProfile ?? { mode: 'oauth' as const, profileId: accountProfileId.current }
-      );
-    }
-    return (
-      formData.accountProfile ??
-      (existingSameAgentCount > 0
-        ? { mode: 'oauth' as const, profileId: accountProfileId.current }
-        : undefined)
-    );
-  }, [
-    explicitAccountMode,
-    existingSameAgentCount,
-    formData.accountProfile,
-    managedAccountProfileForm,
-    mode.kind,
-  ]);
-
-  const hasIsolatedAccount = Boolean(codexAuth || accountProfile);
-  const unsupportedCodexProfile = !!codexAuth && !supportsCodexProfiles;
-  const unsupportedAccountProfile = !!accountProfile && !supportsAgentProfiles;
+  const accountMode = useMemo(
+    () =>
+      resolveBuiltinAccountModeState({
+        modeKind: mode.kind,
+        cliType: formData.cliType,
+        agentType: formData.agentType,
+        isPreset: isPresetDraft,
+        brandId: resolvedDraftBrandId,
+        isMagpie: isMagpieDraft,
+        supportsCodexProfiles,
+        supportsAgentProfiles,
+        existingSameAgentCount,
+        explicitSelection: explicitAccountMode,
+        draftProfileId: draftProfileIdRef.current,
+        formCodexAuth: formData.codexAuth,
+        formAccountProfile: formData.accountProfile,
+      }),
+    [
+      existingSameAgentCount,
+      explicitAccountMode,
+      formData.accountProfile,
+      formData.agentType,
+      formData.cliType,
+      formData.codexAuth,
+      isMagpieDraft,
+      isPresetDraft,
+      mode.kind,
+      resolvedDraftBrandId,
+      supportsAgentProfiles,
+      supportsCodexProfiles,
+    ]
+  );
+  const { codexAuth, accountProfile, hasIsolatedAccount } = accountMode;
+  const effectiveRuntimeOverrides = effectiveRuntimeOverridesForAccountMode(
+    hasIsolatedAccount,
+    formData.runtimeOverrides
+  );
   const [submitting, setSubmitting] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -2006,7 +1951,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     ? 'piPath'
                     : null;
   const builtinRuntimeOverrideValue = builtinRuntimeOverrideKey
-    ? (formData.runtimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
+    ? (effectiveRuntimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
     : '';
   const hasBuiltinRuntimeOverride = builtinRuntimeOverrideValue.trim().length > 0;
   const parsedCustomAcp = useMemo(
@@ -2033,12 +1978,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       configCapability.agentType === formData.agentType
       ? configCapability
       : undefined,
-    formData.runtimeOverrides
+    effectiveRuntimeOverrides
   );
   const acpProvidesSessionTitle = acpOwnsSessionTitleGeneration(
     formData.cliType,
     formData.agentType,
-    formData.runtimeOverrides,
+    effectiveRuntimeOverrides,
     cachedCapabilityAuthority !== 'unavailable' &&
       (!isCustom ||
         (!!parsedCustomAcp &&
@@ -2054,7 +1999,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     (getStaticBuiltinAcpCapabilities(
       formData.cliType,
       formData.agentType,
-      formData.runtimeOverrides
+      effectiveRuntimeOverrides
     )?.configOptions.length ?? 0) > 0;
   // Registry binary-only agents must be present before this dialog probes a live
   // agent. Built-in Codex/Claude download their managed runtime during refresh, so
@@ -2088,7 +2033,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     supportsProviderSetup &&
     requiresBuiltinVerification &&
     (usesDefaultManagedRuntime || isQueuedBuiltin) &&
-    !hasBuiltinRuntimeOverrideValues(formData.runtimeOverrides);
+    !hasBuiltinRuntimeOverrideValues(effectiveRuntimeOverrides);
   const lastPersistedPayloadKeyRef = useRef<string | null>(null);
   const postHog = usePostHog();
   // Analytics only: whether a custom DeepSeek Harness base URL is saved. The URL
@@ -2114,21 +2059,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       : isPreset
         ? buildPresetTitleGeneration(formData.cliType, agentType, formData.titleGeneration)
         : formData.titleGeneration;
-    const normalizedRuntimeOverrides = (() => {
-      if (!formData.runtimeOverrides || !hasIsolatedAccount) {
-        return formData.runtimeOverrides;
-      }
-      const next: BuiltinRuntimeOverrides = { ...formData.runtimeOverrides };
-      if (codexAuth) {
-        delete next.codexPath;
-      } else if (isManagedAccountProfileAgentType(formData.agentType)) {
-        const guardOverrideKey = AGENT_ACCOUNT_PROFILE_GUARD_OVERRIDE_KEY[formData.agentType];
-        if (guardOverrideKey) {
-          delete next[guardOverrideKey];
-        }
-      }
-      return Object.keys(next).length > 0 ? next : undefined;
-    })();
     return {
       id: agentConfigId,
       codexAuth: codexAuth ? CodexAuthProfileSchema.parse(codexAuth) : undefined,
@@ -2139,7 +2069,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       cliType: formData.cliType,
       agentType,
       customAcp: isCustom ? (parsedCustomAcp ?? undefined) : undefined,
-      runtimeOverrides: normalizedRuntimeOverrides,
+      runtimeOverrides: effectiveRuntimeOverrides,
       magpieGatewayUrl: mode.kind === 'edit' ? mode.config.magpieGatewayUrl : undefined,
       prompt: formData.prompt,
       env,
@@ -2166,6 +2096,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     codexAuth,
     accountProfile,
     hasIsolatedAccount,
+    effectiveRuntimeOverrides,
     backgroundBuiltinSetup,
     mode,
     formData,
@@ -2858,8 +2789,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const submit = async () => {
     if (
       disableReason ||
-      unsupportedCodexProfile ||
-      unsupportedAccountProfile ||
+      accountMode.unsupportedProfile ||
       submitting ||
       waitingForBuiltinSetup
     ) {
@@ -3248,69 +3178,72 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             />
           ) : null}
 
-          {managedCodexForm ? (
+          {accountMode.policy.kind === 'codex' || accountMode.policy.kind === 'managed-oauth' ? (
             <Field
-              label={t('settings.agent.codex.authentication', 'Authentication')}
-              info={t(
-                'settings.agent.codex.storage',
-                'Credentials stay on the selected machine. Each provider has its own account.'
-              )}
+              label={
+                accountMode.policy.kind === 'codex'
+                  ? t('settings.agent.codex.authentication', 'Authentication')
+                  : t('settings.agent.accountMode.label', 'Account mode')
+              }
+              info={
+                accountMode.policy.kind === 'codex'
+                  ? t(
+                      'settings.agent.codex.storage',
+                      'Credentials stay on the selected machine. Each provider has its own account.'
+                    )
+                  : t(
+                      'settings.agent.accountMode.storage',
+                      'Isolated accounts store separate login credentials on the selected machine without affecting your global CLI home.'
+                    )
+              }
             >
               <Tabs.Root
-                value={codexAuth ? codexAuth.mode : 'default'}
+                value={accountMode.policy.selectedTab}
                 onValueChange={(value) => {
                   if (mode.kind === 'edit') return;
                   invalidateBuiltinVerification();
-                  if (value === 'default') {
-                    setExplicitAccountMode('default');
-                    setFormData((prev) => ({
-                      ...prev,
-                      codexAuth: undefined,
-                      profileSharedAssets: undefined,
-                    }));
-                    return;
-                  }
-                  if (value === 'api-key') {
-                    setExplicitAccountMode('api-key');
-                    setFormData((prev) => ({
-                      ...prev,
-                      codexAuth: {
-                        mode: 'api-key',
-                        profileId: codexProfileId.current,
-                        baseUrl: 'https://api.openai.com/v1',
-                      },
-                    }));
-                    return;
-                  }
-                  setExplicitAccountMode('isolated');
-                  setFormData((prev) => ({
-                    ...prev,
-                    codexAuth: { mode: 'chatgpt', profileId: codexProfileId.current },
-                  }));
+                  const selection = value as BuiltinAccountModeSelection;
+                  setExplicitAccountMode(selection);
+                  setFormData((prev) =>
+                    applyAccountModeSelection(prev, selection, draftProfileIdRef.current)
+                  );
                 }}
               >
                 <Tabs.List stretch>
                   <Tabs.Tab
                     value="default"
-                    disabled={mode.kind === 'edit' && codexAuth !== undefined}
+                    disabled={mode.kind === 'edit' && hasIsolatedAccount}
                   >
                     {t('settings.agent.accountMode.machineDefault', 'Machine default')}
                   </Tabs.Tab>
-                  <Tabs.Tab
-                    value="chatgpt"
-                    disabled={mode.kind === 'edit' && codexAuth?.mode !== 'chatgpt'}
-                  >
-                    ChatGPT
-                  </Tabs.Tab>
-                  <Tabs.Tab
-                    value="api-key"
-                    disabled={mode.kind === 'edit' && codexAuth?.mode !== 'api-key'}
-                  >
-                    {t('settings.agent.codex.customApi', 'Custom API')}
-                  </Tabs.Tab>
+                  {accountMode.policy.kind === 'codex' ? (
+                    <>
+                      <Tabs.Tab
+                        value="chatgpt"
+                        disabled={mode.kind === 'edit' && codexAuth?.mode !== 'chatgpt'}
+                      >
+                        ChatGPT
+                      </Tabs.Tab>
+                      <Tabs.Tab
+                        value="api-key"
+                        disabled={mode.kind === 'edit' && codexAuth?.mode !== 'api-key'}
+                      >
+                        {t('settings.agent.codex.customApi', 'Custom API')}
+                      </Tabs.Tab>
+                    </>
+                  ) : (
+                    <Tabs.Tab
+                      value="oauth"
+                      disabled={mode.kind === 'edit' && !hasIsolatedAccount}
+                    >
+                      {mode.kind === 'edit'
+                        ? t('settings.agent.accountMode.isolated', 'Isolated account')
+                        : t('settings.agent.accountMode.newIsolated', 'New isolated account')}
+                    </Tabs.Tab>
+                  )}
                 </Tabs.List>
               </Tabs.Root>
-              {codexAuth?.mode === 'api-key' ? (
+              {accountMode.policy.kind === 'codex' && codexAuth?.mode === 'api-key' ? (
                 <Field
                   htmlFor="codex-base-url"
                   label={t('settings.agent.codex.baseUrl', 'Base URL')}
@@ -3336,95 +3269,32 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             </Field>
           ) : null}
 
-          {managedAccountProfileForm ? (
-            <Field
-              label={t('settings.agent.accountMode.label', 'Account mode')}
-              info={t(
-                'settings.agent.accountMode.storage',
-                'Isolated accounts store separate login credentials on the selected machine without affecting your global CLI home.'
-              )}
-            >
-              <Tabs.Root
-                value={accountProfile ? 'isolated' : 'default'}
-                onValueChange={(value) => {
-                  if (mode.kind === 'edit') return;
-                  invalidateBuiltinVerification();
-                  if (value === 'default') {
-                    setExplicitAccountMode('default');
-                    setFormData((prev) => ({
-                      ...prev,
-                      accountProfile: undefined,
-                      profileSharedAssets: undefined,
-                    }));
-                    return;
-                  }
-                  setExplicitAccountMode('isolated');
-                  setFormData((prev) => ({
-                    ...prev,
-                    accountProfile: {
-                      mode: 'oauth',
-                      profileId: accountProfileId.current,
-                    },
-                  }));
-                }}
-              >
-                <Tabs.List stretch>
-                  <Tabs.Tab
-                    value="default"
-                    disabled={mode.kind === 'edit' && accountProfile !== undefined}
-                  >
-                    {t('settings.agent.accountMode.machineDefault', 'Machine default')}
-                  </Tabs.Tab>
-                  <Tabs.Tab
-                    value="isolated"
-                    disabled={mode.kind === 'edit' && accountProfile === undefined}
-                  >
-                    {mode.kind === 'edit'
-                      ? t('settings.agent.accountMode.isolated', 'Isolated account')
-                      : t('settings.agent.accountMode.newIsolated', 'New isolated account')}
-                  </Tabs.Tab>
-                </Tabs.List>
-              </Tabs.Root>
-            </Field>
-          ) : null}
-
-          {multiAccountRestrictedForm ? (
+          {accountMode.policy.kind === 'restricted' ? (
             <Field label={t('settings.agent.accountMode.label', 'Account mode')}>
-              {mode.kind === 'create' && existingSameAgentCount > 0 ? (
+              {accountMode.policy.multipleProviders ? (
                 <div role="note" {...stylex.props(styles.warning)}>
                   <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
                   <div {...stylex.props(styles.warningBody)}>
-                    {formData.agentType === 'antigravity'
-                      ? t(
-                          'settings.agent.accountMode.restrictedMultiAdd.antigravity',
-                          "Multi-account isolation is unavailable for Antigravity to comply with Google Antigravity's Terms of Service. This provider shares the machine's default login; use multiple providers only for different models or launch settings."
-                        )
-                      : t(
-                          'settings.agent.accountMode.restrictedMultiAdd.kimi',
-                          "Multi-account isolation is unavailable for Kimi Code to comply with Moonshot AI's Terms of Service. This provider shares the machine's default login; use multiple providers only for different models or launch settings."
-                        )}
+                    {getRestrictedAccountModeMessage(
+                      accountMode.policy.agentType,
+                      true,
+                      t
+                    )}
                   </div>
                 </div>
               ) : (
                 <p role="note" {...stylex.props(styles.note)}>
-                  {formData.agentType === 'antigravity'
-                    ? t(
-                        'settings.agent.accountMode.restricted.antigravity',
-                        "Uses this machine's default Antigravity login. Isolated multi-account sign-in is disabled to comply with Google Antigravity's Terms of Service."
-                      )
-                    : t(
-                        'settings.agent.accountMode.restricted.kimi',
-                        "Uses this machine's default Kimi Code login. Isolated multi-account sign-in is disabled to comply with Moonshot AI's Terms of Service."
-                      )}
+                  {getRestrictedAccountModeMessage(
+                    accountMode.policy.agentType,
+                    false,
+                    t
+                  )}
                 </p>
               )}
             </Field>
           ) : null}
 
-          {mode.kind === 'create' &&
-          existingSameAgentCount > 0 &&
-          !hasIsolatedAccount &&
-          (managedCodexForm || managedAccountProfileForm) ? (
+          {accountMode.showSharedDefaultWarning ? (
             <div role="note" {...stylex.props(styles.warning)}>
               <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
               <div {...stylex.props(styles.warningBody)}>
@@ -3731,7 +3601,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 agentType={formData.agentType}
                 providerName={formData.name}
                 customAcp={parsedCustomAcp ?? undefined}
-                runtimeOverrides={formData.runtimeOverrides}
+                runtimeOverrides={effectiveRuntimeOverrides}
                 env={formData.env}
                 compact
                 reauthentication={!authRequired}
@@ -4076,8 +3946,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     size="small"
                     onClick={() => void submit()}
                     disabled={
-                      unsupportedCodexProfile ||
-                      unsupportedAccountProfile ||
+                      accountMode.unsupportedProfile ||
                       (codexAuth !== undefined &&
                         !CodexAuthProfileSchema.safeParse(codexAuth).success) ||
                       (accountProfile !== undefined &&

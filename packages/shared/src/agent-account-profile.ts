@@ -1,8 +1,11 @@
 import { z } from 'zod';
 import type { BuiltinRuntimeOverrides } from './ai';
 import {
+  COMMON_PROTECTED_ENV,
+  CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
   assertManagedCodexProfileConfig,
-  encodeCodexProfileConfig,
+  hasDisallowedRuntimeOverride,
+  isCodexProtectedEnv,
   type CodexAuthProfile,
 } from './codex-auth-profile';
 
@@ -19,6 +22,19 @@ export function isManagedAccountProfileAgentType(
   agentType: string
 ): agentType is ManagedAccountProfileAgentType {
   return (MANAGED_ACCOUNT_PROFILE_AGENT_TYPES as readonly string[]).includes(agentType);
+}
+
+export const ISOLATED_PROFILE_AGENT_TYPES = [
+  'codex',
+  ...MANAGED_ACCOUNT_PROFILE_AGENT_TYPES,
+] as const;
+
+export type IsolatedProfileAgentType = (typeof ISOLATED_PROFILE_AGENT_TYPES)[number];
+
+export function isIsolatedProfileAgentType(
+  agentType: string
+): agentType is IsolatedProfileAgentType {
+  return (ISOLATED_PROFILE_AGENT_TYPES as readonly string[]).includes(agentType);
 }
 
 export const MULTI_ACCOUNT_RESTRICTED_AGENT_TYPES = [
@@ -45,21 +61,61 @@ export const AgentAccountProfileSchema = z
 
 export type AgentAccountProfile = z.infer<typeof AgentAccountProfileSchema>;
 
-// NUL is never a valid executable path on supported hosts. Older daemons retain
-// this override and fail before native login or model startup can fall back to global auth.
 export const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD = '\0lody-account-profile-v1';
 
-export const AGENT_ACCOUNT_PROFILE_GUARD_OVERRIDE_KEY: Partial<
-  Record<ManagedAccountProfileAgentType, keyof BuiltinRuntimeOverrides>
-> = {
-  claude: 'claudeCodeExecutable',
-  grok: 'grokPath',
+type LegacyLaunchGuard =
+  | {
+      readonly kind: 'runtimeOverride';
+      readonly key: keyof BuiltinRuntimeOverrides;
+      readonly sentinel: string;
+    }
+  | {
+      readonly kind: 'env';
+      readonly key: string;
+      readonly sentinel: string;
+    };
+
+type IsolatedAgentPolicy = {
+  readonly legacyGuard: LegacyLaunchGuard;
+  readonly isProtectedEnv: (key: string, upper: string) => boolean;
 };
 
-export const AGENT_ACCOUNT_PROFILE_GUARD_ENV_KEY: Partial<
-  Record<ManagedAccountProfileAgentType, string>
-> = {
-  minimax: 'MINIMAX_CODE_PATH',
+const ISOLATED_AGENT_POLICIES: Record<IsolatedProfileAgentType, IsolatedAgentPolicy> = {
+  codex: {
+    legacyGuard: {
+      kind: 'runtimeOverride',
+      key: 'codexPath',
+      sentinel: CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
+    },
+    isProtectedEnv: (key) => isCodexProtectedEnv(key),
+  },
+  claude: {
+    legacyGuard: {
+      kind: 'runtimeOverride',
+      key: 'claudeCodeExecutable',
+      sentinel: AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+    },
+    isProtectedEnv: (key, upper) =>
+      /^(CLAUDE_|ANTHROPIC_)/i.test(key) ||
+      upper === 'AWS_BEARER_TOKEN_BEDROCK' ||
+      upper === 'CLOUD_ML_REGION',
+  },
+  grok: {
+    legacyGuard: {
+      kind: 'runtimeOverride',
+      key: 'grokPath',
+      sentinel: AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+    },
+    isProtectedEnv: (key) => /^(GROK_|XAI_)/i.test(key),
+  },
+  minimax: {
+    legacyGuard: {
+      kind: 'env',
+      key: 'MINIMAX_CODE_PATH',
+      sentinel: AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+    },
+    isProtectedEnv: (key) => /^(MINIMAX_|MCODE_)/i.test(key),
+  },
 };
 
 export function hasManagedAccountProfile(config: {
@@ -67,6 +123,18 @@ export function hasManagedAccountProfile(config: {
   accountProfile?: AgentAccountProfile;
 }): boolean {
   return Boolean(config.codexAuth || config.accountProfile);
+}
+
+function resolvePolicyAgentType(config: {
+  agentType?: string;
+  codexAuth?: CodexAuthProfile;
+  accountProfile?: AgentAccountProfile;
+}): IsolatedProfileAgentType | undefined {
+  if (config.codexAuth) return 'codex';
+  if (config.accountProfile && config.agentType && isManagedAccountProfileAgentType(config.agentType)) {
+    return config.agentType;
+  }
+  return undefined;
 }
 
 export function encodeAgentAccountProfileConfig<
@@ -78,84 +146,55 @@ export function encodeAgentAccountProfileConfig<
     env?: Record<string, string>;
   },
 >(config: T): T {
-  if (config.codexAuth) {
-    return encodeCodexProfileConfig(config);
-  }
-  if (!config.accountProfile || !config.agentType || !isManagedAccountProfileAgentType(config.agentType)) {
-    return config;
-  }
-  const guardKey = AGENT_ACCOUNT_PROFILE_GUARD_OVERRIDE_KEY[config.agentType];
-  if (guardKey) {
+  const policyAgent = resolvePolicyAgentType(config);
+  if (!policyAgent) return config;
+  const guard = ISOLATED_AGENT_POLICIES[policyAgent].legacyGuard;
+  if (guard.kind === 'runtimeOverride') {
     return {
       ...config,
       runtimeOverrides: {
         ...config.runtimeOverrides,
-        [guardKey]: AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+        [guard.key]: guard.sentinel,
       },
     };
   }
-  const guardEnvKey = AGENT_ACCOUNT_PROFILE_GUARD_ENV_KEY[config.agentType];
-  if (guardEnvKey) {
-    return {
-      ...config,
-      env: {
-        ...config.env,
-        [guardEnvKey]: AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
-      },
-    };
-  }
-  return config;
+  return {
+    ...config,
+    env: {
+      ...config.env,
+      [guard.key]: guard.sentinel,
+    },
+  };
 }
 
-export function stripAgentAccountProfileLegacyGuard(
-  agentType: string,
-  runtimeOverrides?: BuiltinRuntimeOverrides
-): BuiltinRuntimeOverrides | undefined {
-  if (!runtimeOverrides) return undefined;
-  if (!isManagedAccountProfileAgentType(agentType)) return runtimeOverrides;
-  const guardKey = AGENT_ACCOUNT_PROFILE_GUARD_OVERRIDE_KEY[agentType];
-  if (!guardKey || runtimeOverrides[guardKey] !== AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD) {
-    return runtimeOverrides;
+export function stripManagedProfileLegacyGuards<
+  T extends {
+    agentType: string;
+    codexAuth?: CodexAuthProfile;
+    accountProfile?: AgentAccountProfile;
+    runtimeOverrides?: BuiltinRuntimeOverrides;
+    env: Record<string, string>;
+  },
+>(config: T): T {
+  const policyAgent = resolvePolicyAgentType(config);
+  if (!policyAgent) return config;
+  const guard = ISOLATED_AGENT_POLICIES[policyAgent].legacyGuard;
+  if (guard.kind === 'runtimeOverride') {
+    if (config.runtimeOverrides?.[guard.key] !== guard.sentinel) return config;
+    const nextOverrides: BuiltinRuntimeOverrides = { ...config.runtimeOverrides };
+    delete nextOverrides[guard.key];
+    if (hasDisallowedRuntimeOverride(nextOverrides)) {
+      return { ...config, runtimeOverrides: nextOverrides };
+    }
+    const nextConfig = { ...config };
+    delete nextConfig.runtimeOverrides;
+    return nextConfig;
   }
-  const next: BuiltinRuntimeOverrides = { ...runtimeOverrides };
-  delete next[guardKey];
-  return Object.keys(next).length > 0 ? next : undefined;
+  if (config.env[guard.key] !== guard.sentinel) return config;
+  const nextEnv = { ...config.env };
+  delete nextEnv[guard.key];
+  return { ...config, env: nextEnv };
 }
-
-export function stripAgentAccountProfileLegacyEnvGuard(
-  agentType: string,
-  env: Record<string, string>
-): Record<string, string> {
-  if (!isManagedAccountProfileAgentType(agentType)) return env;
-  const guardEnvKey = AGENT_ACCOUNT_PROFILE_GUARD_ENV_KEY[agentType];
-  if (!guardEnvKey || env[guardEnvKey] !== AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD) {
-    return env;
-  }
-  const next = { ...env };
-  delete next[guardEnvKey];
-  return next;
-}
-
-const COMMON_PROTECTED_ENV = new Set([
-  'HOME',
-  'USERPROFILE',
-  'APPDATA',
-  'LOCALAPPDATA',
-  'XDG_CONFIG_HOME',
-  'XDG_DATA_HOME',
-  'DBUS_SESSION_BUS_ADDRESS',
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'NO_PROXY',
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
-  'NODE_EXTRA_CA_CERTS',
-  'NODE_TLS_REJECT_UNAUTHORIZED',
-  'NODE_OPTIONS',
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
-]);
 
 function isProtectedEnvForAgent(
   agentType: ManagedAccountProfileAgentType,
@@ -163,25 +202,7 @@ function isProtectedEnvForAgent(
 ): boolean {
   const upper = key.toUpperCase();
   if (COMMON_PROTECTED_ENV.has(upper) || /^DYLD_/i.test(key)) return true;
-  switch (agentType) {
-    case 'claude':
-      return (
-        /^(CLAUDE_|ANTHROPIC_)/i.test(key) ||
-        upper === 'AWS_BEARER_TOKEN_BEDROCK' ||
-        upper === 'CLOUD_ML_REGION'
-      );
-    case 'grok':
-      return /^(GROK_|XAI_)/i.test(key);
-    case 'minimax':
-      return /^(MINIMAX_|MCODE_)/i.test(key);
-  }
-}
-
-function hasDisallowedRuntimeOverride(
-  runtimeOverrides: BuiltinRuntimeOverrides | undefined
-): boolean {
-  if (!runtimeOverrides) return false;
-  return Object.values(runtimeOverrides).some((value) => value !== undefined);
+  return ISOLATED_AGENT_POLICIES[agentType].isProtectedEnv(key, upper);
 }
 
 export function assertManagedAgentAccountProfileConfig(config: {

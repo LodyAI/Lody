@@ -28,8 +28,7 @@ import type { LoroRepo } from 'loro-repo';
 import type { SessionExecutionService } from '@/session/session-execution-service';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
-import { getAgentProfileStore } from '@/agent/agent-profile-store';
+import { reconcileWorkspaceProfiles, resolveProfileForProvider } from '@/agent/managed-profile';
 
 type ProviderSetupExecution = Pick<
   SessionExecutionService,
@@ -170,14 +169,9 @@ export class ProviderSetupManager {
       this.drainRequested = false;
       await this.reconcileCancellations();
       try {
-        await this.reconcileCodexProfiles();
+        await this.reconcileProfiles();
       } catch {
-        this.logger.warn('[provider-setup] Codex profile scan failed; continuing setup queue');
-      }
-      try {
-        await this.reconcileAgentProfiles();
-      } catch {
-        this.logger.warn('[provider-setup] Agent profile scan failed; continuing setup queue');
+        this.logger.warn('[provider-setup] Profile reconciliation failed; continuing setup queue');
       }
       const setups = (await this.readSetups())
         .filter((setup) => RESUMABLE_STATUSES.has(setup.status))
@@ -334,63 +328,26 @@ export class ProviderSetupManager {
     this.sync.markMachineFlockDocDirty(this.machineId, { reason: 'provider-setup-cancel' });
   }
 
-  private async reconcileCodexProfiles(): Promise<void> {
-    const store = getCodexProfileStore();
-    const profiles = await store.list(this.workspaceId);
-    if (!profiles.length) return;
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
-    const rows = readMachineFlockRowsFromFlock(handle.flock, {
-      families: ['agentConfig', 'providerSetup'],
-    });
-    const configs = getMachineFlockAgentConfigs(rows);
-    const setups = getMachineFlockProviderSetups(rows);
-    for (const profile of profiles) {
-      if (profile.machineId !== this.machineId) continue;
-      const config =
-        configs[profile.configId as AgentConfigId] ??
-        setups[profile.configId as AgentConfigId]?.config;
-      try {
-        if (config?.codexAuth?.profileId === profile.profile.profileId)
-          await store.reconcileGenerations(profile);
-        else if (!(await store.remove(profile))) this.scheduleCleanupRetry();
-      } catch {
-        this.scheduleCleanupRetry();
-        this.logger.debug(
-          '[provider-setup] Codex credential cleanup is pending; it will retry on the next scan'
+  private async reconcileProfiles(): Promise<void> {
+    const { needsRetry } = await reconcileWorkspaceProfiles({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      logger: this.logger,
+      loadFlockSnapshot: async () => {
+        const handle = await this.repo.openFlockDoc(
+          getMachineFlockDocId(this.workspaceId, this.machineId)
         );
-      }
-    }
-  }
-
-  private async reconcileAgentProfiles(): Promise<void> {
-    const store = getAgentProfileStore();
-    const profiles = await store.list(this.workspaceId);
-    if (!profiles.length) return;
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
-    const rows = readMachineFlockRowsFromFlock(handle.flock, {
-      families: ['agentConfig', 'providerSetup'],
+        const rows = readMachineFlockRowsFromFlock(handle.flock, {
+          families: ['agentConfig', 'providerSetup'],
+        });
+        return {
+          configs: getMachineFlockAgentConfigs(rows),
+          setups: getMachineFlockProviderSetups(rows),
+        };
+      },
     });
-    const configs = getMachineFlockAgentConfigs(rows);
-    const setups = getMachineFlockProviderSetups(rows);
-    for (const profile of profiles) {
-      if (profile.machineId !== this.machineId) continue;
-      const config =
-        configs[profile.configId as AgentConfigId] ??
-        setups[profile.configId as AgentConfigId]?.config;
-      try {
-        if (config?.accountProfile?.profileId === profile.profile.profileId) continue;
-        if (profile.credentialsRemoved) continue;
-        if (!(await store.remove(profile))) this.scheduleCleanupRetry();
-      } catch {
-        this.scheduleCleanupRetry();
-        this.logger.debug(
-          '[provider-setup] Agent credential cleanup is pending; it will retry on the next scan'
-        );
-      }
+    if (needsRetry) {
+      this.scheduleCleanupRetry();
     }
   }
 
@@ -526,10 +483,11 @@ export class ProviderSetupManager {
       await this.deleteSetup(setupId);
       return;
     }
-    if (setup.config.codexAuth)
-      await getCodexProfileStore().resolve(this.workspaceId, setup.config);
-    if (setup.config.accountProfile)
-      await getAgentProfileStore().resolve(this.workspaceId, setup.config);
+    await resolveProfileForProvider(
+      { workspaceId: this.workspaceId, machineId: this.machineId },
+      setup.config,
+      { checkBoundWithoutProfile: false }
+    );
 
     const now = getServerNow();
     const flock = handle.flock as unknown as MachineFlockWritableFlock;

@@ -95,64 +95,60 @@ describe('syncAgentProfileSharedAssets', () => {
     expect(await readdir(path.join(profileDir, 'shared-asset-markers'))).toEqual([]);
   });
 
-  it('excludes Claude credentials and settings while sharing allowlisted directories without clobbering existing destinations', async () => {
-    const root = await makeTempDir('lody-shared-assets-claude-');
-    const hostHome = path.join(root, 'host-home');
-    const profileDir = path.join(root, 'profile');
-    const profileHome = path.join(profileDir, 'home');
-    await mkdir(profileHome, { recursive: true, mode: 0o700 });
+  it.each([
+    {
+      agentType: 'claude' as const,
+      hostSubdir: '.claude',
+      instructionFile: 'CLAUDE.md',
+      allowedDirs: ['skills', 'agents', 'commands'],
+      excludedFiles: ['.credentials.json', 'settings.json'],
+    },
+    {
+      agentType: 'minimax' as const,
+      hostSubdir: '.minimax',
+      instructionFile: 'AGENTS.md',
+      allowedDirs: ['skills'],
+      excludedFiles: ['auth', 'config.yaml'],
+    },
+  ])(
+    'links allowlisted $agentType assets and excludes credentials and host settings without clobbering profile files',
+    async ({ agentType, hostSubdir, instructionFile, allowedDirs, excludedFiles }) => {
+      const root = await makeTempDir(`lody-shared-assets-${agentType}-`);
+      const hostHome = path.join(root, 'host-home');
+      const profileDir = path.join(root, 'profile');
+      const profileHome = path.join(profileDir, 'home');
+      await mkdir(profileHome, { recursive: true, mode: 0o700 });
 
-    await mkdir(path.join(hostHome, '.claude', 'skills'), { recursive: true });
-    await mkdir(path.join(hostHome, '.claude', 'agents'), { recursive: true });
-    await mkdir(path.join(hostHome, '.claude', 'commands'), { recursive: true });
-    await writeFile(path.join(hostHome, '.claude', 'CLAUDE.md'), 'host claude');
-    await writeFile(path.join(hostHome, '.claude', '.credentials.json'), 'secret');
-    await writeFile(path.join(hostHome, '.claude', 'settings.json'), '{"theme":"dark"}');
+      for (const dir of allowedDirs) {
+        await mkdir(path.join(hostHome, hostSubdir, dir), { recursive: true });
+      }
+      await writeFile(path.join(hostHome, hostSubdir, instructionFile), 'host instructions');
+      for (const secretFile of excludedFiles) {
+        await writeFile(path.join(hostHome, hostSubdir, secretFile), 'secret-or-settings');
+      }
 
-    // Existing profile CLAUDE.md must win over host file.
-    await writeFile(path.join(profileHome, 'CLAUDE.md'), 'profile-specific');
+      // Existing profile instruction file must win over host file.
+      await writeFile(path.join(profileHome, instructionFile), 'profile-specific');
 
-    await syncAgentProfileSharedAssets({
-      agentType: 'claude',
-      profileHome,
-      profileDir,
-      enabled: true,
-      hostHomeDir: hostHome,
-    });
+      await syncAgentProfileSharedAssets({
+        agentType,
+        profileHome,
+        profileDir,
+        enabled: true,
+        hostHomeDir: hostHome,
+      });
 
-    expect(await readFile(path.join(profileHome, 'CLAUDE.md'), 'utf8')).toBe('profile-specific');
-    expect((await lstat(path.join(profileHome, 'skills'))).isSymbolicLink()).toBe(true);
-    expect((await lstat(path.join(profileHome, 'agents'))).isSymbolicLink()).toBe(true);
-    expect((await lstat(path.join(profileHome, 'commands'))).isSymbolicLink()).toBe(true);
-    await expect(lstat(path.join(profileHome, '.credentials.json'))).rejects.toThrow();
-    await expect(lstat(path.join(profileHome, 'settings.json'))).rejects.toThrow();
-  });
-
-  it('links allowlisted MiniMax assets and excludes auth and config.yaml', async () => {
-    const root = await makeTempDir('lody-shared-assets-minimax-');
-    const hostHome = path.join(root, 'host-home');
-    const profileDir = path.join(root, 'profile');
-    const profileHome = path.join(profileDir, 'home');
-    await mkdir(profileHome, { recursive: true, mode: 0o700 });
-
-    await mkdir(path.join(hostHome, '.minimax', 'skills', 'custom-skill'), { recursive: true });
-    await writeFile(path.join(hostHome, '.minimax', 'AGENTS.md'), '# Host MiniMax Rules\n');
-    await writeFile(path.join(hostHome, '.minimax', 'auth'), '{"token":"secret"}');
-    await writeFile(path.join(hostHome, '.minimax', 'config.yaml'), 'model: MiniMax-M1\n');
-
-    await syncAgentProfileSharedAssets({
-      agentType: 'minimax',
-      profileHome,
-      profileDir,
-      enabled: true,
-      hostHomeDir: hostHome,
-    });
-
-    expect((await lstat(path.join(profileHome, 'AGENTS.md'))).isSymbolicLink()).toBe(true);
-    expect((await lstat(path.join(profileHome, 'skills'))).isSymbolicLink()).toBe(true);
-    await expect(lstat(path.join(profileHome, 'auth'))).rejects.toThrow();
-    await expect(lstat(path.join(profileHome, 'config.yaml'))).rejects.toThrow();
-  });
+      expect(await readFile(path.join(profileHome, instructionFile), 'utf8')).toBe(
+        'profile-specific'
+      );
+      for (const dir of allowedDirs) {
+        expect((await lstat(path.join(profileHome, dir))).isSymbolicLink()).toBe(true);
+      }
+      for (const secretFile of excludedFiles) {
+        await expect(lstat(path.join(profileHome, secretFile))).rejects.toThrow();
+      }
+    }
+  );
 
   it('uses Windows copy fallback on EPERM, updates clean copies, and preserves locally edited copies', async () => {
     const root = await makeTempDir('lody-shared-assets-copy-');

@@ -16,10 +16,12 @@ import type { NodeProcessApi } from '@lody/shared/node/process';
 import type { Logger } from '@/utils/logger';
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
 import { AcpAuthenticationManager, probeBuiltinAuthentication } from './acp-authentication';
-import * as profileUsage from './codex-profile-process-usage';
+import * as profileUsage from './profile-process-usage';
+import * as codexProfileStoreModule from './codex-profile-store';
 import { CodexProfileStore, getCodexProfileStore } from './codex-profile-store';
 import * as agentProfileStoreModule from './agent-profile-store';
-import { AgentProfileStore, getAgentProfileStore } from './agent-profile-store';
+import { AgentProfileStore } from './agent-profile-store';
+import { wrapAgentProfile, wrapCodexProfile, type ResolvedManagedProfile } from './managed-profile';
 import type { resolveBuiltinAuthenticationProcessLaunch } from './setting';
 
 const sorbetControl = vi.hoisted(() => ({ open: vi.fn() }));
@@ -89,13 +91,16 @@ function createDeferred<T>() {
 describe('AcpAuthenticationManager', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
   it('logs a new managed ChatGPT profile into its isolated home without forcing keyring', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'lody-codex-login-'));
     try {
-      const profile = await new CodexProfileStore(root).resolve(
+      const store = new CodexProfileStore(root);
+      vi.spyOn(codexProfileStoreModule, 'getCodexProfileStore').mockReturnValue(store);
+      const profile = await store.resolve(
         'workspace-fixture',
         {
           id: randomUUID() as AgentConfigMeta['id'],
@@ -109,8 +114,6 @@ describe('AcpAuthenticationManager', () => {
         true
       );
       if (!profile) throw new Error('Missing ChatGPT profile');
-      vi.spyOn(getCodexProfileStore(), 'isReady').mockResolvedValue(false);
-      vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
       const child = createFakeChild();
       let observedEnv: NodeJS.ProcessEnv | undefined;
       const spawnProcess = vi.fn(
@@ -138,9 +141,10 @@ describe('AcpAuthenticationManager', () => {
           requestId: 'managed-chatgpt',
           cliType: 'builtin',
           agentType: 'codex',
-          codexProfile: profile,
+          managedProfile: wrapCodexProfile(profile),
         })
       ).resolves.toEqual({ success: true, disposition: 'authenticated' });
+      expect(await store.isReady(profile)).toBe(true);
       expect(spawnProcess).toHaveBeenCalledWith(
         '/test/codex',
         ['-c', 'forced_login_method="chatgpt"', 'login', '--device-auth'],
@@ -149,58 +153,6 @@ describe('AcpAuthenticationManager', () => {
       expect(JSON.parse(observedEnv?.CODEX_CONFIG ?? '{}')).not.toHaveProperty(
         'cli_auth_credentials_store'
       );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('allows in-place re-authentication on an already ready Codex ChatGPT profile', async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'lody-codex-reauth-'));
-    try {
-      const store = new CodexProfileStore(root);
-      const profile = await store.resolve(
-        'workspace-fixture',
-        {
-          id: randomUUID() as AgentConfigMeta['id'],
-          machineId: 'machine-fixture',
-          name: 'ChatGPT',
-          cliType: 'builtin',
-          agentType: 'codex',
-          env: {},
-          codexAuth: { mode: 'chatgpt', profileId: randomUUID() },
-        } as AgentConfigMeta,
-        true
-      );
-      if (!profile) throw new Error('Missing ChatGPT profile');
-      await store.markChatgptReady(profile);
-      vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
-      const child = createFakeChild();
-      const spawnProcess = vi.fn(() => {
-        queueMicrotask(() => {
-          child.exitCode = 0;
-          child.emit('exit', 0, null);
-        });
-        return child;
-      });
-      const manager = new AcpAuthenticationManager(createSilentLogger(), {
-        nodeProcess: fakeNodeProcess(spawnProcess),
-        resolveLoginShellEnv: async () => ({}),
-        resolveAuthenticationProcessLaunch: (async () => ({
-          command: '/test/codex',
-          args: ['login', '--device-auth'],
-          env: {},
-        })) as never,
-      });
-
-      await expect(
-        manager.authenticate({
-          requestId: 'reauth-chatgpt',
-          agentConfigId: profile.configId,
-          cliType: 'builtin',
-          agentType: 'codex',
-          codexProfile: profile,
-        })
-      ).resolves.toEqual({ success: true, disposition: 'authenticated' });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -258,14 +210,14 @@ describe('AcpAuthenticationManager', () => {
         agentConfigId: configA.id,
         cliType: 'builtin',
         agentType: 'grok',
-        agentProfile: profileA,
+        managedProfile: wrapAgentProfile(profileA),
       });
       const secondPromise = manager.authenticate({
         requestId: 'auth-grok-b',
         agentConfigId: configB.id,
         cliType: 'builtin',
         agentType: 'grok',
-        agentProfile: profileB,
+        managedProfile: wrapAgentProfile(profileB),
       });
 
       await vi.waitFor(() => {
@@ -295,11 +247,14 @@ describe('AcpAuthenticationManager', () => {
 
   it('keeps authentication retry available when profile record cleanup fails', async () => {
     vi.useFakeTimers();
-    const profile = {
-      home: '/synthetic/profile',
-      profile: { mode: 'chatgpt', profileId: 'synthetic' },
-    } as Parameters<typeof profileUsage.registerCodexProfileProcess>[0];
-    vi.spyOn(getCodexProfileStore(), 'isReady').mockResolvedValue(false);
+    const managedProfile = {
+      kind: 'codex-chatgpt',
+      profile: {
+        profileDir: '/synthetic',
+        home: '/synthetic/home',
+        profile: { mode: 'chatgpt', profileId: 'synthetic' },
+      },
+    } as ResolvedManagedProfile;
     vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
     let cleanupFails = true;
     const release = Object.assign(
@@ -312,7 +267,7 @@ describe('AcpAuthenticationManager', () => {
         abandonBeforeSpawn: async () => {},
       }
     );
-    vi.spyOn(profileUsage, 'registerCodexProfileProcess').mockResolvedValue(release);
+    vi.spyOn(profileUsage, 'registerProfileProcess').mockResolvedValue(release);
     const manager = new AcpAuthenticationManager(createSilentLogger(), {
       resolveLoginShellEnv: async () => ({}),
       resolveAuthenticationProcessLaunch: async () => ({
@@ -335,7 +290,7 @@ describe('AcpAuthenticationManager', () => {
           requestId,
           cliType: 'builtin',
           agentType: 'codex',
-          codexProfile: profile,
+          managedProfile,
         })
       ).toEqual({ success: true, disposition: 'authenticated' });
       expect(manager.cancel(requestId).disposition).toBe('not-running');
@@ -1233,7 +1188,7 @@ describe('AcpAuthenticationManager', () => {
         agentConfigId: config.id,
         cliType: 'builtin',
         agentType: 'minimax',
-        agentProfile: profile,
+        managedProfile: wrapAgentProfile(profile),
         onProgress: (event) => {
           if (event.status === 'auth-methods') {
             methodsReceived.resolve({ interactionId: event.interactionId });

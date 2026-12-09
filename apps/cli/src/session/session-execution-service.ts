@@ -138,9 +138,9 @@ import {
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
-  isManagedAccountProfileAgentType,
   isReplayEntryExcluded,
   isSessionCollaborationStopped,
   type IssuePRMention,
@@ -205,8 +205,13 @@ import { Cause, Clock, Data, Effect, Exit, Fiber, Random, Scope } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
-import { getCodexProfileStore, type ResolvedCodexProfile } from '../agent/codex-profile-store';
-import { getAgentProfileStore, type ResolvedAgentProfile } from '../agent/agent-profile-store';
+import {
+  isProfileReady,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '../agent/managed-profile';
+import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
   getACPErrorUserMessage,
   isAcpForkError,
@@ -1614,31 +1619,20 @@ export class SessionExecutionService {
     response.success = await this.providerQuotaRefresh.run(configId, fingerprint, async () => {
       const revision = this.providerQuotaUpdates.get(configId) ?? 0;
       const signal = AbortSignal.timeout(PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS);
-      let codexProfile: ResolvedCodexProfile | undefined;
-      if (config.codexAuth) {
-        // API-key profiles do not have a subscription quota.
-        codexProfile = await getCodexProfileStore().resolve(this.deps.workspaceId, config, true);
-        if (
-          !codexProfile ||
-          codexProfile.profile.mode !== 'chatgpt' ||
-          !(await getCodexProfileStore().isReady(codexProfile))
-        )
-          return false;
-      }
-      let agentProfile: ResolvedAgentProfile | undefined;
-      if (config.accountProfile) {
-        agentProfile = await getAgentProfileStore().resolve(this.deps.workspaceId, config, true);
-        if (!agentProfile || !(await getAgentProfileStore().isReady(agentProfile))) return false;
-      } else if (
-        config.cliType === 'builtin' &&
-        isManagedAccountProfileAgentType(config.agentType) &&
-        (await getAgentProfileStore().isAccountBound({
-          workspaceId: this.deps.workspaceId,
-          machineId: this.deps.machineId,
-          configId: config.id,
-        }))
-      ) {
+      let managedProfile: ResolvedManagedProfile | undefined;
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+          config,
+          { allowPending: true }
+        );
+      } catch {
         return false;
+      }
+      if (managedProfile) {
+        if (managedProfile.kind === 'codex-api-key' || !(await isProfileReady(managedProfile))) {
+          return false;
+        }
       }
       if (config.cliType === 'builtin' && !config.runtimeOverrides) {
         const status = await this.getMachineAcpBinaryStatus({
@@ -1656,8 +1650,7 @@ export class SessionExecutionService {
         runtimeOverrides: config.runtimeOverrides,
         agentConfigId: config.id,
         magpieGatewayUrl: config.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
-        agentProfile: agentProfile ? { profile: agentProfile } : undefined,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
         env: { ...process.env, ...config.env },
         workdir: process.cwd(),
         signal,
@@ -10257,37 +10250,17 @@ export class SessionExecutionService {
       };
     }
     const resolvedBase = { ...base, agentType: config.agentType };
-    if (config.codexAuth || config.accountProfile || config.profileSharedAssets) {
+    if (hasManagedAccountProfile(config) || config.profileSharedAssets) {
       assertManagedAgentAccountProfileConfig(config);
     }
-    const profileStore = getCodexProfileStore();
-    const codexProfile = await profileStore
-      .resolve(this.deps.workspaceId, config, true)
-      .catch((error: unknown) => {
-        if (options.signal?.aborted) return undefined;
-        throw error;
-      });
-    if (options.signal?.aborted) return cancelled();
-
-    const agentProfileStore = getAgentProfileStore();
-    if (
-      config.cliType === 'builtin' &&
-      isManagedAccountProfileAgentType(config.agentType) &&
-      !config.accountProfile &&
-      (await agentProfileStore.isAccountBound({
-        workspaceId: this.deps.workspaceId,
-        machineId: this.deps.machineId,
-        configId: config.id,
-      }))
-    ) {
-      throw new Error('This provider account reference is missing; restore its configuration');
-    }
-    const agentProfile = await agentProfileStore
-      .resolve(this.deps.workspaceId, config, true)
-      .catch((error: unknown) => {
-        if (options.signal?.aborted) return undefined;
-        throw error;
-      });
+    const managedProfile = await resolveProfileForProvider(
+      { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+      config,
+      { allowPending: true }
+    ).catch((error: unknown) => {
+      if (options.signal?.aborted) return undefined;
+      throw error;
+    });
     if (options.signal?.aborted) return cancelled();
 
     const onProgress = (event: AcpAuthenticationProgressEvent): void => {
@@ -10315,6 +10288,7 @@ export class SessionExecutionService {
     options.signal?.addEventListener('abort', cancelAuthentication, { once: true });
     try {
       if (options.signal?.aborted) return cancelled();
+      const apiKeyProfile = managedProfile?.kind === 'codex-api-key' ? managedProfile : undefined;
       const authentication = this.acpAuthenticationManager.authenticate({
         agentConfigId: config.id,
         requestId: message.requestId,
@@ -10326,61 +10300,60 @@ export class SessionExecutionService {
         env: config.env,
         ...(message.methodId ? { methodId: message.methodId } : {}),
         onProgress,
-        codexProfile,
-        agentProfile,
-        authenticateManagedProfile:
-          codexProfile?.profile.mode === 'api-key'
-            ? async ({ signal, requestInput }) => {
-                const frozenBinding = JSON.stringify(config.codexAuth);
-                const input = await requestInput(
-                  {
-                    title: 'Codex API Key',
-                    description: `Confirm the destination: ${codexProfile.profile.mode === 'api-key' ? codexProfile.profile.baseUrl : ''}. The key is stored only on this machine.`,
-                    fields: [{ id: 'apiKey', type: 'secret', label: 'API Key', required: true }],
-                  },
-                  `Enter an API Key for ${codexProfile.profile.mode === 'api-key' ? codexProfile.profile.baseUrl : ''}`
+        managedProfile,
+        authenticateManagedProfile: apiKeyProfile
+          ? async ({ signal, requestInput }) => {
+              const frozenBinding = JSON.stringify(config.codexAuth);
+              const baseUrl = apiKeyProfile.profile.profile.baseUrl;
+              const input = await requestInput(
+                {
+                  title: 'Codex API Key',
+                  description: `Confirm the destination: ${baseUrl}. The key is stored only on this machine.`,
+                  fields: [{ id: 'apiKey', type: 'secret', label: 'API Key', required: true }],
+                },
+                `Enter an API Key for ${baseUrl}`
+              );
+              const assertCurrent = async () => {
+                signal.throwIfAborted();
+                const current = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
+                  config.id,
+                  this.deps.machineId
                 );
-                const assertCurrent = async () => {
-                  signal.throwIfAborted();
-                  const current = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
-                    config.id,
-                    this.deps.machineId
+                if (!current || JSON.stringify(current.codexAuth) !== frozenBinding)
+                  throw new Error('Provider changed during authentication; try again');
+                assertManagedCodexProfileConfig(current);
+              };
+              await assertCurrent();
+              await getCodexProfileStore().withApiKeyCandidate(
+                apiKeyProfile.profile,
+                String(input.apiKey ?? ''),
+                async (candidateKey) => {
+                  await this.deps.fetchAcpCapabilities(
+                    config.cliType,
+                    config.agentType,
+                    config.env,
+                    config.customAcp,
+                    config.runtimeOverrides,
+                    {
+                      signal,
+                      magpieGatewayUrl: config.magpieGatewayUrl,
+                      managedProfile: toProfileExecution(apiKeyProfile, candidateKey),
+                      verifyCodexCredential: true,
+                    }
                   );
-                  if (!current || JSON.stringify(current.codexAuth) !== frozenBinding)
-                    throw new Error('Provider changed during authentication; try again');
-                  assertManagedCodexProfileConfig(current);
-                };
-                await assertCurrent();
-                await profileStore.withApiKeyCandidate(
-                  codexProfile,
-                  String(input.apiKey ?? ''),
-                  async (candidateKey) => {
-                    await this.deps.fetchAcpCapabilities(
-                      config.cliType,
-                      config.agentType,
-                      config.env,
-                      config.customAcp,
-                      config.runtimeOverrides,
-                      {
-                        signal,
-                        magpieGatewayUrl: config.magpieGatewayUrl,
-                        codexProfile: { profile: codexProfile, candidateKey },
-                        verifyCodexCredential: true,
-                      }
-                    );
-                    await assertCurrent();
-                  },
-                  signal
-                );
-              }
-            : undefined,
+                  await assertCurrent();
+                },
+                signal
+              );
+            }
+          : undefined,
       });
       // authenticate reserves its slot synchronously; catch aborts during registration.
       if (options.signal?.aborted) cancelAuthentication();
       const result = await authentication;
       if (options.signal?.aborted) return cancelled();
       if (result.success && result.disposition === 'authenticated') {
-        if (config.codexAuth || config.accountProfile) {
+        if (hasManagedAccountProfile(config)) {
           await this.deps.workspaceDocument
             .clearRateLimits(this.deps.machineId, config.id)
             .catch(() => {});
@@ -10710,44 +10683,38 @@ export class SessionExecutionService {
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
     try {
       options.signal?.throwIfAborted();
-      let codexProfile: ResolvedCodexProfile | undefined;
-      if (message.codexAuth) {
-        const config = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
-          message.configId,
-          this.deps.machineId
-        );
-        if (!config || JSON.stringify(config.codexAuth) !== JSON.stringify(message.codexAuth))
-          throw new Error('Provider changed during verification');
-        codexProfile = await getCodexProfileStore().resolve(this.deps.workspaceId, config, true);
-        if (!codexProfile || !(await getCodexProfileStore().isReady(codexProfile)))
-          throw new AcpAuthenticationRequiredError([]);
-      }
-      let agentProfile: ResolvedAgentProfile | undefined;
-      if (message.accountProfile) {
+      let managedProfile: ResolvedManagedProfile | undefined;
+      if (hasManagedAccountProfile(message)) {
         const config = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
           message.configId,
           this.deps.machineId
         );
         if (
           !config ||
+          JSON.stringify(config.codexAuth) !== JSON.stringify(message.codexAuth) ||
           JSON.stringify(config.accountProfile) !== JSON.stringify(message.accountProfile)
         ) {
           throw new Error('Provider changed during verification');
         }
-        agentProfile = await getAgentProfileStore().resolve(this.deps.workspaceId, config, true);
-        if (!agentProfile || !(await getAgentProfileStore().isReady(agentProfile))) {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+          config,
+          { allowPending: true }
+        );
+        if (!managedProfile || !(await isProfileReady(managedProfile))) {
           throw new AcpAuthenticationRequiredError([]);
         }
-      } else if (
-        message.cliType === 'builtin' &&
-        isManagedAccountProfileAgentType(message.agentType) &&
-        (await getAgentProfileStore().isAccountBound({
-          workspaceId: this.deps.workspaceId,
-          machineId: this.deps.machineId,
-          configId: message.configId,
-        }))
-      ) {
-        throw new Error('This provider account reference is missing; restore its configuration');
+      } else {
+        await resolveProfileForProvider(
+          { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+          {
+            id: message.configId,
+            machineId: this.deps.machineId,
+            cliType: message.cliType,
+            agentType: message.agentType,
+            env: {},
+          }
+        );
       }
       await this.emitBuiltinRuntimeStatusForRefresh(message, options.onAcpBinaryProgress);
       options.signal?.throwIfAborted();
@@ -10777,8 +10744,7 @@ export class SessionExecutionService {
           magpieGatewayUrl: message.magpieGatewayUrl,
           sessionDefaults: message.sessionDefaults,
           signal: options.signal,
-          codexProfile: codexProfile ? { profile: codexProfile } : undefined,
-          agentProfile: agentProfile ? { profile: agentProfile } : undefined,
+          managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
           onManagedRuntimeProgress: (event) => {
             if (options.signal?.aborted) return;
             options.onAcpBinaryProgress?.(

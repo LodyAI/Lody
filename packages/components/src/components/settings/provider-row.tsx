@@ -7,6 +7,7 @@ import { useAtomValue } from 'jotai';
 import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
+  hasManagedAccountProfile,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
@@ -211,7 +212,7 @@ export function ProviderRow({
     (agentType === 'codex' || isManagedAccountProfileAgentType(agentType))
       ? config.codexAuth?.mode === 'api-key'
         ? t('settings.agent.codex.customApi', 'Custom API')
-        : config.codexAuth || config.accountProfile
+        : hasManagedAccountProfile(config)
           ? config.profileSharedAssets
             ? t('settings.agent.provider.isolatedSharedAssets', 'Isolated account · Shared host assets')
             : t('settings.agent.provider.isolatedAccount', 'Isolated account')
@@ -394,7 +395,7 @@ export function ProviderRow({
               {t('agents.deleteConfigConfirm', 'Delete Configuration')}
             </AlertDialog.Title>
             <AlertDialog.Description>
-              {config.codexAuth || config.accountProfile
+              {hasManagedAccountProfile(config)
                 ? t('settings.agent.provider.deleteIsolatedDescription', {
                     name: config.name,
                     defaultValue:

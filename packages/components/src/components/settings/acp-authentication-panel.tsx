@@ -824,9 +824,12 @@ export function AcpAuthenticationPanel({
     active.cancel();
   };
 
-  const handleOpenAuthorization = async (): Promise<void> => {
+  const acceptAuthorizationConsent = async (options: {
+    copyOnly: boolean;
+  }): Promise<void> => {
     const active = activeAuthenticationRef.current;
-    if (!authorization || !active) return;
+    if (!authorization) return;
+    if (!options.copyOnly && !active) return;
     if (!isAllowedAcpAuthorizationUrl(authorization.authorizationUrl)) {
       setError(
         t(
@@ -836,26 +839,47 @@ export function AcpAuthenticationPanel({
       );
       return;
     }
-    if (
-      authorization.requiresAuthorizationConsent &&
-      authorization.interactionId &&
-      interactionIdRef.current === authorization.interactionId
-    ) {
+
+    const interactionId = authorization.interactionId;
+    const needsConsent = Boolean(
+      active &&
+        authorization.requiresAuthorizationConsent &&
+        interactionId &&
+        interactionIdRef.current === interactionId
+    );
+
+    // Trigger popup/clipboard synchronously inside the user-gesture turn before any await.
+    if (options.copyOnly) {
+      try {
+        await copyTextToClipboard(authorization.authorizationUrl);
+        setAuthorizationUrlCopied(true);
+      } catch {
+        setError(t('agents.authentication.copyLinkFailed', 'Could not copy the sign-in link.'));
+        return;
+      }
+    } else if (needsConsent) {
       closePendingAuthorizationWindow();
       pendingAuthorizationWindowRef.current = prepareAuthorizationWindow(
         t('agents.authentication.preparingBrowser', 'Preparing {{provider}} sign-in…', {
           provider,
         })
       );
+    }
+
+    if (needsConsent && active && interactionId) {
       setSubmittingInteraction(true);
       setError(null);
       try {
-        await active.submitInput(authorization.interactionId, { action: 'accept' });
+        await active.submitInput(interactionId, { action: 'accept' });
       } catch (nextError) {
-        closePendingAuthorizationWindow();
+        if (options.copyOnly) {
+          setAuthorizationUrlCopied(false);
+        } else {
+          closePendingAuthorizationWindow();
+        }
         if (
           activeAuthenticationRef.current?.requestId === active.requestId &&
-          interactionIdRef.current === authorization.interactionId
+          interactionIdRef.current === interactionId
         ) {
           setError(nextError instanceof Error ? nextError.message : String(nextError));
           setSubmittingInteraction(false);
@@ -864,15 +888,17 @@ export function AcpAuthenticationPanel({
       }
       if (
         activeAuthenticationRef.current?.requestId !== active.requestId ||
-        interactionIdRef.current !== authorization.interactionId
+        interactionIdRef.current !== interactionId
       ) {
-        closePendingAuthorizationWindow();
+        if (!options.copyOnly) {
+          closePendingAuthorizationWindow();
+        }
         return;
       }
       interactionIdRef.current = null;
       setSubmittingInteraction(false);
       setAuthorization((current) => {
-        if (!current || current.interactionId !== authorization.interactionId) return current;
+        if (!current || current.interactionId !== interactionId) return current;
         return {
           ...current,
           authorizationUrl: current.authorizationUrl,
@@ -880,6 +906,8 @@ export function AcpAuthenticationPanel({
         };
       });
     }
+
+    if (options.copyOnly || !active) return;
     const opened = await openProviderAuthorization(authorization.authorizationUrl, true);
     if (activeAuthenticationRef.current?.requestId === active.requestId) {
       setError((previous) => {
@@ -888,6 +916,10 @@ export function AcpAuthenticationPanel({
       });
     }
   };
+
+  const handleOpenAuthorization = () => acceptAuthorizationConsent({ copyOnly: false });
+
+  const handleCopyAuthorizationUrl = () => acceptAuthorizationConsent({ copyOnly: true });
 
   const handleSubmitInteraction = async (
     interactionId: string,
@@ -934,65 +966,6 @@ export function AcpAuthenticationPanel({
       setUserCodeCopied(true);
     } catch {
       setError(t('agents.authentication.copyCodeFailed', 'Could not copy the code.'));
-    }
-  };
-
-  const handleCopyAuthorizationUrl = async (): Promise<void> => {
-    const active = activeAuthenticationRef.current;
-    if (!authorization?.authorizationUrl) return;
-    if (!isAllowedAcpAuthorizationUrl(authorization.authorizationUrl)) {
-      setError(
-        t(
-          'agents.authentication.unsafeAuthorizationUrl',
-          'The Provider returned an unsafe authorization URL. Only HTTP and HTTPS pages can be opened.'
-        )
-      );
-      return;
-    }
-    try {
-      await copyTextToClipboard(authorization.authorizationUrl);
-      setAuthorizationUrlCopied(true);
-    } catch {
-      setError(t('agents.authentication.copyLinkFailed', 'Could not copy the sign-in link.'));
-      return;
-    }
-    if (
-      active &&
-      authorization.requiresAuthorizationConsent &&
-      authorization.interactionId &&
-      interactionIdRef.current === authorization.interactionId
-    ) {
-      setSubmittingInteraction(true);
-      setError(null);
-      try {
-        await active.submitInput(authorization.interactionId, { action: 'accept' });
-      } catch (nextError) {
-        if (
-          activeAuthenticationRef.current?.requestId === active.requestId &&
-          interactionIdRef.current === authorization.interactionId
-        ) {
-          setAuthorizationUrlCopied(false);
-          setError(nextError instanceof Error ? nextError.message : String(nextError));
-          setSubmittingInteraction(false);
-        }
-        return;
-      }
-      if (
-        activeAuthenticationRef.current?.requestId !== active.requestId ||
-        interactionIdRef.current !== authorization.interactionId
-      ) {
-        return;
-      }
-      interactionIdRef.current = null;
-      setSubmittingInteraction(false);
-      setAuthorization((current) => {
-        if (!current || current.interactionId !== authorization.interactionId) return current;
-        return {
-          ...current,
-          authorizationUrl: current.authorizationUrl,
-          requiresAuthorizationConsent: false,
-        };
-      });
     }
   };
 
@@ -1412,6 +1385,12 @@ export function AcpAuthenticationAuthorizationView({
   const expiryMinutes = authorization.expiresInSeconds
     ? Math.ceil(authorization.expiresInSeconds / 60)
     : null;
+  const isolatedBrowserHint = disableAutoOpenBrowser
+    ? t(
+        'agents.authentication.isolatedBrowserHint',
+        'Automatic browser launch is paused for isolated accounts. Open the page or copy the link into another browser profile or private window.'
+      )
+    : null;
 
   return (
     <div {...stylex.props(!dialog && surface.formBlock, styles.block)}>
@@ -1427,15 +1406,11 @@ export function AcpAuthenticationAuthorizationView({
               {authorization.message ??
                 (isManualReturn
                   ? manualReturnInstructions
-                  : disableAutoOpenBrowser
-                    ? t(
-                        'agents.authentication.isolatedBrowserHint',
-                        'Automatic browser launch is paused for isolated accounts. Open the page or copy the link into another browser profile or private window.'
-                      )
-                    : t(
-                        'agents.authentication.browserOpened',
-                        'Complete authorization in the browser window, then return to Lody.'
-                      ))}
+                  : isolatedBrowserHint ??
+                    t(
+                      'agents.authentication.browserOpened',
+                      'Complete authorization in the browser window, then return to Lody.'
+                    ))}
             </p>
           ) : null}
         </div>
@@ -1482,15 +1457,10 @@ export function AcpAuthenticationAuthorizationView({
         ) : null}
       </div>
 
-      {disableAutoOpenBrowser &&
+      {isolatedBrowserHint &&
       !authorizationCodeSubmitted &&
       (authorization.message || isManualReturn) ? (
-        <p {...stylex.props(styles.hint)}>
-          {t(
-            'agents.authentication.isolatedBrowserHint',
-            'Automatic browser launch is paused for isolated accounts. Open the page or copy the link into another browser profile or private window.'
-          )}
-        </p>
+        <p {...stylex.props(styles.hint)}>{isolatedBrowserHint}</p>
       ) : null}
 
       {authorization.requiresAuthorizationConsent ? (

@@ -4,6 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import {
+  hasManagedAccountProfile,
   machineSupportsProviderSetupProtocol,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
@@ -383,7 +384,7 @@ export function ProviderSetupRow({
         {showAuthentication && setup.status === 'awaiting-auth' ? (
           <AcpAuthenticationPanel
             codexAuthMode={config.codexAuth?.mode}
-            disableAutoOpenBrowser={Boolean(config.codexAuth || config.accountProfile)}
+            disableAutoOpenBrowser={hasManagedAccountProfile(config)}
             machineId={setup.machineId}
             configId={config.id}
             cliType={config.cliType}

@@ -3,13 +3,13 @@ import { readPluginAnnotations } from './plugins/annotations';
 import { isMagpieGatewayUrl, normalizeMagpieGateway } from './magpie-import';
 import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provider';
 import type { RateLimit } from 'acp-extension-core';
-import { CodexAuthProfileSchema, assertManagedCodexProfileConfig } from './codex-auth-profile';
+import { CodexAuthProfileSchema } from './codex-auth-profile';
 import {
   AgentAccountProfileSchema,
   assertManagedAgentAccountProfileConfig,
   encodeAgentAccountProfileConfig,
-  stripAgentAccountProfileLegacyEnvGuard,
-  stripAgentAccountProfileLegacyGuard,
+  hasManagedAccountProfile,
+  stripManagedProfileLegacyGuards,
 } from './agent-account-profile';
 import {
   getAcpCapabilityCacheKey,
@@ -1378,7 +1378,7 @@ export function buildSessionLaunchConfig(
   if (input.accountProfile) {
     config.accountProfile = AgentAccountProfileSchema.parse(input.accountProfile);
   }
-  if (input.profileSharedAssets === true && (config.codexAuth || config.accountProfile)) {
+  if (input.profileSharedAssets === true && hasManagedAccountProfile(config)) {
     config.profileSharedAssets = true;
   }
   if (input.customAcp) {
@@ -1817,7 +1817,7 @@ const normalizeSessionLaunchConfig = (value: unknown): SessionLaunchConfig | und
   }
   if (!isMissing(value.profileSharedAssets)) {
     if (typeof value.profileSharedAssets !== 'boolean') return undefined;
-    if (value.profileSharedAssets === true && (config.codexAuth || config.accountProfile)) {
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
       config.profileSharedAssets = true;
     }
   }
@@ -2131,7 +2131,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     return undefined;
   }
 
-  const config = {
+  let config = {
     id: value.id as AgentConfigId,
     machineId: value.machineId as MachineId,
     name: value.name,
@@ -2186,16 +2186,6 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     const profile = CodexAuthProfileSchema.safeParse(value.codexAuth);
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
-    try {
-      if (
-        config.runtimeOverrides?.codexPath === CODEX_PROFILE_LEGACY_LAUNCH_GUARD &&
-        Object.keys(config.runtimeOverrides).length === 1
-      )
-        delete config.runtimeOverrides;
-      assertManagedCodexProfileConfig(config);
-    } catch {
-      return undefined;
-    }
   }
 
   if (!isMissing(value.accountProfile)) {
@@ -2203,20 +2193,17 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
     if (!profile.success) return undefined;
     config.accountProfile = profile.data;
-    const stripped = stripAgentAccountProfileLegacyGuard(config.agentType, config.runtimeOverrides);
-    if (stripped) config.runtimeOverrides = stripped;
-    else delete config.runtimeOverrides;
-    config.env = stripAgentAccountProfileLegacyEnvGuard(config.agentType, config.env);
   }
 
   if (!isMissing(value.profileSharedAssets)) {
     if (typeof value.profileSharedAssets !== 'boolean') return undefined;
-    if (value.profileSharedAssets === true && (config.codexAuth || config.accountProfile)) {
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
       config.profileSharedAssets = true;
     }
   }
 
-  if (config.codexAuth || config.accountProfile) {
+  if (hasManagedAccountProfile(config)) {
+    config = stripManagedProfileLegacyGuards(config);
     try {
       assertManagedAgentAccountProfileConfig(config);
     } catch {
@@ -2540,8 +2527,6 @@ export function writeSorbetStoreMirrorToFlock(
   if (changed) flock.commit();
   return changed;
 }
-
-import { CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from './codex-auth-profile';
 
 export function getMachineFlockMemories(
   rows: MachineFlockRowMap,

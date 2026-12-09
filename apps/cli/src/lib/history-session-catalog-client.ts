@@ -189,8 +189,7 @@ export type HistoryProviderLaunch = LocalProjectHistoryProvider &
     ResolveACPSettingInput,
     'agentConfigId' | 'customAcp' | 'runtimeOverrides' | 'magpieGatewayUrl' | 'env'
   > & {
-    codexProfile?: ResolvedCodexProfile;
-    agentProfile?: ResolvedAgentProfile;
+    managedProfile?: ResolvedManagedProfile;
   };
 
 export async function resolveHistoryACPProcessLaunch(args: {
@@ -232,35 +231,20 @@ async function createHistoryAcpConnection(args: {
       logger: args.logger,
     },
     async () => {
-      const profile = args.provider.codexProfile;
-      const agentProfile = args.provider.agentProfile;
-      const releaseProfile =
-        profile?.profile.mode === 'chatgpt'
-          ? await registerCodexProfileProcess(profile)
-          : undefined;
-      const releaseAgentProfile = agentProfile
-        ? await registerAgentProfileProcess(agentProfile, { directNative: true })
-        : undefined;
-      let closeBroker: (() => Promise<void>) | undefined;
-      const release = async () => {
-        await closeBroker?.();
-        await releaseProfile?.();
-        await releaseAgentProfile?.();
-      };
+      let preparedLaunch: PreparedProfileLaunch | undefined;
       let agentProcess: ChildProcess;
       try {
         let spawnEnv = env;
         let spawnArgs = launch.args;
-        if (profile) {
-          const prepared = await codexProfileSpawnEnvironment({ profile }, env);
-          spawnEnv = prepared.env;
-          closeBroker = prepared.close;
-        } else if (agentProfile) {
-          const prepared = await agentProfileSpawnEnvironment({ profile: agentProfile }, env);
-          spawnEnv = prepared.env;
-          spawnArgs = [...launch.args, ...prepared.extraArgs];
+        if (args.provider.managedProfile) {
+          preparedLaunch = await prepareProfileSpawn(
+            toProfileExecution(args.provider.managedProfile),
+            env,
+            { mode: 'acp', logger: args.logger }
+          );
+          spawnEnv = preparedLaunch.env;
+          spawnArgs = [...preparedLaunch.prependArgs, ...launch.args];
         }
-        if (releaseProfile) spawnEnv.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
         agentProcess = spawnAcpProcess({
           cliType: args.provider.cliType,
           agentType: args.provider.agentType,
@@ -269,22 +253,16 @@ async function createHistoryAcpConnection(args: {
           command: launch.command,
           args: spawnArgs,
         });
-        releaseAgentProfile?.recordNativePid(agentProcess.pid);
+        preparedLaunch?.recordSpawnedPid(agentProcess.pid);
       } catch (error) {
-        await releaseProfile?.abandonBeforeSpawn();
-        await releaseAgentProfile?.abandonBeforeSpawn();
-        await release();
+        await preparedLaunch?.release();
         throw error;
       }
       agentProcess.once('exit', () => {
-        void release().catch(() => {});
+        void preparedLaunch?.release();
       });
       agentProcess.once('error', () => {
-        if (agentProcess.pid === undefined) {
-          void releaseProfile?.abandonBeforeSpawn().catch(() => {});
-          void releaseAgentProfile?.abandonBeforeSpawn().catch(() => {});
-        }
-        void release().catch(() => {});
+        void preparedLaunch?.release();
       });
 
       let stderrTail = '';
@@ -682,13 +660,9 @@ export async function loadHistorySessionReplay(args: {
     await terminateHistoryAcpProcess(agentProcess, args.logger, args.provider);
   }
 }
-import type { ResolvedCodexProfile } from '@/agent/codex-profile-store';
 import {
-  registerCodexProfileProcess,
-  codexProfileSpawnEnvironment,
-} from '@/agent/codex-profile-runtime';
-import type { ResolvedAgentProfile } from '@/agent/agent-profile-store';
-import {
-  registerAgentProfileProcess,
-  agentProfileSpawnEnvironment,
-} from '@/agent/agent-profile-runtime';
+  prepareProfileSpawn,
+  toProfileExecution,
+  type PreparedProfileLaunch,
+  type ResolvedManagedProfile,
+} from '@/agent/managed-profile';

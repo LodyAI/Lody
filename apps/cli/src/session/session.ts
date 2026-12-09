@@ -30,6 +30,11 @@ import path from 'path';
 import { Logger } from '@/utils/logger';
 import { ndJsonStream } from '@/agent/drivers/protocol-driver';
 import * as fs from 'fs';
+import {
+  prepareProfileSpawn,
+  toProfileExecution,
+  type PreparedProfileLaunch,
+} from '@/agent/managed-profile';
 import type { AcpStartupTimeoutOptions, AgentClient } from '@/agent/agent-client';
 import type { SessionMcpMount } from '@/agent/session-mcp-resolver';
 import { createAcpClient, prepareAcpProcessEnvironmentLegacy } from '@/agent/acp-runner';
@@ -684,42 +689,21 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       );
       captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
-      let releaseProfile:
-        | import('../agent/codex-profile-process-usage').CodexProfileProcessUsage
-        | undefined;
-      let releaseAgentProfile:
-        | import('../agent/agent-profile-process-usage').AgentProfileProcessUsage
-        | undefined;
-      let closeBroker: (() => Promise<void>) | undefined;
-      const releaseResources = async () => {
-        await closeBroker?.();
-        await releaseProfile?.();
-        await releaseAgentProfile?.();
-      };
+      let preparedLaunch: PreparedProfileLaunch | undefined;
       try {
         callbacks.abortSignal?.throwIfAborted();
-        const profile = this.config.codexProfile;
-        const agentProfile = this.config.agentProfile;
-        if (profile?.profile.mode === 'chatgpt')
-          releaseProfile = await registerCodexProfileProcess(profile);
-        if (agentProfile) {
-          releaseAgentProfile = await registerAgentProfileProcess(agentProfile, {
-            directNative: true,
-          });
-        }
+        const managedProfile = this.config.managedProfile;
         let spawnEnv = env;
         let spawnArgs = callbacks.args ?? [];
-        if (profile) {
-          const prepared = await codexProfileSpawnEnvironment({ profile }, env);
-          spawnEnv = prepared.env;
-          closeBroker = prepared.close;
-        } else if (agentProfile) {
-          const prepared = await agentProfileSpawnEnvironment({ profile: agentProfile }, env);
-          spawnEnv = prepared.env;
-          spawnArgs = [...spawnArgs, ...prepared.extraArgs];
+        if (managedProfile) {
+          preparedLaunch = await prepareProfileSpawn(toProfileExecution(managedProfile), env, {
+            mode: 'acp',
+            logger: this.logger,
+          });
+          spawnEnv = preparedLaunch.env;
+          spawnArgs = [...preparedLaunch.prependArgs, ...spawnArgs];
         }
         Object.assign(spawnEnv, memoryEnvironment(this.config.memory));
-        if (releaseProfile) spawnEnv.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
         const startupEnv = await prepareAcpProcessEnvironmentLegacy(
           { command: callbacks.command, args: spawnArgs, env: callbacks.env },
           spawnEnv,
@@ -753,17 +737,15 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         agentProcessHandle = await (callbacks.withManagedProvider
           ? callbacks.withManagedProvider(spawn)
           : spawn());
-        releaseAgentProfile?.recordNativePid(agentProcessHandle.child.pid);
+        preparedLaunch?.recordSpawnedPid(agentProcessHandle.child.pid);
         agentProcessHandle.onExit(() => {
-          void releaseResources().catch(() => {});
+          void preparedLaunch?.release();
         });
         agentProcessHandle.onError(() => {
-          void releaseResources().catch(() => {});
+          void preparedLaunch?.release();
         });
       } catch (error) {
-        await releaseProfile?.abandonBeforeSpawn();
-        await releaseAgentProfile?.abandonBeforeSpawn();
-        await releaseResources();
+        await preparedLaunch?.release();
         captureAcpSpawnFailed({ ...spawnAnalyticsProps, reason: classifyCliSpawnReason(error) });
         throw error;
       }
@@ -1263,11 +1245,3 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     this.emit('output', output);
   }
 }
-import {
-  registerCodexProfileProcess,
-  codexProfileSpawnEnvironment,
-} from '../agent/codex-profile-runtime';
-import {
-  registerAgentProfileProcess,
-  agentProfileSpawnEnvironment,
-} from '../agent/agent-profile-runtime';

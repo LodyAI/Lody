@@ -1,7 +1,6 @@
 import { toShared } from '@/platform/process-options';
 import { getLogger } from '@/utils/logger';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -16,12 +15,28 @@ import {
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
-import {
-  registerAgentProfileProcess,
-  waitForAgentProfileProcesses,
-  type AgentProfileProcessUsage,
-} from './agent-profile-process-usage';
 import { scrubInheritedClaudeAuthEnv } from './claude-env-conflict';
+import {
+  reconcileProfileProcesses,
+  registerProfileProcess,
+  type ProfileProcessUsage,
+} from './profile-process-usage';
+import {
+  KeyedOperationLock,
+  claimOrVerifyBinding,
+  ensurePrivateChildDir,
+  ensurePrivateHome,
+  ensurePrivateRoot,
+  hasBindingMarker,
+  ownerIdentity,
+  pathExists,
+  profileHomePath,
+  readJsonRecord,
+  scanUuidDirectories,
+  writeJsonAtomic,
+  type CanonicalProfileHome,
+  type ProfileOwner,
+} from './profile-storage';
 import { resolveBuiltinAuthenticationProcessLaunch } from './setting';
 
 const AgentTypeSchema = z.enum(MANAGED_ACCOUNT_PROFILE_AGENT_TYPES);
@@ -39,24 +54,6 @@ const ProfileRecordSchema = z
   })
   .strict();
 
-type ProfileRecord = z.infer<typeof ProfileRecordSchema>;
-
-export type AgentProfileOwner = {
-  workspaceId: string;
-  machineId: string;
-  configId: string;
-};
-
-export type ResolvedAgentProfile = AgentProfileOwner & {
-  agentType: ManagedAccountProfileAgentType;
-  profile: AgentAccountProfile;
-  profileDir: string;
-  /** Canonical absolute path to `profileDir/home` with no trailing separator. */
-  home: string;
-  shareHostAssets: boolean;
-  credentialsRemoved?: boolean;
-};
-
 const BindingSchema = z
   .object({
     agentType: AgentTypeSchema,
@@ -64,39 +61,32 @@ const BindingSchema = z
   })
   .strict();
 
-const identity = (owner: AgentProfileOwner): string =>
-  createHash('sha256')
-    .update(JSON.stringify([owner.workspaceId, owner.machineId, owner.configId]))
-    .digest('hex');
+type ProfileRecord = z.infer<typeof ProfileRecordSchema>;
+export type AgentProfileOwner = ProfileOwner;
 
-async function exists(targetPath: string): Promise<boolean> {
-  return await lstat(targetPath).then(
-    () => true,
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return false;
-      throw error;
-    }
-  );
-}
+export type ResolvedAgentProfile = AgentProfileOwner & {
+  agentType: ManagedAccountProfileAgentType;
+  profile: AgentAccountProfile;
+  profileDir: string;
+  home: CanonicalProfileHome;
+  shareHostAssets: boolean;
+  credentialsRemoved?: boolean;
+};
 
 export class AgentProfileStore {
-  private readonly operations = new Map<string, Promise<unknown>>();
+  private readonly lock = new KeyedOperationLock();
   private readonly warnedProfiles = new Set<string>();
 
   constructor(
     private readonly root = path.join(getLodyDataDir(), 'agent-profiles'),
     private readonly logoutClaude: (
       profile: ResolvedAgentProfile,
-      lease: AgentProfileProcessUsage
+      lease: ProfileProcessUsage
     ) => Promise<void> = logoutClaudeProfile
   ) {}
 
   private async ensureRoot(): Promise<string> {
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
-    if ((await lstat(this.root)).isSymbolicLink()) {
-      throw new Error('Agent profile storage cannot be a symbolic link');
-    }
-    return await realpath(this.root);
+    return await ensurePrivateRoot(this.root, 'Agent profile storage cannot be a symbolic link');
   }
 
   private async directory(
@@ -105,71 +95,34 @@ export class AgentProfileStore {
   ): Promise<string> {
     z.uuid().parse(profileId);
     const root = await this.ensureRoot();
-    const agentRoot = path.join(root, agentType);
-    await mkdir(agentRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
-    if ((await lstat(agentRoot)).isSymbolicLink() || (await realpath(agentRoot)) !== agentRoot) {
-      throw new Error('Agent profile storage is not a private directory');
-    }
-    const directory = path.join(agentRoot, profileId);
-    await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
-    if ((await lstat(directory)).isSymbolicLink() || (await realpath(directory)) !== directory) {
-      throw new Error('Agent profile directory is not a private directory');
-    }
-    return directory;
+    const agentRoot = await ensurePrivateChildDir(
+      root,
+      agentType,
+      'Agent profile storage is not a private directory'
+    );
+    return await ensurePrivateChildDir(
+      agentRoot,
+      profileId,
+      'Agent profile directory is not a private directory'
+    );
   }
 
-  private async read(directory: string): Promise<ProfileRecord | undefined> {
-    const file = path.join(directory, 'profile.json');
-    try {
-      if ((await lstat(file)).isSymbolicLink()) throw new Error('Invalid agent profile metadata');
-      return ProfileRecordSchema.parse(JSON.parse(await readFile(file, 'utf8')));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      // Raw JSON parser diagnostics may echo untrusted file contents.
-      // eslint-disable-next-line preserve-caught-error
-      throw new Error('Agent profile metadata could not be read');
-    }
+  private read(directory: string): Promise<ProfileRecord | undefined> {
+    return readJsonRecord(
+      path.join(directory, 'profile.json'),
+      ProfileRecordSchema,
+      'Agent profile metadata could not be read'
+    );
   }
 
-  private async write(directory: string, record: ProfileRecord): Promise<void> {
-    const temporary = path.join(directory, `profile-${randomUUID()}.tmp`);
-    try {
-      await writeFile(temporary, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-      await rename(temporary, path.join(directory, 'profile.json'));
-    } finally {
-      await rm(temporary, { force: true });
-    }
+  private write(directory: string, record: ProfileRecord): Promise<void> {
+    return writeJsonAtomic(directory, 'profile.json', record);
   }
 
   private async writeRemovingTombstone(directory: string): Promise<void> {
     const tombstone = path.join(directory, 'removing.json');
-    if (await exists(tombstone)) return;
-    const temporary = path.join(directory, `removing-${randomUUID()}.tmp`);
-    try {
-      await writeFile(temporary, JSON.stringify({ version: 1, removing: true }), {
-        flag: 'wx',
-        mode: 0o600,
-      });
-      await rename(temporary, tombstone);
-    } finally {
-      await rm(temporary, { force: true });
-    }
-  }
-
-  private exclusive<T>(id: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.operations.get(id) ?? Promise.resolve();
-    const current = previous.catch(() => {}).then(task);
-    this.operations.set(id, current);
-    void current
-      .finally(() => {
-        if (this.operations.get(id) === current) this.operations.delete(id);
-      })
-      .catch(() => {});
-    return current;
+    if (await pathExists(tombstone)) return;
+    await writeJsonAtomic(directory, 'removing.json', { version: 1, removing: true });
   }
 
   private assertBinding(
@@ -179,7 +132,7 @@ export class AgentProfileStore {
     profile: AgentAccountProfile
   ): void {
     if (
-      identity(record) !== identity(owner) ||
+      ownerIdentity(record) !== ownerIdentity(owner) ||
       record.agentType !== agentType ||
       JSON.stringify(record.profile) !== JSON.stringify(profile)
     ) {
@@ -225,24 +178,18 @@ export class AgentProfileStore {
     };
     const root = await this.ensureRoot();
     const directory = await this.directory(agentType, profile.profileId);
-    const bindingPath = path.join(root, `binding-${identity(owner)}.json`);
-    try {
-      await writeFile(bindingPath, JSON.stringify({ agentType, profileId: profile.profileId }), {
-        flag: 'wx',
-        mode: 0o600,
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-    if ((await lstat(bindingPath)).isSymbolicLink()) {
-      throw new Error('Invalid agent provider binding');
-    }
-    const binding = BindingSchema.parse(JSON.parse(await readFile(bindingPath, 'utf8')));
-    if (binding.agentType !== agentType || binding.profileId !== profile.profileId) {
-      throw new Error('This provider is bound to another account; add a new provider');
-    }
-    return await this.exclusive(`${agentType}:${profile.profileId}`, async () => {
-      if (await exists(path.join(directory, 'removing.json'))) {
+    await claimOrVerifyBinding({
+      rootDir: root,
+      owner,
+      expected: { agentType, profileId: profile.profileId },
+      schema: BindingSchema,
+      matches: (stored, expected) =>
+        stored.agentType === expected.agentType && stored.profileId === expected.profileId,
+      invalidMessage: 'Invalid agent provider binding',
+      mismatchMessage: 'This provider is bound to another account; add a new provider',
+    });
+    return await this.lock.exclusive(`${agentType}:${profile.profileId}`, async () => {
+      if (await pathExists(path.join(directory, 'removing.json'))) {
         throw new Error('This agent account was removed; add a new provider');
       }
       let record = await this.read(directory);
@@ -263,19 +210,13 @@ export class AgentProfileStore {
       if (!allowPending && record.state !== 'ready') {
         throw new Error('Authenticate this agent account before starting a session');
       }
-      const home = path.join(directory, 'home');
-      await mkdir(home, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EEXIST') throw error;
-      });
-      if ((await lstat(home)).isSymbolicLink() || (await realpath(home)) !== home) {
-        throw new Error('Invalid agent account home');
-      }
+      const home = await ensurePrivateHome(directory, 'Invalid agent account home');
       return {
         ...owner,
         agentType,
         profile,
         profileDir: directory,
-        home: path.resolve(await realpath(home)),
+        home,
         shareHostAssets: config.profileSharedAssets === true,
       };
     });
@@ -283,7 +224,7 @@ export class AgentProfileStore {
 
   async isReady(resolved: ResolvedAgentProfile): Promise<boolean> {
     const directory = await this.directory(resolved.agentType, resolved.profile.profileId);
-    if (await exists(path.join(directory, 'removing.json'))) return false;
+    if (await pathExists(path.join(directory, 'removing.json'))) return false;
     const record = await this.read(directory);
     if (!record) return false;
     this.assertBinding(record, resolved, resolved.agentType, resolved.profile);
@@ -291,9 +232,9 @@ export class AgentProfileStore {
   }
 
   async markReady(resolved: ResolvedAgentProfile): Promise<void> {
-    await this.exclusive(`${resolved.agentType}:${resolved.profile.profileId}`, async () => {
+    await this.lock.exclusive(`${resolved.agentType}:${resolved.profile.profileId}`, async () => {
       const directory = await this.directory(resolved.agentType, resolved.profile.profileId);
-      if (await exists(path.join(directory, 'removing.json'))) {
+      if (await pathExists(path.join(directory, 'removing.json'))) {
         throw new Error('This agent account was removed; add a new provider');
       }
       const record = await this.read(directory);
@@ -303,85 +244,69 @@ export class AgentProfileStore {
     });
   }
 
-  async remove(resolved: ResolvedAgentProfile, options?: { timeoutMs?: number }): Promise<boolean> {
-    return await this.exclusive(`${resolved.agentType}:${resolved.profile.profileId}`, async () => {
-      const directory = await this.directory(resolved.agentType, resolved.profile.profileId);
-      const record = await this.read(directory);
-      if (!record) return true;
-      if (identity(record) !== identity(resolved)) {
-        throw new Error('Agent account owner mismatch');
-      }
-      if (record.credentialsRemoved) return true;
-
-      await this.writeRemovingTombstone(directory);
-      await this.write(directory, { ...record, state: 'removed' });
-
-      if (!(await waitForAgentProfileProcesses(directory, options?.timeoutMs ?? 0))) {
-        return false;
-      }
-
-      const cleanupProfile: ResolvedAgentProfile = {
-        ...resolved,
-        profileDir: directory,
-        home: path.resolve(path.join(directory, 'home')),
-      };
-
-      if (record.agentType === 'claude') {
-        const lease = await registerAgentProfileProcess(cleanupProfile, {
-          directNative: true,
-          cleanup: true,
-        });
-        try {
-          await this.logoutClaude(cleanupProfile, lease);
-        } finally {
-          await lease();
+  async remove(resolved: ResolvedAgentProfile): Promise<boolean> {
+    return await this.lock.exclusive(
+      `${resolved.agentType}:${resolved.profile.profileId}`,
+      async () => {
+        const directory = await this.directory(resolved.agentType, resolved.profile.profileId);
+        const record = await this.read(directory);
+        if (!record) return true;
+        if (ownerIdentity(record) !== ownerIdentity(resolved)) {
+          throw new Error('Agent account owner mismatch');
         }
+        if (record.credentialsRemoved) return true;
+
+        await this.writeRemovingTombstone(directory);
+        await this.write(directory, { ...record, state: 'removed' });
+
+        if (!(await reconcileProfileProcesses(directory))) {
+          return false;
+        }
+
+        const cleanupProfile: ResolvedAgentProfile = {
+          ...resolved,
+          profileDir: directory,
+          home: profileHomePath(directory),
+        };
+
+        if (record.agentType === 'claude') {
+          const lease = await registerProfileProcess(directory, {
+            directNative: true,
+            cleanup: true,
+            errorSubject: 'agent account',
+          });
+          try {
+            await this.logoutClaude(cleanupProfile, lease);
+          } finally {
+            await lease();
+          }
+        }
+
+        await rm(cleanupProfile.home, { recursive: true, force: true });
+        await rm(path.join(directory, 'shared-asset-markers'), { recursive: true, force: true });
+        await rm(path.join(directory, 'processes'), { recursive: true, force: true });
+        await rm(path.join(directory, 'removing.json'), { force: true });
+        await this.write(directory, {
+          ...record,
+          state: 'removed',
+          credentialsRemoved: true,
+        });
+        return true;
       }
-
-      await rm(cleanupProfile.home, { recursive: true, force: true });
-      await rm(path.join(directory, 'shared-asset-markers'), { recursive: true, force: true });
-      await rm(path.join(directory, 'processes'), { recursive: true, force: true });
-      await rm(path.join(directory, 'removing.json'), { force: true });
-      await this.write(directory, {
-        ...record,
-        state: 'removed',
-        credentialsRemoved: true,
-      });
-      return true;
-    });
-  }
-
-  async isAccountBound(owner: AgentProfileOwner): Promise<boolean> {
-    if (await this.hasBinding(owner)) return true;
-    return (await this.list(owner.workspaceId)).some(
-      (profile) => profile.configId === owner.configId && profile.machineId === owner.machineId
     );
   }
 
-  private async hasBinding(owner: AgentProfileOwner): Promise<boolean> {
-    try {
-      await lstat(path.join(this.root, `binding-${identity(owner)}.json`));
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-      throw error;
-    }
+  isAccountBound(owner: AgentProfileOwner): Promise<boolean> {
+    return hasBindingMarker(this.root, owner);
   }
 
   async list(workspaceId: string): Promise<ResolvedAgentProfile[]> {
     const profiles: ResolvedAgentProfile[] = [];
     for (const agentType of MANAGED_ACCOUNT_PROFILE_AGENT_TYPES) {
-      const agentRoot = path.join(this.root, agentType);
-      const entries = await readdir(agentRoot, { withFileTypes: true }).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return [];
-          throw error;
-        }
-      );
-      for (const entry of entries) {
-        if (!entry.isDirectory() || !z.uuid().safeParse(entry.name).success) continue;
+      const profileIds = await scanUuidDirectories(path.join(this.root, agentType));
+      for (const profileId of profileIds) {
         try {
-          const directory = await this.directory(agentType, entry.name);
+          const directory = await this.directory(agentType, profileId);
           const record = await this.read(directory);
           if (record?.workspaceId === workspaceId) {
             profiles.push({
@@ -391,13 +316,13 @@ export class AgentProfileStore {
               agentType: record.agentType,
               profile: record.profile,
               profileDir: directory,
-              home: path.resolve(path.join(directory, 'home')),
+              home: profileHomePath(directory),
               shareHostAssets: false,
               credentialsRemoved: record.credentialsRemoved,
             });
           }
         } catch {
-          const key = `${agentType}/${entry.name}`;
+          const key = `${agentType}/${profileId}`;
           if (!this.warnedProfiles.has(key)) {
             this.warnedProfiles.add(key);
             getLogger().warn(`Skipping unreadable agent profile ${key}`);
@@ -411,14 +336,17 @@ export class AgentProfileStore {
 
 async function logoutClaudeProfile(
   profile: ResolvedAgentProfile,
-  lease: AgentProfileProcessUsage
+  lease: ProfileProcessUsage
 ): Promise<void> {
+  // Fail closed when the runtime is unavailable so home/credentials stay intact for retry.
   const launch = await resolveBuiltinAuthenticationProcessLaunch({
     cliType: 'builtin',
     agentType: 'claude',
     action: 'status',
-  }).catch(() => null);
-  if (!launch) return;
+  });
+  if (!launch) {
+    throw new Error('Claude account logout is unavailable');
+  }
   const env = scrubInheritedClaudeAuthEnv(
     { ...process.env, CLAUDE_CONFIG_DIR: profile.home },
     { CLAUDE_CONFIG_DIR: profile.home }

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
-  AgentAccountProfileSchema,
   assertManagedAgentAccountProfileConfig,
   encodeAgentAccountProfileConfig,
 } from '../src/agent-account-profile';
@@ -253,8 +252,19 @@ describe('machine flock provider setup rows', () => {
         profileSharedAssets: true,
       })
     ).toThrow();
-    expect(AgentAccountProfileSchema.safeParse({ mode: 'oauth', profileId: 'bad' }).success).toBe(
-      false
-    );
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        codexAuth: { mode: 'chatgpt', profileId },
+        env: { XDG_DATA_HOME: '/tmp/other-xdg' },
+      })
+    ).toThrow();
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        codexAuth: { mode: 'chatgpt', profileId },
+        brandId: 'deepseek',
+      })
+    ).toThrow();
   });
 });

@@ -32,6 +32,6 @@ Translation: current
 
 Grok 与 Codex OAuth 配置支持按 `agentConfigId` 隔离订阅配额。在 `acp-extension-claude` 的用量读取器支持读取 `CLAUDE_CONFIG_DIR` 与对应 macOS Keychain 路径哈希之前，受管隔离 Claude 配置暂不开放配额显示与刷新，避免误读全局账号用量；MiniMax Code 不宣称 `rateLimits`。
 
-实现归属：[共享契约](../packages/shared/src/agent-account-profile.ts)、[账户存储](../apps/cli/src/agent/agent-profile-store.ts)、[运行时隔离](../apps/cli/src/agent/agent-profile-runtime.ts)、[共享只读资产](../apps/cli/src/agent/agent-profile-shared-assets.ts)、[预览路径黑名单](../packages/shared/src/node/file-preview-path-policy.ts)。
+实现归属：[共享契约](../packages/shared/src/agent-account-profile.ts)、[账户存储](../apps/cli/src/agent/agent-profile-store.ts)、[统一生命周期外观](../apps/cli/src/agent/managed-profile.ts)、[共享只读资产](../apps/cli/src/agent/agent-profile-shared-assets.ts)、[预览路径黑名单](../packages/shared/src/node/file-preview-path-policy.ts)。
 
 macOS（`darwin-arm64`）对固定版本 `claude 2.1.337` 与 `grok 1.0.104` 的实测验证了 `CLAUDE_CONFIG_DIR` 下 `.claude.json` 隔离与 `CLAUDE_CODE_OAUTH_TOKEN` 优先级以及 `GROK_HOME` 目录隔离。Windows 真机执行、真实 `mcode`（`MINIMAX_DATA_DIR`）实机探测与完整多账号浏览器端到端登录留待后续验证。

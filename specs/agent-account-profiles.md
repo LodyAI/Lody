@@ -80,7 +80,7 @@ not advertise `rateLimits`.
 
 Owners: [shared contract](../packages/shared/src/agent-account-profile.ts),
 [profile store](../apps/cli/src/agent/agent-profile-store.ts),
-[profile runtime](../apps/cli/src/agent/agent-profile-runtime.ts),
+[profile lifecycle facade](../apps/cli/src/agent/managed-profile.ts),
 [shared host assets](../apps/cli/src/agent/agent-profile-shared-assets.ts),
 [file-preview denylist](../packages/shared/src/node/file-preview-path-policy.ts).
 

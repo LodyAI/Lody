@@ -677,8 +677,8 @@ describe('SessionManager Codex provider binding', () => {
       );
       const freezeProfile = async (config: SessionConfig) =>
         await (
-          manager as unknown as { freezeCodexProfile(config: SessionConfig): Promise<void> }
-        ).freezeCodexProfile(config);
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
       const restoredConfig = () =>
         createSessionConfig({
           sessionId: 'codex-restore' as SessionId,
@@ -699,9 +699,12 @@ describe('SessionManager Codex provider binding', () => {
       getProvider.mockResolvedValue(provider);
       const validConfig = restoredConfig();
       await freezeProfile(validConfig);
-      expect(validConfig.codexProfile).toMatchObject({
-        configId: provider.id,
-        profile: provider.codexAuth,
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'codex-api-key',
+        profile: {
+          configId: provider.id,
+          profile: provider.codexAuth,
+        },
       });
       const profileFile = path.join(root, readyProfile.profile.profileId, 'profile.json');
       const original = readFileSync(profileFile, 'utf8');
@@ -763,10 +766,10 @@ describe('SessionManager Codex provider binding', () => {
           cloudPort: createTestCloudPort(),
         }
       );
-      const freezeAgentProfile = async (config: SessionConfig) =>
+      const freezeProfile = async (config: SessionConfig) =>
         await (
-          manager as unknown as { freezeAgentProfile(config: SessionConfig): Promise<void> }
-        ).freezeAgentProfile(config);
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
       const restoredConfig = () =>
         createSessionConfig({
           sessionId: 'claude-restore' as SessionId,
@@ -778,19 +781,22 @@ describe('SessionManager Codex provider binding', () => {
 
       getProvider.mockResolvedValue(provider);
       const validConfig = restoredConfig();
-      await freezeAgentProfile(validConfig);
-      expect(validConfig.agentProfile).toMatchObject({
-        configId: provider.id,
-        agentType: 'claude',
-        profile: provider.accountProfile,
-        shareHostAssets: true,
+      await freezeProfile(validConfig);
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'agent-oauth',
+        profile: {
+          configId: provider.id,
+          agentType: 'claude',
+          profile: provider.accountProfile,
+          shareHostAssets: true,
+        },
       });
 
       getProvider.mockResolvedValue({ ...provider, accountProfile: undefined });
       await expect(
-        freezeAgentProfile({ ...restoredConfig(), accountProfile: undefined })
+        freezeProfile({ ...restoredConfig(), accountProfile: undefined })
       ).rejects.toThrow('This provider account reference is missing');
-      await expect(freezeAgentProfile(restoredConfig())).rejects.toThrow(
+      await expect(freezeProfile(restoredConfig())).rejects.toThrow(
         'This provider account is no longer available'
       );
     } finally {

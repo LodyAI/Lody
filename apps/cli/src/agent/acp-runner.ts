@@ -331,8 +331,7 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
 };
 
 export type StartLocalAcpAgentOptions = {
-  codexProfile?: CodexProfileExecution;
-  agentProfile?: AgentProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   cliType: AgentConfigCliType;
   agentType: string;
   customAcp?: CustomAcpLaunchSpec;
@@ -721,11 +720,9 @@ async function startLocalAcpProtocol<T>(
   };
 
   const baseEnv = withoutElectronBootstrapCredentials(
-    options.codexProfile
-      ? codexProfileEnvironment(options.codexProfile.profile, options.env ?? process.env)
-      : options.agentProfile
-        ? agentProfileEnvironment(options.agentProfile.profile, options.env ?? process.env)
-        : (options.env ?? process.env)
+    options.managedProfile
+      ? buildProfileEnvironment(options.managedProfile, options.env ?? process.env)
+      : (options.env ?? process.env)
   );
   // Codex CLI reads config from `~/.codex` by default. E2E and title-agent runs use a temporary,
   // repo-local Codex home so their rollout/history state stays isolated. A title agent copies the
@@ -820,38 +817,18 @@ async function startLocalAcpProtocol<T>(
 
     captureAcpSpawnStarted(spawnAnalyticsProps);
     let agentProcess: ChildProcess;
-    const releaseProfile =
-      options.codexProfile?.profile.profile.mode === 'chatgpt'
-        ? await registerCodexProfileProcess(options.codexProfile.profile)
-        : undefined;
-    const releaseAgentProfile = options.agentProfile
-      ? await registerAgentProfileProcess(options.agentProfile.profile, { directNative: true })
-      : undefined;
-    let closeBroker: (() => Promise<void>) | undefined;
-    const releaseResources = async () => {
-      await closeBroker?.();
-      await releaseProfile?.();
-      await releaseAgentProfile?.();
-    };
+    let preparedLaunch: PreparedProfileLaunch | undefined;
     try {
       let spawnEnv = envWithAcpStartup;
       let spawnArgs = [...attemptArgs];
-      if (options.codexProfile) {
-        const prepared = await codexProfileSpawnEnvironment(
-          options.codexProfile,
-          envWithAcpStartup
-        );
-        spawnEnv = prepared.env;
-        closeBroker = prepared.close;
-      } else if (options.agentProfile) {
-        const prepared = await agentProfileSpawnEnvironment(
-          options.agentProfile,
-          envWithAcpStartup
-        );
-        spawnEnv = prepared.env;
-        spawnArgs = [...attemptArgs, ...prepared.extraArgs];
+      if (options.managedProfile) {
+        preparedLaunch = await prepareProfileSpawn(options.managedProfile, envWithAcpStartup, {
+          mode: 'acp',
+          logger: options.logger,
+        });
+        spawnEnv = preparedLaunch.env;
+        spawnArgs = [...preparedLaunch.prependArgs, ...attemptArgs];
       }
-      if (releaseProfile) spawnEnv.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
       agentProcess = spawnAcpProcess({
         cliType: options.cliType,
         agentType: options.agentType,
@@ -861,24 +838,15 @@ async function startLocalAcpProtocol<T>(
         args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
-      releaseAgentProfile?.recordNativePid(agentProcess.pid);
+      preparedLaunch?.recordSpawnedPid(agentProcess.pid);
       agentProcess.once('exit', () => {
-        void releaseResources().catch(() => {});
+        void preparedLaunch?.release();
       });
       agentProcess.once('error', () => {
-        void (
-          agentProcess.pid === undefined
-            ? Promise.all([
-                releaseProfile?.abandonBeforeSpawn(),
-                releaseAgentProfile?.abandonBeforeSpawn(),
-              ])
-            : releaseResources()
-        )?.catch(() => {});
+        void preparedLaunch?.release();
       });
     } catch (error) {
-      await releaseProfile?.abandonBeforeSpawn();
-      await releaseAgentProfile?.abandonBeforeSpawn();
-      await releaseResources();
+      await preparedLaunch?.release();
       // Synchronous spawn failure (e.g. spawnImpl throws). Async ENOENT/EACCES
       // surface later via the startup monitor and are captured in the catch below.
       cleanupCodexHome();
@@ -1115,15 +1083,8 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
   }
 }
 import {
-  codexProfileEnvironment,
-  codexProfileSpawnEnvironment,
-  registerCodexProfileProcess,
-  type CodexProfileExecution,
-} from './codex-profile-runtime';
-import {
-  agentProfileEnvironment,
-  agentProfileLaunchArgs,
-  agentProfileSpawnEnvironment,
-  registerAgentProfileProcess,
-  type AgentProfileExecution,
-} from './agent-profile-runtime';
+  buildProfileEnvironment,
+  prepareProfileSpawn,
+  type ManagedProfileExecution,
+  type PreparedProfileLaunch,
+} from './managed-profile';

@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as codexProfiles from '../agent/codex-profile-store';
 import * as agentProfiles from '../agent/agent-profile-store';
-import { registerCodexProfileProcess } from '../agent/codex-profile-process-usage';
+import { registerProfileProcess } from '../agent/profile-process-usage';
 
 class FakeMachineFlock implements MachineFlockWritableFlock {
   readonly rows = new Map<string, { key: MachineFlockKey; value: unknown }>();
@@ -178,7 +178,7 @@ it.each([false, true])(
         true
       );
       if (!profile) throw new Error('Missing synthetic profile');
-      const lease = await registerCodexProfileProcess(profile, { directNative: true });
+      const lease = await registerProfileProcess(profile.profileDir, { directNative: true });
       lease.recordNativePid(process.pid);
       await manager.kick();
       expect(credentialPresent).toBe(true);

@@ -3,7 +3,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import type { CodexProfileExecution } from './codex-profile-runtime';
+import type { ManagedProfileExecution } from './managed-profile';
 import type { StartLocalAcpAgentOptions } from './acp-runner';
 
 import type { SessionId } from '@lody/shared';
@@ -435,25 +435,28 @@ describe('fetchAcpCapabilities', () => {
     const home = await mkdtemp(path.join(os.tmpdir(), 'lody-test-profile-'));
     probeDirectories.add(home);
     await writeFile(path.join(home, 'auth.json'), 'synthetic credentials');
-    const codexProfile: CodexProfileExecution = {
+    const managedProfile = {
+      kind: 'codex-api-key',
       profile: {
         workspaceId: 'workspace',
         machineId: 'machine',
         configId: 'config',
+        profileDir: path.dirname(home),
         home,
         authStore: 'codex-default',
+        shareHostAssets: false,
         profile: {
           mode: 'api-key',
           profileId: '00000000-0000-4000-8000-000000000001',
           baseUrl: 'https://example.invalid/v1',
         },
       },
-    };
+    } as ManagedProfileExecution;
     let workdir = '';
     mocks.startLocalAcpAgent.mockImplementation(async (options: StartLocalAcpAgentOptions) => {
       workdir = options.workdir;
       probeDirectories.add(workdir);
-      expect(options.codexProfile).toBe(codexProfile);
+      expect(options.managedProfile).toBe(managedProfile);
       expect(workdir).not.toBe(home);
       return createSuccessfulStartupResult();
     });
@@ -465,7 +468,7 @@ describe('fetchAcpCapabilities', () => {
         undefined,
         undefined,
         undefined,
-        { codexProfile, verifyCodexCredential: true }
+        { managedProfile, verifyCodexCredential: true }
       )
     ).rejects.toThrow('Codex credential verification requires a candidate key');
     expect(existsSync(workdir)).toBe(false);

@@ -18,8 +18,7 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
 | Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
-| Codex process uses | [Usage records](codex-profile-process-usage.ts)                          | Independent process records for deletion cleanup; same-profile sessions remain concurrent. |
-| Agent profiles     | [Agent profile store](agent-profile-store.ts), [runtime](agent-profile-runtime.ts), [shared assets](agent-profile-shared-assets.ts) | Host-bound isolated homes for `claude`, `grok`, `minimax`, plus optional read-only host asset links (`profileSharedAssets`). |
+| Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
 
 ## Files
 
@@ -628,3 +627,14 @@ overrides, API-key profiles, explicit brands and Magpie routes remain excluded.
 Other builtin env policies and custom adapter capability semantics are unchanged.
 Keep provider-specific key rules in that module, not in individual UI consumers.
 See the [policy and source evidence](../../../../.agents/notes/implemented/bug-fix/2026-10-25-subscription-quota-environment.md).
+
+### Managed account profiles
+
+[`managed-profile.ts`](managed-profile.ts) owns the single CLI entry point for resolving (`resolveProfileForProvider`), session-freezing (`freezeSessionProfile`), spawning (`prepareProfileSpawn`), completing auth (`markProfileAuthenticated`), and reclaiming (`reconcileWorkspaceProfiles`) all isolated profiles (`codex`, `claude`, `grok`, `minimax`), atop shared [`profile-storage.ts`](profile-storage.ts) and [`profile-process-usage.ts`](profile-process-usage.ts). The non-type-enforceable invariants below must stay intact:
+
+- **Schema & disk separation**: Keep `codexAuth` (`<LodyDataDir>/codex-profiles/<profileId>/`) and `accountProfile` (`<LodyDataDir>/agent-profiles/<agentType>/<profileId>/`) separate on wire and disk, along with legacy NUL launch guards (`stripManagedProfileLegacyGuards` in [`agent-account-profile.ts`](../../../../packages/shared/src/agent-account-profile.ts)). Antigravity and Kimi remain excluded per vendor Terms of Service.
+- **Two-file process leases & liveness-guarded release**: Both Codex and agent profiles use immutable `<token>.json` registration files plus atomically written `<token>.native.json` PID proofs. `PreparedProfileLaunch.release()` checks `isPidAliveSyncLegacy` whenever a child PID was started and never unlinks a lease while its process still lives; only pre-spawn failures call `abandonBeforeSpawn()`. For Codex ACP (`directNative: false`), `LODY_CODEX_PROCESS_TOKEN` hands `.native.json` ownership to `acp-extension-codex` — never overwrite `.native.json` with the Node wrapper PID.
+- **Per-attempt auth retry leases**: Protocol-driven login in `acp-authentication.ts` acquires and releases `PreparedProfileLaunch` inside each `runNpxStartupWithRecovery` attempt (after `terminateAcpProcessTree`) so retries never overwrite an earlier child's PID proof.
+- **Canonical home paths**: `ensurePrivateRoot` permits OS-symlinked ancestors (e.g. macOS `/var/folders`), while `ensurePrivateChildDir` / `ensurePrivateHome` enforce real non-symlink `0700` leaf directories with no trailing slash (`CanonicalProfileHome`) because Claude hashes `CLAUDE_CONFIG_DIR` for macOS Keychain lookups.
+- **Fail-closed teardown & binding**: `AgentProfileStore.logoutClaudeProfile` must throw when the Claude logout launcher is unavailable or fails, leaving `home/` and `credentialsRemoved` intact for retry rather than stranding Keychain entries. `resolveProfileForProvider` fails closed on missing `isAccountBound` references (`CodexProfileStore` retains a fallback `list()` scan for legacy pre-binding rows; `AgentProfileStore` uses the durable `binding-<hash>.json` marker only). `PreparedProfileLaunch.release()` runs broker close and lease release under `Promise.allSettled`, logging rejections with `logger.warn` without dropping sibling cleanups.
+- **Effect v4 boundary**: Profile helpers stay plain Promise TS until L4 `AgentSession` migration; `PreparedProfileLaunch` is designed to lift directly into `Effect.acquireRelease`.

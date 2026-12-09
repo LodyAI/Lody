@@ -7,12 +7,9 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AgentConfigMeta } from '@lody/shared';
 import { CodexProfileStore } from './codex-profile-store';
-import { codexProfileConfig } from './codex-profile-runtime';
+import { codexProfileConfig } from './managed-profile';
 import type { CodexCredentialVault } from './codex-credential-vault';
-import {
-  registerCodexProfileProcess,
-  reconcileCodexProfileProcesses,
-} from './codex-profile-process-usage';
+import { reconcileProfileProcesses, registerProfileProcess } from './profile-process-usage';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -168,20 +165,20 @@ describe('Codex profile ownership and generation publication', () => {
 
   it('reclaims exited children and pre-spawn failures; unknown uses do not block another start', async () => {
     const { resolved } = await fixture();
-    const first = await registerCodexProfileProcess(resolved, { directNative: true });
+    const first = await registerProfileProcess(resolved.profileDir, { directNative: true });
     const child = spawn(process.execPath, ['-e', 'process.exit(0)']);
     first.recordNativePid(child.pid);
     await once(child, 'exit');
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(true);
-    const next = await registerCodexProfileProcess(resolved, { directNative: true });
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(false);
-    const parallel = await registerCodexProfileProcess(resolved, { directNative: true });
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(true);
+    const next = await registerProfileProcess(resolved.profileDir, { directNative: true });
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(false);
+    const parallel = await registerProfileProcess(resolved.profileDir, { directNative: true });
     await parallel.abandonBeforeSpawn();
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(false);
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(false);
     await next.abandonBeforeSpawn();
-    const retry = await registerCodexProfileProcess(resolved, { directNative: true });
+    const retry = await registerProfileProcess(resolved.profileDir, { directNative: true });
     await retry();
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(true);
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(true);
   });
 
   it('defers deletion while a native writer lives, then reconciles its exit and cleans credentials once', async () => {
@@ -201,14 +198,14 @@ describe('Codex profile ownership and generation publication', () => {
     );
     if (!profile) throw new Error('Missing test profile');
     await store.markChatgptReady(profile);
-    const first = await registerCodexProfileProcess(profile);
-    const second = await registerCodexProfileProcess(profile);
+    const first = await registerProfileProcess(profile.profileDir);
+    const second = await registerProfileProcess(profile.profileDir);
     first.recordNativePid(process.pid);
     second.recordNativePid(process.pid);
     expect(await store.remove(profile)).toBe(false);
     expect(cleanups).toBe(0);
     await expect(store.markChatgptReady(profile)).rejects.toThrow('was removed');
-    await expect(registerCodexProfileProcess(profile)).rejects.toThrow('was removed');
+    await expect(registerProfileProcess(profile.profileDir)).rejects.toThrow('was removed');
     const proof = (token: string) =>
       path.join(profile.home, '..', 'processes', `${token}.native.json`);
     await writeFile(proof(first.token), JSON.stringify({ nativeExited: true }));

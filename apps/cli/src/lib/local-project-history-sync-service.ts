@@ -464,20 +464,10 @@ export class LocalProjectHistorySyncService {
     config: AgentConfigMeta | null | undefined
   ): Promise<HistoryProviderLaunch> {
     if (!config) return this.provider;
-    if (
-      config.cliType === 'builtin' &&
-      isManagedAccountProfileAgentType(config.agentType) &&
-      !config.accountProfile &&
-      (await getAgentProfileStore().isAccountBound({
-        workspaceId: this.context.workspaceId,
-        machineId: this.context.machineId,
-        configId: config.id,
-      }))
-    ) {
-      throw new Error(
-        'This provider account reference is missing; restore its configuration before syncing history'
-      );
-    }
+    const managedProfile = await resolveProfileForProvider(
+      { workspaceId: this.context.workspaceId, machineId: this.context.machineId },
+      config
+    );
     return {
       ...this.provider,
       agentConfigId: config.id,
@@ -485,12 +475,7 @@ export class LocalProjectHistorySyncService {
       customAcp: config.customAcp,
       runtimeOverrides: config.runtimeOverrides,
       env: config.env,
-      codexProfile: config.codexAuth
-        ? await getCodexProfileStore().resolve(this.context.workspaceId, config)
-        : undefined,
-      agentProfile: config.accountProfile
-        ? await getAgentProfileStore().resolve(this.context.workspaceId, config)
-        : undefined,
+      managedProfile,
     };
   }
 
@@ -1164,6 +1149,4 @@ export class LocalProjectHistorySyncService {
     } satisfies Partial<SessionMeta>);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
-import { getAgentProfileStore } from '@/agent/agent-profile-store';
-import { isManagedAccountProfileAgentType } from '@lody/shared';
+import { resolveProfileForProvider } from '@/agent/managed-profile';
