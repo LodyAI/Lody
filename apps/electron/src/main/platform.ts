@@ -1,7 +1,11 @@
 import { promises as fs } from 'node:fs'
 import { resolvePlatformKind, type PlatformKind } from '@lody/shared/platform-kind'
 import { getLocalWorkspaceCatalogPath } from '@lody/shared/node/local-workspace-catalog'
-import { getInstallationProfile } from '@lody/shared/node/installation-profile'
+import {
+  getInstallationProfile,
+  isNativeEncryptedWorkspaceEnabled,
+  isNativeWorkspaceMetaEnabled
+} from '@lody/shared/node/installation-profile'
 import type { ElectronLocalPlatformSnapshot } from '@lody/shared/electron-ipc'
 import { parseLocalPlatformSnapshot } from './local-platform-snapshot'
 import { resolveDesktopProfile } from './desktop-channel'
@@ -22,6 +26,9 @@ export const desktopInstallationProfile = resolveDesktopProfile(
 export function isLocalPlatform(): boolean {
   return mainPlatformKind === 'local'
 }
+
+export const nativeWorkspaceMetaEnabled =
+  isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())
 
 /**
  * Parses the one atomic local identity/workspace snapshot. A present malformed

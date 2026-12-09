@@ -196,8 +196,33 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 // Optional resource targets used by Account shortcuts. Routes keep the same
 // values in search params on mobile; the desktop modal keeps them here while
 // switching between its Account, Agents, Projects, and machine-detail views.
+export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string } | null>(null);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
+export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
+
+/**
+ * The ONLY writer for settings navigation context: machine, project key and
+ * owner filter are always replaced together (absent means null), so no stale
+ * context can leak into the next target. Any new settings context atom must be
+ * added here, nowhere else.
+ */
+export const settingsContextAtom = atom(
+  null,
+  (
+    _get,
+    set,
+    next: {
+      machineId?: MachineId | null;
+      projectKey?: string | null;
+      machineOwnerUserId?: string | null;
+    }
+  ) => {
+    set(settingsSelectedMachineIdAtom, next.machineId ?? null);
+    set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
+    set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+  }
+);
 
 export type SettingsActionIntent = {
   id: number;
@@ -244,7 +269,7 @@ export const fileViewerWordWrapAtom = atomWithStorage<boolean>('lody-file-viewer
 // Mobile composer keyboard return key behavior.
 export const mobileKeyboardActionAtom = atomWithStorage<MobileKeyboardAction>(
   'lody-mobile-keyboard-action',
-  'send'
+  'newline'
 );
 
 // iOS app: whether to keep the conversation Live Activity / Dynamic Island enabled.
@@ -288,6 +313,11 @@ export const queuedMessageBehaviorAtom = atom(
   (_get, set, nextValue: QueuedMessageBehavior) => {
     set(queuedMessageBehaviorStorageAtom, nextValue);
   }
+);
+
+export const steerForceInterruptAtom = atomWithStorage<boolean>(
+  'lody-steer-force-interrupt',
+  false
 );
 
 /** localStorage keys for developer-only beta gates — keep in sync with the atoms below. */
@@ -392,3 +422,44 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
+
+export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
+
+export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
+  LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
+  'lody-internal-extensions-beta-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const internalExtensionsFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(internalExtensionsBetaEnabledAtom)
+);
+
+export const CLOUD_MACHINES_BETA_STORAGE_KEY = 'lody-cloud-machines-beta-enabled';
+
+export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
+  CLOUD_MACHINES_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const cloudMachinesDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
+);
+
+export type MachinePairingDialogRequest =
+  | boolean
+  | {
+      defaultTab?: 'cli' | 'desktop' | 'cloud';
+    };
+
+export const requestMachinePairingDialogAtom = atom<MachinePairingDialogRequest>(false);

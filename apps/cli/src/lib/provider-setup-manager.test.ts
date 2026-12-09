@@ -255,33 +255,36 @@ describe('ProviderSetupManager', () => {
     }
   });
 
-  it.each(['bub', 'dimcode'])('verifies %s without managed downloads', async (agentType) => {
-    const harness = createHarness({
-      getMachineAcpBinaryStatus: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime preparation');
-      },
-      installMachineAcpBinary: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime installation');
-      },
-      refreshMachineAcpCapabilities: vi.fn(async () => ({
-        type: 'machine/acp-capabilities-refresh_response' as const,
-        machineId,
-        configId: setupId,
-        cliType: 'builtin' as const,
-        agentType,
-        success: true,
-        modes: [],
-        models: [],
-      })),
-    });
-    seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
+  it.each(['bub', 'dimcode', 'minimax'])(
+    'verifies %s without managed downloads',
+    async (agentType) => {
+      const harness = createHarness({
+        getMachineAcpBinaryStatus: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime preparation');
+        },
+        installMachineAcpBinary: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime installation');
+        },
+        refreshMachineAcpCapabilities: vi.fn(async () => ({
+          type: 'machine/acp-capabilities-refresh_response' as const,
+          machineId,
+          configId: setupId,
+          cliType: 'builtin' as const,
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        })),
+      });
+      seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
 
-    await harness.manager.kick();
+      await harness.manager.kick();
 
-    expect(readState(harness.flock).config?.agentType).toBe(agentType);
-    expect(readState(harness.flock).setup).toBeUndefined();
-    harness.manager.stop();
-  });
+      expect(readState(harness.flock).config?.agentType).toBe(agentType);
+      expect(readState(harness.flock).setup).toBeUndefined();
+      harness.manager.stop();
+    }
+  );
 
   it.each([
     ['bub', 'spawn bub ENOENT', 'runtime-unavailable'],
@@ -304,6 +307,13 @@ describe('ProviderSetupManager', () => {
       'Authentication required: Provider credentials are required',
       'verification-failed',
     ],
+    [
+      'minimax',
+      'MiniMax Code CLI (`mcode`) was not found. Install it from https://github.com/MiniMax-AI/minimax-code or set MINIMAX_CODE_PATH.',
+      'runtime-unavailable',
+    ],
+    ['minimax', 'spawn mcode ENOENT', 'runtime-unavailable'],
+    ['minimax', 'ACP handshake timed out', 'verification-failed'],
   ] as const)('keeps failed %s probes unpublished: %s', async (agentType, error, failureCode) => {
     const harness = createHarness({
       refreshMachineAcpCapabilities: vi.fn(async () => ({
@@ -376,41 +386,44 @@ describe('ProviderSetupManager', () => {
     harness.manager.stop();
   });
 
-  it('waits for UI authentication and resumes from the durable row', async () => {
-    const refresh = vi
-      .fn()
-      .mockResolvedValueOnce({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: setupId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        success: false,
-        authRequired: true,
-      })
-      .mockResolvedValueOnce({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: setupId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        success: true,
-        modes: [],
-        models: [],
-      });
-    const harness = createHarness({ refreshMachineAcpCapabilities: refresh });
-    seedSetup(harness.flock);
+  it.each(['codex', 'sorbet'] as const)(
+    'waits for %s authentication and resumes the same durable config',
+    async (agentType) => {
+      const refresh = vi
+        .fn()
+        .mockResolvedValueOnce({
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId: setupId,
+          cliType: 'builtin',
+          agentType,
+          success: false,
+          authRequired: true,
+        })
+        .mockResolvedValueOnce({
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId: setupId,
+          cliType: 'builtin',
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        });
+      const harness = createHarness({ refreshMachineAcpCapabilities: refresh });
+      seedSetup(harness.flock, createSetup('queued', { agentType }));
 
-    await harness.manager.kick();
-    expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
-    expect(readState(harness.flock).config).toBeUndefined();
+      await harness.manager.kick();
+      expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
+      expect(readState(harness.flock).config).toBeUndefined();
 
-    await harness.manager.resumeAfterAuthentication(setupId);
-    await harness.manager.kick();
-    expect(readState(harness.flock).config).toBeDefined();
-    expect(refresh).toHaveBeenCalledTimes(2);
-    harness.manager.stop();
-  });
+      await harness.manager.resumeAfterAuthentication(setupId);
+      await harness.manager.kick();
+      expect(readState(harness.flock).config).toBeDefined();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      harness.manager.stop();
+    }
+  );
 
   it('recovers a task left in a non-interactive state after restart', async () => {
     const harness = createHarness();

@@ -24,21 +24,38 @@ deletion retain containment ownership.
 
 ## Relation contract
 
-| Relation                | Meaning                                                                  | Operational consequence                                                                     |
-| ----------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `parentSessionId`       | Direct containment. A child Tab shares the root Session workspace.       | Root archive, restore, and archived-root deletion include the direct child.                 |
-| `openedBySessionId`     | The precise Session or Tab that created this Session.                    | Follow recursively only for an opted-in archive; never infer restore or deletion ownership. |
-| `openedByRootSessionId` | The root route for a precise opener that is a child Tab.                 | Use with the precise opener for navigation; never use it to select state-operation targets. |
-| Resource metadata       | The machine, project, branch, workspace, or worktree owned by a Session. | Clean up resources only when that Session is an operation target.                           |
+| Relation                | Meaning                                                                    | Operational consequence                                                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `parentSessionId`       | Direct containment. A child Tab shares the root Session workspace.         | Root archive, restore, and archived-root deletion include the direct child.                                                                                  |
+| `parentConversationId`  | Mutable logical parent (`SessionId \| null \| undefined`) for organization. | Overrides `openedBySessionId` for sidebar nesting, Info Bar relations, opted-in archive trees, Status-tree actions, and tree collaboration stop. `null` detaches as standalone. |
+| `openedBySessionId`     | Immutable provenance: the precise Session or Tab that created this Session. | Fallback logical parent when `parentConversationId` is omitted; preserved for reverse navigation even after detachment or reparenting. Never infers restore/delete ownership. |
+| `openedByRootSessionId` | The root route for a precise opener that is a child Tab.                   | Use with the precise opener for navigation; never use it to select state-operation targets.                                                                  |
+| Resource metadata       | The machine, project, branch, workspace, or worktree owned by a Session.   | Clean up resources only when that Session is an operation target.                                                                                            |
 
 `openedByRootSessionId` complements rather than replaces `openedBySessionId`: one
 identifies a routable root and the other preserves the exact causal source.
+`parentConversationId` decouples user- and Agent-adjustable logical hierarchy from
+both physical containment (`parentSessionId`) and immutable creation provenance
+(`openedBySessionId`):
+
+- `parentConversationId === undefined` (legacy/default): falls back to `openedBySessionId`.
+- `parentConversationId === null`: explicitly standalone top-level conversation; returns
+  to its own repository/project group and leaves the former parent's archive, Status-tree,
+  and collaboration-stop scopes without erasing `openedBySessionId`.
+- `parentConversationId: <SessionId>`: explicitly attached under that root conversation.
+
+Changing `parentConversationId` (via UI menus/picker or MCP `lody_session_manage`
+`action: "set_parent"`) is allowed only on active, non-archived root conversations
+(`parentSessionId` absent), requires management permission, and rejects child Tabs,
+archived targets, self-parenting, and cycles. If a Tab id is supplied as the target
+parent, canonicalization resolves it to its root conversation before validation.
 
 Only direct Tab containment is supported. Supported creation paths reject a child whose
-parent already has `parentSessionId`. Opened Sessions can create further Sessions;
-an opted-in archive follows those descendants with cycle protection and deduplication. Containment
-takes precedence when a Session carries both relationship fields. `openedByRootSessionId`
-alone never selects an archive target.
+parent already has `parentSessionId`. Opened or logically attached Sessions can form
+multi-level trees; opted-in archive, Status-tree actions, and collaboration-stop
+discovery follow resolved logical parent links with cycle protection and deduplication.
+Containment takes precedence when a Session carries both `parentSessionId` and a logical
+parent field. `openedByRootSessionId` alone never selects an archive target.
 
 ## Operation contract
 

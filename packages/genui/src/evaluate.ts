@@ -10,6 +10,7 @@
  * fails with a diagnostic instead of hanging the renderer.
  */
 import { GenuiError } from './errors.js';
+import { cleanJsxText, jsxName } from './jsx.js';
 
 /** Loose ESTree node; field access goes through the `field()` helper. */
 export interface AstNode {
@@ -43,6 +44,22 @@ export function isInterpretedFunction(value: unknown): value is InterpretedFunct
     typeof value === 'object' &&
     value !== null &&
     (value as InterpretedFunction).kind === 'genui-fn'
+  );
+}
+
+/** Returned by JSXElement / JSXFragment evaluated inside `{expr}`. */
+export interface EvaluatedElement {
+  readonly kind: 'genui-element';
+  readonly tag: string;
+  readonly props: Record<string, unknown>;
+  readonly children: unknown[];
+}
+
+export function isEvaluatedElement(value: unknown): value is EvaluatedElement {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as EvaluatedElement).kind === 'genui-element'
   );
 }
 
@@ -357,9 +374,88 @@ function evalNode(node: AstNode, env: Env, budget: Budget): unknown {
       return evalUpdate(node, env);
     case 'ThisExpression':
       return undefined;
+    case 'JSXElement':
+      return evalJsxElement(node, env, budget);
+    case 'JSXFragment':
+      return {
+        kind: 'genui-element',
+        tag: '#fragment',
+        props: {},
+        children: evalJsxChildren(field<AstNode[]>(node, 'children') ?? [], env, budget),
+      } satisfies EvaluatedElement;
     default:
       throw new EvalAbort(`unsupported expression '${node.type}'`, node);
   }
+}
+
+function evalJsxElement(node: AstNode, env: Env, budget: Budget): EvaluatedElement {
+  const opening = field<AstNode>(node, 'openingElement');
+  const tag = jsxName(field<AstNode>(opening, 'name'));
+  const props: Record<string, unknown> = {};
+  for (const attr of field<AstNode[]>(opening, 'attributes') ?? []) {
+    budget.step(attr);
+    if (attr.type === 'JSXSpreadAttribute') {
+      const spread = evalNode(field<AstNode>(attr, 'argument'), env, budget);
+      if (typeof spread === 'object' && spread !== null) {
+        for (const [key, val] of Object.entries(spread)) {
+          if (FORBIDDEN_KEYS.has(key)) throw new EvalAbort(`cannot set '${key}'`, attr);
+          props[key] = val;
+        }
+      }
+      continue;
+    }
+    const name = jsxName(field<AstNode>(attr, 'name'));
+    if (FORBIDDEN_KEYS.has(name)) throw new EvalAbort(`cannot set '${name}'`, attr);
+    const value = field<AstNode | null>(attr, 'value');
+    if (value === null) {
+      props[name] = true;
+    } else if (value.type === 'Literal') {
+      props[name] = field(value, 'value');
+    } else if (value.type === 'JSXExpressionContainer') {
+      const expr = field<AstNode>(value, 'expression');
+      props[name] = expr.type === 'JSXEmptyExpression' ? true : evalNode(expr, env, budget);
+    } else if (value.type === 'JSXElement' || value.type === 'JSXFragment') {
+      props[name] = evalNode(value, env, budget);
+    } else {
+      throw new EvalAbort(`unsupported attribute value on '${name}'`, value);
+    }
+  }
+  const children = evalJsxChildren(field<AstNode[]>(node, 'children') ?? [], env, budget);
+  return { kind: 'genui-element', tag, props, children };
+}
+
+function evalJsxChildren(children: AstNode[], env: Env, budget: Budget): unknown[] {
+  const out: unknown[] = [];
+  for (const child of children) {
+    budget.step(child);
+    switch (child.type) {
+      case 'JSXText': {
+        const text = cleanJsxText(field<string>(child, 'value'));
+        if (text !== undefined) out.push(text);
+        break;
+      }
+      case 'JSXElement':
+      case 'JSXFragment':
+        out.push(evalNode(child, env, budget));
+        break;
+      case 'JSXExpressionContainer': {
+        const expr = field<AstNode>(child, 'expression');
+        if (expr.type !== 'JSXEmptyExpression') {
+          out.push(evalNode(expr, env, budget));
+        }
+        break;
+      }
+      case 'JSXSpreadChild': {
+        const spread = evalNode(field<AstNode>(child, 'expression'), env, budget);
+        if (!isIterable(spread)) throw new EvalAbort('spread child is not iterable', child);
+        out.push(...(spread as Iterable<unknown>));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return out;
 }
 
 function makeFunction(node: AstNode, env: Env, budget: Budget): InterpretedFunction {

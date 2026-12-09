@@ -1,4 +1,6 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import type { RemoteMachineOffer } from '@lody/shared/e2ee-remote-pairing';
+import { ledgerSignerFor } from './ledger-signer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect, Exit, Result, Scope, ManagedRuntime } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -18,8 +20,9 @@ import {
   verifyLedger,
   hashRecordBytes,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
-  signLedgerSnapshot,
   prepareEpochEnvelope,
   authenticateInstallationReport,
   prepareDeviceAdmission,
@@ -35,7 +38,6 @@ import {
 import {
   PersonalCloseIncomplete,
   decodePersonalRequest,
-  encodePersonalInvitation,
   type PersonalPairingOffer,
 } from '@lody/e2ee-client';
 import { decodeE2eeIntentRecord, E2EE_INTENT_KIND, ScheduleDefinitionSchema } from '@lody/shared';
@@ -50,7 +52,6 @@ import type {
   E2eeMemberOffer,
   E2eeMemberRequest,
 } from '@lody/cloud-api';
-import { sha256 } from '@noble/hashes/sha2.js';
 
 const boundary = vi.hoisted(() => ({
   queued: undefined as (() => void) | undefined,
@@ -151,11 +152,12 @@ async function fixture() {
       encryptionPrivate: new Uint8Array(32).fill(9),
     })
   );
+  const desktopLedger = await run(ledgerSignerFor(desktop));
+  const desktopId = Result.getOrThrow(Bytes.deviceId(desktopLedger.deviceId));
   const epoch = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(42)));
   const signed = await run(
     signGenesisRecord({
-      signer: desktop,
-      encryptionPublicKey: desktop.enc,
+      signer: desktopLedger,
       initialKey: epoch,
       membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
       // The ledger user of the account that signs in on a new phone (account pairing).
@@ -176,10 +178,12 @@ async function fixture() {
   const records: Uint8Array[] = [signed.record];
   let request: ReturnType<typeof decodePersonalRequest> | undefined,
     requestHex = '',
-    invitation: string | null = null,
+    admitted = false,
     offline = false,
     // The backend's verdict on this phone's own device credential, once revoked or removed.
     credentialRefusal: string | null = null,
+    accountHistoryAfterRefusal = 0,
+    revokedOnLedger = false,
     // Refusals the backend gives to one operation name regardless of credential.
     refusals = new Map<string, string>(),
     // A team join on this phone: the key package it submitted last to the relay.
@@ -192,6 +196,7 @@ async function fixture() {
   // Further account workspaces the service lists, and every workspace whose history was read.
   const listed: { id: string; name: string; genesisHash: string }[] = [];
   const historyReads: string[] = [];
+  const positionalHistoryReads: string[] = [];
   const workspaceListReads = { count: 0 };
   const current = () =>
     Result.getOrThrow(
@@ -201,12 +206,38 @@ async function fixture() {
         checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
       })
     );
+  records.push(
+    await run(
+      signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(current(), desktopId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        desktopLedger
+      )
+    )
+  );
   const position = () => `p1:workspace-A:${records.length}:synthetic:0`;
+  records.push(
+    await run(
+      signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(current(), desktopId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        desktopLedger
+      )
+    )
+  );
   // Ledger user IDs are canonical base32 account IDs.
   const memberAccount = 'a1b2';
   const memberKey = () =>
     submitted
-      ? hex(decodeMemberKeyPackage(submitted).request.signingPublicKey.toBytes())
+      ? hex(decodeMemberKeyPackage(submitted).request.keyBundle.transportPublicKey)
       : undefined;
   const submissions: string[] = [];
   const rejected = new Set<string>();
@@ -214,7 +245,7 @@ async function fixture() {
   /** What the relay records for a package; `committed` follows the ledger. */
   const memberRequest = (keyPackageHex = submitted!): E2eeMemberRequest => {
     const { request: joining } = decodeMemberKeyPackage(keyPackageHex);
-    const signingPublicKey = hex(joining.signingPublicKey.toBytes());
+    const signingPublicKey = hex(joining.keyBundle.transportPublicKey);
     const requestId = hex(joining.requestId.toBytes());
     return {
       id: 'relay-join',
@@ -224,11 +255,12 @@ async function fixture() {
       signingPublicKey,
       requestId,
       source: 'link',
-      state: current().inspectState().devices.has(signingPublicKey)
-        ? 'committed'
-        : rejected.has(requestId)
-          ? 'rejected'
-          : 'pending',
+      state:
+        deviceByTransportKey(current().inspectState(), signingPublicKey) !== undefined
+          ? 'committed'
+          : rejected.has(requestId)
+            ? 'rejected'
+            : 'pending',
       expiresAt: joining.expiresAt ?? 0,
       // The relay's copy of the invitation this request answered (#4287).
       offer: memberInvitation,
@@ -245,7 +277,13 @@ async function fixture() {
       hold.entered.resolve();
       await hold.release.promise;
     }
-    const refused = refusals.get(name) ?? (input.credential ? credentialRefusal : null);
+    if (name === 'e2eeWorkspaces:history' && credentialRefusal && !input.credential)
+      accountHistoryAfterRefusal++;
+    const refused =
+      refusals.get(name) ??
+      (input.credential && !(name === 'e2eeWorkspaces:history' && revokedOnLedger)
+        ? credentialRefusal
+        : null);
     if (refused) throw new Refusal(refused);
     if (name.startsWith('e2eeMachinePairing:')) {
       if (name === 'e2eeMachinePairing:begin') {
@@ -285,7 +323,11 @@ async function fixture() {
       workspaceListReads.count += 1;
       return [{ id: offer.workspaceId, name: 'Team A', genesisHash: offer.genesisHash }, ...listed];
     }
-    if (name === 'e2eeWorkspaces:history') historyReads.push(String(input.workspaceId));
+    if (name === 'e2eeWorkspaces:history') {
+      historyReads.push(String(input.workspaceId));
+      if (typeof input.fromIndex === 'number')
+        positionalHistoryReads.push(String(input.workspaceId));
+    }
     if (name === 'e2eeAccountPairing:submit') {
       pairingSubmission = input as E2eeAccountPairingRequests['submit'];
       return {
@@ -311,7 +353,6 @@ async function fixture() {
             invitations: pairingPublished.invitations.map((item) => ({
               workspaceId: item.workspaceId,
               genesisHash: item.genesisHash,
-              invitationHex: item.invitationHex,
             })),
           },
         ],
@@ -328,19 +369,28 @@ async function fixture() {
         ...request,
         accountId: 'account-A',
         requestHex,
-        status: name.endsWith(':cancel') ? 'cancelled' : invitation ? 'published' : 'pending',
-        invitationHex: invitation,
-        publisher: invitation ? offer.endorser : null,
+        status: name.endsWith(':cancel') ? 'cancelled' : admitted ? 'admitted' : 'pending',
+        invitationHex: null,
+        publisher: null,
       };
     }
     if (name === 'e2eeWorkspaces:history') {
-      const start = input.after ? Number(String(input.after).split(':')[2]) : 0;
+      const start =
+        typeof input.fromIndex === 'number'
+          ? input.fromIndex
+          : input.after
+            ? Number(String(input.after).split(':')[2])
+            : 0;
+      const sliced =
+        typeof input.limit === 'number'
+          ? records.slice(start, start + input.limit)
+          : records.slice(start);
       return {
         workspaceId: offer.workspaceId,
         genesisHash: offer.genesisHash,
         checkpoint: { headHash: hex(current().head.toBytes()), length: records.length },
         startIndex: start,
-        recordsHex: records.slice(start).map(hex),
+        recordsHex: sliced.map(hex),
         position: position(),
         nextCursor: null,
         ledgerCapacity: {
@@ -353,22 +403,24 @@ async function fixture() {
     }
     const recipient = request?.signingPublicKey ?? pairedDevice ?? memberKey();
     if (!recipient) throw new Error('missing request');
+    const recipientId = () => deviceByTransportKey(current().inspectState(), recipient)?.deviceId;
     if (name === 'e2eeMailbox:fetch') {
-      if (!current().inspectState().devices.has(recipient)) throw new Error('not approved');
+      const target = recipientId();
+      if (!target) throw new Error('not approved');
       const frame = await run(
         prepareEpochEnvelope({
           context: {
             genesis: signed.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: desktop.publicKey,
-            recipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            sender: desktopId,
+            recipient: target,
           },
           key: epoch,
-          signer: desktop,
+          signer: desktopLedger,
           ledger: () => Effect.succeed(current()),
         })
       );
-      return { items: [{ sender: offer.endorser, frameHex: hex(frame) }], next: null };
+      return { items: [{ sender: hex(desktopId.toBytes()), frameHex: hex(frame) }], next: null };
     }
     if (name === 'e2eeMailbox:report') {
       await run(
@@ -376,7 +428,7 @@ async function fixture() {
           authenticateInstallationReport({
             view: current(),
             genesis: signed.genesis,
-            authenticatedRecipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            authenticatedRecipient: recipientId()!,
             report: raw(String(input.reportHex)),
           })
         )
@@ -440,30 +492,20 @@ async function fixture() {
     if (!request) throw new Error('missing request');
     const r = request;
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'personal',
-        signingPublicKey: Result.getOrThrow(Bytes.signingPublicKey(raw(r.signingPublicKey))),
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(r.encryptionPublicKey))
-        ),
-        possessionSignature: Result.getOrThrow(Bytes.signature(raw(r.possessionSignature))),
+        keyBundle: Result.getOrThrow(evidenceKeyBundle(raw(r.possessionEvidence))),
+        possessionDigest: possessionDigestOf(raw(r.possessionEvidence)),
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
-    const receipt = await run(
-      signLedgerSnapshot({ signer: desktop, ledger: () => Effect.succeed(current()) })
-    );
-    invitation = encodePersonalInvitation({
-      ...receipt,
-      workspaceId: offer.workspaceId,
-      offset: position(),
-    });
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
+    admitted = true;
   };
   /** The desktop approves the new phone's account-pairing request for the code it shows:
    * it checks the request tag, signs the personal `AdmitDevice`, and publishes the tagged
    * approval with a signed snapshot invitation, or none (`history`, a Member approver). */
-  const approveAccountPairing = async (pairingString: string, delivery: 'snapshot' | 'history') => {
+  const approveAccountPairing = async (pairingString: string) => {
     const submitted = pairingSubmission!;
     expect(submitted.deviceName).toBe('Lody iOS');
     const keys = Result.getOrThrow(
@@ -473,34 +515,25 @@ async function fixture() {
     Result.getOrThrow(verifyPairingRequestTag(keys, pairing, raw(submitted.requestTagHex)));
     const row = pairing.rows.find((item) => hex(item.genesis) === offer.genesisHash)!;
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'personal',
-        signingPublicKey: Result.getOrThrow(Bytes.signingPublicKey(row.signingPublicKey)),
-        encryptionPublicKey: Result.getOrThrow(Bytes.encryptionPublicKey(row.encryptionPublicKey)),
-        possessionSignature: Result.getOrThrow(Bytes.signature(row.possessionProof)),
+        keyBundle: Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)),
+        possessionDigest: possessionDigestOf(row.possessionEvidence),
       })
     );
-    const record = await run(signLedgerRecord(proposal, desktop));
+    const record = await run(signLedgerRecord(proposal, desktopLedger));
     records.push(record);
-    pairedDevice = hex(row.signingPublicKey);
-    let invitationBytes = Uint8Array.of(0);
-    if (delivery === 'snapshot') {
-      const receipt = await run(
-        signLedgerSnapshot({ signer: desktop, ledger: () => Effect.succeed(current()) })
-      );
-      invitationBytes = raw(
-        encodePersonalInvitation({ ...receipt, workspaceId: offer.workspaceId, offset: position() })
-      );
-    }
+    pairedDevice = hex(
+      Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)).transportPublicKey
+    );
     const approval = {
       requestDigest: Result.getOrThrow(pairingRequestDigest(pairing)),
-      approverSigningPublicKey: desktop.publicKey.toBytes(),
+      approverDeviceId: desktopLedger.deviceId,
       rows: [
         {
           genesis: row.genesis,
           admissionRecordHash: hashRecordBytes(record).toBytes(),
-          invitationDigest: delivery === 'snapshot' ? sha256(invitationBytes) : new Uint8Array(32),
         },
       ],
     };
@@ -513,7 +546,6 @@ async function fixture() {
           workspaceId: offer.workspaceId,
           credential: 'synthetic-desktop-credential',
           genesisHash: offer.genesisHash,
-          invitationHex: hex(invitationBytes),
         },
       ],
     };
@@ -523,13 +555,14 @@ async function fixture() {
   const revokePhone = async () => {
     if (!request) throw new Error('missing request');
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'RevokeDevice',
-        target: Result.getOrThrow(Bytes.signingPublicKey(raw(request.signingPublicKey))),
+        target: Result.getOrThrow(Bytes.deviceId(raw(request.deviceId))),
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     credentialRefusal = 'e2ee_device_revoked';
+    revokedOnLedger = true;
   };
   /** Admits a synthetic machine device; returns its ledger key (the iroh EndpointId). */
   const addMachine = async (machineId: string) => {
@@ -543,29 +576,27 @@ async function fixture() {
       prepareDeviceAdmission({
         genesis: signed.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
-        encryptionPublicKey: machine.enc,
         kind: 'machine',
         machineId,
-        signer: machine,
+        signer: await run(ledgerSignerFor(machine)),
       })
     );
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'machine',
         machineId,
         replaces: null,
-        signingPublicKey: machine.publicKey,
-        encryptionPublicKey: machine.enc,
-        possessionSignature: proof.possessionSignature,
+        keyBundle: proof.command.keyBundle,
+        possessionDigest: proof.command.possessionDigest,
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     return hex(machine.publicKey.toBytes());
   };
   /** A link invitation from the genesis owner for this account to join the team. */
   const memberInvitation: E2eeMemberOffer = {
-    version: 1,
+    version: 2,
     workspaceId: offer.workspaceId,
     genesisHash: offer.genesisHash,
     genesisRecordHex: offer.genesisRecordHex,
@@ -573,18 +604,20 @@ async function fixture() {
     token: 'cd'.repeat(32),
     mode: 'link',
     expiresAt: 9000000000000,
+    checkpointPosition: 0,
+    checkpointHash: offer.genesisHash,
   };
   /** The genesis owner signs the real AdmitMember for exactly the submitted package. */
   const admitMember = async () => {
     const { request: joining } = decodeMemberKeyPackage(submitted!);
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitMember',
         membershipId: Result.getOrThrow(Bytes.membershipId(joining.requestId.toBytes())),
         request: joining,
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
   };
   return {
     client,
@@ -601,6 +634,7 @@ async function fixture() {
       listed.push(workspace);
     },
     historyReads,
+    positionalHistoryReads,
     workspaceListReads,
     /** A new phone of the account that owns this workspace's ledger membership. */
     pairedSession: createStore<PlatformSessionState>({
@@ -608,6 +642,7 @@ async function fixture() {
       user: { id: pairedAccount, name: 'A', email: 'a@example.test' },
     }),
     revokePhone,
+    accountHistoryAfterRefusal: () => accountHistoryAfterRefusal,
     /** The backend refuses this phone's credential without a ledger record (yet). */
     refuseCredential: (code: string | null) => {
       credentialRefusal = code;
@@ -666,7 +701,7 @@ it('assembles the real public host with native custody through approval, keys, c
   await expect(first.runtime.preparePersonalJoin!(f.offer)).resolves.toMatchObject({
     status: 'pending',
   });
-  expect(f.plugin.wraps).toBe(3);
+  expect(f.plugin.wraps).toBe(4);
   await expect(first.runtime.open(id)).rejects.toBeDefined();
   await f.approve();
   await expect(
@@ -733,7 +768,7 @@ it('assembles the real public host with native custody through approval, keys, c
     })
   );
   expect(declaration?.kind).toBe(E2EE_INTENT_KIND.scheduleDeclaration);
-  expect(declaration?.signature).toHaveLength(64);
+  expect(declaration?.signature).toHaveLength(96);
   // Machine sharing is the shared host every Web/mobile runtime carries (#4303, #4306).
   expect(first.runtime.readMachineSharing).toBeTypeOf('function');
   // Without a native iroh port the facade offers no route, so sends stay on Streams.
@@ -743,7 +778,7 @@ it('assembles the real public host with native custody through approval, keys, c
   f.offline();
   const reopened = f.boot();
   await expect(reopened.runtime.open(id)).resolves.toMatchObject({ hasCurrentKey: true });
-  expect(f.plugin.wraps).toBe(4);
+  expect(f.plugin.wraps).toBe(5);
   const offlinePlain = await reopened.runtime.openContent(id, {
     room,
     context,
@@ -940,7 +975,7 @@ it('reopens immediately after a pending native reader is confirmed closed withou
   await expect(
     reopened.runtime.open(id, undefined, 'account-A', 'new-reader')
   ).resolves.toMatchObject({ workspaceId: id });
-  expect(f.plugin.wraps).toBe(3);
+  expect(f.plugin.wraps).toBe(4);
 });
 
 it('keeps an incomplete native-close owner until actual drain and then allows the exact scope to reopen', async () => {
@@ -1032,7 +1067,7 @@ it('forgets a fenced reader after incomplete close and can reopen after a later 
       epochEntered.resolve();
       await epochRelease.promise;
     }
-    if (holdSigning && input.purpose === 'signing-private-key') {
+    if (holdSigning && input.purpose === 'transport-private-key') {
       holdSigning = false;
       signingEntered.resolve();
       await signingRelease.promise;
@@ -1092,7 +1127,7 @@ it('forgets a fenced reader after incomplete close and can reopen after a later 
     await expect(app.runtime.open(id, undefined, 'account-A', 'reader-D')).resolves.toMatchObject({
       workspaceId: id,
     });
-    expect(f.plugin.wraps).toBe(4);
+    expect(f.plugin.wraps).toBe(5);
   } finally {
     epochRelease.resolve();
     signingRelease.resolve();
@@ -1194,7 +1229,7 @@ it('reacquires only after confirmed close when a queued reader becomes the next 
     native = f.plugin.unwrap.bind(f.plugin);
   let signing = 0;
   f.plugin.unwrap = async (input) => {
-    if (input.purpose === 'signing-private-key') {
+    if (input.purpose === 'transport-private-key') {
       signing++;
       if (signing === 1) {
         aEntered.resolve();
@@ -1425,7 +1460,7 @@ async function expectUnlocked(runtime: E2eeWorkspaceRuntime, id: string) {
   }
 }
 
-it('a new phone requests account pairing for every account workspace, and a desktop approval with a snapshot unlocks it', async () => {
+it('a new phone requests account pairing for every account workspace, and a desktop approval unlocks it from verified history', async () => {
   const f = await fixture(),
     id = f.offer.workspaceId;
   const phone = f.boot(undefined, f.pairedSession);
@@ -1442,11 +1477,12 @@ it('a new phone requests account pairing for every account workspace, and a desk
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
     status: 'waiting',
   });
-  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''), 'snapshot');
+  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''));
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
     status: 'joined',
     workspaces: [{ workspaceId: id, state: 'joined' }],
   });
+  expect(f.positionalHistoryReads).toContain(id);
   await expectUnlocked(phone.runtime, id);
 });
 
@@ -1461,7 +1497,7 @@ it('a new phone pairing for one named workspace joins through a history-only app
   expect(requested.workspaces.map((workspace) => workspace.workspaceId)).toEqual([id]);
   // Only the named workspace prepares an identity; the other listed one is never touched.
   expect(f.historyReads).not.toContain('workspace-B');
-  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''), 'history');
+  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''));
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
     status: 'joined',
   });
@@ -1543,13 +1579,14 @@ async function pairedPhone() {
 it('a revoked phone reads the signed revocation despite its refused credential, stops routing its pairing and refuses with the exact code', async () => {
   const { f, first, id } = await pairedPhone();
   await f.revokePhone();
-  // The credential-bound history is refused; the same history under the account login still
-  // delivers the desktop-signed record, verified against the pinned genesis.
+  // The revoked credential still reads history up to its revocation record; the client never
+  // re-reads it under the account login.
   const refreshed = await first.runtime.refresh(id).then(
     () => null,
     (error: unknown) => error
   );
   expect(refreshed).toSatisfy(exactLoss('e2ee_device_revoked'));
+  expect(f.accountHistoryAfterRefusal()).toBe(0);
   // Same offer and genesis, no longer routed as ready: never deleted, never swapped.
   expect(await pinOf(id)).toEqual({
     version: 1,
@@ -1771,7 +1808,7 @@ it('finishes a retained account request and installs its key while workspace dir
     workspace: { workspaceId: id, name: 'Team A', genesisHash: f.offer.genesisHash },
   });
   expect(f.workspaceListReads.count).toBe(1);
-  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''), 'history');
+  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''));
   f.workspaceListReads.count = 0;
   f.refuse('e2eeMembers:workspaces', 'directory_unavailable');
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({

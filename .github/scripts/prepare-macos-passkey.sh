@@ -75,7 +75,9 @@ fi
 
 addon_dir="${RUNNER_TEMP}/passkey-addons"
 rm -rf "${addon_dir}"
-node apps/electron/scripts/build-passkey-addons.mjs --out "${addon_dir}" --arches arm64,x64
+passkey_arches_raw="${LODY_PASSKEY_ARCHES:-arm64,x64}"
+passkey_arches_csv="$(printf '%s' "${passkey_arches_raw}" | tr '[:space:]' ',' | tr -s ',' | sed -e 's/^,//' -e 's/,$//')"
+node apps/electron/scripts/build-passkey-addons.mjs --out "${addon_dir}" --arches "${passkey_arches_csv}"
 
 {
   echo "LODY_ENABLE_PASSKEY=1"
@@ -83,4 +85,4 @@ node apps/electron/scripts/build-passkey-addons.mjs --out "${addon_dir}" --arche
   echo "LODY_PASSKEY_PROVISIONING_PROFILE=${profile_path}"
 } >> "$GITHUB_ENV"
 
-echo "Prepared macOS Passkey provisioning profile and native addons (arm64, x64)"
+echo "Prepared macOS Passkey provisioning profile and native addons (${passkey_arches_csv})"

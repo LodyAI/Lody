@@ -22,8 +22,8 @@ converted into a task in one step.
   as 日记), since 今天 reads oddly as a noun and 日志 suggests logs; the current day's heading stays 今天 and the
   return button 回到今天.
 - The "Open Today" shortcut defaults to `⌘⇧D` (`Ctrl+Shift+D` on Windows/Linux; D for Daily, as Roam and Tana
-  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Keyboard
-  shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
+  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Preferences →
+  Keyboard shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
   column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.
@@ -386,17 +386,27 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   `Today/Stress` story holds the benchmark outline.
 - The sidebar's pinned-row pointer drag bridge currently delivers only on release; it needs a hover callback to
   draw the insertion line. The change runs through pinned-section dragging and needs regression coverage there.
-- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>` and register it in
-  [deep links](deep-links.md); its userId accepts normalized `%XX` encoding, a deliberate exception to session links.
-- No MCP tools are exposed; agents cannot read or write Today.
+- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>[&focus=<encodedFocus>]` and register it in
+  [deep links](deep-links.md); its `userId` and optional `focus` (`day` or `<counter>@<peer>`) accept normalized `%XX`
+  encoding, a deliberate exception to session links. Chat Markdown renders these links as clickable chips in live
+  workspaces and inert chips in read-only shares.
+- CLI and MCP access (owner decision 2026-12-07): expose `lody today` (`[read]`, `list`, `search`, `export`, `open`,
+  `add`, `edit`, `todo`, `move`, `rm`) and two thin daemon-routed MCP tools (`lody_today` read-only and
+  `lody_today_edit` write, plus `lody_catalog` `members`) over one shared `TodayCommandService`. Members may read and
+  write any workspace member's Today subject to workspace write authorization; session mentions respect
+  `resolveSessionVisibilityState` and redact deleted or inaccessible sessions to `Unavailable`. Reads never register
+  empty pages, `export`/`search`/`rm` traverse `getAllNodes()` (including folded subtrees), `add` creates a single node
+  unless `--outline` is passed, `move` is same-page only in v1, and `lody export` includes `today/` unless `--no-today`
+  is passed.
 
 ## Out of scope
 
 - Inline formatting, images, a link on text other than its address, embeds beyond YouTube and X, and embeds
   on mobile. Hiding or archiving done nodes; completing a parent does not touch its children.
-- Moving to tomorrow or to a chosen date; a backlog area; rolling unfinished items over automatically.
+- Moving to tomorrow or to a chosen date in CLI/MCP (`move` is same-page only in v1); CLI `convert` to task; a backlog
+  area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
-- Agents reading or writing Today; Today in encrypted workspaces on native iOS (ships with native E2EE).
+- Today in encrypted workspaces on native iOS (ships with native E2EE).
 
 ## Open question
 

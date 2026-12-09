@@ -70,6 +70,19 @@ const safeNames = new Map([
 // Exact non-React owners, not a blanket bypass for new APIs. See --inventory.
 const exceptions = new Map([
   [
+    'apps/electron/src/main/services/native-cloud-access.ts',
+    new Map(
+      [
+        'machines:listVisibleMachines',
+        'localProjects:listVisibleLocalProjects',
+        'machines:listSessionAccess',
+      ].map((name) => [
+        name,
+        'Electron main native plaintext-cloud session visibility check; only invoked after E2EE-identity refusal and authenticated plaintext /api/loro-streams/token classification.',
+      ])
+    ),
+  ],
+  [
     'apps/cli/src/lib/github-token-manager.ts',
     new Map([
       ...[

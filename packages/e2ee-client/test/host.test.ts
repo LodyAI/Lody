@@ -5,18 +5,18 @@ import type {
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
-import { signLedgerSnapshot } from '@lody/e2ee-core/protocol';
+import { LocalCryptoWork } from '@lody/e2ee-core/services';
+import { boundedBy } from '../src/deadline';
+import { Bytes, deviceIdHex } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
-import {
-  encodePersonalInvitation,
-  verifyPersonalApproval,
-  type PersonalPairingOffer,
-} from '../src/pairing';
+import { captureOpen, captureSeal } from '../src/runtime-input';
+import { type PersonalPairingOffer } from '../src/pairing';
 
 const hex = (a: Uint8Array) => Buffer.from(a).toString('hex');
 describe('portable personal host admission boundary', () => {
-  it('never substitutes login, an endorsed snapshot or a foreign device for exact personal admission', async () => {
+  it('never substitutes login or a foreign device for exact personal admission', () => {
     const f = envelopeFixture();
     const offer: PersonalPairingOffer = {
       version: 1,
@@ -27,44 +27,41 @@ describe('portable personal host admission boundary', () => {
       membershipId: '0a'.repeat(16),
       pairingSessionId: '11'.repeat(16),
     };
-    const receipt = {
-      workspaceId: offer.workspaceId,
-      ...(await Effect.runPromise(
-        signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-      )),
-      offset: 'opaque/approved',
-    };
-    const approval = Result.getOrThrow(verifyPersonalApproval(offer, receipt));
+    const view = f.view();
     const binding = {
       accountId: 'A',
       workspaceId: offer.workspaceId,
       genesis: f.context.genesis,
       device: f.phone.publicKey,
+      deviceId: f.phone.deviceId,
       installationId: 'aa'.repeat(32),
     };
     const request = {
       ...offer,
+      deviceId: hex(f.phone.deviceId.toBytes()),
       signingPublicKey: hex(f.phone.raw),
-      encryptionPublicKey: f
-        .view()
-        .inspectState()
-        .devices.get(hex(f.phone.raw))!
-        .encryptionPublicKey.toBytes()
-        .reduce((s, n) => s + n.toString(16).padStart(2, '0'), ''),
     };
-    expect(Result.isSuccess(assertPersonalAdmission(binding, request, approval.view))).toBe(true);
+    expect(Result.isSuccess(assertPersonalAdmission(binding, request, view))).toBe(true);
     for (const wrong of [
       { ...request, membershipId: 'bb'.repeat(16) },
-      { ...request, encryptionPublicKey: 'cc'.repeat(32) },
       { ...request, signingPublicKey: hex(f.owner.raw) },
+      { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
     ])
-      expect(Result.isFailure(assertPersonalAdmission(binding, wrong, approval.view))).toBe(true);
+      expect(Result.isFailure(assertPersonalAdmission(binding, wrong, view))).toBe(true);
     expect(
       Result.isFailure(
-        assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, approval.view)
+        assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, view)
       )
     ).toBe(true);
-    expect(encodePersonalInvitation(receipt).length).toBeGreaterThan(0);
+    expect(
+      Result.isFailure(
+        assertPersonalAdmission(
+          { ...binding, deviceId: f.owner.deviceId },
+          { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
+          view
+        )
+      )
+    ).toBe(true);
   });
   it('replays every full-history signature from its independent genesis and rejects incomplete/malformed pages', async () => {
     const f = envelopeFixture();
@@ -212,7 +209,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
           );
           const envelopes = new Map<
             number,
-            { sender: typeof f.owner.publicKey; frame: Uint8Array }
+            { sender: typeof f.owner.deviceId; frame: Uint8Array }
           >();
           const fetchEnvelope: import('@lody/e2ee-core').WorkspaceRecoveryInput['fetchCurrentEnvelope'] =
             (recipient, epoch, _identity, credential) =>
@@ -220,11 +217,11 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
                 credential.fill(0);
                 if (!envelopes.has(epoch) && epoch === 0)
                   envelopes.set(epoch, {
-                    sender: f.owner.publicKey,
+                    sender: f.owner.deviceId,
                     frame: yield* prepareEpochEnvelope({
                       context: { ...f.context, recipient },
                       key: f.secret,
-                      signer: f.owner.signer,
+                      signer: f.owner.ledgerSigner,
                       ledger: () => Effect.sync(view),
                     }),
                   });
@@ -241,7 +238,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             local,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             installed,
             trust: {
@@ -254,13 +251,15 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             submitOriginal: submit,
           });
           yield* setup.setup();
-          const recoveryKey = [...view().inspectState().devices].find(
-            ([, device]) => device.kind === 'recovery'
-          )![0];
+          const recoveryKey = deviceIdHex(
+            [...view().inspectState().devices.values()].find(
+              (device) => device.kind === 'recovery'
+            )!.deviceId
+          );
           const body = ok(
             encodeCbor([
               view().head.toBytes(),
-              f.owner.raw,
+              f.owner.deviceId.toBytes(),
               [
                 7,
                 1,
@@ -277,18 +276,18 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             ])
           );
           records.push(
-            yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.signer)
+            yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.ledgerSigner)
           );
           const latest = {
-            sender: f.owner.publicKey,
+            sender: f.owner.deviceId,
             frame: yield* prepareEpochEnvelope({
               context: {
                 ...f.context,
                 epoch: ok(Bytes.epochNumber(1)),
-                recipient: ok(Bytes.signingPublicKey(Buffer.from(recoveryKey, 'hex'))),
+                recipient: ok(Bytes.deviceId(Buffer.from(recoveryKey, 'hex'))),
               },
               key: next,
-              signer: f.owner.signer,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.sync(view),
             }),
           };
@@ -297,7 +296,10 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             failAdoption = failure === 'adopt-failure';
           const personal = {
             ...f.ed(23).signer,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(23))),
+            encryptionPublicKey: ok(
+              Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(23))!)
+            ),
+            ledgerSigner: f.ed(23).ledgerSigner,
           };
           const target: import('../src/recovery-restore').RecoveryRestoreTarget = {
             id: 'workspace',
@@ -312,7 +314,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
                 yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()));
                 return {
                   personal,
-                  personalSigner: personal,
+                  personalSigner: personal.ledgerSigner,
                   ledger: () => Effect.sync(view),
                   installed: keys,
                   fetchCurrentEnvelope: fetchEnvelope,
@@ -581,5 +583,91 @@ describe('vault replacement resilience under per-workspace access loss', () => {
     );
     expect(Result.isFailure(abandonFailed)).toBe(true);
     expect(abandonCalledOn503).toBe(0);
+  });
+
+  it('admits roost update_batch rooms and rejects roost snapshot contexts in runtime-input', () => {
+    const updateContext = {
+      protocol: 'loro-streams-crdt-payload-protection' as const,
+      version: 2 as const,
+      kind: 'update_batch' as const,
+    };
+    const snapshotContext = {
+      protocol: 'loro-streams-crdt-payload-protection' as const,
+      version: 2 as const,
+      kind: 'snapshot' as const,
+    };
+    const roostRoom = { kind: 'roost' as const, streamId: 'ws-1:sh:sess-1' };
+
+    const validSeal = captureSeal({
+      epoch: 0,
+      room: roostRoom,
+      context: updateContext,
+      plaintext: Uint8Array.of(1, 2, 3),
+      additionalData: Uint8Array.of(4),
+    });
+    expect(Result.isSuccess(validSeal)).toBe(true);
+
+    const validOpen = captureOpen({
+      room: roostRoom,
+      context: updateContext,
+      header: Uint8Array.of(3),
+      sealed: Uint8Array.of(1, 2, 3),
+      additionalData: Uint8Array.of(4),
+    });
+    expect(Result.isSuccess(validOpen)).toBe(true);
+
+    expect(
+      Result.isFailure(
+        captureSeal({
+          epoch: 0,
+          room: roostRoom,
+          context: snapshotContext,
+          plaintext: Uint8Array.of(1, 2, 3),
+          additionalData: Uint8Array.of(4),
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        captureOpen({
+          room: roostRoom,
+          context: snapshotContext,
+          header: Uint8Array.of(4),
+          sealed: Uint8Array.of(1, 2, 3),
+          additionalData: Uint8Array.of(4),
+        })
+      )
+    ).toBe(true);
+  });
+});
+
+describe('remote round deadline', () => {
+  const round = (remote: number, local: number) =>
+    Effect.gen(function* () {
+      yield* Effect.sleep(remote / 2);
+      const port = yield* Effect.serviceOption(LocalCryptoWork);
+      yield* port._tag === 'Some' ? port.value.run(Effect.sleep(local)) : Effect.sleep(local);
+      yield* Effect.sleep(remote / 2);
+      return 'published' as const;
+    });
+  const run = (remote: number, local: number) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(
+          Effect.result(boundedBy({ remoteMs: 30_000 })(round(remote, local)))
+        );
+        yield* TestClock.adjust(remote + local + 1_000);
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(TestClock.layer()))
+    );
+  it('counts only remote waiting: 40 s of rotation crypto does not end a 20 s round', async () => {
+    expect(await run(20_000, 40_000)).toEqual(Result.succeed('published'));
+  });
+  it('still ends a round whose remote waits alone exceed the deadline', async () => {
+    const outcome = await run(31_000, 0);
+    expect(Result.isFailure(outcome)).toBe(true);
+    if (Result.isFailure(outcome))
+      expect(outcome.failure).toMatchObject({ code: 'network', cause: 'deadline' });
   });
 });

@@ -325,10 +325,20 @@ export interface LedgerFeedContents {
 export class LedgerFeedStore extends Context.Service<
   LedgerFeedStore,
   {
-    /** All contents, or `null` if never initialized. Fails `capacity` past `maxRecords`. */
-    load(maxRecords: number): Effect.Effect<LedgerFeedContents | null, LocalStoreError>;
+    /** All contents, or `null` if never initialized. Fails `capacity` past `maxRecords` or `maxBytes`. */
+    load(
+      maxRecords: number,
+      maxBytes?: number
+    ): Effect.Effect<LedgerFeedContents | null, LocalStoreError>;
     /** The stored tail only, or `null` if never initialized. */
     tail(): Effect.Effect<LedgerFeedTail | null, LocalStoreError>;
+    /**
+     * The stored original record that ends the ledger at `count` records, or
+     * `null` when the origin covers it or the tail has not reached it. Optional;
+     * `LedgerSubmission` uses it to decide an append by exact bytes without
+     * re-reading history after a restart.
+     */
+    recordAt?(count: number): Effect.Effect<Uint8Array | null, LocalStoreError>;
     /** Store the origin of an empty feed (`conflict` if already initialized). */
     initialize(
       origin: Uint8Array,

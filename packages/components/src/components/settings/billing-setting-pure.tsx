@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { FREE_SESSION_LIMIT_PER_WORKSPACE, FREE_WORKSPACE_MEMBER_LIMIT } from '@lody/shared';
-import { ArrowLeftRight, Check } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, Check } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -47,7 +47,21 @@ const styles = stylex.create({
     paddingBlock: space[3],
   },
   bannerMark: { marginTop: '2px', color: colors.accent },
+  bannerMarkDanger: {
+    width: '16px',
+    height: '16px',
+    flexShrink: 0,
+    marginTop: '2px',
+    color: colors.destructive,
+  },
   bannerText: { flexGrow: 1, minWidth: 0 },
+  bannerActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    flexShrink: 0,
+  },
 
   planHeading: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   planName: { margin: 0, fontSize: '1.125em', lineHeight: type.leading, color: colors.label },
@@ -103,6 +117,22 @@ const styles = stylex.create({
     fontSize: 'inherit',
     cursor: { default: 'pointer', ':disabled': 'default' },
     opacity: { default: 1, ':hover': 0.8, ':disabled': control.disabledOpacity },
+  },
+  metricLink: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: space[2],
+    width: '100%',
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
   },
   glyphSmall: { width: '12px', height: '12px', flexShrink: 0 },
   danger: { color: colors.destructive },
@@ -260,7 +290,7 @@ const styles = stylex.create({
 });
 
 export type BillingInterval = 'month' | 'year';
-export type BillingPendingAction = 'checkout' | 'portal' | null;
+export type BillingPendingAction = 'checkout' | 'portal' | 'billing_details' | null;
 
 export interface BillingOverviewData {
   billingAccountId: string | null;
@@ -300,6 +330,8 @@ export interface BillingOverviewData {
   currentPeriodEnd: number | null;
   seatCount: number;
   canManageBilling: boolean;
+  /** Backend has a dedicated billing-details-only Stripe Billing Portal configuration enabled. */
+  billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
   pricing: {
     monthlyAmountCents: number;
@@ -394,6 +426,10 @@ export interface BillingSettingsViewProps {
   switchIntervalPending: boolean;
   /** Opens the Stripe payment-method-only Portal. */
   onPaymentMethod?: () => void;
+  onOpenPeopleSettings?: () => void;
+  onOpenUsageSettings?: () => void;
+  /** Opens the restricted Stripe billing-details-only Portal (`flow: "billing_details"`). */
+  onBillingDetails?: () => void;
   /** Opens the cancel-at-period-end confirmation dialog (container-owned). */
   onCancelSubscription: () => void;
   /** Undoes a scheduled cancel-at-period-end. */
@@ -562,6 +598,9 @@ export function BillingSettingsView({
   onSwitchInterval,
   switchIntervalPending,
   onPaymentMethod,
+  onOpenPeopleSettings,
+  onOpenUsageSettings,
+  onBillingDetails,
   onCancelSubscription,
   onResumeSubscription,
   onRedeemCode,
@@ -606,6 +645,15 @@ export function BillingSettingsView({
   // owner never briefly reads "you can't upgrade this workspace".
   const permissionBlocked = !canManage && canManageBillingKnown;
   const isPastDue = overview.subscriptionStatus === 'past_due';
+  const openInvoices = (invoices ?? []).filter(
+    (invoice) => invoice.status === 'open' && (invoiceDisplayAmount(invoice) ?? 0) > 0
+  );
+  const primaryOpenInvoice = openInvoices[0] ?? null;
+  const primaryOpenInvoicePayUrl = primaryOpenInvoice?.hostedInvoiceUrl?.startsWith('https://')
+    ? primaryOpenInvoice.hostedInvoiceUrl
+    : null;
+  const showOpenInvoiceBanner =
+    canManage && openInvoices.length > 0 && !externalCheckoutPending && !paymentProcessing;
   const isPromotional = overview.entitlementSource === 'stripe_gift';
   const giftEnd = overview.giftEndsAt ?? overview.promotionalEntitlementEndsAt;
   const hasGiftTimeline = giftEnd !== null && giftEnd > Date.now();
@@ -895,6 +943,58 @@ export function BillingSettingsView({
         </CompactSection>
       ) : null}
 
+      {/* Open / unpaid invoices — surface a direct pay action even when the
+          subscription itself is active (e.g. standalone seat or settled mixed invoices). */}
+      {showOpenInvoiceBanner && primaryOpenInvoice ? (
+        <CompactSection>
+          <div role="status" {...stylex.props(styles.banner)}>
+            <AlertCircle aria-hidden="true" {...stylex.props(styles.bannerMarkDanger)} />
+            <div {...stylex.props(styles.bannerText)}>
+              <p {...stylex.props(surface.rowLabel)}>
+                {openInvoices.length === 1
+                  ? t('billing.openInvoiceBannerTitle')
+                  : t('billing.openInvoicesBannerTitle', { count: openInvoices.length })}
+              </p>
+              <p {...stylex.props(surface.rowHelper)}>
+                {openInvoices.length === 1
+                  ? t('billing.openInvoiceBannerDescription', {
+                      amount: formatInvoiceAmount(
+                        invoiceDisplayAmount(primaryOpenInvoice),
+                        primaryOpenInvoice.currency
+                      ),
+                    })
+                  : t('billing.openInvoicesBannerDescription', { count: openInvoices.length })}
+              </p>
+            </div>
+            <div {...stylex.props(styles.bannerActions)}>
+              {onViewInvoice ? (
+                <Button
+                  variant={
+                    primaryOpenInvoicePayUrl && openInvoices.length === 1 ? 'secondary' : 'primary'
+                  }
+                  size="small"
+                  onClick={() => onViewInvoice(primaryOpenInvoice)}
+                >
+                  {t('billing.openInvoiceView')}
+                </Button>
+              ) : null}
+              {openInvoices.length === 1 && primaryOpenInvoicePayUrl ? (
+                <Button
+                  variant="primary"
+                  size="small"
+                  nativeButton={false}
+                  render={
+                    <a href={primaryOpenInvoicePayUrl} target="_blank" rel="noopener noreferrer" />
+                  }
+                >
+                  {t('billing.invoicePay')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </CompactSection>
+      ) : null}
+
       {/* One plan card for gift, paid and free states: identity and narrative
           on the left, the one dated fact a subscriber acts on on the right.
           Pending and past-due states keep their status copy in the narrative. */}
@@ -957,7 +1057,17 @@ export function BillingSettingsView({
                 </span>
               ) : null}
               {showInlinePlanStatusDetail ? (
-                <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
+                isPastDue && onPaymentMethod ? (
+                  <button
+                    type="button"
+                    onClick={onPaymentMethod}
+                    {...stylex.props(styles.inlineAction, styles.danger)}
+                  >
+                    {planStatusDetail}
+                  </button>
+                ) : (
+                  <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
+                )
               ) : showGiftFocus ? (
                 <span>
                   {overview.autoRenewAfterGift
@@ -1027,18 +1137,41 @@ export function BillingSettingsView({
             {sessionLimit !== null ? (
               <p {...stylex.props(styles.helper)}>{t('billing.sessionsHelp')}</p>
             ) : null}
+            {onOpenUsageSettings ? (
+              <Button type="button" size="mini" variant="link" onClick={onOpenUsageSettings}>
+                {t('billing.viewUsage', 'View usage')}
+              </Button>
+            ) : null}
           </div>
           <div {...stylex.props(styles.block)}>
             <div {...stylex.props(styles.metric)}>
-              <p {...stylex.props(surface.rowLabel)}>{t('billing.members')}</p>
-              <span {...stylex.props(styles.metricValue)}>
-                <span {...stylex.props(styles.metricStrong)}>{overview.seatCount}</span>
-                {overview.seatBilling
-                  ? ` / ${overview.seatBilling.capacity}`
-                  : !entitled
-                    ? ` / ${FREE_WORKSPACE_MEMBER_LIMIT}`
-                    : null}
-              </span>
+              {(() => {
+                const membersValue = (
+                  <span {...stylex.props(styles.metricValue)}>
+                    <span {...stylex.props(styles.metricStrong)}>{overview.seatCount}</span>
+                    {overview.seatBilling
+                      ? ` / ${overview.seatBilling.capacity}`
+                      : !entitled
+                        ? ` / ${FREE_WORKSPACE_MEMBER_LIMIT}`
+                        : null}
+                  </span>
+                );
+                return onOpenPeopleSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenPeopleSettings}
+                    {...stylex.props(styles.metricLink)}
+                  >
+                    <span {...stylex.props(surface.rowLabel)}>{t('billing.members')}</span>
+                    {membersValue}
+                  </button>
+                ) : (
+                  <>
+                    <p {...stylex.props(surface.rowLabel)}>{t('billing.members')}</p>
+                    {membersValue}
+                  </>
+                );
+              })()}
             </div>
             {overview.seatBilling ? (
               <p {...stylex.props(styles.helper)}>
@@ -1339,29 +1472,57 @@ export function BillingSettingsView({
       {canManage &&
       overview.billingAccountId &&
       ['stripe', 'stripe_gift'].includes(overview.entitlementSource) &&
-      onPaymentMethod ? (
+      (onPaymentMethod || (overview.billingDetailsPortalSupported && onBillingDetails)) ? (
         <CompactSection>
-          <CompactRow label={t('billing.paymentMethod')}>
-            <Button
-              variant="secondary"
-              size="small"
-              onClick={onPaymentMethod}
-              disabled={
-                pendingAction !== null ||
-                cancelPending ||
-                switchIntervalPending ||
-                redeemPending ||
-                checkoutInProgress
-              }
+          {onPaymentMethod ? (
+            <CompactRow label={t('billing.paymentMethod')}>
+              <Button
+                variant="secondary"
+                size="small"
+                onClick={onPaymentMethod}
+                disabled={
+                  pendingAction !== null ||
+                  cancelPending ||
+                  switchIntervalPending ||
+                  redeemPending ||
+                  checkoutInProgress
+                }
+              >
+                {pendingAction === 'portal' ? <Spinner size="small" /> : null}
+                {t(
+                  pendingAction === 'portal'
+                    ? 'billing.paymentMethodOpening'
+                    : 'billing.changePaymentMethod'
+                )}
+              </Button>
+            </CompactRow>
+          ) : null}
+          {overview.billingDetailsPortalSupported && onBillingDetails ? (
+            <CompactRow
+              label={t('billing.billingDetails')}
+              helper={t('billing.billingDetailsHelp')}
             >
-              {pendingAction === 'portal' ? <Spinner size="small" /> : null}
-              {t(
-                pendingAction === 'portal'
-                  ? 'billing.paymentMethodOpening'
-                  : 'billing.changePaymentMethod'
-              )}
-            </Button>
-          </CompactRow>
+              <Button
+                variant="secondary"
+                size="small"
+                onClick={onBillingDetails}
+                disabled={
+                  pendingAction !== null ||
+                  cancelPending ||
+                  switchIntervalPending ||
+                  redeemPending ||
+                  checkoutInProgress
+                }
+              >
+                {pendingAction === 'billing_details' ? <Spinner size="small" /> : null}
+                {t(
+                  pendingAction === 'billing_details'
+                    ? 'billing.paymentMethodOpening'
+                    : 'billing.updateBillingDetails'
+                )}
+              </Button>
+            </CompactRow>
+          ) : null}
         </CompactSection>
       ) : null}
 

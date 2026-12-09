@@ -5,11 +5,11 @@ import {
   LocalE2eePairingFailureSchema,
   type LocalE2eeResetRequest,
   type LocalE2eeResetResponse,
-  LocalE2eePrepareReplySchema,
+  LocalE2eePrepareReplyV2Schema,
   LocalE2eeActivateResponseSchema,
-  type LocalE2eePrepareRequest,
-  type LocalE2eeActivateRequest,
-  type LocalE2eePrepareReply,
+  type LocalE2eePrepareRequestV2,
+  type LocalE2eeActivateRequestV2,
+  type LocalE2eePrepareReplyV2,
   type LocalE2eeActivateResponse,
 } from '../e2ee-local-pairing';
 import {
@@ -24,6 +24,12 @@ import {
   type WorkspaceBundleControlRequest,
   type WorkspaceBundleControlResponse,
 } from '../workspace-bundle-control';
+import {
+  LOCAL_SESSION_INBOX_DELIVER_PATH,
+  SessionInboxDeliverResponseSchema,
+  type SessionInboxDeliverRequest,
+  type SessionInboxDeliverResponse,
+} from '../session-inbox-deliver';
 import crypto from 'node:crypto';
 import {
   AUTOMATION_CONTROL_PATH,
@@ -213,16 +219,20 @@ export type LocalControlClientService = {
     message: AutomationControlRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<AutomationControlResponse, IpcError>;
+  sessionInboxDeliver: (
+    message: SessionInboxDeliverRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<SessionInboxDeliverResponse, IpcError>;
   e2eeReset: (
     message: LocalE2eeResetRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeResetResponse, IpcError>;
   e2eePrepare: (
-    message: LocalE2eePrepareRequest,
+    message: LocalE2eePrepareRequestV2,
     options?: LocalIpcRequestOptions
-  ) => Effect.Effect<LocalE2eePrepareReply, IpcError>;
+  ) => Effect.Effect<LocalE2eePrepareReplyV2, IpcError>;
   e2eeActivate: (
-    message: LocalE2eeActivateRequest,
+    message: LocalE2eeActivateRequestV2,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeActivateResponse, IpcError>;
   scheduleControl: (
@@ -1081,7 +1091,7 @@ function makeControlClient(
           options?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
         ),
         ({ response, payload }) =>
-          parseJsonBody<LocalE2eePrepareReply>(LocalE2eePrepareReplySchema, () => {
+          parseJsonBody<LocalE2eePrepareReplyV2>(LocalE2eePrepareReplyV2Schema, () => {
             const safe = LocalE2eePairingFailureSchema.safeParse(payload);
             return safe.success ? safe.data.error : 'e2ee_pairing_unavailable';
           })(response, payload)
@@ -1147,6 +1157,19 @@ function makeControlClient(
           parseJsonBody<AutomationControlResponse>(
             automationControlResponseSchema,
             (status) => `Invalid Automation response (HTTP ${status})`
+          )(response, payload)
+      ),
+    sessionInboxDeliver: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_SESSION_INBOX_DELIVER_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) =>
+          parseJsonBody<SessionInboxDeliverResponse>(
+            SessionInboxDeliverResponseSchema,
+            (status) => `Invalid session inbox deliver response (HTTP ${status})`
           )(response, payload)
       ),
     projectControl: (message, requestOptions) =>
@@ -1371,4 +1394,16 @@ export function makeLocalControlClientAuto(
   options: LocalControlClientAutoOptions = {}
 ): LocalControlClientService {
   return makeLocalControlClientSocket(options);
+}
+
+export function requestLocalPluginControl(
+  body: unknown,
+  options: LocalControlClientSocketOptions = {}
+) {
+  return makeEndpointRunner(
+    options,
+    'controlSocketPath'
+  )(({ socketPath, token }) =>
+    postJsonOverSocket(socketPath, '/plugin/control', body, 60_000, token)
+  );
 }

@@ -2,8 +2,8 @@
 
 `CLAUDE.md` links here; edit this file.
 
-The 1,380-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
-and the isolation of Roost reads alongside authorization and execution boundaries.
+The 1,500-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
+and the isolation of Roost reads alongside authorization, execution, and handover boundaries.
 
 [Docs](README.md); [worktree rules](worktree/AGENTS.md).
 
@@ -23,10 +23,12 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   `CloudPort` profiles: 60s deadline, retry failures, reject placeholders.
   Attribution preserves ACP. Owner changes replace ACP before prompt submission.
 
+- Non-owner sessions skip `RYUGI_HOSTS_CONFIG` injection ([spec](../../../../specs/ryugi-feedback-delivery.md)).
+
 ## Dispatch
 
 - Metadata reconciliation keeps four global slots and fills each free slot without waiting for siblings.
-- [Queue promotion](README.md#queue-promotion) preserves frozen fields; remove only after history+activation succeed.
+- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author; remove only after history+activation succeed.
 - Queue dispatch uses the same normalized input config as history dispatch. JavaScript-only
   undefined fields must not make an unchanged encrypted original fail equality.
 - Encrypted promotion marks the row `queuedInput` and copies the queue item's signed
@@ -48,7 +50,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
 - Never replay late history; recovery is a new send. Use last row per ID; stop no-progress repairs.
 - `hasPendingUserTurnActivation` is the ONLY pending-turn predicate; consumers never compare
   pointers.
-- Stop data: control doc; meta: pointer. Never scan old docs for work or change active presence
+- Cancel data (Stop/interrupt): control doc; meta: pointer (`sessionCancelPolicy` gates durable interrupt). Never scan old docs for work or change active presence
   here (`../lib/loro/session-active-presence.ts`).
 - Bound reconciliation per README (no per-trigger scans/throttles); close
   [dead turns](README.md#dead-turns); ack empty queues only with causal proof.
@@ -86,6 +88,9 @@ and the isolation of Roost reads alongside authorization and execution boundarie
 - Stale ACP: retry once before any event; retire, retain cleanup, keep the turn. Never retry submitted
   Inbox inputs (human-plus-batch too).
 - Completion publication follows [notification ownership](../lib/notifications/AGENTS.md).
+  `TurnHandle` (`turn-control.ts`) scopes `settleOnCompletion` to the active `turnId`
+  (cleared on `advanceTurn` steer), and `pendingCompletionSettles` bridges the
+  post-release window into atomic completion `setLastMessageAt`.
 - No content: `recordSilentTurnFailure`, not `setDispatchHandled`. Await
   `turnProducedVisibleOutput` before `finalizeTurn`; finalize, advance pointers, fail open.
 - Turn summaries and diff content share CLI-local ACP evidence. Git statistics never populate turn history.
@@ -105,7 +110,9 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.
   Verify retained bodies against one checkpoint; shared bounded repair cancels on retirement/shutdown.
-  Sync plaintext Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}`.
+  Sync Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}` (`lody`
+  plaintext; `lody-ec` `LSCE v2` `roost-update` under `<encryptedRepositoryDirectory>/roost/`);
+  remote-owned reads use read-only partial replicas (`roost-remote-cache.sqlite3` or encrypted `remote-read.sqlite3`).
 - `Session.createAgent` gates ACP spawn; failures reject JSON-RPC. Terminals: argv (shell for
   unsplit lines only), direct exit and bounded drain. Managed Codex reused-refresh retries once after process cleanup, delay and live Provider recheck; other auth errors do not.
 - Child tabs reuse parent workspace. No per-session paths in `MachineMeta`:
@@ -122,7 +129,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   ([decision](../../../../.agents/notes/implemented/simplification/2026-10-16-remove-draft-session-preparation.md)).
 - Credentials are runtime leases: a failed creation releases that generation; local has none.
 - Nested child Sessions are rejected: ownership resolves one parent hop only.
-- Fork and continuation share `resolveSessionAcpTargetId`; source runtime config copies only at its matching user-turn fence.
+- Resume/archive use `resolveSessionAcpTargetId` (never `pendingAcpFork`); fork uses `resolveForkableAcpOrigin`, and materialization clears `pendingAcpFork` via `setACPSessionId`. Source runtime config copies only at its user-turn fence.
 - Fork commits at `persistPendingChanges()`, never cloud sync. Persist its placeholder
   before ACP; failed commits terminate and durably delete the target. Post-commit
   display projections stay outside compensation.
@@ -131,12 +138,12 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   New-worktree forks require native support, persist target-doc `forkOperation` before return,
   publish target meta only after final commit, clean ACP/worktree/branch with a durable failed
   receipt, and stay idempotent on retry.
-- Fork recovery fail-closes interrupted operations and finds them ONLY in machine-local markers
-  under `withForkOperationLock`; never enumerate rooms/open docs for candidates or clean an unowned doc.
+- Fork recovery fail-closes via machine-local markers under `withForkOperationLock`; never enumerate rooms or clean unowned docs ([details](README.md#fork-saga-recovery)).
 - Edit-and-resend prepares `forkAtTurn` (`session/new` for the first User), cancels the exact
   turn, waits for release, then commits history/meta. Its barrier excludes queue promotion,
   dispatch and steer. Keep the queue, User attribution/config/attachments; use new turn/ACP ids.
   Never replay transcript or roll back files.
+- [Mid-session agent switches](README.md#mid-session-agent-switch-handover) use session-agent-switch.ts Effect v4 preparation, runPromptWithHandover, and HandoverWriteFence. Validate targets, sync, and Automation native-session locks before retiring live runtimes; reuse matching live processes on clear_stale_marker; persist switched meta before writing agent_switched notices; and disable stale-ACP auto-retry on handovers or transport_ambiguous. Persist prompt_submitted before prompting, reverting provable non-submission with bounded notSubmittedAcpSessionIds flushes.
 
 ## Access
 

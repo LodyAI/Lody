@@ -5,8 +5,12 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 
-export const ADAPTERS = ['claude', 'codex', 'devin', 'grok', 'dsh'];
+export const ADAPTERS = ['claude', 'codex', 'devin', 'grok', 'dsh', 'minimax-code'];
+const WORKSPACE_ADAPTER_SUBMODULES = ['core', ...ADAPTERS].map(
+  (name) => `packages/acp-extension-${name}`
+);
 const ignored = new Set(['dist', 'node_modules', '.git']);
 
 async function fingerprint(directory, hash) {
@@ -57,12 +61,19 @@ export async function prepareAdapters({
   adapters = ADAPTERS,
   build = (name) =>
     new Promise((resolve, reject) => {
+      const pnpm = resolvePnpmInvocation();
       const child = spawn(
-        'corepack',
-        ['pnpm', '--dir', path.join(root, 'packages', `acp-extension-${name}`), 'run', 'build'],
+        pnpm.command,
+        [
+          ...pnpm.args,
+          '--dir',
+          path.join(root, 'packages', `acp-extension-${name}`),
+          'run',
+          'build',
+        ],
         {
           stdio: 'inherit',
-          shell: process.platform === 'win32',
+          shell: pnpm.shell,
         }
       );
       child.on('error', reject);
@@ -73,6 +84,19 @@ export async function prepareAdapters({
       );
     }),
 } = {}) {
+  const missingAdapters = adapters.filter((name) => {
+    const directory = path.join(root, 'packages', `acp-extension-${name}`);
+    return !existsSync(directory) || readdirSync(directory).length === 0;
+  });
+  if (missingAdapters.length > 0) {
+    throw new Error(
+      `Uninitialized ACP adapter submodules: ${missingAdapters
+        .map((name) => `packages/acp-extension-${name}`)
+        .join(
+          ', '
+        )}. Run: git submodule update --init ${WORKSPACE_ADAPTER_SUBMODULES.join(' ')} && pnpm install`
+    );
+  }
   const stampPath = path.join(root, 'node_modules/.cache/lody-acp-adapters-stamp.json');
   let stamp = {};
   try {

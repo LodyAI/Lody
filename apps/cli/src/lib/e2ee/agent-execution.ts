@@ -57,6 +57,7 @@ export type AuthorizeEncryptedExecution = (
   localProjectId?: string
 ) => Effect.Effect<ExecutionAuthorization, unknown>;
 export type VerifiedExecutionOriginal = {
+  humanMemberInput?: boolean;
   requesterDevice: string;
   /** Historical ledger actor, never the UI account ID. */
   requesterCryptoUserId: string;
@@ -74,11 +75,17 @@ export type EncryptedRefusalReason =
   | 'e2ee_signature_invalid'
   | 'e2ee_scope_mismatch'
   | 'e2ee_sender_not_authorized'
-  | 'e2ee_machine_not_member';
-export type RefusedExecutionOriginal = { state: 'refused'; reason: EncryptedRefusalReason };
+  | 'e2ee_machine_not_member'
+  | 'e2ee_fork_halted'
+  | 'e2ee_ledger_fork_conflict'
+  | 'e2ee_ledger_claim_unverifiable';
+export type RefusedExecutionOriginal = {
+  state: 'refused';
+  reason: 'e2ee_machine_not_shared' | EncryptedRefusalReason;
+};
 export type ResolveVerifiedExecutionOriginal = (
   intent: EncryptedExecutionIntent,
-  lookup?: { readonly origin?: boolean }
+  lookup?: { readonly origin?: boolean; readonly pluginTool?: boolean }
 ) => Effect.Effect<
   VerifiedExecutionOriginal | PendingExecutionOriginal | RefusedExecutionOriginal | undefined,
   unknown
@@ -417,8 +424,11 @@ export function makeEncryptedAgentExecution(options: {
           ? yield* unavailable()
           : authorization.reason === 'not-authorized'
             ? { state: 'denied', reason: 'e2ee_sender_not_authorized' }
-            : authorization.reason === 'e2ee_machine_not_member'
-              ? { state: 'denied', reason: 'e2ee_machine_not_member' }
+            : authorization.reason === 'e2ee_machine_not_member' ||
+                authorization.reason === 'e2ee_fork_halted' ||
+                authorization.reason === 'e2ee_ledger_fork_conflict' ||
+                authorization.reason === 'e2ee_ledger_claim_unverifiable'
+              ? { state: 'denied', reason: authorization.reason }
               : { state: 'denied' };
     let scheduleCurrent: (() => boolean) | undefined;
     if (verified.schedule) {
@@ -434,7 +444,10 @@ export function makeEncryptedAgentExecution(options: {
           ...(schedule.reason === 'e2ee_machine_not_shared'
             ? { reason: 'e2ee_machine_not_shared' as const }
             : schedule.reason === 'e2ee_signature_missing' ||
-                schedule.reason === 'e2ee_signature_invalid'
+                schedule.reason === 'e2ee_signature_invalid' ||
+                schedule.reason === 'e2ee_fork_halted' ||
+                schedule.reason === 'e2ee_ledger_fork_conflict' ||
+                schedule.reason === 'e2ee_ledger_claim_unverifiable'
               ? { reason: schedule.reason }
               : {}),
         };
@@ -446,8 +459,11 @@ export function makeEncryptedAgentExecution(options: {
         if (authorization.reason === 'unavailable') return yield* unavailable();
         return {
           state: 'denied',
-          ...(authorization.reason === 'e2ee_machine_not_shared'
-            ? { reason: 'e2ee_machine_not_shared' as const }
+          ...(authorization.reason === 'e2ee_machine_not_shared' ||
+          authorization.reason === 'e2ee_fork_halted' ||
+          authorization.reason === 'e2ee_ledger_fork_conflict' ||
+          authorization.reason === 'e2ee_ledger_claim_unverifiable'
+            ? { reason: authorization.reason }
             : {}),
         };
       }
@@ -531,8 +547,11 @@ export function makeEncryptedAgentExecution(options: {
         ? { state: 'denied', reason: 'e2ee_machine_not_shared' }
         : reason === 'not-authorized'
           ? { state: 'denied', reason: 'e2ee_sender_not_authorized' }
-          : reason === 'e2ee_machine_not_member'
-            ? { state: 'denied', reason: 'e2ee_machine_not_member' }
+          : reason === 'e2ee_machine_not_member' ||
+              reason === 'e2ee_fork_halted' ||
+              reason === 'e2ee_ledger_fork_conflict' ||
+              reason === 'e2ee_ledger_claim_unverifiable'
+            ? { state: 'denied', reason }
             : { state: 'denied' };
   const authorizeContinuationSource = Effect.fnUntraced(function* (
     ref: DerivationOrigin,
@@ -747,6 +766,45 @@ export function makeEncryptedAgentExecution(options: {
     retire,
     classifyOrigin,
     resolveDerivationOrigin,
+    authorizePluginToolRoot: Effect.fnUntraced(function* (
+      origin: DerivationOrigin,
+      projects: readonly string[]
+    ) {
+      const root = yield* options.resolveVerifiedOriginal(
+        {
+          workspaceId: options.workspaceId,
+          sessionId: origin.sessionId,
+          userTurnId: origin.userTurnId,
+        },
+        { origin: true, pluginTool: true }
+      );
+      if (
+        !root ||
+        'state' in root ||
+        !root.humanMemberInput ||
+        root.derivedFrom ||
+        root.schedule ||
+        root.machineAuthored ||
+        !projects.length ||
+        !options.authorizeExecution
+      )
+        return undefined;
+      const grant = yield* authorizeAll(
+        options.authorizeExecution,
+        options.workspaceId,
+        root.requesterDevice,
+        projects
+      );
+      if (grant._tag !== 'Authorized' || !grant.isCurrent?.()) return undefined;
+      return {
+        device: root.requesterDevice,
+        userId:
+          grant.principal === 'owner'
+            ? options.machineUserId
+            : encryptedMemberRequester(root.requesterCryptoUserId),
+        isCurrent: grant.isCurrent,
+      };
+    }),
     authorizeAgentControl,
     automationEvidence,
     resolveRequester,

@@ -50,7 +50,7 @@ the reasoning behind those rules.
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
   Conversation paragraphs use start alignment during and after streaming; see
-  [conversation Markdown alignment](../../../../../specs/conversation-markdown-alignment.md).
+  [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
@@ -106,10 +106,14 @@ the reasoning behind those rules.
   Ended, Duration, and Last update for a running turn) and the live status
   line's "no output for N m" suffix. Durations reuse the "Worked for" resolvers.
   "Running" means presence reports the session active (`liveTurnActivity`),
-  never an unfinished history entry. The age reads `ConversationView.lastUpdateAt`,
-  an in-memory stamp of backend history notifications. It counts only inside the
-  live window from `hooks/use-history-live-window.ts`, which the session page
-  opens each time room sync becomes live. Otherwise the row states a reason:
+  never an unfinished history entry. The age combines `ConversationView.lastUpdateAt`
+  (in-memory stamp of backend history notifications, counting inside the live
+  window from `hooks/use-history-live-window.ts`, which preserves `since` across
+  remounts while sync stays live) with `LodySessionPresenceState.o`
+  (whole seconds since the daemon's last visible output, relative to `updatedAt`,
+  recorded in memory and piggybacked on existing presence heartbeats/transitions
+  so switching windows, reconnecting, or opening cold still shows the real
+  last-update time). Otherwise the row states a reason:
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
@@ -117,7 +121,11 @@ the reasoning behind those rules.
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
   this derived value into parent state through an effect. The query retains the
-  empty-entry and duplicate-id rules and does not hydrate message bodies.
+  empty-entry and duplicate-id rules and does not hydrate message bodies. Post-switch
+  fork blocking (`lastAgentSwitchedTurnIndex`) inspects both hydrated `message`
+  rows and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`,
+  and `InlineNoticeDividerRow` renders both `agent_switched` and
+  `resume_from_external_chat_history` inline dividers.
   [Decision](../../../../../.agents/notes/implemented/simplification/2026-10-13-completed-assistant-derived-state.md).
 - The scroll engine also bounds synchronous unsettled commits across transaction
   restarts. Budget exhaustion records `update-loop`, then reaches the existing
@@ -218,7 +226,7 @@ is streaming or waiting for permission. `AssistantTurnAlignment.stories.tsx`
 provides the same two states as Storybook interaction stories; its play function
 uses a synthetic upward wheel because a real scrollbar gesture is not reliable in
 the Storybook canvas.
-The [compact duration Spec](../../../../../specs/compact-duration-spacing.md)
+The [compact duration note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-compact-duration-spacing.md)
 defines locale-specific spacing for these labels.
 Turn timing is covered by `tests/assistant-turn-timing.test.ts` (rows, liveness
 states, thresholds, local-time formatting) and by `tests/agent-activity-row.test.tsx`
@@ -451,10 +459,14 @@ follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
 
-The chat quote action floats above the first visible selected line, centered on
-that line, and stays beneath modal backdrops and panels. It measures its rendered
-size, flips below the selection when there is
-no room above, and stays inside the conversation and safe viewport bounds. A
+The chat quote action floats above the first visible selected line on desktop,
+centered on that line, and stays beneath modal backdrops and panels. It measures
+its rendered size, flips below the selection when there is no room above, and
+stays inside the conversation and safe viewport bounds. On touch browsers it
+docks at the bottom edge of the message area to stay clear of the OS selection
+callout; in Capacitor native shells (`lodySelectionMenu` on iOS,
+`LodySelectionMenu` on Android) it injects Quote directly into the OS selection
+menu and hides the web floating button. A
 continuous selection may span text rows of the same turn when every intervening
 row is mounted and contains quoteable text. Other cross-region selections request
 separate quotes rather than capturing an incomplete or unrelated interval. The

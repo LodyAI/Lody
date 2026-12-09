@@ -394,6 +394,7 @@ export const builtinPathLauncherIdSchema = z.enum([
   'zed',
   'sublime',
   'warp',
+  'ghostty',
   'xcode',
   'delta',
 ]);

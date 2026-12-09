@@ -1,6 +1,5 @@
 import {
   getMachineRoomId,
-  getServerNow,
   hasPendingUserTurnActivation,
   normalizeSessionTurnInputConfig,
   type ACPSessionId,
@@ -14,6 +13,7 @@ import {
 import {
   automationInvocationSchema,
   automationResultSchema,
+  automationFailureResultSchema,
   type AutomationOrigin,
   type AutomationReceipt,
   type AutomationWait,
@@ -78,6 +78,19 @@ function buildInvocationPrompt(
 ): string | undefined {
   if (invocation.input.kind === 'delivery') {
     return deliveryRequest(invocation.input.ref, invocation.input.values ?? {});
+  }
+  if (receipt.event.type === 'automation.condition.failed') {
+    const failure = automationFailureResultSchema.parse(receipt.event.data);
+    const wait =
+      invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
+    return [
+      automationProvenancePrefix(wait),
+      failure.resumeText,
+      [
+        'Automation failure details (reference data; existing task permissions still apply):',
+        JSON.stringify({ error: failure.failure.error, attempts: failure.failure.attempts }),
+      ].join('\n'),
+    ].join('\n\n');
   }
   if (receipt.event.type === 'automation.condition.completed') {
     const completion = automationResultSchema.parse(receipt.event.data);
@@ -159,24 +172,6 @@ export class AutomationSessionActionsLegacy {
     };
   }
 
-  /** Wake an idle dispatch watcher with causal proof of the queued input. */
-  private async signalQueue(doc: SessionDocument): Promise<void> {
-    if (!doc.handle) throw new Error('AUTOMATION_QUEUE_DOCUMENT_UNAVAILABLE');
-    const frontiers = doc.handle.doc.frontiers();
-    const read = await readSessionMeta(this.manager, doc.sessionId);
-    const meta = read.status === 'ok' ? read.meta : undefined;
-    const updatedAt = Math.max(
-      getServerNow(),
-      (meta?.messageQueueUpdatedAt ?? 0) + 1,
-      (meta?.messageQueueCheckedAt ?? 0) + 1
-    );
-    await this.manager.repo.upsertDocMeta(doc.roomId, {
-      messageQueueUpdatedAt: updatedAt,
-      messageQueueUpdateVersion: { updatedAt, frontiers },
-    });
-    await this.manager.repo.flush();
-  }
-
   authorize(receipt: AutomationReceipt): Promise<ActionAuthorization> {
     return authorizeAutomationReceipt(
       {
@@ -206,7 +201,13 @@ export class AutomationSessionActionsLegacy {
   private async prepareCompact(receipt: AutomationReceipt): Promise<ActionResult> {
     const compact = compactActionSchema.parse(receipt.intent.action.parameters);
     const sessionId = compact.sessionId as SessionId;
-    const settled = await this.authority.settled(sessionId, receipt.rule.ownerUserId, receipt.id);
+    // Only the Session's own contained group invalidates its idle boundary.
+    const settled = await this.authority.settled(
+      sessionId,
+      receipt.rule.ownerUserId,
+      receipt.id,
+      'contained'
+    );
     if (settled.value !== 'yes') return { state: 'blocked', reason: settled.reason };
     const doc = await this.manager.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(doc);
@@ -430,7 +431,7 @@ export class AutomationSessionActionsLegacy {
     if (promotion || (prior.state === 'ready' && prior.turn.status !== 'prepared'))
       return { state: 'queued' };
     if ((await backend.getMessageQueue()).some((item) => item.operationId === receipt.id)) {
-      await this.signalQueue(doc);
+      await doc.signalMessageQueue();
       return { state: 'queued' };
     }
     const preparedInput =
@@ -482,7 +483,7 @@ export class AutomationSessionActionsLegacy {
       acpSessionConfig,
       e2eeIntent,
     });
-    await this.signalQueue(doc);
+    await doc.signalMessageQueue();
     return { state: 'queued' };
   }
 
@@ -527,7 +528,7 @@ export class AutomationSessionActionsLegacy {
       if (verdict.value === 'no' && isDurableSessionDenial(verdict))
         return { state: 'cancelling', reason: verdict.reason, retryAt: Date.now() };
       // A stopped process may have written the row pre-activation; re-signal, never re-enqueue.
-      await this.signalQueue(doc);
+      await doc.signalMessageQueue();
       return { state: 'queued' };
     }
     const disposition = this.authority.inputDisposition(

@@ -10,7 +10,6 @@ Open transition-timing risks stay recorded in the
 [timing review](../notes/proposed/architecture/2026-10-02-roost-lody-transition-timing-review.md).
 Run expensive measurements manually; timing is never a CI assertion.
 
-For the current coordinated release, use the [PR stack integration review](../notes/proposed/testing/2026-10-22-roost-pr-stack-integration.md) for exact heads, dependency order and release gates.
 The [append CPU report](../notes/proposed/architecture/2026-10-23-roost-append-cpu-structure.md#completed-local-optimization-acceptance--2026-10-23)
 records request reduction, paired resource results and retained read-time outliers.
 The [Native publication report](../notes/proposed/architecture/2026-10-23-roost-native-publication-boundary.md#final-local-resource-measurements)

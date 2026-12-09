@@ -10,20 +10,12 @@
  */
 import { useSyncExternalStore } from 'react';
 
-import {
-  MODELS,
-  type Autonomy,
-  type Effort,
-  type FsScope,
-  type Network,
-  type AuthMethod,
-} from './catalog';
+import { type Autonomy, type Effort, type FsScope, type Network, type AuthMethod } from './catalog';
 
 export interface HarnessConfig {
   mainModel: string;
   subModel: string;
   effort: Effort;
-  fallback: boolean;
   autonomy: Autonomy;
   fsScope: FsScope;
   network: Network;
@@ -69,6 +61,8 @@ export interface CustomProvider {
  * Sorbet on the machine: they arrive over RPC and are written here by
  * `applyRemote`, never persisted — reload re-reads, it does not replay.
  */
+export type HostSettingsStatus = 'idle' | 'loading' | 'ready' | 'error' | 'unsupported';
+
 export interface HarnessState {
   version: 1;
   /**
@@ -77,6 +71,8 @@ export interface HarnessState {
    * them — pairing surfaces a real machine rather than minting a fake row.
    */
   activeDevice: string | null;
+  authenticationMethods: import('./catalog').AuthenticationMethod[];
+  authenticationStatus: 'loading' | 'ready' | 'error' | 'unsupported';
   credentials: Record<string, Credential>;
   customs: CustomProvider[];
   models: SorbetModel[];
@@ -109,6 +105,12 @@ export interface HarnessState {
   mirroredAt: number | null;
   /** Whether the machine spoke `sorbet/host-settings-*` on the last probe. */
   hostSettingsSupported: boolean;
+  /** Lifecycle of the machine-wide `sorbet/host-settings-get` read. */
+  hostSettingsStatus: HostSettingsStatus;
+  /** Whether the machine advertises `harnessFeedback` support (Host settings v2+). */
+  harnessFeedbackSupported: boolean;
+  /** Whether the machine's Host-settings updates may null a field to clear it (v3+). */
+  hostSettingsClearSupported: boolean;
   profile: HarnessConfig;
   /**
    * Profile keys someone set through "Profile · all devices". Only these mark
@@ -130,7 +132,6 @@ const DEFAULT_PROFILE: HarnessConfig = {
   mainModel: '',
   subModel: '',
   effort: 'medium',
-  fallback: true,
   autonomy: 'smart',
   fsScope: 'workspace',
   network: 'allowlist',
@@ -140,11 +141,16 @@ const DEFAULT_PROFILE: HarnessConfig = {
 const initial = (): HarnessState => ({
   version: 1,
   activeDevice: null,
+  authenticationMethods: [],
+  authenticationStatus: 'loading',
   credentials: {},
   customs: [],
   models: [],
   hostSettings: null,
   hostSettingsSupported: false,
+  hostSettingsStatus: 'unsupported',
+  harnessFeedbackSupported: false,
+  hostSettingsClearSupported: false,
   mirroredAt: null,
   status: 'loading',
   profile: DEFAULT_PROFILE,
@@ -156,6 +162,16 @@ const initial = (): HarnessState => ({
 let state: HarnessState = initial();
 let hydrated = false;
 const listeners = new Set<() => void>();
+const targetClearListeners = new Set<() => void>();
+
+export function onHarnessTargetClear(listener: () => void): () => void {
+  targetClearListeners.add(listener);
+  return () => targetClearListeners.delete(listener);
+}
+
+function notifyTargetClear() {
+  targetClearListeners.forEach((listener) => listener());
+}
 
 function hydrate() {
   if (hydrated || typeof window === 'undefined') return;
@@ -170,11 +186,16 @@ function hydrate() {
       state = {
         ...initial(),
         ...parsed,
+        authenticationMethods: [],
+        authenticationStatus: 'loading',
         credentials: {},
         customs: [],
         models: [],
         hostSettings: null,
         hostSettingsSupported: false,
+        hostSettingsStatus: 'unsupported',
+        harnessFeedbackSupported: false,
+        hostSettingsClearSupported: false,
         mirroredAt: null,
         status: 'loading',
       };
@@ -186,11 +207,16 @@ function commit(next: HarnessState) {
   try {
     // Only what the surface owns is persisted; machine-owned lists are a view.
     const {
+      authenticationMethods: _authenticationMethods,
+      authenticationStatus: _authenticationStatus,
       credentials: _credentials,
       customs: _customs,
       models: _models,
       hostSettings: _hostSettings,
       hostSettingsSupported: _hostSettingsSupported,
+      hostSettingsStatus: _hostSettingsStatus,
+      harnessFeedbackSupported: _harnessFeedbackSupported,
+      hostSettingsClearSupported: _hostSettingsClearSupported,
       mirroredAt: _mirroredAt,
       status: _status,
       ...persisted
@@ -225,16 +251,14 @@ export const storeUnreadable = (s: Pick<HarnessState, 'status'>): boolean =>
   s.status === 'unsupported' || s.status === 'unreachable';
 
 /** The machine's store read through its own mirror rows: readable, never writable. */
-export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean =>
-  s.status === 'mirrored';
+export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean => s.status === 'mirrored';
 
 /**
  * Whether the store's write controls must be drawn disabled. A mirrored view is
  * the machine's last read, not a channel back to it, so every write — sign-in
  * included — happens on the machine that owns the store.
  */
-export const storeLocked = (s: Pick<HarnessState, 'status'>): boolean =>
-  storeUnreadable(s) || storeMirrored(s);
+export const storeLocked = (s: Pick<HarnessState, 'status'>): boolean => s.status !== 'ready';
 
 /* ── derived ───────────────────────────────────────────────────────────── */
 
@@ -246,23 +270,19 @@ export function overriddenKeys(s: HarnessState, device: string | null): ConfigKe
   return device ? (Object.keys(s.overrides[device] ?? {}) as ConfigKey[]) : [];
 }
 
-/**
- * The static-catalogue model pool — kept for reconciling legacy picks. The
- * Models page itself reads the machine's ACP capability entry instead
- * (`device-capabilities.ts`); an endpoint's models still count here because
- * that entry is exactly what the probe that discovered them writes.
- */
+/** The selected machine's reported model pool; absent models are never invented. */
 export function availableModels(s: HarnessState) {
   if (s.models.length > 0) {
     return s.models.map((model) => ({
       id: model.selector,
       provider: model.providerId,
+      modelId: model.modelId,
       name: model.displayName,
       context: model.modelId,
       tier: 'balanced' as const,
     }));
   }
-  return MODELS.filter((model) => s.credentials[model.provider]);
+  return [];
 }
 
 /**
@@ -272,16 +292,25 @@ export function availableModels(s: HarnessState) {
  * the list with nothing selected rather than a pick it cannot name.
  */
 function reconcileModels(s: HarnessState): HarnessState {
+  if (s.status !== 'ready' && s.status !== 'mirrored') return s;
   const valid = new Set(availableModels(s).map((model) => model.id));
   const profile = { ...s.profile };
-  if (profile.mainModel && !valid.has(profile.mainModel)) profile.mainModel = '';
-  if (profile.subModel && !valid.has(profile.subModel)) profile.subModel = '';
+  if (!s.profileKeys?.includes('mainModel') && profile.mainModel && !valid.has(profile.mainModel))
+    profile.mainModel = '';
+  if (!s.profileKeys?.includes('subModel') && profile.subModel && !valid.has(profile.subModel))
+    profile.subModel = '';
   return { ...s, profile };
 }
 
 /* ── actions ───────────────────────────────────────────────────────────── */
 
 export const harness = {
+  applyAuthentication(
+    authenticationMethods: HarnessState['authenticationMethods'],
+    authenticationStatus: HarnessState['authenticationStatus']
+  ) {
+    commit({ ...state, authenticationMethods, authenticationStatus });
+  },
   /**
    * The machine's answer to a credentials/providers read. Reconciliation keeps
    * the model picks pointing at providers that still exist. Only a `mirrored`
@@ -305,12 +334,44 @@ export const harness = {
    * The machine's Host settings, applied separately from the credentials
    * read: it depends on the host-settings capability, not the providers one.
    */
-  applyHostSettings(hostSettings: HarnessState['hostSettings'], supported: boolean) {
-    commit({ ...state, hostSettings, hostSettingsSupported: supported });
+  applyHostSettings(
+    hostSettings: HarnessState['hostSettings'],
+    supported: boolean,
+    options?: {
+      status?: HostSettingsStatus;
+      feedbackSupported?: boolean;
+      clearSupported?: boolean;
+    }
+  ) {
+    commit({
+      ...state,
+      hostSettings,
+      hostSettingsSupported: supported,
+      hostSettingsStatus: options?.status ?? (supported ? 'ready' : 'unsupported'),
+      harnessFeedbackSupported:
+        options?.feedbackSupported ?? (supported && hostSettings?.harnessFeedback !== undefined),
+      hostSettingsClearSupported: options?.clearSupported ?? false,
+    });
   },
 
   select(device: string) {
-    commit({ ...state, activeDevice: device });
+    if (state.activeDevice === device) return;
+    notifyTargetClear();
+    commit({
+      ...state,
+      activeDevice: device,
+      authenticationMethods: [],
+      authenticationStatus: 'loading',
+      credentials: {},
+      customs: [],
+      models: [],
+      status: 'loading',
+      mirroredAt: null,
+      hostSettings: null,
+      hostSettingsSupported: false,
+      hostSettingsStatus: 'loading',
+      harnessFeedbackSupported: false,
+    });
   },
 
   /**
@@ -367,6 +428,7 @@ export const harness = {
   },
 
   reset() {
+    notifyTargetClear();
     commit(initial());
   },
 };

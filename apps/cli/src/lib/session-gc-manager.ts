@@ -19,6 +19,10 @@ import type {
   LoroMemoryRecoveryOutcome,
   LoroMemoryRecoveryTrigger,
 } from '@/lib/loro/wasm-memory-recovery';
+import type {
+  ChildProcessActivityState,
+  ChildProcessProbeTarget,
+} from './session-child-process-activity';
 
 /**
  * Session Garbage Collection Manager
@@ -71,6 +75,12 @@ export interface SessionGCConfig {
    * (default: 24 hours). Bounded so a forgotten background dev server cannot pin a session forever.
    */
   nativeBackgroundMaxIdleMs: number;
+  /**
+   * How long the idle sweep (and Loro WASM pressure recovery) spares a session whose descendant
+   * OS processes are actively consuming CPU (default: 2 hours). Covers agents that do not report
+   * Core `sessionActivity` while bounding forgotten background processes.
+   */
+  activeChildProcessMaxIdleMs: number;
   /** Enable GC (default: true) */
   enabled: boolean;
   /** Memory threshold in bytes; below this, memory pressure eviction kicks in (default: 1 GB) */
@@ -133,6 +143,13 @@ type CleanupPurpose = 'idle' | 'memory_pressure';
 export interface SessionGCDeps {
   getSessionLastActivity: (sessionId: SessionId) => number | undefined;
   getNativeWork: (sessionId: SessionId) => SessionNativeWork;
+  /**
+   * Optional on-demand probe for active descendant OS processes (used for idle/WASM sweep
+   * protection up to `activeChildProcessMaxIdleMs` and memory-pressure eviction ordering).
+   */
+  probeActiveChildProcesses?: (
+    targets: readonly ChildProcessProbeTarget[]
+  ) => Promise<ReadonlyMap<SessionId, ChildProcessActivityState>>;
   /** Whether the session has an active turn (prompting or finalizing) */
   hasActiveTurn: (sessionId: SessionId) => boolean;
   /** Whether the session has an active background goal that still needs its ACP runtime */
@@ -214,6 +231,10 @@ export function loadGCConfig(): SessionGCConfig {
     nativeBackgroundMaxIdleMs: readEnvNumber(
       'LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS',
       24 * 60 * 60 * 1000
+    ),
+    activeChildProcessMaxIdleMs: readEnvNumber(
+      'LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS',
+      2 * 60 * 60 * 1000
     ),
     enabled: process.env.LODY_SESSION_GC_ENABLED !== 'false',
     memoryThresholdBytes: readEnvNumber(
@@ -621,9 +642,19 @@ export class SessionGCManager {
       )}`
     );
 
-    // Get all sessions sorted by idle time (longest idle first)
+    // Evict purely idle sessions before sessions with background work or active child processes,
+    // longest idle first within each tier.
     const sessions = this.getSessionsWithIdleTime();
-    sessions.sort((a, b) => b.idleMs - a.idleMs);
+    const deprioritized = await this.collectMemoryPressureDeprioritizedSessions(
+      sessions,
+      excludeSessionId
+    );
+    sessions.sort((a, b) => {
+      const tierDiff =
+        (deprioritized.has(a.sessionId) ? 1 : 0) - (deprioritized.has(b.sessionId) ? 1 : 0);
+      if (tierDiff !== 0) return tierDiff;
+      return b.idleMs - a.idleMs;
+    });
 
     const evictedSessionIds: SessionId[] = [];
     for (const { sessionId, idleMs } of sessions) {
@@ -839,7 +870,82 @@ export class SessionGCManager {
       candidates.push(session);
     }
 
-    return candidates;
+    if (candidates.length === 0 || !this.deps.probeActiveChildProcesses) {
+      return candidates;
+    }
+
+    const probeTargets: ChildProcessProbeTarget[] = candidates
+      .filter((candidate) => candidate.idleMs < this.config.activeChildProcessMaxIdleMs)
+      .map((candidate) => ({
+        sessionId: candidate.sessionId,
+        lastActivityMs: this.deps.getSessionLastActivity(candidate.sessionId),
+      }));
+    if (probeTargets.length === 0) {
+      return candidates;
+    }
+
+    const childStates = await this.safeProbeActiveChildProcesses(probeTargets);
+    return candidates.filter((candidate) => {
+      const state = childStates.get(candidate.sessionId);
+      if (state === 'active' || state === 'pending' || state === 'unknown') {
+        this.deps.logger.debug(
+          `[GC] Sparing idle session ${candidate.sessionId} (idle ${Math.round(candidate.idleMs / 1000)}s): descendant processes ${state}`
+        );
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private async collectMemoryPressureDeprioritizedSessions(
+    sessions: ReadonlyArray<{ sessionId: SessionId; idleMs: number }>,
+    excludeSessionId?: SessionId
+  ): Promise<Set<SessionId>> {
+    const deprioritized = new Set<SessionId>();
+    const probeTargets: ChildProcessProbeTarget[] = [];
+    for (const { sessionId, idleMs } of sessions) {
+      if (
+        idleMs === 0 ||
+        (excludeSessionId && sessionId === excludeSessionId) ||
+        this.deps.hasActiveTurn(sessionId) ||
+        this.deps.hasPendingUpdates(sessionId) ||
+        this.deps.isArchiveInFlight(sessionId)
+      ) {
+        continue;
+      }
+      const nativeWork = this.deps.getNativeWork(sessionId);
+      if (nativeWork === 'background') {
+        deprioritized.add(sessionId);
+      } else if (nativeWork === null && this.deps.probeActiveChildProcesses) {
+        probeTargets.push({
+          sessionId,
+          lastActivityMs: this.deps.getSessionLastActivity(sessionId),
+        });
+      }
+    }
+
+    if (probeTargets.length > 0 && this.deps.probeActiveChildProcesses) {
+      const childStates = await this.safeProbeActiveChildProcesses(probeTargets);
+      for (const { sessionId } of probeTargets) {
+        const state = childStates.get(sessionId);
+        if (state === 'active' || state === 'pending') {
+          deprioritized.add(sessionId);
+        }
+      }
+    }
+    return deprioritized;
+  }
+
+  private async safeProbeActiveChildProcesses(
+    targets: readonly ChildProcessProbeTarget[]
+  ): Promise<ReadonlyMap<SessionId, ChildProcessActivityState>> {
+    if (!this.deps.probeActiveChildProcesses) return new Map();
+    try {
+      return await this.deps.probeActiveChildProcesses(targets);
+    } catch (error) {
+      this.deps.logger.warn(`[GC] Active child process probe failed: ${formatErrorMessage(error)}`);
+      return new Map(targets.map(({ sessionId }) => [sessionId, 'unknown' as const]));
+    }
   }
 
   private getSessionsWithIdleTime(): Array<{ sessionId: SessionId; idleMs: number }> {

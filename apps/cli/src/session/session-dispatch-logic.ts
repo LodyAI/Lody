@@ -10,7 +10,9 @@ import { getImportFence, isMissingHistoryUserTurn } from '@lody/shared';
  * See the class-level doc on `SessionDispatchWatcher` for the full behavioral design.
  */
 import {
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
+  resolveSessionAcpIdentity,
   resolveSessionAcpTargetId as resolveDispatchAcpSessionId,
   extractPromptPreviewFromInputBlocks,
   historyItemsToInputBlocks,
@@ -107,7 +109,7 @@ export type CancelAction =
         | 'already-seen'
         | 'awaiting-cancel-request';
     }
-  | { type: 'cancel'; turnId: string; cancelId?: string };
+  | { type: 'cancel'; turnId: string; cancelId?: string; policy: 'stop' | 'interrupt' };
 
 export type DispatchTurnInput = {
   inputBlocks: SessionInputBlock[];
@@ -229,7 +231,8 @@ export function resolveSessionDispatchAction(
     return { type: 'no-dispatchable-turn' };
   }
 
-  const mode = hasReusableSession || resolveDispatchAcpSessionId(meta) ? 'continue' : 'create';
+  const mode =
+    hasReusableSession || resolveSessionAcpIdentity(meta).kind !== 'none' ? 'continue' : 'create';
   return { type: 'dispatch', mode, turn };
 }
 
@@ -244,7 +247,7 @@ export function resolveSessionCancelAction(
   meta: SessionMeta | undefined,
   lastSeenCancelTurn: string | undefined,
   machineId: MachineId,
-  cancelRequest?: { id: string; turnId: string }
+  cancelRequest?: { id: string; turnId: string; pauseInbox?: boolean }
 ): CancelAction {
   if (!meta || meta.machineId !== machineId) {
     return { type: 'noop', reason: 'not-owned' };
@@ -271,9 +274,14 @@ export function resolveSessionCancelAction(
     ) {
       return { type: 'noop', reason: 'awaiting-cancel-request' };
     }
-    return { type: 'cancel', turnId: cancelRequest.turnId, cancelId: cancelRequest.id };
+    return {
+      type: 'cancel',
+      turnId: cancelRequest.turnId,
+      cancelId: cancelRequest.id,
+      policy: cancelRequest.pauseInbox === false ? 'interrupt' : 'stop',
+    };
   }
-  return { type: 'cancel', turnId: lastCanceledTurn };
+  return { type: 'cancel', turnId: lastCanceledTurn, policy: 'stop' };
 }
 
 /**
@@ -408,7 +416,7 @@ export function resolveDispatchTurnInput(
   return { inputBlocks, prompt };
 }
 
-export { resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
+export { resolvePendingAcpFork, resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
 
 /** A queued item (or its promotion) that a workspace import fenced off here. */
 export function isImportFencedQueueItem(

@@ -33,6 +33,11 @@ import {
   selectAgentRoleMentionCandidates,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  formatAttachmentMentionToken,
+  selectAttachmentMentionCandidates,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { AGENT_ROLE_UNAVAILABLE_REASON_KEYS } from '@/lib/composer-agent-roles';
 import type { AgentRoleDetailSubject } from '@/components/sessions/agent-role-detail-pane';
 import { parseMentionNamespaceSearch } from '@/ui/mention/mention-trigger';
@@ -48,6 +53,7 @@ export const AGGREGATE_LIMIT_PER_CATEGORY = 4;
 export const SLASH_MENU_LIMIT = 50;
 
 export type MentionCategoryId =
+  | 'attachment'
   | 'file'
   | 'issue'
   | 'pr'
@@ -58,6 +64,7 @@ export type MentionCategoryId =
   | 'agent_role';
 
 export type MentionIcon =
+  | 'attachment'
   | 'file'
   | 'dir'
   | 'issue'
@@ -140,6 +147,8 @@ export type MentionCandidate = {
    * what the category header already did.
    */
   iconEmoji?: string;
+  /** Optional rounded thumbnail preview for image draft attachments. */
+  iconThumbnailUrl?: string;
   /** Rendered in the desktop side panel while this candidate is highlighted. */
   detail?: MentionCandidateDetail;
 };
@@ -196,6 +205,8 @@ export type MentionCategory = {
   header?: MentionCategoryHeader;
   /** Optional actionable empty state supplied by the category. */
   emptyState?: MentionCategoryEmptyState;
+  /** When true, bare `@` pins this in-memory category's top candidates above category rows. */
+  pinOnRoot?: boolean;
   /**
    * Candidates for a term inside this category. Lazy on purpose: ranking the
    * file index is the expensive one, and a query aimed at another category
@@ -211,9 +222,19 @@ export type MentionCandidateGroup = {
   candidates: MentionCandidate[];
 };
 
+export type MentionPinnedRootGroup = {
+  category: MentionCategory;
+  candidates: MentionCandidate[];
+  hasMore: boolean;
+};
+
 export type MentionMenuView =
   /** `@` — first level, nothing typed yet. */
-  | { level: 'categories'; categories: MentionCategory[] }
+  | {
+      level: 'categories';
+      categories: MentionCategory[];
+      pinnedGroups?: MentionPinnedRootGroup[];
+    }
   /** `@foo` — one query answered across every category. */
   | {
       level: 'aggregate';
@@ -242,6 +263,9 @@ export function getCategoryNavigateText(category: Pick<MentionCategory, 'namespa
 /** Every candidate the view is currently showing, in display order. */
 export function getMentionViewCandidates(view: MentionMenuView | null): MentionCandidate[] {
   if (!view) return [];
+  if (view.level === 'categories') {
+    return view.pinnedGroups ? view.pinnedGroups.flatMap((group) => group.candidates) : [];
+  }
   if (view.level === 'category') return view.candidates;
   if (view.level === 'aggregate') {
     return view.rankedCandidates
@@ -304,7 +328,22 @@ export function selectMentionMenuView(
   }
 
   if (!search) {
-    return { level: 'categories', categories: [...categories] };
+    const pinnedGroups: MentionPinnedRootGroup[] = [];
+    const fullyPinnedCategoryIds = new Set<MentionCategoryId>();
+    for (const category of categories) {
+      if (!category.pinOnRoot || category.status !== 'ready') continue;
+      const all = category.getCandidates('');
+      if (all.length === 0) continue;
+      const candidates = all.slice(0, AGGREGATE_LIMIT_PER_CATEGORY);
+      const hasMore = all.length > candidates.length;
+      pinnedGroups.push({ category, candidates, hasMore });
+      if (!hasMore) fullyPinnedCategoryIds.add(category.id);
+    }
+    return {
+      level: 'categories',
+      categories: categories.filter((category) => !fullyPinnedCategoryIds.has(category.id)),
+      ...(pinnedGroups.length > 0 ? { pinnedGroups } : {}),
+    };
   }
 
   const limit = options?.aggregateLimitPerCategory ?? AGGREGATE_LIMIT_PER_CATEGORY;
@@ -699,6 +738,11 @@ function sourceCategoryFields(sourceKey: MentionSourceKey, source: SourceState) 
 }
 
 export type MentionCategorySources = {
+  attachment?: SourceState & {
+    items: readonly ComposerAttachmentMentionItem[];
+    referencedIds: ReadonlySet<string>;
+    pinOnRoot?: boolean;
+  };
   file?: SourceState & {
     getCandidates: MentionCategory['getCandidates'];
     notice?: string;
@@ -734,7 +778,8 @@ export type MentionSourceKey = keyof MentionCategorySources;
  */
 export function useMentionCategories(sources: MentionCategorySources): MentionCategory[] {
   const { t } = useTranslation();
-  const { file, issuePr, skill, command, promptShortcut, session, agentRole } = sources;
+  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } =
+    sources;
 
   // Partitioned once: the cache holds both types, and re-splitting it inside
   // `getCandidates` would walk the whole list twice on every keystroke.
@@ -754,6 +799,34 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
   );
   return React.useMemo(() => {
     const categories: MentionCategory[] = [];
+
+    if (attachment?.enabled && attachment.items.length > 0) {
+      categories.push({
+        id: 'attachment',
+        namespace: 'attachment',
+        label: t('mention.category.attachment.label', 'Current attachments'),
+        icon: 'attachment',
+        pinOnRoot: attachment.pinOnRoot,
+        ...sourceCategoryFields('attachment', attachment),
+        getCandidates: (term, limit) =>
+          selectAttachmentMentionCandidates({
+            items: attachment.items,
+            referencedIds: attachment.referencedIds,
+            term,
+            limit,
+          }).map(({ item }) => ({
+            value: item.id,
+            label: item.name,
+            insertText: formatAttachmentMentionToken(item.name),
+            kind: 'attachment',
+            icon: item.kind === 'file' ? 'file' : 'attachment',
+            iconPath: item.kind === 'file' ? item.name : undefined,
+            iconThumbnailUrl: item.kind === 'image' ? item.previewUrl : undefined,
+            title: item.name,
+            trailing: item.sizeLabel,
+          })),
+      });
+    }
 
     if (file?.enabled) {
       categories.push({
@@ -880,6 +953,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
 
     return categories;
   }, [
+    attachment,
     agentRole,
     command,
     promptShortcut,

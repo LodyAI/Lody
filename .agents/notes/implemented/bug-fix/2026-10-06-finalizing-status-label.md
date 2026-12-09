@@ -27,7 +27,7 @@ starting the next turn before cleanup does not supply those guarantees.
 The existing [question-finalization decision](2026-09-12-turn-question-finalization.md)
 remains applicable: required cleanup belongs to the owning turn.
 
-Intent: [Spec](../../../../specs/session-finalization-status.md).
+Intent: Spec.
 
 ## Verification limits
 

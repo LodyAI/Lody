@@ -80,7 +80,7 @@ for (const width of [400, 500, 707, 900, 1180]) {
   }) => {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(rolesStory);
-    const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+    const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
     const add = settings.getByRole('button', { name: 'Add role', exact: true });
     await expectInside(add, settings);
     await expectInside(settings.getByRole('button', { name: 'Remove', exact: true }), settings);
@@ -101,7 +101,7 @@ test('offers every existing navigation entry and keeps the editor draft across r
 }) => {
   await page.setViewportSize({ width: 1180, height: 800 });
   await page.goto(rolesStory);
-  const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
   const navigation = page.getByRole('navigation', { name: 'Settings' });
   await expect(navigation).toBeVisible();
   const labels = await navigation.locator('button[data-settings-tab-id]').allTextContents();
@@ -155,13 +155,14 @@ test('scrolls overflow categories on the rail without changing the page and supp
   await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBeGreaterThan(initialScroll);
   // Scrolling the rail alone changes neither the selection nor the page.
   await expect(roles).toHaveAttribute('aria-current', 'page');
-  await expect(page.getByRole('dialog', { name: 'Agent Roles', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Roles', exact: true })).toBeVisible();
   await roles.click();
-  await page.keyboard.press('ArrowDown');
+  // MCP sits just above Roles in the Agent group.
+  await page.keyboard.press('ArrowUp');
   const mcp = navigation.locator('button[data-settings-tab-id="mcp"]');
   await expect(mcp).toBeFocused();
   await expect(mcp).toHaveAttribute('aria-current', 'page');
-  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowDown');
   await expect(roles).toBeFocused();
   await expect(roles).toHaveAttribute('aria-current', 'page');
   await page.keyboard.press('End');
@@ -181,12 +182,12 @@ test('moves through sidebar categories with arrow keys inside the dialog', async
   await roles.click();
   // A dialog popup stops composite keys at the portal edge; the scope element
   // still has to move the selection on them.
-  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowUp');
   const mcp = navigation.locator('button[data-settings-tab-id="mcp"]');
   await expect(mcp).toBeFocused();
   await expect(mcp).toHaveAttribute('aria-current', 'page');
   await expect(page.getByRole('dialog', { name: 'MCP', exact: true })).toBeVisible();
-  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowDown');
   await expect(roles).toBeFocused();
   await expect(roles).toHaveAttribute('aria-current', 'page');
   await page.keyboard.press('End');
@@ -202,7 +203,7 @@ test('keeps the selected category visible in a single column in a short window',
   await page.goto(rolesStory);
   const navigation = page.getByRole('navigation', { name: 'Settings' });
   const viewport = page.locator('[data-settings-nav-viewport]');
-  const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
   await expectInside(navigation.locator('button[data-settings-tab-id="agent-roles"]'), viewport);
   const categoryRows = await navigation
     .locator('button[data-settings-tab-id]')
@@ -219,7 +220,7 @@ test('keeps nested Role editor focus contained and short-height scrolling above 
 }) => {
   await page.setViewportSize({ width: 707, height: 394 });
   await page.goto(rolesStory);
-  const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
   const edit = settings.getByRole('button', { name: 'Edit', exact: true });
   await edit.click();
   const editor = page.getByRole('dialog', { name: 'Edit Agent Role', exact: true });

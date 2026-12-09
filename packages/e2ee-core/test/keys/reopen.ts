@@ -51,7 +51,7 @@ try {
     deliverEpochEnvelope({
       context: f.context,
       ledger: f.ledger,
-      ...(mode === 'resume' ? {} : { prepare: { key: f.secret, signer: f.owner.signer } }),
+      ...(mode === 'resume' ? {} : { prepare: { key: f.secret, signer: f.owner.ledgerSigner } }),
     }).pipe(
       Effect.provideService(KeyMailbox, deliveryMailbox(remote)),
       Effect.provide(

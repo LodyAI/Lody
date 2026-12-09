@@ -28,6 +28,8 @@ import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
 import { openExternalUrl } from '@/lib/native-browser';
 import { AlertDialog } from '@/ui/dialog';
+import { useVisibleSettingsTabs } from './settings-tabs';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 // Relative: the consuming apps only alias a curated set of `@/` prefixes
 // (ui, components, lib, hooks, atoms), and `providers` is not one of them.
 import { useAuthClient } from '../../providers/convex-provider';
@@ -96,6 +98,8 @@ function BillingSettingsScope() {
 
 function CloudBillingSettings() {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const visibleSettingsTabs = useVisibleSettingsTabs();
   const postHog = usePostHog();
   const { authSessionId } = useAuthenticatedConvex();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
@@ -473,26 +477,33 @@ function CloudBillingSettings() {
     return 'in-app';
   };
 
-  const handlePaymentMethod = async () => {
+  const openBillingPortal = async (flow: 'payment_method_update' | 'billing_details') => {
     if (!workspaceId || !overview?.canManageBilling || portalInFlight.current) return;
+    if (flow === 'billing_details' && !overview.billingDetailsPortalSupported) return;
     portalInFlight.current = true;
-    setPendingAction('portal');
+    setPendingAction(flow === 'billing_details' ? 'billing_details' : 'portal');
     try {
       const result = await createBillingPortalSession({
         workspaceId,
+        ...(flow === 'billing_details' ? { flow: 'billing_details' as const } : {}),
         ...(isDesktop ? { returnTarget: 'desktop' as const } : { returnUrl }),
       });
-      trackBilling('billing/portal_opened');
+      trackBilling('billing/portal_opened', { flow });
       await openCheckoutUrl(result.url);
     } catch (error) {
       const code = getBillingErrorCode(error);
-      trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed' });
-      toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || 'billing.paymentMethodError'));
+      trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed', flow });
+      const fallbackErrorKey =
+        flow === 'billing_details' ? 'billing.billingDetailsError' : 'billing.paymentMethodError';
+      toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || fallbackErrorKey));
     } finally {
       portalInFlight.current = false;
       setPendingAction(null);
     }
   };
+
+  const handlePaymentMethod = () => openBillingPortal('payment_method_update');
+  const handleBillingDetails = () => openBillingPortal('billing_details');
 
   // Ask the server before promising the newcomer discount: a stored link is only a hint.
   const [policyRefreshKey, refreshPolicy] = useState(0);
@@ -835,6 +846,17 @@ function CloudBillingSettings() {
         externalCheckoutPending={externalCheckoutPending}
         onIntervalChange={setInterval}
         onPaymentMethod={() => void handlePaymentMethod()}
+        onOpenPeopleSettings={
+          visibleSettingsTabs.some((tab) => tab.id === 'people')
+            ? () => openSettings('people')
+            : undefined
+        }
+        onOpenUsageSettings={
+          visibleSettingsTabs.some((tab) => tab.id === 'ai-usage')
+            ? () => openSettings('ai-usage')
+            : undefined
+        }
+        onBillingDetails={() => void handleBillingDetails()}
         onUpgrade={() => void handleUpgrade()}
         onSwitchInterval={() => {
           setTargetInterval(overview?.billingInterval === 'month' ? 'year' : 'month');

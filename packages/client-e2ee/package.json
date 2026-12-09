@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./network": "./src/network.ts",
+    "./snapshot-reader": "./src/snapshot-reader.ts",
     "./recovery": "./src/recovery.ts",
     "./recovery-workspaces": "./src/recovery-workspaces.ts",
     "./recovery-port": "./src/recovery-port.ts"

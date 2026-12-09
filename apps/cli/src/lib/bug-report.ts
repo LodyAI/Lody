@@ -191,6 +191,14 @@ export const submitBugReportFromMachine = async (args: {
 
   try {
     const parts = await collectBugReportLogs();
+    const native = await import('./loro/native-workspace-meta')
+      .then(({ nativeEngineBugReportPart }) => nativeEngineBugReportPart(args.workspaceId))
+      .catch((error: unknown) => ({
+        fileName: 'native-engine.json',
+        content: JSON.stringify({ error: error instanceof Error ? error.name : 'unknown' }),
+        truncated: false,
+      }));
+    if (native) parts.push(native);
     if (args.clientLog) parts.push(decodeBugReportClientLog(args.clientLog));
     const logContent = mergeBugReportLogs(parts);
     args.logger.info(

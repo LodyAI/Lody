@@ -81,8 +81,7 @@ regions and `'granted'` elsewhere (all advertising storage stays `'denied'`),
 with stored `'granted'` / `'denied'` decisions overriding defaults after
 `window.load`. `CookieConsentBanner` auto-prompts only in European consent
 regions (preferring an edge-set `lody-consent-region` cookie with `eea`,
-`other`, or an ISO-2 country code, falling back to European IANA time zones)
-and remains openable from the footer in all regions.
+`other`, or an ISO-2 country code, falling back to European IANA time zones).
 
 The dev server runs on port 3002. Use
 `pnpm --filter @lody/site-docs preview:static` to emulate the static host.

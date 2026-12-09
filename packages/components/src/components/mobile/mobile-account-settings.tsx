@@ -361,6 +361,7 @@ const styles = stylex.create({
 import { useMobileSettingsFold } from './mobile-settings-fold-context';
 import { describeCliApiKey, partitionCliApiKeys } from '../settings/cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
@@ -416,9 +417,14 @@ export function MobileAccountSettings({
   onCopyGeneratedCliApiKey,
   onClearGeneratedCliApiKey,
   onRevokeCliApiKey,
+  onOpenCliApiKeyMachine,
+  machineCountsByOwnerId,
+  onOpenMachinesForOwner,
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const settingsFold = useMobileSettingsFold();
   const fold = settingsFold;
 
@@ -460,6 +466,11 @@ export function MobileAccountSettings({
   const renderCliApiKeyRow = (apiKey: CliApiKeyRecord, ruled: boolean) => {
     const display = describeApiKey(apiKey);
     const details = [display.lifetime, display.createdAt, display.lastUsed].filter(Boolean);
+    const machineIds = apiKey.machineIds ?? [];
+    const linkedMachineId =
+      machineIds.length === 1 && cliApiKeyMachineNames.has(machineIds[0]!)
+        ? machineIds[0]!
+        : undefined;
 
     return (
       <div key={apiKey.id} {...stylex.props(styles.listStack, ruled && styles.listRowDivider)}>
@@ -471,11 +482,21 @@ export function MobileAccountSettings({
             )}
             {display.sourceLabel && <Badge>{display.sourceLabel}</Badge>}
           </div>
-          {(apiKey.keyPreview || details.length > 0) && (
+          {(apiKey.keyPreview || details.length > 0 || linkedMachineId) && (
             <div {...stylex.props(styles.keyDetails)}>
               {apiKey.keyPreview && (
                 <span {...stylex.props(styles.keyPreview)}>{apiKey.keyPreview}</span>
               )}
+              {linkedMachineId && onOpenCliApiKeyMachine ? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="small"
+                  onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
+                >
+                  {cliApiKeyMachineNames.get(linkedMachineId)}
+                </Button>
+              ) : null}
               {details.map((detail) => (
                 <span key={detail}>{detail}</span>
               ))}
@@ -887,7 +908,7 @@ export function MobileAccountSettings({
             </>
           ) : null}
 
-          {isWorkspaceSurface ? (
+          {isMembersSurface ? (
             <MobileSettingsSection
               title={t('workspace.members.title')}
               actions={
@@ -931,6 +952,20 @@ export function MobileAccountSettings({
                       ) : null}
                     </div>
                     <div {...stylex.props(styles.listActions)}>
+                      {!encryptedWorkspace &&
+                      onOpenMachinesForOwner &&
+                      (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="small"
+                          onClick={() => onOpenMachinesForOwner(member.userId)}
+                        >
+                          {t('workspace.members.machineCount', '{{count}} machines', {
+                            count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                          })}
+                        </Button>
+                      ) : null}
                       {isEditable ? (
                         <Menu.Root>
                           <Menu.Trigger render={<Button variant="ghost" size="mini" />}>
@@ -981,7 +1016,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+          {isMembersSurface && pendingInvitations.length > 0 ? (
             <MobileSettingsSection title={t('workspace.invitations.title')}>
               {pendingInvitations.map((invitation, index) => (
                 <div
@@ -1065,7 +1100,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && workspaceJoinRequestsSlot ? (
+          {isMembersSurface && workspaceJoinRequestsSlot ? (
             <MobileSettingsSection noCard>
               <div {...stylex.props(styles.workspaceInset)}>{workspaceJoinRequestsSlot}</div>
             </MobileSettingsSection>
@@ -1139,6 +1174,16 @@ export function MobileAccountSettings({
                   ) : null}
                 </>
               )}
+            </MobileSettingsSection>
+          ) : null}
+
+          {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+            <MobileSettingsSection
+              title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}
+            >
+              {workspaceSubpages.map((tabId, index) => (
+                <SettingsSubpageRow key={tabId} tabId={tabId} hasDivider={index > 0} />
+              ))}
             </MobileSettingsSection>
           ) : null}
 

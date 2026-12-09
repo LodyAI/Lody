@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto'
 import { Clock, Effect, Result } from 'effect'
-import { decodeRecord, hashRecordBytes, signVerified } from '@lody/e2ee-core/protocol'
+import { z } from 'zod'
+import { decodeRecord, hashRecordBytes } from '@lody/e2ee-core/protocol'
 import {
-  RemoteMachineOfferSchema,
-  remoteMachineOfferBytes,
-  remoteMachineSummary,
-  type RemoteMachineOffer
+  RemoteMachineOfferV2Schema,
+  remoteMachineSummaryV2,
+  signRemoteMachineOfferV2,
+  type RemoteMachineOfferV2
 } from '@lody/shared/e2ee-remote-pairing'
-import type { LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing'
+import type { LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing'
 import { makeDesktopLocalPairing } from './e2ee-local-pairing.mjs'
 // Coded so the host boundary reports a conflict or bad input, not a ledger failure.
 const fail = (code: 'conflict' | 'invalid-input' = 'conflict') =>
@@ -15,9 +16,9 @@ const fail = (code: 'conflict' | 'invalid-input' = 'conflict') =>
     new Error(code === 'conflict' ? 'e2ee_machine_pairing_conflict' : 'e2ee_invalid-input'),
     { code }
   )
-const OfferEndpointsSchema = RemoteMachineOfferSchema.pick({
-  deploymentUrl: true,
-  ingressUrl: true
+const OfferEndpointsSchema = z.object({
+  deploymentUrl: RemoteMachineOfferV2Schema.shape.deploymentUrl,
+  ingressUrl: RemoteMachineOfferV2Schema.shape.ingressUrl
 })
 /** Same native owner/serialization as local approval, with a separate journal and command pins. */
 export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLocalPairing>[0]) {
@@ -32,14 +33,14 @@ export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLoc
     return Effect.try({ try: work, catch: () => fail() })
   }
 
-  const saved = (session?: string): RemoteMachineOffer => {
+  const saved = (session?: string): RemoteMachineOfferV2 => {
     const row = session
       ? input.db
           .prepare('SELECT offer FROM remote_machine_offers WHERE session=? AND retired=0')
           .get(session)
       : input.db.prepare('SELECT offer FROM remote_machine_offers WHERE retired=0').get()
     if (typeof row?.offer !== 'string') throw fail()
-    return RemoteMachineOfferSchema.parse(JSON.parse(row.offer))
+    return RemoteMachineOfferV2Schema.parse(JSON.parse(row.offer))
   }
   const offer = Effect.fnUntraced(function* (args: {
     accountId: string
@@ -60,20 +61,23 @@ export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLoc
       return yield* Effect.fail(fail('invalid-input'))
     const context = yield* pairing.context()
     const now = yield* Clock.currentTimeMillis
-    const unsigned = {
-      version: 1 as const,
-      ...context,
-      ...args,
-      expiresAt: now + 10 * 60_000,
-      token: randomBytes(32).toString('hex')
-    }
-    const signature = yield* signVerified(input.signer, remoteMachineOfferBytes(unsigned))
-    const result = yield* sql(() =>
-      RemoteMachineOfferSchema.parse({
-        ...unsigned,
-        signature: Buffer.from(signature.toBytes()).toString('hex')
-      })
-    )
+    const result = yield* signRemoteMachineOfferV2(
+      {
+        version: 2,
+        accountId: args.accountId,
+        workspaceId: context.workspaceId,
+        genesisHash: context.genesisHash,
+        membershipId: context.membershipId,
+        checkpointPosition: context.checkpointPosition,
+        checkpointHash: context.checkpointHash,
+        pairingSessionId: context.pairingSessionId,
+        deploymentUrl: args.deploymentUrl,
+        ingressUrl: args.ingressUrl,
+        expiresAt: now + 10 * 60_000,
+        token: randomBytes(32).toString('hex')
+      },
+      input.ledgerSigner
+    ).pipe(Effect.mapError(() => fail()))
     yield* sql(() =>
       input.db
         .prepare('INSERT INTO remote_machine_offers(session,offer) VALUES(?,?)')
@@ -86,7 +90,7 @@ export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLoc
     if (material.pairingSessionId !== command.pairingSessionId) return yield* Effect.fail(fail())
     yield* pairing.stage(material)
     return yield* Effect.tryPromise({
-      try: () => remoteMachineSummary(command, material),
+      try: () => remoteMachineSummaryV2(command, material),
       catch: () => fail()
     })
   })
@@ -100,7 +104,7 @@ export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLoc
       return JSON.parse(row.material) as LocalE2eePrepareResponse
     })
     const expected = yield* Effect.tryPromise({
-      try: () => remoteMachineSummary(command, material),
+      try: () => remoteMachineSummaryV2(command, material),
       catch: () => fail()
     })
     if (summary !== expected) return yield* Effect.fail(fail())

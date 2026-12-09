@@ -1,0 +1,58 @@
+FROM node:22-bookworm-slim
+
+ARG LODY_CLI_VERSION=latest
+ARG LODY_USER=lody
+ARG LODY_UID=1001
+ARG LODY_GID=1001
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    COREPACK_HOME=/usr/local/share/corepack \
+    LODY_PLATFORM=cloud \
+    LODY_MACHINE_HOST_TYPE=cloud \
+    TONBO_SECRETS_DIR=/run/tonbo/secrets \
+    HOME=/home/${LODY_USER}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      git \
+      gnupg \
+      jq \
+      openssh-client \
+      python3 \
+      ripgrep \
+      sudo \
+    && mkdir -p -m 0755 /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p "${COREPACK_HOME}" \
+    && corepack enable \
+    && corepack prepare pnpm@latest --activate \
+    && chmod -R a+rX "${COREPACK_HOME}"
+
+RUN npm install -g "lody@${LODY_CLI_VERSION}" && npm cache clean --force
+
+RUN groupadd --gid "${LODY_GID}" "${LODY_USER}" \
+    && useradd --uid "${LODY_UID}" --gid "${LODY_GID}" --create-home --shell /bin/bash "${LODY_USER}" \
+    && echo "${LODY_USER} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${LODY_USER}" \
+    && chmod 0440 "/etc/sudoers.d/${LODY_USER}" \
+    && mkdir -p /workspace "/home/${LODY_USER}/.lody" /etc/tonbo/boot.d \
+    && chown -R "${LODY_USER}:${LODY_USER}" /workspace "/home/${LODY_USER}" \
+    && chmod 0700 "/home/${LODY_USER}/.lody"
+
+COPY --chmod=0755 scripts/lody-cloud-entrypoint /usr/local/bin/lody-cloud-entrypoint
+COPY --chmod=0755 scripts/lody-cloud-ensure-running /usr/local/bin/lody-cloud-ensure-running
+COPY --chmod=0755 scripts/10-lody-daemon /etc/tonbo/boot.d/10-lody-daemon
+
+USER ${LODY_USER}
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/local/bin/lody-cloud-entrypoint"]

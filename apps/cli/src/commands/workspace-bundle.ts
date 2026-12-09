@@ -119,13 +119,18 @@ async function exportBundle(target: Target, out: string, offline: boolean): Prom
     })) as ExportSummary;
   const auth = getAuthContextOrThrow('workspace-export');
   const workspace = await resolveWorkspaceOrThrow(auth, target.selector, { offline });
-  return await withWorkspaceManager(auth, workspace, 'workspace-export', async (manager) =>
-    runWorkspaceExport({
-      workspace: daemonBundleWorkspace(workspace.id, manager, { sync: !offline }),
-      role: workspace.role,
-      actor: { userId: auth.userId, machineId: auth.machineId, lodyVersion: version },
-      out,
-    })
+  return await withWorkspaceManager(
+    auth,
+    workspace,
+    'workspace-export',
+    async (manager) =>
+      runWorkspaceExport({
+        workspace: daemonBundleWorkspace(workspace.id, manager, { sync: !offline }),
+        role: workspace.role,
+        actor: { userId: auth.userId, machineId: auth.machineId, lodyVersion: version },
+        out,
+      }),
+    { offline }
   );
 }
 

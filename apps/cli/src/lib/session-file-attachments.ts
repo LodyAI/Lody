@@ -1,4 +1,3 @@
-import { resolveSessionFilePath } from '@lody/shared';
 import { toShared } from '@/platform/process-options';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -222,57 +221,4 @@ export const buildUnavailableAttachmentPromptText = (args: {
   const size = formatSizeForPrompt(args.sizeBytes);
   const mime = args.mimeType.trim() || 'application/octet-stream';
   return `[User sent a file: ${args.fileName} (${size}, ${mime})]\nThe file is not available yet and could not be downloaded; ask the user to resend it if you need its contents.`;
-};
-
-/**
- * Resolve an agent-supplied upload path and enforce session-workspace
- * containment. Relative paths resolve against the workspace root; the
- * candidate's PARENT directory is canonicalized with realpath so symlinked
- * intermediate directories cannot escape the root (the final component is
- * separately protected by the caller's O_NOFOLLOW open).
- *
- * This is the security boundary for the agent-facing `lody_upload` (`kind: "files"`)
- * channel: the agent's own filesystem tools gate out-of-workspace reads behind
- * user approval, and an upload tool that accepted arbitrary host paths would
- * silently bypass that gate (e.g. exfiltrate `~/.ssh`). The desktop
- * local-handoff channel (`session/file-send-local`) intentionally does NOT use
- * this check — its caller is the user's own desktop app staging user-picked
- * files via tmpdir, with the same privileges as the user.
- *
- * Pure aside from filesystem reads; unit-testable.
- */
-export const resolveContainedUploadPath = async (
-  filePath: string,
-  workspaceRoot: string
-): Promise<string> => {
-  const trimmed = filePath.trim();
-  if (!trimmed) {
-    throw new Error('File path is empty');
-  }
-  const candidate = path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceRoot, trimmed);
-
-  let realRoot: string;
-  try {
-    realRoot = await fs.promises.realpath(workspaceRoot);
-  } catch (error) {
-    throw new Error(`Session workspace root is not accessible: ${workspaceRoot}`, {
-      cause: error,
-    });
-  }
-  let realParent: string;
-  try {
-    realParent = await fs.promises.realpath(path.dirname(candidate));
-  } catch (error) {
-    throw new Error(`File not found: ${filePath}`, { cause: error });
-  }
-
-  const contained =
-    resolveSessionFilePath([{ id: 'main', absolutePath: realRoot }], realParent) !== undefined;
-  if (!contained) {
-    throw new Error(
-      `File is outside the session workspace: ${filePath}. ` +
-        'Copy it into the workspace first, then upload the workspace path.'
-    );
-  }
-  return path.join(realParent, path.basename(candidate));
 };

@@ -1,9 +1,14 @@
+import * as nodeFs from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs')>()),
+}));
 import {
   ACP_EXTENSION_DSH_QUERY_PATH_ENV,
   ACP_EXTENSION_DSH_SESSION_ROOT_ENV,
@@ -364,7 +369,7 @@ describe('resolveBuiltinACPSetting', () => {
     }
   });
 
-  it('launches the floating Sorbet ACP package with bounded registry requests', async () => {
+  it('launches the installed Sorbet runtime without registry access', async () => {
     await withIsolatedNpxCache(async () => {
       const launch = await resolveACPProcessLaunchAsync({
         cliType: 'builtin',
@@ -372,17 +377,15 @@ describe('resolveBuiltinACPSetting', () => {
         extraArgs: ['--example'],
       });
       expect(launch).toEqual({
-        command: 'npx',
-        args: ['-y', '@sorbetai/acp@alpha', '--no-session-title', '--example'],
+        command: process.execPath,
+        args: [expect.stringContaining('stdio-cli.js'), '--no-session-title', '--example'],
         env: {
-          npm_config_fetch_retries: '0',
-          npm_config_fetch_timeout: '5000',
           SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
           SORBET_OBSERVABILITY_RECORDING: 'false',
           SORBET_OBSERVABILITY_CONFIG: '',
         },
-        // No install to name on a cold cache: the tag is the only known build.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@alpha+auth-discovery:1',
+        // The delivered connector remains fixed even with an empty npm cache.
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -390,7 +393,7 @@ describe('resolveBuiltinACPSetting', () => {
     });
   });
 
-  it('names the installed Sorbet build in the capability source version', async () => {
+  it('ignores stale npm cache installs when identifying the delivered connector', async () => {
     await withIsolatedNpxCache(async (cacheDir) => {
       await writeTaggedSorbetInstall(cacheDir, '0.1.0-alpha.6');
       const launch = await resolveACPProcessLaunchAsync({
@@ -398,13 +401,29 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.6+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1'
       );
-      // Naming the build never becomes a cache-hit key: a moved tag must re-probe.
+      // A compatible running service may differ; always probe its capabilities.
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
       ).toBeUndefined();
     });
+  });
+
+  it('fails clearly when the installed Sorbet entry is missing', async () => {
+    const exists = nodeFs.existsSync;
+    const probe = vi
+      .spyOn(nodeFs, 'existsSync')
+      .mockImplementation((file) =>
+        String(file).endsWith('/stdio-cli.js') ? false : exists(file)
+      );
+    try {
+      await expect(
+        resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
+      ).rejects.toThrow('Bundled Sorbet runtime is missing. Reinstall this Lody version');
+    } finally {
+      probe.mockRestore();
+    }
   });
 
   it('shares Sorbet state across launches within the selected Lody data directory', async () => {
@@ -445,6 +464,18 @@ describe('resolveBuiltinACPSetting', () => {
       });
     }
     expect(() => resolveBuiltinACPSetting('dimcode')).toThrow(/resolveACPProcessLaunchAsync/);
+  });
+
+  it('launches MiniMax Code through the bundled compatibility adapter without managed downloads', async () => {
+    for (const extraArgs of [undefined, ['--profile', 'work']]) {
+      const input = { cliType: 'builtin' as const, agentType: 'minimax', extraArgs };
+      const launch = await resolveACPProcessLaunchAsync(input);
+      expect(launch.args[0]).toMatch(/minimax-acp\.js$/u);
+      expect(launch.args.slice(1)).toEqual(extraArgs ?? []);
+      expect(launch.capabilitySourceVersion).toBe(getAcpCapabilitySourceVersion(input));
+      expect(launch.capabilitySourceVersion).toMatch(/^builtin-minimax-acp:[^+]+?\+local-mcode$/u);
+    }
+    expect(() => resolveBuiltinACPSetting('minimax')).toThrow(/resolveACPProcessLaunchAsync/);
   });
 
   it('launches Bub through the user-installed `bub acp` command', async () => {
@@ -836,6 +867,74 @@ describe('resolveBuiltinACPSetting', () => {
 
       expect(enqueue).toHaveBeenCalledWith('kimi-code');
     });
+
+    it('queues updates requested before coordinator start and still launches usable runtimes if scheduling throws', async () => {
+      const ensured: string[] = [];
+      const pruned: string[] = [];
+      const coordinator = new managedRuntimeUpdates.ManagedRuntimeUpdateCoordinator(
+        {
+          listAvailableUpdates: async () => ['kimi-code'],
+          getTargetVersion: () => '0.37.0',
+          ensureCurrentRuntime: async (name) => {
+            ensured.push(name);
+            return {
+              runtimeName: name,
+              version: '0.37.0',
+              platformArch: 'node',
+              command: '/managed/kimi/package/dist/main.mjs',
+            };
+          },
+          pruneSupersededVersions: async (name) => {
+            pruned.push(name);
+          },
+          getDiagnostics: (name) => ({
+            runtimeName: name,
+            version: '0.37.0',
+            platformArch: 'node',
+            proxyEnvPresent: false,
+            proxyConfiguredForRuntimeUrl: false,
+          }),
+        },
+        { debug: () => {}, error: () => {} }
+      );
+
+      coordinator.enqueue('kimi-code');
+      expect(ensured).toEqual([]);
+
+      await coordinator.start();
+      await coordinator.waitForIdle();
+      expect(ensured).toEqual(['kimi-code']);
+      expect(pruned).toEqual(['kimi-code']);
+
+      await coordinator.shutdown();
+      expect(() => coordinator.enqueue('claude-code')).not.toThrow();
+
+      const coordinatorSpy = vi
+        .spyOn(managedRuntimeUpdates, 'getManagedRuntimeUpdateCoordinator')
+        .mockImplementation(() => {
+          throw new Error('Managed runtime update coordinator is not configured');
+        });
+      const manager = vi.spyOn(managedRuntime, 'getManagedAgentRuntimeManager').mockReturnValue({
+        resolveRuntimeForLaunch: async () => ({
+          runtimeName: 'kimi-code',
+          version: '0.36.0',
+          targetVersion: '0.37.0',
+          platformArch: 'node',
+          command: '/managed/kimi/package/dist/main.mjs',
+          updateAvailable: true,
+        }),
+      } as ReturnType<typeof managedRuntime.getManagedAgentRuntimeManager>);
+      try {
+        const launched = await resolveACPProcessLaunchAsync({
+          cliType: 'builtin',
+          agentType: 'kimi',
+        });
+        expect(launched.capabilitySourceVersion).toBe('builtin-kimi:0.36.0');
+      } finally {
+        manager.mockRestore();
+        coordinatorSpy.mockRestore();
+      }
+    });
   });
 
   it('ignores legacy local Codex ACP env overrides in the sync resolver', () => {
@@ -909,7 +1008,7 @@ describe('resolveBuiltinACPSetting', () => {
   });
 
   it('keeps removed registry providers launchable without listing duplicates', () => {
-    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code']) {
+    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code']) {
       expect(REGISTRY_ACP_AGENTS.some((agent) => agent.id === id)).toBe(false);
     }
     expect(() => resolveACPSetting({ cliType: 'registry', agentType: 'devin' })).toThrow(
@@ -921,6 +1020,9 @@ describe('resolveBuiltinACPSetting', () => {
       'dimcode@0.5.12',
       'acp',
     ]);
+    expect(resolveACPSetting({ cliType: 'registry', agentType: 'minimax-code' }).exec.args).toEqual(
+      ['--prefer-offline', '-y', '@minimax-ai/code-acp@0.7.9', 'acp']
+    );
   });
 
   it('uses the hardcoded Interactive Claude registry provider with exact platform npx packages', () => {

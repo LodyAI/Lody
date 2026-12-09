@@ -69,8 +69,8 @@ type AddDeviceRuntime = Pick<
 
 /**
  * The console's Add device card. A new device signs in and opens an encrypted
- * workspace; this device then asks for the six-digit code it shows. A device
- * without automatic pairing shows an offline pairing code, entered below.
+ * workspace; this device then asks for the pairing code it shows. A request that
+ * did not reach this device can still be approved with that code, entered below.
  */
 export function E2eeAddDeviceCard(props: { runtime: AddDeviceRuntime }) {
   const { t } = useTranslation();
@@ -114,23 +114,8 @@ export function E2eeAddDeviceCard(props: { runtime: AddDeviceRuntime }) {
   );
 }
 
-const AUTO_PAIR_PREFIX = 'lody://auto-pair?';
-/** The new device's comparison code as a QR payload. It carries only what that screen
- * already shows: scanning it is the same as typing the code, and the approving device
- * still compares it with its own before signing. */
-export const autoPairQrPayload = (id: string, code: string) =>
-  `${AUTO_PAIR_PREFIX}${new URLSearchParams({ id, code }).toString()}`;
-export function parseAutoPairQr(text: string): { id: string; code: string } | null {
-  const value = text.trim();
-  if (!value.toLowerCase().startsWith(AUTO_PAIR_PREFIX)) return null;
-  const params = new URLSearchParams(value.slice(AUTO_PAIR_PREFIX.length));
-  const id = params.get('id'),
-    code = params.get('code');
-  return id && code && /^\d{6}$/.test(code) ? { id, code } : null;
-}
-
 /** Requests already waiting, reachable from inside Settings or the console: the new
- * device's code is typed there. */
+ * device's pairing code is entered there. */
 export function E2eeWaitingRequestsCallout() {
   const { t } = useTranslation();
   const requests = useE2eeDeviceRequests();

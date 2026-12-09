@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
-import { inspectNpxInstallState } from './npx-cache';
+import minimaxPackageJson from '../../../../packages/acp-extension-minimax-code/package.json';
 
 import {
   type AgentConfigCliType,
@@ -50,6 +50,7 @@ import {
 } from '@/agent/managed-agent-runtime';
 import { getManagedRuntimeUpdateCoordinator } from '@/agent/managed-runtime-update-coordinator';
 import { getGhShimSessionBinRoot } from '@/lib/gh-shim-script';
+import { getLogger } from '@/utils/logger';
 import {
   DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION,
   resolveDeepSeekHarnessProcessLaunch,
@@ -182,15 +183,11 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 
 // User-managed version; refresh capabilities explicitly after upgrading.
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
-/**
- * Sorbet ships runtime fixes on its own cadence, so Lody launches the dist-tag and never
- * pins a version. The tag names the requested install, not the build that runs: the
- * capability source version below reports the installed version when the npx cache can
- * name it and falls back to this tag when it cannot.
- */
+export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
+const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
+// This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
-const SORBET_ACP_DIST_TAG = 'alpha';
-const SORBET_ACP_PACKAGE = `${SORBET_ACP_PACKAGE_NAME}@${SORBET_ACP_DIST_TAG}`;
+const SORBET_ACP_VERSION = '0.1.0-alpha.41';
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
@@ -285,6 +282,12 @@ registryAgentsById.dimcode = {
   version: '0.5.12',
   distribution: { npx: { package: 'dimcode@0.5.12', args: ['acp'] } },
 };
+registryAgentsById['minimax-code'] = {
+  id: 'minimax-code',
+  name: 'MiniMax Code',
+  version: '0.7.9',
+  distribution: { npx: { package: '@minimax-ai/code-acp@0.7.9', args: ['acp'] } },
+};
 registryAgentsById.devin = {
   id: 'devin',
   name: 'Devin',
@@ -323,25 +326,26 @@ export function resolveBuiltinACPSetting(agentType: string): ResolvedACPSetting 
   );
 }
 
-/**
- * The Sorbet build an npx launch would run, when the local cache can name it.
- *
- * `@sorbetai/acp@alpha` names the requested install, so a capability entry stamped
- * with the tag cannot say which build produced it. Reading the installed
- * `package.json` version fixes that for provenance and for future targeted
- * invalidations, while a cold or ambiguous cache falls back to the tag instead of
- * asserting a build Lody has not observed. Nothing keys a cache hit on this value:
- * `resolveExpectedAcpCapabilitySourceVersion` always re-probes Sorbet.
- */
-function resolveSorbetInstalledAcpVersion(): string | undefined {
-  const state = inspectNpxInstallState(SORBET_ACP_PACKAGE_NAME, SORBET_ACP_DIST_TAG);
-  return state.kind === 'ready' ? state.resolvedVersion : undefined;
+function resolveSorbetInstalledAcpVersion(): string {
+  return SORBET_ACP_VERSION;
+}
+
+function resolveSorbetStdioEntry(): string {
+  try {
+    const entry = fileURLToPath(new URL('./stdio-cli.js', import.meta.resolve('@sorbetai/acp')));
+    if (existsSync(entry)) return entry;
+  } catch {
+    // Report the installation failure below; never download a substitute runtime.
+  }
+  throw new Error(
+    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.41.'
+  );
 }
 
 export function getAcpCapabilitySourceVersion(
   input: ResolveACPSettingInput,
   managedRuntimeVersion?: string,
-  /** The Sorbet build the npx cache would run; omitted when it cannot be named. */
+  /** The delivered Sorbet connector version, not the live service identity. */
   sorbetInstalledVersion?: string
 ): string {
   if (input.cliType === 'builtin' && input.magpieGatewayUrl) {
@@ -403,10 +407,13 @@ export function getAcpCapabilitySourceVersion(
           : DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'sorbet') {
-        return `builtin-sorbet:${SORBET_ACP_PACKAGE_NAME}@${sorbetInstalledVersion ?? SORBET_ACP_DIST_TAG}+auth-discovery:1`;
+        return `builtin-sorbet:${SORBET_ACP_PACKAGE_NAME}@${sorbetInstalledVersion ?? SORBET_ACP_VERSION}+auth-discovery:1`;
       }
       if (input.agentType === 'dimcode') {
         return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'minimax') {
+        return BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -492,7 +499,7 @@ export async function resolveExpectedAcpCapabilitySourceVersion(
     // Mirror resolveManagedRuntimeForLaunch: discovering a newer runtime is the
     // launch path's job today, and answering from the cache must not be the
     // reason a managed runtime stops updating on an otherwise idle machine.
-    getManagedRuntimeUpdateCoordinator().enqueue(runtime.runtimeName);
+    scheduleManagedRuntimeUpdate(runtime.runtimeName);
   }
   return getAcpCapabilitySourceVersion(input, status.version);
 }
@@ -660,6 +667,18 @@ function trimRuntimeOverride(value: string | undefined): string | undefined {
   return trimmed ? resolve(expandHomePath(trimmed)) : undefined;
 }
 
+function scheduleManagedRuntimeUpdate(name: ManagedRuntimeName): void {
+  try {
+    getManagedRuntimeUpdateCoordinator().enqueue(name);
+  } catch (error) {
+    try {
+      getLogger('managed-runtime').warn(
+        `Skipping background update schedule for ${name}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } catch {}
+  }
+}
+
 async function resolveManagedRuntimeForLaunch(
   name: ManagedRuntimeName,
   input: Pick<ResolveACPProcessLaunchInput, 'onManagedRuntimeProgress' | 'signal'>
@@ -669,13 +688,13 @@ async function resolveManagedRuntimeForLaunch(
     signal: input.signal,
   });
   if (launch.updateAvailable) {
-    getManagedRuntimeUpdateCoordinator().enqueue(name);
+    scheduleManagedRuntimeUpdate(name);
   }
   return launch;
 }
 
 export function resolveCliAdapterEntry(
-  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp'
+  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp' | 'minimax-acp'
 ): [string] {
   const argvEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
   const candidates: string[] = [];
@@ -713,12 +732,9 @@ async function resolveBuiltinACPProcessLaunch(
   }
   if (input.agentType === 'sorbet') {
     return {
-      command: 'npx',
-      args: ['-y', SORBET_ACP_PACKAGE, '--no-session-title', ...(input.extraArgs ?? [])],
+      command: getCliNodeExecutable(),
+      args: [resolveSorbetStdioEntry(), '--no-session-title', ...(input.extraArgs ?? [])],
       env: {
-        // Bound npm's registry requests; npm can use cached metadata when offline.
-        npm_config_fetch_retries: '0',
-        npm_config_fetch_timeout: '5000',
         // Third-party state: the agent owns this store's format, atomicity and migration.
         // Lody only passes the path, and only reaches it through the bounded credentials
         // operations. Never parse, rewrite, export or preview it from Lody.
@@ -739,6 +755,14 @@ async function resolveBuiltinACPProcessLaunch(
       args: ['acp', ...(input.extraArgs ?? [])],
       // Version changes belong to the user, including standalone installations.
       env: { DIMCODE_DISABLE_AUTOUPDATE: '1', DIMCODE_AUTOUPDATE: '0' },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
+  if (input.agentType === 'minimax') {
+    const [adapterPath] = resolveCliAdapterEntry('minimax-acp');
+    return {
+      command: getCliNodeExecutable(),
+      args: [adapterPath, ...(input.extraArgs ?? [])],
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }

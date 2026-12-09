@@ -18,9 +18,13 @@ export const Route = createFileRoute('/workspace/e2ee/$workspaceId')({
   component: WorkspaceControlRoute,
 });
 
+const useEmptyRouteSearch = (): { tab?: E2eeConsoleTab } => ({});
+const useRouteSearch =
+  typeof Route.useSearch === 'function' ? Route.useSearch.bind(Route) : useEmptyRouteSearch;
+
 function WorkspaceControlRoute() {
   const { workspaceId } = Route.useParams();
-  const { tab } = typeof Route.useSearch === 'function' ? Route.useSearch() : {};
+  const { tab } = useRouteSearch();
   const workspaceRemoval = useE2eeWorkspaceRemoval();
   return (
     <E2eeWorkspaceConsole

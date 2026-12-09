@@ -105,6 +105,19 @@ describe('session-tab-bar', () => {
       });
     }
 
+    it.each(['Enter', ' '])('does not cancel %s on the nested close button', async (key) => {
+      const onClose = vi.fn();
+      await renderTabBar([childSession], parentSession, onClose);
+      const button = container.querySelector<HTMLButtonElement>('[role="tab"] button[aria-label="Close tab"]')!;
+      button.focus();
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      await act(async () => { button.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      // jsdom does not synthesize the native button click from keyboard events.
+      await act(async () => { button.click(); });
+      expect(onClose).toHaveBeenCalledWith(parentSession.id);
+    });
+
     it('closes the last main tab to one local draft and retains the closed-list reopen action', async () => {
       function Harness() {
         const [parent, setParent] = useState({

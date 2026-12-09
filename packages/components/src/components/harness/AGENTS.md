@@ -3,11 +3,15 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also apply.
 
-- Settings > Lody Agent renders this surface in the desktop pane: pairing,
-  providers, models, plugins, permissions and the config file. The surface draws
+- Settings > Lody Agent renders this surface in the desktop pane: providers,
+  models, plugins, permissions, devices and support. The surface draws
   no chrome of its own — the pane owns the page title, close and scrolling, the
   device it is scoped to rides in that header, and the harness navigation is one
   tab row inside the pane.
+- Machines join a workspace from their own side — the CLI install command or,
+  in an encrypted workspace, the encrypted pairing flow — never from this
+  surface. Do not add pairing, install commands or machine provisioning here;
+  the devices page lists what joined and manages it.
 - Its styling is StyleX: `harness.tokens.stylex.ts` holds the sheet's own ramp,
   `parts.ts` the atoms, and each view its `*.styles.ts`. Its controls are
   `@lody/ui`'s where the design system has one — button, input, select, switch,
@@ -16,16 +20,13 @@ Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also ap
 - The device switcher in the pane header is the surface's only machine selection
   (`harness.select`, keyed by `MachineId`). The Sorbet bridge, the Providers rows and
   the scoped pages all read that selection; never add a second machine picker.
-- A machine's Sorbet store answers its own daemon, or another device only over an
-  encrypted workspace's plane. Never draw a store this client cannot reach as an
-  empty machine or an old daemon: `sorbetStoreAccess` names the reason and the
-  providers, models and setup steps state it.
-- What that daemon read from the store is mirrored into the machine Flock
-  (`sorbetStore` rows: credential descriptors, endpoints, model catalog), so a
-  plaintext client draws the machine's own list as `mirrored` and disables every
-  write, sign-in included. Mirror rows are descriptors written only by the daemon
-  that read them; never write them from a client, never merge them with an RPC
-  answer, and keep a missing family as "not published" rather than "none".
+- Sorbet access follows advertised versions: local capabilities serve the local
+  daemon; remote access uses the encrypted `Remote` capabilities or
+  `sorbetRemoteRpc` with the operation's ordinary capability. Unsupported access
+  stays explicit through `sorbetStoreAccess`.
+- Without a supported RPC path, machine Flock `sorbetStore` rows are read-only
+  mirrors. Only the daemon publishes them; never merge them with an RPC answer
+  or treat an unpublished family as empty.
 - Providers, custom endpoints and the model catalog are Sorbet's on the selected
   machine, read and written over Machine RPC. Model, effort and autonomy are the Sorbet
   Provider's `sessionDefaults`; the local harness store (`lody-harness-v1`) keeps only

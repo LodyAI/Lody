@@ -3,7 +3,6 @@
 Status: implemented
 Translation: current
 PR: https://github.com/LodyAI/Lody/pull/1228
-Supersedes: [Windows npm shim](../../archived/bug-fix/2026-09-08-windows-daemon-upgrade.md)
 
 [中文](2026-10-03-daemon-upgrade-installation.zh.md)
 

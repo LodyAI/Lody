@@ -10,8 +10,9 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { workspaceCloudMachinesAtom } from '@/atoms/cloud-machines';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { onlineMachineIdsAtom } from '@/atoms/presence';
+import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { useMachineFlockRowsByMachineIdsState } from '@/hooks/use-machine-flock-rows';
 import {
   canRunAuthedWorkspaceQuery,
@@ -39,12 +40,16 @@ type UseVisibleMachineMetasOptions = {
   enabled?: boolean;
 };
 
-const DEFAULT_MACHINE_FLOCK_FAMILIES = [
-  'localProject',
-  'deleteLocalProjectCommand',
-  ...ACP_CAPABILITY_ROW_FAMILIES,
-  'rateLimit',
-] as const satisfies readonly MachineFlockRowFamily[];
+let defaultMachineFlockFamilies: readonly MachineFlockRowFamily[] | undefined;
+const getDefaultMachineFlockFamilies = (): readonly MachineFlockRowFamily[] => {
+  defaultMachineFlockFamilies ??= [
+    'localProject',
+    'deleteLocalProjectCommand',
+    ...ACP_CAPABILITY_ROW_FAMILIES,
+    'rateLimit',
+  ] as const satisfies readonly MachineFlockRowFamily[];
+  return defaultMachineFlockFamilies;
+};
 
 export type VisibleMachineMetas = VisibleMachineIndex & {
   /** Machine ids backed by real Convex access rows; excludes the local owner fallback. */
@@ -64,7 +69,8 @@ export function useVisibleMachineMetas(
   const canQuery =
     enabled && legacyQueriesEnabled && canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated);
   const rawMachines = useAtomValue(getMachineMetaMapAtom);
-  const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
+  const cloudMachines = useAtomValue(workspaceCloudMachinesAtom);
+  const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const queriedAccessRows = useLegacyWorkspaceQuery(
     cloudOperations.machines.listVisibleMachines,
@@ -115,8 +121,17 @@ export function useVisibleMachineMetas(
         convexAccessRows: accessRows,
         currentUserId: enabled ? currentUserId : null,
         isLoading,
+        cloudMachines: enabled && legacyQueriesEnabled ? cloudMachines : undefined,
       }),
-    [enabled, rawMachines, accessRows, currentUserId, isLoading]
+    [
+      enabled,
+      legacyQueriesEnabled,
+      rawMachines,
+      accessRows,
+      currentUserId,
+      isLoading,
+      cloudMachines,
+    ]
   );
   const convexAuthorizedMachineIds = useMemo(
     () => new Set(rawAccessRows.map((row) => row.machineId as MachineId)),
@@ -127,8 +142,8 @@ export function useVisibleMachineMetas(
     [baseVisibleIndex.machines]
   );
   const onlineVisibleMachineIds = useMemo(
-    () => visibleMachineIds.filter((machineId) => onlineMachineIds.has(machineId)),
-    [onlineMachineIds, visibleMachineIds]
+    () => visibleMachineIds.filter((machineId) => realOnlineMachineIds.has(machineId)),
+    [realOnlineMachineIds, visibleMachineIds]
   );
   const {
     rowsByMachineId: machineFlockRowsByMachineId,
@@ -136,7 +151,7 @@ export function useVisibleMachineMetas(
   } = useMachineFlockRowsByMachineIdsState(
     includeMachineFlock && enabled ? visibleMachineIds : [],
     {
-      families: options.machineFlockFamilies ?? DEFAULT_MACHINE_FLOCK_FAMILIES,
+      families: options.machineFlockFamilies ?? getDefaultMachineFlockFamilies(),
       syncRemote: enabled && syncMachineFlock,
       remoteMachineIds: enabled ? onlineVisibleMachineIds : [],
     }

@@ -16,6 +16,8 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 
 - Public PR reads grant no hosted write access and never reuse authenticated
   caches. Known repository IDs must match.
+- `enableAutoMerge` always resolves an allowed `mergeMethod` and falls back to
+  immediate merge/enqueue on clean-status errors through the shared cache commit path.
 
 ## Sharing errors
 
@@ -64,6 +66,11 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
   session/restart owner for the per-session budget, deadlines, availability pause and
   automatic-command fence. `AuthenticatedConvexProvider` only bridges SDK auth state,
   borrows/releases that room, projects its snapshot and renders the nonmodal notice.
+- `setSessionParentConversation` enforces `assertCanManageSessions`, reloads the target
+  and candidate ancestor chain fresh from `runtime.repo.getDocMeta` via
+  `resolveSessionTreeParentId` before running `validateSetParentConversation`, and persists
+  explicit `null` for detach; `markSessionUnread` lifts `unreadMessageAt` on quiet sessions
+  without advancing `lastMessageAt`.
 - `use-session-doc.ts` publishes the initial mirror snapshot immediately, then coalesces
   history-only mirror bursts to the latest snapshot once per animation frame through
   `lib/latest-frame-subscription.ts`. Control state (`session`, message queue, fork,

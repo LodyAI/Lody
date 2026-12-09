@@ -21,7 +21,8 @@ import type {
   LoroSidebarOrganizeMode,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
-import { SidebarFilterPopover } from '@/components/sidebar-filter-popover';
+import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
+import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
 import { WorkspaceCard } from '@/components/workspace-frame';
 import { sidebarLastWidthAtom } from '@/atoms/sidebar-state';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
@@ -1693,7 +1694,7 @@ export function WorkspaceSidebarHarness({
   // pinnedItems prop the sidebar sees, not the raw session flags.
   const hasPinnedItems = Boolean(args.pinnedItems?.length);
   const sidebarFilterAction = (
-    <SidebarFilterPopover
+    <SidebarFilterMenu
       organize="workspace"
       scope="my"
       side="right"
@@ -1993,6 +1994,92 @@ export const StickySectionHeaders: Story = {
   args: {
     ...Default.args!,
     sessionListProps: stressTaskListProps,
+  },
+};
+
+export const StickySectionHeadersWithUpdateBanner: Story = {
+  name: 'Sticky section headers with update banner',
+  render: (args) => (
+    <WorkspaceSidebarHarness
+      {...args}
+      localProjectGroups={stickyStoryProjectGroups}
+      localProjectSessionsByKey={stickyStoryProjectSessions}
+      expandLocalProjects
+      bottomFloatingContent={
+        <SidebarUpdateBanner
+          stage="downloaded"
+          version="0.120.0-nightly.4"
+          percent={null}
+          isRestarting={false}
+          onViewChangelog={() => {}}
+          onRestart={() => {}}
+          onLater={() => {}}
+        />
+      }
+    />
+  ),
+  args: {
+    ...Default.args!,
+    sessionListProps: stressTaskListProps,
+  },
+};
+
+function StickyPinnedSectionsStory(args: StoryLayoutProps) {
+  const [collapsedSectionIds, setCollapsedSectionIds] = useState<Record<string, boolean>>({});
+  const makePinned = (id: string, title: string, minutesAgo: number): SidebarUpdatedItem => ({
+    id,
+    kind: 'github',
+    title,
+    sectionLabel: 'LodyAI/Lody',
+    subtitle: 'LodyAI/Lody',
+    latestMessageAt: new Date(NOW - minutesAgo * 60_000),
+    isPinned: true,
+  });
+  const pinnedSections = [
+    { id: null, name: 'Pinned', items: [] },
+    {
+      id: 'sec-scheduled',
+      name: 'Scheduled Tasks',
+      items: [
+        makePinned('pin-sched-1', 'Daily release monitor', 5),
+        makePinned('pin-sched-2', 'Nightly E2E summary', 12),
+      ],
+    },
+    {
+      id: 'sec-ops',
+      name: 'Lody Ops',
+      items: [
+        makePinned('pin-ops-1', 'Cluster health review', 18),
+        makePinned('pin-ops-2', 'Daemon reconnect audit', 24),
+      ],
+    },
+    {
+      id: 'sec-leon',
+      name: 'leon7hao',
+      items: [
+        makePinned('pin-leon-1', 'Lody SEO Topic Map', 30),
+        makePinned('pin-leon-2', 'Desktop sidebar polish', 35),
+      ],
+    },
+  ];
+  return (
+    <StoryLayout
+      {...args}
+      organizeMode="status"
+      pinnedSections={pinnedSections}
+      collapsedPinSectionIds={collapsedSectionIds}
+      onTogglePinSection={(sectionId) =>
+        setCollapsedSectionIds((prev) => ({ ...prev, [sectionId]: !prev[sectionId] }))
+      }
+    />
+  );
+}
+
+export const StickyPinnedSections: Story = {
+  name: 'Sticky custom pinned sections',
+  render: (args) => <StickyPinnedSectionsStory {...args} />,
+  args: {
+    ...StatusMode.args!,
   },
 };
 

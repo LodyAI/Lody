@@ -9,6 +9,7 @@ import { Provider, createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
+  readCodeCollabFileIndexSnapshotFromFlock,
   getSessionRoomId,
   getMachineRoomId,
   type MachineMeta,
@@ -18,7 +19,6 @@ import {
 } from '@lody/shared';
 
 import {
-  materializeCodeCollabV2FileIndexForFileProvider,
   useCodeCollabSessionFileProvider,
   type UseCodeCollabSessionFileProviderResult,
 } from '../src/hooks/use-code-collab-session-file-provider';
@@ -28,10 +28,24 @@ import {
   createCodeCollabFileIndexCache,
   type CodeCollabFileIndexCache,
 } from '../src/lib/code-collab-file-index-cache';
+import { nativeCodeCollabFileIndexOpener } from '../src/lib/code-collab-file-index-native';
+import { NATIVE_FILE_INDEX_CHANNEL } from '@lody/shared/native-workspace-meta-ipc';
 import { SessionAgentFileLinkMenuProvider } from '../src/components/sessions/session-agent-file-link-menu';
 import { useSessionDiffSummary } from '../src/components/sessions/use-session-diff-summary';
 import { useAgentFileLinkMatch } from '../src/components/ai-gui/agent-file-link-context';
 
+const nativeIpc = vi.hoisted(() => ({
+  api: undefined as Record<string, (input: never) => Promise<unknown>> | undefined,
+  listeners: new Map<string, (message: never) => void>(),
+}));
+vi.mock('../src/lib/electron-ipc-client', async (original) => ({
+  ...(await original<typeof import('../src/lib/electron-ipc-client')>()),
+  getIpcServices: () => (nativeIpc.api ? { nativeWorkspaceMeta: nativeIpc.api } : undefined),
+  onIpcEvent: (channel: string, listener: (message: never) => void) => {
+    nativeIpc.listeners.set(channel, listener);
+    return () => nativeIpc.listeners.delete(channel);
+  },
+}));
 vi.mock('../src/hooks/use-session-file-actions', () => ({
   useSessionFileActions: () => ({ buildMarkdownLinkMenuItems: () => [] }),
 }));
@@ -120,60 +134,56 @@ const createRuntime = (overrides: Record<string, unknown>): WorkspaceRuntime => 
   return { ...runtime, codeCollabFileIndexCache: cache };
 };
 
-describe('materializeCodeCollabV2FileIndexForFileProvider', () => {
-  it('shows a member root at its directory and rebuilds when the mounts change', () => {
-    const fileIndex = {
-      'api/main.go': true as const,
-      '\0lody-root:member:docs/guide.md': {
-        kind: 'file' as const,
-        change: { diff: [2, 0] as [number, number] },
+describe('native file-index reader', () => {
+  it('projects the rows main sends exactly as a Flock replica of the same room reads them', async () => {
+    const replica = new Flock('daemon');
+    replica.set(['src/a.ts'], { kind: 'text', change: { diff: [3, 1] } });
+    replica.set(['src/a.ts', 'v'], { g: 'epoch.1' });
+    replica.set(['src/b.ts'], true);
+    replica.commit();
+    const rows = (keys?: unknown[][]) =>
+      [...replica.scan()]
+        .filter(
+          (row) => !keys || keys.some((key) => JSON.stringify(key) === JSON.stringify(row.key))
+        )
+        .map((row) => ({ key: row.key, value: row.value, deleted: row.value === undefined }));
+    let observationId = '';
+    const released: unknown[] = [];
+    nativeIpc.api = {
+      observeFileIndex: async (input: never) => {
+        observationId = (input as { observationId: string }).observationId;
+        nativeIpc.listeners.get(NATIVE_FILE_INDEX_CHANNEL)?.({
+          observationId,
+          event: { kind: 'snapshot', entries: rows() },
+        } as never);
       },
+      release: async (input: never) => void released.push(input),
     };
-    const mounts = [{ rootId: 'member:docs', memberId: 'docs', mountPath: 'docs' }] as never;
-    const state = materializeCodeCollabV2FileIndexForFileProvider({
-      fileIndex,
-      revision: 1,
-      sourceState: 'live-collaborative',
-      mounts,
-    });
-    expect(state?.files.map((entry) => entry.path)).toEqual(['api/main.go', 'docs/guide.md']);
-    expect(state?.allChanges).toEqual({ 'docs/guide.md': { diff: [2, 0] } });
-    // Same revision, new mounts: the display paths must not be reused.
-    const renamed = materializeCodeCollabV2FileIndexForFileProvider({
-      fileIndex,
-      revision: 1,
-      sourceState: 'live-collaborative',
-      previous: state,
-      mounts: [{ rootId: 'member:docs', memberId: 'docs', mountPath: 'notes' }] as never,
-    });
-    expect(renamed?.files.map((entry) => entry.path)).toContain('notes/guide.md');
-  });
-});
-
-describe('file-index generation replication', () => {
-  it('publishes generation-only updates without replacing legacy file rows', async () => {
-    const flock = new Flock('generation-only');
-    flock.set(['a.ts'], { kind: 'text', change: { diff: [1, 1] } });
-    flock.set(['a.ts', 'v'], { g: 'epoch.1' });
-    flock.commit();
-    const runtime = createRuntime({
-      repo: { openFlockDoc: async () => ({ flock, joinRoom: async () => makeSyncedFlockRoom() }) },
-    });
-    const lease = await runtime.codeCollabFileIndexCache!.acquire('workspace:fi:owner');
     try {
-      await flushMicrotasks(8);
-      const first = lease.resource.getSnapshot();
-      if (first.status !== 'ready') throw new Error('Index not ready.');
-      expect(first.snapshot.generations).toEqual({ 'a.ts': 'epoch.1' });
-      flock.set(['a.ts', 'v'], { g: 'epoch.2' });
-      flock.commit();
-      const second = lease.resource.getSnapshot();
-      if (second.status !== 'ready') throw new Error('Index not ready.');
-      expect(second.snapshot.generations).toEqual({ 'a.ts': 'epoch.2' });
-      expect(second.snapshot.fileIndex).toBe(first.snapshot.fileIndex);
-      expect(second.snapshot.revision).toBeGreaterThan(first.snapshot.revision);
+      const open = nativeCodeCollabFileIndexOpener('workspace');
+      const resource = await open('workspace:fi:owner', () => {});
+      const read = () => {
+        const state = resource.getSnapshot();
+        if (state.status !== 'ready') throw new Error('Index not ready.');
+        return { fileIndex: state.snapshot.fileIndex, generations: state.snapshot.generations };
+      };
+      expect(read()).toEqual(readCodeCollabFileIndexSnapshotFromFlock(replica));
+
+      replica.delete(['src/b.ts']);
+      replica.set(['src/a.ts', 'v'], { g: 'epoch.2' });
+      replica.commit();
+      nativeIpc.listeners.get(NATIVE_FILE_INDEX_CHANNEL)?.({
+        observationId,
+        event: {
+          kind: 'changes',
+          entries: [{ key: ['src/b.ts'], deleted: true }, ...rows([['src/a.ts', 'v']])],
+        },
+      } as never);
+      expect(read()).toEqual(readCodeCollabFileIndexSnapshotFromFlock(replica));
+      await resource.dispose();
+      expect(released).toEqual([{ observationId }]);
     } finally {
-      await lease.release();
+      nativeIpc.api = undefined;
     }
   });
 });
@@ -272,7 +282,7 @@ describe('useCodeCollabSessionFileProvider', () => {
           machineId,
           userId: 'user-1',
           projectRun: { members: { docs: { access: 'additional', path: 'docs' } } },
-        } as SessionMeta,
+        } as unknown as SessionMeta,
       });
       let state: ReturnType<typeof useSessionDiffSummary> | undefined;
       let provider: UseCodeCollabSessionFileProviderResult['provider'] = null;
@@ -297,19 +307,24 @@ describe('useCodeCollabSessionFileProvider', () => {
       expect(state?.summary.changeFilePaths).toEqual(['docs/unindexed.ts', 'indexed.ts']);
       expect(state?.liveDiffStat).toEqual({ add: 2, del: 0, files: 2 });
       expect(bodyBytes).toBe(0);
+      const activeProvider = provider as UseCodeCollabSessionFileProviderResult['provider'];
       if (!blobs) {
         await act(async () => {
-          expect(await provider?.getAllChangesDiff?.(undefined, 'uncommitted')).toMatchObject({
-            status: 'ready',
-            entries: [{ path: 'indexed.ts' }],
-          });
+          expect(await activeProvider?.getAllChangesDiff?.(undefined, 'uncommitted')).toMatchObject(
+            {
+              status: 'ready',
+              entries: [{ path: 'indexed.ts' }],
+            }
+          );
         });
         expect(state?.summary.changeFilePaths).toEqual(['docs/unindexed.ts', 'indexed.ts']);
         rootUnavailable = true;
         await act(async () => {
-          expect(await provider?.refreshChangedFiles?.()).toMatchObject({ status: 'unavailable' });
+          expect(await activeProvider?.refreshChangedFiles?.()).toMatchObject({
+            status: 'unavailable',
+          });
         });
-        expect(await provider?.listChangedFiles()).toMatchObject({
+        expect(await activeProvider?.listChangedFiles()).toMatchObject({
           files: [{ path: 'docs/unindexed.ts' }, { path: 'indexed.ts' }],
         });
       }
@@ -357,11 +372,12 @@ describe('useCodeCollabSessionFileProvider', () => {
       createElement(
         Provider,
         { store },
-        createElement(
-          SessionAgentFileLinkMenuProvider,
-          { session, workspaceId: 'workspace-1', isVisible: visible },
-          createElement(Candidate)
-        ),
+        createElement(SessionAgentFileLinkMenuProvider, {
+          session,
+          workspaceId: 'workspace-1',
+          isVisible: visible,
+          children: createElement(Candidate),
+        }),
         filesOpen ? createElement(ProviderHarness, { sessionId, machineId, onUpdate }) : null
       );
     render(surface(false));
@@ -901,21 +917,176 @@ describe('useCodeCollabSessionFileProvider', () => {
       expect.objectContaining({ path: 'new.ts' }),
     ]);
   });
+
+  it('keeps one stable provider identity across Flock updates and notifies subscribers in place', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const store = createStore();
+    const sessionId = 'session-stable-provider' as SessionId;
+    const machineId = 'machine-stable' as MachineId;
+    let fileIndexListener:
+      | ((batch: { events: readonly { key: readonly unknown[]; value?: unknown }[] }) => void)
+      | null = null;
+    const flock = {
+      scan: vi.fn(() => [{ key: ['a.ts'], value: { kind: 'text' } }]),
+      subscribe: vi.fn((listener) => {
+        fileIndexListener = listener;
+        return vi.fn();
+      }),
+    };
+    store.set(
+      runtimeAtom,
+      createRuntime({
+        repo: {
+          openFlockDoc: vi.fn(async () => ({
+            flock,
+            joinRoom: vi.fn(async () => makeSyncedFlockRoom()),
+          })),
+        },
+      })
+    );
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(sessionId)]: {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+      } as SessionMeta,
+    });
+
+    const updates: UseCodeCollabSessionFileProviderResult[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(ProviderHarness, {
+          sessionId,
+          machineId,
+          onUpdate: (result) => updates.push(result),
+        })
+      )
+    );
+    await flushMicrotasks();
+
+    const firstProvider = updates.at(-1)?.provider;
+    expect(firstProvider).not.toBeNull();
+    const observedSnapshots: string[][] = [];
+    const unsubscribe = firstProvider!.subscribeFiles!((entries) => {
+      observedSnapshots.push(entries.map((entry) => entry.path));
+    });
+
+    await act(async () => {
+      fileIndexListener?.({
+        events: [
+          {
+            key: ['b.ts'],
+            value: { kind: 'text', change: { diff: [3, 1] as [number, number] } },
+          },
+        ],
+      });
+    });
+    await flushMicrotasks();
+
+    expect(updates.at(-1)?.provider).toBe(firstProvider);
+    expect(observedSnapshots).toEqual([['a.ts'], ['a.ts', 'b.ts']]);
+    await expect(firstProvider!.listChangedFiles()).resolves.toMatchObject({
+      status: 'ready',
+      files: [expect.objectContaining({ path: 'b.ts', add: 3, del: 1 })],
+    });
+    unsubscribe();
+  });
+
+  it.each([
+    {
+      label: 'on-demand daemon',
+      capabilities: { codeCollabOnDemandQueries: 1 },
+      expectFlock: false,
+    },
+    { label: 'legacy daemon', capabilities: {}, expectFlock: true },
+  ])(
+    'gates file-index Flock subscription when acquireFileIndex is false ($label)',
+    async ({ capabilities, expectFlock }) => {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      const store = createStore();
+      const sessionId = `session-gate-${expectFlock ? 'legacy' : 'ondemand'}` as SessionId;
+      const machineId = `machine-gate-${expectFlock ? 'legacy' : 'ondemand'}` as MachineId;
+      const flock = {
+        scan: vi.fn(() => [{ key: ['README.md'], value: { kind: 'text' } }]),
+        subscribe: vi.fn(() => vi.fn()),
+      };
+      const openFlockDoc = vi.fn(async () => ({
+        flock,
+        joinRoom: vi.fn(async () => makeSyncedFlockRoom()),
+      }));
+      const requestLocalCodeCollabFileIndex = vi.fn();
+      store.set(
+        runtimeAtom,
+        createRuntime({
+          repo: { openFlockDoc },
+          requestLocalCodeCollabFileIndex,
+          requestCodeCollabSearchFiles: vi.fn(),
+          requestCodeCollabListDir: vi.fn(),
+          requestCodeCollabCheckPaths: vi.fn(),
+        })
+      );
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          protocolCapabilities: capabilities,
+        } as unknown as MachineMeta,
+      });
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(sessionId)]: {
+          id: sessionId,
+          machineId,
+          userId: 'user-1',
+        } as SessionMeta,
+      });
+
+      const updates: UseCodeCollabSessionFileProviderResult[] = [];
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(ProviderHarness, {
+            sessionId,
+            machineId,
+            acquireFileIndex: false,
+            onUpdate: (result) => updates.push(result),
+          })
+        )
+      );
+      await flushMicrotasks();
+
+      const latest = updates.at(-1);
+      expect(latest?.status).toBe('ready');
+      expect(latest?.provider?.supportsOnDemandQueries).toBe(!expectFlock);
+      expect(openFlockDoc).toHaveBeenCalledTimes(expectFlock ? 1 : 0);
+      if (!expectFlock) {
+        expect(requestLocalCodeCollabFileIndex).not.toHaveBeenCalled();
+      } else {
+        expect((await latest?.provider?.listFiles())?.map((entry) => entry.path)).toEqual([
+          'README.md',
+        ]);
+      }
+    }
+  );
 });
 
 function ProviderHarness({
   sessionId,
   machineId,
+  acquireFileIndex,
   onUpdate,
 }: {
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
+  readonly acquireFileIndex?: boolean;
   readonly onUpdate: (result: UseCodeCollabSessionFileProviderResult) => void;
 }) {
   const result = useCodeCollabSessionFileProvider({
     workspaceId: 'workspace-1',
     sessionId,
     enabled: true,
+    ...(acquireFileIndex === undefined ? {} : { acquireFileIndex }),
     machineId,
     requestedByUserId: 'user-1',
   });

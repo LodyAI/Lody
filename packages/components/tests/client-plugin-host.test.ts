@@ -1,0 +1,849 @@
+import { describe, expect, it } from 'vitest';
+import { readPluginCatalog } from '../src/plugins/workspace-catalog';
+import { routedPluginPort } from '../src/plugins/workspace-plugin-registry';
+import { WorkspaceClientPlugins } from '../src/plugins/client-host-provider';
+import { pluginManifestSchema } from '@lody/shared/plugins/manifest-schema';
+import { PluginQueryRegistry } from '../src/plugins/query-registry';
+const manifest = pluginManifestSchema.parse({
+  id: 'test-example',
+  sdk: '^1.0.0',
+  title: 'Example',
+  version: '1.0.0',
+  client: 'client.js',
+});
+it('aborts subscribed reads on installation replacement and fences late results', async () => {
+  const owner = new AbortController();
+  const registry = new PluginQueryRegistry(owner.signal);
+  let readSignal: AbortSignal | undefined;
+  const handle = registry.query('status', 'machine', 'm', {}, async (signal) => {
+    readSignal = signal;
+    return 42;
+  });
+  handle.subscribe(() => {});
+  await Promise.resolve();
+  owner.abort();
+  expect(readSignal?.aborted).toBe(true);
+  await Promise.resolve();
+  expect(handle.getSnapshot().status).toBe('loading');
+});
+
+it('safe-mode startup bypasses transfer and registration after the router replaces the query', async () => {
+  const { vi } = await import('vitest');
+  vi.resetModules();
+  vi.stubGlobal('location', { search: '?safeMode=1' });
+  try {
+    const { ClientPluginHost } = await import('../src/plugins/client-host');
+    const host = new ClientPluginHost();
+    vi.stubGlobal('location', { search: '' });
+    const key = { workspaceId: 'w', sourceKey: 'local' as const, pluginId: 'recovery-example' };
+    await host.reconcile(key, {
+      ...key,
+      digest: '0'.repeat(64),
+      registry: () => {
+        throw Error('registered in safe mode');
+      },
+    });
+  } finally {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});
+
+it('delivers declared audio and revokes only the disabled installation’s playback URLs', async () => {
+  const { createPluginAssets } = await import('../src/plugins/assets');
+  const one = new AbortController();
+  const two = new AbortController();
+  const declared = ['assets/cue.mp3'];
+  const files = () => Uint8Array.of(1, 2, 3);
+  const a = createPluginAssets(declared, files, one.signal);
+  const b = createPluginAssets(declared, files, two.signal);
+  try {
+    const first = a.url('./assets/cue.mp3');
+    const second = b.url('assets/cue.mp3');
+    expect(first).toBe(a.url('assets/cue.mp3'));
+    expect(() => a.url('client.js')).toThrow('Undeclared');
+    one.abort();
+    await expect(fetch(first)).rejects.toThrow();
+    const response = await fetch(second);
+    expect(response.headers.get('content-type')).toBe('audio/mpeg');
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(files());
+  } finally {
+    one.abort();
+    two.abort();
+  }
+});
+
+describe('machine catalog routing', () => {
+  it('calls the target catalog generation rather than the primary machine and fences late replies', async () => {
+    const owner = new WorkspaceClientPlugins('w', 'routing');
+    const a = 'alpha' as import('@lody/shared').MachineId,
+      b = 'beta' as typeof a;
+    const m = { ...manifest, client: undefined, machine: 'machine.js', styles: ['styles.css'] };
+    const bundles = { [a]: { digest: 'a'.repeat(64) }, [b]: { digest: 'b'.repeat(64) } };
+    const dispatched = Promise.withResolvers<void>(),
+      reply = Promise.withResolvers<void>();
+    const request: import('../src/plugins/workspace-catalog').RequestPlugin = async (
+      machine,
+      req
+    ) => {
+      if (req.method === 'plugin/catalog')
+        return {
+          transport: 'encrypted',
+          type: req.method,
+          installations: [{ manifest: m, enabled: true, clientDigest: bundles[machine]!.digest }],
+        };
+      if (req.method !== 'plugin/query') throw Error('Unexpected call');
+      expect(req.params.clientDigest).toBe(bundles[machine]!.digest);
+      if (machine === b) {
+        dispatched.resolve();
+        await reply.promise;
+      }
+      return { transport: 'encrypted', type: req.method, data: machine };
+    };
+    try {
+      const entries = (
+        await Promise.all(
+          [a, b].map((machineId) =>
+            readPluginCatalog('w', { machineId, owner: true }, request, () => () => ({}) as never)
+          )
+        )
+      ).flat();
+      owner.setOnlineMachines([a, b]);
+      for (const entry of entries)
+        entry.definition = { kind: 'client-plugin', register: () => undefined };
+      await owner.update(entries);
+      const port = routedPluginPort('w', (id) => owner.resolveMachine(manifest.id, id));
+      const call = (id: typeof a) =>
+        port.call(
+          'plugin/query',
+          'where',
+          { workspaceId: 'w', machineId: id } as import('@lody/plugin-sdk').MachineRef,
+          null,
+          new AbortController().signal
+        );
+      expect(await call(a)).toBe(a);
+      const withAdditionalPermission = entries.map((i) =>
+        i.dev.machineId === a
+          ? {
+              ...i,
+              dev: {
+                ...i.dev,
+                manifest: { ...i.dev.manifest, permissions: ['sessions.approve' as const] },
+              },
+            }
+          : i
+      );
+      await owner.update(withAdditionalPermission);
+      expect(await call(a)).toBe(a);
+      const pending = call(b);
+      await dispatched.promise;
+      owner.setOnlineMachines([a]);
+      reply.resolve();
+      await expect(pending).rejects.toMatchObject({ code: 'machine_offline' });
+    } finally {
+      await owner.close();
+    }
+  });
+});
+
+it('reads the current workspace catalog and fences a retained installation binding', async () => {
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { lodyQueries } = await import('@lody/plugin-sdk');
+  const store = new WorkspacePluginReads('w');
+  const lease = new AbortController();
+  const { read } = store.bindings(lease.signal);
+  const workspace = { workspaceId: 'w' } as import('@lody/plugin-sdk').WorkspaceRef;
+  store.publish({ projects: [], agentRoles: { synced: false, items: [] } });
+  expect((await read(workspace, lodyQueries.agentRoles)).synced).toBe(false);
+  store.publish({ projects: [], agentRoles: { synced: true, items: [] } });
+  expect((await read(workspace, lodyQueries.agentRoles)).synced).toBe(true);
+  lease.abort();
+  await expect(read(workspace, lodyQueries.agentRoles)).rejects.toThrow();
+});
+
+it('delivers submitted, waiting and completed cues to sound-effects without replaying mounted history', async () => {
+  const { default: sound } =
+    await import('../../../scripts/fixtures/plugin-sdk/examples/sound-effects/client');
+  const { messageSubmitted, PluginTurnTransitions } = await import('../src/plugins/session-events');
+  const { clientPluginEvents } = await import('../src/plugins/client-events');
+  const owner = new AbortController(),
+    played: string[] = [];
+  const Original = globalThis.Audio;
+  const session = {
+    id: 'session',
+    machineId: 'machine',
+  } as import('../src/plugins/session-events').SessionIdentity;
+  const audioCue = Promise.withResolvers<void>();
+  globalThis.Audio = class extends EventTarget {
+    constructor(readonly src: string) {
+      super();
+    }
+    async play() {
+      played.push(this.src);
+      if (played.length === 3) audioCue.resolve();
+    }
+    pause() {}
+  } as unknown as typeof Audio;
+  try {
+    const events = clientPluginEvents.subscribe('w', owner.signal, audioCue.reject);
+    sound.register({
+      signal: owner.signal,
+      events,
+      assets: { url: (p: string) => p },
+      config: { get: () => ({ pack: 'a', volume: 1, playOnSend: true }) },
+    } as never);
+    const transitions = new PluginTurnTransitions();
+    const turn = {
+      id: 't',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      fileDiff: [],
+    } as const;
+    const historical = { ...turn, id: 'h', finished: true, fileDiff: [] };
+    transitions.observe('w', session, [historical]);
+    messageSubmitted('other', session);
+    messageSubmitted('w', session);
+    const waiting = {
+      ...turn,
+      fileDiff: [],
+      items: [
+        {
+          type: 'tool_call' as const,
+          toolCallId: 'tool',
+          status: 'pending' as const,
+          permissionRequest: { requestId: 'r', options: [] },
+        },
+      ],
+    };
+    transitions.observe('w', session, [historical, waiting]);
+    transitions.observe('w', session, [historical, waiting]);
+    transitions.observe('w', session, [historical, { ...waiting, finished: true }]);
+    await audioCue.promise;
+    expect(played).toEqual([
+      './assets/a-send.mp3',
+      './assets/a-question.mp3',
+      './assets/a-complete.mp3',
+    ]);
+  } finally {
+    owner.abort();
+    globalThis.Audio = Original;
+  }
+});
+
+it('keeps the precise child opener in focus-sidebar queries and scopes before paging', async () => {
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { summarizeSession } = await import('../src/plugins/workspace-sessions');
+  const { lodyQueries } = await import('@lody/plugin-sdk');
+  const meta = (id: string, machineId: string, parentSessionId?: string) =>
+    summarizeSession(
+      'ws',
+      {
+        id,
+        machineId,
+        parentSessionId,
+        userId: 'me',
+        title: id,
+        createdAt: '2026-01-01T00:00:00Z',
+        status: { type: 'running' },
+        cliType: 'builtin',
+        agentType: 'sorbet',
+      } as import('@lody/shared').SessionMeta,
+      'me',
+      true
+    );
+  const root = meta('root', 'a'),
+    tab = meta('tab', 'a', 'root'),
+    child = { ...meta('child', 'a'), openedBySessionId: 'tab', openedByRootSessionId: 'root' },
+    other = meta('elsewhere', 'b');
+  const store = new WorkspacePluginReads('ws');
+  store.publish({
+    projects: [],
+    agentRoles: { items: [], synced: true },
+    sessions: [other, child, root, tab],
+  });
+  const { read } = store.bindings(new AbortController().signal, 'focus');
+  const machine = { workspaceId: 'ws', machineId: 'a' } as import('@lody/plugin-sdk').MachineRef;
+  const made = summarizeSession(
+    'ws',
+    {
+      id: 'made',
+      machineId: 'a',
+      createdAt: '2026-01-02T00:00:00Z',
+      createdByPluginId: 'focus',
+      businessKey: 'task',
+    } as import('@lody/shared').SessionMeta,
+    'me',
+    true
+  );
+  const pluginStore = new WorkspacePluginReads('ws');
+  pluginStore.publish({
+    projects: [],
+    agentRoles: { items: [], synced: true },
+    sessions: [made, root],
+  });
+  const provenance = { businessKey: 'task', createdByPlugin: true };
+  expect(
+    (
+      await pluginStore
+        .bindings(new AbortController().signal, 'focus')
+        .read(machine, lodyQueries.sessions, provenance)
+    ).items.map((s) => s.session.sessionId)
+  ).toEqual(['made']);
+  expect(
+    (
+      await pluginStore
+        .bindings(new AbortController().signal, 'other')
+        .read(machine, lodyQueries.sessions, provenance)
+    ).items
+  ).toEqual([]);
+  const filter = {
+    rootSessionId: 'root',
+    createdByMe: true,
+    status: 'busy',
+    archived: false,
+    limit: 2,
+  } as const;
+  const first = await read(machine, lodyQueries.sessions, filter);
+  expect(first.items.map((s) => s.session.sessionId)).toEqual(['child', 'root']);
+  expect(first.items[0]?.openedBySessionId).toBe('tab');
+  expect(
+    (await read(machine, lodyQueries.sessions, { ...filter, cursor: first.nextCursor })).items.map(
+      (s) => s.session.sessionId
+    )
+  ).toEqual(['tab']);
+});
+
+it('appends plugin text and files to the same draft the session composer hydrates', async () => {
+  const {
+    appendUnmountedSessionDraft,
+    hydrateSessionDraft,
+    getSessionFileDrafts,
+    sessionDraftsCache,
+  } = await import('../src/lib/session-composer-drafts');
+  const sessionId = 'plugin-offscreen-draft' as import('@lody/shared').SessionId;
+  sessionDraftsCache.set(sessionId, 'Unsent: ');
+  appendUnmountedSessionDraft('workspace', sessionId, { kind: 'text', text: 'context' });
+  appendUnmountedSessionDraft('workspace', sessionId, {
+    kind: 'attachment',
+    snapshot: { title: 'issue', markdown: 'issue details' },
+  });
+  hydrateSessionDraft('workspace', sessionId);
+  expect(sessionDraftsCache.get(sessionId)).toBe('Unsent: context');
+  const files = getSessionFileDrafts(sessionId);
+  expect(files[0]?.file.name).toBe('issue.md');
+  expect(await files[0]?.file.text()).toBe('issue details');
+});
+
+it('hands navigation identity to the next admitted registry but fences failed replacement, revoked trust and disable', async () => {
+  const { ClientPluginHost } = await import('../src/plugins/client-host');
+  const { shellIdentity } = await import('../src/plugins/shell-generation');
+  const host = new ClientPluginHost();
+  const key = { workspaceId: 'w', sourceKey: 'local' as const, pluginId: manifest.id };
+  let latest!: AbortSignal;
+  async function replace(revision: number, admissionKey: string, fail = false) {
+    const digest = String(revision);
+    await host.reconcile(key, {
+      ...key,
+      digest,
+      admissionKey,
+      registry: (_files, signal) => {
+        latest = shellIdentity(signal, 'view:tree');
+        if (fail) throw Error('registration failed');
+        return {} as never;
+      },
+    });
+    return latest;
+  }
+  const old = await replace(1, 'lease A');
+  expect(await replace(2, 'lease A')).toBe(old);
+  const renewed = await replace(2, 'lease B');
+  expect(old.aborted).toBe(true);
+  expect(renewed).not.toBe(old);
+  await expect(replace(3, 'lease B', true)).rejects.toThrow('registration failed');
+  expect(renewed.aborted).toBe(true);
+  const recovered = await replace(4, 'lease B');
+  const disabling = host.reconcile(key, null);
+  expect(recovered.aborted).toBe(true);
+  await disabling;
+  expect(await replace(4, 'lease B')).not.toBe(recovered);
+  await host.reconcile(key, null);
+});
+
+it('resolves a bounded raw Loro transcript from the authorized workspace and releases it', async () => {
+  const { workspaceSnapshotSource } = await import('../src/plugins/workspace-snapshot-source');
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+  const { createLoroSessionData } = await import('@lody/shared/session-data');
+  const { buildFixtureHistory, buildSessionDoc, FIXTURE_SESSION_ID } =
+    await import('./conversation-view-fixtures');
+  const data = createLoroSessionData({
+    sessionId: FIXTURE_SESSION_ID,
+    doc: buildSessionDoc(buildFixtureHistory(8)),
+  });
+  let leased = 0;
+  const runtime = {
+    workspaceId: 'w',
+    async acquireSessionStore() {
+      leased++;
+      return { sessionData: data, history: { subscribe: () => () => {} } };
+    },
+    releaseSessionStoreRef() {
+      leased--;
+    },
+  };
+  const session = {
+    id: FIXTURE_SESSION_ID,
+    machineId: 'm',
+    createdByPluginId: 'mine',
+    businessKey: 'owned',
+  };
+  const src = workspaceSnapshotSource(
+    runtime as never,
+    'actor',
+    [session as never],
+    [],
+    new Map(),
+    [],
+    []
+  );
+  const port = snapshotBindings(
+    'w',
+    'mine',
+    new AbortController().signal,
+    () => src,
+    () => () => {}
+  );
+  const ref = {
+    workspaceId: 'w',
+    machineId: 'm',
+    sessionId: FIXTURE_SESSION_ID,
+  } as import('@lody/plugin-sdk').SessionRef;
+  try {
+    const snapshot = await port.unstable.readSnapshot({
+      kind: 'session-transcript',
+      session: ref,
+      turnIds: ['a-2'],
+    });
+    expect(snapshot.doc.turns).toMatchObject([{ id: 'a-2', userTurnId: 'u-2' }]);
+    expect(Object.isFrozen(snapshot.doc.turns)).toBe(true);
+    expect(
+      (await port.unstable.readSnapshot({ kind: 'session-meta', session: ref })).doc.businessKey
+    ).toBe('owned');
+    await expect(
+      port.unstable.readSnapshot({
+        kind: 'session-transcript',
+        session: { ...ref, machineId: 'foreign' },
+      })
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    expect(leased).toBe(0);
+  } finally {
+    data.dispose();
+  }
+});
+
+it('keeps the Session reader leased until a plugin subagent lookup finishes', async () => {
+  const { readPluginHistory } = await import('../src/plugins/workspace-history');
+  const started = Promise.withResolvers<void>();
+  const count = Promise.withResolvers<number>();
+  let leased = false;
+  const runtime = {
+    async acquireSessionStore() {
+      leased = true;
+      return {
+        sessionData: {
+          history: {
+            count() {
+              started.resolve();
+              return count.promise;
+            },
+            async readDirectory() {
+              if (!leased) throw Error('Reader closed');
+              return [];
+            },
+          },
+        },
+      };
+    },
+    releaseSessionStoreRef() {
+      leased = false;
+    },
+  };
+  const lookup = readPluginHistory(
+    runtime as never,
+    { session: { sessionId: 'parent' } } as never,
+    'subagentRun',
+    { runId: 'absent' },
+    new AbortController().signal
+  );
+  await started.promise;
+  count.resolve(1);
+  await expect(lookup).resolves.toBeNull();
+  expect(leased).toBe(false);
+});
+it('refreshes cached queries when the machine reports an invalidation without re-evaluating the module', async () => {
+  const { ClientPluginHost } = await import('../src/plugins/client-host');
+  const host = new ClientPluginHost();
+  const key = { workspaceId: 'w', sourceKey: 'local' as const, pluginId: manifest.id };
+  const digest = 'product-build';
+  let mounts = 0,
+    queries!: import('../src/plugins/query-registry').PluginQueryRegistry;
+  const install = (invalidations: number) => ({
+    ...key,
+    digest,
+    invalidations,
+    registry: (_f: unknown, _s: AbortSignal, q: typeof queries) => {
+      mounts++;
+      queries = q;
+      return {} as never;
+    },
+  });
+  await host.reconcile(key, install(0));
+  const pending: Array<PromiseWithResolvers<number>> = [];
+  const handle = queries.query('status', 'machine', 'm', {}, () => {
+    const d = Promise.withResolvers<number>();
+    pending.push(d);
+    return d.promise;
+  });
+  handle.subscribe(() => {});
+  await Promise.resolve();
+  await Promise.resolve();
+  const first = pending[0];
+  if (!first) throw Error('query did not start');
+  first.resolve(1);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 1 });
+  await host.reconcile(key, install(1));
+  expect(handle.getSnapshot().status).toBe('loading');
+  await Promise.resolve();
+  await Promise.resolve();
+  const second = pending[1];
+  if (!second) throw Error('invalidation did not refetch');
+  second.resolve(2);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 2 });
+  expect(mounts).toBe(1);
+  await host.reconcile(key, null);
+});
+
+it('serializes competing preference CAS across plugin instances and fences a retired installation', async () => {
+  await import('fake-indexeddb/auto');
+  const { clientStorage } = await import('../src/plugins/client-storage');
+  const life = new AbortController();
+  const a = clientStorage('workspace-a', 'plugin', life.signal),
+    b = clientStorage('workspace-a', 'plugin', life.signal);
+  expect(
+    (await Promise.all([a.update('key', undefined, 1), b.update('key', undefined, 2)])).sort()
+  ).toEqual([false, true]);
+  expect(await a.get('key')).toBe(await b.get('key'));
+  expect(await clientStorage('workspace-b', 'plugin', life.signal).get('key')).toBeUndefined();
+  life.abort();
+  await expect(a.delete('key')).rejects.toThrow();
+});
+it('discards a pending beforeSend result after the draft changes or its installation unloads', async () => {
+  const { prepareComposerText, registerComposerTransform } =
+    await import('../src/plugins/composer-before-send');
+  for (const unload of [false, true]) {
+    const life = new AbortController(),
+      entered = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<string>();
+    let current = true;
+    try {
+      registerComposerTransform('workspace', life.signal, () => {
+        entered.resolve();
+        return release.promise;
+      });
+      const send = prepareComposerText(
+        'workspace',
+        'first',
+        new AbortController().signal,
+        () => current,
+        () => {
+          throw Error('Unexpected confirmation');
+        }
+      );
+      await entered.promise;
+      if (unload) {
+        life.abort();
+        await expect(send).rejects.toMatchObject({ name: 'AbortError' });
+      } else {
+        current = false;
+        release.resolve('late change');
+        expect(await send).toBeUndefined();
+      }
+    } finally {
+      release.resolve('cleanup');
+      life.abort();
+    }
+  }
+});
+
+it('registers compiled definitions without reading distributed code and cleans up on disable', async () => {
+  const { ClientPluginHost } = await import('../src/plugins/client-host');
+  const host = new ClientPluginHost();
+  const key = { workspaceId: 'w', sourceKey: 'local' as const, pluginId: 'builtin' };
+  let active = false;
+  let lifetime: AbortSignal | undefined;
+  await host.reconcile(key, {
+    ...key,
+    digest: 'product-build',
+    definition: {
+      kind: 'client-plugin',
+      register: () => {
+        active = true;
+        return () => {
+          active = false;
+        };
+      },
+    },
+    registry: (_files, signal) => {
+      lifetime = signal;
+      return {} as never;
+    },
+  });
+  expect(active).toBe(true);
+  await host.reconcile(key, null);
+  expect(active).toBe(false);
+  expect(lifetime?.aborted).toBe(true);
+});
+
+it('retains failed cleanup for retry while independently closing sibling extensions', async () => {
+  const { ClientPluginHost } = await import('../src/plugins/client-host');
+  const host = new ClientPluginHost();
+  const active = new Set<string>();
+  let fail = true;
+  for (const pluginId of ['failing', 'sibling']) {
+    const key = { workspaceId: 'w', sourceKey: 'workspace' as const, pluginId };
+    await host.reconcile(key, {
+      ...key,
+      digest: 'product',
+      registry: () => ({}) as never,
+      definition: {
+        kind: 'client-plugin',
+        register: () => {
+          active.add(pluginId);
+          return () => {
+            if (pluginId === 'failing' && fail) throw Error('Release unavailable');
+            active.delete(pluginId);
+          };
+        },
+      },
+    });
+  }
+  await expect(host.close()).rejects.toThrow('Extension cleanup failed');
+  expect([...active]).toEqual(['failing']);
+  fail = false;
+  await host.close();
+  expect(active.size).toBe(0);
+});
+
+it('retains machine-only workflow contributions without executing a client registry', async () => {
+  const owner = new WorkspaceClientPlugins('w', 'account');
+  const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId: 'w',
+    machineId: 'm',
+    sourceKey: 'machine:m',
+    pluginId: 'sorbet',
+    digest: '',
+    enabled: false,
+    dev: {
+      workspaceId: 'w',
+      machineId: 'm',
+      owner: true,
+      devMode: false,
+      manifest: { id: 'sorbet', title: 'Sorbet', version: '1.0.0' },
+    },
+    workflowPrompts: { reviewer: 'Review the requested change.' },
+    registry: () => {
+      throw Error('Machine metadata cannot register client code');
+    },
+  };
+  owner.setOnlineMachines(['m']);
+  await owner.update([entry]);
+  expect(owner.installations()).toEqual([entry]);
+  expect(() => owner.resolveMachine('sorbet', 'm')).toThrow();
+  const enabled = { ...entry, enabled: true };
+  await owner.update([enabled]);
+  expect(owner.resolveMachine('sorbet', 'm').workflowPrompts?.reviewer).toBe(
+    'Review the requested change.'
+  );
+  await owner.close();
+  expect(owner.installations()).toEqual([]);
+});
+
+it('routes to the requested machine and prefers a usable compiled client over machine metadata', async () => {
+  type Entry = import('../src/plugins/client-host-provider').ClientCatalogInstallation;
+  const owner = new WorkspaceClientPlugins('w', 'routes');
+  const machine = (id: string, enabled = true): Entry => ({
+    workspaceId: 'w',
+    sourceKey: `machine:${id}`,
+    machineId: id,
+    pluginId: 'internal',
+    digest: 'product',
+    enabled,
+    dev: {
+      workspaceId: 'w',
+      machineId: id,
+      owner: true,
+      manifest: { id: 'internal', title: 'Internal', version: '1.0.0' },
+    },
+    registry: () => ({}) as never,
+  });
+  const offline = machine('offline'),
+    disabled = machine('disabled', false),
+    online = machine('online');
+  owner.setOnlineMachines(['disabled', 'online']);
+  try {
+    await owner.update([offline, disabled, online]);
+    expect(owner.routeInstallation('internal')).toBe(online);
+    expect(owner.routeInstallation('internal', 'offline')).toBe(offline);
+    expect(owner.routeInstallation('internal', 'disabled')).toBe(disabled);
+    expect(owner.routeInstallation('internal', 'online')).toBe(online);
+    expect(owner.routeInstallation('internal', 'missing')).toBeUndefined();
+    const compiled: Entry = {
+      ...machine('workspace'),
+      sourceKey: 'workspace',
+      definition: { kind: 'client-plugin', register: () => undefined },
+    };
+    await owner.update([offline, online, compiled]);
+    expect(owner.routeInstallation('internal')).toBe(compiled);
+    expect(owner.routeInstallation('internal', 'online')).toBe(compiled);
+    expect(owner.routeInstallation('internal', 'missing')).toBe(compiled);
+    expect(owner.routeInstallation('other', 'online')).toBeUndefined();
+    const unavailable = { ...compiled, enabled: false };
+    await owner.update([offline, unavailable]);
+    expect(owner.routeInstallation('internal')).toBe(unavailable);
+    expect(owner.routeInstallation('internal', 'missing')).toBe(unavailable);
+  } finally {
+    await owner.close();
+  }
+});
+
+it('registers inline-attachments policy dynamically and tears down cleanly on AbortSignal', async () => {
+  const { builtinClientCatalog } = await import('../src/plugins/builtins/catalog');
+  const {
+    default: inlineAttachmentsPlugin,
+    readInlineAttachmentsPreferences,
+    writeInlineAttachmentsPreferences,
+  } = await import('../src/plugins/builtins/inline-attachments');
+  const { composerContributions, getComposerInlineAttachmentsPolicy } =
+    await import('../src/plugins/composer-contributions');
+
+  const catalog = builtinClientCatalog('w', 'm', () => () => ({}) as never);
+  expect(catalog.some((entry) => entry.pluginId === 'inline-attachments')).toBe(true);
+
+  const workspace = 'ws-inline-attachments-test';
+  expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+
+  const life = new AbortController();
+  const previousPrefs = readInlineAttachmentsPreferences();
+  try {
+    writeInlineAttachmentsPreferences({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
+    const composer = composerContributions(workspace, 'inline-attachments', life.signal);
+    const dispose = inlineAttachmentsPlugin.register({
+      signal: life.signal,
+      composer,
+      settings: { pages: { add: () => {} } },
+    } as never);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toEqual({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
+
+    writeInlineAttachmentsPreferences({
+      autoInsert: 'paste-and-drop',
+      chipDetail: 'full',
+      atMenuMode: 'category-only',
+    });
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toEqual({
+      enabled: true,
+      autoInsert: 'paste-and-drop',
+      chipDetail: 'full',
+      atMenuMode: 'category-only',
+    });
+
+    writeInlineAttachmentsPreferences({ enabled: false });
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+
+    writeInlineAttachmentsPreferences({ enabled: true });
+    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+
+    life.abort();
+    if (typeof dispose === 'function') dispose();
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+  } finally {
+    life.abort();
+    writeInlineAttachmentsPreferences(previousPrefs);
+  }
+});
+
+it('toggles built-in client plugins at the host level while preserving the plugin internal switch', async () => {
+  const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+    await import('../src/plugins/client-host-provider');
+  const {
+    builtinClientCatalog,
+    isBuiltinClientPluginEnabled,
+    setBuiltinClientPluginEnabled,
+  } = await import('../src/plugins/builtins/catalog');
+  const {
+    readInlineAttachmentsPreferences,
+    writeInlineAttachmentsPreferences,
+  } = await import('../src/plugins/builtins/inline-attachments');
+  const { getComposerInlineAttachmentsPolicy } =
+    await import('../src/plugins/composer-contributions');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+  const workspace = 'ws-host-toggle-test';
+  const owner = new FreshWorkspaceClientPlugins(workspace, 'host-toggle');
+  const reads = new WorkspacePluginReads(workspace);
+  const previousPrefs = readInlineAttachmentsPreferences();
+  try {
+    // By default, official built-ins (worktrees, aqua) start enabled, while personal
+    // experimental inline-attachments stays opt-in (disabled) until explicitly turned on.
+    expect(isBuiltinClientPluginEnabled(workspace, 'worktrees')).toBe(true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'aqua')).toBe(true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
+    expect(isBuiltinClientPluginEnabled(workspace, 'pulse')).toBe(false);
+
+    writeInlineAttachmentsPreferences({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
+    const entries = builtinClientCatalog(workspace, 'm', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    await owner.update(entries);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+
+    // Turning ON the host switch opts the workspace into inline-attachments.
+    await owner.setClientPluginEnabled('inline-attachments', true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(true);
+    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+
+    // Turning OFF the host switch unloads the plugin via AbortSignal, while keeping its internal secondary switch true.
+    await owner.setClientPluginEnabled('inline-attachments', false);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
+    expect(readInlineAttachmentsPreferences().enabled).toBe(true);
+
+    // Turning ON the host switch again re-registers the plugin and restores its saved policy.
+    await owner.setClientPluginEnabled('inline-attachments', true);
+    expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(true);
+    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+  } finally {
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    writeInlineAttachmentsPreferences(previousPrefs);
+    await owner.close();
+  }
+});

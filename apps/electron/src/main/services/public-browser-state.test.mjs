@@ -38,7 +38,9 @@ void test('keeps a requested URL authoritative until Chromium commits the naviga
 void test('native browser forwards only deliberate ownership signals and cleans up listeners', () => {
   const contents = new EventEmitter()
   const signals = []
-  const dispose = observePublicBrowserInteraction(contents, (source) => signals.push(source))
+  const dispose = observePublicBrowserInteraction(contents, (source) => signals.push(source), {
+    shouldIgnoreKeyDown: (input) => input.key === 'Escape'
+  })
   contents.emit('before-mouse-event', {}, { type: 'mouseMove', x: 1, y: 2 })
   contents.emit('before-mouse-event', {}, { type: 'mouseMove', x: 1, y: 2 })
   contents.emit(
@@ -48,6 +50,7 @@ void test('native browser forwards only deliberate ownership signals and cleans 
   )
   contents.emit('before-input-event', {}, { type: 'keyDown', key: 'w', meta: true })
   contents.emit('before-input-event', {}, { type: 'keyDown', key: 'w', control: true })
+  contents.emit('before-input-event', {}, { type: 'keyDown', key: 'Escape' })
   contents.emit('before-input-event', {}, { type: 'keyDown', key: 'Shift' })
   contents.emit('before-input-event', {}, { type: 'keyUp', key: 'x' })
   contents.emit('before-input-event', {}, { type: 'keyDown', key: 'x' })

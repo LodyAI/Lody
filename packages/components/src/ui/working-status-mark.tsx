@@ -85,13 +85,14 @@ export const WORKING_HAND_OVER_MS = 1_500;
  * When `unread` never comes (the user is reading the session) the hold simply
  * lapses after {@link WORKING_HAND_OVER_MS}. Call it where the row stays mounted.
  */
-export function useWorkingHandOver(working: boolean, unread: boolean): boolean {
+export function useWorkingHandOver(working: boolean, unread: boolean, failedTurn = false): boolean {
   const [wasWorking, setWasWorking] = useState(working);
   const [holding, setHolding] = useState(false);
+  const stopHold = unread || failedTurn;
   if (wasWorking !== working) {
     setWasWorking(working);
-    setHolding(wasWorking && !working && !unread);
-  } else if (holding && unread) {
+    setHolding(wasWorking && !working && !stopHold);
+  } else if (holding && stopHold) {
     setHolding(false);
   }
   useEffect(() => {
@@ -99,5 +100,5 @@ export function useWorkingHandOver(working: boolean, unread: boolean): boolean {
     const timer = setTimeout(() => setHolding(false), WORKING_HAND_OVER_MS);
     return () => clearTimeout(timer);
   }, [holding]);
-  return working || holding;
+  return working || (!failedTurn && holding);
 }

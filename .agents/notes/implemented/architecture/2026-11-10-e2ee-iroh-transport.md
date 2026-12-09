@@ -18,7 +18,9 @@ is published and Convex is unchanged. In a clean scripted desktop run, send to
 handler start took a median of 112.5 ms over iroh and 733 ms on the Streams
 fallback; on simulators the median was 184 ms on iOS and 562.5 ms on Android.
 Hole-punching rate, physical phones, Windows firewall behavior and
-packaged-platform loading remain unmeasured.
+packaged-platform loading remain unmeasured. A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would give each device its own iroh transport key, registered in the ledger, instead of
+reusing the ledger signing key.
 
 ## Problem
 

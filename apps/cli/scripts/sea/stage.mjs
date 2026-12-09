@@ -23,11 +23,13 @@ process.env.LODY_CLI_STAGING_DIR = staging;
 const native = await import(
   new URL('../../../electron/scripts/cli-native-deps.mjs', import.meta.url)
 );
-native.stageCliRuntimePackages();
+await native.stageCliRuntimePackages();
 const target = { platform: process.platform, arch: process.arch };
+native.installSorbetTargetBinaries(target);
 native.installEmbeddedSqliteBinding(target);
 native.installEmbeddedRoostBinding(target);
 native.installEmbeddedKeyringBinding(target);
+native.installEmbeddedEsbuildBinary(target);
 native.installEmbeddedNodePtyBinding(target);
 // Runtime JS dependencies in addition to the embedded desktop's native closure.
 const { createRequire } = await import('node:module');

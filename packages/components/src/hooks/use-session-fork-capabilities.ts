@@ -5,7 +5,7 @@ import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-fl
 import {
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
-  resolveSessionAcpTargetId,
+  resolveForkableAcpOrigin,
   type MachineViewMeta,
   type MachineId,
   type SessionMeta,
@@ -19,7 +19,7 @@ export function useSessionForkCapabilities(
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
   const canForkSession = useCallback(
     (target: SessionMeta): boolean => {
-      if (target.isArchived || !target.agentConfigId || !resolveSessionAcpTargetId(target))
+      if (target.isArchived || !target.agentConfigId || !resolveForkableAcpOrigin(target))
         return false;
       const config = configs.find(
         (candidate) =>
@@ -41,7 +41,7 @@ export function useSessionForkCapabilities(
     (target: SessionMeta): boolean => {
       if (
         !target.agentConfigId ||
-        !resolveSessionAcpTargetId(target) ||
+        !resolveForkableAcpOrigin(target) ||
         !target.project ||
         (target.project.kind !== 'local' && target.project.kind !== 'github')
       ) {

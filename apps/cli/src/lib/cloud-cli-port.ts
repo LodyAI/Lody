@@ -1,6 +1,7 @@
 import { hostname, type as osType, release as osRelease } from 'node:os';
 import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { clearCliAnalyticsBuffer } from '@/lib/analytics/posthog';
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas';
 import { StreamsClient } from '@loro-dev/streams-client';
 import {
@@ -12,7 +13,7 @@ import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
 import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
-import { SimulatorIceServersSchema } from '@/ios-simulator/webrtc-protocol';
+import { SimulatorIceServersSchema } from '@/device-preview/webrtc';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
@@ -39,8 +40,6 @@ import {
   LoroStreamsTokenPorts,
   deriveConvexSiteUrl,
   normalizeBaseUrl,
-  RoostCloudHistoryRequestError,
-  roostCloudHistoryGrantSchema,
 } from '@lody/shared';
 import {
   resolveRuntimeArtifactsBaseUrl,
@@ -322,7 +321,7 @@ const consumeInlineMachineBootstrap = (key: string): E2eeMachineBootstrapReply |
 };
 
 export function createCloudE2eePort(
-  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'logger'> & { token?: string }
+  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'authSiteUrl' | 'logger'> & { token?: string }
 ): CloudE2eePort {
   const displayReports = new Map<string, string>();
   const reportDisplay = (input: { workspaceId: string; credential: string }) => {
@@ -353,6 +352,9 @@ export function createCloudE2eePort(
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   };
   const authBaseUrl = normalizeBaseUrl(options.authBaseUrl);
+  const authSiteUrl = normalizeBaseUrl(
+    options.authSiteUrl?.trim() || deriveConvexSiteUrl(authBaseUrl)
+  );
   const fetchImpl = getCliHttpFetch({ logger: options.logger });
   const transientGatewayStatuses = new Set([502, 503, 504]);
   const transientRetryDelaysMs = [60, 150] as const;
@@ -457,8 +459,8 @@ export function createCloudE2eePort(
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const inlineMachineComplete = makeInlineMachineComplete();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineMailboxReads = new Map<string, string>();
   const inlineMailboxStatuses = new Map<
@@ -627,15 +629,20 @@ export function createCloudE2eePort(
         case 'put': {
           const parsedPut = common.extend({ id: z.string(), frameHex: z.string() }).parse(input);
           const accessArgs = accessOf(parsedPut);
-          selfStatusCache.invalidateAccess(accessArgs);
-          withinRoundCache.invalidateAccess(accessArgs);
-          const rawReply = await inlineMailboxPut(
-            {
-              ...parsedPut,
-              ...(options.token === undefined ? {} : { cliToken: options.token }),
-            },
-            (args) => connection.mutation(api.e2eeMailbox.put, args)
-          );
+          let rawReply: unknown;
+          try {
+            rawReply = await inlineMailboxPut(
+              {
+                ...parsedPut,
+                ...(options.token === undefined ? {} : { cliToken: options.token }),
+              },
+              (args) => connection.mutation(api.e2eeMailbox.put, args)
+            );
+          } catch (error) {
+            selfStatusCache.invalidateAccess(accessArgs);
+            withinRoundCache.invalidateAccess(accessArgs);
+            throw error;
+          }
           const receipt = e2eeMailboxReplySchemas.put.parse(rawReply);
           if (receipt !== null) {
             cacheBounded(
@@ -745,44 +752,51 @@ export function createCloudE2eePort(
             if (cachedStatus !== undefined) {
               reply = cachedStatus;
             } else {
-              let usedSingle = false;
-              const statusReply = signal
-                ? await (async () => {
-                    usedSingle = true;
-                    return e2eeMailboxReplySchemas.status.parse(
+              if (signal?.aborted) {
+                throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+              }
+              const batchPromise = batchMailboxStatus(
+                { ...accessArgs, slot: parsedStatus.slot },
+                {
+                  single: async (args) =>
+                    e2eeMailboxReplySchemas.status.parse(
                       await client(withTimeoutSignal(30_000, signal)).query(
                         api.e2eeMailbox.status,
-                        { ...accessArgs, slot: parsedStatus.slot }
+                        args
                       )
-                    );
-                  })()
-                : await batchMailboxStatus(
-                    { ...accessArgs, slot: parsedStatus.slot },
-                    {
-                      single: async (args) => {
-                        usedSingle = true;
-                        return e2eeMailboxReplySchemas.status.parse(
-                          await client(AbortSignal.timeout(30_000)).query(
-                            api.e2eeMailbox.status,
-                            args
-                          )
-                        );
-                      },
-                      batch: async (args) =>
-                        e2eeMailboxReplySchemas.batchStatus.parse(
-                          await client(AbortSignal.timeout(30_000)).query(
-                            api.e2eeMailbox.batchStatus,
-                            args
-                          )
-                        ),
-                    }
-                  );
-              if (usedSingle) {
-                if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
-                  selfStatusCache.set(accessArgs, statusReply);
-                } else {
-                  withinRoundCache.set(accessArgs, statusReply);
+                    ),
+                  batch: async (args) =>
+                    e2eeMailboxReplySchemas.batchStatus.parse(
+                      await client(AbortSignal.timeout(30_000)).query(
+                        api.e2eeMailbox.batchStatus,
+                        args
+                      )
+                    ),
                 }
+              );
+              const statusReply = signal
+                ? await new Promise<z.infer<typeof e2eeMailboxReplySchemas.status>>(
+                    (resolve, reject) => {
+                      const onAbort = () =>
+                        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                      signal.addEventListener('abort', onAbort, { once: true });
+                      batchPromise.then(
+                        (value) => {
+                          signal.removeEventListener('abort', onAbort);
+                          resolve(value);
+                        },
+                        (error) => {
+                          signal.removeEventListener('abort', onAbort);
+                          reject(error);
+                        }
+                      );
+                    }
+                  )
+                : await batchPromise;
+              if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
+                selfStatusCache.set(accessArgs, statusReply);
+              } else {
+                withinRoundCache.set(accessArgs, statusReply);
               }
               reply = statusReply;
             }
@@ -833,6 +847,11 @@ export function createCloudE2eePort(
         }).pipe(Effect.provideService(LoroStreamsTokenPorts, ports));
         return { ...provider, getBucketId: () => bucketId };
       }),
+    snapshotRoutes: {
+      origin: authSiteUrl,
+      ...(options.token !== undefined ? { cliToken: options.token } : {}),
+      fetch: fetchImpl,
+    },
   };
 }
 
@@ -851,6 +870,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       if (typeof enabled !== 'boolean') return;
       try {
         syncAccountUsageSharing(enabled);
+        if (!enabled) clearCliAnalyticsBuffer();
       } catch {
         // Keep current local state if disk write fails.
       }
@@ -885,19 +905,6 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     logger: options.logger,
   });
   const billing = createCloudBillingPort({ token: options.token });
-  const requestRoostHistory = async (operation: string, request: object, signal: AbortSignal) => {
-    const response = await getCliHttpFetch({ logger: options.logger })(
-      new URL(`/api/session-history/roost-${operation}`, authSiteUrl),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.token}` },
-        body: JSON.stringify(request),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      }
-    );
-    if (!response.ok) throw new RoostCloudHistoryRequestError(response.status);
-    return response;
-  };
 
   return {
     kind: 'cloud',
@@ -905,18 +912,6 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     sessionSharing: createCloudSessionSharingPort(options),
     identity: options.identity,
     access: {
-      roostHistory: {
-        async uploadGrant(request, signal) {
-          const response = await requestRoostHistory('write-grant', request, signal);
-          return roostCloudHistoryGrantSchema.parse(await response.json());
-        },
-        async publish(request, signal) {
-          await requestRoostHistory('publish', request, signal);
-        },
-        async unpublish(request, signal) {
-          await requestRoostHistory('unpublish', request, signal);
-        },
-      },
       verifySessionHistoryRead: async (request) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
           new URL(

@@ -2,10 +2,14 @@ import { cn } from '@/lib/utils';
 import * as stylex from '@stylexjs/stylex';
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { useMentionFileSearch } from './file-search/use-file-search';
+import { createShortcutDependencyResolver } from './mention-prompt-shortcut-source';
 import { useShortcutMentionSource } from './use-shortcut-mention-source';
 import { shortcutComposerScope } from './shortcut-composer-state';
 import * as React from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import {
   type MentionFileSourceKind,
   type MentionSurface,
@@ -34,6 +38,11 @@ import {
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
+import {
+  buildAttachmentMentionInsertRequests,
+  removeAttachmentMentionsFromDraft,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { toPathMentionInsertion, type PathMentionInsertion } from '@/lib/dropped-local-path';
 import { useMentionHydration } from '@/components/mentions/mention-hydration';
 import {
@@ -110,6 +119,8 @@ function TwoLevelMentionMenu({
   commandsEnabled,
   enableAgentRoleMentions,
   agentRoleItems,
+  attachmentItems,
+  pinAttachmentsOnRoot,
   surface,
   templateScope,
   promptShortcutSource,
@@ -143,6 +154,8 @@ function TwoLevelMentionMenu({
   commandsEnabled: boolean;
   enableAgentRoleMentions: boolean;
   agentRoleItems: readonly AgentRoleMentionItem[];
+  attachmentItems?: readonly ComposerAttachmentMentionItem[];
+  pinAttachmentsOnRoot?: boolean;
   surface: MentionSurface;
   mobilePanelPlacement?: 'above-composer' | 'bottom';
   templateScope?: PromptShortcutScope;
@@ -339,6 +352,28 @@ function TwoLevelMentionMenu({
     [agentRoleItems, enableAgentRoleMentions]
   );
 
+  const referencedAttachmentIds = React.useMemo(
+    () =>
+      new Set(
+        context.mentions
+          .filter((mention) => mention.kind === 'attachment')
+          .map((mention) => mention.value)
+      ),
+    [context.mentions]
+  );
+  const attachmentSource = React.useMemo<MentionCategorySources['attachment']>(
+    () =>
+      attachmentItems && attachmentItems.length > 0
+        ? {
+            enabled: true,
+            items: attachmentItems,
+            referencedIds: referencedAttachmentIds,
+            pinOnRoot: pinAttachmentsOnRoot,
+          }
+        : undefined,
+    [attachmentItems, pinAttachmentsOnRoot, referencedAttachmentIds]
+  );
+
   const commandSource = React.useMemo<MentionCategorySources['command']>(
     () => ({ enabled: enableCommandMentions, commands: availableCommands ?? [] }),
     [availableCommands, enableCommandMentions]
@@ -347,6 +382,7 @@ function TwoLevelMentionMenu({
   const baseCategories = useMentionCategories(
     React.useMemo(
       () => ({
+        attachment: templateScope ? undefined : attachmentSource,
         file: templateScope ? { ...fileSource, enabled: true } : fileSource,
         issuePr: templateScope ? { ...issuePrSource, enabled: true } : issuePrSource,
         skill: templateScope ? { ...skillSource, enabled: true } : skillSource,
@@ -359,6 +395,7 @@ function TwoLevelMentionMenu({
         promptShortcut: templateScope ? undefined : promptShortcutSource,
       }),
       [
+        attachmentSource,
         agentRoleSource,
         context.trigger,
         context.inputValue,
@@ -633,6 +670,21 @@ export type CombinedMentionTextareaHandle = {
    * Returns false when every path is empty.
    */
   insertPathMentions: (insertions: PathMentionInsertion[]) => boolean;
+  /**
+   * Insert inline attachment chips in one transaction at the current or explicit caret.
+   */
+  insertAttachmentMentions: (
+    attachments: ReadonlyArray<Pick<ComposerAttachmentMentionItem, 'id' | 'name'>>,
+    options?: { at?: number; replaceEnd?: number }
+  ) => boolean;
+  /**
+   * Remove every inline `attachment` chip targeting `attachmentId` and collapse adjacent spaces.
+   */
+  removeAttachmentMentions: (attachmentId: string) => boolean;
+  /**
+   * Drop current mention ranges and re-arm hydrators on an in-place draft swap without replacing the DOM input.
+   */
+  resetMentionsForDraftSwap: () => void;
 };
 
 /**
@@ -644,9 +696,11 @@ export type CombinedMentionTextareaHandle = {
 function MentionActionsBridge({
   actionsRef,
   items,
+  onResetMentions,
 }: {
   actionsRef: React.Ref<CombinedMentionTextareaHandle>;
   items: readonly SessionMentionItem[];
+  onResetMentions: () => void;
 }) {
   const context = useMentionContext('MentionActionsBridge');
   const { mentions, onMentionInsert } = context;
@@ -686,8 +740,30 @@ function MentionActionsBridge({
         onMentionInsert(requests);
         return true;
       },
+      insertAttachmentMentions: (attachments, options) => {
+        if (context.disabled || context.readonly || attachments.length === 0) return false;
+        const requests = buildAttachmentMentionInsertRequests(attachments, options);
+        if (requests.length === 0) return false;
+        onMentionInsert(requests);
+        return true;
+      },
+      removeAttachmentMentions: (attachmentId) => {
+        if (context.disabled || context.readonly || !attachmentId) return false;
+        const result = removeAttachmentMentionsFromDraft({
+          text: context.inputValue,
+          mentions,
+          attachmentId,
+        });
+        if (!result.changed) return false;
+        context.onMentionsChange(result.mentions);
+        context.onInputValueChange(result.text);
+        return true;
+      },
+      resetMentionsForDraftSwap: () => {
+        onResetMentions();
+      },
     }),
-    [context.disabled, context.readonly, items, mentions, onMentionInsert]
+    [context, items, mentions, onMentionInsert, onResetMentions]
   );
 
   return null;
@@ -790,6 +866,9 @@ export interface CombinedMentionTextareaProps
    * textarea; a caller must treat a false return as "nothing was inserted".
    */
   mentionActionsRef?: React.Ref<CombinedMentionTextareaHandle>;
+  /** Draft attachments offered as inline `@` mentions when inline-attachments is active. */
+  attachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
+  pinAttachmentsOnRoot?: boolean;
 }
 
 export const CombinedMentionTextarea = React.forwardRef<
@@ -828,6 +907,8 @@ export const CombinedMentionTextarea = React.forwardRef<
       persistedMentions,
       draftKey,
       mentionActionsRef,
+      attachmentMentionItems,
+      pinAttachmentsOnRoot = true,
       className,
       xstyle,
       focusRing,
@@ -838,13 +919,6 @@ export const CombinedMentionTextarea = React.forwardRef<
     },
     ref
   ) => {
-    const liveShortcutSource = useShortcutMentionSource(
-      enablePromptShortcuts && !templateScope
-        ? shortcutComposerScope(mentionSource, skillAgent)
-        : null,
-      draftKey
-    );
-    const promptShortcutSource = promptShortcutSourceProp ?? liveShortcutSource;
     const githubRepoFullName =
       mentionSource?.kind === 'github'
         ? mentionSource.repoFullName
@@ -908,7 +982,11 @@ export const CombinedMentionTextarea = React.forwardRef<
 
     const [filesRequested, setFilesRequested] = React.useState(false);
     const activateFiles = React.useCallback(() => setFilesRequested(true), []);
-    const filesActive = filesRequested || value.includes(MENTION_TRIGGER);
+    const hasMentionTrigger = value.includes(MENTION_TRIGGER);
+    React.useEffect(() => {
+      if (!hasMentionTrigger) setFilesRequested(false);
+    }, [hasMentionTrigger]);
+    const filesActive = hasMentionTrigger || filesRequested;
     const { fileData, initializeLazyDirectory, getKnownFileTokens, searchRemoteFiles } =
       useMentionProjectFiles(mentionSource, { active: filesActive, hydrationText: value });
     // `initializeLazyDirectory` is async, but the menu's `onLazyDirectoryOpen`
@@ -957,6 +1035,47 @@ export const CombinedMentionTextarea = React.forwardRef<
       () => getAllowedSkillMentionDirs(skillAgent),
       [skillAgent]
     );
+    const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+    const workspaceCatalog = useWorkspaceCatalog();
+    const agentRolesSynced = !workspaceRuntime || workspaceCatalog.synced;
+    const shortcutScope = React.useMemo(
+      () =>
+        enablePromptShortcuts && !templateScope
+          ? shortcutComposerScope(mentionSource, skillAgent)
+          : null,
+      [enablePromptShortcuts, mentionSource, skillAgent, templateScope]
+    );
+    const resolveShortcutDependency = React.useMemo(
+      () =>
+        createShortcutDependencyResolver({
+          enableFileMentions,
+          enableIssueMentions,
+          issuePrUnavailable: issuePrData.status === 'unavailable',
+          enableSkillMentions,
+          skillStateStatus: skillState.status,
+          skillItems,
+          allowedSkillDirs,
+          agentRoleItems,
+          agentRolesSynced,
+        }),
+      [
+        agentRoleItems,
+        agentRolesSynced,
+        allowedSkillDirs,
+        enableFileMentions,
+        enableIssueMentions,
+        enableSkillMentions,
+        issuePrData.status,
+        skillItems,
+        skillState.status,
+      ]
+    );
+    const liveShortcutSource = useShortcutMentionSource(
+      shortcutScope,
+      draftKey,
+      resolveShortcutDependency
+    );
+    const promptShortcutSource = promptShortcutSourceProp ?? liveShortcutSource;
 
     const [uncontrolledMentionValues, setUncontrolledMentionValues] = React.useState<string[]>([]);
     const mentionValues = mentionValuesProp ?? uncontrolledMentionValues;
@@ -1050,14 +1169,18 @@ export const CombinedMentionTextarea = React.forwardRef<
     // filtered by visibility, so an empty one means there is nothing this
     // composer could offer.
     const enableAgentRoleMentions = agentRoleItems.length > 0;
+    const enableAttachmentMentions =
+      !templateScope && Boolean(attachmentMentionItems && attachmentMentionItems.length > 0);
+    const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
     const enableAtMentions =
       !!templateScope ||
+      enableAttachmentMentions ||
       enableFileMentions ||
       enableIssueMentions ||
       enableSkillMentions ||
       enableSessionMentions ||
-      enableAgentRoleMentions;
-    const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
+      enableAgentRoleMentions ||
+      enableShortcutMentions;
     const enableMentions =
       enableAtMentions ||
       enableCommandMentions ||
@@ -1169,7 +1292,16 @@ export const CombinedMentionTextarea = React.forwardRef<
             enabled={enableAgentRoleMentions && !templateScope}
           />
           {mentionActionsRef ? (
-            <MentionActionsBridge actionsRef={mentionActionsRef} items={sessionItems} />
+            <MentionActionsBridge
+              actionsRef={mentionActionsRef}
+              items={sessionItems}
+              onResetMentions={() => {
+                setInternalMentions([]);
+                handleMentionValuesChange([]);
+                setMenuOpen(false);
+                setHydrationKey((k) => k + 1);
+              }}
+            />
           ) : null}
           {enableSkillMentions ? (
             <SkillMentionHydrator
@@ -1232,6 +1364,8 @@ export const CombinedMentionTextarea = React.forwardRef<
           commandsEnabled={commandsEnabled}
           enableAgentRoleMentions={enableAgentRoleMentions}
           agentRoleItems={agentRoleItems}
+          attachmentItems={attachmentMentionItems}
+          pinAttachmentsOnRoot={pinAttachmentsOnRoot}
           surface={mentionSurface}
           menuSide={menuSide}
           menuAnchor={menuAnchor}

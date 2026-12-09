@@ -5,6 +5,7 @@ import { getWorkspaceFlockDocId } from '../src/workspace-flock';
 import type { MachineId, SessionId, WorkspaceId } from '../src/ids';
 import { getLoroSessionHistoryStreamId } from '../src/loro-streams-routing';
 import {
+  encryptedContentRoom,
   encryptedRoostHistoryRoom,
   encryptedRoostRoom,
   encryptedWorkspaceRoom,
@@ -55,6 +56,21 @@ describe('encrypted workspace room domains', () => {
       resource: `roost:${workspace}:sh:${sessionId}`,
       model: 'roost',
     });
+    expect(encryptedContentRoom(workspace, { kind: 'roost', streamId })).toEqual({
+      resource: `roost:${workspace}:sh:${sessionId}`,
+      model: 'roost',
+    });
+    expect(encryptedContentRoom(workspace, { kind: 'meta' })).toEqual({
+      resource: 'meta',
+      model: 'flock',
+    });
+    expect(encryptedContentRoom(workspace, { kind: 'doc', docId: 'session-1' })).toEqual({
+      resource: 'doc:session-1',
+      model: 'loro',
+    });
+    expect(() =>
+      encryptedContentRoom(workspace, Object.create({ kind: 'roost', streamId }))
+    ).toThrow('Encrypted workspace room is unavailable');
     expect(encryptedRoostHistoryRoom(workspace, sessionId)).toEqual({
       resource: `roost:${workspace}:sh:${sessionId}`,
       model: 'roost',
@@ -110,12 +126,12 @@ describe('encrypted workspace room domains', () => {
         encryptedRoostRoom(workspace, { kind: 'roost', streamId: invalidStreamId })
       ).toThrow('Encrypted workspace room is unavailable');
     }
-    expect(() =>
-      encryptedRoostHistoryRoom('_bad' as WorkspaceId, sessionId)
-    ).toThrow('Encrypted workspace room is unavailable');
-    expect(() =>
-      encryptedRoostHistoryRoom(workspace, 'bad:session' as SessionId)
-    ).toThrow('Encrypted workspace room is unavailable');
+    expect(() => encryptedRoostHistoryRoom('_bad' as WorkspaceId, sessionId)).toThrow(
+      'Encrypted workspace room is unavailable'
+    );
+    expect(() => encryptedRoostHistoryRoom(workspace, 'bad:session' as SessionId)).toThrow(
+      'Encrypted workspace room is unavailable'
+    );
   });
 });
 

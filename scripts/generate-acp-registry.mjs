@@ -16,12 +16,21 @@ const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = new Set([
   'dimcode',
   'kimi',
   'kimi-code',
+  'minimax-code',
 ]);
 const OFFICIAL_NPM_REGISTRY = 'https://registry.npmjs.org/';
 const SVG_11_DOCTYPE =
   '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">';
 const MAX_REGISTRY_ICON_BYTES = 256 * 1024;
-const EXTRA_REMOTE_REGISTRY_ICON_IDS = ['antigravity-acp', 'grok-build', 'pi-acp', 'devin', 'dimcode', 'kimi'];
+const EXTRA_REMOTE_REGISTRY_ICON_IDS = [
+  'antigravity-acp',
+  'grok-build',
+  'pi-acp',
+  'devin',
+  'dimcode',
+  'kimi',
+  'minimax-code',
+];
 const LOCAL_ONLY_REGISTRY_ICON_IDS = ['reasonix'];
 const INTERACTIVE_CLAUDE_ACP_VERSION = '0.1.5';
 const INTERACTIVE_CLAUDE_REGISTRY_AGENT = {

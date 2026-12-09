@@ -1,7 +1,6 @@
 import { useCallback, useRef } from 'react';
 import { useAtomValue } from 'jotai';
-import { currentWorkspaceIdAtom } from '@/atoms';
-import { readPastedSessionLink } from '@/lib/session-deep-link';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import type { ClipboardEvent, KeyboardEvent, ReactNode, Ref } from 'react';
 import { usePostHog } from '@/lib/posthog-context';
 import type { Mention as MentionRange } from '@/ui/mention/index';
@@ -26,7 +25,7 @@ import { ArrowUp, CornerDownLeft, Settings } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import type { PastedTextDraft } from '@/lib/pasted-text-draft';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
-import { isPlainLinkPasteShortcut, parseAppSessionUrl } from '@/lib/session-app-url';
+import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { MobileChatLandingScreen } from '@/components/mobile/mobile-chat-landing-screen';
 import { NoMachineHint, type NoMachineHintVariant } from './no-machine-hint';
@@ -282,6 +281,8 @@ export interface ChatLandingViewProps {
   contextSwitch?: ReactNode;
   /** Shown under the desktop greeting; the mobile landing ignores it. */
   ambient?: ReactNode;
+  /** Quiet corner card on the desktop page landing; omitted on mobile and dialogs. */
+  cornerAccessory?: ReactNode;
   /** Whether the submit button is disabled */
   submitDisabled?: boolean;
   /** Draft is handed off for durable acceptance but remains restorable on failure. */
@@ -414,6 +415,7 @@ export function ChatLandingView({
   composerStatusTone = 'info',
   contextSwitch,
   ambient,
+  cornerAccessory,
   submitDisabled = false,
   submissionPending = false,
   onSubmit,
@@ -461,12 +463,13 @@ export function ChatLandingView({
     [mentionActionsRef]
   );
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const handlePromptPasteWithSessionUrl = useCallback(
     (event: ClipboardEvent<ComposerInputElement>) => {
       const text = event.clipboardData.getData('text/plain');
       // Cmd/Ctrl+Shift+V keeps a conversation URL as a plain link.
       const sessionUrl = text
-        ? (readPastedSessionLink(text, workspaceId) ?? parseAppSessionUrl(text))
+        ? readPastedWorkspaceSessionLink(text, { workspaceId, workspaceSlug })
         : null;
       if (sessionUrl) {
         if (isPlainLinkPasteShortcut(event)) {
@@ -494,7 +497,7 @@ export function ChatLandingView({
       }
       onPromptPaste?.(event);
     },
-    [mentionActionsRef, onPromptPaste, postHog, workspaceId]
+    [mentionActionsRef, onPromptPaste, postHog, workspaceId, workspaceSlug]
   );
 
   const {
@@ -741,6 +744,13 @@ export function ChatLandingView({
           // The boards are optional; a failure there must never take the composer with it.
           <ErrorBoundary name="ChatLandingAmbient" variant="inline">
             {ambient}
+          </ErrorBoundary>
+        )
+      }
+      cornerAccessory={
+        cornerAccessory == null ? null : (
+          <ErrorBoundary name="ChatLandingStarCard" variant="inline">
+            {cornerAccessory}
           </ErrorBoundary>
         )
       }

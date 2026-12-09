@@ -920,4 +920,184 @@ describe('CliSupervisor lifecycle actor', () => {
     expect(spawn).toHaveBeenCalledOnce();
     expect(supervisor.getActiveChild()).toBe(replacement.child);
   });
+
+  it('defers launch while isWorkerAlive reports a draining worker even after probe closes', async () => {
+    const replacement = createRun(850);
+    const isWorkerAlive = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+    const spawn = vi.fn(() => replacement.handle);
+    const supervisor = createSupervisor(async () => ({ spawn }), {
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        release: vi.fn(),
+      },
+      fetchRuntimeState: vi.fn(async () => null),
+      isWorkerAlive,
+    });
+
+    await supervisor.start();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(supervisor.getState().message).toContain('Waiting for existing CLI worker');
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(supervisor.getActiveChild()).toBe(replacement.child);
+  });
+
+  it('retries unreleased process tree on start() instead of spawning over survivors', async () => {
+    const table = new FakeProcessTable();
+    const first = spawnTableRun(table, { ignores: ['SIGTERM'], processGroup: true });
+    const descendant = table.addDescendant(first.pid, { ignores: ['SIGTERM', 'SIGKILL'] });
+    const replacement = spawnTableRun(table);
+    const release = vi.fn();
+    const spawn = vi
+      .fn<() => LaunchHandle>()
+      .mockReturnValueOnce(first.handle)
+      .mockReturnValueOnce(replacement.handle);
+    const supervisor = createSupervisor(async () => ({ spawn }), {
+      terminationGraceMs: 1_000,
+      forceKillWaitMs: 500,
+      processOptions: { nodeProcess: table.api },
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        release,
+      },
+    });
+
+    await supervisor.start();
+    const stopPromise = supervisor.stop();
+    const stopFailure = expect(stopPromise).rejects.toThrow('did not exit after SIGKILL');
+    await vi.advanceTimersByTimeAsync(1_600);
+    await stopFailure;
+    expect(table.isAlive(first.pid)).toBe(false);
+    expect(table.isAlive(descendant)).toBe(true);
+    expect(release).not.toHaveBeenCalled();
+
+    const blockedStart = supervisor.start();
+    await vi.advanceTimersByTimeAsync(600);
+    await blockedStart;
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(supervisor.getState().phase).toBe('fatal');
+    expect(supervisor.getState().message).toContain('did not exit after SIGKILL');
+    expect(release).not.toHaveBeenCalled();
+
+    table.exitOnItsOwn(descendant);
+    const recoveredStart = supervisor.start();
+    await vi.advanceTimersByTimeAsync(600);
+    await recoveredStart;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(supervisor.getActiveChild()).toBe(replacement.child);
+  });
+
+  it('routes exit code 1 with unrelated "already running" stderr through decideExit and failure threshold', async () => {
+    const runs = [createRun(870), createRun(871)];
+    let index = 0;
+    const decideExit = vi.fn(() => ({
+      action: 'retry' as const,
+      countFailure: true,
+      message: 'auth lock conflict',
+    }));
+    const supervisor = createSupervisor(async () => ({ spawn: () => runs[index++]!.handle }), {
+      decideExit,
+      fatalFailureThreshold: 2,
+      fatalFailureWindowMs: 60_000,
+    });
+
+    await supervisor.start();
+    runs[0]!.exit({
+      code: 1,
+      stdout: '',
+      stderr: 'Codex authentication is already running',
+    });
+    await flushMicrotasks();
+
+    expect(decideExit).toHaveBeenCalledTimes(1);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    runs[1]!.exit({
+      code: 1,
+      stdout: '',
+      stderr: 'Codex authentication is already running',
+    });
+    await flushMicrotasks();
+
+    expect(decideExit).toHaveBeenCalledTimes(2);
+    expect(supervisor.getState().phase).toBe('fatal');
+  });
+
+  it('keeps startup grace across fast startup probes and falls back to probeIntervalMs after grace or runtime loss', async () => {
+    const run = createRun(910);
+    const runtime = {
+      schemaVersion: 1 as const,
+      phase: 'running' as const,
+      pid: 910,
+      updatedAtMs: 1,
+      issues: [],
+    };
+    let available = false;
+    let probeCalls = 0;
+    const phases: string[] = [];
+    const fetchRuntimeState = vi.fn(async () => {
+      probeCalls += 1;
+      return available ? runtime : null;
+    });
+    const supervisor = createSupervisor(async () => ({ spawn: () => run.handle }), {
+      fetchRuntimeState,
+      probeIntervalMs: 1_000,
+      startupProbeIntervalMs: 75,
+      probeFailureThreshold: 3,
+      onStateChange: (state) => phases.push(state.phase),
+    });
+
+    await supervisor.start();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(supervisor.getState().phase).toBe('starting');
+    expect(phases).not.toContain('reconnecting');
+
+    available = true;
+    await vi.advanceTimersByTimeAsync(75);
+    expect(supervisor.getState().phase).toBe('running');
+
+    available = false;
+    const callsAtHealthy = probeCalls;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(probeCalls - callsAtHealthy).toBeLessThanOrEqual(4);
+
+    const callsAtUnavailable = probeCalls;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(probeCalls - callsAtUnavailable).toBe(1);
+    const stopFirst = supervisor.stop();
+    run.exit({ code: 0, stdout: '', stderr: '' });
+    await stopFirst;
+
+    const hungRun = createRun(911);
+    let hungProbes = 0;
+    const hungSupervisor = createSupervisor(async () => ({ spawn: () => hungRun.handle }), {
+      fetchRuntimeState: vi.fn(async () => {
+        hungProbes += 1;
+        return null;
+      }),
+      probeIntervalMs: 1_000,
+      startupProbeIntervalMs: 75,
+      probeFailureThreshold: 3,
+    });
+    await hungSupervisor.start();
+    await vi.advanceTimersByTimeAsync(2_925);
+    expect(hungSupervisor.getState().phase).toBe('starting');
+
+    await vi.advanceTimersByTimeAsync(75);
+    expect(hungSupervisor.getState().phase).toBe('reconnecting');
+
+    const probesAfterGrace = hungProbes;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hungProbes - probesAfterGrace).toBe(1);
+    const stopHung = hungSupervisor.stop();
+    hungRun.exit({ code: 0, stdout: '', stderr: '' });
+    await stopHung;
+  });
 });

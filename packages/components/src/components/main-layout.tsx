@@ -1,7 +1,5 @@
-import { SETTINGS_DEFAULT_TAB } from './settings/settings-tabs';
-import { loadSettingsModal, preloadSettings } from './settings/settings-code';
-import { scheduleIdleTask } from '@/lib/idle-task';
-import { useAppCapability } from '@/lib/app-platform';
+import { loadSettingsModal } from './settings/settings-code';
+import { WorkspaceCodeWarmup } from './workspace-code-warmup';
 import { MagpieImportDialogContainer } from './settings/magpie-import-dialog-container';
 import { useWorkspaceBadge } from '@/hooks/use-workspace-badge';
 import { useAgentRoleSchemaReconciliation } from '@/hooks/use-agent-role-schema-reconciliation';
@@ -23,6 +21,7 @@ const MobileWorkspaceLayout = lazy(() =>
   }))
 );
 import { BugReportDialogContainer } from './bug-report/bug-report-dialog-container';
+import { LodyAgentSpotlightHost } from './feature-spotlight/lody-agent-spotlight-host';
 import { JoinCommunityDialogContainer } from './settings/join-community-dialog-container';
 import { StuckConnectionBannerContainer } from './stuck-connection-banner';
 import { settingsDialogOpenAtom } from '@/atoms';
@@ -33,15 +32,6 @@ const DesktopSettingsModal = lazy(loadSettingsModal);
 
 function DeferredDesktopSettingsModal() {
   const open = useAtomValue(settingsDialogOpenAtom);
-  const cloud = useAppCapability('cloudAccount');
-  const mobile = useIsMobile();
-  useEffect(
-    () =>
-      scheduleIdleTask(() => {
-        void preloadSettings(cloud ? SETTINGS_DEFAULT_TAB : 'preferences', mobile).catch(() => {});
-      }),
-    [cloud, mobile]
-  );
   const [opened, setOpened] = useState(false);
   useEffect(() => {
     if (open) setOpened(true);
@@ -123,6 +113,7 @@ export function MainLayout({
   return (
     <WorkspaceWindowOwnerContext value={owner}>
       <PromptShortcutProvider enabled={workspaceReady}>
+        {workspaceReady ? <WorkspaceCodeWarmup /> : null}
         <CompactDesktopLayoutSync />
         <WorkspaceRuntimeShell workspaceReady={workspaceReady}>
           {children}
@@ -133,6 +124,7 @@ export function MainLayout({
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
+          {workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}
         </WorkspaceRuntimeShell>

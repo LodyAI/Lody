@@ -2,6 +2,7 @@ import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 import { useMachineRpcFeatureReason } from '@/hooks/use-workspace-feature';
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -9,6 +10,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
+import { PlatformContext } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { AgentCreateLinkTarget } from '@lody/shared/session-link';
@@ -148,6 +150,15 @@ import {
 } from '@/atoms/agents';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import {
+  formatCloudMachineProvisionStage,
+  isCloudMachineWakeable,
+  isProvisioningCloudMachineLifecycle,
+  isReadyCloudMachineLifecycle,
+} from '@/lib/cloud-machines';
 
 type Translate = ReturnType<typeof useTranslation>['t'];
 
@@ -1077,6 +1088,16 @@ const BUILTIN_OPTIONS: AgentTypeOption[] = [
   },
   {
     kind: 'builtin',
+    value: 'builtin:minimax',
+    label: 'MiniMax Code',
+    descriptionKey: 'settings.agent.dialog.option.minimax.description',
+    descriptionDefault: 'Use your installed MiniMax Code CLI (you manage its version)',
+    cliType: 'builtin',
+    agentType: 'minimax',
+    searchKeys: 'minimax mcode minimax-code acp',
+  },
+  {
+    kind: 'builtin',
     value: 'builtin:sorbet',
     label: 'Lody Agent',
     descriptionKey: 'settings.agent.dialog.option.sorbet.description',
@@ -1291,19 +1312,17 @@ export type AddableProvider = {
   description: string | undefined;
   cliType: AgentConfigCliType;
   agentType: string;
-  /** Set for a preset, whose config carries the brand rather than its own runtime. */
-  brandId: AgentBrandId | undefined;
   initialForm: Partial<AgentConfigFormData>;
 };
 
 /**
- * The builtin runtimes and the presets, in the dialog's order, each with the
- * form that opens the dialog straight on it. Experimental runtimes, registry
- * agents and custom commands stay behind the dialog's own rail.
+ * The builtin runtimes, in the dialog's order, each with the form that opens
+ * the dialog straight on it. Experimental runtimes, registry agents and custom
+ * commands stay behind the dialog's own rail.
  */
 export function listAddableProviders(t: Translate): AddableProvider[] {
   // Lody Agent is set up from its own settings page, not added beside other providers.
-  const builtins = BUILTIN_OPTIONS.filter(
+  return BUILTIN_OPTIONS.filter(
     (option) => !option.experimental && option.agentType !== 'sorbet'
   ).map((option) => ({
     key: option.value,
@@ -1311,23 +1330,12 @@ export function listAddableProviders(t: Translate): AddableProvider[] {
     description: getOptionDescription(t, option) ?? option.descriptionDefault,
     cliType: option.cliType,
     agentType: option.agentType,
-    brandId: undefined,
     initialForm: {
       cliType: option.cliType,
       agentType: option.agentType,
       name: getOptionLabel(t, option),
     },
   }));
-  const presets = PRESETS.map((preset) => ({
-    key: `preset:${preset.id}`,
-    label: t(preset.labelKey, preset.label),
-    description: t(preset.descriptionKey, preset.descriptionDefault),
-    cliType: preset.cliType,
-    agentType: preset.agentType,
-    brandId: preset.brandId,
-    initialForm: buildPresetCreateForm(preset.id),
-  }));
-  return [...builtins, ...presets];
 }
 
 export function buildCreateFormFromLinkTarget(
@@ -1560,6 +1568,41 @@ export function AgentConfigDialog(props: AgentConfigDialogProps) {
   return <SupportedAgentConfigDialog {...props} />;
 }
 
+function CloudMachineAutoWakeBridge({
+  intentKey,
+  machineId,
+  enabled,
+}: {
+  intentKey: string | null;
+  machineId: MachineId;
+  enabled: boolean;
+}) {
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const cloudMachine = cloudMachinesById.get(machineId);
+  const isWakeable = isCloudMachineWakeable(cloudMachine);
+  const lastWokenIntentKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const resolvedKey = enabled && intentKey ? intentKey : null;
+    if (!resolvedKey) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    if (lastWokenIntentKeyRef.current === resolvedKey) {
+      return;
+    }
+    if (!isWakeable) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    lastWokenIntentKeyRef.current = resolvedKey;
+    void ensureCloudMachineAwake(machineId, { reason: 'send' });
+  }, [enabled, ensureCloudMachineAwake, intentKey, isWakeable, machineId]);
+
+  return null;
+}
+
 function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const {
     open,
@@ -1575,6 +1618,21 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     onManagedRuntimeSelected,
   } = props;
   const { t } = useTranslation();
+  const platform = useContext(PlatformContext);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const cloudMachine = cloudMachinesById.get(machine.id) ?? null;
+  const isCloudProvisioning = Boolean(
+    cloudMachine && isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState)
+  );
+  const isReadyCloudMachine = Boolean(
+    cloudMachine && isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)
+  );
+  const isCloudWakingForConfig = isReadyCloudMachine && !realOnlineMachineIds.has(machine.id);
+  const shouldDeferRuntimeCheckForCloud = isCloudProvisioning || isCloudWakingForConfig;
+  const canAutoWakeCloudMachine = Boolean(
+    platform?.capabilities.has('cloudAccount') && isCloudWakingForConfig && open
+  );
   const [accountsRefreshVersion, setAccountsRefreshVersion] = useState(0);
   const draftConfigIdRef = useRef<AgentConfigId | null>(null);
   const agentConfigId =
@@ -1594,6 +1652,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     publishedConfig.cliType === 'builtin' &&
     (publishedConfig.agentType === 'bub' ||
       publishedConfig.agentType === 'dimcode' ||
+      publishedConfig.agentType === 'minimax' ||
       publishedConfig.agentType === 'sorbet');
   const builtinSetup = testingBuiltinSetup
     ? setups.find((setup) => setup.id === agentConfigId)
@@ -1747,7 +1806,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const isQueuedBuiltin =
     isBubBuiltin ||
     (formData.cliType === 'builtin' &&
-      (formData.agentType === 'dimcode' || formData.agentType === 'sorbet'));
+      (formData.agentType === 'dimcode' ||
+        formData.agentType === 'minimax' ||
+        formData.agentType === 'sorbet'));
   const deepseekEndpointMode = getDeepSeekEndpointMode(formData);
   const isManagedBuiltin =
     formData.cliType === 'builtin' && isManagedBuiltinAgentType(formData.agentType);
@@ -2057,7 +2118,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // Probe gates on the runtime being usable, so check registry binaries and
   // managed builtins first. Kimi also reports the current/required Node version here.
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open || shouldDeferRuntimeCheckForCloud) return undefined;
     const agentType = formData.agentType;
     const shouldCheckRuntimeStatus = binaryRequired || usesDefaultManagedRuntime;
     if (!shouldCheckRuntimeStatus || !onCheckBinaryStatus) {
@@ -2092,6 +2153,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     };
   }, [
     open,
+    shouldDeferRuntimeCheckForCloud,
     binaryRequired,
     usesDefaultManagedRuntime,
     machine.id,
@@ -2436,26 +2498,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     setFormData((prev) => {
       const autoName =
         prev.name.trim() === '' || isAutoGeneratedName(prev.name) ? opt.label : prev.name;
-      if (opt.kind === 'preset') {
-        const preset = opt.presetId ? PRESETS_BY_ID[opt.presetId] : undefined;
-        const isSamePreset = prev.presetId === opt.presetId;
-        const credentialMode = preset
-          ? getPresetCredentialMode(preset, isSamePreset ? prev.presetCredentialModeId : undefined)
-          : undefined;
-        return {
-          ...prev,
-          name: autoName,
-          cliType: opt.cliType,
-          agentType: opt.agentType,
-          presetId: opt.presetId,
-          presetToken: isSamePreset ? prev.presetToken : undefined,
-          presetCredentialModeId: credentialMode?.id,
-          presetBaseUrlOptionId: getDefaultBaseUrlOptionId(credentialMode),
-          presetBaseUrl: isSamePreset ? prev.presetBaseUrl : undefined,
-          runtimeOverrides: undefined,
-          titleGeneration: undefined,
-        };
-      }
       if (opt.kind === 'custom') {
         return {
           ...prev,
@@ -2566,6 +2608,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   };
 
   const disableReason: string | null = (() => {
+    if (isCloudProvisioning) {
+      return t(
+        'cloudMachines.provisioning.agentsPendingHint',
+        'Agent configuration will become available once this cloud machine finishes creating.'
+      );
+    }
     if (!formData.name.trim()) return t('agents.disableReason.missingName', 'Please enter a name');
     if (!formData.agentType.trim())
       return t('agents.disableReason.missingAgentType', 'Please select an agent type');
@@ -2709,14 +2757,16 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const filteredOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
     return ALL_OPTIONS.filter(
-      (o) => o.agentType !== 'sorbet' && (!q || o.searchKeys.toLowerCase().includes(q))
+      (o) =>
+        o.kind !== 'preset' &&
+        o.agentType !== 'sorbet' &&
+        (!q || o.searchKeys.toLowerCase().includes(q))
     );
   }, [query]);
 
   const groupedOptions = useMemo(() => {
     return {
       builtin: filteredOptions.filter((o) => o.kind === 'builtin'),
-      preset: filteredOptions.filter((o) => o.kind === 'preset'),
       custom: filteredOptions.filter((o) => o.kind === 'custom'),
       registry: filteredOptions.filter((o) => o.kind === 'registry'),
     };
@@ -2804,20 +2854,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             />
           ))}
         </RailGroup>
-        {groupedOptions.preset.length > 0 && (
-          <RailGroup title={t('settings.agent.dialog.group.presets', 'Presets')}>
-            {groupedOptions.preset.map((opt) => (
-              <RailItem
-                key={opt.value}
-                option={opt}
-                selected={selectedOption?.value === opt.value}
-                disabled={mode.kind === 'edit' || testingBuiltinSetup}
-                chevron={isNarrowLayout}
-                onSelect={() => selectOption(opt)}
-              />
-            ))}
-          </RailGroup>
-        )}
         {groupedOptions.custom.length > 0 && (
           <RailGroup title={t('settings.agent.dialog.group.custom', 'Custom')}>
             {groupedOptions.custom.map((opt) => (
@@ -2952,6 +2988,40 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           stylex.props(catalog.editorBody, isNarrowLayout && styles.bodyNarrow).className,
         ].join(' ')}
       >
+        {canAutoWakeCloudMachine ? (
+          <CloudMachineAutoWakeBridge
+            intentKey={`agent-config-dialog:${machine.id}`}
+            machineId={machine.id}
+            enabled={open}
+          />
+        ) : null}
+        {isCloudProvisioning && cloudMachine ? (
+          <div role="status" {...stylex.props(surface.formBlock, styles.status)}>
+            <p {...stylex.props(styles.statusBusy)}>
+              <Spinner size="small" />
+              {formatCloudMachineProvisionStage(cloudMachine.provisionStage, t)}
+            </p>
+            <p {...stylex.props(styles.statusText)}>
+              {t(
+                'cloudMachines.provisioning.agentsPendingHint',
+                'Agent configuration will become available once this cloud machine finishes creating.'
+              )}
+            </p>
+          </div>
+        ) : isCloudWakingForConfig ? (
+          <div role="status" {...stylex.props(surface.formBlock, styles.status)}>
+            <p {...stylex.props(styles.statusBusy)}>
+              <Spinner size="small" />
+              {t('cloudMachines.wakingIndicator', 'Waking cloud machine…')}
+            </p>
+            <p {...stylex.props(styles.statusText)}>
+              {t(
+                'cloudMachines.wakingAgentConfigHint',
+                'Runtime checks will run automatically once the cloud machine is online.'
+              )}
+            </p>
+          </div>
+        ) : null}
         {waitingForBuiltinSetup &&
           (builtinSetup ? (
             <ProviderSetupRow

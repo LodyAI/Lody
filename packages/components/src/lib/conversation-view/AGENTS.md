@@ -47,7 +47,7 @@
   object — placeholder and Virtua caches key on that identity — so carry forward
   the counts a directory refresh does not supply before comparing them.
 - A row's send configuration projects on first read and memoizes. Do not force
-  it while collecting sources; the resolver reads the newest turn or two.
+  it while collecting sources; the resolver reads the newest turn or two. `TurnIndexInputConfig` retains `agentConfigId`, `isLatestAssistantForkBlockedByAgentSwitch` derives post-switch fork blocking from index rows, and `resolveInFlightTurnAgentConfigId` reads pending/processing switch provenance without hydrating bodies.
 - Derivations retain small facts and weak identity hints, not evicted bodies.
   Whole-directory business readers omit prose summaries and patch reported ids;
   token deltas still refresh visible bodies and live outline summaries. Adjacent
@@ -97,6 +97,10 @@
 - Control-plane Mirror ignores history and does not enumerate its containers.
   Queue identity must retain non-enumerable `$cid` through Immer, not a
   `structuredClone` that drops it.
+- `createForkPreviewConversationView` is a read-only prefix slice appending a synthetic
+  `session-fork-origin:<targetId>` turn; callers hold a ref-counted source store handle,
+  suppress post-boundary updates, and hand off only once the real target view contains
+  `session-fork-origin:<targetId>`.
 - Regressions and the benchmark run the shipped reader. Exercise evicted
   goal/file-diff edits, mixed structure/content batches, stale async reads and
   lease release with explicit signals. Library measurements are not device

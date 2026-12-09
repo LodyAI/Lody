@@ -22,7 +22,13 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { getAppShareUrl } from '@/lib/app-location';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { memberJoinPath } from '@/lib/e2ee-member-offer';
+import { generateMemberLinkSecret, verifyMemberJoinRequestMac } from '@lody/e2ee-client/member';
+import {
+  deleteMemberInviteLinkSecret,
+  memberJoinPath,
+  readMemberInviteLinkSecret,
+  saveMemberInviteLinkSecret,
+} from '@/lib/e2ee-member-offer';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { SeatCostNotice, SeatAdmissionActions, isSeatAdmissionReady } from './invite-member-dialog';
 
@@ -75,6 +81,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.label,
   },
+  statusMessageText: { margin: 0 },
   row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   listRow: {
     display: 'flex',
@@ -128,6 +135,12 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.warning,
+  },
+  tamperWarning: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.destructive,
+    fontWeight: 500,
   },
   identity: {
     flexGrow: 1,
@@ -186,8 +199,28 @@ const deviceFingerprint = (key: string) =>
     .toUpperCase()
     .replace(/(.{4})(?=.)/g, '$1 ');
 
-export const memberInvitationUrl = (offer: E2eeMemberOffer) =>
-  getAppShareUrl(memberJoinPath(offer));
+export const memberInvitationUrl = (offer: E2eeMemberOffer, linkSecret?: string) =>
+  getAppShareUrl(memberJoinPath(offer, linkSecret));
+
+export type MemberJoinTrustState = 'verified' | 'tampered' | 'unverified';
+
+export function classifyMemberJoinTrust(
+  request: E2eeMemberReplies['pending']['items'][number],
+  localSecret: string | null
+): MemberJoinTrustState {
+  if (!localSecret) return 'unverified';
+  if (!request.offer?.token || !request.offer?.genesisHash) return 'tampered';
+  return verifyMemberJoinRequestMac({
+    linkSecret: localSecret,
+    workspaceId: request.workspaceId,
+    genesisHash: request.offer.genesisHash,
+    token: request.offer.token,
+    keyPackageHex: request.keyPackageHex,
+    requestMac: request.requestMac,
+  })
+    ? 'verified'
+    : 'tampered';
+}
 
 function KeyDeliveryRetry({ retry }: { retry?: () => Promise<void> }) {
   const { t } = useTranslation();
@@ -268,6 +301,7 @@ function TeamSession({
   const [email, setEmail] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [messageNeedsBilling, setMessageNeedsBilling] = useState(false);
   const [link, setLink] = useState<string | null>(null);
   const [approving, setApproving] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<E2eeMemberKeyDelivery[]>([]);
@@ -328,6 +362,7 @@ function TeamSession({
     working.current = true;
     setBusy(true);
     setMessage(null);
+    setMessageNeedsBilling(false);
     try {
       await action();
     } catch (error) {
@@ -340,18 +375,20 @@ function TeamSession({
             : kind === 'generic'
               ? 'e2ee.team.error.actionFailed'
               : 'e2ee.team.error.actionNetwork';
-      if (current())
+      if (current()) {
+        const billingKey =
+          error instanceof MemberLimitReached ? 'e2ee.team.memberLimit' : seatBillingErrorKey(error);
         setMessage(
           t(
-            error instanceof MemberLimitReached
-              ? 'e2ee.team.memberLimit'
-              : (seatBillingErrorKey(error) ??
-                  // An applicant of the unsigned invitation for this email is still waiting.
-                  (e2eeErrorCode(error) === 'e2ee_member_invitation_request_pending'
-                    ? 'e2ee.team.invitationRequestPending'
-                    : messageKey))
+            billingKey ??
+              // An applicant of the unsigned invitation for this email is still waiting.
+              (e2eeErrorCode(error) === 'e2ee_member_invitation_request_pending'
+                ? 'e2ee.team.invitationRequestPending'
+                : messageKey)
           )
         );
+        setMessageNeedsBilling(Boolean(billingKey));
+      }
     } finally {
       working.current = false;
       if (current()) setBusy(false);
@@ -472,9 +509,14 @@ function TeamSession({
         mode,
         ...(mode === 'email' ? { email } : {}),
       });
+      let linkSecret: string | undefined;
+      if (mode === 'link') {
+        linkSecret = generateMemberLinkSecret();
+        saveMemberInviteLinkSecret(workspaceId, offer.token, linkSecret, offer.expiresAt);
+      }
       if (current()) {
         if (mode === 'email') setEmail('');
-        setLink(memberInvitationUrl(offer));
+        setLink(memberInvitationUrl(offer, linkSecret));
         setMessage(t(mode === 'email' ? 'e2ee.team.emailSent' : 'e2ee.team.linkReady'));
       }
       await refresh();
@@ -515,152 +557,204 @@ function TeamSession({
       )}
       {hasPendingRequests && (
         <div {...stylex.props(styles.requestList)}>
-          {data?.items.map((request) => (
-            <div
-              data-testid="e2ee-join-request"
-              data-request-id={request.requestId}
-              key={request.requestId}
-              {...stylex.props(styles.requestCard)}
-            >
-              <div {...stylex.props(styles.identityBlock)}>
-                <div {...stylex.props(styles.requestHeader)}>
-                  <span {...stylex.props(styles.identity)}>
-                    {request.applicantName || request.applicantEmail || t('e2ee.team.applicant')}
-                  </span>
-                  <Badge tone="warning" data-testid="e2ee-join-admission-mode">
-                    {t('e2ee.team.approvalRequired')}
-                  </Badge>
-                </div>
-                {request.applicantEmail && (
-                  <span {...stylex.props(styles.label)}>{request.applicantEmail}</span>
-                )}
-              </div>
-              <div {...stylex.props(styles.fingerprintRow)}>
-                <span>{t('e2ee.team.deviceKey')}</span>
-                <code title={request.signingPublicKey} {...stylex.props(styles.code)}>
-                  {deviceFingerprint(request.signingPublicKey)}
-                </code>
-              </div>
-              {request.state === 'pending' && request.memberLimitReached ? (
-                <span data-testid="e2ee-join-member-limit" {...stylex.props(styles.memberLimit)}>
-                  {t('e2ee.team.memberLimit')}
-                </span>
-              ) : (
-                request.state === 'pending' &&
-                approvalCost && (
-                  <span data-testid="e2ee-join-approve-cost" {...stylex.props(styles.approveCost)}>
-                    {approvalCost}
-                  </span>
-                )
-              )}
-              <div {...stylex.props(styles.actionGroup)}>
-                <Button
-                  size="small"
-                  data-testid="e2ee-join-approve"
-                  data-request-id={request.requestId}
-                  disabled={
-                    busy ||
-                    (request.state === 'pending' &&
-                      (!!request.memberLimitReached || !isSeatAdmissionReady(data?.seatPreview)))
-                  }
-                  aria-busy={approving === request.requestId || undefined}
-                  onClick={() =>
-                    void perform(async () => {
-                      if (
-                        request.state === 'pending' &&
-                        (request.memberLimitReached || !isSeatAdmissionReady(data?.seatPreview))
-                      )
-                        return;
-                      setApproving(request.requestId);
-                      let admitted = false;
-                      try {
-                        const result = await runtime.approveMemberJoin!(
-                          workspaceId,
-                          request.requestId,
-                          'explicit'
-                        );
-                        admitted = result.admitted;
-                        if (current()) {
-                          setMessage(
-                            t(result.admitted ? 'e2ee.team.admitted' : 'e2ee.team.reconciling')
-                          );
-                          if (result.admitted) {
-                            setData((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    items: prev.items.filter(
-                                      (item) => item.requestId !== request.requestId
-                                    ),
-                                  }
-                                : prev
-                            );
-                            if (result.keyDelivery && result.keyDelivery !== 'delivered') {
-                              const nextState = result.keyDelivery;
-                              setDeliveries((prev) =>
-                                prev.some((item) => item.requestId === request.requestId)
-                                  ? prev
-                                  : [...prev, { requestId: request.requestId, state: nextState }]
-                              );
-                            }
-                          }
-                        }
-                      } catch (error) {
-                        // The workspace may have filled since the list was read: the relay
-                        // then refuses the signed admission, and the fresh list says why.
-                        const fresh = await runtime.memberJoinRequests!(workspaceId).catch(
-                          () => null
-                        );
-                        if (fresh) {
-                          remember(fresh);
-                          if (current()) setData(fresh);
-                        }
-                        if (
-                          fresh?.items.some(
-                            (item) =>
-                              item.requestId === request.requestId && item.memberLimitReached
-                          )
-                        )
-                          throw new MemberLimitReached();
-                        throw error;
-                      } finally {
-                        if (current()) setApproving(null);
-                      }
-                      if (admitted) {
-                        void Promise.allSettled([onMembersChanged?.(), refresh()]);
-                      } else {
-                        await refresh();
-                      }
-                    }, true)
-                  }
-                >
-                  {approving === request.requestId ? (
-                    <span {...stylex.props(styles.busy)}>
-                      <Spinner size="small" label={null} />
-                      {t('e2ee.team.submitting')}
+          {data?.items.map((request) => {
+            const localSecret = request.offer?.token
+              ? readMemberInviteLinkSecret(workspaceId, request.offer.token)
+              : null;
+            const trust = classifyMemberJoinTrust(request, localSecret);
+            return (
+              <div
+                data-testid="e2ee-join-request"
+                data-request-id={request.requestId}
+                key={request.requestId}
+                {...stylex.props(styles.requestCard)}
+              >
+                <div {...stylex.props(styles.identityBlock)}>
+                  <div {...stylex.props(styles.requestHeader)}>
+                    <span {...stylex.props(styles.identity)}>
+                      {request.applicantName || request.applicantEmail || t('e2ee.team.applicant')}
                     </span>
-                  ) : (
-                    t('e2ee.team.approve')
+                    <Badge tone="warning" data-testid="e2ee-join-admission-mode">
+                      {t('e2ee.team.approvalRequired')}
+                    </Badge>
+                    <Badge
+                      tone={
+                        trust === 'verified'
+                          ? 'success'
+                          : trust === 'tampered'
+                            ? 'danger'
+                            : 'neutral'
+                      }
+                      data-testid="e2ee-join-trust-status"
+                      data-trust={trust}
+                    >
+                      {t(
+                        trust === 'verified'
+                          ? 'e2ee.team.requestTrustVerified'
+                          : trust === 'tampered'
+                            ? 'e2ee.team.requestTrustTampered'
+                            : 'e2ee.team.requestTrustUnverified'
+                      )}
+                    </Badge>
+                  </div>
+                  {request.applicantEmail && (
+                    <span {...stylex.props(styles.label)}>{request.applicantEmail}</span>
                   )}
-                </Button>
-                {request.state === 'pending' && (
+                </div>
+                <div {...stylex.props(styles.fingerprintRow)}>
+                  <span>{t('e2ee.team.deviceKey')}</span>
+                  <code title={request.signingPublicKey} {...stylex.props(styles.code)}>
+                    {deviceFingerprint(request.signingPublicKey)}
+                  </code>
+                </div>
+                {trust === 'tampered' && (
+                  <span
+                    role="alert"
+                    data-testid="e2ee-join-tamper-warning"
+                    {...stylex.props(styles.tamperWarning)}
+                  >
+                    {t('e2ee.team.requestTrustTamperedDetail')}
+                  </span>
+                )}
+                {trust === 'unverified' && (
+                  <span data-testid="e2ee-join-unverified-hint" {...stylex.props(styles.label)}>
+                    {t(
+                      request.source === 'email'
+                        ? 'e2ee.team.requestTrustEmailDetail'
+                        : 'e2ee.team.requestTrustUnverifiedDetail'
+                    )}
+                  </span>
+                )}
+                {request.state === 'pending' && request.memberLimitReached ? (
+                  <span data-testid="e2ee-join-member-limit" {...stylex.props(styles.memberLimit)}>
+                    {t('e2ee.team.memberLimit')}
+                  </span>
+                ) : (
+                  request.state === 'pending' &&
+                  approvalCost && (
+                    <span
+                      data-testid="e2ee-join-approve-cost"
+                      {...stylex.props(styles.approveCost)}
+                    >
+                      {approvalCost}
+                    </span>
+                  )
+                )}
+                <div {...stylex.props(styles.actionGroup)}>
                   <Button
-                    variant="ghost"
                     size="small"
-                    disabled={busy}
+                    data-testid="e2ee-join-approve"
+                    data-request-id={request.requestId}
+                    disabled={
+                      busy ||
+                      trust === 'tampered' ||
+                      (request.state === 'pending' &&
+                        (!!request.memberLimitReached || !isSeatAdmissionReady(data?.seatPreview)))
+                    }
+                    aria-busy={approving === request.requestId || undefined}
                     onClick={() =>
                       void perform(async () => {
-                        await runtime.rejectMemberJoin!(workspaceId, request.requestId);
-                        await refresh();
-                      })
+                        if (
+                          trust === 'tampered' ||
+                          (request.state === 'pending' &&
+                            (request.memberLimitReached ||
+                              !isSeatAdmissionReady(data?.seatPreview)))
+                        )
+                          return;
+                        setApproving(request.requestId);
+                        let admitted = false;
+                        try {
+                          const result = await runtime.approveMemberJoin!(
+                            workspaceId,
+                            request.requestId,
+                            'explicit'
+                          );
+                          admitted = result.admitted;
+                          if (result.admitted && request.offer?.token) {
+                            deleteMemberInviteLinkSecret(workspaceId, request.offer.token);
+                          }
+                          if (current()) {
+                            setMessage(
+                              t(result.admitted ? 'e2ee.team.admitted' : 'e2ee.team.reconciling')
+                            );
+                            if (result.admitted) {
+                              setData((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      items: prev.items.filter(
+                                        (item) => item.requestId !== request.requestId
+                                      ),
+                                    }
+                                  : prev
+                              );
+                              if (result.keyDelivery && result.keyDelivery !== 'delivered') {
+                                const nextState = result.keyDelivery;
+                                setDeliveries((prev) =>
+                                  prev.some((item) => item.requestId === request.requestId)
+                                    ? prev
+                                    : [...prev, { requestId: request.requestId, state: nextState }]
+                                );
+                              }
+                            }
+                          }
+                        } catch (error) {
+                          // The workspace may have filled since the list was read: the relay
+                          // then refuses the signed admission, and the fresh list says why.
+                          const fresh = await runtime.memberJoinRequests!(workspaceId).catch(
+                            () => null
+                          );
+                          if (fresh) {
+                            remember(fresh);
+                            if (current()) setData(fresh);
+                          }
+                          if (
+                            fresh?.items.some(
+                              (item) =>
+                                item.requestId === request.requestId && item.memberLimitReached
+                            )
+                          )
+                            throw new MemberLimitReached();
+                          throw error;
+                        } finally {
+                          if (current()) setApproving(null);
+                        }
+                        if (admitted) {
+                          void Promise.allSettled([onMembersChanged?.(), refresh()]);
+                        } else {
+                          await refresh();
+                        }
+                      }, true)
                     }
                   >
-                    {t('e2ee.team.reject')}
+                    {approving === request.requestId ? (
+                      <span {...stylex.props(styles.busy)}>
+                        <Spinner size="small" label={null} />
+                        {t('e2ee.team.submitting')}
+                      </span>
+                    ) : (
+                      t('e2ee.team.approve')
+                    )}
                   </Button>
-                )}
+                  {request.state === 'pending' && (
+                    <Button
+                      variant="ghost"
+                      size="small"
+                      disabled={busy}
+                      onClick={() =>
+                        void perform(async () => {
+                          await runtime.rejectMemberJoin!(workspaceId, request.requestId);
+                          await refresh();
+                        })
+                      }
+                    >
+                      {t('e2ee.team.reject')}
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
       {data?.hasMore && <p {...stylex.props(styles.emptyNote)}>{t('e2ee.team.moreRequests')}</p>}
@@ -674,9 +768,14 @@ function TeamSession({
       </Card.Header>
       <div {...stylex.props(styles.stack)}>
         {message && (
-          <p role="status" {...stylex.props(styles.statusMessage)}>
-            {message}
-          </p>
+          <div role="status" {...stylex.props(styles.statusMessage, styles.row)}>
+            <p {...stylex.props(styles.statusMessageText)}>{message}</p>
+            {messageNeedsBilling && onOpenBilling ? (
+              <Button type="button" size="small" variant="secondary" onClick={onOpenBilling}>
+                {t('workspace.invite.seat.manageBilling')}
+              </Button>
+            ) : null}
+          </div>
         )}
         <form
           {...stylex.props(styles.inviteRow)}
@@ -848,53 +947,63 @@ function TeamSession({
           )}
         <div {...stylex.props(styles.section)}>
           <h3 {...stylex.props(styles.sectionHeading)}>{t('e2ee.team.activeInvitations')}</h3>
-          {data?.invitations.map((offer) => (
-            <div key={offer.token} {...stylex.props(styles.listRow)}>
-              <span {...stylex.props(styles.identity, styles.label)}>
-                {t(
-                  offer.mode === 'email' ? 'e2ee.team.emailInvitation' : 'e2ee.team.linkInvitation'
-                )}{' '}
-                · {formatExpiry(offer.expiresAt)}
-                {offer.email && <> · {offer.email}</>}
-                {offer.needsReissue && <> · {t('e2ee.team.invitationNeedsReissue')}</>}
-              </span>
-              <div {...stylex.props(styles.actionGroup)}>
-                <Button
-                  data-testid="e2ee-invitation-copy"
-                  variant="secondary"
-                  size="small"
-                  disabled={busy}
-                  onClick={() => void copyLink(offer.token, memberInvitationUrl(offer))}
-                >
-                  {t(copiedKey === offer.token ? 'e2ee.team.copied' : 'e2ee.team.copyLink')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="small"
-                  disabled={busy}
-                  onClick={() => {
-                    setLink(memberInvitationUrl(offer));
-                  }}
-                >
-                  {t('e2ee.team.showLink')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  tone="destructive"
-                  size="small"
-                  disabled={busy}
-                  onClick={() =>
-                    void perform(async () => {
-                      await runtime.revokeMemberInvitation!(workspaceId, offer.token);
-                      await refresh();
-                    })
-                  }
-                >
-                  {t('e2ee.team.revoke')}
-                </Button>
+          {data?.invitations.map((offer) => {
+            const storedSecret =
+              offer.mode === 'link'
+                ? (readMemberInviteLinkSecret(workspaceId, offer.token) ?? undefined)
+                : undefined;
+            const inviteUrl = memberInvitationUrl(offer, storedSecret);
+            return (
+              <div key={offer.token} {...stylex.props(styles.listRow)}>
+                <span {...stylex.props(styles.identity, styles.label)}>
+                  {t(
+                    offer.mode === 'email'
+                      ? 'e2ee.team.emailInvitation'
+                      : 'e2ee.team.linkInvitation'
+                  )}{' '}
+                  · {formatExpiry(offer.expiresAt)}
+                  {offer.email && <> · {offer.email}</>}
+                  {offer.needsReissue && <> · {t('e2ee.team.invitationNeedsReissue')}</>}
+                </span>
+                <div {...stylex.props(styles.actionGroup)}>
+                  <Button
+                    data-testid="e2ee-invitation-copy"
+                    variant="secondary"
+                    size="small"
+                    disabled={busy}
+                    onClick={() => void copyLink(offer.token, inviteUrl)}
+                  >
+                    {t(copiedKey === offer.token ? 'e2ee.team.copied' : 'e2ee.team.copyLink')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    disabled={busy}
+                    onClick={() => {
+                      setLink(inviteUrl);
+                    }}
+                  >
+                    {t('e2ee.team.showLink')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    tone="destructive"
+                    size="small"
+                    disabled={busy}
+                    onClick={() =>
+                      void perform(async () => {
+                        await runtime.revokeMemberInvitation!(workspaceId, offer.token);
+                        deleteMemberInviteLinkSecret(workspaceId, offer.token);
+                        await refresh();
+                      })
+                    }
+                  >
+                    {t('e2ee.team.revoke')}
+                  </Button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </Card.Root>

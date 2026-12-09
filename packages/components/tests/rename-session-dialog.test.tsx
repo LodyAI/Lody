@@ -161,4 +161,173 @@ describe('RenameSessionDialogView', () => {
     expect(onRename).toHaveBeenCalledWith('rename-session', 'Composed title');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('fills generated AI title into draft only, lets user edit and save, and keeps draft on failure', async () => {
+    const onRename = vi.fn();
+    const onClose = vi.fn();
+    let resolveGenerate!: (title: string) => void;
+    const onGenerate = vi
+      .fn<(sessionId: SessionId) => Promise<string>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveGenerate = resolve;
+          })
+      )
+      .mockRejectedValueOnce(new Error('Provider timeout'));
+
+    await act(async () => {
+      root?.render(
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'rename-session' as SessionId,
+            initialTitle: 'Old topic',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'available', onGenerate }}
+        />
+      );
+    });
+
+    const aiButton = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="rename-session-generate-title"]'
+    );
+    const textarea = document.body.querySelector<HTMLTextAreaElement>('textarea');
+    expect(aiButton).toBeInstanceOf(HTMLButtonElement);
+    expect(aiButton?.disabled).toBe(false);
+
+    await act(async () => {
+      aiButton?.click();
+    });
+    expect(onGenerate).toHaveBeenCalledWith('rename-session');
+    expect(aiButton?.disabled).toBe(true);
+    expect(textarea?.disabled).toBe(true);
+
+    await act(async () => {
+      resolveGenerate('New recent topic');
+    });
+
+    expect(textarea?.value).toBe('New recent topic');
+    expect(textarea?.disabled).toBe(false);
+    expect(onRename).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      aiButton?.click();
+    });
+    expect(textarea?.value).toBe('New recent topic');
+    expect(onRename).not.toHaveBeenCalled();
+
+    await act(async () => {
+      if (!textarea) return;
+      setTextareaValue(textarea, 'New recent topic (edited)');
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+
+    expect(onRename).toHaveBeenCalledWith('rename-session', 'New recent topic (edited)');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps manual rename usable when AI title generation is unavailable and fences late replies after reopen', async () => {
+    const onRename = vi.fn();
+    const onClose = vi.fn();
+    let resolveGenerate!: (title: string) => void;
+    const onGenerate = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveGenerate = resolve;
+        })
+    );
+
+    await act(async () => {
+      root?.render(
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'rename-session' as SessionId,
+            initialTitle: 'Offline chat',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'unavailable', reason: 'Machine is offline.' }}
+        />
+      );
+    });
+
+    const aiButton = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="rename-session-generate-title"]'
+    );
+    const textarea = document.body.querySelector<HTMLTextAreaElement>('textarea');
+    expect(aiButton?.disabled).toBe(true);
+    expect(aiButton?.title).toBe('Machine is offline.');
+
+    await act(async () => {
+      if (!textarea) return;
+      setTextareaValue(textarea, 'Manual offline rename');
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(onRename).toHaveBeenCalledWith('rename-session', 'Manual offline rename');
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root?.render(
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'rename-session' as SessionId,
+            initialTitle: 'Online chat',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'available', onGenerate }}
+        />
+      );
+    });
+
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="rename-session-generate-title"]')
+        ?.click();
+    });
+
+    const cancelButton = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel'
+    );
+    await act(async () => {
+      cancelButton?.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      root?.render(
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'other-session' as SessionId,
+            initialTitle: 'Second session draft',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'available', onGenerate }}
+        />
+      );
+    });
+    await act(async () => {
+      resolveGenerate('Late title from cancelled request');
+    });
+
+    expect(document.body.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe(
+      'Second session draft'
+    );
+  });
 });

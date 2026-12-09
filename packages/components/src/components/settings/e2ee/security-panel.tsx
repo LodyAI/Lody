@@ -431,6 +431,7 @@ export function E2eeDevicesPanel({
   error: actionError,
   onUpdate,
   onRevoke,
+  onRevokeAndRotate,
   onRetry,
 }: PanelState & {
   onUpdate: () => void;
@@ -440,6 +441,8 @@ export function E2eeDevicesPanel({
   /** Workspace machine directory keyed by machine ID, used only for machine rows. */
   machines?: ReadonlyMap<string, E2eeDeviceMachineLabel>;
   onRevoke: (key: string, confirmation?: { confirmedRecoveryOnly: true }) => void | Promise<void>;
+  /** Revoke a device of this member and publish a new key in one record (tag 12). */
+  onRevokeAndRotate?: (key: string) => void | Promise<void>;
   onRetry: () => void;
 }) {
   const { t } = useTranslation();
@@ -450,6 +453,15 @@ export function E2eeDevicesPanel({
   const confirmDevice = confirmKey
     ? state?.devices.find((device) => device.key === confirmKey)
     : undefined;
+  const mayRevokeAndRotate =
+    !!onRevokeAndRotate && !!confirmDevice?.mayRevokeAndRotate && !confirmDevice.self;
+  const run = (action: () => void | Promise<void>) => {
+    setRevoking(true);
+    void Promise.resolve(action()).finally(() => {
+      setRevoking(false);
+      setConfirmKey(null);
+    });
+  };
   return (
     <div {...stylex.props(styles.panel)}>
       {(state?.rotationRequired || state?.updatePending || error != null) && (
@@ -616,6 +628,11 @@ export function E2eeDevicesPanel({
               <Alert.Description>{t('e2ee.security.revokeSelfWarning')}</Alert.Description>
             </Alert.Root>
           )}
+          {mayRevokeAndRotate && (
+            <Alert.Root tone="neutral" data-testid="e2ee-revoke-rotate-hint">
+              <Alert.Description>{t('e2ee.security.revokeAndRotateHint')}</Alert.Description>
+            </Alert.Root>
+          )}
           <Dialog.Footer>
             <Button variant="ghost" disabled={updating} onClick={() => setConfirmKey(null)}>
               {t('common.cancel')}
@@ -634,15 +651,25 @@ export function E2eeDevicesPanel({
                 const confirmation = confirmDevice?.requiresRecoveryConfirmation
                   ? ({ confirmedRecoveryOnly: true } as const)
                   : undefined;
-                setRevoking(true);
-                void Promise.resolve(onRevoke(keyToRevoke, confirmation)).finally(() => {
-                  setRevoking(false);
-                  setConfirmKey(null);
-                });
+                run(() => onRevoke(keyToRevoke, confirmation));
               }}
             >
               {t('e2ee.security.revoke')}
             </Button>
+            {mayRevokeAndRotate && (
+              <Button
+                tone="destructive"
+                disabled={updating}
+                data-testid="e2ee-device-revoke-rotate-action"
+                onClick={() => {
+                  if (!confirmKey || updating) return;
+                  const keyToRevoke = confirmKey;
+                  run(() => onRevokeAndRotate!(keyToRevoke));
+                }}
+              >
+                {t('e2ee.security.revokeAndRotate')}
+              </Button>
+            )}
           </Dialog.Footer>
         </Dialog.Content>
       </Dialog.Root>

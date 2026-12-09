@@ -183,13 +183,14 @@ export class SessionAutomationAuthority {
     const targets = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');
     return targets.every((meta) => meta.isArchived);
   }
+  /** Settle scan, barriers and mutation targets are one containment group. */
   async archive(
     rootId: SessionId,
     userId: string,
     guard: () => Promise<ConditionObservation>,
     excludingInvocationId?: string
   ): Promise<ConditionObservation> {
-    const group = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive-tree');
+    const group = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');
     return this.deps.execution.guardAutomationAction(
       group.map((meta) => meta.id),
       userId,
@@ -208,7 +209,7 @@ export class SessionAutomationAuthority {
           const current = await readSessionOperationTargets(
             this.deps.manager.repo,
             rootId,
-            'archive-tree'
+            'archive'
           );
           if (
             current

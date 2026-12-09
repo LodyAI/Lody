@@ -108,25 +108,25 @@ export class Automations extends Context.Service<
                           return;
                         }
                         if (message.includes('AUTOMATION_RESULT_WITHOUT_OBSERVATION')) {
-                          ledger.updateWait(
-                            claimed.id,
-                            'checking',
-                            { state: 'failed', lastError: message },
-                            at
-                          );
+                          ledger.failWait(claimed, message, claimed.consecutiveErrors + 1, at);
                           return;
                         }
                         const errors = claimed.consecutiveErrors + 1;
+                        const expired = claimed.expiresAt !== undefined && claimed.expiresAt <= at;
+                        if (
+                          !expired &&
+                          (message.includes('AUTOMATION_CHECK_INPUT_INVALID') || errors >= 5)
+                        ) {
+                          // Terminal check failures are outcomes too: the registering
+                          // Session receives one continuation with the frozen error.
+                          ledger.failWait(claimed, message, errors, at);
+                          return;
+                        }
                         ledger.updateWait(
                           claimed.id,
                           'checking',
                           {
-                            state:
-                              claimed.expiresAt !== undefined && claimed.expiresAt <= at
-                                ? 'expired'
-                                : errors >= 5
-                                  ? 'failed'
-                                  : 'waiting',
+                            state: expired ? 'expired' : 'waiting',
                             consecutiveErrors: errors,
                             lastError: message,
                             nextCheckAt:

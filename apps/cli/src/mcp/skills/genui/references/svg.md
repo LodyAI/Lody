@@ -1,57 +1,163 @@
-# svg diagrams
+# Schematics, Wireframes, and Confined Vector Graphics
 
-`<svg>` draws custom diagrams, wireframes, and charts inline — the family keeps
-real lowercase SVG element names, unlike the PascalCase catalog components. It
-is a confined subset: only the elements and attributes below exist, so a
-surface can paint vector shapes but never load resources, embed HTML, or run
-handlers. The one exception is `svg:text`, namespaced to stay distinct from
-the prose `Text` tag.
+Visual figures in chat map to three distinct mediums according to structural intent:
 
-## Elements
+1. **Directed graphs & flows (` ```mermaid `)** — When arrows, call order, state transitions, or dependency edges carry the message, emit a ```` ```mermaid ```` block (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`). Mermaid routes edges automatically; do not reconstruct node-and-arrow graphs with `Mock` or manual `<svg>` coordinates.
+2. **Spatial containment & wireframes (`<Mock>`)** — When containment, peer layout, UI regions, or layered architectural boundaries carry the message (*what sits inside or beside what*), emit `<Mock>` inside ```` ```genui ````. You declare the hierarchy; the flex layout pass computes every coordinate.
+3. **Custom vector geometry (`<svg>`)** — When a figure requires curves, coordinate plots, gauges, or custom geometric marks that neither `mermaid` nor `Mock` expresses, use the confined lowercase `svg` family inside ```` ```genui ````.
 
-- `svg` — root. `viewBox` (e.g. `"0 0 340 220"`), `width`, `height`,
-  `preserveAspectRatio`, `role`, `aria-label`.
-- `g` — group. Shares paint attributes plus `transform`.
-- `rect` — `x`, `y`, `width`, `height`, `rx`, `ry`.
-- `circle` — `cx`, `cy`, `r`. `ellipse` — `cx`, `cy`, `rx`, `ry`.
-- `line` — `x1`, `y1`, `x2`, `y2`.
-- `polyline` / `polygon` — `points` (e.g. `"0,0 10,10 20,0"`).
-- `path` — `d`.
-- `svg:text` / `svg:tspan` — labels. `x`, `y`, `dx`, `dy`, `rotate`,
-  `text-anchor`, `font-size`, `font-weight`, `font-family`, `letter-spacing`.
+---
 
-## Paint attributes
+## 1. `Mock` — Spatial Measurement, Proportions & Greyscale Hierarchy
 
-All elements accept `fill`, `stroke`, `stroke-width`, `stroke-dasharray`,
-`stroke-dashoffset`, `stroke-linecap`, `stroke-linejoin`, `fill-opacity`,
-`stroke-opacity`, `fill-rule`, `opacity`, `transform`, `color` (sets
-`currentColor`), `vector-effect`. Use `fill="none"` for outlines and
-`fill="currentColor"` to follow the theme. An attribute not in this contract
-is dropped, not rendered.
+### Canvas Sizing: Auto-Sized Schematics vs Framed Viewports
 
-```genui
-<svg viewBox="0 0 340 220">
-  <rect x="3" y="3" width="334" height="214" rx="7" stroke="currentColor" fill="none" />
-  <rect x="4" y="25" width="94" height="188" fill="currentColor" opacity=".05" />
-  <svg:text x="13" y="43" font-size="9">Workspace</svg:text>
-</svg>
+- **Omit `w` and `h` by default** for architecture diagrams, module maps, and multi-row layouts. `<Mock>` defaults to a `480`-unit width (matching chat reading scale 1:1 without magnifying fonts) and computes intrinsic height bottom-up from its children so 1–3 line `Mock:Box` blocks (`label`, `sub`, `hint`) always have room to render every line.
+- **Multiple root children** directly inside `<Mock>` stack vertically automatically (`gap` defaults to `2`), so an outer `<Mock:Col>` wrapper is optional.
+- **Pass explicit `w` and `h`** (for example `<Mock w={320} h={200}>`) only when framing a fixed window or device viewport aspect ratio.
+
+### Splitting Space: Proportional `flex` vs Fixed Chrome Strips (`w` / `h`)
+
+Inside `<Mock:Row>` and `<Mock:Col>`, siblings partition space along the main axis:
+
+- **Equal split (default)**: Omit `w`, `h`, and `flex` — siblings share available space equally (`flex={1}`).
+- **Proportional split**: Set `flex={2}`, `flex={3}`, etc. to express ratios (`1 : 2`, `2 : 1 : 1`).
+- **Fixed chrome strip**: Set `h={px}` (inside `Mock:Col`) or `w={px}` (inside `Mock:Row`) **only** to pin a fixed-pixel strip (a `20px` title bar, an `84px` navigation rail) next to flexible content.
+
+```jsx
+// ✗ Anti-pattern: writing pixel props w={33} / w={67} when expressing a 1 : 2 ratio
+<Mock:Row>
+  <Mock:Box w={33} label="Control Plane" />
+  <Mock:Box w={67} label="Data Plane" />
+</Mock:Row>
+
+// ✓ Canonical: proportional ratios belong in `flex`; `w` is reserved for fixed pixel strips
+<Mock:Row>
+  <Mock:Box flex={1} label="Control Plane" />
+  <Mock:Box flex={2} label="Data Plane" />
+</Mock:Row>
 ```
 
-Expressions drive geometry, so a diagram can reflect state:
+### Node Vocabulary
+
+| Tag | Role | Key props |
+|---|---|---|
+| `Mock` | SVG schematic root & outer hairline frame | `w` (default `480`), `h` (auto-computed), `pad` (default `4`), `gap` (default `2`), `aria-label` |
+| `Mock:Row` | Horizontal flex split | `gap` (default `1`), `pad` (default `1`), `h`, `flex` |
+| `Mock:Col` | Vertical flex split | `gap` (default `1`), `pad` (default `1`), `w`, `flex` |
+| `Mock:Box` | Region with centered 1–3 line hierarchy | `label` (semibold title), `sub` (secondary line), `hint` (caption), `tone`, `w`, `h`, `flex` |
+| `Mock:Cell` | Compact strip or single-label block | `label` (optional single line), `tone`, `w`, `h`, `flex` |
+| `Mock:Lines` | Skeleton text / list placeholder bars | `count` (bars), `size` (bar height, default `7`), `pad` (default `6`), `lastShort` (default `true`) |
+
+### Five-Step Greyscale Value Hierarchy (`tone`)
+
+Assign `tone` semantically to establish visual figure-ground hierarchy without chromatic noise:
+
+| `tone` | Opacity & stroke | Visual & semantic role |
+|---|---|---|
+| `deep` | `.50` solid | Focal bar, active selection, or top window chrome anchor |
+| `mid` | `.30` solid | Primary peer modules and first-class functional components |
+| `band` | `.16` solid | Spanning structural layer, shared bus, or navigation sidebar |
+| `soft` | `.09` solid | Secondary panel, grouped container, or local storage backing |
+| `faint` | `.05` + dashed outline | Substrate, sandboxed/optional boundary, or external system |
+
+### Worked Exemplar A: Window UI Wireframe (Framed Viewport + Fixed Chrome)
+
+Use explicit `w` and `h` to frame the window aspect ratio, fixed `h={20}` for the title strip, fixed `w={88}` for the sidebar with `Mock:Lines`, and flexible `Mock:Box` regions for the main workspace:
 
 ```genui
-{@state const [level, setLevel] = useState(60)}
-<Column>
-  <svg viewBox="0 0 200 20">
-    <rect width={level * 2} height="20" rx="4" fill="currentColor" opacity=".3" />
-  </svg>
-  <Slider value={level} max={100} onChange={(n) => setLevel(n)} />
-</Column>
+<Mock w={340} h={200} aria-label="Inspector window wireframe">
+  <Mock:Cell h={20} tone="deep" label="Session Inspector" />
+  <Mock:Row>
+    <Mock:Col w={88}>
+      <Mock:Cell h={22} tone="band" label="Threads" />
+      <Mock:Lines count={5} />
+    </Mock:Col>
+    <Mock:Col>
+      <Mock:Box flex={2} tone="soft" label="Transcript Stream" sub="Virtualized turns" hint="Live tail pinned" />
+      <Mock:Cell h={26} tone="band" label="Composer · Cmd+Enter" />
+    </Mock:Col>
+  </Mock:Row>
+</Mock>
 ```
 
-## Misuse patterns
+### Worked Exemplar B: Layered Architecture Schematic (Auto-Sized Canvas)
 
-- `<text>` inside `<svg>` renders as a paragraph, not a label — use `svg:text`.
-- `image`, `foreignObject`, `use`, `a`, `script`, and `animate*` elements are
-  not in the catalog; neither are `href`, `style`, `class`, or `on*` attributes.
-- Set geometry as attributes, not `style`: `x="10"`, never `style="left:10px"`.
+Omit `w` and `h` so `<Mock>` fits every `label`, `sub`, and `hint` at natural reading scale, using `flex` for column proportions and `tone` for architectural strata:
+
+```genui
+<Mock aria-label="Sandbox execution architecture">
+  <Mock:Row>
+    <Mock:Box tone="mid" label="Markdown Parser" sub="remark + fenced AST" />
+    <Mock:Box tone="mid" label="Partial Streamer" sub="Balanced tag commit" />
+  </Mock:Row>
+  <Mock:Box tone="band" label="GenUI Surface Runtime (@lody/genui)" sub="Confined expression evaluator · Versioned SurfaceState" />
+  <Mock:Row>
+    <Mock:Box flex={2} tone="soft" label="Catalog Renderers" sub="@lody/ui tokens & primitives" hint="Zero raw HTML escape paths" />
+    <Mock:Box flex={1} tone="faint" label="Host Bridge" sub="lody.sendPrompt" hint="Static capability manifest" />
+  </Mock:Row>
+</Mock>
+```
+
+---
+
+## 2. Confined `svg` Family — Custom Vector Geometry
+
+Reach for lowercase `<svg>` when drawing charts, gauges, geometric annotations, or state-driven meters that `<Mock>` cannot express.
+
+### Security & Namespace Contract
+
+- **Allowed elements**: `svg`, `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `svg:text`, `svg:tspan`.
+- **Namespaced text**: Inside `<svg>`, always write `<svg:text>` and `<svg:tspan>` (unprefixed `<Text>` is the HTML paragraph component).
+- **Attribute whitelist**: Only geometry (`viewBox`, `width`, `height`, `preserveAspectRatio`, `x`, `y`, `dx`, `dy`, `cx`, `cy`, `r`, `rx`, `ry`, `x1`, `y1`, `x2`, `y2`, `points`, `d`, `rotate`), typography (`text-anchor`, `font-size`, `font-weight`, `font-style`, `font-family`, `letter-spacing`), paint (`fill`, `fill-opacity`, `fill-rule`, `stroke`, `stroke-width`, `stroke-opacity`, `stroke-dasharray`, `stroke-dashoffset`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `opacity`, `transform`, `color`, `vector-effect`), and `role` / `aria-label` / `aria-hidden` are forwarded. Attributes outside this list (`style`, `class`, `href`, `on*`) and tags like `foreignObject`, `image`, `use`, or `script` are dropped.
+
+### Visual & Typographic Scale
+
+- `<svg>` automatically inherits `fill="currentColor"` and the system UI font stack, adapting cleanly across light and dark themes.
+- Keep `font-size` between `9` and `12` on a `320`–`480` wide `viewBox`; use `font-weight="600"` for primary labels and `400` for annotations.
+- Layer surfaces with `fill="currentColor"` and restrained `fill-opacity` steps (`.06`, `.12`, `.24`), reserving at most one semantic accent color for the focal datum.
+
+### Worked Exemplar: State-Driven Latency Budget Meter
+
+`<svg>` attributes accept `{expr}` values and `{list.map(...)}` children, allowing controls to drive vector geometry directly:
+
+```genui
+{@state const [networkMs, setNetworkMs] = useState(45)}
+{@state const [computeMs, setComputeMs] = useState(70)}
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Turn Latency Budget (200 ms SLO)</Heading>
+      <Spacer />
+      <Badge tone={networkMs + computeMs > 200 ? 'danger' : 'success'}>
+        {networkMs + computeMs} ms
+      </Badge>
+    </Row>
+    <svg viewBox="0 0 400 44" role="img" aria-label="Latency breakdown bar">
+      <rect x="0" y="8" width="400" height="18" rx="4" fill="currentColor" fill-opacity="0.08" />
+      <rect x="0" y="8" width={Math.min(400, networkMs * 2)} height="18" rx="4" fill="currentColor" fill-opacity="0.28" />
+      <rect
+        x={Math.min(400, networkMs * 2)}
+        y="8"
+        width={Math.max(0, Math.min(400 - networkMs * 2, computeMs * 2))}
+        height="18"
+        rx="4"
+        fill={networkMs + computeMs > 200 ? '#dc2626' : 'currentColor'}
+        fill-opacity="0.55"
+      />
+      <line x1="400" y1="4" x2="400" y2="30" stroke="currentColor" stroke-opacity="0.4" stroke-dasharray="3 2" />
+      <svg:text x="2" y="40" font-size="10">Network: {networkMs} ms</svg:text>
+      <svg:text x="140" y="40" font-size="10">Compute: {computeMs} ms</svg:text>
+      <svg:text x="396" y="40" font-size="10" text-anchor="end">200 ms SLO</svg:text>
+    </svg>
+    <Row>
+      <Text muted>Network</Text>
+      <Slider value={networkMs} min={5} max={150} onChange={(n) => setNetworkMs(n)} />
+    </Row>
+    <Row>
+      <Text muted>Compute</Text>
+      <Slider value={computeMs} min={10} max={180} onChange={(n) => setComputeMs(n)} />
+    </Row>
+  </Column>
+</Card>
+```

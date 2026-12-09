@@ -31,3 +31,6 @@
 [submodule "skills"]
 	path = skills
 	url = https://github.com/LodyAI/skills.git
+[submodule "packages/acp-extension-minimax-code"]
+	path = packages/acp-extension-minimax-code
+	url = https://github.com/LodyAI/acp-extension-minimax-code.git

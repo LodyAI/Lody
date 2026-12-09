@@ -7,6 +7,7 @@ import { atomEffect } from 'jotai-effect';
 import type { LoroRepo } from 'loro-repo';
 import {
   isLoroRepoDocDeleted,
+  resolveSessionLogicalParentId,
   resolveSessionPullRequests,
   getSessionRoomId,
   isAgentConfigDocRoomId,
@@ -122,6 +123,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'status',
   'lastRunningSeen',
   'lastMessageAt',
+  'unreadMessageAt',
   'lastReadAt',
   'createdAt',
   'userId',
@@ -140,11 +142,13 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'project',
   'parentSessionId',
   'childSessionPlacement',
+  'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',
+  'lastSeenFailedUserMsgId',
   'awaitingUserSince',
   'lastCanceledTurn',
 ] as const;
@@ -480,7 +484,7 @@ export const archivedChildSessionsAtomFamily = createChildSessionsAtomFamily(
 export const openedSessionsAtomFamily = createChildSessionsAtomFamily(
   'opened',
   (session, openerId) =>
-    session.openedBySessionId === openerId &&
+    resolveSessionLogicalParentId(session) === openerId &&
     !session.parentSessionId &&
     session.id !== openerId &&
     !session.isArchived,
@@ -734,9 +738,10 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   };
 
   const hasCachedDocMeta = (docId: string): boolean => {
-    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get, docId);
-    if (isMachineDocRoomId(docId)) return !!get(machineMetaCacheAtom)[docId];
-    if (isAgentConfigDocRoomId(docId)) return !!get(agentConfigMetaCacheAtom)[docId];
+    // A watch callback needs the current projection, not a dependency that restarts the workspace scan on publication.
+    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get.peek, docId);
+    if (isMachineDocRoomId(docId)) return !!get.peek(machineMetaCacheAtom)[docId];
+    if (isAgentConfigDocRoomId(docId)) return !!get.peek(agentConfigMetaCacheAtom)[docId];
     return false;
   };
 

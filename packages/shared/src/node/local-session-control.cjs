@@ -471,6 +471,7 @@ function isACPSessionConfig(value) {
     agentType === 'deepseek' ||
     agentType === 'bub' ||
     agentType === 'dimcode' ||
+    agentType === 'minimax' ||
     agentType === 'sorbet';
   if (
     typeof value.prompt !== 'string' ||

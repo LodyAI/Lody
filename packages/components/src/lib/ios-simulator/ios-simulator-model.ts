@@ -1,572 +1,305 @@
-import type { AndroidEmulatorResponse } from '@lody/shared';
-import {
-  machineSupportsIosSimulatorProtocol,
-  type IosSimulatorDevice,
-  type IosSimulatorResponse,
-  type MachineProtocolCapabilities,
-} from '@lody/shared';
-import type {
-  IosSimulatorDeviceEntry,
-  IosSimulatorDeviceFamily,
-  IosSimulatorDeviceState,
-  IosSimulatorPanelStatus,
-  IosSimulatorRuntimeEntry,
-  IosSimulatorViewerState,
-  IosSimulatorViewerDiagnostics,
-} from './ios-simulator-types';
+import * as shared from '@lody/shared';
 
-export type IosSimulatorPanelAvailability = 'hidden' | 'upgrade-required' | 'available';
+export type SimRuntime = { key: string; name: string; platform: string; version: string };
+export type SimFamily = 'iphone' | 'ipad' | 'watch' | 'tv' | 'vision' | 'other';
+export type SimError = {
+  code: NonNullable<shared.IosSimulatorResponse['error']> | 'timeout';
+  message?: string;
+};
+export type SimViewerState = 'connecting' | 'ready' | 'disconnected' | 'error';
+export type SimButton = Extract<shared.IosSimulatorDeviceControl, { kind: 'button' }>['button'];
+export type SimTurns = 0 | 1 | 2 | 3;
+export type SimControlId =
+  | SimButton
+  | 'back'
+  | 'rotate-left'
+  | 'rotate-right'
+  | 'shake'
+  | 'text'
+  | 'appearance'
+  | 'open-url';
+export type SimDevice = shared.IosSimulatorDevice & {
+  runtimeKey: string;
+  family: SimFamily;
+  state: 'booted' | 'booting' | 'shutdown' | 'shutting-down' | 'unknown';
+};
+type Op = { udid: string; operationId: string };
+type Tr = 'local' | 'remote';
+export type SimStatus =
+  | { phase: 'idle' }
+  | { phase: 'preparing'; udid: string; operationId?: string; stage: 'preparing' | 'booting' | 'connecting' }
+  | (Op & { phase: 'ready'; viewerUrl: string; viewerOrigin: string; transport: Tr })
+  | (Op & { phase: 'closed'; transport: Tr; message?: string })
+  | { phase: 'failed'; udid?: string; operationId?: string; error: SimError };
+export type SimDiagnostics = {
+  transport: 'webrtc' | 'websocket' | 'connecting';
+  codec: 'h264' | 'mjpeg';
+  fallbackReason?: 'unsupported' | 'timeout' | 'configuration' | 'negotiation' | 'connection';
+};
+export type SimScope = { accountId?: string; workspaceId: string; machineId: string; sessionId: string };
 
-/**
- * The tab exists only for a Session whose TARGET machine is a Mac. That machine
- * may be too old to answer the simulator RPC; the tab still appears so it can
- * say so, rather than silently missing on the one machine that could run it.
- */
-export function getIosSimulatorPanelAvailability(
-  machine:
-    | { os?: string | null; protocolCapabilities?: MachineProtocolCapabilities }
-    | null
-    | undefined,
-  _contentMode?: 'plaintext' | 'e2ee'
-): IosSimulatorPanelAvailability {
-  if (machine?.os !== 'darwin') return 'hidden';
-  return machineSupportsIosSimulatorProtocol(machine) ? 'available' : 'upgrade-required';
+export const IOS_SIMULATOR_TEXT_MAX_LENGTH = 4096;
+export const IOS_SIMULATOR_URL_MAX_LENGTH = 2048;
+export const IOS_SIMULATOR_CAPTURE_MAX_BYTES = 16 * 1024 * 1024;
+export const VIEWER_MSG = 'lody:ios-simulator:';
+
+const PLAT = ['iOS', 'iPadOS', 'watchOS', 'tvOS', 'visionOS'];
+const P_ORD = PLAT.map((p) => p.toLowerCase());
+const FAMS: SimFamily[] = ['iphone', 'ipad', 'watch', 'tv', 'vision', 'other'];
+const FAM_RE: [SimFamily, RegExp][] = [['ipad', /ipad/], ['iphone', /iphone|ipod/], ['watch', /watch/], ['tv', /apple ?tv|\btv\b/], ['vision', /vision/]];
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const col = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const rk = (l: string[], v: string) => (l.includes(v) ? l.indexOf(v) : l.length);
+const prefKey = (s: SimScope) => `lody:iosSimulatorSelectedDevice:${s.accountId ?? 'local'}:${s.workspaceId}:${s.machineId}:${s.sessionId}`;
+
+export const getIosSimulatorPanelAvailability = (
+  m: { os?: string | null; protocolCapabilities?: shared.MachineProtocolCapabilities } | null | undefined,
+  _mode?: 'plaintext' | 'e2ee'
+): 'hidden' | 'upgrade-required' | 'available' =>
+  m?.os !== 'darwin' ? 'hidden' : shared.machineSupportsIosSimulatorProtocol(m) ? 'available' : 'upgrade-required';
+
+function describeRuntime(rt: string): SimRuntime {
+  const idM = /SimRuntime\.([A-Za-z]+)-(\d+(?:-\d+)*)$/.exec(rt);
+  const m = idM ?? /^([A-Za-z]+)\s+(\d+(?:\.\d+)*)/.exec(rt.trim());
+  if (!m?.[1] || !m[2]) return { key: rt, name: rt, platform: '', version: '' };
+  const lo = m[1].toLowerCase();
+  const platform = PLAT[P_ORD.indexOf(lo)] ?? (lo === 'xros' ? 'visionOS' : m[1]);
+  const version = idM ? m[2].replace(/-/g, '.') : m[2];
+  return { key: rt, name: idM ? `${platform} ${version}` : rt.trim(), platform, version };
 }
 
-// Catalog: the machine's `simctl` view, shaped for a picker.
-
-const RUNTIME_IDENTIFIER = /SimRuntime\.([A-Za-z]+)-(\d+(?:-\d+)*)$/;
-const RUNTIME_DISPLAY = /^([A-Za-z]+)\s+(\d+(?:\.\d+)*)/;
-const PLATFORM_NAMES: Record<string, string> = {
-  ios: 'iOS',
-  ipados: 'iPadOS',
-  watchos: 'watchOS',
-  tvos: 'tvOS',
-  visionos: 'visionOS',
-  xros: 'visionOS',
-};
-
-/** Reads either a display name (`iOS 18.2`) or an identifier (`…SimRuntime.iOS-18-2`). */
-export function describeIosSimulatorRuntime(runtime: string): IosSimulatorRuntimeEntry {
-  const identifier = RUNTIME_IDENTIFIER.exec(runtime);
-  const display = identifier ? null : RUNTIME_DISPLAY.exec(runtime.trim());
-  const match = identifier ?? display;
-  if (!match) return { key: runtime, name: runtime, platform: '', version: '' };
-  const [, rawPlatform, rawVersion] = match;
-  if (!rawPlatform || !rawVersion)
-    return { key: runtime, name: runtime, platform: '', version: '' };
-  const platform = PLATFORM_NAMES[rawPlatform.toLowerCase()] ?? rawPlatform;
-  const version = identifier ? rawVersion.replace(/-/g, '.') : rawVersion;
+export const toIosSimulatorDeviceEntry = (d: shared.IosSimulatorDevice): SimDevice => {
+  const t = `${d.deviceType} ${d.name}`.toLowerCase();
+  const st = d.state.toLowerCase().replace(/[\s_-]+/g, '');
   return {
-    key: runtime,
-    name: identifier ? `${platform} ${version}` : runtime.trim(),
-    platform,
-    version,
+    ...d,
+    runtimeKey: d.runtime,
+    family: FAM_RE.find(([, re]) => re.test(t))?.[0] ?? 'other',
+    state: st === 'shuttingdown' ? 'shutting-down' : /^(booted|booting|shutdown)$/.test(st) ? (st as SimDevice['state']) : 'unknown',
   };
+};
+
+export function toIosSimulatorCatalog(devices: readonly shared.IosSimulatorDevice[]) {
+  const rts = new Map<string, SimRuntime>();
+  for (const d of devices) if (!rts.has(d.runtime)) rts.set(d.runtime, describeRuntime(d.runtime));
+  return { runtimes: [...rts.values()], devices: devices.map(toIosSimulatorDeviceEntry) };
 }
 
-export function getIosSimulatorDeviceFamily(
-  deviceType: string,
-  name: string
-): IosSimulatorDeviceFamily {
-  const text = `${deviceType} ${name}`.toLowerCase();
-  if (text.includes('ipad')) return 'ipad';
-  if (text.includes('iphone') || text.includes('ipod')) return 'iphone';
-  if (text.includes('watch')) return 'watch';
-  if (text.includes('apple tv') || text.includes('appletv') || /\btv\b/.test(text)) return 'tv';
-  if (text.includes('vision')) return 'vision';
-  return 'other';
-}
-
-/** `simctl` spells states `Booted`, `Shutdown`, `Shutting Down`, …; case and spacing vary. */
-export function normalizeIosSimulatorState(state: string): IosSimulatorDeviceState {
-  switch (state.toLowerCase().replace(/[\s_-]+/g, '')) {
-    case 'booted':
-      return 'booted';
-    case 'booting':
-      return 'booting';
-    case 'shutdown':
-      return 'shutdown';
-    case 'shuttingdown':
-      return 'shutting-down';
-    default:
-      return 'unknown';
+export function groupIosSimulatorDevices(devices: readonly SimDevice[], runtimes: readonly SimRuntime[]) {
+  const rtByKey = new Map(runtimes.map((r) => [r.key, r]));
+  const byRt = new Map<string, { runtime: SimRuntime; devices: SimDevice[] }>();
+  for (const d of devices) {
+    const g = byRt.get(d.runtimeKey) ?? { runtime: rtByKey.get(d.runtimeKey) ?? describeRuntime(d.runtimeKey), devices: [] };
+    g.devices.push(d);
+    byRt.set(d.runtimeKey, g);
   }
+  return [...byRt.values()]
+    .map((g) => ({ ...g, devices: g.devices.sort((a, b) => rk(FAMS, a.family) - rk(FAMS, b.family) || col.compare(a.name, b.name) || a.udid.localeCompare(b.udid)) }))
+    .sort(({ runtime: a }, { runtime: b }) => rk(P_ORD, a.platform.toLowerCase()) - rk(P_ORD, b.platform.toLowerCase()) || col.compare(a.platform, b.platform) || col.compare(b.version, a.version) || col.compare(a.name, b.name));
 }
 
-export function toIosSimulatorDeviceEntry(device: IosSimulatorDevice): IosSimulatorDeviceEntry {
-  return {
-    udid: device.udid,
-    name: device.name,
-    runtimeKey: device.runtime,
-    deviceType: device.deviceType,
-    family: getIosSimulatorDeviceFamily(device.deviceType, device.name),
-    state: normalizeIosSimulatorState(device.state),
-    available: device.available,
-    unavailableReason: device.unavailableReason,
-    occupancy: device.occupancy,
-  };
-}
+export const statusUdid = (s: SimStatus) => (s.phase === 'idle' ? null : (s.udid ?? null));
+export const statusOpId = (s: SimStatus) => (s.phase === 'idle' ? null : (s.operationId ?? null));
 
-export type IosSimulatorCatalog = {
-  runtimes: IosSimulatorRuntimeEntry[];
-  devices: IosSimulatorDeviceEntry[];
-};
-
-export function toIosSimulatorCatalog(devices: readonly IosSimulatorDevice[]): IosSimulatorCatalog {
-  const runtimes = new Map<string, IosSimulatorRuntimeEntry>();
-  for (const device of devices) {
-    if (!runtimes.has(device.runtime)) {
-      runtimes.set(device.runtime, describeIosSimulatorRuntime(device.runtime));
-    }
+export function toIosSimulatorPanelStatus(res: shared.IosSimulatorResponse, { udid, appOrigin }: { udid?: string; appOrigin: string }): SimStatus {
+  const p = res.preview;
+  const fail = (message?: string, code: SimError['code'] = 'failed'): SimStatus => ({ phase: 'failed', udid: p?.udid ?? udid, operationId: p?.operationId, error: { code, message } });
+  if (!res.success) return fail(res.message, res.error ?? 'failed');
+  if (!p) return { phase: 'idle' };
+  const base = { udid: p.udid, operationId: p.operationId };
+  if (p.phase === 'ready') {
+    try {
+      const u = new URL(p.viewerUrl ?? '');
+      if (p.viewerUrl && /^https?:$/.test(u.protocol) && u.origin !== appOrigin)
+        return { ...base, phase: 'ready', viewerUrl: p.viewerUrl, viewerOrigin: u.origin, transport: p.transport };
+    } catch {}
+    return fail('The machine returned no usable viewer address.');
   }
-  return { runtimes: [...runtimes.values()], devices: devices.map(toIosSimulatorDeviceEntry) };
+  if (p.phase === 'closed') return { ...base, phase: 'closed', transport: p.transport, message: p.message };
+  if (p.phase === 'failed') return fail(p.message);
+  return { ...base, phase: 'preparing', stage: p.phase === 'booting' || p.phase === 'connecting' ? p.phase : 'preparing' };
 }
 
-export type IosSimulatorDeviceGroup = {
-  runtime: IosSimulatorRuntimeEntry;
-  devices: IosSimulatorDeviceEntry[];
-};
+export function getIosSimulatorDeviceAction(dev: SimDevice, status: SimStatus) {
+  if (statusUdid(status) === dev.udid && (status.phase === 'preparing' || status.phase === 'ready')) return { kind: 'current' as const };
+  if (!dev.available) return { kind: 'unavailable' as const, reason: dev.unavailableReason };
+  if (dev.occupancy === 'other-session') return { kind: 'occupied' as const };
+  if (dev.state === 'shutting-down') return { kind: 'settling' as const };
+  return { kind: (dev.state === 'booted' || dev.state === 'booting' ? 'preview' : 'start-and-preview') as 'preview' | 'start-and-preview' };
+}
 
-const PLATFORM_ORDER = ['ios', 'ipados', 'watchos', 'tvos', 'visionos'];
-const FAMILY_ORDER: IosSimulatorDeviceFamily[] = [
-  'iphone',
-  'ipad',
-  'watch',
-  'tv',
-  'vision',
-  'other',
-];
-
-const naturalCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
-
-const platformRank = (platform: string): number => {
-  const index = PLATFORM_ORDER.indexOf(platform.toLowerCase());
-  return index === -1 ? PLATFORM_ORDER.length : index;
-};
-
-/** Runtimes read newest-first inside each platform, platforms in Xcode's order. */
-export function compareIosSimulatorRuntimes(
-  a: IosSimulatorRuntimeEntry,
-  b: IosSimulatorRuntimeEntry
+export function resolveIosSimulatorSelection(
+  devices: readonly SimDevice[],
+  { chosenUdid = null, preferredUdid = null, status }: { chosenUdid?: string | null; preferredUdid?: string | null; status: SimStatus }
 ) {
-  return (
-    platformRank(a.platform) - platformRank(b.platform) ||
-    naturalCollator.compare(a.platform, b.platform) ||
-    naturalCollator.compare(b.version, a.version) ||
-    naturalCollator.compare(a.name, b.name)
+  const known = new Set(devices.map((d) => d.udid));
+  const hit = [chosenUdid, status.phase !== 'failed' ? statusUdid(status) : null, preferredUdid].find((id) => id && known.has(id));
+  if (hit) return hit;
+  const held = devices.find((d) => d.occupancy === 'this-session');
+  if (held) return held.udid;
+  const free = devices.filter((d) => d.available && d.occupancy === 'available');
+  return (free.find((d) => d.state === 'booted') ?? free[0])?.udid ?? null;
+}
+
+export const matchViewerMessage = (data: unknown, suffix: string, opId: string, reqId?: string) => {
+  const m = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+  return m && m.type === `${VIEWER_MSG}${suffix}` && m.operationId === opId && (reqId === undefined || m.requestId === reqId) ? m : null;
+};
+
+export const parseIosSimulatorViewerState = (data: unknown, opId: string): SimViewerState | null => {
+  const s = matchViewerMessage(data, 'state', opId)?.state;
+  return typeof s === 'string' && /^(connecting|ready|disconnected|error)$/.test(s) ? (s as SimViewerState) : null;
+};
+
+export function parseIosSimulatorViewerDiagnostics(data: unknown): SimDiagnostics | null {
+  const d = data && typeof data === 'object' ? (data as { diagnostics?: Record<string, unknown> }).diagnostics : null;
+  if (!d || typeof d !== 'object') return null;
+  const { transport: tr, codec: co, fallbackReason: fb } = d;
+  if (typeof tr !== 'string' || !/^(webrtc|websocket|connecting)$/.test(tr) || (co !== 'h264' && co !== 'mjpeg')) return null;
+  const fallbackReason = typeof fb === 'string' && /^(unsupported|timeout|configuration|negotiation|connection)$/.test(fb) ? (fb as SimDiagnostics['fallbackReason']) : undefined;
+  return { transport: tr as SimDiagnostics['transport'], codec: co, fallbackReason };
+}
+
+export const getIosSimulatorAspectRatio = (f?: SimFamily) =>
+  f === 'ipad' ? 3 / 4 : f === 'watch' ? 410 / 502 : f === 'tv' || f === 'vision' ? 16 / 9 : 9 / 19.5;
+
+export const readIosSimulatorSelectedDevice = (s: SimScope | null) => {
+  try {
+    const v = s && typeof window !== 'undefined' ? window.localStorage.getItem(prefKey(s)) : null;
+    return v && v.length <= 128 ? v : null;
+  } catch {
+    return null;
+  }
+};
+export const writeIosSimulatorSelectedDevice = (s: SimScope | null, udid: string) => {
+  try {
+    if (s && typeof window !== 'undefined') window.localStorage.setItem(prefKey(s), udid);
+  } catch {}
+};
+
+export const redactIosSimulatorText = (text: string) =>
+  text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '<url>')
+    .replace(/\b(token|secret|key|password|auth|authorization|proof|nonce|signature)(\s*[=:]\s*)[^\s,;&]+/gi, '$1$2<redacted>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '<redacted>')
+    .replace(/(\/(?:Users|home)\/)[^/\s]+/g, '$1<user>');
+
+export function buildIosSimulatorDiagnostics(i: {
+  now: Date;
+  machine: { os?: string | null; cliVersion?: string | null; online: string; local: boolean };
+  availability: string;
+  status: SimStatus;
+  viewerState: SimViewerState | null;
+  viewerDiagnostics?: SimDiagnostics | null;
+  client?: { online: boolean; visible: boolean; webRtc: boolean; webCodecs: boolean };
+  device?: SimDevice | null;
+  runtime?: SimRuntime | null;
+  catalog: { phase: string; deviceCount?: number; errorCode?: string; errorMessage?: string };
+}) {
+  const { status: s, device: dev, client: c, viewerDiagnostics: d, catalog: cat, machine: m } = i;
+  const pv =
+    s.phase === 'idle' ? ['preview: idle']
+    : s.phase === 'preparing' ? [`preview: preparing stage=${s.stage}`]
+    : s.phase === 'ready' ? [`preview: ready transport=${s.transport} viewer=${i.viewerState ?? 'unbound'}`]
+    : s.phase === 'closed' ? [`preview: closed transport=${s.transport}`, s.message && `preview-message: ${s.message}`]
+    : [`preview: failed code=${s.error.code}`, s.error.message && `preview-error: ${s.error.message}`];
+  return redactIosSimulatorText(
+    [
+      'Lody iOS Simulator diagnostics',
+      `time: ${i.now.toISOString()}`,
+      `machine: os=${m.os ?? 'unknown'} cli=${m.cliVersion ?? 'unknown'} presence=${m.online} local=${m.local}`,
+      `protocol: ${i.availability}`,
+      `catalog: ${cat.phase}${cat.deviceCount == null ? '' : ` devices=${cat.deviceCount}`}${cat.errorCode ? ` error=${cat.errorCode}` : ''}`,
+      c && `client: online=${c.online} visible=${c.visible} webrtc=${c.webRtc} webcodecs=${c.webCodecs}`,
+      d ? `connection: ${d.transport} codec=${d.codec} fallback=${d.fallbackReason ?? 'none'}` : 'connection: unknown',
+      cat.errorMessage && `catalog-error: ${cat.errorMessage}`,
+      dev && `device: ${dev.name} family=${dev.family} state=${dev.state} available=${dev.available} occupancy=${dev.occupancy}`,
+      dev?.unavailableReason && `device-unavailable: ${dev.unavailableReason}`,
+      i.runtime && `runtime: ${i.runtime.name}`,
+      ...pv,
+    ].filter(Boolean).join('\n')
   );
 }
 
-const compareDevices = (a: IosSimulatorDeviceEntry, b: IosSimulatorDeviceEntry) =>
-  FAMILY_ORDER.indexOf(a.family) - FAMILY_ORDER.indexOf(b.family) ||
-  naturalCollator.compare(a.name, b.name) ||
-  a.udid.localeCompare(b.udid);
+export const androidEmulatorResponseForPanel = (r: shared.AndroidEmulatorResponse): shared.IosSimulatorResponse => ({
+  ...r,
+  type: 'ios-simulator/control_response',
+  devices: r.devices?.map(({ id, ...dev }) => ({ ...dev, udid: id })),
+  preview: r.preview && (({ id, ...p }) => ({ ...p, udid: id }))(r.preview),
+});
 
-export type IosSimulatorDeviceFilter = {
-  query?: string;
-  /** Restrict to one runtime key; `null` keeps every runtime. */
-  runtimeKey?: string | null;
-};
-
-/** Every device, grouped under its runtime, filtered by a search and one runtime. */
-export function groupIosSimulatorDevices(
-  catalog: IosSimulatorCatalog,
-  filter: IosSimulatorDeviceFilter = {}
-): IosSimulatorDeviceGroup[] {
-  const runtimeByKey = new Map(catalog.runtimes.map((runtime) => [runtime.key, runtime]));
-  const tokens = (filter.query ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const byRuntime = new Map<string, IosSimulatorDeviceEntry[]>();
-  for (const device of catalog.devices) {
-    if (filter.runtimeKey && device.runtimeKey !== filter.runtimeKey) continue;
-    const runtime =
-      runtimeByKey.get(device.runtimeKey) ?? describeIosSimulatorRuntime(device.runtimeKey);
-    if (tokens.length > 0) {
-      const haystack = `${device.name} ${runtime.name}`.toLowerCase();
-      if (!tokens.every((token) => haystack.includes(token))) continue;
-    }
-    const list = byRuntime.get(device.runtimeKey);
-    if (list) list.push(device);
-    else byRuntime.set(device.runtimeKey, [device]);
-  }
-  return [...byRuntime.entries()]
-    .map(([runtimeKey, list]) => ({
-      runtime: runtimeByKey.get(runtimeKey) ?? describeIosSimulatorRuntime(runtimeKey),
-      devices: list.sort(compareDevices),
-    }))
-    .sort((a, b) => compareIosSimulatorRuntimes(a.runtime, b.runtime));
+export function hasActionButton(family: SimFamily, deviceType: string, name = '') {
+  const t = (deviceType.trim() || name).replace(/^com\.apple\.CoreSimulator\.SimDeviceType\./, '').replace(/[-\s]+/g, ' ').trim().toLowerCase();
+  if (family === 'watch') return /ultra/.test(t);
+  if (family !== 'iphone' || /iphone se/.test(t)) return false;
+  if (/iphone air/.test(t)) return true;
+  const n = Number.parseInt(/iphone (\d+)/.exec(t)?.[1] ?? '', 10);
+  return n >= 16 || (n === 15 && /pro/.test(t));
 }
 
-// Preview status.
-
-/** The device the Session's current preview (in any phase) is about, if any. */
-export function getIosSimulatorStatusUdid(status: IosSimulatorPanelStatus): string | null {
-  return status.phase === 'idle' ? null : (status.udid ?? null);
-}
-
-export function getIosSimulatorOperationId(status: IosSimulatorPanelStatus): string | null {
-  return status.phase === 'idle' ? null : (status.operationId ?? null);
-}
-
-/**
- * Where the viewer handshake is addressed. The frame keeps its own origin so
- * the handshake can name it exactly, which is only safe while that origin is
- * not the app's own: a same-origin viewer would reach into the product.
- */
-export function getIosSimulatorViewerOrigin(viewerUrl: string, appOrigin: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(viewerUrl);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-  if (url.origin === appOrigin) return null;
-  return url.origin;
-}
-
-/** Maps one `ios-simulator/control` answer onto what the panel shows. */
-export function toIosSimulatorPanelStatus(
-  response: IosSimulatorResponse,
-  { udid, appOrigin }: { udid?: string; appOrigin: string }
-): IosSimulatorPanelStatus {
-  const preview = response.preview;
-  if (!response.success) {
-    return {
-      phase: 'failed',
-      udid: preview?.udid ?? udid,
-      operationId: preview?.operationId,
-      error: { code: response.error ?? 'failed', message: response.message },
-    };
-  }
-  if (!preview) return { phase: 'idle' };
-  switch (preview.phase) {
-    case 'preparing':
-    case 'booting':
-    case 'connecting':
-      return {
-        phase: 'preparing',
-        udid: preview.udid,
-        operationId: preview.operationId,
-        stage: preview.phase,
-      };
-    case 'ready': {
-      const viewerOrigin = preview.viewerUrl
-        ? getIosSimulatorViewerOrigin(preview.viewerUrl, appOrigin)
-        : null;
-      if (!preview.viewerUrl || !viewerOrigin) {
-        return {
-          phase: 'failed',
-          udid: preview.udid,
-          operationId: preview.operationId,
-          error: { code: 'failed', message: 'The machine returned no usable viewer address.' },
-        };
-      }
-      return {
-        phase: 'ready',
-        udid: preview.udid,
-        operationId: preview.operationId,
-        viewerUrl: preview.viewerUrl,
-        viewerOrigin,
-        transport: preview.transport,
-      };
-    }
-    case 'closed':
-      return {
-        phase: 'closed',
-        udid: preview.udid,
-        operationId: preview.operationId,
-        transport: preview.transport,
-        message: preview.message,
-      };
-    case 'failed':
-      return {
-        phase: 'failed',
-        udid: preview.udid,
-        operationId: preview.operationId,
-        error: { code: 'failed', message: preview.message },
-      };
-    default:
-      // A phase a newer machine added: still on its way, so keep watching it
-      // under the same bounded poll.
-      return {
-        phase: 'preparing',
-        udid: preview.udid,
-        operationId: preview.operationId,
-        stage: 'preparing',
-      };
-  }
-}
-
-export type IosSimulatorDeviceAction =
-  /** This Session already previews (or is preparing) this device. */
-  | { kind: 'current' }
-  | { kind: 'preview' }
-  | { kind: 'start-and-preview' }
-  /** Another Session controls it; there is no takeover. */
-  | { kind: 'occupied' }
-  | { kind: 'unavailable'; reason?: string }
-  /** The device is mid-shutdown; it can be started once that settles. */
-  | { kind: 'settling' };
-
-export function getIosSimulatorDeviceAction(
-  device: IosSimulatorDeviceEntry,
-  status: IosSimulatorPanelStatus
-): IosSimulatorDeviceAction {
-  if (
-    getIosSimulatorStatusUdid(status) === device.udid &&
-    (status.phase === 'preparing' || status.phase === 'ready')
-  ) {
-    return { kind: 'current' };
-  }
-  if (!device.available) return { kind: 'unavailable', reason: device.unavailableReason };
-  if (device.occupancy === 'other-session') return { kind: 'occupied' };
-  if (device.state === 'shutting-down') return { kind: 'settling' };
-  if (device.state === 'booted' || device.state === 'booting') return { kind: 'preview' };
-  return { kind: 'start-and-preview' };
-}
-
-export function canStartIosSimulatorPreview(action: IosSimulatorDeviceAction): boolean {
-  return action.kind === 'preview' || action.kind === 'start-and-preview';
-}
-
-/**
- * Which device the panel shows. A choice made in this panel wins; otherwise
- * the Session's own preview — the device it controls — then the remembered
- * choice, then a device this Session already holds, then the first booted free
- * device, then the first free one.
- */
-export function resolveIosSimulatorSelection(
-  devices: readonly IosSimulatorDeviceEntry[],
-  {
-    chosenUdid = null,
-    preferredUdid = null,
-    status,
-  }: {
-    chosenUdid?: string | null;
-    preferredUdid?: string | null;
-    status: IosSimulatorPanelStatus;
-  }
-): string | null {
-  const known = new Set(devices.map((device) => device.udid));
-  if (chosenUdid && known.has(chosenUdid)) return chosenUdid;
-  const statusUdid = getIosSimulatorStatusUdid(status);
-  if (statusUdid && status.phase !== 'failed' && known.has(statusUdid)) return statusUdid;
-  if (preferredUdid && known.has(preferredUdid)) return preferredUdid;
-  const held = devices.find((device) => device.occupancy === 'this-session');
-  if (held) return held.udid;
-  const free = devices.filter((device) => device.available && device.occupancy === 'available');
-  return (free.find((device) => device.state === 'booted') ?? free[0])?.udid ?? null;
-}
-
-/**
- * Preparing is polled every second, and only so long: a start that never
- * becomes ready is reported rather than watched forever. A ready preview is not
- * polled at all — the viewer reports its own stream.
- */
-export const IOS_SIMULATOR_PREPARING_POLL_MS = 1_000;
-export const IOS_SIMULATOR_PREPARING_MAX_POLLS = 180;
-
-// Viewer handshake. The panel names the frame's exact origin; the frame answers
-// with its stream state for the same operation.
-
-export const IOS_SIMULATOR_VIEWER_INIT = 'lody:ios-simulator:init';
-export const IOS_SIMULATOR_VIEWER_STATE = 'lody:ios-simulator:state';
-export const IOS_SIMULATOR_VIEWER_VISIBILITY = 'lody:ios-simulator:visibility';
-
-const VIEWER_STATES: readonly IosSimulatorViewerState[] = [
-  'connecting',
-  'ready',
-  'disconnected',
-  'error',
-];
-
-/** The state a viewer message reports for `operationId`, or null for anything else. */
-export function parseIosSimulatorViewerState(
-  data: unknown,
-  operationId: string
-): IosSimulatorViewerState | null {
-  if (!data || typeof data !== 'object') return null;
-  const message = data as { type?: unknown; operationId?: unknown; state?: unknown };
-  if (message.type !== IOS_SIMULATOR_VIEWER_STATE || message.operationId !== operationId) {
-    return null;
-  }
-  return VIEWER_STATES.includes(message.state as IosSimulatorViewerState)
-    ? (message.state as IosSimulatorViewerState)
-    : null;
-}
-
-/** Called only after validating the viewer's source, origin, operation and state. */
-export function parseIosSimulatorViewerDiagnostics(
-  data: unknown
-): IosSimulatorViewerDiagnostics | null {
-  if (!data || typeof data !== 'object' || !('diagnostics' in data)) return null;
-  const d = data.diagnostics;
-  if (!d || typeof d !== 'object' || !('transport' in d) || !('codec' in d)) return null;
-  const transport = d.transport;
-  const codec = d.codec;
-  if (transport !== 'webrtc' && transport !== 'websocket' && transport !== 'connecting')
-    return null;
-  if (codec !== 'h264' && codec !== 'mjpeg') return null;
-  const reason = 'fallbackReason' in d ? d.fallbackReason : undefined;
-  const fallbackReason =
-    reason === 'unsupported' ||
-    reason === 'timeout' ||
-    reason === 'configuration' ||
-    reason === 'negotiation' ||
-    reason === 'connection'
-      ? reason
-      : undefined;
-  return { transport, codec, fallbackReason };
-}
-
-/** A default screen shape per family: the contract carries no screen size. */
-export function getIosSimulatorAspectRatio(family: IosSimulatorDeviceFamily | undefined): number {
-  switch (family) {
-    case 'ipad':
-      return 3 / 4;
-    case 'watch':
-      return 410 / 502;
-    case 'tv':
-    case 'vision':
-      return 16 / 9;
-    default:
-      return 9 / 19.5;
-  }
-}
-
-// Selected-device preference: local, per workspace + machine + Session. It is a
-// preference, not a cache, so a cache clear keeps it.
-
-const SELECTED_DEVICE_KEY = 'lody:iosSimulatorSelectedDevice';
-
-export type IosSimulatorPreferenceScope = {
-  accountId?: string;
-  workspaceId: string;
-  machineId: string;
-  sessionId: string;
-};
-
-export const getIosSimulatorSelectedDeviceStorageKey = (scope: IosSimulatorPreferenceScope) =>
-  `${SELECTED_DEVICE_KEY}:${scope.accountId ?? 'local'}:${scope.workspaceId}:${scope.machineId}:${scope.sessionId}`;
-
-export function readIosSimulatorSelectedDevice(
-  scope: IosSimulatorPreferenceScope | null
-): string | null {
-  if (!scope || typeof window === 'undefined') return null;
-  try {
-    const value = window.localStorage.getItem(getIosSimulatorSelectedDeviceStorageKey(scope));
-    return value && value.length <= 128 ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-export function writeIosSimulatorSelectedDevice(
-  scope: IosSimulatorPreferenceScope | null,
-  udid: string
-): void {
-  if (!scope || typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(getIosSimulatorSelectedDeviceStorageKey(scope), udid);
-  } catch {
-    // Storage full or disabled: the choice simply is not remembered.
-  }
-}
-
-// Diagnostics. Copied text may be pasted anywhere, so it never carries a URL
-// (the viewer address holds a capability and a remote tunnel is private), a
-// long opaque token, a device UDID, or a home-directory user name.
-
-const URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
-const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const SECRET_ASSIGNMENT_PATTERN =
-  /\b(token|secret|key|password|auth|authorization|proof|nonce|signature)(\s*[=:]\s*)[^\s,;&]+/gi;
-const OPAQUE_TOKEN_PATTERN = /\b[A-Za-z0-9_-]{32,}\b/g;
-const HOME_PATTERN = /(\/(?:Users|home)\/)[^/\s]+/g;
-
-export function redactIosSimulatorText(text: string): string {
-  return text
-    .replace(URL_PATTERN, '<url>')
-    .replace(SECRET_ASSIGNMENT_PATTERN, '$1$2<redacted>')
-    .replace(UUID_PATTERN, '<id>')
-    .replace(OPAQUE_TOKEN_PATTERN, '<redacted>')
-    .replace(HOME_PATTERN, '$1<user>');
-}
-
-export type IosSimulatorDiagnosticsInput = {
-  now: Date;
-  machine: { os?: string | null; cliVersion?: string | null; online: string; local: boolean };
-  availability: IosSimulatorPanelAvailability;
-  status: IosSimulatorPanelStatus;
-  viewerState: IosSimulatorViewerState | null;
-  viewerDiagnostics?: IosSimulatorViewerDiagnostics | null;
-  client?: { online: boolean; visible: boolean; webRtc: boolean; webCodecs: boolean };
-  device?: IosSimulatorDeviceEntry | null;
-  runtime?: IosSimulatorRuntimeEntry | null;
-  catalog: { phase: string; deviceCount?: number; errorCode?: string; errorMessage?: string };
-};
-
-export function buildIosSimulatorDiagnostics(input: IosSimulatorDiagnosticsInput): string {
-  const { status, device, runtime } = input;
-  const lines = [
-    'Lody iOS Simulator diagnostics',
-    `time: ${input.now.toISOString()}`,
-    `machine: os=${input.machine.os ?? 'unknown'} cli=${input.machine.cliVersion ?? 'unknown'} presence=${input.machine.online} local=${input.machine.local}`,
-    `protocol: ${input.availability}`,
-    `catalog: ${input.catalog.phase}${input.catalog.deviceCount == null ? '' : ` devices=${input.catalog.deviceCount}`}${input.catalog.errorCode ? ` error=${input.catalog.errorCode}` : ''}`,
-  ];
-  if (input.client)
-    lines.push(
-      `client: online=${input.client.online} visible=${input.client.visible} webrtc=${input.client.webRtc} webcodecs=${input.client.webCodecs}`
-    );
-  if (input.viewerDiagnostics) {
-    const d = input.viewerDiagnostics;
-    lines.push(
-      `connection: ${d.transport} codec=${d.codec} fallback=${d.fallbackReason ?? 'none'}`
-    );
-  } else lines.push('connection: unknown');
-  if (input.catalog.errorMessage) lines.push(`catalog-error: ${input.catalog.errorMessage}`);
-  if (device) {
-    lines.push(
-      `device: ${device.name} family=${device.family} state=${device.state} available=${device.available} occupancy=${device.occupancy}`
-    );
-    if (device.unavailableReason) lines.push(`device-unavailable: ${device.unavailableReason}`);
-  }
-  if (runtime) lines.push(`runtime: ${runtime.name}`);
-  switch (status.phase) {
-    case 'idle':
-      lines.push('preview: idle');
-      break;
-    case 'preparing':
-      lines.push(`preview: preparing stage=${status.stage}`);
-      break;
-    case 'ready':
-      // The viewer URL is deliberately absent, not redacted: it is a capability.
-      lines.push(
-        `preview: ready transport=${status.transport} viewer=${input.viewerState ?? 'unbound'}`
-      );
-      break;
-    case 'closed':
-      lines.push(`preview: closed transport=${status.transport}`);
-      if (status.message) lines.push(`preview-message: ${status.message}`);
-      break;
-    case 'failed':
-      lines.push(`preview: failed code=${status.error.code}`);
-      if (status.error.message) lines.push(`preview-error: ${status.error.message}`);
-      break;
-  }
-  return redactIosSimulatorText(lines.join('\n'));
-}
-
-/** Compatibility presentation shape only; Android lifecycle RPC always uses `id`. */
-export function androidEmulatorResponseForPanel(
-  result: AndroidEmulatorResponse
-): IosSimulatorResponse {
+export function getIosSimulatorControlAvailability(
+  device: { family: SimFamily; deviceType?: string; name?: string } | null | undefined,
+  keyboardToggle = false
+): Record<SimControlId, boolean> {
+  const f = device?.family ?? 'iphone';
+  const h = f === 'iphone' || f === 'ipad';
   return {
-    ...result,
-    type: 'ios-simulator/control_response',
-    devices: result.devices?.map(({ id, ...device }) => ({ ...device, udid: id })),
-    preview: result.preview && (({ id, ...preview }) => ({ ...preview, udid: id }))(result.preview),
+    back: false,
+    home: f !== 'vision',
+    'app-switcher': h,
+    lock: h || f === 'watch',
+    'rotate-left': h,
+    'rotate-right': h,
+    'software-keyboard': h && keyboardToggle,
+    shake: h,
+    'volume-up': h,
+    'volume-down': h,
+    action: hasActionButton(f, device?.deviceType ?? '', device?.name ?? ''),
+    text: true,
+    appearance: true,
+    'open-url': true,
   };
+}
+
+export function getIosSimulatorExteriorGeometry({ width: w, height: h, screen: s }: shared.IosSimulatorExterior, turns: SimTurns) {
+  const inset = [s.y, w - s.x - s.width, h - s.y - s.height, s.x];
+  const r = (i: number) => inset[(i - turns + 4) % 4] ?? 0;
+  return { width: turns % 2 ? h : w, height: turns % 2 ? w : h, screen: { top: r(0), right: r(1), bottom: r(2), left: r(3) }, portrait: { width: w, height: h } };
+}
+
+export const validateIosSimulatorText = (t: string) => (!t.length ? 'empty' : t.length > IOS_SIMULATOR_TEXT_MAX_LENGTH ? 'too-long' : null);
+
+export function validateIosSimulatorUrl(input: string) {
+  const url = input.trim();
+  if (!url) return 'empty';
+  if (url.length > IOS_SIMULATOR_URL_MAX_LENGTH) return 'too-long';
+  if (/[\x00-\x20\x7f]/.test(url)) return 'invalid';
+  try {
+    const { protocol } = new URL(url);
+    return !/^[a-z][a-z0-9+.-]*:$/i.test(protocol) ? 'invalid' : /^(javascript|data|file|vbscript|blob|about):$/i.test(protocol) ? 'scheme' : null;
+  } catch {
+    return 'invalid';
+  }
+}
+
+const pad = (n: number) => String(n).padStart(2, '0');
+export const getIosSimulatorScreenshotFileName = (name: string, at: Date) =>
+  `${name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Simulator'} ${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}.${pad(at.getMinutes())}.${pad(at.getSeconds())}.png`;
+
+export function parseIosSimulatorCaptureResult(data: unknown, opId: string, reqId: string) {
+  const m = matchViewerMessage(data, 'capture-result', opId, reqId);
+  if (!m) return null;
+  if (m.error !== undefined) return { ok: false as const, error: (m.error === 'unavailable' || m.error === 'too-large' ? m.error : 'failed') as 'unavailable' | 'failed' | 'too-large' | 'timeout' };
+  if (m.mimeType !== 'image/png' || !(m.data instanceof ArrayBuffer)) return { ok: false as const, error: 'failed' as const };
+  if (m.data.byteLength > IOS_SIMULATOR_CAPTURE_MAX_BYTES) return { ok: false as const, error: 'too-large' as const };
+  const head = m.data.byteLength >= 8 ? new Uint8Array(m.data, 0, 8) : null;
+  return head && PNG_SIG.every((b, i) => head[i] === b) ? { ok: true as const, bytes: m.data } : { ok: false as const, error: 'failed' as const };
+}
+
+export function parseIosSimulatorControlResult(data: unknown, opId: string, reqId: string) {
+  const m = matchViewerMessage(data, 'control-result', opId, reqId);
+  if (!m) return null;
+  const err = typeof m.error === 'string' && /^(unavailable|unsupported|busy)$/.test(m.error) ? m.error : 'failed';
+  return m.success === true ? { success: true as const } : { success: false as const, error: err as 'unavailable' | 'unsupported' | 'failed' | 'busy' | 'timeout' };
 }

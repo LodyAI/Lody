@@ -57,6 +57,13 @@ export const BUILTIN_PATH_LAUNCHERS: readonly BuiltinPathLauncher[] = [
   { kind: 'builtin', id: 'zed', label: 'Zed', requiresElectron: true },
   { kind: 'builtin', id: 'sublime', label: 'Sublime Text', requiresElectron: true },
   { kind: 'builtin', id: 'warp', label: 'Warp', requiresElectron: true },
+  {
+    kind: 'builtin',
+    id: 'ghostty',
+    label: 'Ghostty',
+    platforms: ['darwin', 'linux'],
+    requiresElectron: true,
+  },
   { kind: 'builtin', id: 'delta', label: 'Delta', requiresElectron: true },
   {
     kind: 'builtin',
@@ -192,6 +199,86 @@ export function buildPathLauncherProbes(
     });
   }
   return checks;
+}
+
+const PATH_LAUNCHER_PROBE_CACHE_TTL_MS = 60_000;
+const EMPTY_LAUNCHER_IDS = new Set<string>();
+
+type CachedPathLauncherProbe = {
+  readonly availableIds: ReadonlySet<string>;
+  readonly expiresAt: number;
+};
+
+const pathLauncherProbeCache = new Map<string, CachedPathLauncherProbe>();
+const pathLauncherProbeInFlight = new Map<string, Promise<ReadonlySet<string>>>();
+
+function pathRootKind(targetPath: string): string {
+  if (targetPath.startsWith('/')) return 'posix-abs';
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(targetPath)) return 'win-abs';
+  return `other:${targetPath}`;
+}
+
+function pathLauncherProbeCacheKey(launchers: readonly PathLauncherRequest[]): string {
+  return launchers
+    .map((item) => `${item.launcherId}:${item.targetKind}:${pathRootKind(item.targetPath)}`)
+    .join('\0');
+}
+
+/**
+ * Synchronously peeks recently probed IDE/launcher availability so mounted
+ * session surfaces avoid duplicate IPCs and post-mount state churn on switch.
+ */
+export function peekAvailablePathLaunchers(
+  launchers: readonly PathLauncherRequest[]
+): ReadonlySet<string> | undefined {
+  if (launchers.length === 0) return EMPTY_LAUNCHER_IDS;
+  const cached = pathLauncherProbeCache.get(pathLauncherProbeCacheKey(launchers));
+  if (!cached || cached.expiresAt <= Date.now()) return undefined;
+  return cached.availableIds;
+}
+
+/**
+ * Deduplicates and briefly caches `probePathLaunchers` IPC responses across
+ * concurrent session surfaces. Failures are never cached.
+ */
+export async function probePathLaunchersCached(
+  probe: (payload: {
+    launchers: PathLauncherRequest[];
+  }) => Promise<{ availableIds: readonly string[] }>,
+  launchers: PathLauncherRequest[]
+): Promise<ReadonlySet<string>> {
+  if (launchers.length === 0) return EMPTY_LAUNCHER_IDS;
+  const key = pathLauncherProbeCacheKey(launchers);
+  const now = Date.now();
+  const cached = pathLauncherProbeCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.availableIds;
+  }
+  const existing = pathLauncherProbeInFlight.get(key);
+  if (existing) {
+    return await existing;
+  }
+  const request = probe({ launchers })
+    .then((result) => {
+      const availableIds: ReadonlySet<string> = new Set(result.availableIds);
+      pathLauncherProbeCache.set(key, {
+        availableIds,
+        expiresAt: Date.now() + PATH_LAUNCHER_PROBE_CACHE_TTL_MS,
+      });
+      while (pathLauncherProbeCache.size > 32) {
+        const oldest = pathLauncherProbeCache.keys().next().value;
+        if (oldest === undefined) break;
+        pathLauncherProbeCache.delete(oldest);
+      }
+      return availableIds;
+    })
+    .finally(() => {
+      if (pathLauncherProbeInFlight.get(key) === request) {
+        pathLauncherProbeInFlight.delete(key);
+      }
+    });
+  pathLauncherProbeInFlight.set(key, request);
+  return await request;
 }
 
 /** Custom commands become main-owned only after native approval. */

@@ -22,7 +22,7 @@ export class TurnLifecyclePage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: /^(Agents|Agent)$/u }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', { name: /^(Add provider|添加 Provider)$/u });
     await expect(addProvider.first()).toBeEnabled({ timeout: 60_000 });
     await addProvider.first().click();
@@ -217,6 +217,9 @@ export class TurnLifecyclePage {
 
   private async expectTurnSettled(): Promise<void> {
     await expect(this.page.getByRole('button', { name: /^(Stop|停止)$/u })).toBeHidden({
+      timeout: 60_000,
+    });
+    await expect(this.page.getByText(/^(Finalizing|收尾中)(?:…|\.{3})$/u)).toBeHidden({
       timeout: 60_000,
     });
     await this.expectComposerReady();
