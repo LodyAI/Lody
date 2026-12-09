@@ -67,7 +67,20 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 0.75rem;
+  gap: 0.9rem;
+}
+
+.home-head--center {
+  align-items: center;
+  text-align: center;
+}
+
+.home-head--center .home-h2 {
+  max-width: 24ch;
+}
+
+.home-head--center .home-body {
+  max-width: 40rem;
 }
 
 .home-h2 {
@@ -433,7 +446,7 @@
 
 .home-stage {
   position: relative;
-  padding: clamp(1rem, 3vh, 2rem) 0 clamp(5.25rem, 11vh, 8.25rem);
+  padding: clamp(1rem, 3vh, 2rem) 0 clamp(6.75rem, 15vh, 10.5rem);
 }
 
 .home-stage__bar {
@@ -522,19 +535,14 @@ html:not(.dark) .home-stage__shot--dark {
 
 .home-section {
   position: relative;
-  padding: 0 0 clamp(5.25rem, 11vh, 8.25rem);
-}
-
-.home-section > .home-shell {
-  padding-top: clamp(4.25rem, 9vh, 6.5rem);
-  border-top: 1px solid hsl(var(--landing-border));
+  padding: clamp(6.75rem, 16vh, 10.75rem) 0;
 }
 
 .home-split {
   display: grid;
   grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
   align-items: center;
-  gap: clamp(2.5rem, 5.5vw, 5rem);
+  gap: clamp(2.5rem, 5vw, 3.5rem) clamp(3.25rem, 6.8vw, 6.25rem);
 }
 
 .home-split--reverse > :last-child {
@@ -548,6 +556,20 @@ html:not(.dark) .home-stage__shot--dark {
 
   .home-split--reverse > :last-child {
     order: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .home-stage {
+    padding-bottom: 4.25rem;
+  }
+
+  .home-section {
+    padding: 4.5rem 0;
+  }
+
+  .home-cta {
+    padding: 5rem 0 5.5rem;
   }
 }
 
@@ -665,8 +687,8 @@ html.dark .home-showcase-surface {
 .home-list {
   display: flex;
   flex-direction: column;
-  gap: 0;
-  margin: 2rem 0 0;
+  gap: 1.45rem;
+  margin: 2.35rem 0 0;
   padding: 0;
   list-style: none;
 }
@@ -674,9 +696,8 @@ html.dark .home-showcase-surface {
 .home-list__item {
   display: flex;
   flex-direction: column;
-  gap: 0.22rem;
-  padding: 1rem 0;
-  border-top: 1px solid hsl(var(--landing-border));
+  gap: 0.3rem;
+  padding: 0;
 }
 
 .home-list__title {
@@ -843,7 +864,8 @@ html.dark .home-showcase-surface {
 /* ---- Native iOS & Android QR Dock & Real-Device Showcase --------------------- */
 
 .home-mobile .home-list {
-  margin-top: 1.55rem;
+  gap: 1.25rem;
+  margin-top: 1.85rem;
 }
 
 .home-mobile__qr {
@@ -1694,25 +1716,33 @@ html:not(.dark) .home-mobile__shot--dark {
   }
 }
 
-/* ---- Local-First CRDT Sync Constellation -------------------------------------- */
+/* ---- Local-First Sync Constellation (Centered Showcase Stage) ----------------- */
 
-.home-sync__split {
-  grid-template-columns: minmax(0, 0.84fr) minmax(0, 1.16fr);
-}
-
-.home-sync__copy {
+.home-sync__layout {
   display: flex;
   flex-direction: column;
+  align-items: center;
+  gap: clamp(2.5rem, 5vh, 3.5rem);
+}
+
+.home-sync__head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
 }
 
 .home-sync__panel {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  max-width: 54rem;
 }
 
 .home-sync__stage {
   position: relative;
-  padding: 0.45rem 0.6rem 0.25rem;
+  padding: clamp(0.65rem, 1.8vw, 1.25rem) clamp(0.85rem, 2.4vw, 1.75rem)
+    clamp(0.45rem, 1.2vw, 0.85rem);
   background:
     radial-gradient(circle at 50% 49%, hsl(var(--landing-surface-2) / 0.9), transparent 68%),
     hsl(var(--landing-surface-1));
@@ -2064,9 +2094,45 @@ html:not(.dark) .home-mobile__shot--dark {
   user-select: none;
 }
 
-@media (max-width: 920px) {
-  .home-sync__split {
+.home-sync__pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.5rem clamp(1.75rem, 3.5vw, 2.75rem);
+  width: 100%;
+  max-width: 54rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.home-sync__pillar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.home-sync__pillar-title {
+  margin: 0;
+  color: hsl(var(--landing-ink));
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: -0.014em;
+  line-height: 1.4;
+}
+
+.home-sync__pillar-body {
+  margin: 0;
+  color: hsl(var(--landing-ink-muted));
+  font-size: 0.885rem;
+  line-height: 1.62;
+  text-wrap: pretty;
+}
+
+@media (max-width: 760px) {
+  .home-sync__pillars {
     grid-template-columns: minmax(0, 1fr);
+    gap: 1.35rem;
   }
 }
 
@@ -3808,21 +3874,24 @@ html.dark .roles-chat__picker {
 /* ---- Human Team Collaboration Interactive Panel & Tiers ----------------------- */
 
 .home-tiers {
-  margin: 2rem 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin: 2.25rem 0 0;
   padding: 0;
   list-style: none;
 }
 
 .home-tiers__row {
-  border-top: 1px solid hsl(var(--landing-border));
+  margin: 0;
 }
 
 .home-tiers__btn {
   appearance: none;
   display: block;
   width: 100%;
-  padding: 1rem 0.65rem 1rem 0.75rem;
-  margin-inline: -0.75rem;
+  padding: 0.9rem 0.85rem 0.9rem 0.9rem;
+  margin-inline: -0.9rem;
   border: 0;
   border-left: 2px solid transparent;
   border-radius: 0 10px 10px 0;
@@ -4755,7 +4824,7 @@ html.dark .roles-chat__picker {
 }
 
 .home-subs__wall {
-  margin-top: clamp(2.5rem, 5.5vh, 3.5rem);
+  margin-top: clamp(3.25rem, 7vh, 4.75rem);
 }
 
 .home-subs__wall-head {
@@ -5008,7 +5077,7 @@ html.dark .roles-chat__picker {
 
 .home-cta {
   position: relative;
-  padding: clamp(5rem, 11vh, 8rem) 0 clamp(5rem, 11vh, 8rem);
+  padding: clamp(7rem, 16vh, 11rem) 0 clamp(7.5rem, 17vh, 11.5rem);
   overflow: hidden;
 }
 

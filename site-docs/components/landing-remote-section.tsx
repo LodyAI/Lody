@@ -495,23 +495,16 @@ export function LandingRemoteSection({ copy }: { copy: RemoteSectionCopy }) {
   return (
     <section className="home-section home-remote home-cli" aria-labelledby="home-remote-title">
       <div className="home-shell">
-        <div className="home-split home-sync__split">
-          <div className="home-sync__copy">
+        <div className="home-sync__layout">
+          <div className="home-sync__head">
             <LandingSectionHead
+              align="center"
               eyebrow={copy.eyebrow}
               title={copy.title}
               titleId="home-remote-title"
               body={copy.body}
               docsLink={copy.docsLink}
             />
-            <ul className="home-list">
-              {copy.pillars.map((pillar) => (
-                <li className="home-list__item" key={pillar.title}>
-                  <span className="home-list__title">{pillar.title}</span>
-                  <span className="home-list__body">{pillar.body}</span>
-                </li>
-              ))}
-            </ul>
           </div>
 
           <figure className="home-panel home-sync__panel" data-glow="" data-inview="">
@@ -549,6 +542,15 @@ export function LandingRemoteSection({ copy }: { copy: RemoteSectionCopy }) {
               </code>
             </div>
           </figure>
+
+          <ul className="home-sync__pillars">
+            {copy.pillars.map((pillar) => (
+              <li className="home-sync__pillar" key={pillar.title}>
+                <h3 className="home-sync__pillar-title">{pillar.title}</h3>
+                <p className="home-sync__pillar-body">{pillar.body}</p>
+              </li>
+            ))}
+          </ul>
         </div>
       </div>
     </section>

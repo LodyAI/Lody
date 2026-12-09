@@ -8,6 +8,7 @@ export function LandingSectionHead({
   titleId,
   body,
   docsLink,
+  align = 'left',
   children,
 }: {
   index?: string;
@@ -16,10 +17,11 @@ export function LandingSectionHead({
   titleId: string;
   body: string;
   docsLink?: { href: string; label: string };
+  align?: 'left' | 'center';
   children?: ReactNode;
 }) {
   return (
-    <header className="home-head">
+    <header className={align === 'center' ? 'home-head home-head--center' : 'home-head'}>
       {eyebrow ? <p className="home-label">{eyebrow}</p> : null}
       <h2 className="home-h2" id={titleId}>
         {title}
