@@ -4,6 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import {
+  hasManagedAccountProfile,
   machineSupportsProviderSetupProtocol,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
@@ -190,7 +191,8 @@ export function ProviderSetupRow({
           }
           return t(
             'settings.agent.setup.runtimeUnavailable',
-            'This runtime is not available on the target machine.'
+            'This runtime is not available on the target machine{{name}}. Retrying alone will not help until that machine is fixed.',
+            { name: machine?.name ? ` (${machine.name})` : '' }
           );
         }
         if (setup.failureCode === 'runtime-install-failed') {
@@ -201,7 +203,7 @@ export function ProviderSetupRow({
         }
         return t(
           'settings.agent.setup.verificationFailed',
-          'Provider verification failed. Try again.'
+          "Provider verification failed: the agent didn't start, timed out, or returned no models on the target machine. Check that machine, then try again."
         );
       default:
         return status satisfies never;
@@ -383,6 +385,7 @@ export function ProviderSetupRow({
         {showAuthentication && setup.status === 'awaiting-auth' ? (
           <AcpAuthenticationPanel
             codexAuthMode={config.codexAuth?.mode}
+            disableAutoOpenBrowser={hasManagedAccountProfile(config)}
             machineId={setup.machineId}
             configId={config.id}
             cliType={config.cliType}
@@ -431,7 +434,7 @@ function InstallCommandCopyButton({ command }: { command: string }) {
   );
 }
 
-function formatRuntimeProgress(
+export function formatRuntimeProgress(
   t: ReturnType<typeof useTranslation>['t'],
   progress: MachineAcpBinaryProgressMessage
 ): string {

@@ -372,7 +372,6 @@ export const parts = stylex.create({
   popTwo: { display: 'grid', minWidth: 0, flex: 1 },
   popTwoName: { fontWeight: 520, color: hx.ink },
   popTwoMeta: { fontSize: '11.5px', color: hx.muted },
-  popMeta: { marginInlineStart: 'auto', fontSize: '11.5px', color: hx.faint },
   popCheck: { width: '14px', flexShrink: 0, color: hx.ink },
   popPlus: {
     width: '28px',
@@ -382,7 +381,6 @@ export const parts = stylex.create({
     color: hx.muted,
   },
   popSep: { height: '1px', marginBlock: '5px', marginInline: '-5px', backgroundColor: hx.lineSoft },
-  popGrow: { flex: 1, minWidth: 0 },
 
   /** The one layer a group measures and moves: a tab's tint, a control's thumb,
    *  a card's ring. It belongs to the container, so it never inherits an item's
@@ -446,8 +444,6 @@ export const parts = stylex.create({
     ':hover': { color: hx.ink, textDecorationColor: 'currentColor' },
   },
   linkDanger: { ':hover': { color: hx.err } },
-
-  copyIcon: { display: 'grid', placeItems: 'center' },
 
   /** A field's shell, where the control is not a design-system input. */
   input: {

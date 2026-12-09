@@ -64,12 +64,13 @@ export function normalizeCodexEndpoint(value: string): string {
   return endpoint.toString().replace(/\/+$/, '');
 }
 
-const PROTECTED_ENV = new Set([
+const COMMON_PROTECTED_ENV_LIST = [
   'HOME',
   'USERPROFILE',
   'APPDATA',
   'LOCALAPPDATA',
   'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
   'DBUS_SESSION_BUS_ADDRESS',
   'HTTP_PROXY',
   'HTTPS_PROXY',
@@ -79,11 +80,17 @@ const PROTECTED_ENV = new Set([
   'SSL_CERT_DIR',
   'NODE_EXTRA_CA_CERTS',
   'NODE_TLS_REJECT_UNAUTHORIZED',
-  'MODEL_PROVIDER',
-  'DEFAULT_AUTH_REQUEST',
   'NODE_OPTIONS',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
+] as const;
+
+export const COMMON_PROTECTED_ENV: ReadonlySet<string> = new Set(COMMON_PROTECTED_ENV_LIST);
+
+const CODEX_SPECIFIC_PROTECTED_ENV = new Set([
+  ...COMMON_PROTECTED_ENV_LIST,
+  'MODEL_PROVIDER',
+  'DEFAULT_AUTH_REQUEST',
   'CODEX_HOME',
   'CODEX_PATH',
   'CODEX_CONFIG',
@@ -98,11 +105,27 @@ const PROTECTED_ENV = new Set([
   'LODY_CODEX_API_KEY',
 ]);
 
+export function hasDisallowedRuntimeOverride(runtimeOverrides: unknown): boolean {
+  if (!runtimeOverrides || typeof runtimeOverrides !== 'object') {
+    return Boolean(runtimeOverrides);
+  }
+  return Object.values(runtimeOverrides).some((value) => value !== undefined);
+}
+
+export function isCodexProtectedEnv(key: string): boolean {
+  return (
+    CODEX_SPECIFIC_PROTECTED_ENV.has(key.toUpperCase()) ||
+    /^(CODEX_|OPENAI_|LODY_CODEX_|DYLD_)/i.test(key)
+  );
+}
+
 export function assertManagedCodexProfileConfig(config: {
   cliType: string;
   agentType: string;
   codexAuth?: CodexAuthProfile;
   customAcp?: unknown;
+  magpieGatewayUrl?: string;
+  brandId?: string;
   runtimeOverrides?: unknown;
   env?: Record<string, string | undefined>;
 }): void {
@@ -112,16 +135,13 @@ export function assertManagedCodexProfileConfig(config: {
     config.cliType !== 'builtin' ||
     config.agentType !== 'codex' ||
     config.customAcp ||
-    config.runtimeOverrides
+    config.magpieGatewayUrl ||
+    config.brandId ||
+    hasDisallowedRuntimeOverride(config.runtimeOverrides)
   ) {
     throw new Error('Codex account profiles require the managed Codex runtime');
   }
-  if (
-    Object.keys(config.env ?? {}).some(
-      (key) =>
-        PROTECTED_ENV.has(key.toUpperCase()) || /^(CODEX_|OPENAI_|LODY_CODEX_|DYLD_)/i.test(key)
-    )
-  ) {
+  if (Object.keys(config.env ?? {}).some((key) => isCodexProtectedEnv(key))) {
     throw new Error('Additional environment variables cannot override a Codex account connection');
   }
 }

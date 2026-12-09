@@ -7,6 +7,7 @@ import {
 } from '@lody/shared/electron-ipc'
 import { parseBrowserAddress } from '@lody/shared/browser-url'
 import { formatUnknownError } from '../utils'
+import { windowShortcuts, type DockedFocusLease } from '../window-shortcuts'
 import { isNavigationAbortError, mergePublicBrowserState } from './public-browser-state'
 import { observePublicBrowserInteraction } from './public-browser-interaction'
 
@@ -17,6 +18,7 @@ type PublicBrowserRecord = {
   hostWindow: BrowserWindow
   state: ElectronPublicBrowserState
   visible: boolean
+  focusLease: DockedFocusLease | null
   trackInteraction: boolean
   lastUsedAt: number
   navigationSequence: number
@@ -156,6 +158,7 @@ export class PublicBrowserService {
           canGoForward: false
         },
         visible: true,
+        focusLease: null,
         trackInteraction: false,
         lastUsedAt: performance.now(),
         navigationSequence: 0
@@ -285,6 +288,7 @@ export class PublicBrowserService {
     if (!record) return { ok: false, error: 'Public browser surface has not been created.' }
     record.view.setVisible(visible)
     record.visible = visible
+    if (!visible) this.clearRecordFocus(record)
     if (trackInteraction !== undefined) record.trackInteraction = trackInteraction
     record.lastUsedAt = performance.now()
     return { ok: true, state: record.state }
@@ -329,21 +333,73 @@ export class PublicBrowserService {
 
   private configureWebContents(record: PublicBrowserRecord): void {
     const contents = record.view.webContents
-    const stopObserving = observePublicBrowserInteraction(contents, (source) => {
+    let escapeConsumedInput: Electron.Input | null = null
+    contents.on('before-input-event', (event, input) => {
+      if (!record.visible || record.hostWindow.isDestroyed()) return
+      if (windowShortcuts.tryExitDockedFocusOnInput(record.hostWindow, input)) {
+        escapeConsumedInput = input
+        event.preventDefault()
+        this.clearRecordFocus(record)
+        if (!record.hostWindow.webContents.isDestroyed()) {
+          record.hostWindow.webContents.focus()
+        }
+      }
+    })
+    const stopObserving = observePublicBrowserInteraction(
+      contents,
+      (source) => {
+        if (
+          !record.trackInteraction ||
+          !record.visible ||
+          record.ownerWindow.isDestroyed() ||
+          record.hostWindow.isDestroyed() ||
+          !record.hostWindow.isFocused()
+        )
+          return
+        record.ownerWindow.webContents.send(IPC_PUSH_CHANNELS.publicBrowserInteraction, {
+          browserId: record.browserId,
+          source
+        })
+      },
+      {
+        shouldIgnoreKeyDown: (input) => {
+          if (escapeConsumedInput === input) {
+            escapeConsumedInput = null
+            return true
+          }
+          return false
+        }
+      }
+    )
+    contents.once('destroyed', () => {
+      stopObserving()
+      this.clearRecordFocus(record)
+    })
+    contents.on('focus', () => {
       if (
-        !record.trackInteraction ||
         !record.visible ||
         record.ownerWindow.isDestroyed() ||
         record.hostWindow.isDestroyed() ||
-        !record.hostWindow.isFocused()
-      )
+        record.focusLease
+      ) {
         return
-      record.ownerWindow.webContents.send(IPC_PUSH_CHANNELS.publicBrowserInteraction, {
-        browserId: record.browserId,
-        source
-      })
+      }
+      const lease = windowShortcuts.acquirePublicBrowserFocus(
+        record.hostWindow,
+        record.browserId,
+        () => {
+          if (record.focusLease !== lease) return
+          record.focusLease = null
+          this.sendFocusState(record, false)
+        }
+      )
+      if (!lease) return
+      record.focusLease = lease
+      this.sendFocusState(record, true)
     })
-    contents.once('destroyed', stopObserving)
+    contents.on('blur', () => {
+      this.clearRecordFocus(record)
+    })
     contents.setWindowOpenHandler((details) => {
       void this.navigate(record.ownerWindow, record.browserId, details.url)
       return { action: 'deny' }
@@ -400,6 +456,23 @@ export class PublicBrowserService {
     })
   }
 
+  private sendFocusState(record: PublicBrowserRecord, focused: boolean): void {
+    if (!record.ownerWindow.isDestroyed() && !record.ownerWindow.webContents.isDestroyed()) {
+      record.ownerWindow.webContents.send(IPC_PUSH_CHANNELS.publicBrowserFocus, {
+        browserId: record.browserId,
+        focused
+      })
+    }
+  }
+
+  private clearRecordFocus(record: PublicBrowserRecord): void {
+    const lease = record.focusLease
+    if (!lease) return
+    record.focusLease = null
+    lease.release()
+    this.sendFocusState(record, false)
+  }
+
   private publish(
     record: PublicBrowserRecord,
     patch: Partial<ElectronPublicBrowserState> = {}
@@ -430,6 +503,7 @@ export class PublicBrowserService {
     if (nextHost.isDestroyed() || record.view.webContents.isDestroyed()) {
       throw new Error('The target Electron window is not available.')
     }
+    this.clearRecordFocus(record)
     this.detachView(record.hostWindow, record.view)
     nextHost.contentView.addChildView(record.view)
     record.hostWindow = nextHost
@@ -456,6 +530,7 @@ export class PublicBrowserService {
         continue
       }
       try {
+        this.clearRecordFocus(record)
         record.view.setVisible(false)
         record.visible = false
         this.detachView(closingHost, record.view)
@@ -477,6 +552,7 @@ export class PublicBrowserService {
   }
 
   private disposeRecord(record: PublicBrowserRecord): void {
+    this.clearRecordFocus(record)
     record.navigationSequence += 1
     this.allRecords.delete(record)
     const ownerRecords = this.recordsByOwner.get(record.ownerWindow)

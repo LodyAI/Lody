@@ -72,11 +72,14 @@ and what can wait or has settled.
   - **Snooze / Later** submenu with quick presets (In 1 hour, In 3 hours,
     Tomorrow morning 9:00, Next week Monday 9:00, Custom date/time) and
     **Move to Focus** when already snoozed.
-  - **Settle** when in Focus or Later, or **Move to Focus** when in Settled.
-- On desktop, Focus and Later rows reveal a one-click **Settle** action on
-  hover in the slot other organize modes give to Archive; Settled rows keep
-  Archive there. A Later row's wake-up countdown parks at the row's right
-  edge in neutral ink.
+  - **Settle** when in Focus, Later, or a custom pin section, or **Move to Focus**
+    when in Settled.
+- On desktop, Focus, Later, and pinned rows in custom pin sections reveal a
+  one-click **Settle** action on hover in the slot other organize modes give to
+  Archive; Settled rows and the default **Pinned** section keep Archive there.
+  Settling a pinned conversation unpins it (clearing `pinSectionId` while
+  retaining `orderKey`) and moves it into **Settled**. A Later row's wake-up
+  countdown parks at the row's right edge in neutral ink.
 - Snoozing, settling, or moving a conversation back to Focus when it has
   active opened sub-conversations first asks whether they should follow —
   apply to this conversation only, or to the whole opened-session tree.
@@ -192,9 +195,10 @@ Implementation:
   shared runtime and lists in the `apps/mobile/ios` and `apps/mobile/android`
   submodules.
 
-Executed validation: the golden vectors (13 layout and 38 command cases) in
-`packages/shared/tests/status-view.test.ts`, against the desktop and phone adapters
-in `packages/components` and in the iOS and Android runtime tests; the Storybook
+Executed validation: the golden vectors (13 layout and 39 command cases) in
+`packages/shared/tests/status-view.test.ts` and against the desktop and phone
+adapters in `packages/components` (the earlier 38 command cases also ran in the
+pinned iOS and Android runtime tests); the Storybook
 end-to-end suite `packages/components/tests/e2e/sidebar-status-focus-drop.spec.ts`
 (5 cases); the phone WebView in Storybook on the iOS Simulator and the Android
 emulator, and with real touch input in Chromium; the native lists with the offline

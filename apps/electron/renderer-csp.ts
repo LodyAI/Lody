@@ -16,6 +16,7 @@ const REMOTE_AVATAR_SOURCES = [
   'https://cdn.discordapp.com',
   'https://secure.gravatar.com'
 ] as const
+const QUICK_TUNNEL_ORIGINS = ['https://*.trycloudflare.com'] as const
 const CSP_META_PATTERN = /<meta\b(?=[^>]*\bhttp-equiv="Content-Security-Policy")[^>]*>/i
 const CSP_CONTENT_PATTERN = /\bcontent="([^"]*)"/i
 
@@ -150,6 +151,7 @@ export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironm
     ...HOSTED_LORO_STREAMS_CONNECT_SOURCES,
     ...GITHUB_API_CONNECT_SOURCES,
     ...REMOTE_AVATAR_SOURCES,
+    ...QUICK_TUNNEL_ORIGINS,
     ...(postHogOrigin ? [postHogOrigin] : []),
     ...(apiOrigin ? [apiOrigin] : []),
     ...(configuredStreamsOrigin
@@ -167,7 +169,7 @@ export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironm
       return injectCloudRendererCsp(html, {
         'connect-src': connectSources,
         'img-src': [serverOrigin, ...(apiOrigin ? [apiOrigin] : []), ...REMOTE_AVATAR_SOURCES],
-        'frame-src': ['https://*.trycloudflare.com']
+        'frame-src': QUICK_TUNNEL_ORIGINS
       })
     }
   }

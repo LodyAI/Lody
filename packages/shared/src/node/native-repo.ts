@@ -20,6 +20,8 @@ import type {
   EncryptionPolicy,
   RepoClient,
   RoomKey,
+  StreamRouteRule,
+  TxId,
 } from '@loro-dev/loro-repo-client';
 import { getLodyDataDir } from './installation-profile';
 import { recordNativeEvent } from './native-diagnostics';
@@ -180,6 +182,18 @@ export function setNativeNamespaceCloudSynced(
   else byNamespace.delete(namespace);
 }
 
+/**
+ * Whether `namespace` is backed by a cloud or E2EE remote (even if currently
+ * offline, halted, or before its remote has finished configuring).
+ */
+export function isNativeNamespaceCloudSynced(client: RepoClient, namespace: string): boolean {
+  return (
+    namespaceCloudSynced.get(client)?.has(namespace) === true ||
+    namespaceRemote.get(client)?.has(namespace) === true ||
+    nativeRoomEncryption(client, namespace) === 'encrypted'
+  );
+}
+
 export const nativeLocalImportOptions = (client: RepoClient, namespace: string) => {
   const writer = namespaceWriter.get(client)?.get(namespace);
   if (writer) return { enqueueOutbox: true, writer };
@@ -203,6 +217,9 @@ const namespaceReceiveHaltListeners = new WeakMap<
 >();
 export function isNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): boolean {
   return namespaceReceiveHalted.get(client)?.get(namespace) === true;
+}
+export function clearNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): void {
+  namespaceReceiveHalted.get(client)?.delete(namespace);
 }
 export async function setNativeNamespaceReceiveHalted(
   client: RepoClient,
@@ -246,6 +263,36 @@ export function onNativeNamespaceReceiveHalt(
     listeners.delete(listener);
   };
 }
+
+const namespaceWipeListeners = new WeakMap<
+  RepoClient,
+  Map<string, Set<() => void | Promise<void>>>
+>();
+/** Registers a teardown callback invoked before a namespace is dropped by an E2EE wipe. */
+export function onNativeNamespaceWipe(
+  client: RepoClient,
+  namespace: string,
+  listener: () => void | Promise<void>
+): () => void {
+  let byNamespace = namespaceWipeListeners.get(client);
+  if (!byNamespace) namespaceWipeListeners.set(client, (byNamespace = new Map()));
+  let listeners = byNamespace.get(namespace);
+  if (!listeners) byNamespace.set(namespace, (listeners = new Set()));
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+export async function notifyNativeNamespaceWipe(
+  client: RepoClient,
+  namespace: string
+): Promise<void> {
+  const listeners = namespaceWipeListeners.get(client)?.get(namespace);
+  if (!listeners || listeners.size === 0) return;
+  await Promise.allSettled(
+    [...listeners].map((listener) => Promise.resolve().then(() => listener()))
+  );
+}
 const coldSynced = new WeakMap<RepoClient, Set<string>>();
 export function setNativeNamespaceRemote(
   client: RepoClient,
@@ -260,6 +307,9 @@ export function setNativeNamespaceRemote(
   const synced = coldSynced.get(client);
   if (synced) for (const key of synced) if (key.startsWith(prefix)) synced.delete(key);
 }
+
+export const nativeNamespaceRemote = (client: RepoClient, namespace: string): string | undefined =>
+  namespaceRemote.get(client)?.get(namespace);
 
 /** A cold read waits this long for its pull; an offline or slow remote then reads local state. */
 export const NATIVE_COLD_SYNC_MS = 5_000;
@@ -1173,4 +1223,352 @@ export async function unpublishLegacyRoom(
   await client.flockBatch(namespace, MIGRATIONS_ROOM, [
     { op: 'delete', key: [room.kind, room.id, source] },
   ]);
+}
+
+export type NativeRoostPathSegment = string | number;
+export interface NativeRoostParentRef {
+  readonly id: string;
+  readonly hashHex: string;
+}
+export interface NativeRoostIndexKey {
+  readonly table: string;
+  readonly key: Uint8Array;
+}
+export interface NativeRoostIndexEntry {
+  readonly table: string;
+  readonly key: Uint8Array;
+  readonly value: Uint8Array | null;
+}
+export interface NativeRoostIndexPut {
+  readonly table: string;
+  readonly key: Uint8Array;
+  readonly value: Uint8Array;
+  readonly onceKey?: Uint8Array;
+  readonly emitEvent?: boolean;
+}
+export interface NativeRoostFieldSelector {
+  readonly path: readonly NativeRoostPathSegment[];
+  readonly json_path?: readonly NativeRoostPathSegment[];
+  readonly info?: boolean;
+}
+export interface NativeRoostCommitMetadata {
+  readonly scope: Uint8Array;
+  readonly value: Uint8Array;
+}
+export interface NativeRoostDerivedIndexes {
+  readonly through: string;
+  readonly puts: readonly NativeRoostIndexPut[];
+}
+export type NativeRoostBatchWriteOp =
+  | {
+      readonly op: 'set';
+      readonly path: readonly NativeRoostPathSegment[];
+      readonly valueJson: string;
+    }
+  | { readonly op: 'remove'; readonly path: readonly NativeRoostPathSegment[] }
+  | {
+      readonly op: 'append_text';
+      readonly path: readonly NativeRoostPathSegment[];
+      readonly text: string;
+    }
+  | {
+      readonly op: 'splice_text';
+      readonly path: readonly NativeRoostPathSegment[];
+      readonly index: number;
+      readonly delete: number;
+      readonly text: string;
+    }
+  | {
+      readonly op: 'splice_array';
+      readonly path: readonly NativeRoostPathSegment[];
+      readonly index: number;
+      readonly delete: number;
+      readonly valuesJson: string;
+    };
+export type NativeRoostBatchWrite =
+  | {
+      readonly kind: 'create';
+      readonly parents?: readonly NativeRoostParentRef[];
+      readonly contentJson: string;
+    }
+  | {
+      readonly kind: 'create_once';
+      readonly key: Uint8Array;
+      readonly parents?: readonly NativeRoostParentRef[];
+      readonly contentJson: string;
+    }
+  | {
+      readonly kind: 'edit';
+      readonly turnIdHex: string;
+      readonly expectedNextSeq: number;
+      readonly ops: readonly NativeRoostBatchWriteOp[];
+    }
+  | {
+      readonly kind: 'edit_once';
+      readonly key: Uint8Array;
+      readonly expectedNextSeq: number;
+      readonly ops: readonly NativeRoostBatchWriteOp[];
+    }
+  | { readonly kind: 'seal'; readonly turnIdHex: string; readonly expectedNextSeq: number }
+  | { readonly kind: 'seal_once'; readonly key: Uint8Array; readonly expectedNextSeq: number };
+export interface NativeRoostWriteBatchOptions {
+  readonly indexPuts?: readonly NativeRoostIndexPut[];
+  readonly expectedEventCursor?: string;
+  readonly expectedIndexes?: readonly NativeRoostIndexEntry[];
+  readonly receiptChecks?: readonly NativeRoostIndexEntry[];
+  readonly commitMetadata?: NativeRoostCommitMetadata;
+  readonly derivedIndexes?: NativeRoostDerivedIndexes;
+  readonly exclusive?: boolean;
+  readonly writer?: string;
+}
+export interface NativeRoostWriteBatchResult {
+  readonly txId: TxId;
+  readonly updates: Array<{ readonly turnIdHex: string; readonly seq: number }>;
+  readonly before: string;
+  readonly through: string;
+  readonly metadataAttached: boolean;
+  readonly derivedIndexesApplied: boolean;
+  readonly replayed: boolean[];
+  readonly onceResults?: ReadonlyArray<{ readonly turnIdHex: string; readonly created: boolean }>;
+}
+export type NativeRoostV04Query =
+  | {
+      readonly kind: 'headers';
+      readonly limit: number;
+      readonly before?: string;
+      readonly after?: string;
+    }
+  | { readonly kind: 'header'; readonly turn_id: string }
+  | {
+      readonly kind: 'value';
+      readonly turn_id: string;
+      readonly path: readonly NativeRoostPathSegment[];
+      readonly raw_json?: boolean;
+    }
+  | {
+      readonly kind: 'text';
+      readonly turn_id: string;
+      readonly path: readonly NativeRoostPathSegment[];
+      readonly start: number;
+      readonly end: number;
+      readonly raw_json?: boolean;
+    }
+  | { readonly kind: 'changes' }
+  | { readonly kind: 'events'; readonly after: string; readonly limit: number }
+  | { readonly kind: 'turns'; readonly turn_ids: readonly string[] }
+  | {
+      readonly kind: 'export_updates';
+      readonly turn_id: string;
+      readonly from: string;
+      readonly limit: number;
+    }
+  | {
+      readonly kind: 'index_read';
+      readonly keys: readonly { readonly table: string; readonly key_b64: string }[];
+    }
+  | {
+      readonly kind: 'index_scan';
+      readonly table: string;
+      readonly start_b64?: string;
+      readonly end_b64?: string;
+      readonly reverse?: boolean;
+      readonly limit: number;
+    }
+  | {
+      readonly kind: 'fields';
+      readonly turn_id: string;
+      readonly selectors: readonly NativeRoostFieldSelector[];
+    }
+  | {
+      readonly kind: 'create_fields';
+      readonly turn_id: string;
+      readonly selectors: readonly NativeRoostFieldSelector[];
+      readonly omit_digest_keys?: readonly string[];
+    }
+  | { readonly kind: 'commit_metadata'; readonly scope_b64: string; readonly cursor: string }
+  | {
+      readonly kind: 'commit_metadata_after';
+      readonly scope_b64: string;
+      readonly after: string;
+      readonly limit: number;
+    };
+
+export type NativeRoostRepoClient = RepoClient & {
+  roostRead(
+    namespace: string,
+    room: RoomKey,
+    query: NativeRoostV04Query
+  ): Promise<{ txId: TxId; roomTxId: TxId; value: unknown }>;
+  roostWriteBatch(
+    namespace: string,
+    room: RoomKey,
+    writerSeed: Uint8Array,
+    writes: readonly NativeRoostBatchWrite[],
+    options?: NativeRoostWriteBatchOptions
+  ): Promise<NativeRoostWriteBatchResult>;
+  roostCompareAndWriteIndex(
+    namespace: string,
+    room: RoomKey,
+    expected: readonly NativeRoostIndexEntry[],
+    changes: readonly NativeRoostIndexEntry[],
+    options?: { readonly eventKeys?: readonly NativeRoostIndexKey[] }
+  ): Promise<{ txId: TxId; committed: boolean }>;
+  roostAnnotateCommit(
+    namespace: string,
+    room: RoomKey,
+    scope: Uint8Array,
+    through: string,
+    before: string,
+    value: Uint8Array,
+    options?: { readonly ifAbsent?: boolean }
+  ): Promise<{ txId: TxId; before: string; value: Uint8Array }>;
+};
+
+export function isNativeRoostRepoClient(client: RepoClient): client is NativeRoostRepoClient {
+  const candidate = client as Partial<NativeRoostRepoClient>;
+  return (
+    typeof candidate.roostRead === 'function' &&
+    typeof candidate.roostSubscribe === 'function' &&
+    typeof candidate.roostWriteBatch === 'function' &&
+    typeof candidate.roostCompareAndWriteIndex === 'function' &&
+    typeof candidate.roostAnnotateCommit === 'function'
+  );
+}
+
+const isUnsupportedRpcError = (error: unknown): boolean => {
+  if (error instanceof RepoRpcError) {
+    return error.code === 'unsupported' || error.code === 'not_supported';
+  }
+  if (error instanceof Error && error.name === 'RepoRpcError') {
+    const code = (error as Error & { code?: unknown }).code;
+    return code === 'unsupported' || code === 'not_supported';
+  }
+  return false;
+};
+
+const roostSupport = new WeakMap<RepoClient, Promise<boolean>>();
+const roostSupportWatchers = new WeakSet<RepoClient>();
+export function nativeSupportsRoost(client: RepoClient): Promise<boolean> {
+  if (!isNativeRoostRepoClient(client)) return Promise.resolve(false);
+  if (!roostSupportWatchers.has(client) && typeof client.onConnectionStateChange === 'function') {
+    roostSupportWatchers.add(client);
+    client.onConnectionStateChange((state) => {
+      if (state !== 'connected') roostSupport.delete(client);
+    });
+  }
+  let supported = roostSupport.get(client);
+  if (!supported) {
+    const check = client.engineInfo().then(
+      (info) => info.capabilities.includes('roost_v04') && info.capabilities.includes('roost_sync'),
+      (error: unknown) => {
+        if (isUnsupportedRpcError(error)) return false;
+        throw error;
+      }
+    );
+    roostSupport.set(client, check);
+    check.catch(() => {
+      if (roostSupport.get(client) === check) roostSupport.delete(client);
+    });
+    supported = check;
+  }
+  return supported;
+}
+
+export function withNativeRoostRoute(
+  workspaceId: string,
+  routes: readonly StreamRouteRule[],
+  includeRoost: boolean
+): StreamRouteRule[] {
+  const withoutRoost = routes.filter((rule) => rule.kind !== 'roost_stream');
+  if (!includeRoost) return withoutRoost;
+  return [
+    ...withoutRoost,
+    {
+      kind: 'roost_stream',
+      stripPrefix: `${workspaceId}:sh:`,
+      streamId: `${workspaceId}:sh:{rest}`,
+      rejectRestContains: ':',
+    } as StreamRouteRule,
+  ];
+}
+
+/** Records a native `roost_stream` room in `MIGRATIONS_ROOM` so write-back discovers it. */
+export async function recordNativeRoostStream(
+  client: RepoClient,
+  namespace: string,
+  streamId: string,
+  source = 'native',
+  options?: { readonly shouldAbort?: () => boolean }
+): Promise<void> {
+  if (options?.shouldAbort?.()) return;
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  if (options?.shouldAbort?.()) return;
+  await client.flockBatch(namespace, MIGRATIONS_ROOM, [
+    { op: 'put', key: ['roost_stream', streamId, source], value: { recordedAt: Date.now() } },
+  ]);
+}
+
+/** Removes all discovery/migration markers for a purged `roost_stream` room. */
+export async function forgetNativeRoostStream(
+  client: RepoClient,
+  namespace: string,
+  streamId: string,
+  options?: { readonly shouldAbort?: () => boolean }
+): Promise<void> {
+  if (options?.shouldAbort?.()) return;
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  let start: (string | number)[] | undefined;
+  for (;;) {
+    if (options?.shouldAbort?.()) return;
+    const page = await client.flockScanPage(
+      namespace,
+      MIGRATIONS_ROOM,
+      {
+        prefix: ['roost_stream', streamId],
+        ...(start ? { start: { bound: 'exclusive', key: start } } : {}),
+      },
+      PAGE_BUDGET
+    );
+    if (options?.shouldAbort?.()) return;
+    const live = page.entries.filter((entry) => !entry.deleted);
+    if (live.length > 0) {
+      await client.flockBatch(
+        namespace,
+        MIGRATIONS_ROOM,
+        live.map((entry) => ({ op: 'delete' as const, key: entry.key as (string | number)[] }))
+      );
+    }
+    if (page.eof) return;
+    const last = page.entries.at(-1);
+    if (!last) throw new Error('native_repo_page_without_progress');
+    start = last.key as (string | number)[];
+  }
+}
+
+/** Lists all `roost_stream` ids known in `MIGRATIONS_ROOM` (migrated or created natively). */
+export async function listNativeRoostStreamIds(
+  client: RepoClient,
+  namespace: string
+): Promise<string[]> {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  const ids = new Set<string>();
+  let start: (string | number)[] | undefined;
+  for (;;) {
+    const page = await client.flockScanPage(
+      namespace,
+      MIGRATIONS_ROOM,
+      {
+        prefix: ['roost_stream'],
+        ...(start ? { start: { bound: 'exclusive', key: start } } : {}),
+      },
+      PAGE_BUDGET
+    );
+    for (const entry of page.entries) {
+      if (!entry.deleted && typeof entry.key[1] === 'string') ids.add(entry.key[1]);
+    }
+    if (page.eof) return [...ids];
+    const last = page.entries.at(-1);
+    if (!last) throw new Error('native_repo_page_without_progress');
+    start = last.key as (string | number)[];
+  }
 }

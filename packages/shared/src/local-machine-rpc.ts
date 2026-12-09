@@ -304,7 +304,17 @@ export const SorbetHostSettingsSchema = z
   })
   .strict();
 export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
-export type SorbetHostSettingsUpdate = SorbetHostSettings;
+
+/**
+ * Update patches admit `null` on the model references: the machine's merge
+ * turns a null field into a deletion, restoring the built-in fallback (the
+ * child model follows the main model again). Reads never carry null.
+ */
+export const SorbetHostSettingsUpdateSchema = SorbetHostSettingsSchema.extend({
+  approvalReviewer: SorbetHostSettingsModelRefSchema.nullable().optional(),
+  defaultChildModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
+}).strict();
+export type SorbetHostSettingsUpdate = z.infer<typeof SorbetHostSettingsUpdateSchema>;
 const SorbetHostSettingsGetParamsSchema = z
   .object({ includeHarnessFeedback: z.literal(true).optional() })
   .strict();
@@ -400,7 +410,7 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
   z
     .object({
       method: z.literal('sorbet/host-settings-update'),
-      params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+      params: z.object({ patch: SorbetHostSettingsUpdateSchema }).strict(),
     })
     .strict(),
 ]);
@@ -607,7 +617,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-update'),
-    params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+    params: z.object({ patch: SorbetHostSettingsUpdateSchema }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/status'),

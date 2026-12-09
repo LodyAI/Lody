@@ -2,6 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { commands } from '../src/lib/commands/registry';
 import { __resetPlatformCacheForTests } from '../src/lib/commands/platform';
+import {
+  enterPreviewFocus,
+  exitPreviewFocus,
+  isPreviewFocusCaptured,
+  leavePreviewFocus,
+  resetPreviewFocusCaptureForTest,
+} from '../src/lib/commands/preview-focus-capture';
 
 function ev(init: Partial<KeyboardEventInit> & { key: string }): KeyboardEvent {
   let prevented = false;
@@ -28,6 +35,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetPreviewFocusCaptureForTest();
   commands.setShortcutAnalyticsHandler(null);
   for (const cmd of commands.list()) commands.unregister(cmd.id);
   vi.unstubAllGlobals();
@@ -226,5 +234,81 @@ describe('CommandRegistry key scopes', () => {
   it('keeps scopes out of the command list, palette and settings', () => {
     commands.registerKeyScope({ id: 'editor', element: () => fakeNode() });
     expect(commands.list()).toHaveLength(0);
+  });
+});
+
+describe('preview focus capture', () => {
+  it('yields allowInTextInput commands, syncs Electron IPC only for managed-iframe transitions, and separates leave from exit', () => {
+    const ipcCalls: Array<[string, unknown[]]> = [];
+    let pushExit: ((payload: null) => void) | null = null;
+    vi.stubGlobal('window', {
+      ipc: {
+        invoke: vi.fn(async (channel: string, ...args: unknown[]) => {
+          ipcCalls.push([channel, args]);
+          return undefined;
+        }),
+        on: vi.fn((channel: string, listener: (payload: null) => void) => {
+          if (channel === 'app.previewFocusExit') pushExit = listener;
+          return () => {
+            if (pushExit === listener) pushExit = null;
+          };
+        }),
+      },
+    });
+
+    const run = vi.fn();
+    commands.register({
+      id: 'palette.toggle',
+      title: 'Palette',
+      keybindings: ['Mod+k'],
+      allowInTextInput: true,
+      run,
+    });
+
+    const onNativeExit = vi.fn();
+    enterPreviewFocus('native-1', { source: 'native-web-contents', onExit: onNativeExit });
+    expect(isPreviewFocusCaptured()).toBe(true);
+    expect(ipcCalls).toEqual([]);
+
+    const capturedEvent = ev({ key: 'k', ctrlKey: true });
+    commands.dispatchKeybinding('Mod+k', capturedEvent);
+    expect(run).not.toHaveBeenCalled();
+    expect(capturedEvent.defaultPrevented).toBe(false);
+
+    // leavePreviewFocus clears capture passively without calling onExit.
+    leavePreviewFocus('native-1');
+    expect(isPreviewFocusCaptured()).toBe(false);
+    expect(onNativeExit).not.toHaveBeenCalled();
+
+    // Managed iframe leases sync main IPC only on 0->1 and 1->0 transitions; Electron exit fires onExit.
+    const onIframe1Exit = vi.fn();
+    const onIframe2Exit = vi.fn();
+    enterPreviewFocus('iframe-1', { source: 'managed-iframe', onExit: onIframe1Exit });
+    enterPreviewFocus('iframe-2', { source: 'managed-iframe', onExit: onIframe2Exit });
+    expect(ipcCalls).toEqual([['app.setPreviewShortcutPassthrough', [true]]]);
+
+    leavePreviewFocus('iframe-1');
+    expect(isPreviewFocusCaptured()).toBe(true);
+    expect(ipcCalls).toEqual([['app.setPreviewShortcutPassthrough', [true]]]);
+    expect(onIframe1Exit).not.toHaveBeenCalled();
+
+    expect(pushExit).not.toBeNull();
+    pushExit!(null);
+    expect(isPreviewFocusCaptured()).toBe(false);
+    expect(onIframe2Exit).toHaveBeenCalledTimes(1);
+    expect(ipcCalls).toEqual([
+      ['app.setPreviewShortcutPassthrough', [true]],
+      ['app.setPreviewShortcutPassthrough', [false]],
+    ]);
+
+    // Explicit single-lease exitPreviewFocus restores normal dispatch.
+    enterPreviewFocus('iframe-1', { source: 'managed-iframe', onExit: onIframe1Exit });
+    exitPreviewFocus('iframe-1');
+    expect(onIframe1Exit).toHaveBeenCalledTimes(1);
+
+    const restoredEvent = ev({ key: 'k', ctrlKey: true });
+    commands.dispatchKeybinding('Mod+k', restoredEvent);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(restoredEvent.defaultPrevented).toBe(true);
   });
 });

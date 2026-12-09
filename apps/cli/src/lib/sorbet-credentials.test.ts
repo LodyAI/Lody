@@ -373,6 +373,32 @@ describe('daemon Sorbet credentials', () => {
     expect(instance.close).toHaveBeenCalledTimes(4);
   });
 
+  it('translates a null model reference into the deletion control merges', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const stored = {
+      defaultChildModel: { providerId: 'gateway', modelId: 'opencode-go/deepseek-v4.1-flash' },
+    };
+    const patches: Record<string, unknown>[] = [];
+    const instance = control({
+      hostSettings: {
+        get: async () => stored,
+        update: async (patch: Record<string, unknown>) => {
+          patches.push(patch);
+          // Control's merge: an explicit undefined key erases the stored field.
+          return { ...stored, ...patch };
+        },
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    const result = await handler.updateHostSettings({ defaultChildModel: null });
+    expect(result).toEqual({});
+    expect(patches).toHaveLength(1);
+    expect('defaultChildModel' in patches[0]).toBe(true);
+    expect(patches[0].defaultChildModel).toBeUndefined();
+  });
+
   it('closes control after an operation failure', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };

@@ -16,8 +16,12 @@ import type { NodeProcessApi } from '@lody/shared/node/process';
 import type { Logger } from '@/utils/logger';
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
 import { AcpAuthenticationManager, probeBuiltinAuthentication } from './acp-authentication';
-import * as profileUsage from './codex-profile-process-usage';
+import * as profileUsage from './profile-process-usage';
+import * as codexProfileStoreModule from './codex-profile-store';
 import { CodexProfileStore, getCodexProfileStore } from './codex-profile-store';
+import * as agentProfileStoreModule from './agent-profile-store';
+import { AgentProfileStore } from './agent-profile-store';
+import { wrapAgentProfile, wrapCodexProfile, type ResolvedManagedProfile } from './managed-profile';
 import type { resolveBuiltinAuthenticationProcessLaunch } from './setting';
 
 const sorbetControl = vi.hoisted(() => ({ open: vi.fn() }));
@@ -87,13 +91,16 @@ function createDeferred<T>() {
 describe('AcpAuthenticationManager', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
   it('logs a new managed ChatGPT profile into its isolated home without forcing keyring', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'lody-codex-login-'));
     try {
-      const profile = await new CodexProfileStore(root).resolve(
+      const store = new CodexProfileStore(root);
+      vi.spyOn(codexProfileStoreModule, 'getCodexProfileStore').mockReturnValue(store);
+      const profile = await store.resolve(
         'workspace-fixture',
         {
           id: randomUUID() as AgentConfigMeta['id'],
@@ -107,8 +114,6 @@ describe('AcpAuthenticationManager', () => {
         true
       );
       if (!profile) throw new Error('Missing ChatGPT profile');
-      vi.spyOn(getCodexProfileStore(), 'isReady').mockResolvedValue(false);
-      vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
       const child = createFakeChild();
       let observedEnv: NodeJS.ProcessEnv | undefined;
       const spawnProcess = vi.fn(
@@ -136,9 +141,10 @@ describe('AcpAuthenticationManager', () => {
           requestId: 'managed-chatgpt',
           cliType: 'builtin',
           agentType: 'codex',
-          codexProfile: profile,
+          managedProfile: wrapCodexProfile(profile),
         })
       ).resolves.toEqual({ success: true, disposition: 'authenticated' });
+      expect(await store.isReady(profile)).toBe(true);
       expect(spawnProcess).toHaveBeenCalledWith(
         '/test/codex',
         ['-c', 'forced_login_method="chatgpt"', 'login', '--device-auth'],
@@ -152,13 +158,103 @@ describe('AcpAuthenticationManager', () => {
     }
   });
 
+  it('authenticates multiple isolated Grok profiles concurrently with isolated GROK_HOME', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-grok-concurrent-'));
+    try {
+      const store = new AgentProfileStore(root, async () => {});
+      vi.spyOn(agentProfileStoreModule, 'getAgentProfileStore').mockReturnValue(store);
+      const configA: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'Grok A',
+        cliType: 'builtin',
+        agentType: 'grok',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const configB: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'Grok B',
+        cliType: 'builtin',
+        agentType: 'grok',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const profileA = await store.resolve('workspace-fixture', configA, true);
+      const profileB = await store.resolve('workspace-fixture', configB, true);
+      if (!profileA || !profileB) throw new Error('Missing Grok profiles');
+
+      const children: ChildProcess[] = [];
+      const calls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
+      const spawnProcess = vi.fn(
+        (_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+          const child = createFakeChild();
+          children.push(child);
+          calls.push({ args, env: options.env });
+          return child;
+        }
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+        resolveAuthenticationProcessLaunch: (async () => ({
+          command: '/test/grok',
+          args: ['login', '--device-auth'],
+          env: { GROK_DISABLE_AUTOUPDATER: '1' },
+        })) as never,
+      });
+
+      const firstPromise = manager.authenticate({
+        requestId: 'auth-grok-a',
+        agentConfigId: configA.id,
+        cliType: 'builtin',
+        agentType: 'grok',
+        managedProfile: wrapAgentProfile(profileA),
+      });
+      const secondPromise = manager.authenticate({
+        requestId: 'auth-grok-b',
+        agentConfigId: configB.id,
+        cliType: 'builtin',
+        agentType: 'grok',
+        managedProfile: wrapAgentProfile(profileB),
+      });
+
+      await vi.waitFor(() => {
+        expect(children.length).toBe(2);
+      });
+      for (const child of children) {
+        child.exitCode = 0;
+        child.emit('exit', 0, null);
+      }
+
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+      expect(first).toEqual({ success: true, disposition: 'authenticated' });
+      expect(second).toEqual({ success: true, disposition: 'authenticated' });
+      expect(await store.isReady(profileA)).toBe(true);
+      expect(await store.isReady(profileB)).toBe(true);
+      expect(calls).toHaveLength(2);
+      const callA = calls.find((call) => call.env.GROK_HOME === profileA.home);
+      const callB = calls.find((call) => call.env.GROK_HOME === profileB.home);
+      expect(callA?.args).toEqual(['login', '--device-auth']);
+      expect(callA?.env.GROK_DISABLE_AUTOUPDATER).toBe('1');
+      expect(callB?.args).toEqual(['login', '--device-auth']);
+      expect(callB?.env.GROK_DISABLE_AUTOUPDATER).toBe('1');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps authentication retry available when profile record cleanup fails', async () => {
     vi.useFakeTimers();
-    const profile = {
-      home: '/synthetic/profile',
-      profile: { mode: 'chatgpt', profileId: 'synthetic' },
-    } as Parameters<typeof profileUsage.registerCodexProfileProcess>[0];
-    vi.spyOn(getCodexProfileStore(), 'isReady').mockResolvedValue(false);
+    const managedProfile = {
+      kind: 'codex-chatgpt',
+      profile: {
+        profileDir: '/synthetic',
+        home: '/synthetic/home',
+        profile: { mode: 'chatgpt', profileId: 'synthetic' },
+      },
+    } as ResolvedManagedProfile;
     vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
     let cleanupFails = true;
     const release = Object.assign(
@@ -171,7 +267,7 @@ describe('AcpAuthenticationManager', () => {
         abandonBeforeSpawn: async () => {},
       }
     );
-    vi.spyOn(profileUsage, 'registerCodexProfileProcess').mockResolvedValue(release);
+    vi.spyOn(profileUsage, 'registerProfileProcess').mockResolvedValue(release);
     const manager = new AcpAuthenticationManager(createSilentLogger(), {
       resolveLoginShellEnv: async () => ({}),
       resolveAuthenticationProcessLaunch: async () => ({
@@ -194,7 +290,7 @@ describe('AcpAuthenticationManager', () => {
           requestId,
           cliType: 'builtin',
           agentType: 'codex',
-          codexProfile: profile,
+          managedProfile,
         })
       ).toEqual({ success: true, disposition: 'authenticated' });
       expect(manager.cancel(requestId).disposition).toBe('not-running');
@@ -1033,6 +1129,97 @@ describe('AcpAuthenticationManager', () => {
     expect(progress).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'output' }));
   });
 
+  it('isolates MINIMAX_DATA_DIR and marks isolated MiniMax profiles ready after protocol authentication', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-minimax-proto-auth-'));
+    try {
+      const store = new AgentProfileStore(root, async () => {});
+      vi.spyOn(agentProfileStoreModule, 'getAgentProfileStore').mockReturnValue(store);
+      const config: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'MiniMax Work',
+        cliType: 'builtin',
+        agentType: 'minimax',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const profile = await store.resolve('workspace-fixture', config, true);
+      if (!profile) throw new Error('Missing MiniMax profile');
+
+      vi.stubEnv('MINIMAX_PROFILE', 'leaked-profile');
+      vi.stubEnv('MCODE_PROVIDER_API_KEY', 'leaked-api-key');
+      vi.stubEnv('MINIMAX_CODE_PATH', '/host/mcode');
+      vi.stubEnv('MCODE_INSTALL_DIR', '/host/mcode-install');
+
+      const child = createFakeChild();
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      const agent = acp
+        .agent({ name: 'test-minimax-auth-agent' })
+        .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
+          protocolVersion: params.protocolVersion,
+          authMethods: [
+            { id: 'minimax-cn-oauth', name: 'Mainland China' },
+            { id: 'minimax-global-oauth', name: 'Global' },
+          ],
+        }))
+        .onRequest(acp.methods.agent.authenticate, async () => ({}));
+      agent.connect(
+        acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+      );
+
+      let spawnedEnv: NodeJS.ProcessEnv | undefined;
+      const methodsReceived = createDeferred<{ interactionId: string }>();
+      const spawnProcess = vi.fn(
+        (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+          spawnedEnv = options.env;
+          return child;
+        }
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+      });
+      const authentication = manager.authenticate({
+        requestId: 'auth-minimax-isolated',
+        agentConfigId: config.id,
+        cliType: 'builtin',
+        agentType: 'minimax',
+        managedProfile: wrapAgentProfile(profile),
+        onProgress: (event) => {
+          if (event.status === 'auth-methods') {
+            methodsReceived.resolve({ interactionId: event.interactionId });
+          }
+        },
+      });
+
+      const { interactionId } = await methodsReceived.promise;
+      expect(
+        manager.submitAuthenticationInput(
+          'auth-minimax-isolated',
+          interactionId,
+          JSON.stringify({ action: 'accept', methodId: 'minimax-global-oauth' })
+        )
+      ).toEqual({ success: true, disposition: 'input-accepted' });
+
+      await expect(authentication).resolves.toEqual({
+        success: true,
+        disposition: 'authenticated',
+      });
+      expect(spawnedEnv?.MINIMAX_DATA_DIR).toBe(profile.home);
+      expect(spawnedEnv?.MINIMAX_CODE_PATH).toBe('/host/mcode');
+      expect(spawnedEnv?.MCODE_INSTALL_DIR).toBe('/host/mcode-install');
+      expect(spawnedEnv?.MINIMAX_PROFILE).toBeUndefined();
+      expect(spawnedEnv?.MCODE_PROVIDER_API_KEY).toBeUndefined();
+      expect(await store.isReady(profile)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('declines non-HTTP ACP authorization URLs without forwarding them to the renderer', async () => {
     const child = createFakeChild();
     const stdin = new PassThrough();
@@ -1578,4 +1765,234 @@ it('waits for fresh custom endpoint discovery before completing authentication',
   discovered.resolve();
   expect(await pending).toMatchObject({ success: true, disposition: 'authenticated' });
   expect(progress).toContain('authenticated');
+});
+
+describe('MiniMax Code bridged ACP authentication', () => {
+  type MiniMaxProxyModule = {
+    MiniMaxCodeAcpProxy: new (options: {
+      authBridge: unknown;
+      onAsyncOutput: (output: { toClient: unknown[]; toRuntime: unknown[] }) => void;
+    }) => {
+      handleClient: (message: unknown) => { toClient: unknown[]; toRuntime: unknown[] };
+      handleRuntime: (message: unknown) => { toClient: unknown[]; toRuntime: unknown[] };
+    };
+  };
+
+  type MiniMaxAuthModule = {
+    MiniMaxAuthBridge: new (options: {
+      runtime: { command: string; prefixArgs: readonly string[]; source: 'env' };
+      env?: NodeJS.ProcessEnv;
+      platform: NodeJS.Platform;
+      spawnImpl: (...args: never[]) => ChildProcess;
+    }) => unknown;
+  };
+
+  async function wireMiniMaxBridgedAdapter(
+    spawnImpl: (...args: never[]) => ChildProcess
+  ): Promise<{ child: ChildProcess; upstreamAuthMethods: string[] }> {
+    const proxyUrl = new URL(
+      '../../../../packages/acp-extension-minimax-code/dist/proxy.js',
+      import.meta.url
+    ).href;
+    const authUrl = new URL(
+      '../../../../packages/acp-extension-minimax-code/dist/auth.js',
+      import.meta.url
+    ).href;
+    const [{ MiniMaxCodeAcpProxy }, { MiniMaxAuthBridge }] = (await Promise.all([
+      import(/* @vite-ignore */ proxyUrl),
+      import(/* @vite-ignore */ authUrl),
+    ])) as [MiniMaxProxyModule, MiniMaxAuthModule];
+
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+
+    const upstreamAuthMethods: string[] = [];
+    const dispatch = (output: { toClient: unknown[]; toRuntime: unknown[] }) => {
+      for (const message of output.toClient) {
+        stdout.write(`${JSON.stringify(message)}\n`);
+      }
+      for (const message of output.toRuntime) {
+        const msg = message as { id?: string | number; method?: string; params?: unknown };
+        if (msg.method === 'initialize' && msg.id !== undefined) {
+          dispatch(
+            proxy.handleRuntime({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+            })
+          );
+        } else if (msg.method === 'authenticate' && msg.id !== undefined) {
+          const methodId = (msg.params as { methodId?: string } | undefined)?.methodId;
+          if (methodId) upstreamAuthMethods.push(methodId);
+          dispatch(proxy.handleRuntime({ jsonrpc: '2.0', id: msg.id, result: {} }));
+        }
+      }
+    };
+
+    const authBridge = new MiniMaxAuthBridge({
+      runtime: { command: '/test/mcode', prefixArgs: [], source: 'env' },
+      env: { PATH: '/usr/bin' },
+      platform: 'linux',
+      spawnImpl,
+    });
+    const proxy = new MiniMaxCodeAcpProxy({ authBridge, onAsyncOutput: dispatch });
+
+    let buffer = '';
+    stdin.setEncoding('utf8');
+    stdin.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex >= 0) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        if (line) {
+          dispatch(proxy.handleClient(JSON.parse(line)));
+        }
+        newlineIndex = buffer.indexOf('\n');
+      }
+    });
+
+    return { child, upstreamAuthMethods };
+  }
+
+  it('completes MiniMax Code OAuth device login through ACP SDK elicitation validation', async () => {
+    const loginChild = createFakeChild();
+    loginChild.stdout = new PassThrough();
+    loginChild.stderr = new PassThrough();
+
+    const { child, upstreamAuthMethods } = await wireMiniMaxBridgedAdapter((() => {
+      queueMicrotask(() => {
+        loginChild.stderr?.write(
+          '\x1b[1mOpen:\x1b[0m \x1b[36mhttps://account.minimax.cn/oauth2/device\x1b[0m\n\x1b[1mCode:\x1b[0m ABCD-5678\nWaiting for authorization...\n'
+        );
+      });
+      return loginChild;
+    }) as (...args: never[]) => ChildProcess);
+
+    const authorizationReceived = createDeferred<{
+      interactionId: string;
+      authorizationUrl?: string;
+      userCode?: string;
+    }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-minimax-oauth',
+      cliType: 'custom',
+      agentType: 'minimax',
+      customAcp: { command: '/test/minimax-acp', args: [] },
+      methodId: 'minimax-code-login',
+      onProgress: (event) => {
+        if (event.status === 'authorization' && event.interactionId) {
+          authorizationReceived.resolve({
+            interactionId: event.interactionId,
+            authorizationUrl: event.authorizationUrl,
+            userCode: event.userCode,
+          });
+        }
+      },
+    });
+
+    const authEvent = await authorizationReceived.promise;
+    expect(authEvent.authorizationUrl).toBe('https://account.minimax.cn/oauth2/device');
+    expect(authEvent.userCode).toBe('ABCD-5678');
+
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-minimax-oauth',
+        authEvent.interactionId,
+        JSON.stringify({ action: 'accept' })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+    loginChild.emit('close', 0, null);
+
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
+  });
+
+  it('completes MiniMax Code API-key sign-in through ACP SDK elicitation validation', async () => {
+    const helperChild = createFakeChild();
+    const helperStdin = new PassThrough();
+    const helperStdout = new PassThrough();
+    helperChild.stdin = helperStdin;
+    helperChild.stdout = helperStdout;
+    helperChild.stderr = new PassThrough();
+    helperStdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const msg = JSON.parse(line) as { id?: number };
+        if (msg.id === 1) {
+          helperStdout.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } })}\n`
+          );
+        } else if (msg.id === 2) {
+          helperStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
+        }
+      }
+    });
+
+    let capturedHelperEnv: NodeJS.ProcessEnv | undefined;
+    const { child, upstreamAuthMethods } = await wireMiniMaxBridgedAdapter(((
+      _command: string,
+      _args: readonly string[],
+      options?: { env?: NodeJS.ProcessEnv }
+    ) => {
+      capturedHelperEnv = options?.env;
+      return helperChild;
+    }) as (...args: never[]) => ChildProcess);
+
+    const formReceived = createDeferred<{
+      interactionId: string;
+      fields: ReadonlyArray<{ id: string; type: string; required?: boolean }>;
+    }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-minimax-api-key',
+      cliType: 'custom',
+      agentType: 'minimax',
+      customAcp: { command: '/test/minimax-acp', args: [] },
+      methodId: 'minimax-code-api-key',
+      onProgress: (event) => {
+        if (event.status === 'input-required' && event.interactionId && event.form) {
+          formReceived.resolve({
+            interactionId: event.interactionId,
+            fields: event.form.fields,
+          });
+        }
+      },
+    });
+
+    const formEvent = await formReceived.promise;
+    expect(formEvent.fields).toEqual([
+      expect.objectContaining({ id: 'apiKey', type: 'secret', required: true }),
+    ]);
+
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-minimax-api-key',
+        formEvent.interactionId,
+        JSON.stringify({ action: 'accept', content: { apiKey: 'sk-minimax-secret' } })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(capturedHelperEnv?.MCODE_PROVIDER_API_KEY).toBe('sk-minimax-secret');
+    expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
+  });
 });

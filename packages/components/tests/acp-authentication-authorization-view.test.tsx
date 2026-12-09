@@ -804,4 +804,172 @@ describe('AcpAuthenticationAuthorizationView', () => {
       content: { email: 'user@example.com', token: 'hidden', account: 'work' },
     });
   });
+
+  function setupClipboardAndStore() {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => ({ opener: null }) as Window);
+    const copiedTexts: string[] = [];
+    Object.defineProperty(window, '__LODY_CLIPBOARD__', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copiedTexts.push(text);
+        },
+        readText: async () => copiedTexts.at(-1) ?? null,
+      },
+    });
+    const store = createStore();
+    const machineId = 'local-machine' as MachineId;
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { acpAuthenticationInteractions: 2 },
+      } as never,
+    });
+    vi.spyOn(machineFlock, 'resyncMachineFlockRows').mockResolvedValue(undefined as never);
+    const findButton = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (item) => item.textContent?.trim() === label
+      );
+    return { openSpy, copiedTexts, store, machineId, findButton };
+  }
+
+  it('offers Copy link and suppresses automatic browser launch when disableAutoOpenBrowser is true', async () => {
+    const signInUrl = 'https://claude.ai/oauth/authorize?state=synthetic';
+    const { openSpy, copiedTexts, store, machineId, findButton } = setupClipboardAndStore();
+    const workspaceId = 'workspace' as WorkspaceId;
+    const configId = 'provider-claude-isolated' as AgentConfigId;
+    let onProgress: ((progress: MachineAcpAuthenticationProgressMessage) => void) | undefined;
+    const runtime = {
+      workspaceId,
+      subscribeMachineAcpAuthenticationProgress: (
+        _machine: MachineId,
+        _requestId: string,
+        listener: typeof onProgress
+      ) => {
+        onProgress = listener;
+        return () => {
+          onProgress = undefined;
+        };
+      },
+      waitForMachineAcpAuthenticateResponse: () =>
+        new Promise<MachineAcpAuthenticateResponse | null>(() => {}),
+      sendControl: (message: ClientToServer) => {
+        if (message.type !== 'machine/acp-authenticate') {
+          throw new Error(`Unexpected message: ${message.type}`);
+        }
+        if (message.action === 'start') {
+          queueMicrotask(() =>
+            onProgress?.({
+              type: 'machine/acp-authentication-progress',
+              machineId,
+              agentType: 'claude',
+              requestId: message.requestId,
+              status: 'authorization',
+              authorizationUrl: signInUrl,
+              acceptsAuthorizationCode: true,
+            })
+          );
+        }
+      },
+    } as unknown as WorkspaceRuntime;
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(runtimeAtom, runtime);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Provider store={store}>
+            <AcpAuthenticationPanel
+              machineId={machineId}
+              configId={configId}
+              cliType="builtin"
+              agentType="claude"
+              disableAutoOpenBrowser
+            />
+          </Provider>
+        );
+      });
+
+      await act(async () => findButton('Sign in with Claude')?.click());
+
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(container.textContent).toContain('Automatic browser launch is paused');
+
+      await act(async () => findButton('Copy link')?.click());
+      expect(copiedTexts).toEqual([signInUrl]);
+      expect(findButton('Copied link')).toBeDefined();
+
+      await act(async () => findButton('Open authorization page')?.click());
+      expect(openSpy).toHaveBeenCalledWith(signInUrl, '_blank', 'noopener,noreferrer');
+    } finally {
+      Reflect.deleteProperty(window, '__LODY_CLIPBOARD__');
+    }
+  });
+
+  it('authorizes URL consent and copies the link without opening the browser', async () => {
+    const signInUrl = 'https://platform.minimaxi.com/oauth/device?user_code=ABCD1234';
+    const { openSpy, copiedTexts, store, machineId, findButton } = setupClipboardAndStore();
+    let onProgress: authenticationHook.MachineAcpAuthenticationArgs['onProgress'];
+    const submitAuthenticationInput = vi.fn(async () => {});
+    vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
+      startAuthentication: (args) => {
+        onProgress = args.onProgress;
+        return {
+          requestId: 'auth-minimax-1',
+          promise: new Promise<MachineAcpAuthenticateResponse>(() => {}),
+        };
+      },
+      cancelAuthentication: vi.fn(),
+      submitAuthorizationCode: vi.fn(),
+      submitAuthenticationInput,
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <Provider store={store}>
+            <AcpAuthenticationPanel
+              machineId={machineId}
+              configId={'provider-minimax' as AgentConfigId}
+              cliType="builtin"
+              agentType="minimax"
+              disableAutoOpenBrowser
+            />
+          </Provider>
+        );
+      });
+
+      await act(async () => findButton('Sign in with MiniMax')?.click());
+      await act(async () => {
+        onProgress?.({
+          type: 'machine/acp-authentication-progress',
+          machineId,
+          agentType: 'minimax',
+          requestId: 'auth-minimax-1',
+          status: 'authorization',
+          authorizationUrl: signInUrl,
+          userCode: 'ABCD1234',
+          requiresAuthorizationConsent: true,
+          interactionId: 'consent-minimax',
+        });
+      });
+
+      expect(findButton('Authorize and copy link')).toBeDefined();
+      expect(findButton('Authorize and open page')).toBeDefined();
+
+      await act(async () => findButton('Authorize and copy link')?.click());
+      expect(copiedTexts).toEqual([signInUrl]);
+      expect(submitAuthenticationInput).toHaveBeenCalledWith({
+        machineId,
+        authenticationRequestId: 'auth-minimax-1',
+        interactionId: 'consent-minimax',
+        input: { action: 'accept' },
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(findButton('Copied link')).toBeDefined();
+      expect(findButton('Open authorization page')).toBeDefined();
+    } finally {
+      Reflect.deleteProperty(window, '__LODY_CLIPBOARD__');
+    }
+  });
 });

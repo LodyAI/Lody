@@ -2454,6 +2454,45 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     expect(thrown).toBeInstanceOf(CloudMachineScheduleAlarmError);
     expect((thrown as Error).message).toContain(en['cloudMachines.schedules.syncFailed']);
   });
+
+  it('keeps hook order stable when cloud mutation capability changes across renders', async () => {
+    let api: ReturnType<typeof useCloudMachineScheduleAlarms> | null = null;
+    function Probe() {
+      api = useCloudMachineScheduleAlarms();
+      return null;
+    }
+
+    const customCloudPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useMutation: (() => async () => ({ synced: true })) as NonNullable<
+          typeof TEST_CLOUD_PLATFORM.cloudApi
+        >['useMutation'],
+      },
+    };
+
+    const renderWithPlatform = async (platform: typeof TEST_CLOUD_PLATFORM | null) => {
+      await act(async () => {
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <I18nextProvider i18n={i18nInstance}>
+              <Provider store={store}>
+                <Probe />
+              </Provider>
+            </I18nextProvider>
+          </PlatformContext.Provider>
+        );
+      });
+    };
+
+    await renderWithPlatform(customCloudPlatform);
+    expect(api).not.toBeNull();
+    await renderWithPlatform(null);
+    expect(api).not.toBeNull();
+    await renderWithPlatform(TEST_CLOUD_PLATFORM);
+    expect(api).not.toBeNull();
+  });
 });
 
 describe('schedule header Windows caption clearance', () => {

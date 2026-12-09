@@ -220,6 +220,7 @@ export * from './schedule-control';
 export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
+export * from './agent-account-profile';
 export * from './ios-simulator';
 export * from './session-acp-identity';
 

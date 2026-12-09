@@ -443,17 +443,33 @@ export class GitHubFileTooLargeError extends Error {
   }
 }
 
+const GITHUB_API_VERSION = '2022-11-28';
+/** Merge queue and stacked-PR reads/actions need the newer REST version. */
+const GITHUB_MERGE_QUEUE_API_VERSION = '2026-03-10';
+
 const GITHUB_API_HEADERS = {
   accept: 'application/vnd.github+json',
-  'x-github-api-version': '2022-11-28',
 } as const;
 
 export interface GitHubReadRequestOptions {
   cache?: RequestCache;
 }
 
-function authHeaders(token: string) {
-  return { ...GITHUB_API_HEADERS, ...(token ? { authorization: `Bearer ${token}` } : {}) };
+/**
+ * Build request headers with exactly one API version header. Header names are
+ * case-insensitive on the wire, so an override spelled differently from the
+ * default would otherwise be sent twice and GitHub rejects the joined value
+ * (e.g. `2022-11-28,2026-03-10`) with a 400.
+ */
+function authHeaders(
+  token: string,
+  apiVersion: string = GITHUB_API_VERSION
+): Record<string, string> {
+  return {
+    ...GITHUB_API_HEADERS,
+    'x-github-api-version': apiVersion,
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  };
 }
 
 const DEFAULT_GITHUB_FILE_READ_MAX_BYTES = 1024 * 1024;
@@ -1364,7 +1380,7 @@ async function githubFetchFileBodyAtCommit<T>(
     headers: {
       accept: 'application/vnd.github.raw',
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      'x-github-api-version': '2022-11-28',
+      'x-github-api-version': GITHUB_API_VERSION,
     },
   });
 
@@ -2350,7 +2366,7 @@ export async function githubFetchPullRequestDetails(
     `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}`,
     token,
     GithubPullRequestDetailsSchema,
-    { ...options, headers: { 'x-github-api-version': '2026-03-10' } }
+    { ...options, headers: { 'x-github-api-version': GITHUB_MERGE_QUEUE_API_VERSION } }
   );
   if (token && details.state === 'open' && !details.merged) {
     try {
@@ -2389,7 +2405,7 @@ export async function githubFetchPullRequestDetails(
           })
         ),
       }),
-      { ...options, headers: { 'x-github-api-version': '2026-03-10' } }
+      { ...options, headers: { 'x-github-api-version': GITHUB_MERGE_QUEUE_API_VERSION } }
     );
     return {
       ...details,
@@ -2634,7 +2650,9 @@ export class GitHubMergeError extends Error {
 }
 
 export function isGitHubAutoMergeCleanStatusError(error: unknown): boolean {
-  return error instanceof GitHubMergeError && /pull request is in clean status/i.test(error.message);
+  return (
+    error instanceof GitHubMergeError && /pull request is in clean status/i.test(error.message)
+  );
 }
 
 /**
@@ -2768,7 +2786,7 @@ async function githubEnqueuePullRequest(
 ): Promise<GitHubMergeResult> {
   const endpoint = `${mergeUrl}-async`;
   const signal = AbortSignal.timeout(15_000);
-  const headers = { ...authHeaders(token), 'X-GitHub-Api-Version': '2026-03-10' };
+  const headers = authHeaders(token, GITHUB_MERGE_QUEUE_API_VERSION);
   let response = await fetch(endpoint, {
     method: 'PUT',
     headers: { ...headers, 'content-type': 'application/json' },

@@ -338,6 +338,10 @@ export const StatusPopoverLocalExpired: Story = {
   args: LocalShareExpired.args,
   play: openStatusPopover,
 };
+export const StatusPopoverLocalFailed: Story = {
+  args: LocalShareFailed.args,
+  play: openStatusPopover,
+};
 export const StatusPopoverNarrow: Story = {
   args: RemoteExpired.args,
   parameters: { viewport: { defaultViewport: 'mobile1' } },

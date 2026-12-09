@@ -686,6 +686,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 }: SidebarUpdatedSessionListProps) {
   const preserveOrder = grouping === 'manual';
   const effectiveShowStatusActions = showStatusActions ?? grouping === 'status';
+  const isPinSection = pinSectionId !== undefined && pinSectionId !== FOCUS_SECTION_DND_KEY;
   const pinDrag = usePinnedDropGap(items, onDropPinnedSession, pinSectionId ?? null);
   const { t } = useTranslation();
   const showBranchContext = useAtomValue(sidebarShowBranchNamesAtom);
@@ -1042,14 +1043,18 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onSetParentConversation={onSetItemParentConversation}
                             onTogglePin={onTogglePinItem}
                             onSnooze={effectiveShowStatusActions ? onSnoozeItem : undefined}
-                            onSettle={effectiveShowStatusActions ? onSettleItem : undefined}
+                            onSettle={
+                              effectiveShowStatusActions && (!isPinSection || node.item.isPinned)
+                                ? onSettleItem
+                                : undefined
+                            }
                             onMoveToFocus={
                               effectiveShowStatusActions ? onMoveItemToFocus : undefined
                             }
                             onBeginCustomSnooze={
                               effectiveShowStatusActions ? beginCustomSnooze : undefined
                             }
-                            showSnoozeCountdown={effectiveShowStatusActions}
+                            showSnoozeCountdown={effectiveShowStatusActions && !isPinSection}
                             showStatusActions={effectiveShowStatusActions}
                             onCopyUrl={onCopyItemUrl}
                             onShareWithTeam={onShareItemWithTeam}
@@ -1361,10 +1366,14 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       ? formatSnoozeCountdown(item.snoozedUntil, nowMs)
       : null;
   const canSnooze = !readOnly && typeof onSnooze === 'function';
-  const canSettle = !readOnly && typeof onSettle === 'function' && statusGroup !== 'settled';
+  const canSettle =
+    !readOnly &&
+    typeof onSettle === 'function' &&
+    (Boolean(item.isPinned) || statusGroup !== 'settled');
   // The Status view trades Archive's two-step destructive action for a
-  // one-click Settle on rows that are still open; only a Settled row keeps
-  // Archive in the hover slot. Other organize modes always show Archive.
+  // one-click Settle on Focus/Later rows and pinned rows in custom pin
+  // sections; Settled rows and the default Pinned section keep Archive in
+  // the hover slot. Other organize modes always show Archive.
   const showInlineSettle = canSettle && !isMobile && showStatusActions;
   const showInlineArchive = canArchive && !isMobile && !showInlineSettle;
   const canMoveToFocus =
@@ -1847,7 +1856,14 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             }
           />
         ) : null}
-        {(openedByOpener || canTogglePin || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          canTogglePin ||
+          canSnooze ||
+          canSettle ||
+          canMoveToFocus ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (canCopyUrl || branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1898,6 +1914,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         ) : null}
         {(openedByOpener ||
           canTogglePin ||
+          canSnooze ||
+          canSettle ||
+          canMoveToFocus ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1928,6 +1947,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         <SessionWindowMenuItem sessionId={item.id} />
         {(openedByOpener ||
           canTogglePin ||
+          canSnooze ||
+          canSettle ||
+          canMoveToFocus ||
           canMarkUnread ||
           canRename ||
           canSetParent ||

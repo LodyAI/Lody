@@ -30,3 +30,4 @@ export {
 export { formatKeyBinding, formatKeyParts } from './format';
 export { canonicalizeBinding } from './key-matcher';
 export { getPlatform, getRuntime, isMac } from './platform';
+export { isPreviewFocusCaptured } from './preview-focus-capture';

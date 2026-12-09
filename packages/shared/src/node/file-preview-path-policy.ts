@@ -337,6 +337,7 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'run',
   'sorbet',
   'codex-profiles',
+  'agent-profiles',
   'magpie',
   'deepseek-harness',
   'share-delivery-keys',

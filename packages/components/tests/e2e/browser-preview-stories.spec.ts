@@ -19,6 +19,7 @@ test('Browser Preview stories render, complete their interactions and expose rec
       // A fresh context also isolates next-themes, locale and resume-state caches.
       const context = await browser.newContext({
         baseURL: testInfo.project.use.baseURL,
+        permissions: ['clipboard-read', 'clipboard-write'],
         viewport: {
           width:
             id.endsWith('--mobile-expired') || id.endsWith('--status-popover-narrow') ? 390 : 1000,
@@ -66,6 +67,27 @@ test('Browser Preview stories render, complete their interactions and expose rec
         }
         if (id.includes('--status-popover-')) {
           await expect(page.getByRole('dialog')).toBeVisible();
+        }
+        if (id.endsWith('--status-popover-local-failed') || id.endsWith('--long-diagnostic')) {
+          const diagText = page.getByTestId('preview-diagnostic-text');
+          const copyBtn = page.getByTestId('preview-diagnostic-copy');
+          await expect(diagText).toBeVisible();
+          await expect(copyBtn).toBeVisible();
+          const expectedText = (await diagText.textContent()) ?? '';
+          expect(expectedText.length).toBeGreaterThan(0);
+          expect(
+            await diagText.evaluate((el) => getComputedStyle(el).userSelect)
+          ).toBe('text');
+          expect(
+            await copyBtn.evaluate((el) => getComputedStyle(el).userSelect)
+          ).toBe('none');
+          await copyBtn.focus();
+          await page.keyboard.press(
+            id.endsWith('--long-diagnostic') ? 'Space' : 'Enter'
+          );
+          await expect(copyBtn).toHaveAttribute('data-copied', 'true');
+          expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(expectedText);
+          await expect(page.getByRole('button', { name: 'Restore preview' })).toBeEnabled();
         }
         await page.evaluate(() => document.fonts.ready);
         await page.screenshot({ path: testInfo.outputPath(`${id}.png`), animations: 'disabled' });
