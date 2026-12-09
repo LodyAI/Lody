@@ -46,6 +46,7 @@
 
 .home-shell {
   position: relative;
+  z-index: 1;
   width: var(--site-content-width);
   margin: 0 auto;
 }
@@ -449,6 +450,30 @@
   padding: clamp(1rem, 3vh, 2rem) 0 clamp(6.75rem, 15vh, 10.5rem);
 }
 
+.home-stage::before {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  content: '';
+  background: radial-gradient(
+    ellipse 76% 52% at 50% 42%,
+    hsl(35 24% 91.2% / 0.56) 0%,
+    hsl(36 22% 94% / 0.24) 44%,
+    transparent 74%
+  );
+}
+
+html.dark .home-stage::before {
+  background: radial-gradient(
+    ellipse 76% 54% at 50% 42%,
+    hsl(214 36% 74% / 0.068) 0%,
+    hsl(216 28% 62% / 0.032) 34%,
+    hsl(220 22% 50% / 0.01) 58%,
+    transparent 76%
+  );
+}
+
 .home-stage__bar {
   display: flex;
   align-items: center;
@@ -536,6 +561,121 @@ html:not(.dark) .home-stage__shot--dark {
 .home-section {
   position: relative;
   padding: clamp(6.75rem, 16vh, 10.75rem) 0;
+}
+
+/* Gallery studio lighting: alternating tonal luminance bands with soft overhead
+   domes and edge-tapered specular hairlines. Pure CSS gradients (zero blur/WebGL). */
+.home-community::before,
+.home-remote::before,
+.home-roles::before,
+.home-security::before,
+.home-cta::before {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 0;
+  height: 1px;
+  pointer-events: none;
+  content: '';
+  background: linear-gradient(
+    90deg,
+    hsl(28 16% 24% / 0.03) 0%,
+    hsl(28 16% 24% / 0.06) 24%,
+    hsl(28 16% 24% / 0.12) 50%,
+    hsl(28 16% 24% / 0.06) 76%,
+    hsl(28 16% 24% / 0.03) 100%
+  );
+}
+
+html.dark .home-community::before,
+html.dark .home-remote::before,
+html.dark .home-roles::before,
+html.dark .home-security::before,
+html.dark .home-cta::before {
+  background: linear-gradient(
+    90deg,
+    hsl(214 24% 78% / 0.03) 0%,
+    hsl(214 30% 82% / 0.065) 24%,
+    hsl(214 34% 88% / 0.16) 50%,
+    hsl(214 30% 82% / 0.065) 76%,
+    hsl(214 24% 78% / 0.03) 100%
+  );
+}
+
+.home-community::after,
+.home-roles::after,
+.home-security::after {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  content: '';
+  background-image:
+    radial-gradient(
+      ellipse 68% 40% at 50% 0%,
+      hsl(42 68% 100% / 0.85) 0%,
+      hsl(40 50% 99% / 0.34) 36%,
+      transparent 72%
+    ),
+    linear-gradient(
+      180deg,
+      hsl(36 22% 94.4% / 0.62) 0%,
+      hsl(36 20% 96% / 0.26) 44%,
+      transparent 90%
+    );
+}
+
+html.dark .home-community::after,
+html.dark .home-roles::after,
+html.dark .home-security::after {
+  background-image:
+    radial-gradient(
+      ellipse 68% 42% at 50% 0%,
+      hsl(214 38% 78% / 0.078) 0%,
+      hsl(216 32% 66% / 0.04) 26%,
+      hsl(220 26% 54% / 0.015) 52%,
+      transparent 76%
+    ),
+    linear-gradient(
+      180deg,
+      hsl(222 16% 9.2% / 0.56) 0%,
+      hsl(222 15% 7.6% / 0.26) 46%,
+      transparent 92%
+    );
+}
+
+.home-remote::after,
+.home-cta::after {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  content: '';
+  background-image:
+    radial-gradient(
+      ellipse 72% 48% at 50% 0%,
+      hsl(42 72% 100% / 0.92) 0%,
+      hsl(40 55% 99% / 0.4) 38%,
+      transparent 74%
+    ),
+    linear-gradient(180deg, hsl(36 24% 94% / 0.68) 0%, hsl(36 20% 96% / 0.3) 48%, transparent 92%);
+}
+
+html.dark .home-remote::after,
+html.dark .home-cta::after {
+  background-image:
+    radial-gradient(
+      ellipse 72% 48% at 50% 0%,
+      hsl(212 42% 78% / 0.1) 0%,
+      hsl(216 34% 66% / 0.052) 26%,
+      hsl(220 26% 52% / 0.018) 52%,
+      transparent 78%
+    ),
+    linear-gradient(
+      180deg,
+      hsl(222 16% 9.6% / 0.62) 0%,
+      hsl(222 15% 7.8% / 0.3) 48%,
+      transparent 94%
+    );
 }
 
 .home-split {
