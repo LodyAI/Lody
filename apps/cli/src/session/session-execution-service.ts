@@ -1811,26 +1811,21 @@ export class SessionExecutionService {
 
   private async markPromptWorkingEnded(
     sessionId: SessionId,
-    sessionDoc: SessionDocument,
-    userId: string,
-    triggerReason: string
+    sessionDoc: SessionDocument
   ): Promise<void> {
     try {
       // Prompt exit is one phase change, shared by both completion paths.
       // Do not pass detail and do not call this per token or chunk.
+      // Live Activity sync runs once at turn completion after finalization and
+      // completion publication settle (via `onTurnOutcome` or the turn-exit fallback),
+      // avoiding duplicate pushes and premature pre-finalization snapshots.
       this.deps.setSessionActivePresencePhase(sessionId, 'finalizing');
       await sessionDoc.setStatus(SessionStatusFactory.idle());
     } catch (error) {
       this.deps.logger.warn(
         `[${sessionId}] Failed to mark prompt idle: ${formatErrorMessage(error)}`
       );
-      return;
     }
-    this.scheduleLiveActivitySummarySync(userId, {
-      sessionId,
-      triggerReason,
-      status: 'idle',
-    });
   }
 
   // --- Analytics helpers (spec §5b) -----------------------------------------
@@ -5083,14 +5078,6 @@ export class SessionExecutionService {
     );
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
-    const requesterUserId = this.turnControl.get(sessionId)?.data.invocation?.requesterUserId;
-    if (requesterUserId) {
-      this.scheduleLiveActivitySummarySync(requesterUserId, {
-        sessionId,
-        triggerReason: 'turn_error',
-        status: 'idle',
-      });
-    }
   }
 
   private refreshCodeCollabSharedStateAfterTurn(sessionId: SessionId): void {
@@ -5278,14 +5265,6 @@ export class SessionExecutionService {
       // unpublished work behind a PR that looks current.
       await this.syncWorkspaceGitStateOnce(sessionId, turnId, session, signal);
       await sessionDoc.setStatus(SessionStatusFactory.idle());
-      const requesterUserId = this.getTurnRuntime(sessionId, turnId)?.invocation?.requesterUserId;
-      if (requesterUserId) {
-        this.scheduleLiveActivitySummarySync(requesterUserId, {
-          sessionId,
-          triggerReason: 'turn_cancelled',
-          status: 'idle',
-        });
-      }
       this.deps.touchSession(sessionId);
       return true;
     };
@@ -6655,8 +6634,25 @@ export class SessionExecutionService {
         }
         for (const run of runtime.afterRelease.splice(0))
           void this.ownBookkeeping(sessionId, Promise.resolve().then(run));
+        const syncTurnExitLiveActivityFallback = () => {
+          const requesterUserId = runtime.invocation?.requesterUserId;
+          if (!requesterUserId) return;
+          this.scheduleLiveActivitySummarySync(requesterUserId, {
+            sessionId,
+            triggerReason: runtime.cancelRequested
+              ? 'turn_cancelled'
+              : completion
+                ? 'prompt_completed'
+                : 'turn_ended',
+            status: 'idle',
+          });
+        };
         const notify = async () => {
-          if (fact) await this.publishTurnOutcomeFact(fact);
+          if (fact) {
+            await this.publishTurnOutcomeFact(fact);
+          } else {
+            syncTurnExitLiveActivityFallback();
+          }
         };
         const own = (work: Promise<unknown>) => {
           const owned = Promise.allSettled([work]);
@@ -6679,9 +6675,9 @@ export class SessionExecutionService {
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
             notify:
-              fact?.outcome.kind !== 'succeeded'
+              fact && fact.outcome.kind !== 'succeeded'
                 ? async () => {}
-                : settlement === 'interrupted'
+                : fact && settlement === 'interrupted'
                   ? () =>
                       this.publishTurnOutcomeFact({
                         ...fact,
@@ -6736,7 +6732,9 @@ export class SessionExecutionService {
               clearPendingSettle();
             });
         } else if (completion) own(publishCompletion('settled', completedAt));
-        if (fact?.outcome.kind !== 'succeeded') own(notify());
+        if ((fact && fact.outcome.kind !== 'succeeded') || (!fact && !completion)) {
+          own(notify());
+        }
       }
     }
   }
@@ -8636,13 +8634,7 @@ export class SessionExecutionService {
           self.deps.logger,
           'execution.mark_prompt_completed',
           { sessionId, turnId: completedTurnId },
-          async () =>
-            await self.markPromptWorkingEnded(
-              sessionId,
-              sessionDoc,
-              completedRequesterUserId,
-              'prompt_completed'
-            )
+          async () => await self.markPromptWorkingEnded(sessionId, sessionDoc)
         )
       );
 
@@ -9622,13 +9614,7 @@ export class SessionExecutionService {
               self.deps.logger,
               'execution.mark_prompt_completed',
               { sessionId, turnId: completedTurnId },
-              async () =>
-                await self.markPromptWorkingEnded(
-                  sessionId,
-                  sessionDoc,
-                  completedRequesterUserId,
-                  'prompt_completed'
-                )
+              async () => await self.markPromptWorkingEnded(sessionId, sessionDoc)
             )
           );
 
