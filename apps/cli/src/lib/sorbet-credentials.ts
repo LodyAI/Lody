@@ -1,20 +1,32 @@
 import { join } from 'node:path';
 import '@/agent/sorbet-oauth-flows';
-import {
-  openSorbetControl,
-  type SorbetHostSettings,
-  type SorbetHostSettingsUpdate,
-} from '@sorbetai/control';
+import { openSorbetControl, type SorbetHostSettings } from '@sorbetai/control';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type {
   SorbetCustomProviderEdit,
   SorbetCustomProviderInput,
+  SorbetHostSettingsUpdate,
 } from '@lody/shared/local-machine-rpc';
 
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 export type { SorbetHostSettings, SorbetHostSettingsUpdate };
+
+/**
+ * The wire patch's `null` means delete: control's merge has no removal
+ * spelling of its own, but an explicit `undefined` key survives its schema
+ * decode and erases the stored field. Omitted keys still merge untouched.
+ */
+function clearablePatch(
+  patch: SorbetHostSettingsUpdate
+): Parameters<Awaited<ReturnType<typeof openSorbetControl>>['hostSettings']['update']>[0] {
+  const translated: Record<string, unknown> = { ...patch };
+  for (const key of ['approvalReviewer', 'defaultChildModel'] as const) {
+    if (translated[key] === null) translated[key] = undefined;
+  }
+  return translated as never;
+}
 
 // Legacy clients strictly validate settings replies and reject new keys.
 function settingsReply(
@@ -211,7 +223,7 @@ export function createSorbetCredentialsHandler(
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return settingsReply(
-          await control.hostSettings.update(patch, { signal }),
+          await control.hostSettings.update(clearablePatch(patch), { signal }),
           patch.harnessFeedback !== undefined
         );
       } finally {

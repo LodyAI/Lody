@@ -21,7 +21,6 @@ import {
   LifeBuoy,
   MonitorSmartphone,
   Pencil,
-  Plus,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -91,16 +90,14 @@ export function Settings({
   stage,
   page,
   onPage,
-  onPair,
   onResumeSetup,
   renderEmpty,
 }: {
   stage: HarnessStage;
   page: HarnessPage;
   onPage: (page: HarnessPage) => void;
-  onPair: () => void;
   onResumeSetup?: () => void;
-  /** The pairing surface, drawn where the overview would be. */
+  /** The no-device notice, drawn where the overview would be. */
   renderEmpty?: () => ReactNode;
 }) {
   const { t } = useTranslation();
@@ -108,8 +105,6 @@ export function Settings({
   const { device, devices } = useActiveDevice();
   const [scopeKind, setScopeKind] = useState<'profile' | 'device'>('profile');
   const scope: Scope = scopeKind === 'device' && device ? { device: device.id } : 'profile';
-  const defaults = useSessionDefaults(scope);
-  const overrides = device ? defaults.overridesFor(device.id) : 0;
   const tabs = useSlidingSelection(page);
 
   const navItems: NavItem[] = [
@@ -120,47 +115,6 @@ export function Settings({
     { id: 'devices', label: t('harness.nav.devices', 'Devices'), icon: MonitorSmartphone },
     { id: 'support', label: t('harness.support.tab', 'Support'), icon: LifeBuoy },
   ];
-
-  const baseAllHint =
-    devices.length > 1
-      ? t('harness.scope.hintAllMany', 'Applies to all {{count}} devices', {
-          count: devices.length,
-        })
-      : t('harness.scope.hintAllOne', 'Applies to {{count}} device', {
-          count: Math.max(1, devices.length),
-        });
-  const scopeHint =
-    scopeKind === 'profile'
-      ? overrides && device
-        ? overrides > 1
-          ? t(
-              'harness.scope.hintAllWithOverridesMany',
-              '{{base}} · {{overrides}} overrides on {{device}}',
-              { base: baseAllHint, overrides, device: device.name }
-            )
-          : t(
-              'harness.scope.hintAllWithOverridesOne',
-              '{{base}} · {{overrides}} override on {{device}}',
-              { base: baseAllHint, overrides, device: device.name }
-            )
-        : baseAllHint
-      : overrides && device
-        ? overrides > 1
-          ? t(
-              'harness.scope.hintDeviceOverriddenMany',
-              '{{count}} overrides on {{device}} · inherits the rest',
-              { count: overrides, device: device.name }
-            )
-          : t(
-              'harness.scope.hintDeviceOverriddenOne',
-              '{{count}} override on {{device}} · inherits the rest',
-              { count: overrides, device: device.name }
-            )
-        : t(
-            'harness.scope.hintDeviceClean',
-            'Inheriting all defaults · changes apply only to {{device}}',
-            { device: device?.name ?? '' }
-          );
 
   return (
     <div {...stylex.props(settingsStyles.page)}>
@@ -224,7 +178,6 @@ export function Settings({
                   },
                 ]}
               />
-              <span {...stylex.props(settingsStyles.scopeHint)}>{scopeHint}</span>
             </div>
           </div>
         ) : null}
@@ -238,7 +191,7 @@ export function Settings({
           {page === 'providers' && stage === 'empty' && renderEmpty ? (
             renderEmpty()
           ) : page === 'devices' ? (
-            <Devices onPair={onPair} />
+            <Devices />
           ) : page === 'providers' ? (
             <Section
               title={t('harness.nav.providers', 'Providers')}
@@ -408,7 +361,7 @@ function NavRows({
 
 /* ── devices ───────────────────────────────────────────────────────────── */
 
-function Devices({ onPair }: { onPair: () => void }) {
+function Devices() {
   const { t } = useTranslation();
   const defaults = useSessionDefaults('profile');
   const { devices, machines, activeDevice, select, isLoading } = useHarnessDevices();
@@ -418,13 +371,8 @@ function Devices({ onPair }: { onPair: () => void }) {
       title={t('harness.nav.devices', 'Devices')}
       hint={t(
         'harness.devices.hint',
-        'Every machine paired to run Lody Agent. Each inherits your defaults unless overridden.'
+        'Every machine running Lody Agent in this workspace. Each inherits your defaults unless overridden.'
       )}
-      aside={
-        <Button variant="primary" size="sm" onClick={onPair}>
-          <Plus size={13} /> {t('harness.device.pairAction', 'Pair a device')}
-        </Button>
-      }
     >
       <div {...stylex.props(settingsStyles.devices)}>
         <AnimatePresence initial={false}>
@@ -448,23 +396,6 @@ function Devices({ onPair }: { onPair: () => void }) {
             />
           ))}
         </AnimatePresence>
-        <motion.button
-          layout
-          type="button"
-          {...stylex.props(settingsStyles.device, settingsStyles.deviceAdd)}
-          onClick={onPair}
-          transition={soft}
-        >
-          <span {...stylex.props(settingsStyles.devicePlus)}>
-            <Plus size={16} />
-          </span>
-          <b {...stylex.props(settingsStyles.deviceAddName)}>
-            {t('harness.device.pairAction', 'Pair a device')}
-          </b>
-          <small {...stylex.props(settingsStyles.deviceAddHint)}>
-            {t('harness.devices.addHint', 'Laptop, workstation, or remote server')}
-          </small>
-        </motion.button>
       </div>
     </Section>
   );

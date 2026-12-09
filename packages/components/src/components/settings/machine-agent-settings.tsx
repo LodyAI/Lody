@@ -4,10 +4,9 @@ import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
 } from '@/hooks/use-legacy-workspace-query';
-import {
-  useLegacyWorkspaceQueriesEnabled,
-  useMachineRpcFeatureReason,
-} from '@/hooks/use-workspace-feature';
+import { useMachineRpcFeatureReason } from '@/hooks/use-workspace-feature';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
+import { resolveMachineAccess } from '@/lib/machine-access';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -1116,12 +1115,32 @@ export function MachineAgentSettings({
     [observedMachineId]
   );
 
+  const workspaceSecurity = useWorkspaceSecurityContext(workspaceId);
+  const legacyQueriesEnabled = workspaceSecurity.mode === 'plaintext';
   const sharedWithTeam = resolvedSelectedMachine
     ? (effectiveAccessByMachineId.get(resolvedSelectedMachine.id)?.sharedWithTeam ?? false)
     : false;
   const providerUnavailableReason = useMachineRpcFeatureReason(resolvedSelectedMachine?.id);
   const isLocal = !!resolvedSelectedMachine && resolvedSelectedMachine.id === localMachineId;
   const isOwn = resolvedSelectedMachine ? isOwnMachine(resolvedSelectedMachine) : false;
+  const selectedMachineAccess = resolvedSelectedMachine
+    ? resolveMachineAccess({
+        machineId: resolvedSelectedMachine.id,
+        machineOwnerUserId: resolvedSelectedMachine.ownerUserId,
+        currentUserId,
+        localMachineId,
+        security: workspaceSecurity,
+        shareEvidence: {
+          kind: 'visibility_row',
+          access: effectiveAccessByMachineId.get(resolvedSelectedMachine.id),
+        },
+        isWorkspaceAdmin: canManageOthers,
+      })
+    : null;
+  const selectedCanManageResources = isOwn || selectedMachineAccess?.canManageResources === true;
+  const selectedShowReadOnlyBadge = isOwn
+    ? false
+    : (selectedMachineAccess?.showReadOnlyBadge ?? true);
   const selectedIsOnline =
     !!resolvedSelectedMachine && presumedOnlineMachineIds.has(resolvedSelectedMachine.id);
   const selectedRealIsOnline =
@@ -1144,6 +1163,7 @@ export function MachineAgentSettings({
 
   const selectedEffectiveRpcOnline =
     selectedIsOnline && (!selectedCloudMachine || selectedRealIsOnline);
+  const canManageSelectedCloudCompute = Boolean(selectedMachineAccess?.canManageCloudCompute);
   const cloudMachineDetailProps = selectedCloudMachine
     ? {
         cloudMachine: selectedCloudMachine,
@@ -1153,9 +1173,11 @@ export function MachineAgentSettings({
         isCloudWaking: selectedIsCloudWaking,
         onWakeCloudMachine: handleWakeCloudMachine,
         onRetryCloudMachineProvision: handleRetryCloudMachineProvision,
-        onSleepCloudMachine: canManageOthers ? handleSleepCloudMachine : undefined,
-        onUpdateCloudMachineSpec: canManageOthers ? handleUpdateCloudMachineSpec : undefined,
-        onRemoveCloudMachine: canManageOthers ? handleRemoveCloudMachine : undefined,
+        onSleepCloudMachine: canManageSelectedCloudCompute ? handleSleepCloudMachine : undefined,
+        onUpdateCloudMachineSpec: canManageSelectedCloudCompute
+          ? handleUpdateCloudMachineSpec
+          : undefined,
+        onRemoveCloudMachine: canManageSelectedCloudCompute ? handleRemoveCloudMachine : undefined,
       }
     : undefined;
   const ownerName = resolvedSelectedMachine
@@ -1174,17 +1196,12 @@ export function MachineAgentSettings({
       localMachineId,
       canManageAllMachines: canManageOthers,
     });
-  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
-  const selectedOwnerUserId =
-    resolvedSelectedMachine && accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId
-      ? accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId
-      : resolvedSelectedMachine?.ownerUserId;
   const selectedCanManageLifecycle =
     legacyQueriesEnabled &&
     remoteMachinesAvailable &&
     !!resolvedSelectedMachine &&
     !!currentUserId &&
-    selectedOwnerUserId === currentUserId;
+    selectedMachineAccess?.ownerUserId === currentUserId;
   // Probed for the single selected machine (both mobile detail + desktop pills).
   const selectedSupportsManagedUpdates = machineSupportsProtocolCapability(
     resolvedSelectedMachine,
@@ -1558,6 +1575,19 @@ export function MachineAgentSettings({
       setActionIntent(null);
       return;
     }
+    const canManageTargetMachine = (targetMachine: MachineViewMeta) =>
+      isOwnMachine(targetMachine) ||
+      resolveMachineAccess({
+        machineId: targetMachine.id,
+        machineOwnerUserId: targetMachine.ownerUserId,
+        currentUserId,
+        localMachineId,
+        security: workspaceSecurity,
+        shareEvidence: {
+          kind: 'visibility_row',
+          access: effectiveAccessByMachineId.get(targetMachine.id),
+        },
+      }).canManageResources;
     if (act.configId) {
       const config = allConfigs.find(
         (item) => item.id === act.configId && (!act.machineId || item.machineId === act.machineId)
@@ -1576,7 +1606,7 @@ export function MachineAgentSettings({
         return;
       }
       setActionIntent(null);
-      if (isOwnMachine(targetMachine) && !providerUnavailableReason) {
+      if (canManageTargetMachine(targetMachine) && !providerUnavailableReason) {
         openEditDialog(targetMachine, config);
       }
       return;
@@ -1594,7 +1624,7 @@ export function MachineAgentSettings({
         return;
       }
       setActionIntent(null);
-      if (!isOwnMachine(targetMachine) || providerUnavailableReason) return;
+      if (!canManageTargetMachine(targetMachine) || providerUnavailableReason) return;
       const initialForm = buildCreateFormFromLinkTarget(act.create, t);
       if (initialForm) {
         openCreateDialog(targetMachine, initialForm);
@@ -1603,8 +1633,11 @@ export function MachineAgentSettings({
   }, [
     actionIntent,
     allConfigs,
+    currentUserId,
+    effectiveAccessByMachineId,
     isLoading,
     isOwnMachine,
+    localMachineId,
     machines,
     mode,
     onSelectedMachineChange,
@@ -1614,6 +1647,7 @@ export function MachineAgentSettings({
     resolvedSelectedMachine,
     setActionIntent,
     t,
+    workspaceSecurity,
   ]);
 
   const handleDialogSubmit = useCallback(
@@ -1624,6 +1658,8 @@ export function MachineAgentSettings({
           const config: AgentConfigMeta = {
             id: payload.id,
             codexAuth: payload.codexAuth,
+            accountProfile: payload.accountProfile,
+            profileSharedAssets: payload.profileSharedAssets,
             name: payload.name,
             description: payload.description,
             cliType: payload.cliType,
@@ -1646,6 +1682,8 @@ export function MachineAgentSettings({
           await updateConfig({
             id: dialogMode.config.id as AgentConfigId,
             codexAuth: payload.codexAuth,
+            accountProfile: payload.accountProfile,
+            profileSharedAssets: payload.profileSharedAssets,
             machineId: dialogMode.config.machineId,
             name: payload.name,
             description: payload.description,
@@ -1761,6 +1799,7 @@ export function MachineAgentSettings({
         }}
         mode={dialogMode}
         machine={dialogMachine}
+        existingConfigs={allConfigs.filter((c) => c.machineId === dialogMachine.id)}
         onSubmit={handleDialogSubmit}
         onRefreshCapabilities={refreshCapabilities}
         onScanPiExtensions={
@@ -1773,6 +1812,87 @@ export function MachineAgentSettings({
         onInstallBinary={installBinary}
       />
     ) : null;
+
+  const handleInlinePing = useCallback(
+    async (machineId: MachineId) => {
+      if (pingingMachineIds.has(machineId)) return;
+      setPingingMachineIds((prev) => new Set(prev).add(machineId));
+      try {
+        const latencyMs = await pingMachine(machineId);
+        setPingLatencyByMachineId((prev) => ({ ...prev, [machineId]: latencyMs }));
+      } catch (error) {
+        toast.error(t('settings.agent.machinePing.failed', 'Failed to ping machine'), {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        setPingingMachineIds((prev) => {
+          const next = new Set(prev);
+          next.delete(machineId);
+          return next;
+        });
+      }
+    },
+    [pingMachine, pingingMachineIds, t]
+  );
+
+  // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
+  const updateMachineIds = useMemo(
+    () =>
+      new Set(
+        batchUpdateMachines
+          .filter((machine) => !!newerReleaseForMachine(machine.cliVersion, latestByChannel))
+          .map((machine) => machine.id)
+      ),
+    [batchUpdateMachines, latestByChannel]
+  );
+  const allFleetItems = useMemo(
+    () =>
+      separatesPrivateMachines
+        ? [...workspaceMachineSelectionPool, ...ownPrivateItems]
+        : workspaceMachineSelectionPool,
+    [ownPrivateItems, separatesPrivateMachines, workspaceMachineSelectionPool]
+  );
+  const filteredFleetShared = useMemo(
+    () =>
+      filterMachineFleetItems(
+        separatesPrivateMachines
+          ? workspaceMachineSelectionPool.filter((item) => item.sharedWithTeam)
+          : workspaceMachineSelectionPool,
+        {
+          preset: fleetPreset,
+          query: fleetQuery,
+          ownerUserId: ownerFilterUserId ?? undefined,
+          ownerByUserId: machineOwnerMap,
+        }
+      ),
+    [
+      fleetPreset,
+      fleetQuery,
+      ownerFilterUserId,
+      machineOwnerMap,
+      separatesPrivateMachines,
+      workspaceMachineSelectionPool,
+    ]
+  );
+  const filteredFleetPrivate = useMemo(
+    () =>
+      separatesPrivateMachines
+        ? filterMachineFleetItems(ownPrivateItems, {
+            preset: fleetPreset,
+            query: fleetQuery,
+            ownerUserId: ownerFilterUserId ?? undefined,
+            ownerByUserId: machineOwnerMap,
+          })
+        : [],
+    [
+      fleetPreset,
+      fleetQuery,
+      ownerFilterUserId,
+      machineOwnerMap,
+      ownPrivateItems,
+      separatesPrivateMachines,
+    ]
+  );
 
   if (isLoading && !hasMachines) {
     return (
@@ -1967,6 +2087,7 @@ export function MachineAgentSettings({
               key={resolvedSelectedMachine.id}
               mode="devices"
               readOnly={!isOwn}
+              showReadOnlyBadge={selectedShowReadOnlyBadge}
               machine={resolvedSelectedMachine}
               configs={configsForMachine}
               setups={setupsForMachine}
@@ -2009,7 +2130,7 @@ export function MachineAgentSettings({
                     connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
                   }
                   projectsLoading={visibleLocalProjectsLoading}
-                  readOnly={!isOwn}
+                  readOnly={!selectedCanManageResources}
                   onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
                 />
               }
@@ -2111,87 +2232,6 @@ export function MachineAgentSettings({
     </div>
   );
 
-  const handleInlinePing = useCallback(
-    async (machineId: MachineId) => {
-      if (pingingMachineIds.has(machineId)) return;
-      setPingingMachineIds((prev) => new Set(prev).add(machineId));
-      try {
-        const latencyMs = await pingMachine(machineId);
-        setPingLatencyByMachineId((prev) => ({ ...prev, [machineId]: latencyMs }));
-      } catch (error) {
-        toast.error(t('settings.agent.machinePing.failed', 'Failed to ping machine'), {
-          description: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        setPingingMachineIds((prev) => {
-          const next = new Set(prev);
-          next.delete(machineId);
-          return next;
-        });
-      }
-    },
-    [pingMachine, pingingMachineIds, t]
-  );
-
-  // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
-  const updateMachineIds = useMemo(
-    () =>
-      new Set(
-        batchUpdateMachines
-          .filter((machine) => !!newerReleaseForMachine(machine.cliVersion, latestByChannel))
-          .map((machine) => machine.id)
-      ),
-    [batchUpdateMachines, latestByChannel]
-  );
-  const allFleetItems = useMemo(
-    () =>
-      separatesPrivateMachines
-        ? [...workspaceMachineSelectionPool, ...ownPrivateItems]
-        : workspaceMachineSelectionPool,
-    [ownPrivateItems, separatesPrivateMachines, workspaceMachineSelectionPool]
-  );
-  const filteredFleetShared = useMemo(
-    () =>
-      filterMachineFleetItems(
-        separatesPrivateMachines
-          ? workspaceMachineSelectionPool.filter((item) => item.sharedWithTeam)
-          : workspaceMachineSelectionPool,
-        {
-          preset: fleetPreset,
-          query: fleetQuery,
-          ownerUserId: ownerFilterUserId ?? undefined,
-          ownerByUserId: machineOwnerMap,
-        }
-      ),
-    [
-      fleetPreset,
-      fleetQuery,
-      ownerFilterUserId,
-      machineOwnerMap,
-      separatesPrivateMachines,
-      workspaceMachineSelectionPool,
-    ]
-  );
-  const filteredFleetPrivate = useMemo(
-    () =>
-      separatesPrivateMachines
-        ? filterMachineFleetItems(ownPrivateItems, {
-            preset: fleetPreset,
-            query: fleetQuery,
-            ownerUserId: ownerFilterUserId ?? undefined,
-            ownerByUserId: machineOwnerMap,
-          })
-        : [],
-    [
-      fleetPreset,
-      fleetQuery,
-      ownerFilterUserId,
-      machineOwnerMap,
-      ownPrivateItems,
-      separatesPrivateMachines,
-    ]
-  );
-
   const renderFleetRow = (item: MachineTabItem) => {
     const meta = getAccordionMeta(item);
     return (
@@ -2226,6 +2266,7 @@ export function MachineAgentSettings({
               {...cloudMachineDetailProps}
               key={resolvedSelectedMachine.id}
               mode="devices"
+              showReadOnlyBadge={selectedShowReadOnlyBadge}
               machine={resolvedSelectedMachine}
               configs={configsForMachine}
               setups={setupsForMachine}
@@ -2288,6 +2329,7 @@ export function MachineAgentSettings({
             key={resolvedSelectedMachine.id}
             mode="devices"
             readOnly={!isOwn}
+            showReadOnlyBadge={selectedShowReadOnlyBadge}
             machine={resolvedSelectedMachine}
             configs={configsForMachine}
             setups={setupsForMachine}
@@ -2337,7 +2379,7 @@ export function MachineAgentSettings({
                   connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
                 }
                 projectsLoading={visibleLocalProjectsLoading}
-                readOnly={!isOwn}
+                readOnly={!selectedCanManageResources}
                 flush
                 onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
               />

@@ -19,6 +19,7 @@ import type { HomeNowModel } from '@/lib/home-now';
 import { HOME_NOW_COLUMN, layoutHomeNow, solveHomeNowColumn } from '@/lib/home-now-layout';
 import type { HomeWeekAgent, HomeWeekModel } from '@/lib/home-week';
 import { LANDING_STAGE_BREATHING_PX, useLandingRoom } from '../landing-stage';
+import { morph, type MorphKind } from './morph';
 import { NowBoard, NowSummary, homeNowTotals } from './now-board';
 import type { AgentIconRenderer, UsageProps } from './tiles';
 import { WeekBento, WeekSummary } from './week-bento';
@@ -33,11 +34,8 @@ const styles = stylex.create({
     padding: 0,
   },
   /*
-   * The line: one segment per board and the control that folds the open one away. Every item is
-   * a box of the same height with its content centred, so the labels, the figures and the
-   * control share one centre line. It is one phrase centred under the heading, open or folded,
-   * and nothing in it changes width with the state: both segments always carry their summaries
-   * and the control always follows them, so every press lands where the last one did.
+   * The line never changes width with the state: both segments always carry their summaries
+   * and the fold control keeps its place, so every press lands where the last one did.
    */
   line: {
     display: 'flex',
@@ -75,8 +73,7 @@ const styles = stylex.create({
     cursor: 'pointer',
     ':focus-visible': { boxShadow: `none` },
   },
-  /* The open board's segment sits on a pill in the tiles' own material: the tab the board hangs
-     from. */
+  /* The open board's segment sits on a pill: the tab the board hangs from. */
   segmentOpen: { backgroundColor: { default: 'transparent', ':hover': 'transparent' } },
   pill: {
     position: 'absolute',
@@ -255,37 +252,31 @@ export function HomeDashboard({
   const boardId = useId();
   const [ownBoard, setOwnBoard] = useState<HomeBoard | null>(defaultBoard);
   const open = board === undefined ? ownBoard : board;
-  // What the control at the end unfolds: the board that was open last.
+
   const [lastOpen, setLastOpen] = useState<HomeBoard>(open ?? DEFAULT_HOME_BOARD);
 
   const sectionRef = useRef<HTMLElement>(null);
+  const lineRef = useRef<HTMLDivElement>(null);
   const boardRef = useRef<HTMLDivElement>(null);
   const dashboardRoom = useLandingRoom(sectionRef);
   const room = dashboardRoom == null ? null : Math.max(0, dashboardRoom - LINE_AND_GAP_PX);
   const [uiFontPx, setUiFontPx] = useState(14);
-  // The rows a column may show: what the window's room allows. The board's own height is
-  // measured, so the room (not a reserved tallest board) is what caps the rows.
   const rowsRoom =
     room == null ? null : Math.floor((room - NOW_COLUMN_GAPS_PX) / nowRowPx(uiFontPx));
-  // The board's height, measured: the slot holds the board's own box, so an open board is
-  // exactly as tall as what it shows. Reserving the tallest board the lists could make left
-  // the rest of the space empty under the tiles — a band of nothing between the board and the
-  // composer, and the heading pushed up by it.
+  // The slot is the measured board height, not a reserved tallest board, so an open board is
+  // exactly as tall as what it shows.
   const [boardHeight, setBoardHeight] = useState<number | null>(null);
   const slot = boardHeight;
-  // Rows taken back after the board was measured taller than its room (the row arithmetic is
-  // close, not exact), for the room they were measured in.
+  // Rows taken back after the board measured taller than its room, for the room they were
+  // measured in (the row arithmetic is close, not exact).
   const [slack, setSlack] = useState({ room, rows: 0 });
   const slackRows = slack.room === room ? slack.rows : 0;
-  // A short stage should not turn every spare pixel into another session row. Keep a small
-  // reserve below the board once the minimum busy layout fits; taller stages still reach the
-  // same natural row budget because the board itself tops out before the available room does.
+  // A short stage keeps a small reserve below the board once the minimum busy layout fits
+  // rather than turning every spare pixel into another session row.
   const preferredRows = rowsRoom == null ? null : compactNowRows(rowsRoom);
   const maxRows = preferredRows == null ? undefined : Math.max(0, preferredRows - slackRows);
-  // Which arrangement the board speaks with: the one it showed last, unless another leaves the
-  // columns level by `HOME_NOW_SWITCH_MARGIN` rows or more. Remembered here rather than in the
-  // board so the fold's fit check and the board's own layout never disagree, and so a tile that
-  // moves moves once, for a reason the person could see.
+  // Which arrangement the board speaks with, remembered here rather than in the board so the
+  // fold's fit check and the board's own layout never disagree.
   const nowTotals = homeNowTotals(now);
   const previousColumn = useRef(HOME_NOW_COLUMN);
   const nowColumn = solveHomeNowColumn(
@@ -298,15 +289,13 @@ export function HomeDashboard({
     previousColumn.current = nowColumn;
   }, [nowColumn]);
   const nowFits = layoutHomeNow(nowTotals, usage.usage != null, maxRows, nowColumn).fits;
-  // Opened from the line although it does not fit: shown anyway until it fits again.
+
   const [forced, setForced] = useState(false);
   if (forced && nowFits) setForced(false);
   const shown = open === 'now' && !nowFits && !forced ? null : open;
-  // The open board's gap and slot, hung below what the stage centres where there is room.
   const below = shown && slot != null ? LINE_AND_GAP_PX - LINE_PX + slot : 0;
   const hang = hangPx(dashboardRoom, below);
-  // Open, part of the board hangs out of what the stage centres; folded, space is kept under the
-  // line so the page sits a little high. Both are the section's bottom margin.
+  // Both the open hang and the folded reserve are the section's bottom margin.
   const margin = shown ? -hang : foldedReservePx(dashboardRoom);
 
   useLayoutEffect(() => {
@@ -321,11 +310,42 @@ export function HomeDashboard({
     }
   }, [room, shown, nowFits, slackRows, maxRows, boardHeight]);
 
+  // The pill keeps its own transition name only across a board switch, where its
+  // snapshot glides between the segments; appearing or leaving with a fold, an own
+  // name would fade it in place instead of riding its segment's snapshot.
+  const lastShown = useRef<HomeBoard | null>(null);
+  useLayoutEffect(() => {
+    lastShown.current = shown;
+  });
+  const pillTravels = shown != null && lastShown.current != null;
+
   const show = (next: HomeBoard | null) => {
-    if (next) setLastOpen(next);
-    setForced(next === 'now' && !nowFits);
-    if (board === undefined) setOwnBoard(next);
-    onBoardChange?.(next);
+    if (next == null) {
+      // Folding: take the pill's own name off before the transition captures
+      // the open state, so it isn't a snapshot of its own fading away where the
+      // open board was; it leaves as part of its segment, which travels home.
+      const pill = sectionRef.current?.querySelector<HTMLElement>('[data-home-pill]');
+      if (pill) pill.style.viewTransitionName = 'none';
+    }
+    const order: HomeBoard[] = ['now', 'week'];
+    const kind: MorphKind =
+      next == null
+        ? 'fold'
+        : shown == null
+          ? 'unfold'
+          : order.indexOf(next) > order.indexOf(shown)
+            ? 'next'
+            : 'previous';
+    morph(
+      kind,
+      () => {
+        if (next) setLastOpen(next);
+        setForced(next === 'now' && !nowFits);
+        if (board === undefined) setOwnBoard(next);
+        onBoardChange?.(next);
+      },
+      lineRef.current
+    );
   };
 
   // Escape folds the open board from wherever the landing's focus then sits:
@@ -389,7 +409,7 @@ export function HomeDashboard({
       {...stylex.props(styles.dashboard)}
       style={margin !== 0 ? { marginBottom: margin } : undefined}
     >
-      <div data-testid="home-dashboard-line" {...stylex.props(styles.line)}>
+      <div ref={lineRef} data-testid="home-dashboard-line" {...stylex.props(styles.line)}>
         {segments.map((segment, index) => {
           const isOpen = shown === segment.id;
           return (
@@ -406,10 +426,21 @@ export function HomeDashboard({
                 aria-expanded={isOpen}
                 aria-controls={isOpen ? boardId : undefined}
                 onClick={() => show(isOpen ? null : segment.id)}
+                style={{ viewTransitionName: `home-${segment.id}-segment` }}
                 {...stylex.props(styles.segment, isOpen && styles.segmentOpen)}
               >
-                {isOpen ? <span aria-hidden="true" {...stylex.props(styles.pill)} /> : null}
-                <span {...stylex.props(styles.segmentLabel, isOpen && styles.segmentLabelOpen)}>
+                {isOpen ? (
+                  <span
+                    aria-hidden="true"
+                    data-home-pill=""
+                    {...stylex.props(styles.pill)}
+                    style={{ viewTransitionName: pillTravels ? 'home-pill' : undefined }}
+                  />
+                ) : null}
+                <span
+                  style={{ viewTransitionName: `home-${segment.id}-label` }}
+                  {...stylex.props(styles.segmentLabel, isOpen && styles.segmentLabelOpen)}
+                >
                   {segment.label}
                 </span>
                 {/* Open or folded, the summary stays, so the segments never change width. */}
@@ -418,7 +449,11 @@ export function HomeDashboard({
             </Fragment>
           );
         })}
-        <span data-testid="home-dashboard-fold-slot" {...stylex.props(styles.end)}>
+        <span
+          data-testid="home-dashboard-fold-slot"
+          style={{ viewTransitionName: 'home-fold' }}
+          {...stylex.props(styles.end)}
+        >
           <Tooltip.Root>
             <Tooltip.Trigger
               data-testid="home-dashboard-fold"
@@ -445,7 +480,12 @@ export function HomeDashboard({
           data-testid="home-dashboard-slot"
           style={slot == null ? undefined : { minHeight: slot }}
         >
-          <div id={boardId} ref={boardRef} data-testid="home-dashboard-board">
+          <div
+            id={boardId}
+            ref={boardRef}
+            data-testid="home-dashboard-board"
+            style={{ viewTransitionName: 'home-board' }}
+          >
             {shown === 'now' ? (
               <NowBoard
                 model={now}

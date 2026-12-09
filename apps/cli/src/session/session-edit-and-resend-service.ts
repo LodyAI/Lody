@@ -34,7 +34,7 @@ import { formatErrorMessage } from '@/utils/format-error';
 import type { SessionExecutionService } from './session-execution-service';
 import type { ISession, SessionManager } from './session-manager';
 import type { SessionUserResolver } from './session-user-resolver';
-import { createSessionBackend, type SessionBackend } from './session-backend';
+import { createSessionBackend, type SessionHistoryReadPort } from './session-backend';
 
 function isSameSessionProviderBinding(
   a: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>,
@@ -48,7 +48,7 @@ function isSameSessionProviderBinding(
 }
 
 const readEditableHistory = async (
-  backend: Pick<SessionBackend, 'history' | 'readHistoryQuery'>
+  backend: Pick<SessionHistoryReadPort, 'history' | 'readHistoryQuery'>
 ) =>
   typeof backend.readHistoryQuery === 'function'
     ? await backend.readHistoryQuery()

@@ -125,8 +125,7 @@ const ONE_MACHINE: RemoteDirectoryPickerMachine[] = [
     id: 'm_macbook' as MachineId,
     name: 'MacBook Pro',
     online: true,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
 ];
@@ -137,15 +136,13 @@ const MANY_MACHINES: RemoteDirectoryPickerMachine[] = [
     id: 'm_build' as MachineId,
     name: 'build-server-01',
     online: true,
-    ownerName: 'Alex Chen',
-    canAddProjects: false,
+    ownership: { kind: 'teammate', ownerName: 'Alex Chen' },
   },
   {
     id: 'm_old' as MachineId,
     name: 'old-laptop',
     online: false,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
 ];

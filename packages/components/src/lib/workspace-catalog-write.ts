@@ -23,6 +23,7 @@ import {
   type WorkspaceProject,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
+import { resolveMachineAccess, type WorkspaceSecurityContext } from './machine-access';
 
 /**
  * Catalog mutations: durable locally, shared optimistically.
@@ -194,7 +195,12 @@ export const deleteWorkspaceMemberGitIdentity = (
  * repository is connected to.
  */
 export type ProjectMcpDefaultAccess =
-  | { kind: 'local'; currentUserId: string | null; machineOwnerUserId: string | null }
+  | {
+      kind: 'local';
+      currentUserId: string | null;
+      machineOwnerUserId: string | null;
+      workspaceMode: WorkspaceSecurityContext['mode'];
+    }
   | { kind: 'github'; currentUserId: string | null; repoInWorkspace: boolean };
 
 /** The project a default belongs to; `machineId` identifies a local project only. */
@@ -225,6 +231,7 @@ export const ProjectMcpDefaultWriteError = McpDefaultWriteError;
 export type MachineMcpDefaultAccess = {
   currentUserId: string | null;
   machineOwnerUserId: string | null;
+  workspaceMode: WorkspaceSecurityContext['mode'];
   isLocalMachine?: boolean;
 };
 
@@ -237,23 +244,48 @@ export type MachineMcpDefaultManagement =
   | { kind: 'manage'; machineId: MachineId }
   | { kind: 'read_only'; reason: 'signed_out' | 'not_owner' | 'no_machine' };
 
+const MACHINE_ACCESS_PLACEHOLDER_ID = '__mcp_machine__' as MachineId;
+
+const mcpSecurityContext = (
+  workspaceMode: WorkspaceSecurityContext['mode'],
+  workspaceId: WorkspaceId | string | null | undefined
+): WorkspaceSecurityContext => {
+  const trimmed = workspaceId?.trim();
+  if (workspaceMode === 'plaintext' && trimmed) {
+    return { mode: 'plaintext', workspaceId: trimmed as WorkspaceId };
+  }
+  if (workspaceMode === 'e2ee') {
+    return { mode: 'e2ee' };
+  }
+  return { mode: 'unverified' };
+};
+
 const resolveMachineOwnerAccess = (
+  target: {
+    workspaceId: WorkspaceId | string | null | undefined;
+    machineId?: string | null;
+  },
   access: MachineMcpDefaultAccess
 ): { kind: 'manage' } | { kind: 'read_only'; reason: 'signed_out' | 'not_owner' } => {
-  if (access.machineOwnerUserId) {
-    if (!access.currentUserId) return { kind: 'read_only', reason: 'signed_out' };
-    return access.machineOwnerUserId === access.currentUserId
-      ? { kind: 'manage' }
-      : { kind: 'read_only', reason: 'not_owner' };
+  const machineId = (target.machineId?.trim() || MACHINE_ACCESS_PLACEHOLDER_ID) as MachineId;
+  const resolved = resolveMachineAccess({
+    machineId,
+    machineOwnerUserId: access.machineOwnerUserId,
+    currentUserId: access.currentUserId,
+    localMachineId: access.isLocalMachine ? machineId : null,
+    security: mcpSecurityContext(access.workspaceMode, target.workspaceId),
+    shareEvidence: { kind: 'meta_only' },
+  });
+  if (resolved.canManageResources) {
+    return { kind: 'manage' };
   }
-  if (access.isLocalMachine) return { kind: 'manage' };
   return access.currentUserId
     ? { kind: 'read_only', reason: 'not_owner' }
     : { kind: 'read_only', reason: 'signed_out' };
 };
 
 export const resolveProjectMcpDefaultManagement = (
-  target: Pick<ProjectMcpDefaultTarget, 'project' | 'machineId'>,
+  target: Pick<ProjectMcpDefaultTarget, 'workspaceId' | 'project' | 'machineId'>,
   access: ProjectMcpDefaultAccess
 ): ProjectMcpDefaultManagement => {
   const projectKey = getProjectMcpKey(target.project, target.machineId);
@@ -261,7 +293,7 @@ export const resolveProjectMcpDefaultManagement = (
     return { kind: 'read_only', reason: 'no_project' };
   }
   if (access.kind === 'local') {
-    const owned = resolveMachineOwnerAccess(access);
+    const owned = resolveMachineOwnerAccess(target, access);
     return owned.kind === 'manage' ? { kind: 'manage', projectKey } : owned;
   }
   if (!access.currentUserId) return { kind: 'read_only', reason: 'signed_out' };
@@ -271,12 +303,18 @@ export const resolveProjectMcpDefaultManagement = (
 };
 
 export const resolveMachineMcpDefaultManagement = (
-  target: { machineId: MachineId | string | null | undefined },
+  target: {
+    workspaceId: WorkspaceId | string | null | undefined;
+    machineId: MachineId | string | null | undefined;
+  },
   access: MachineMcpDefaultAccess
 ): MachineMcpDefaultManagement => {
   const trimmed = target.machineId?.trim();
   if (!trimmed) return { kind: 'read_only', reason: 'no_machine' };
-  const owned = resolveMachineOwnerAccess(access);
+  const owned = resolveMachineOwnerAccess(
+    { workspaceId: target.workspaceId, machineId: trimmed },
+    access
+  );
   return owned.kind === 'manage' ? { kind: 'manage', machineId: trimmed as MachineId } : owned;
 };
 

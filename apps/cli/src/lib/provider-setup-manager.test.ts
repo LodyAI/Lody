@@ -25,7 +25,8 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as codexProfiles from '../agent/codex-profile-store';
-import { registerCodexProfileProcess } from '../agent/codex-profile-process-usage';
+import * as agentProfiles from '../agent/agent-profile-store';
+import { registerProfileProcess } from '../agent/profile-process-usage';
 
 class FakeMachineFlock implements MachineFlockWritableFlock {
   readonly rows = new Map<string, { key: MachineFlockKey; value: unknown }>();
@@ -177,7 +178,7 @@ it.each([false, true])(
         true
       );
       if (!profile) throw new Error('Missing synthetic profile');
-      const lease = await registerCodexProfileProcess(profile, { directNative: true });
+      const lease = await registerProfileProcess(profile.profileDir, { directNative: true });
       lease.recordNativePid(process.pid);
       await manager.kick();
       expect(credentialPresent).toBe(true);
@@ -314,6 +315,10 @@ describe('ProviderSetupManager', () => {
     ],
     ['minimax', 'spawn mcode ENOENT', 'runtime-unavailable'],
     ['minimax', 'ACP handshake timed out', 'verification-failed'],
+    ['sorbet', 'spawn bwrap ENOENT', 'runtime-unavailable'],
+    ['sorbet', 'spawn socat ENOENT', 'runtime-unavailable'],
+    ['sorbet', 'bubblewrap (bwrap) not found on PATH', 'runtime-unavailable'],
+    ['sorbet', 'ACP handshake timed out', 'verification-failed'],
   ] as const)('keeps failed %s probes unpublished: %s', async (agentType, error, failureCode) => {
     const harness = createHarness({
       refreshMachineAcpCapabilities: vi.fn(async () => ({
@@ -589,5 +594,59 @@ describe('ProviderSetupManager', () => {
       });
     }
     harness.manager.stop();
+  });
+
+  it('reconciles orphaned non-Codex agent profiles and publishes verified setups with accountProfile', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-agent-setup-test-'));
+    let logoutCount = 0;
+    const store = new agentProfiles.AgentProfileStore(root, async () => {
+      logoutCount += 1;
+    });
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const orphanProfile = await store.resolve(
+        workspaceId,
+        {
+          id: 'orphan-agent-config' as AgentConfigId,
+          machineId,
+          name: 'Orphan Claude',
+          cliType: 'builtin',
+          agentType: 'claude',
+          env: {},
+          accountProfile: {
+            mode: 'oauth',
+            profileId: '2c5fa318-1744-4a5b-8d5c-9a8d8e8f1234',
+          },
+        },
+        true
+      );
+      if (!orphanProfile) throw new Error('Expected orphan profile');
+      await store.markReady(orphanProfile);
+
+      const managedSetup = createSetup('queued', {
+        name: 'Work Claude',
+        agentType: 'claude',
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '3f1d7f54-563e-47a2-bb79-4d4a64a22345',
+        },
+        profileSharedAssets: true,
+      });
+      const resolvedPending = await store.resolve(workspaceId, managedSetup.config, true);
+      if (!resolvedPending) throw new Error('Expected managed setup profile');
+      await store.markReady(resolvedPending);
+
+      const harness = createHarness();
+      seedSetup(harness.flock, managedSetup);
+      await harness.manager.kick();
+      expect(logoutCount).toBe(1);
+      const published = readState(harness.flock).config;
+      expect(published?.accountProfile).toEqual(managedSetup.config.accountProfile);
+      expect(published?.profileSharedAssets).toBe(true);
+      harness.manager.stop();
+    } finally {
+      storeSpy.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -156,6 +156,26 @@ describe('project skills helpers', () => {
     expect([...getRegisteredGlobalSkillDirs([agent])]).toEqual([DEFAULT_AGENTS_GLOBAL_SKILL_DIR]);
   });
 
+  it('maps antigravity to its workspace, gemini, shared ~/.agents/skills, and built-in dirs', () => {
+    for (const agentType of ['antigravity', 'antigravity-cli']) {
+      const agent = { cliType: 'builtin' as const, agentType };
+      expect([...getRegisteredSkillDirs([agent])].sort()).toEqual(
+        [DEFAULT_PROJECT_SKILL_DIR, '.agent/skills'].sort()
+      );
+      expect([...getRegisteredGlobalSkillDirs([agent])].sort()).toEqual(
+        [
+          DEFAULT_AGENTS_GLOBAL_SKILL_DIR,
+          '~/.gemini/antigravity-cli/skills',
+          '~/.gemini/config/skills',
+          '~/.gemini/skills',
+        ].sort()
+      );
+      expect([...getRegisteredSystemSkillDirs([agent])]).toEqual([
+        '~/.gemini/antigravity-cli/builtin/skills',
+      ]);
+    }
+  });
+
   it('registers every builtin agent type so none falls back to an unfiltered menu', () => {
     for (const { agentType } of BUILTIN_AGENTS) {
       expect(isRegisteredSkillAgentType(agentType)).toBe(true);

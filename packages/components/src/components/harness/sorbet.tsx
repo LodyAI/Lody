@@ -31,6 +31,7 @@ import {
   machineSupportsProtocolCapability,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
@@ -239,6 +240,18 @@ export function supportsSorbetHarnessFeedback(
     machine,
     localMachineId,
     SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the machine's Host-settings updates may null a field to clear it (protocol v3+). */
+export function supportsSorbetHostSettingsClear(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetHostSettings(
+    machine,
+    localMachineId,
+    SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION
   );
 }
 
@@ -627,6 +640,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   // config still reports them.
   const hostSettingsCapable = !!machine && supportsSorbetHostSettings(machine, localMachineId);
   const hostFeedbackCapable = !!machine && supportsSorbetHarnessFeedback(machine, localMachineId);
+  const hostClearCapable = !!machine && supportsSorbetHostSettingsClear(machine, localMachineId);
   useEffect(() => {
     const current = ++hostSettingsGeneration.current;
     if (effectiveLoading) {
@@ -646,6 +660,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     harness.applyHostSettings(previousSettings, true, {
       status: previousSettings ? 'ready' : 'loading',
       feedbackSupported: hostFeedbackCapable,
+      clearSupported: hostClearCapable,
     });
     void (async () => {
       try {
@@ -658,6 +673,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
           harness.applyHostSettings(result.settings, true, {
             status: 'ready',
             feedbackSupported: hostFeedbackCapable && result.settings.harnessFeedback !== undefined,
+            clearSupported: hostClearCapable,
           });
         }
       } catch {
@@ -666,6 +682,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
         harness.applyHostSettings(previousSettings, true, {
           status: 'error',
           feedbackSupported: hostFeedbackCapable,
+          clearSupported: hostClearCapable,
         });
       }
     })();
@@ -679,6 +696,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     effectiveLoading,
     hostSettingsCapable,
     hostFeedbackCapable,
+    hostClearCapable,
     workspaceScope,
     version,
     hostSettingsVersion,

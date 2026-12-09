@@ -28,7 +28,13 @@ type RepoLike = {
 
 export type AgentConfigLaunchFields = Pick<
   AgentConfigMeta,
-  'customAcp' | 'runtimeOverrides' | 'magpieGatewayUrl' | 'env' | 'codexAuth'
+  | 'customAcp'
+  | 'runtimeOverrides'
+  | 'magpieGatewayUrl'
+  | 'env'
+  | 'codexAuth'
+  | 'accountProfile'
+  | 'profileSharedAssets'
 > &
   Partial<Pick<AgentConfigMeta, 'id' | 'machineId' | 'name' | 'cliType' | 'agentType'>>;
 
@@ -79,6 +85,8 @@ function resolveSessionLaunchConfigFromSources(input: {
   return {
     config: buildSessionLaunchConfig({
       codexAuth: input.agentConfig.codexAuth,
+      accountProfile: input.agentConfig.accountProfile,
+      profileSharedAssets: input.agentConfig.profileSharedAssets,
       customAcp: input.agentConfig.customAcp,
       runtimeOverrides: input.agentConfig.runtimeOverrides,
       magpieGatewayUrl: input.agentConfig.magpieGatewayUrl,

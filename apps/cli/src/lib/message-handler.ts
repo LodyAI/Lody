@@ -227,7 +227,7 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -372,6 +372,8 @@ import { localProjectsLegacy } from '@lody/shared/node/local-project';
 import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
+  LiveActivitySyncCoordinator,
+  type LiveActivitySyncRequestOptions,
   type LiveActivitySummarySyncResult,
   type PermissionRequestNotificationInput,
 } from '@/lib/notifications';
@@ -1035,6 +1037,7 @@ export class MessageHandler {
     SessionId,
     { lastOutputAt: number; actionToolCallId?: string; actionTitle?: string }
   >();
+  private readonly liveActivitySyncCoordinator: LiveActivitySyncCoordinator;
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
@@ -4083,6 +4086,24 @@ export class MessageHandler {
     this.cloudPort = config.cloudPort;
     this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
+    this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
+      buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),
+      sendSummary: async (userId, summary) => {
+        if (!this.notificationService) {
+          return { sent: false, reason: 'notifications_disabled' };
+        }
+        return await this.notificationService.syncLiveActivitySummary({
+          workspaceId: this.workspaceId,
+          userId,
+          ...summary,
+        });
+      },
+      onError: (userId, error) => {
+        this.logger.debug(
+          `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
+        );
+      },
+    });
     this.usageTrackingService = this.cloudPort.usage;
     this.localProjectControlService = new LocalProjectControlService(this.logger);
     this.codeCollabV2DiffStore = new CodeCollabV2DiffStore(this.workspaceId);
@@ -4266,9 +4287,19 @@ export class MessageHandler {
         syncWorkspaceGitState: async (sessionId, session, signal) =>
           await this.turnPostProcessingService.syncWorkspaceGitState(sessionId, session, signal),
         onTurnOutcome: async (fact) => {
-          if (this.deletedSessionIds.has(fact.sessionId)) return;
+          if (this.deletedSessionIds.has(fact.sessionId)) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const attention = projectTurnAttention(fact);
-          if (!attention) return;
+          if (!attention) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const { scope, source, outcome } = attention;
           const presentation = await this.buildNotificationPresentation(
             source.sessionId,
@@ -5256,13 +5287,12 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote:
-                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8133,13 +8163,12 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote:
-                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -13285,7 +13314,7 @@ export class MessageHandler {
             presentation,
           });
       });
-      void this.syncLiveActivitySummary(permissionUserId);
+      void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
     // Track when permission was requested for duration calculation
@@ -13477,7 +13506,7 @@ export class MessageHandler {
           ) {
             await doc.setStatus(SessionStatusFactory.running());
             this.setSessionActivePresencePhase(sessionId, 'thinking');
-            void this.syncLiveActivitySummary(permissionUserId);
+            void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
           }
         } catch (error) {
           this.logger.debug(
@@ -13712,31 +13741,27 @@ export class MessageHandler {
       };
     }
 
-    const profileStore = getCodexProfileStore();
-    if (
-      provider &&
-      !provider.codexAuth &&
-      (await profileStore.isAccountBound({
-        workspaceId: this.workspaceId,
-        machineId: this.machineId,
-        configId: provider.id,
-      }))
-    ) {
-      return {
-        ok: false,
-        message: 'Codex account reference is missing for this provider.',
-      };
+    let managedProfile: ResolvedManagedProfile | undefined;
+    if (provider) {
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.workspaceId, machineId: this.machineId },
+          provider
+        );
+      } catch (error) {
+        if (error instanceof MissingBoundAccountProfileError) {
+          return { ok: false, message: error.message };
+        }
+        throw error;
+      }
     }
-    const codexProfile = provider?.codexAuth
-      ? await profileStore.resolve(this.workspaceId, provider)
-      : undefined;
 
     return {
       ok: true,
       launch: {
         agentConfigId: provider?.id,
         magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
         cliType,
         agentType,
         customAcp: overrides?.customAcp ?? provider?.customAcp,
@@ -14616,6 +14641,7 @@ export class MessageHandler {
     ]);
     this.logger.debug('Cleaning up message handler resources');
     this.cleanedUp = true;
+    this.liveActivitySyncCoordinator.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
     if (this.machineRpcServerRetryTimer) {
@@ -14824,7 +14850,10 @@ export class MessageHandler {
     return liveStatuses;
   }
 
-  private async buildLiveActivitySummary(userId: string): Promise<LiveActivitySummary> {
+  private async buildLiveActivitySummary(
+    userId: string,
+    previousItems: readonly LiveActivityConversationItem[] = []
+  ): Promise<LiveActivitySummary> {
     const sessionMetas = (
       await Promise.all(
         [...this.workspaceDocument.sessions.values()].map(async (sessionDoc) => {
@@ -14851,6 +14880,7 @@ export class MessageHandler {
       formatUpdatedAt: (updatedAt) => formatLiveActivityUpdatedAt(updatedAt, nowMs),
       maxItems: 4,
       liveSessionStatuses,
+      previousItems,
     });
     const statusCounts = countLiveActivityConversationStatuses({
       sessions: sessionMetas,
@@ -14887,24 +14917,14 @@ export class MessageHandler {
     return summary;
   }
 
-  private async syncLiveActivitySummary(userId: string): Promise<LiveActivitySummarySyncResult> {
+  private async syncLiveActivitySummary(
+    userId: string,
+    options?: LiveActivitySyncRequestOptions
+  ): Promise<LiveActivitySummarySyncResult> {
     if (!this.notificationService) {
       return { sent: false, reason: 'notifications_disabled' };
     }
-
-    try {
-      const summary = await this.buildLiveActivitySummary(userId);
-      return await this.notificationService.syncLiveActivitySummary({
-        workspaceId: this.workspaceId,
-        userId,
-        ...summary,
-      });
-    } catch (error) {
-      this.logger.debug(
-        `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
-      );
-      return { sent: false, reason: 'summary_build_failed' };
-    }
+    return await this.liveActivitySyncCoordinator.sync(userId, options);
   }
 
   /**
@@ -15227,4 +15247,9 @@ export class MessageHandler {
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import {
+  MissingBoundAccountProfileError,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '@/agent/managed-profile';

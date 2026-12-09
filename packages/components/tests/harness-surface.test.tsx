@@ -44,6 +44,7 @@ const machine = vi.hoisted(() => ({
     modelId: string;
     displayName: string;
   }>,
+  hostPatches: [] as Array<Record<string, unknown>>,
 }));
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
@@ -78,7 +79,13 @@ vi.mock('../src/components/harness/sorbet', () => {
     useSorbetManagementTarget: () => null,
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
-    sorbet: actions,
+    sorbet: {
+      ...actions,
+      updateHostSettings: async (patch: Record<string, unknown>) => {
+        machine.hostPatches.push(patch);
+      },
+      refreshHostSettings: () => {},
+    },
     captureSorbetActions: () => actions,
     isCurrentSorbetActions: (value: unknown) => value === actions,
   };
@@ -113,6 +120,13 @@ vi.mock('../src/atoms/agents', async () => {
         get(setups).map((setup) =>
           setup.id === id ? { ...setup, status: 'queued', attempt: setup.attempt + 1 } : setup
         )
+      );
+      return Promise.resolve();
+    }),
+    deleteProviderSetupAtom: atom(null, (get, set, id: AgentConfigId) => {
+      set(
+        setups,
+        get(setups).filter((setup) => setup.id !== id)
       );
       return Promise.resolve();
     }),
@@ -439,6 +453,183 @@ describe('harness models page', () => {
     }
   });
 
+  it('groups a multi-vendor endpoint by vendor under the endpoint, not by the id prefix', async () => {
+    // The selector's first segment is a vendor prefix (`opencode-go/…`), never
+    // the provider: the endpoint is the provider, and its several vendors each
+    // earn a sub-group so one gateway's catalogue stays navigable.
+    harness.applyRemote({
+      credentials: {},
+      customs: [
+        {
+          id: 'endpoint-uuid',
+          name: 'Magpie Gateway',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          models: [],
+        },
+      ],
+      models: [],
+      status: 'ready',
+    });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4-pro',
+          name: 'DeepSeek V4 Pro',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4-pro',
+        },
+        {
+          id: 'endpoint-uuid/opencode-go%2Fglm-5.3',
+          name: 'GLM-5.3',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/glm-5.3',
+        },
+        {
+          id: 'endpoint-uuid/codex%2Fgpt-6-sol',
+          name: 'GPT-6-Sol',
+          providerId: 'endpoint-uuid',
+          modelId: 'codex/gpt-6-sol',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    await render();
+    await act(async () => {
+      (container.querySelector('[aria-label="Main model"]') as HTMLElement).click();
+    });
+    expect(document.body.textContent).toContain('Magpie Gateway · opencode-go');
+    expect(document.body.textContent).toContain('Magpie Gateway · codex');
+    expect(document.body.textContent).not.toContain('Models\nopencode-go');
+  });
+
+  it('keeps a single-vendor endpoint as one group under its own name', async () => {
+    harness.applyRemote({
+      credentials: {},
+      customs: [
+        {
+          id: 'endpoint-uuid',
+          name: 'Magpie Gateway',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          models: [],
+        },
+      ],
+      models: [],
+      status: 'ready',
+    });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4-pro',
+          name: 'DeepSeek V4 Pro',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4-pro',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    await render();
+    await act(async () => {
+      (container.querySelector('[aria-label="Main model"]') as HTMLElement).click();
+    });
+    expect(document.body.textContent).toContain('Magpie Gateway');
+    expect(document.body.textContent).not.toContain('Magpie Gateway · opencode-go');
+  });
+
+  it('writes the stored child model by its real provider pair and clears back to the main model', async () => {
+    harness.applyHostSettings(
+      {
+        defaultChildModel: {
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      },
+      true,
+      { status: 'ready', clearSupported: true }
+    );
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4.1-flash',
+          name: 'DeepSeek V4.1 Flash',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    machine.hostPatches.length = 0;
+    await render();
+
+    // The stored reference resolves through the pool: the row names the model,
+    // not the encoded selector.
+    const picker = container.querySelector<HTMLButtonElement>('[aria-label="Subagent model"]');
+    expect(picker?.disabled).toBe(false);
+    expect(picker?.textContent).toContain('DeepSeek V4.1 Flash');
+
+    await act(async () => {
+      picker!.click();
+    });
+    const clearRow = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+      el.textContent?.includes('Same as the main model')
+    );
+    expect(clearRow).toBeTruthy();
+    await act(async () => {
+      clearRow!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      clearRow!.click();
+    });
+    expect(machine.hostPatches).toEqual([{ defaultChildModel: null }]);
+  });
+
+  it('writes a picked child model by its real provider pair, not the split selector', async () => {
+    harness.applyHostSettings({}, true, { status: 'ready', clearSupported: true });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4.1-flash',
+          name: 'DeepSeek V4.1 Flash',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    machine.hostPatches.length = 0;
+    await render();
+
+    await act(async () => {
+      (container.querySelector('[aria-label="Subagent model"]') as HTMLElement).click();
+    });
+    // A fresh pick offers no way back before anything is stored.
+    expect(
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')].some((el) =>
+        el.textContent?.includes('Same as the main model')
+      )
+    ).toBe(false);
+    await act(async () => {
+      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+        el.textContent?.includes('DeepSeek V4.1 Flash')
+      )!;
+      option.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      option.click();
+    });
+    expect(machine.hostPatches).toEqual([
+      { defaultChildModel: { providerId: 'endpoint-uuid', modelId: 'opencode-go/deepseek-v4.1-flash' } },
+    ]);
+  });
   it('says what it can when the agent advertises no models', async () => {
     withCapabilities({
       status: 'ready',
@@ -565,9 +756,12 @@ describe('harness permissions and plugins pages', () => {
             name: 'Permissions',
             type: 'select',
             currentValue: 'ask',
+            // The adapter advertises the warning-mode id, not the runtime's
+            // internal `full-access` name (Sorbet #445).
             options: [
               { value: 'ask', name: 'Ask' },
-              { value: 'full-access', name: 'Full access' },
+              { value: 'auto', name: 'Automatic review' },
+              { value: 'agent-full-access', name: 'Full access' },
             ],
           },
         ],
@@ -593,20 +787,60 @@ describe('harness permissions and plugins pages', () => {
       root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
     });
     expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
-    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(false);
 
     await act(async () => {
       card('Full access').click();
     });
 
     expect(defaultsOn('machine-a')).toEqual({
-      configOptionValues: { permission_mode: 'full-access' },
+      configOptionValues: { permission_mode: 'agent-full-access' },
     });
     expect(defaultsOn('machine-b')).toBeUndefined();
     expect(reprobed).toEqual(['machine-a']);
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
     for (const chip of container.querySelectorAll('[aria-pressed]'))
       expect((chip as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('still reads the internal full-access name runtimes before the rename stored', async () => {
+    const [first] = configs();
+    getDefaultStore().set(__agentConfigs, [
+      {
+        ...first!,
+        sessionDefaults: { configOptionValues: { permission_mode: 'full-access' } },
+      },
+      ...configs().slice(1),
+    ]);
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Full access').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('disables a card the runtime does not advertise', async () => {
+    capabilities.current = {
+      ...capabilities.current,
+      capability: sorbetEntry({
+        configOptions: [
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            type: 'select',
+            currentValue: 'ask',
+            options: [
+              { value: 'ask', name: 'Ask' },
+              { value: 'agent-full-access', name: 'Full access' },
+            ],
+          },
+        ],
+      }),
+    };
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(false);
   });
 
   it('attaches a workspace MCP server to new conversations by default', async () => {

@@ -174,6 +174,8 @@ const BUILTIN_AUTH_METHODS = {
 } satisfies Record<BuiltinCliType, readonly AuthMethod[]>;
 
 type RunningAuthentication = {
+  agentType: string;
+  slotKey: string;
   child?: ChildProcess;
   requestId: string;
   cancelled: boolean;
@@ -223,6 +225,7 @@ type ProbeBuiltinAuthenticationOptions = {
   magpieGatewayUrl?: string;
   env?: NodeJS.ProcessEnv;
   userExplicitEnv?: Record<string, string>;
+  managedProfile?: ManagedProfileExecution;
   onManagedRuntimeProgress?: Parameters<
     typeof resolveBuiltinAuthenticationProcessLaunch
   >[0]['onManagedRuntimeProgress'];
@@ -475,7 +478,7 @@ export async function probeBuiltinAuthentication(
   options.signal?.throwIfAborted();
   if (!launch) return { status: 'unknown' };
 
-  const env = await buildAuthenticationProcessEnv({
+  let env = await buildAuthenticationProcessEnv({
     launch,
     cliType: options.cliType,
     agentType: options.agentType,
@@ -483,6 +486,9 @@ export async function probeBuiltinAuthentication(
     userExplicitEnv: options.userExplicitEnv,
     resolveLoginShellEnv: options.resolveLoginShellEnv ?? getLoginShellEnvLegacy,
   });
+  if (options.managedProfile) {
+    env = buildProfileEnvironment(options.managedProfile, env);
+  }
   options.signal?.throwIfAborted();
   if (hasBuiltinEnvAuthentication(options.agentType, env)) {
     return { status: 'unknown' };
@@ -764,7 +770,7 @@ export class AcpAuthenticationManager {
     agentConfigId?: string;
     magpieGatewayUrl?: string;
     env?: Record<string, string>;
-    codexProfile?: ResolvedCodexProfile;
+    managedProfile?: ResolvedManagedProfile;
     /**
      * Sign-in method the reader picked from the advertised list, when the
      * Machine RPC carried one. Protocol-driven sign-in uses it instead of
@@ -789,7 +795,11 @@ export class AcpAuthenticationManager {
       ? getBuiltinDisplayName(options.agentType)
       : options.agentType;
 
-    if (this.runningByAgentType.has(options.agentType)) {
+    const slotKey = options.managedProfile
+      ? `profile:${options.agentConfigId ?? options.managedProfile.profile.configId}`
+      : options.agentType;
+
+    if (this.runningByAgentType.has(slotKey)) {
       return {
         success: false,
         disposition: 'error',
@@ -798,6 +808,8 @@ export class AcpAuthenticationManager {
     }
 
     const running: RunningAuthentication = {
+      agentType: options.agentType,
+      slotKey,
       requestId: options.requestId,
       cancelled: false,
       timedOut: false,
@@ -808,12 +820,10 @@ export class AcpAuthenticationManager {
     };
     // Reserve the slot before any async launch preparation. This makes
     // concurrent starts and cancellation deterministic even before spawn.
-    this.runningByAgentType.set(options.agentType, running);
+    this.runningByAgentType.set(slotKey, running);
 
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    let releaseProfile:
-      | import('./codex-profile-process-usage').CodexProfileProcessUsage
-      | undefined;
+    let preparedLaunch: PreparedProfileLaunch | undefined;
     const interruptedResult = (): AcpAuthenticationResult | null => {
       if (running.cancelled) {
         options.onProgress?.({ status: 'cancelled' });
@@ -833,8 +843,8 @@ export class AcpAuthenticationManager {
       running.abortController.abort();
       running.pendingInteraction?.resolve({ action: 'cancel' });
       running.pendingInteraction = undefined;
-      if (!running.child && this.runningByAgentType.get(options.agentType) === running) {
-        this.runningByAgentType.delete(options.agentType);
+      if (!running.child && this.runningByAgentType.get(slotKey) === running) {
+        this.runningByAgentType.delete(slotKey);
       }
       this.terminateAuthentication(options.agentType, running, 'timed out');
     }, this.authenticationTimeoutMs);
@@ -862,16 +872,6 @@ export class AcpAuthenticationManager {
         if (interruption) return interruption;
         options.onProgress?.({ status: 'authenticated' });
         return { success: true, disposition: 'authenticated' };
-      }
-      if (options.codexProfile) {
-        if (await getCodexProfileStore().isReady(options.codexProfile)) {
-          throw new Error(
-            'This provider already has a Codex account. Add a new provider to sign in to another account.'
-          );
-        }
-        releaseProfile = await registerCodexProfileProcess(options.codexProfile, {
-          directNative: true,
-        });
       }
       if (!isBuiltinAuthentication) {
         return await this.authenticateProtocolDrivenAcp(options, running);
@@ -911,7 +911,14 @@ export class AcpAuthenticationManager {
         userExplicitEnv: options.env,
         resolveLoginShellEnv: this.resolveLoginShellEnv,
       });
-      if (options.codexProfile) env = codexProfileEnvironment(options.codexProfile, env);
+      if (options.managedProfile) {
+        preparedLaunch = await prepareProfileSpawn(
+          toProfileExecution(options.managedProfile),
+          env,
+          { mode: 'native-auth', allowPending: true, logger: this.logger }
+        );
+        env = preparedLaunch.env;
+      }
       const preparationInterruption = interruptedResult();
       if (preparationInterruption) return preparationInterruption;
 
@@ -919,16 +926,14 @@ export class AcpAuthenticationManager {
       const { child } = startProcessLegacy(
         {
           command: launch.command,
-          args: options.codexProfile
-            ? ['-c', 'forced_login_method="chatgpt"', ...launch.args]
-            : launch.args,
+          args: [...(preparedLaunch?.prependArgs ?? []), ...launch.args],
           options: { cwd: os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe'] },
           processGroup: true,
         },
         toShared({ nodeProcess: this.nodeProcess })
       );
       running.child = child;
-      releaseProfile?.recordNativePid(child.pid);
+      preparedLaunch?.recordSpawnedPid(child.pid);
       child.stdin?.on('error', (error: unknown) => {
         this.logger.debug(
           `[acp-auth] ${displayName} authorization input failed: ${formatErrorMessage(error)}`
@@ -979,7 +984,9 @@ export class AcpAuthenticationManager {
         return { success: false, disposition: 'error', error };
       }
 
-      if (options.codexProfile) await getCodexProfileStore().markChatgptReady(options.codexProfile);
+      if (options.managedProfile) {
+        await markProfileAuthenticated(options.managedProfile);
+      }
 
       options.onProgress?.({ status: 'authenticated' });
       return { success: true, disposition: 'authenticated' };
@@ -991,25 +998,21 @@ export class AcpAuthenticationManager {
       return { success: false, disposition: 'error', error: message };
     } finally {
       try {
-        await releaseProfile?.();
-      } catch {
-        this.logger.warn(
-          'Codex authentication process record cleanup failed; retained for recovery'
-        );
+        await preparedLaunch?.release();
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
-        if (this.runningByAgentType.get(options.agentType) === running) {
+        if (this.runningByAgentType.get(slotKey) === running) {
           const child = running.child;
           if (child && child.exitCode == null && child.signalCode == null) {
             child.once('exit', () => {
-              if (this.runningByAgentType.get(options.agentType) === running)
-                this.runningByAgentType.delete(options.agentType);
+              if (this.runningByAgentType.get(slotKey) === running)
+                this.runningByAgentType.delete(slotKey);
             });
             // An exit may have arrived between the state check and listener registration.
             if (child.exitCode != null || child.signalCode != null)
-              this.runningByAgentType.delete(options.agentType);
+              this.runningByAgentType.delete(slotKey);
           } else {
-            this.runningByAgentType.delete(options.agentType);
+            this.runningByAgentType.delete(slotKey);
           }
         }
       }
@@ -1025,14 +1028,14 @@ export class AcpAuthenticationManager {
     if (!active) {
       return { success: true, disposition: 'not-running' };
     }
-    const { agentType, running } = active;
+    const { slotKey, agentType, running } = active;
 
     running.cancelled = true;
     running.abortController.abort();
     running.pendingInteraction?.resolve({ action: 'cancel' });
     running.pendingInteraction = undefined;
-    if (!running.child && this.runningByAgentType.get(agentType) === running) {
-      this.runningByAgentType.delete(agentType);
+    if (!running.child && this.runningByAgentType.get(slotKey) === running) {
+      this.runningByAgentType.delete(slotKey);
     }
     this.terminateAuthentication(agentType, running, 'cancelled');
     return { success: true, disposition: 'cancelled' };
@@ -1127,9 +1130,11 @@ export class AcpAuthenticationManager {
 
   private findRunningAuthentication(
     requestId: string
-  ): { agentType: string; running: RunningAuthentication } | undefined {
-    for (const [agentType, running] of this.runningByAgentType) {
-      if (running.requestId === requestId) return { agentType, running };
+  ): { slotKey: string; agentType: string; running: RunningAuthentication } | undefined {
+    for (const [slotKey, running] of this.runningByAgentType) {
+      if (running.requestId === requestId) {
+        return { slotKey, agentType: running.agentType, running };
+      }
     }
     return undefined;
   }
@@ -1163,6 +1168,7 @@ export class AcpAuthenticationManager {
       agentConfigId?: string;
       magpieGatewayUrl?: string;
       env?: Record<string, string>;
+      managedProfile?: ResolvedManagedProfile;
       methodId?: string;
       onProgress?: (event: AcpAuthenticationProgressEvent) => void;
     },
@@ -1177,7 +1183,7 @@ export class AcpAuthenticationManager {
       magpieGatewayUrl: options.magpieGatewayUrl,
       signal: running.abortController.signal,
     });
-    const env = await prepareAcpProcessEnvironmentLegacy(
+    const baseEnv = await prepareAcpProcessEnvironmentLegacy(
       launch,
       await buildAuthenticationProcessEnv({
         launch,
@@ -1192,7 +1198,7 @@ export class AcpAuthenticationManager {
     // The process stdout is the ACP JSON-RPC channel. In a headless shell,
     // TERM can make browser launchers fall back to w3m/lynx and render HTML
     // onto stdout, corrupting that channel.
-    delete env.TERM;
+    delete baseEnv.TERM;
     running.abortController.signal.throwIfAborted();
     let lastStderrTail = '';
     await withAcpSessionStartSlot(
@@ -1205,392 +1211,418 @@ export class AcpAuthenticationManager {
         await runNpxStartupWithRecovery({
           command: launch.command,
           args: launch.args,
-          env,
+          env: baseEnv,
           logger: this.logger,
           logPrefix: '[acp-auth]',
           getStderrTail: () => lastStderrTail,
           attempt: async ({ args }) => {
-            running.abortController.signal.throwIfAborted();
-            lastStderrTail = '';
-            options.onProgress?.({ status: 'starting' });
-            const child = spawnAcpProcess({
-              cliType: options.cliType,
-              agentType: options.agentType,
-              customAcp: options.customAcp,
-              runtimeOverrides: options.runtimeOverrides,
-              magpieGatewayUrl: options.magpieGatewayUrl,
-              workdir: process.cwd(),
-              env,
-              command: launch.command,
-              args: [...args],
-              spawnImpl: this.nodeProcess?.spawn,
-            });
-            running.child = child;
-            running.terminating = false;
-            child.stdout?.on('data', () => {});
-            child.stderr?.setEncoding('utf8');
-            const authorizationParser = new AcpAgentAuthorizationOutputParser();
-            child.stderr?.on('data', (chunk: string) => {
-              // Keep only an in-memory tail for the existing npx recovery
-              // classifier. Authentication process output is never forwarded
-              // into retained Machine RPC progress.
-              lastStderrTail = appendStderrTail(lastStderrTail, chunk);
-              const authorization = authorizationParser.push(chunk);
-              if (authorization && isAllowedAuthorizationUrl(authorization.authorizationUrl)) {
-                options.onProgress?.({ status: 'authorization', ...authorization });
-              }
-            });
-            const startupMonitor = createAcpStartupMonitor(
-              {
-                onExit: (listener) => {
-                  child.on('exit', listener);
-                  return () => child.off('exit', listener);
-                },
-                onError: (listener) => {
-                  child.on('error', listener);
-                  return () => child.off('error', listener);
-                },
-              },
-              {
-                sessionId: `acp-auth:${options.agentType}`,
-                command: launch.command,
-                args: [...args],
-                // Do not attach provider output to an error that crosses the
-                // Machine RPC boundary.
-                getStderrTail: () => '',
-              }
-            );
-
-            let operationFailed = false;
-            let operationError: unknown;
-            let cleanupFailed = false;
-            let cleanupError: unknown;
+            let attemptLaunch: PreparedProfileLaunch | undefined;
             try {
-              running.abortController.signal.throwIfAborted();
-              if (!child.stdin || !child.stdout) {
-                throw new Error(`${options.agentType} ACP authentication streams are unavailable`);
+              let attemptEnv = baseEnv;
+              let attemptArgs = [...args];
+              if (options.managedProfile) {
+                attemptLaunch = await prepareProfileSpawn(
+                  toProfileExecution(options.managedProfile),
+                  baseEnv,
+                  { mode: 'acp', allowPending: true, logger: this.logger }
+                );
+                attemptEnv = attemptLaunch.env;
+                attemptArgs = [...attemptLaunch.prependArgs, ...args];
               }
-              let interactionError: string | undefined;
-              const awaitElicitationInput = async (
-                signal: AbortSignal | undefined,
-                emitProgress: (interactionId: string) => void
-              ) => {
-                const interactionId = randomUUID();
-                const inputPromise = this.waitForAuthenticationInput(running, interactionId);
-                if (!inputPromise) return null;
-                let onAbort: (() => void) | undefined;
-                if (signal) {
-                  onAbort = () => {
-                    if (running.pendingInteraction?.id === interactionId) {
-                      running.pendingInteraction.resolve({ action: 'cancel' });
-                      running.pendingInteraction = undefined;
-                    }
-                  };
-                  signal.addEventListener('abort', onAbort, { once: true });
+              running.abortController.signal.throwIfAborted();
+              lastStderrTail = '';
+              options.onProgress?.({ status: 'starting' });
+              const child = spawnAcpProcess({
+                cliType: options.cliType,
+                agentType: options.agentType,
+                customAcp: options.customAcp,
+                runtimeOverrides: options.runtimeOverrides,
+                magpieGatewayUrl: options.magpieGatewayUrl,
+                workdir: process.cwd(),
+                env: attemptEnv,
+                command: launch.command,
+                args: attemptArgs,
+                spawnImpl: this.nodeProcess?.spawn,
+              });
+              running.child = child;
+              attemptLaunch?.recordSpawnedPid(child.pid);
+              running.terminating = false;
+              child.stdout?.on('data', () => {});
+              child.stderr?.setEncoding('utf8');
+              const authorizationParser = new AcpAgentAuthorizationOutputParser();
+              child.stderr?.on('data', (chunk: string) => {
+                // Keep only an in-memory tail for the existing npx recovery
+                // classifier. Authentication process output is never forwarded
+                // into retained Machine RPC progress.
+                lastStderrTail = appendStderrTail(lastStderrTail, chunk);
+                const authorization = authorizationParser.push(chunk);
+                if (authorization && isAllowedAuthorizationUrl(authorization.authorizationUrl)) {
+                  options.onProgress?.({ status: 'authorization', ...authorization });
                 }
-                emitProgress(interactionId);
-                try {
-                  return await inputPromise;
-                } finally {
-                  if (signal && onAbort) {
-                    signal.removeEventListener('abort', onAbort);
+              });
+              const startupMonitor = createAcpStartupMonitor(
+                {
+                  onExit: (listener) => {
+                    child.on('exit', listener);
+                    return () => child.off('exit', listener);
+                  },
+                  onError: (listener) => {
+                    child.on('error', listener);
+                    return () => child.off('error', listener);
+                  },
+                },
+                {
+                  sessionId: `acp-auth:${options.agentType}`,
+                  command: launch.command,
+                  args: attemptArgs,
+                  // Do not attach provider output to an error that crosses the
+                  // Machine RPC boundary.
+                  getStderrTail: () => '',
+                }
+              );
+
+              let operationFailed = false;
+              let operationError: unknown;
+              let cleanupFailed = false;
+              let cleanupError: unknown;
+              try {
+                running.abortController.signal.throwIfAborted();
+                if (!child.stdin || !child.stdout) {
+                  throw new Error(
+                    `${options.agentType} ACP authentication streams are unavailable`
+                  );
+                }
+                let interactionError: string | undefined;
+                const awaitElicitationInput = async (
+                  signal: AbortSignal | undefined,
+                  emitProgress: (interactionId: string) => void
+                ) => {
+                  const interactionId = randomUUID();
+                  const inputPromise = this.waitForAuthenticationInput(running, interactionId);
+                  if (!inputPromise) return null;
+                  let onAbort: (() => void) | undefined;
+                  if (signal) {
+                    onAbort = () => {
+                      if (running.pendingInteraction?.id === interactionId) {
+                        running.pendingInteraction.resolve({ action: 'cancel' });
+                        running.pendingInteraction = undefined;
+                      }
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
                   }
-                }
-              };
-              const handleAuthElicitation = async (
-                params: unknown,
-                signal?: AbortSignal
-              ): Promise<v2.CreateElicitationResponse & acp.CreateElicitationResponse> => {
-                if (signal?.aborted) {
-                  return { action: 'cancel' };
-                }
-                const raw = asRecord(params);
-                if (raw?.mode === 'url') {
-                  if (typeof raw.url !== 'string' || !isAllowedAuthorizationUrl(raw.url)) {
-                    const error = `${options.agentType} requested an unsafe authentication URL. Lody only opens HTTP and HTTPS authorization pages.`;
+                  emitProgress(interactionId);
+                  try {
+                    return await inputPromise;
+                  } finally {
+                    if (signal && onAbort) {
+                      signal.removeEventListener('abort', onAbort);
+                    }
+                  }
+                };
+                const handleAuthElicitation = async (
+                  params: unknown,
+                  signal?: AbortSignal
+                ): Promise<v2.CreateElicitationResponse & acp.CreateElicitationResponse> => {
+                  if (signal?.aborted) {
+                    return { action: 'cancel' };
+                  }
+                  const raw = asRecord(params);
+                  if (raw?.mode === 'url') {
+                    if (typeof raw.url !== 'string' || !isAllowedAuthorizationUrl(raw.url)) {
+                      const error = `${options.agentType} requested an unsafe authentication URL. Lody only opens HTTP and HTTPS authorization pages.`;
+                      interactionError = error;
+                      this.logger.debug(`[acp-auth] ${error}`);
+                      options.onProgress?.({ status: 'error', error });
+                      return { action: 'decline' };
+                    }
+                    const authorizationUrl = raw.url;
+                    const message =
+                      typeof raw.message === 'string'
+                        ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
+                        : undefined;
+                    const parsedUrlCode = (() => {
+                      try {
+                        const queryCode = new URL(authorizationUrl).searchParams
+                          .get('user_code')
+                          ?.trim();
+                        if (queryCode && queryCode.length <= 128) return queryCode;
+                      } catch {
+                        // URL already passed isAllowedAuthorizationUrl.
+                      }
+                      const msgCode =
+                        message &&
+                        /(?:verification|user)\s*code:\s*([A-Za-z0-9_-]{4,32})\b/iu.exec(
+                          message
+                        )?.[1];
+                      return msgCode?.trim() || undefined;
+                    })();
+                    const input = await awaitElicitationInput(signal, (interactionId) => {
+                      options.onProgress?.({
+                        status: 'authorization',
+                        authorizationUrl,
+                        ...(parsedUrlCode ? { userCode: parsedUrlCode } : {}),
+                        interactionId,
+                        message,
+                        requiresAuthorizationConsent: true,
+                      });
+                    });
+                    if (!input) return { action: 'decline' };
+                    return input.action === 'accept'
+                      ? { action: 'accept' }
+                      : input.action === 'cancel'
+                        ? { action: 'cancel' }
+                        : { action: 'decline' };
+                  }
+                  const form = toAuthenticationForm(params);
+                  if (!form) {
+                    const error = `${options.agentType} requested an unsupported authentication form or one larger than Lody's ${ACP_AUTHENTICATION_FORM_MAX_BYTES / 1024} KiB limit. Lody currently supports text, secret, and single-select fields.`;
                     interactionError = error;
                     this.logger.debug(`[acp-auth] ${error}`);
                     options.onProgress?.({ status: 'error', error });
                     return { action: 'decline' };
                   }
-                  const authorizationUrl = raw.url;
-                  const message =
-                    typeof raw.message === 'string'
-                      ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
-                      : undefined;
-                  const parsedUrlCode = (() => {
-                    try {
-                      const queryCode = new URL(authorizationUrl).searchParams
-                        .get('user_code')
-                        ?.trim();
-                      if (queryCode && queryCode.length <= 128) return queryCode;
-                    } catch {
-                      // URL already passed isAllowedAuthorizationUrl.
-                    }
-                    const msgCode =
-                      message &&
-                      /(?:verification|user)\s*code:\s*([A-Za-z0-9_-]{4,32})\b/iu.exec(
-                        message
-                      )?.[1];
-                    return msgCode?.trim() || undefined;
-                  })();
                   const input = await awaitElicitationInput(signal, (interactionId) => {
                     options.onProgress?.({
-                      status: 'authorization',
-                      authorizationUrl,
-                      ...(parsedUrlCode ? { userCode: parsedUrlCode } : {}),
+                      status: 'input-required',
                       interactionId,
-                      message,
-                      requiresAuthorizationConsent: true,
+                      message:
+                        typeof raw?.message === 'string'
+                          ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
+                          : `Enter the information requested by ${options.agentType}`,
+                      form,
                     });
                   });
                   if (!input) return { action: 'decline' };
                   return input.action === 'accept'
-                    ? { action: 'accept' }
+                    ? {
+                        action: 'accept',
+                        content: (input.content ?? {}) as Record<
+                          string,
+                          v2.ElicitationContentValue
+                        >,
+                      }
                     : input.action === 'cancel'
                       ? { action: 'cancel' }
                       : { action: 'decline' };
-                }
-                const form = toAuthenticationForm(params);
-                if (!form) {
-                  const error = `${options.agentType} requested an unsupported authentication form or one larger than Lody's ${ACP_AUTHENTICATION_FORM_MAX_BYTES / 1024} KiB limit. Lody currently supports text, secret, and single-select fields.`;
-                  interactionError = error;
-                  this.logger.debug(`[acp-auth] ${error}`);
-                  options.onProgress?.({ status: 'error', error });
-                  return { action: 'decline' };
-                }
-                const input = await awaitElicitationInput(signal, (interactionId) => {
-                  options.onProgress?.({
-                    status: 'input-required',
-                    interactionId,
-                    message:
-                      typeof raw?.message === 'string'
-                        ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
-                        : `Enter the information requested by ${options.agentType}`,
-                    form,
+                };
+
+                const stream = acp.ndJsonStream(
+                  createStdinWritableStream(child.stdin),
+                  createStdoutReadableStream(child.stdout)
+                );
+
+                let onAbort: (() => void) | undefined;
+                const abortPromise = new Promise<never>((_resolve, reject) => {
+                  if (running.abortController.signal.aborted) {
+                    reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
+                    return;
+                  }
+                  onAbort = () =>
+                    reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
+                  running.abortController.signal.addEventListener('abort', onAbort, { once: true });
+                });
+
+                const runProtocolAuth = async (): Promise<void> => {
+                  const handshake = await negotiateWireDriverOnStream({
+                    target: stream,
+                    signal: running.abortController.signal,
+                    v2InitRequest: {
+                      protocolVersion: 2,
+                      info: { name: 'lody', title: 'Lody', version: '2.0.0' },
+                      capabilities: {
+                        auth: {
+                          _meta: {
+                            'ai.lody/credential_form': { version: 1 },
+                            lody: { credentialForm: { version: 1 } },
+                          },
+                        },
+                        elicitation: { form: {}, url: {} },
+                      },
+                    },
+                    v1InitRequest: {
+                      protocolVersion: acp.PROTOCOL_VERSION,
+                      clientCapabilities: {
+                        auth: {
+                          terminal: false,
+                          _meta: { lody: { credentialForm: { version: 1 } } },
+                        },
+                        elicitation: { form: {}, url: {} },
+                      },
+                      clientInfo: { name: 'lody', title: 'Lody', version: '1' },
+                    },
+                    v2Callbacks: {
+                      sessionUpdate: async () => {},
+                      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+                      createElicitation: (params, signal) => handleAuthElicitation(params, signal),
+                    },
+                    v1Callbacks: {
+                      sessionUpdate: async () => {},
+                      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+                      createElicitation: (params, signal) => handleAuthElicitation(params, signal),
+                    },
+                    ...(launch.capabilitySourceVersion
+                      ? {
+                          versionCache: daemonProtocolVersionCache,
+                          cacheKey: {
+                            agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                            versionKey: launch.capabilitySourceVersion,
+                          },
+                        }
+                      : {}),
+                  }).catch(() => {
+                    throw new Error(
+                      `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
+                    );
                   });
-                });
-                if (!input) return { action: 'decline' };
-                return input.action === 'accept'
-                  ? {
-                      action: 'accept',
-                      content: (input.content ?? {}) as Record<string, v2.ElicitationContentValue>,
+
+                  try {
+                    const advertisedMethods: AuthMethod[] =
+                      handshake.protocolVersion === 2
+                        ? toLegacyAuthMethods(handshake.initResponse.authMethods)
+                        : [...(handshake.initResponse.authMethods ?? [])];
+
+                    const methods = advertisedMethods.filter(
+                      (method) => getAuthMethodType(method) === 'agent'
+                    );
+                    if (methods.length === 0) {
+                      const unsupportedTypes = new Set(
+                        advertisedMethods.map((method) => getAuthMethodType(method))
+                      );
+                      const hasDeprecatedEnv = unsupportedTypes.has('env_var');
+                      const hasUnsupportedTerminal = unsupportedTypes.has('terminal');
+                      throw new Error(
+                        hasDeprecatedEnv && hasUnsupportedTerminal
+                          ? `${options.agentType} only advertised deprecated env_var and unsupported terminal authentication methods`
+                          : hasDeprecatedEnv
+                            ? `${options.agentType} only advertised the deprecated ACP env_var authentication method`
+                            : hasUnsupportedTerminal
+                              ? `${options.agentType} only advertised terminal authentication, which requires an interactive terminal that is not available over Machine RPC`
+                              : `${options.agentType} did not advertise an authentication method`
+                      );
                     }
-                  : input.action === 'cancel'
-                    ? { action: 'cancel' }
-                    : { action: 'decline' };
-              };
-
-              const stream = acp.ndJsonStream(
-                createStdinWritableStream(child.stdin),
-                createStdoutReadableStream(child.stdout)
-              );
-
-              let onAbort: (() => void) | undefined;
-              const abortPromise = new Promise<never>((_resolve, reject) => {
-                if (running.abortController.signal.aborted) {
-                  reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
-                  return;
-                }
-                onAbort = () =>
-                  reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
-                running.abortController.signal.addEventListener('abort', onAbort, { once: true });
-              });
-
-              const runProtocolAuth = async (): Promise<void> => {
-                const handshake = await negotiateWireDriverOnStream({
-                  target: stream,
-                  signal: running.abortController.signal,
-                  v2InitRequest: {
-                    protocolVersion: 2,
-                    info: { name: 'lody', title: 'Lody', version: '2.0.0' },
-                    capabilities: {
-                      auth: {
-                        _meta: {
-                          'ai.lody/credential_form': { version: 1 },
-                          lody: { credentialForm: { version: 1 } },
-                        },
-                      },
-                      elicitation: { form: {}, url: {} },
-                    },
-                  },
-                  v1InitRequest: {
-                    protocolVersion: acp.PROTOCOL_VERSION,
-                    clientCapabilities: {
-                      auth: {
-                        terminal: false,
-                        _meta: { lody: { credentialForm: { version: 1 } } },
-                      },
-                      elicitation: { form: {}, url: {} },
-                    },
-                    clientInfo: { name: 'lody', title: 'Lody', version: '1' },
-                  },
-                  v2Callbacks: {
-                    sessionUpdate: async () => {},
-                    requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-                    createElicitation: (params, signal) => handleAuthElicitation(params, signal),
-                  },
-                  v1Callbacks: {
-                    sessionUpdate: async () => {},
-                    requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-                    createElicitation: (params, signal) => handleAuthElicitation(params, signal),
-                  },
-                  ...(launch.capabilitySourceVersion
-                    ? {
-                        versionCache: daemonProtocolVersionCache,
-                        cacheKey: {
-                          agentIdentityKey: `${options.cliType}:${options.agentType}`,
-                          versionKey: launch.capabilitySourceVersion,
-                        },
+                    if (
+                      new Set(methods.map((method) => method.id)).size !== methods.length ||
+                      methods.some(
+                        (method) =>
+                          typeof method.id !== 'string' ||
+                          !method.id.trim() ||
+                          method.id.length > ACP_AUTH_ID_MAX_LENGTH
+                      )
+                    ) {
+                      throw new Error(
+                        `${options.agentType} advertised invalid authentication methods`
+                      );
+                    }
+                    let methodId: string | undefined;
+                    const requestedMethodId = options.methodId?.trim() || undefined;
+                    if (
+                      requestedMethodId &&
+                      methods.some((method) => method.id === requestedMethodId)
+                    ) {
+                      methodId = requestedMethodId;
+                    }
+                    if (!methodId && methods.length === 1) {
+                      methodId = methods[0]?.id;
+                    }
+                    if (!methodId) {
+                      const interactionId = randomUUID();
+                      const inputPromise = this.waitForAuthenticationInput(running, interactionId);
+                      if (!inputPromise) {
+                        throw new Error(
+                          `${options.agentType} requested overlapping authentication interactions`
+                        );
                       }
-                    : {}),
-                }).catch(() => {
-                  throw new Error(
-                    `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
-                  );
-                });
+                      options.onProgress?.({
+                        status: 'auth-methods',
+                        interactionId,
+                        authMethods: methods,
+                      });
+                      const input = await inputPromise;
+                      if (input.action !== 'accept' || !input.methodId) {
+                        throw new DOMException('ACP authentication was cancelled', 'AbortError');
+                      }
+                      methodId = input.methodId;
+                    }
+                    const selectedMethod = methods.find((method) => method.id === methodId);
+                    if (!selectedMethod) {
+                      const advertisedMethod = advertisedMethods.find(
+                        (method) => method.id === methodId
+                      );
+                      if (advertisedMethod) {
+                        throw new Error(
+                          getAuthMethodType(advertisedMethod) === 'env_var'
+                            ? `${options.agentType} authentication method ${methodId} uses deprecated env_var authentication`
+                            : `${options.agentType} authentication method ${methodId} requires an interactive terminal that is not available over Machine RPC`
+                        );
+                      }
+                      throw new Error(
+                        `${options.agentType} no longer advertises authentication method ${methodId}`
+                      );
+                    }
+                    const sendOpts = toSendOptions(running.abortController.signal);
+                    const executeLogin =
+                      handshake.protocolVersion === 2
+                        ? handshake.connection.loginAuth({ methodId }, sendOpts)
+                        : handshake.connection.authenticate({ methodId }, sendOpts);
+                    await executeLogin.catch(() => {
+                      throw new Error(
+                        interactionError ??
+                          `${options.agentType} ACP authentication failed. Check the sign-in details and try again.`
+                      );
+                    });
+                    if (interactionError) {
+                      throw new Error(interactionError);
+                    }
+                  } finally {
+                    handshake.connection.close();
+                  }
+                };
 
                 try {
-                  const advertisedMethods: AuthMethod[] =
-                    handshake.protocolVersion === 2
-                      ? toLegacyAuthMethods(handshake.initResponse.authMethods)
-                      : [...(handshake.initResponse.authMethods ?? [])];
-
-                  const methods = advertisedMethods.filter(
-                    (method) => getAuthMethodType(method) === 'agent'
-                  );
-                  if (methods.length === 0) {
-                    const unsupportedTypes = new Set(
-                      advertisedMethods.map((method) => getAuthMethodType(method))
-                    );
-                    const hasDeprecatedEnv = unsupportedTypes.has('env_var');
-                    const hasUnsupportedTerminal = unsupportedTypes.has('terminal');
-                    throw new Error(
-                      hasDeprecatedEnv && hasUnsupportedTerminal
-                        ? `${options.agentType} only advertised deprecated env_var and unsupported terminal authentication methods`
-                        : hasDeprecatedEnv
-                          ? `${options.agentType} only advertised the deprecated ACP env_var authentication method`
-                          : hasUnsupportedTerminal
-                            ? `${options.agentType} only advertised terminal authentication, which requires an interactive terminal that is not available over Machine RPC`
-                            : `${options.agentType} did not advertise an authentication method`
-                    );
-                  }
-                  if (
-                    new Set(methods.map((method) => method.id)).size !== methods.length ||
-                    methods.some(
-                      (method) =>
-                        typeof method.id !== 'string' ||
-                        !method.id.trim() ||
-                        method.id.length > ACP_AUTH_ID_MAX_LENGTH
-                    )
-                  ) {
-                    throw new Error(
-                      `${options.agentType} advertised invalid authentication methods`
-                    );
-                  }
-                  let methodId: string | undefined;
-                  const requestedMethodId = options.methodId?.trim() || undefined;
-                  if (
-                    requestedMethodId &&
-                    methods.some((method) => method.id === requestedMethodId)
-                  ) {
-                    methodId = requestedMethodId;
-                  }
-                  if (!methodId && methods.length === 1) {
-                    methodId = methods[0]?.id;
-                  }
-                  if (!methodId) {
-                    const interactionId = randomUUID();
-                    const inputPromise = this.waitForAuthenticationInput(running, interactionId);
-                    if (!inputPromise) {
-                      throw new Error(
-                        `${options.agentType} requested overlapping authentication interactions`
-                      );
-                    }
-                    options.onProgress?.({
-                      status: 'auth-methods',
-                      interactionId,
-                      authMethods: methods,
-                    });
-                    const input = await inputPromise;
-                    if (input.action !== 'accept' || !input.methodId) {
-                      throw new DOMException('ACP authentication was cancelled', 'AbortError');
-                    }
-                    methodId = input.methodId;
-                  }
-                  const selectedMethod = methods.find((method) => method.id === methodId);
-                  if (!selectedMethod) {
-                    const advertisedMethod = advertisedMethods.find(
-                      (method) => method.id === methodId
-                    );
-                    if (advertisedMethod) {
-                      throw new Error(
-                        getAuthMethodType(advertisedMethod) === 'env_var'
-                          ? `${options.agentType} authentication method ${methodId} uses deprecated env_var authentication`
-                          : `${options.agentType} authentication method ${methodId} requires an interactive terminal that is not available over Machine RPC`
-                      );
-                    }
-                    throw new Error(
-                      `${options.agentType} no longer advertises authentication method ${methodId}`
-                    );
-                  }
-                  const sendOpts = toSendOptions(running.abortController.signal);
-                  const executeLogin =
-                    handshake.protocolVersion === 2
-                      ? handshake.connection.loginAuth({ methodId }, sendOpts)
-                      : handshake.connection.authenticate({ methodId }, sendOpts);
-                  await executeLogin.catch(() => {
-                    throw new Error(
-                      interactionError ??
-                        `${options.agentType} ACP authentication failed. Check the sign-in details and try again.`
-                    );
-                  });
-                  if (interactionError) {
-                    throw new Error(interactionError);
-                  }
+                  await Promise.race([
+                    runProtocolAuth(),
+                    abortPromise,
+                    startupMonitor.abortPromise,
+                  ]);
                 } finally {
-                  handshake.connection.close();
+                  if (onAbort) {
+                    running.abortController.signal.removeEventListener('abort', onAbort);
+                  }
                 }
-              };
-
-              try {
-                await Promise.race([runProtocolAuth(), abortPromise, startupMonitor.abortPromise]);
-              } finally {
-                if (onAbort) {
-                  running.abortController.signal.removeEventListener('abort', onAbort);
-                }
-              }
-            } catch (error) {
-              operationFailed = true;
-              operationError = error;
-            } finally {
-              running.pendingInteraction?.resolve({ action: 'cancel' });
-              running.pendingInteraction = undefined;
-              startupMonitor.dispose();
-              try {
-                await terminateAcpProcessTree(child, {
-                  logger: this.logger,
-                  sessionLabel: `acp-auth:${options.agentType}:protocol`,
-                  exitTimeoutMs: this.terminationGraceMs,
-                  nodeProcess: this.nodeProcess,
-                });
               } catch (error) {
-                cleanupFailed = true;
-                cleanupError = error;
+                operationFailed = true;
+                operationError = error;
+              } finally {
+                running.pendingInteraction?.resolve({ action: 'cancel' });
+                running.pendingInteraction = undefined;
+                startupMonitor.dispose();
+                try {
+                  await terminateAcpProcessTree(child, {
+                    logger: this.logger,
+                    sessionLabel: `acp-auth:${options.agentType}:protocol`,
+                    exitTimeoutMs: this.terminationGraceMs,
+                    nodeProcess: this.nodeProcess,
+                  });
+                } catch (error) {
+                  cleanupFailed = true;
+                  cleanupError = error;
+                }
+                if (!cleanupFailed && running.child === child) running.child = undefined;
               }
-              if (!cleanupFailed && running.child === child) running.child = undefined;
-            }
-            if (operationFailed && cleanupFailed) {
-              throw new AggregateError(
-                [operationError, cleanupError],
-                `${formatErrorMessage(operationError)}; authentication process cleanup is unconfirmed`
-              );
-            }
-            if (operationFailed) throw operationError;
-            if (cleanupFailed) {
-              throw new Error('Authentication process cleanup is unconfirmed', {
-                cause: cleanupError,
-              });
+              if (operationFailed && cleanupFailed) {
+                throw new AggregateError(
+                  [operationError, cleanupError],
+                  `${formatErrorMessage(operationError)}; authentication process cleanup is unconfirmed`
+                );
+              }
+              if (operationFailed) throw operationError;
+              if (cleanupFailed) {
+                throw new Error('Authentication process cleanup is unconfirmed', {
+                  cause: cleanupError,
+                });
+              }
+            } finally {
+              await attemptLaunch?.release();
             }
           },
         })
@@ -1600,6 +1632,7 @@ export class AcpAuthenticationManager {
     // cancellation or timeout that lands during cleanup must not be overwritten
     // by a late authenticated result.
     running.abortController.signal.throwIfAborted();
+    if (options.managedProfile) await markProfileAuthenticated(options.managedProfile);
     options.onProgress?.({ status: 'authenticated' });
     return { success: true, disposition: 'authenticated' };
   }
@@ -1627,5 +1660,12 @@ export class AcpAuthenticationManager {
     });
   }
 }
-import { getCodexProfileStore, type ResolvedCodexProfile } from './codex-profile-store';
-import { registerCodexProfileProcess, codexProfileEnvironment } from './codex-profile-runtime';
+import {
+  buildProfileEnvironment,
+  markProfileAuthenticated,
+  prepareProfileSpawn,
+  toProfileExecution,
+  type ManagedProfileExecution,
+  type PreparedProfileLaunch,
+  type ResolvedManagedProfile,
+} from './managed-profile';

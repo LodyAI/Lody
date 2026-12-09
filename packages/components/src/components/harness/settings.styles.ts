@@ -77,13 +77,6 @@ export const settingsStyles = stylex.create({
     boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
   },
   scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.muted },
-  scopeHint: {
-    flex: 1,
-    minWidth: '180px',
-    textAlign: 'end',
-    fontSize: '12px',
-    color: hx.muted,
-  },
 
   section: { display: 'grid', gap: '14px' },
   sectionHead: {
@@ -216,29 +209,5 @@ export const settingsStyles = stylex.create({
     color: hx.muted,
   },
   deviceFootText: { marginInlineEnd: 'auto' },
-  deviceAdd: {
-    minHeight: '188px',
-    placeContent: 'center',
-    justifyItems: 'center',
-    gap: '6px',
-    color: hx.muted,
-    backgroundColor: 'transparent',
-    boxShadow: 'none',
-    outline: `1.5px dashed ${hx.guide}`,
-    outlineOffset: '-1.5px',
-    transitionProperty: 'background, color',
-    transitionDuration: '0.2s',
-    ':hover': { color: hx.ink, backgroundColor: hx.hover },
-  },
-  deviceAddName: { fontWeight: 560 },
   deviceAddHint: { fontSize: '12px', color: hx.faint },
-  devicePlus: {
-    width: '36px',
-    height: '36px',
-    marginBlockEnd: '6px',
-    display: 'grid',
-    placeItems: 'center',
-    borderRadius: '10px',
-    boxShadow: `inset 0 0 0 1px ${hx.line}`,
-  },
 });

@@ -548,3 +548,110 @@ test('sidebar bottom floating update banner stays above sticky section headers',
   expect(pinnedHeaderBox!.y).toBeGreaterThanOrEqual(viewportBox!.y - 1);
   expect(pinnedHeaderBox!.y).toBeLessThan(viewportBox!.y + 32);
 });
+
+test('sidebar overlay scrollbar stays above custom pin sections and sticky headers and remains draggable', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 500 });
+  await page.goto('/iframe.html?id=components-lodysidebar--sticky-pinned-sections&viewMode=story');
+
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  await expect(viewport).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lody Ops', exact: true })).toBeVisible();
+
+  const viewportBox = (await viewport.boundingBox())!;
+  expect(viewportBox).not.toBeNull();
+
+  // Trigger user wheel scrolling so the overlay vertical scrollbar appears.
+  await page.mouse.move(
+    viewportBox.x + viewportBox.width / 2,
+    viewportBox.y + viewportBox.height / 2
+  );
+  await page.mouse.wheel(0, 40);
+
+  const scrollbar = page.locator('[data-orientation="vertical"]').first();
+  await expect(scrollbar).toBeVisible();
+  await expect
+    .poll(() => scrollbar.evaluate((el) => getComputedStyle(el).pointerEvents))
+    .toBe('auto');
+
+  const hitResults = await page.evaluate(() => {
+    const vp = document.querySelector<HTMLElement>('[data-scroll-area-viewport]')!;
+    const root = vp.parentElement!;
+    const sb = root.querySelector<HTMLElement>('[data-orientation="vertical"]')!;
+    const thumb = sb.firstElementChild as HTMLElement;
+    const thumbRect = thumb.getBoundingClientRect();
+    const vpRect = vp.getBoundingClientRect();
+
+    return Array.from(vp.querySelectorAll<HTMLElement>('div'))
+      .filter((el) => getComputedStyle(el).position === 'sticky')
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          text: (el.textContent ?? '').trim(),
+          rect,
+        };
+      })
+      .filter(
+        ({ rect }) =>
+          rect.bottom > vpRect.top &&
+          rect.top < vpRect.bottom &&
+          rect.right > thumbRect.left &&
+          rect.bottom > thumbRect.top &&
+          rect.top < thumbRect.bottom
+      )
+      .map(({ text, rect }) => {
+        const x = thumbRect.left + 0.5;
+        const y = Math.min(
+          vpRect.bottom - 2,
+          Math.max(vpRect.top + 2, (rect.top + rect.bottom) / 2)
+        );
+        const hit = document.elementFromPoint(x, y);
+        return {
+          text,
+          x,
+          y,
+          hitsScrollbar: hit ? sb.contains(hit) : false,
+        };
+      });
+  });
+
+  expect(hitResults.length).toBeGreaterThanOrEqual(2);
+  for (const result of hitResults) {
+    expect(
+      result.hitsScrollbar,
+      `expected scrollbar on top of sticky header "${result.text}"`
+    ).toBe(true);
+  }
+
+  // Dragging from the left edge of the thumb that overlaps a sticky custom section header scrolls the list.
+  const target = hitResults[0]!;
+  await page.mouse.wheel(0, 1);
+  const scrollBeforeDrag = await viewport.evaluate((el) => el.scrollTop);
+  await page.mouse.move(target.x, target.y);
+  await page.mouse.down();
+  await page.mouse.move(target.x, target.y + 80, { steps: 6 });
+  await page.mouse.up();
+  await expect
+    .poll(() => viewport.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(scrollBeforeDrag + 20);
+
+  // Sticky pinning still holds when scrolling past a custom section header.
+  const lodyOpsButton = page.getByRole('button', { name: 'Lody Ops', exact: true });
+  await viewport.evaluate((el) => {
+    el.scrollTop = 140;
+  });
+  const pinnedBox = (await lodyOpsButton.boundingBox())!;
+  expect(pinnedBox.y).toBeGreaterThanOrEqual(viewportBox.y - 1);
+  expect(pinnedBox.y).toBeLessThan(viewportBox.y + 32);
+
+  // Collapsing and expanding a custom pin section still toggles its rows.
+  await viewport.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toHaveCount(0);
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+});

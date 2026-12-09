@@ -3,11 +3,15 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also apply.
 
-- Settings > Lody Agent renders this surface in the desktop pane: pairing,
-  providers, models, plugins, permissions, devices and support. The surface draws
+- Settings > Lody Agent renders this surface in the desktop pane: providers,
+  models, plugins, permissions, devices and support. The surface draws
   no chrome of its own — the pane owns the page title, close and scrolling, the
   device it is scoped to rides in that header, and the harness navigation is one
   tab row inside the pane.
+- Machines join a workspace from their own side — the CLI install command or,
+  in an encrypted workspace, the encrypted pairing flow — never from this
+  surface. Do not add pairing, install commands or machine provisioning here;
+  the devices page lists what joined and manages it.
 - Its styling is StyleX: `harness.tokens.stylex.ts` holds the sheet's own ramp,
   `parts.ts` the atoms, and each view its `*.styles.ts`. Its controls are
   `@lody/ui`'s where the design system has one — button, input, select, switch,
