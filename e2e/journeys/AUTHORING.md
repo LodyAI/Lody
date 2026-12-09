@@ -8,8 +8,8 @@ code, or publication.
 ## One-run contract
 
 One authoring run selects exactly one uncovered user outcome and adds exactly
-one Gherkin `Scenario`. A `Scenario Outline`, multiple scenarios, opportunistic
-cleanup, or a second coverage gap belongs in a later run.
+one Playwright `test(...)` scenario. Multiple scenarios, opportunistic cleanup,
+or a second coverage gap belongs in a later run.
 
 Every candidate starts as `@P1`. Promotion to `@P0` is a human decision because
 P0 changes the merge-blocking contract. The scenario must otherwise satisfy the
@@ -26,29 +26,26 @@ result classifies why the journey cannot be completed without weakening it.
 The author may add or edit only these paths:
 
 ```text
-e2e/src/features/**/*.feature
-e2e/src/steps/**/*.steps.ts
+e2e/src/specs/**/*.spec.ts
 e2e/src/support/pages/**/*.ts
 e2e/src/support/fixtures/**/*.ts
 e2e/src/support/fixtures/**/*.mjs
 e2e/src/support/fixtures/**/*.json
 e2e/src/support/fixtures/**/*.txt
-e2e/src/features/README.md
-e2e/src/steps/README.md
+e2e/src/specs/README.md
 e2e/src/support/README.md
 ```
 
-The three README files may change only to index the new Feature, step file, or
-Page Object and to keep checker-owned counts accurate. Fixture contents must be
-synthetic.
+The two README files may change only to index the new spec or Page Object and to
+keep checker-owned counts accurate. Fixture contents must be synthetic.
 
 Everything else is read-only. In particular, the author must not change:
 
 - `e2e/COVERAGE.md`, `e2e/AGENTS.md`, `e2e/README.md`, package manifests, lockfiles,
-  Cucumber configuration, suite-checking scripts, Scout, or Acceptance;
+  Playwright configuration, suite-checking scripts, Scout, or Acceptance;
 - Electron, CLI, shared packages, production selectors, or product behavior;
 - GitHub workflows, permissions, labels, branch protection, or issue state;
-- the Electron harness, World, hooks, resource probes, or process lifecycle.
+- the Electron harness, fixtures, resource probes, or process lifecycle.
 
 If a journey needs a new IPC capability, harness hook, selector, product change,
 or a file outside the allowlist, stop with `test-capability` and name the missing
@@ -96,7 +93,7 @@ candidate there before it owns these commands:
 ```bash
 pnpm e2e:build
 pnpm e2e:check
-pnpm --filter @lody/e2e exec cucumber-js --config cucumber.mjs --tags '@LODY-AREA-NNN'
+pnpm --filter @lody/e2e exec playwright test --grep '@LODY-AREA-NNN'
 pnpm e2e:full
 git diff --check
 git diff --name-only
@@ -105,7 +102,7 @@ git status --short
 
 The stable-id placeholder in the targeted command is replaced with the single
 candidate id. No pipes, redirects, command substitution, background processes,
-extra Cucumber flags, or shell operators may be appended. A failed validation
+extra Playwright flags, or shell operators may be appended. A failed validation
 removes the detached worktree and leaves the maintainer checkout unchanged. A
 passed validation freezes the exact checksummed patch and applies it only when
 the maintainer checkout is still clean and at the task's base commit.

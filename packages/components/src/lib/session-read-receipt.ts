@@ -1,4 +1,4 @@
-import { getServerNow, statusViewUnread } from '@lody/shared';
+import { getServerNow, hasUnseenFailedLatestTurn, statusViewUnread } from '@lody/shared';
 
 /**
  * Decides whether a mounted conversation surface may clear a session's unread
@@ -39,6 +39,41 @@ export function shouldMarkSessionRead({
   if (lastMessageAt === null) return false;
   if (lastReadAt === null) return true;
   return lastMessageAt > lastReadAt;
+}
+
+export type SessionFailureAckInput = {
+  /** False for split-header/toolbar instances that never render the transcript. */
+  rendersConversation: boolean;
+  /** The surface is on screen right now (active tab, panel not collapsed). */
+  isVisible: boolean;
+  /** The host window/tab is active in the foreground (visible, focused, not suspended/locked). */
+  isWindowActive: boolean;
+  /** The user has interacted with the page during the current active window visit. */
+  hasPageInteraction: boolean;
+  isTabClosed?: boolean;
+  isArchived?: boolean;
+  lastFailedUserMsgId?: string;
+  lastHandledUserMsgId?: string;
+  lastSeenFailedUserMsgId?: string;
+};
+
+/**
+ * Decides whether a mounted conversation surface may acknowledge the latest
+ * failed turn (`lastSeenFailedUserMsgId`) using the same foreground visibility
+ * gate as {@link shouldMarkSessionRead}.
+ */
+export function shouldAcknowledgeSessionFailure({
+  rendersConversation,
+  isVisible,
+  isWindowActive,
+  hasPageInteraction,
+  ...meta
+}: SessionFailureAckInput): boolean {
+  if (!rendersConversation) return false;
+  if (!isVisible) return false;
+  if (!isWindowActive) return false;
+  if (!hasPageInteraction) return false;
+  return hasUnseenFailedLatestTurn(meta);
 }
 
 export type ReadReceiptSnapshot = {
@@ -90,6 +125,7 @@ export function resolveManualUnreadLatch(
 
 type SessionUnreadInput = {
   lastMessageAt?: number;
+  unreadMessageAt?: number | null;
   lastReadAt?: number;
   snoozedUntil?: number;
   isTabClosed?: boolean;
@@ -98,12 +134,14 @@ type SessionUnreadInput = {
 
 /**
  * Computes the effective activity timestamp that determines whether a session
- * has unread state: the latest message timestamp or an expired snooze wake-up,
- * whichever is newer.
+ * has unread state: the latest message timestamp, explicit `unreadMessageAt`
+ * watermark (e.g. after a manual Mark as unread following a cleared snooze),
+ * or an expired snooze wake-up, whichever is newest.
  */
 export function getEffectiveSessionLastMessageAt(
   session: {
     lastMessageAt?: number | null;
+    unreadMessageAt?: number | null;
     snoozedUntil?: number | null;
   },
   nowMs: number = getServerNow()
@@ -112,16 +150,24 @@ export function getEffectiveSessionLastMessageAt(
     typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)
       ? session.lastMessageAt
       : null;
+  const unreadMessageAt =
+    typeof session.unreadMessageAt === 'number' && Number.isFinite(session.unreadMessageAt)
+      ? session.unreadMessageAt
+      : null;
   const expiredSnoozeAt =
     typeof session.snoozedUntil === 'number' &&
     Number.isFinite(session.snoozedUntil) &&
     session.snoozedUntil <= nowMs
       ? session.snoozedUntil
       : null;
-  if (lastMessageAt !== null && expiredSnoozeAt !== null) {
-    return Math.max(lastMessageAt, expiredSnoozeAt);
+  let effective: number | null = lastMessageAt;
+  if (unreadMessageAt !== null) {
+    effective = effective !== null ? Math.max(effective, unreadMessageAt) : unreadMessageAt;
   }
-  return lastMessageAt ?? expiredSnoozeAt;
+  if (expiredSnoozeAt !== null) {
+    effective = effective !== null ? Math.max(effective, expiredSnoozeAt) : expiredSnoozeAt;
+  }
+  return effective;
 }
 
 /** Closed and archived conversations suppress unread indicators without changing read receipts. */

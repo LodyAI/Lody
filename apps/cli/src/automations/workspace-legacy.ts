@@ -396,9 +396,9 @@ export async function createAutomationWorkspaceLegacy(options: {
           observeWorkflows(ledger, meta, repository, headSha, runs, gap, observedAt);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordWorkflowObservations']>,
-      recordObservations: ((meta, repoFullName, observations, observedAt) =>
+      recordObservations: ((meta, repoFullName, observations, observedAt, members) =>
         guardedCall(undefined, async () => {
-          observePullRequests(ledger, meta, repoFullName, observations, observedAt);
+          observePullRequests(ledger, meta, repoFullName, observations, observedAt, members);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordObservations']>,
       publish: (event: AutomationEvent) =>

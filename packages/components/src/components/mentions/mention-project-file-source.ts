@@ -3,7 +3,7 @@ import { useAtomValue } from 'jotai';
 import type { LocalProjectId, MachineId, SessionId, WorkspaceId } from '@lody/shared';
 
 import { runtimeAtom, userAtom } from '@/atoms';
-import { buildPathSuggestions, useRepoFilePaths } from '@/components/mentions/file-at-mention';
+import { useRepoFilePaths } from '@/components/mentions/file-at-mention';
 import { forEachAtTokenSpan } from '@/components/mentions/mention-hydration';
 import type {
   FileWorkspaceProvider,
@@ -277,10 +277,22 @@ export function useMentionProjectFiles(
     useLocalWorktreeSource,
   ]);
 
+  const providerSupportsOnDemandSearch = Boolean(
+    sourceKind === 'provider' && provider?.supportsOnDemandQueries
+  );
+
   const remoteSearchTransport = React.useMemo<LocalProjectFileTransport | null>(() => {
     if (useLocalWorktreeSource || sourceKind !== 'local') return null;
     if (!localWorkspaceId || !localProjectId || !localMachineId) return null;
-    if (getIpcServices() && localMachineId === localDaemonMachineId) return null;
+    const ipcServices = getIpcServices();
+    if (ipcServices && localMachineId === localDaemonMachineId) {
+      if (typeof ipcServices.localProjects?.control !== 'function') return null;
+      return createLocalProjectIpcFileTransport({
+        workspaceId: localWorkspaceId,
+        localProjectId,
+        machineId: localDaemonMachineId,
+      });
+    }
     if (!runtime || !requestedByUserId) return null;
     return createLocalProjectRpcFileTransport({
       workspaceId: localWorkspaceId,
@@ -300,14 +312,28 @@ export function useMentionProjectFiles(
     sourceKind,
     useLocalWorktreeSource,
   ]);
-  const remoteSourceKey = remoteSearchTransport
-    ? `${localWorkspaceId}:${localMachineId}:${localProjectId}`
-    : null;
+  const providerSearchKeyRef = React.useRef<{
+    provider: FileWorkspaceProvider | null | undefined;
+    id: number;
+  }>({ provider: undefined, id: 0 });
+  if (providerSearchKeyRef.current.provider !== provider) {
+    providerSearchKeyRef.current = {
+      provider,
+      id: providerSearchKeyRef.current.id + 1,
+    };
+  }
+  const remoteSourceKey = providerSupportsOnDemandSearch
+    ? `provider:${providerSearchKeyRef.current.id}`
+    : remoteSearchTransport
+      ? `${localWorkspaceId}:${localMachineId}:${localProjectId}`
+      : null;
   const [remoteSearchState, setRemoteSearchState] =
     React.useState<RemoteFileSearchState>(EMPTY_REMOTE_FILE_SEARCH);
   const remoteSearch =
     remoteSearchState.sourceKey === remoteSourceKey ? remoteSearchState : EMPTY_REMOTE_FILE_SEARCH;
-  const useRemoteSearch = Boolean(remoteSearchTransport) && !remoteSearch.unsupported;
+  const useProviderOnDemandSearch = providerSupportsOnDemandSearch && !remoteSearch.unsupported;
+  const useRemoteSearch =
+    (Boolean(remoteSearchTransport) || providerSupportsOnDemandSearch) && !remoteSearch.unsupported;
   const remoteQueriedRef = React.useRef<{ sourceKey: string | null; terms: Set<string> }>({
     sourceKey: null,
     terms: new Set(),
@@ -316,7 +342,8 @@ export function useMentionProjectFiles(
   const searchRemoteFiles = React.useCallback(
     (term: string) => {
       const query = term.trim();
-      if (!remoteSearchTransport || !remoteSourceKey) return;
+      if (!remoteSourceKey) return;
+      if (!providerSupportsOnDemandSearch && !remoteSearchTransport) return;
       if (remoteQueriedRef.current.sourceKey !== remoteSourceKey) {
         remoteQueriedRef.current = { sourceKey: remoteSourceKey, terms: new Set() };
       }
@@ -333,8 +360,23 @@ export function useMentionProjectFiles(
           )
         );
       update((prev) => ({ ...prev, pending: prev.pending + 1 }));
-      void remoteSearchTransport
-        .searchFiles({ query, limit: DEFAULT_LOCAL_PROJECT_SEARCH_LIMIT })
+      const runSearch = async (): Promise<{ paths: string[]; truncated: boolean } | null> => {
+        if (providerSupportsOnDemandSearch && provider) {
+          const entries = await provider.searchFiles(query);
+          return {
+            paths: entries
+              .filter((entry) => entry.entryType !== 'lazy-directory')
+              .map((entry) => entry.path)
+              .filter(Boolean),
+            truncated: false,
+          };
+        }
+        return await remoteSearchTransport!.searchFiles({
+          query,
+          limit: DEFAULT_LOCAL_PROJECT_SEARCH_LIMIT,
+        });
+      };
+      void runSearch()
         .then((result) => {
           update((prev) => {
             if (!result) {
@@ -366,7 +408,7 @@ export function useMentionProjectFiles(
           }));
         });
     },
-    [remoteSearchTransport, remoteSourceKey]
+    [provider, providerSupportsOnDemandSearch, remoteSearchTransport, remoteSourceKey]
   );
 
   const remoteHydratedSourceRef = React.useRef<string | null>(null);
@@ -380,8 +422,60 @@ export function useMentionProjectFiles(
         tokens.add(token.replace(/\/+$/u, ''));
       return false;
     });
+    if (tokens.size === 0) return;
+    if (useProviderOnDemandSearch && provider?.checkPaths) {
+      const candidatePaths = [...tokens];
+      const update = (apply: (prev: RemoteFileSearchState) => RemoteFileSearchState) =>
+        setRemoteSearchState((prev) =>
+          apply(
+            prev.sourceKey === remoteSourceKey
+              ? prev
+              : { ...EMPTY_REMOTE_FILE_SEARCH, sourceKey: remoteSourceKey }
+          )
+        );
+      update((prev) => ({ ...prev, pending: prev.pending + 1 }));
+      void provider
+        .checkPaths(candidatePaths)
+        .then((result) => {
+          if (!result && remoteHydratedSourceRef.current === remoteSourceKey) {
+            remoteHydratedSourceRef.current = null;
+          }
+          update((prev) => {
+            if (!result) {
+              return { ...prev, pending: prev.pending - 1, settled: true };
+            }
+            const known = new Set(prev.paths);
+            const added = result.existing.filter((p) => !known.has(p));
+            const paths =
+              added.length === 0 || known.size >= REMOTE_SEARCH_MAX_KNOWN_PATHS
+                ? prev.paths
+                : [...prev.paths, ...added].sort((left, right) => left.localeCompare(right));
+            return {
+              ...prev,
+              paths,
+              pending: prev.pending - 1,
+              settled: true,
+            };
+          });
+        })
+        .catch(() => {
+          if (remoteHydratedSourceRef.current === remoteSourceKey) {
+            remoteHydratedSourceRef.current = null;
+          }
+          update((prev) => ({ ...prev, pending: prev.pending - 1, settled: true }));
+        });
+      return;
+    }
     for (const token of tokens) searchRemoteFiles(token);
-  }, [active, hydrationText, remoteSourceKey, searchRemoteFiles, useRemoteSearch]);
+  }, [
+    active,
+    hydrationText,
+    provider,
+    remoteSourceKey,
+    searchRemoteFiles,
+    useProviderOnDemandSearch,
+    useRemoteSearch,
+  ]);
 
   const githubFileData = useRepoFilePaths(active ? repoFullName : undefined);
   const localFileData = useLocalProjectFilePaths(
@@ -393,7 +487,7 @@ export function useMentionProjectFiles(
   });
 
   React.useEffect(() => {
-    if (sourceKind !== 'provider' || !active) {
+    if (sourceKind !== 'provider' || !active || useProviderOnDemandSearch) {
       return undefined;
     }
 
@@ -462,7 +556,7 @@ export function useMentionProjectFiles(
       cancelled = true;
       unsubscribeFiles?.();
     };
-  }, [active, provider, providerMessage, providerPending, sourceKind]);
+  }, [active, provider, providerMessage, providerPending, sourceKind, useProviderOnDemandSearch]);
 
   const initializeLazyDirectory = React.useCallback(
     async (directoryId: string): Promise<void> => {
@@ -496,7 +590,7 @@ export function useMentionProjectFiles(
     if (!active && source) {
       return { entry: null, status: 'loading' };
     }
-    if (sourceKind === 'provider') {
+    if (sourceKind === 'provider' && !useProviderOnDemandSearch) {
       return providerFileData;
     }
     if (useRemoteSearch) {
@@ -540,6 +634,7 @@ export function useMentionProjectFiles(
     source,
     sourceKind,
     useLocalWorktreeSource,
+    useProviderOnDemandSearch,
     useRemoteSearch,
   ]);
 
@@ -554,15 +649,12 @@ export function useMentionProjectFiles(
     return (): Set<string> => {
       if (cached) return cached;
       const paths = entry?.paths ?? [];
-      const lazyDirectoryTokens =
-        entry?.lazyDirectories?.flatMap((lazyEntry) => {
-          const token = buildLazyDirectoryToken(lazyEntry.path);
-          return token ? [token] : [];
-        }) ?? [];
-      cached =
-        !paths.length && lazyDirectoryTokens.length === 0
-          ? new Set<string>()
-          : new Set([...buildPathSuggestions(paths).allTokens, ...lazyDirectoryTokens]);
+      const lazyDirectories = entry?.lazyDirectories;
+      if (paths.length === 0 && (!lazyDirectories || lazyDirectories.length === 0)) {
+        cached = new Set<string>();
+        return cached;
+      }
+      cached = buildKnownFileTokenSet(paths, lazyDirectories);
       return cached;
     };
   }, [fileData.entry]);
@@ -636,4 +728,35 @@ export function useMentionProjectFiles(
 export function buildLazyDirectoryToken(path: string): string | null {
   const normalized = path.replace(/^\/+|\/+$/gu, '');
   return normalized ? `${normalized}/` : null;
+}
+
+function buildKnownFileTokenSet(
+  filePaths: readonly string[],
+  lazyDirectories?: readonly MentionLazyDirectoryEntry[]
+): Set<string> {
+  const tokens = new Set<string>();
+  for (const filePath of filePaths) {
+    let start = 0;
+    while (start < filePath.length && filePath.charCodeAt(start) === 47) start += 1;
+    if (start >= filePath.length) continue;
+    const normalized = start === 0 ? filePath : filePath.slice(start);
+    tokens.add(normalized);
+    let slashIndex = normalized.indexOf('/');
+    while (slashIndex !== -1) {
+      if (slashIndex > 0) {
+        const dirToken = normalized.slice(0, slashIndex + 1);
+        if (!tokens.has(dirToken)) {
+          tokens.add(dirToken);
+        }
+      }
+      slashIndex = normalized.indexOf('/', slashIndex + 1);
+    }
+  }
+  if (lazyDirectories) {
+    for (const lazyEntry of lazyDirectories) {
+      const token = buildLazyDirectoryToken(lazyEntry.path);
+      if (token) tokens.add(token);
+    }
+  }
+  return tokens;
 }

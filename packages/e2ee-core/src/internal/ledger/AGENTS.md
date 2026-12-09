@@ -32,14 +32,18 @@ Follow the package [boundary](../../../AGENTS.md) and [record/replay contract](R
   remain separate contracts; no fallback append or new snapshot header.
 
 - Ledger v1 freezes at the first production creation (see the foundations Spec);
-  before that, format changes need owner approval and a regenerated vector.
-  New operations need a prior tag9 capability declaration; an unsupported genuine
-  declaration is `upgrade-required`, never corruption or a skipped record. No legacy-ledger
+  before that, format changes need owner approval and a regenerated vector. Records,
+  genesis, operations, evidence, state digest and snapshot/retained v7 follow
+  formats-v1 Part A. Tags 12 and 13 belong to the base set (formats-v1 §4.4); any later
+  operation needs a prior tag9 capability declaration. An unsupported genuine
+  declaration is `upgrade-required` in replay, snapshot and retained restore alike,
+  never corruption or a skipped record. Positions 129·k hold exactly the tag 13
+  checkpoints, whose `stateDigest` replay recomputes. No legacy-ledger
   adapters, old-state import, schema conversion or version downgrade. Current-format
   historical replay and rollback protection remain mandatory.
 
 - I/O owners use cooperative fixed-native verification; the same pure replay owns
-  authority. Persisted suffix bytes are reverified on open; a caller-owned retained v6 origin restores without replay. SQL is not authority;
+  authority. Persisted suffix bytes are reverified on open; a caller-owned retained v7 origin restores without replay. SQL is not authority;
   compare the verified head/count pin and current metadata point without scanning
   old rows or SQLite schema/write counters on every operation. Local OS/database
   tampering is outside the whitepaper threat model. Shared SQLite helpers own file
@@ -53,10 +57,11 @@ Follow the package [boundary](../../../AGENTS.md) and [record/replay contract](R
   caller's own export: no signature or curve-point recheck, no acceptance from
   another party, no unretained fact invented. A supplied `stateDigest` is
   recomputed from the bytes after decoding. Restore results equal full replay.
-- State formats are versioned and current-only. Local retained v6 preserves existing
+- State formats are versioned and current-only. Local retained v7 preserves existing
   verified hashes and publication originals through compaction; it never invents
-  pre-snapshot evidence. Snapshot bodies, digests and local retained envelopes use v6
-  (32-byte SHA-256 digests in 70-byte `DEVICE_ROW` for all historical devices; raw 1,216-byte X-Wing keys only for active devices).
+  pre-snapshot evidence. The canonical authorization-state digest (formats-v1 §6) and
+  snapshot v7 (§7) keep component-key digests and the device P-384 key for every
+  historical device, and full control/X-Wing/transport keys only for active devices.
   Changing authorization state `S` bumps its wire formats together; local evidence
   changes only the retained envelope.
 - `VerifiedLedger` is the single rollback guard: genuine view, same workspace,
@@ -74,10 +79,35 @@ rebuild proves the highest tail and independent pin before atomic replacement;
 it never clears pins or workflow journals. Verification provenance is never upgraded.
 
 - Owner-approved pre-freeze machine tag4 binds strict UTF-8 machineId (1..256 bytes,
-  no normalization) in both record and possession. No session ID/capability is added.
+  no normalization) in both record and possession evidence. Generation is the initial
+  admission's deviceId; atomic replacement keeps it. No session ID/capability is added.
   Only a same-member personal device can atomically replace its exact active machine;
   retain old keys/history. rotationRequired advises key updates; it must not block sends.
   Current-only, no legacy
-  machine record reader. Snapshot/retained/digest v6 preserve every historical binding.
+  machine record reader. Snapshot/retained/digest v7 preserve every historical binding.
 
-- Capability 2 enables Owner-personal tag11 abandonment and per-membership 32-active/128-lifetime device limits. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v6 retain every explicit base-epoch link.
+- Capability 2 enables Owner-personal tag11 abandonment and per-membership 32-active/128-lifetime device limits; a Guest may then admit personal and recovery devices, never machines. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v7 retain every explicit base-epoch link.
+- Until device-signed objects move to deviceIds (phase 4), current devices are keyed by
+  their Ed25519 transport key and records by deviceId; map a record signer to its
+  envelope key only through `deviceTransportKey` on a genuine view. Restored states keep
+  only the digest of a retired device's transport key, so a caller already holding a
+  key binds it with `deviceHasTransportKey`, and identity-only checks look the signer up
+  by deviceId. Results must not differ before and after a restart.
+- KeyBundle admission applies the strict Ed25519 transport-key check that envelopes
+  require. Inspection results and borrowed signers hand out independent byte copies.
+  Snapshot and retained decoders share replay's tag 11 back-link rule and retained
+  publication slots must hold their own epoch's publication. Snapshots have no fixed
+  total size: the caller's budget bounds them (receiver download budget, a feed's
+  `budget.maxBytes`, or the held bytes).
+- Position 1 of every ledger is `[9, ...]` declaring at least capabilities 1 and 2;
+  replay, snapshot and retained decoding reject anything else (`invalid-operation`).
+  Writers sign it through `signWriterPrefix` (core workflows via `appendDueCheckpoint`,
+  hosts that sign directly via `WorkspaceControl.appendDuePrefix` or their own append).
+  A genuine unsupported declaration sets the durable authorization halt in
+  `LedgerPinStore` (see the [invariant](../../../INVARIANTS.md)).
+- Cloud machines (tags 14–16, formats-v1 §4.8) live in their own `cloudMachines` table,
+  never in `devices`: they receive no epoch key, sign no record and belong to no membership.
+  Tag 16 goes through `EpochPublisher.publishRevokingCloudMachine`.
+- The cooperative async replay only warms the composite cache: it ignores warm-up
+  failures, including `native-unavailable`, because the synchronous kernel re-verifies
+  every signature and alone decides acceptance and the failure position.

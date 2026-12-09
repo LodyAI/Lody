@@ -337,13 +337,19 @@ describe('useSessionConversationDiffData', () => {
   });
 
   it('rebinds a historical partial diff to the current runtime after reopening a workspace', async () => {
-    const paths = ['runtime-bound.ts'];
+    const filePath = 'runtime-bound.ts';
+    const paths = [filePath];
     const checkpoints = [
       {
-        filePath: paths[0],
+        filePath,
         add: 1,
         del: 1,
-        cc: { v: 1 as const, fileId: 'runtime-bound', opId: '2:1', baseOpId: '1:1' },
+        cc: {
+          v: 1 as const,
+          fileId: 'runtime-bound',
+          opId: '2:1' as const,
+          baseOpId: '1:1' as const,
+        },
       },
     ];
     let retired = false;
@@ -351,7 +357,7 @@ describe('useSessionConversationDiffData', () => {
       createDiffProvider(async () =>
         manifestEntryToDiff(
           {
-            path: paths[0],
+            path: filePath,
             status: 'ok',
             base: { key: `sha256:${'1'.repeat(64)}`, rawBytes: 7, format: { encoding: 'utf8' } },
             head: { key: `sha256:${'2'.repeat(64)}`, rawBytes: 6, format: { encoding: 'utf8' } },
@@ -489,12 +495,18 @@ describe('useSessionConversationDiffData', () => {
   });
 
   it('retains an immutable turn snapshot while its provider is rebuilt', async () => {
-    const paths = ['immutable.ts'];
+    const filePath = 'immutable.ts';
+    const paths = [filePath];
     const checkpoint = {
-      filePath: paths[0],
+      filePath,
       add: 1,
       del: 1,
-      cc: { v: 1 as const, fileId: 'immutable-file', opId: '2:9', baseOpId: '1:9' },
+      cc: {
+        v: 1 as const,
+        fileId: 'immutable-file',
+        opId: '2:9' as const,
+        baseOpId: '1:9' as const,
+      },
     };
     const provider = createDiffProvider(async (path) => ({
       status: 'ready',

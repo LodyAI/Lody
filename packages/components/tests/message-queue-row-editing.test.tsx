@@ -321,7 +321,13 @@ describe('queued message editing commits', () => {
       ...makeItem(),
       $cid: 'cid-ryugi',
       userName: 'Ada',
-      author: { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi', artifact: 'document/spec' },
+      author: {
+        v: 1,
+        kind: 'external',
+        source: 'ryugi',
+        label: 'Ryugi',
+        artifact: 'document/spec',
+      },
     } as unknown as MessageQueueItem;
     const ryugiView = await renderQueue({ items: [ryugiItem] });
     expect(ryugiView.textContent).toContain('[From Ryugi]');
@@ -601,6 +607,126 @@ describe('queued message images', () => {
     expect(preview).toBeTruthy();
     expect(preview?.style.display).not.toBe('-webkit-box');
   });
+
+  it.each(['ios', 'android'] as const)(
+    'uses touch More actions and drops drag handles in Capacitor %s landscape even when desktop layout is active',
+    async (platform) => {
+      const win = window as Window & {
+        Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+      };
+      const previousCapacitor = win.Capacitor;
+      const reordered: Array<[string, string]> = [];
+      win.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => platform,
+      };
+      try {
+        const first = { ...makeItem(), $cid: 'cid-1', task: 'First queued message' };
+        const second = { ...makeItem(), $cid: 'cid-2', task: 'Second queued message' };
+        await act(async () => {
+          root?.render(
+            createElement(MessageQueueDisplay, {
+              sessionId: 'session-test' as SessionId,
+              items: [first, second],
+              scheduledItems: [
+                {
+                  scheduleId: 'sched-1',
+                  content: 'Scheduled follow-up',
+                  at: 30,
+                  timeZone: 'UTC',
+                  state: 'pending',
+                },
+              ],
+              showSteerAction: true,
+              roomy: false,
+              footerPosition: 'below',
+              onOpenScheduled: () => undefined,
+              onEditScheduledTime: () => undefined,
+              onCancelScheduled: () => undefined,
+              onRemove: () => undefined,
+              onReorder: (activeCid, overCid) => {
+                reordered.push([activeCid, overCid]);
+              },
+              onEditStart: () => undefined,
+              onSteer: () => undefined,
+            })
+          );
+        });
+
+        // Every queued and scheduled row folds into a More trigger and omits desktop drag/inline controls.
+        const moreButtons = [
+          ...container!.querySelectorAll<HTMLButtonElement>('[aria-label="More"]'),
+        ];
+        expect(moreButtons).toHaveLength(3);
+        expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+        expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
+        expect(container!.querySelector('[aria-label="Remove from queue"]')).toBeNull();
+
+        // Previews stay single-line ellipsis in touch rows.
+        const preview = [...container!.querySelectorAll('div')].find(
+          (node) => node.textContent === second.task && node.style.whiteSpace === 'nowrap'
+        );
+        expect(preview).toBeTruthy();
+
+        // Opening the second row's More menu exposes Move to top so touch users can reorder without dragging.
+        await act(async () => {
+          moreButtons[1]!.click();
+        });
+        const moveToTop = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+          (item) => item.textContent?.includes('Move to top')
+        );
+        expect(moveToTop).toBeTruthy();
+        await act(async () => {
+          moveToTop!.click();
+        });
+        expect(reordered).toEqual([['cid-2', 'cid-1']]);
+      } finally {
+        if (previousCapacitor === undefined) {
+          delete win.Capacitor;
+        } else {
+          win.Capacitor = previousCapacitor;
+        }
+      }
+    }
+  );
+
+  it('uses touch More actions on coarse-pointer wide viewports without relying on roomy', async () => {
+    const previousMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const first = { ...makeItem(), $cid: 'cid-1', task: 'First item' };
+      const second = { ...makeItem(), $cid: 'cid-2', task: 'Second item' };
+      await act(async () => {
+        root?.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [first, second],
+            showSteerAction: true,
+            roomy: false,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+
+      expect(container!.querySelectorAll('[aria-label="More"]')).toHaveLength(2);
+      expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+      expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
+    } finally {
+      window.matchMedia = previousMatchMedia;
+    }
+  });
 });
 
 describe('composer edit of a queued message', () => {
@@ -698,7 +824,13 @@ describe('composer edit of a queued message', () => {
     let accepted = false;
     await act(async () => {
       accepted = await current!.save({
-        composerBlocks: [{ type: 'text', text: ORIGINAL_TASK }],
+        composerBlocks: [
+          {
+            type: 'text',
+            text: ORIGINAL_TASK,
+            spans: [{ start: 0, end: 8, kind: 'file', label: '@Refactor', target: 'Refactor' }],
+          },
+        ],
         attachments: [],
         runConfig: queuedRunConfigOf(item),
         buildConfig: () => {

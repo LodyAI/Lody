@@ -48,7 +48,9 @@ export class InstalledKeyError extends Schema.TaggedError<InstalledKeyError>()(
 ) {}
 const fail = (reason: InstalledKeyError['reason']) => new InstalledKeyError({ reason });
 const fromLedger = (error: VerifiedLedgerError) =>
-  fail(error.reason === 'source' ? 'unauthorized' : error.reason);
+  fail(
+    error.reason === 'source' || error.reason === 'upgrade-required' ? 'unauthorized' : error.reason
+  );
 const fromStore = (error: LocalStoreError) =>
   fail(error.reason === 'corrupt' ? 'corrupt' : error.reason === 'closed' ? 'closed' : 'storage');
 
@@ -237,14 +239,19 @@ export class InstalledEpochKeys extends Context.Service<
           damaged = existing.success;
         } else if (existing.failure.reason !== 'missing-key') return yield* existing.failure;
         const blob = yield* seal(epoch, key);
-        // A replacement must independently open and match the verified epoch commitment.
-        yield* openOwned(epoch, blob);
+        if (damaged) {
+          // A replacement must independently open and match the verified epoch commitment before replacing.
+          yield* openOwned(epoch, blob);
+        }
         yield* gate.guard;
         yield* (
           damaged ? store.replace(epoch, damaged, blob) : store.insertIfAbsent(epoch, blob)
         ).pipe(Effect.mapError(fromStore));
         // Concurrent originals still win; success requires the actual stored key.
-        yield* openOwned(epoch, yield* load(epoch));
+        const stored = yield* load(epoch);
+        if (!damaged || !bytesEqual(stored, blob)) {
+          yield* openOwned(epoch, stored);
+        }
         return undefined;
       });
 
@@ -438,7 +445,8 @@ export class InstalledEpochHistory extends Context.Service<
       });
       const recover = (
         view: LedgerView,
-        minimum = Math.min(1, internalViewState(view)?.epoch.number ?? 1)
+        minimum = Math.min(1, internalViewState(view)?.epoch.number ?? 1),
+        cacheGeneration?: CacheGeneration
       ) =>
         Effect.acquireUseRelease(
           newestInstalled(view, minimum),
@@ -448,8 +456,10 @@ export class InstalledEpochHistory extends Context.Service<
               (keys) =>
                 Effect.gen(function* () {
                   for (const [epoch, key] of keys) {
-                    yield* current();
-                    yield* installed.saveAndReload(epoch, key);
+                    const checked = yield* current();
+                    if (epoch !== startEpoch) yield* installed.saveAndReload(epoch, key);
+                    if (cacheGeneration !== undefined)
+                      cache.put(cacheGeneration, checked, epoch, key);
                   }
                   return [...keys.keys()];
                 }),
@@ -508,7 +518,17 @@ export class InstalledEpochHistory extends Context.Service<
                   const latestState = internalViewState(latestView);
                   if (!latestState || epoch > latestState.epoch.number) return yield* retry.failure;
                   const recoveredGeneration = cache.syncView(latestView);
-                  yield* recover(latestView, epoch + 1);
+                  yield* recover(latestView, epoch + 1, recoveredGeneration);
+                  const recoveredHit = cache.get(epoch);
+                  if (
+                    recoveredHit &&
+                    recoveredGeneration === cache.generation() &&
+                    !gate.isClosed()
+                  ) {
+                    return yield* Effect.fromResult(
+                      Result.mapError(Bytes.epochKey(recoveredHit), () => fail('invalid-input'))
+                    );
+                  }
                   return yield* readAndFinalize(recoveredGeneration, latestView, epoch);
                 })
               );

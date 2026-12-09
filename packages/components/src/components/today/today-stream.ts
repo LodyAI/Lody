@@ -1,4 +1,4 @@
-import { parseTodayDate, type TodayDate } from '@lody/shared';
+import { parseTodayDate, parseTodayFocus, type TodayDate, type TodayFocus } from '@lody/shared';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 
 /**
@@ -54,20 +54,17 @@ export function todayRouteOutcome(input: {
 }
 
 /** `focus`: `'day'` for the day alone, or a node id to zoom into. */
-export type TodaySearch = { member?: string; date?: string; focus?: string };
-
-const FOCUS_PATTERN = /^(day|\d+@\d+)$/;
+export type TodaySearch = { member?: string; date?: string; focus?: TodayFocus };
 
 /** The member/date search shared by the Today page and the Today window routes. */
 export function validateTodaySearch(search: Record<string, unknown>): TodaySearch {
+  const focus = typeof search.focus === 'string' ? parseTodayFocus(search.focus) : null;
   return {
     ...(typeof search.member === 'string' && search.member ? { member: search.member } : {}),
     ...(typeof search.date === 'string' && parseTodayDate(search.date)
       ? { date: search.date }
       : {}),
-    ...(typeof search.focus === 'string' && FOCUS_PATTERN.test(search.focus)
-      ? { focus: search.focus }
-      : {}),
+    ...(focus ? { focus } : {}),
   };
 }
 
@@ -77,6 +74,31 @@ export function validateTodaySearch(search: Record<string, unknown>): TodaySearc
  * "Today" with the full date beside it; other days read the date with the
  * weekday beside it.
  */
+type TodayHeadingFormatters = {
+  readonly day: Intl.DateTimeFormat;
+  readonly todayMeta: Intl.DateTimeFormat;
+  readonly weekday: Intl.DateTimeFormat;
+};
+
+const headingFormattersByLocale = new Map<string, TodayHeadingFormatters>();
+
+function getTodayHeadingFormatters(locale: string): TodayHeadingFormatters {
+  let formatters = headingFormattersByLocale.get(locale);
+  if (!formatters) {
+    formatters = {
+      day: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }),
+      todayMeta: new Intl.DateTimeFormat(locale, {
+        weekday: 'long',
+        month: 'long',
+        day: 'numeric',
+      }),
+      weekday: new Intl.DateTimeFormat(locale, { weekday: 'long' }),
+    };
+    headingFormattersByLocale.set(locale, formatters);
+  }
+  return formatters;
+}
+
 export function formatTodayHeading(
   date: TodayDate,
   today: TodayDate,
@@ -85,11 +107,8 @@ export function formatTodayHeading(
   const locale = toIntlLocaleOrEn(language);
   const value = todayDateToLocalDate(date);
   const isToday = date === today;
-  const day = new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(value);
-  const meta = isToday
-    ? new Intl.DateTimeFormat(locale, { weekday: 'long', month: 'long', day: 'numeric' }).format(
-        value
-      )
-    : new Intl.DateTimeFormat(locale, { weekday: 'long' }).format(value);
+  const formatters = getTodayHeadingFormatters(locale);
+  const day = formatters.day.format(value);
+  const meta = isToday ? formatters.todayMeta.format(value) : formatters.weekday.format(value);
   return { date: day, meta, isToday };
 }

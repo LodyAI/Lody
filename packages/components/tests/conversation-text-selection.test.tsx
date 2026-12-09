@@ -8,6 +8,7 @@ import {
   formatMessageQuoteExcerpt,
   selectedMessageMarkdown,
 } from '../src/components/ai-gui/message-quote-markdown';
+import { MessageQuoteAction } from '../src/components/ai-gui/message-quote-action';
 import 'katex/contrib/copy-tex';
 import { useConversationStreamItems } from '../src/hooks/use-conversation-stream-items';
 import type { ConversationView } from '../src/lib/conversation-view';
@@ -384,4 +385,344 @@ it('strips markdown boundaries from quote excerpts and truncates at word boundar
   expect(formatMessageQuoteExcerpt('supercalifragilisticexpialidociouslongunbreakabletoken')).toBe(
     'supercalifragilisticexpialido...'
   );
+});
+
+function createQuoteSelectionFixture() {
+  const area = document.createElement('div');
+  area.innerHTML =
+    '<div data-conversation-row-key="r1" data-conversation-turn-id="t1" data-virtual-index="0"><div data-message-quote-text><p>Selected passage for quoting</p></div></div>';
+  host.append(area);
+  area.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      right: 400,
+      top: 0,
+      bottom: 600,
+      width: 400,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  const textNode = area.querySelector('p')!.firstChild!;
+  const rangeRect = {
+    left: 40,
+    right: 220,
+    top: 120,
+    bottom: 140,
+    width: 180,
+    height: 20,
+    x: 40,
+    y: 120,
+    toJSON: () => ({}),
+  } as DOMRect;
+  const getClientRectsSpy = vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue({
+    0: rangeRect,
+    length: 1,
+    item: (index: number) => (index === 0 ? rangeRect : null),
+    [Symbol.iterator]: function* () {
+      yield rangeRect;
+    },
+  } as unknown as DOMRectList);
+  const selectPassage = () => {
+    document.getSelection()!.setBaseAndExtent(textNode, 0, textNode, textNode.textContent!.length);
+    document.dispatchEvent(new Event('selectionchange'));
+  };
+  return {
+    area,
+    selectPassage,
+    restore: () => {
+      getClientRectsSpy.mockRestore();
+      area.remove();
+    },
+  };
+}
+
+it('docks the quote action at the bottom of the message area on touch browsers to avoid the OS selection menu', async () => {
+  const previousMatchMedia = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    matches: query === '(pointer: coarse)',
+    media: query,
+    onchange: null,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia;
+  const fixture = createQuoteSelectionFixture();
+  const quoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={fixture.area}
+          enabled
+          onQuote={(text) => {
+            quoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+    await act(async () => {
+      fixture.selectPassage();
+      vi.advanceTimersByTime(32);
+    });
+    const floating = document.body.querySelector<HTMLElement>('[data-message-quote-action]');
+    expect(floating).toBeTruthy();
+    expect(floating?.dataset.messageQuoteLayout).toBe('docked');
+    // Selection is at top=120..140; docked pill sits near the bottom of the 600px message area.
+    expect(parseFloat(floating!.style.top)).toBeGreaterThan(500);
+
+    await act(async () => {
+      floating!.querySelector('button')!.click();
+    });
+    expect(quoted).toEqual(['Selected passage for quoting']);
+    expect(document.body.querySelector('[data-message-quote-action]')).toBeNull();
+  } finally {
+    fixture.restore();
+    window.matchMedia = previousMatchMedia;
+  }
+});
+
+it('delegates quoting to the Capacitor iOS native selection menu and hides the web floating button', async () => {
+  const win = window as Window & {
+    webkit?: {
+      messageHandlers?: {
+        lodySelectionMenu?: { postMessage: (msg: { active: boolean; label: string }) => void };
+      };
+    };
+  };
+  const previousWebkit = win.webkit;
+  const messages: Array<{ active: boolean; label: string }> = [];
+  win.webkit = {
+    messageHandlers: {
+      lodySelectionMenu: {
+        postMessage: (msg) => messages.push(msg),
+      },
+    },
+  };
+  const fixture = createQuoteSelectionFixture();
+  const quoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={fixture.area}
+          enabled
+          onQuote={(text) => {
+            quoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+    await act(async () => {
+      fixture.selectPassage();
+      vi.advanceTimersByTime(32);
+    });
+    expect(document.body.querySelector('[data-message-quote-action]')).toBeNull();
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('lody:selection-quote'));
+    });
+    expect(quoted).toEqual(['Selected passage for quoting']);
+    expect(messages.at(-1)).toEqual({ active: false, label: '' });
+  } finally {
+    fixture.restore();
+    if (previousWebkit === undefined) delete win.webkit;
+    else win.webkit = previousWebkit;
+  }
+});
+
+it('delegates quoting to the Capacitor Android ActionMode bridge and hides the web floating button', async () => {
+  const win = window as Window & {
+    LodySelectionMenu?: { setAction: (active: boolean, label: string) => void };
+  };
+  const previousBridge = win.LodySelectionMenu;
+  const calls: Array<{ active: boolean; label: string }> = [];
+  win.LodySelectionMenu = {
+    setAction: (active, label) => calls.push({ active, label }),
+  };
+  const fixture = createQuoteSelectionFixture();
+  const quoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={fixture.area}
+          enabled
+          onQuote={(text) => {
+            quoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+    await act(async () => {
+      fixture.selectPassage();
+      vi.advanceTimersByTime(32);
+    });
+    expect(document.body.querySelector('[data-message-quote-action]')).toBeNull();
+    expect(calls.at(-1)).toEqual({ active: true, label: 'Quote' });
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('lody:selection-quote'));
+    });
+    expect(quoted).toEqual(['Selected passage for quoting']);
+    expect(calls.at(-1)).toEqual({ active: false, label: '' });
+  } finally {
+    fixture.restore();
+    if (previousBridge === undefined) delete win.LodySelectionMenu;
+    else win.LodySelectionMenu = previousBridge;
+  }
+});
+
+it('arms the native selection menu on pointerdown before long-press completes and clears on non-quoteable targets', async () => {
+  const win = window as Window & {
+    webkit?: {
+      messageHandlers?: {
+        lodySelectionMenu?: { postMessage: (msg: { active: boolean; label: string }) => void };
+      };
+    };
+  };
+  const previousWebkit = win.webkit;
+  const messages: Array<{ active: boolean; label: string }> = [];
+  win.webkit = {
+    messageHandlers: {
+      lodySelectionMenu: {
+        postMessage: (msg) => messages.push(msg),
+      },
+    },
+  };
+  const fixture = createQuoteSelectionFixture();
+  const textarea = document.createElement('textarea');
+  host.append(textarea);
+  const quoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={fixture.area}
+          enabled
+          onQuote={(text) => {
+            quoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+
+    // Touch down inside quoteable text immediately arms the native menu before pointerup / rAF.
+    const paragraph = fixture.area.querySelector('p')!;
+    await act(async () => {
+      paragraph.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+
+    // Selection established while finger is still down syncs synchronously and can be quoted immediately.
+    await act(async () => {
+      fixture.selectPassage();
+      window.dispatchEvent(new CustomEvent('lody:selection-quote'));
+    });
+    expect(quoted).toEqual(['Selected passage for quoting']);
+    expect(messages.at(-1)).toEqual({ active: false, label: '' });
+
+    // Re-arming then tapping inside a textarea clears the native menu so composer edits never show Quote.
+    await act(async () => {
+      paragraph.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+    await act(async () => {
+      textarea.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(messages.at(-1)).toEqual({ active: false, label: '' });
+  } finally {
+    textarea.remove();
+    fixture.restore();
+    if (previousWebkit === undefined) delete win.webkit;
+    else win.webkit = previousWebkit;
+  }
+});
+
+it('prevents an inactive or unmounting MessageQuoteAction instance from clearing another active instance', async () => {
+  const win = window as Window & {
+    webkit?: {
+      messageHandlers?: {
+        lodySelectionMenu?: { postMessage: (msg: { active: boolean; label: string }) => void };
+      };
+    };
+  };
+  const previousWebkit = win.webkit;
+  const messages: Array<{ active: boolean; label: string }> = [];
+  win.webkit = {
+    messageHandlers: {
+      lodySelectionMenu: {
+        postMessage: (msg) => messages.push(msg),
+      },
+    },
+  };
+  const activeFixture = createQuoteSelectionFixture();
+  const inactiveArea = document.createElement('div');
+  host.append(inactiveArea);
+  const activeQuoted: string[] = [];
+  const inactiveQuoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <>
+          <MessageQuoteAction
+            root={activeFixture.area}
+            enabled
+            onQuote={(text) => {
+              activeQuoted.push(text);
+              return true;
+            }}
+          />
+          <MessageQuoteAction
+            root={inactiveArea}
+            enabled={false}
+            onQuote={(text) => {
+              inactiveQuoted.push(text);
+              return true;
+            }}
+          />
+        </>
+      )
+    );
+
+    await act(async () => {
+      activeFixture.selectPassage();
+    });
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+    const countBeforeUnmount = messages.length;
+
+    // Unmounting the inactive instance must not publish active: false or disturb the active owner.
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={activeFixture.area}
+          enabled
+          onQuote={(text) => {
+            activeQuoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+    expect(messages.length).toBe(countBeforeUnmount);
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('lody:selection-quote'));
+    });
+    expect(activeQuoted).toEqual(['Selected passage for quoting']);
+    expect(inactiveQuoted).toEqual([]);
+  } finally {
+    inactiveArea.remove();
+    activeFixture.restore();
+    if (previousWebkit === undefined) delete win.webkit;
+    else win.webkit = previousWebkit;
+  }
 });

@@ -34,18 +34,15 @@ function createPreview(persistence: 'tab' | 'device' = 'tab') {
   }) {
     const [open, setOpen] = useState(false);
     useIosSimulatorPreviewRequest(session, request, desktop, () => setOpen(true), persistence);
-    return open ? <button onClick={() => setOpen(false)}>Close preview</button> : null;
+    return open ? <button onClick={() => setOpen(false)}>Close</button> : null;
   }
   return {
-    render(session: string, request?: string, desktop = true) {
-      act(() => root.render(<Harness session={session} request={request} desktop={desktop} />));
-    },
+    render: (session: string, request?: string, desktop = true) =>
+      act(() => root.render(<Harness session={session} request={request} desktop={desktop} />)),
     get open() {
       return node.querySelector('button') !== null;
     },
-    close() {
-      act(() => node.querySelector('button')!.click());
-    },
+    close: () => act(() => node.querySelector('button')!.click()),
     remount(restart = false) {
       act(() => root.unmount());
       if (restart) sessionStorage.clear();
@@ -61,34 +58,34 @@ function createPreview(persistence: 'tab' | 'device' = 'tab') {
 it.each(['tab', 'device'] as const)(
   'respects dismissal across switches/remounts and leaves mobile opt-in (%s)',
   (persistence) => {
-    const preview = createPreview(persistence);
+    const p = createPreview(persistence);
     try {
-      preview.render('a');
-      expect(preview.open).toBe(false);
-      preview.render('a', 'one', false);
-      expect(preview.open).toBe(false);
-      preview.render('a', 'one');
-      expect(preview.open).toBe(true);
-      preview.close();
-      preview.render('a', 'one');
-      expect(preview.open).toBe(false);
-      preview.render('b', 'two');
-      expect(preview.open).toBe(true);
-      preview.close();
-      preview.render('a', 'one');
-      expect(preview.open).toBe(false);
-      preview.remount();
-      preview.render('a', 'one');
-      expect(preview.open).toBe(false);
-      preview.render('a', 'three');
-      expect(preview.open).toBe(true);
+      p.render('a');
+      expect(p.open).toBe(false);
+      p.render('a', 'one', false);
+      expect(p.open).toBe(false);
+      p.render('a', 'one');
+      expect(p.open).toBe(true);
+      p.close();
+      p.render('a', 'one');
+      expect(p.open).toBe(false);
+      p.render('b', 'two');
+      expect(p.open).toBe(true);
+      p.close();
+      p.render('a', 'one');
+      expect(p.open).toBe(false);
+      p.remount();
+      p.render('a', 'one');
+      expect(p.open).toBe(false);
+      p.render('a', 'three');
+      expect(p.open).toBe(true);
     } finally {
-      preview.dispose();
+      p.dispose();
     }
   }
 );
 
-it('keeps Android closed after restart while allowing new requests and independent iOS discovery', () => {
+it('keeps Android closed after restart, honors prior tab consumption, and falls back on quota errors', () => {
   const android = createPreview('device');
   const ios = createPreview();
   try {
@@ -106,39 +103,35 @@ it('keeps Android closed after restart while allowing new requests and independe
     android.dispose();
     ios.dispose();
   }
-});
 
-it('preserves an Android request already consumed by the previous tab-scoped implementation', () => {
-  sessionStorage.setItem('lody:simulator-preview-request:android:a', 'one');
-  const preview = createPreview('device');
+  sessionStorage.setItem('lody:simulator-preview-request:android:m', 'one');
+  const migrated = createPreview('device');
   try {
-    preview.render('android:a', 'one');
-    expect(preview.open).toBe(false);
-    preview.remount(true);
-    preview.render('android:a', 'one');
-    expect(preview.open).toBe(false);
+    migrated.render('android:m', 'one');
+    expect(migrated.open).toBe(false);
+    migrated.remount(true);
+    migrated.render('android:m', 'one');
+    expect(migrated.open).toBe(false);
   } finally {
-    preview.dispose();
+    migrated.dispose();
   }
-});
 
-it('falls back to tab consumption when persistent storage cannot be written', () => {
   const setItem = Storage.prototype.setItem;
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (key, value) {
     if (this === localStorage) throw new DOMException('Quota exceeded', 'QuotaExceededError');
     setItem.call(this, key, value);
   });
-  const preview = createPreview('device');
+  const fb = createPreview('device');
   try {
-    preview.render('android:a', 'one');
-    expect(preview.open).toBe(true);
-    preview.close();
-    preview.remount();
-    preview.render('android:a', 'one');
-    expect(preview.open).toBe(false);
-    preview.render('android:a', 'two');
-    expect(preview.open).toBe(true);
+    fb.render('android:q', 'one');
+    expect(fb.open).toBe(true);
+    fb.close();
+    fb.remount();
+    fb.render('android:q', 'one');
+    expect(fb.open).toBe(false);
+    fb.render('android:q', 'two');
+    expect(fb.open).toBe(true);
   } finally {
-    preview.dispose();
+    fb.dispose();
   }
 });

@@ -51,13 +51,19 @@ and what can wait or has settled.
      Focus within the last 7 days). Sorted by latest activity descending when
      expanded. A newer message (`lastMessageAt > settledAt`) automatically
      returns a settled conversation to Focus.
-- **Opened-by child sessions**: Each conversation is classified into its own
-  Status tier based on its own metadata. When an opener `A` and its child `B`
-  are in the same Status tier, `B` renders indented under `A`. Acting on `B`
-  (Later, Settle, Move to Focus) updates only `B`; when `A` and `B` are in
-  different tiers they appear independently in their own tiers, and returning
-  to the same tier restores the indentation. Each row's menu reflects the tier
-  it is rendered in.
+- **Logical child sessions (`parentConversationId` / `openedBySessionId`)**: Each
+  conversation is classified into its own Status tier based on its own metadata.
+  Hierarchy uses the resolved logical parent (`parentConversationId` when set,
+  `null` for explicitly standalone, otherwise `openedBySessionId`). When parent
+  `A` and child `B` are in the same Status tier, `B` renders indented under `A`
+  (capped at one visual indent level). Acting on `B` (Later, Settle, Move to
+  Focus) updates only `B`; when `A` and `B` are in different tiers they appear
+  independently in their own tiers, and returning to the same tier restores the
+  indentation. Each row's menu reflects the tier it is rendered in, and root rows
+  offer **Set/Change parent conversation…** and **Detach as standalone**. When an
+  opener row is manually collapsed, its trailing status mark aggregates the
+  highest-priority status of its hidden children (`Waiting > Working > Failed > Unread`),
+  putting counts in the hover title and screen-reader label.
 
 ### Entry points and actions
 
@@ -132,6 +138,11 @@ All three ship this; the design, its limits and what was verified are in the
     to tolerate clock skew)
   - `focusRestoredAt?: number` (epoch ms; overrides the 7-day inactivity rule
     until 7 days elapse from `focusRestoredAt`)
+  - `unreadMessageAt?: number | null` (epoch ms; drives human unread dots
+    independently of `lastMessageAt`, where `null` means quiet Agent-consumed
+    output and `undefined` falls back to `lastMessageAt`)
+  - `parentConversationId?: SessionId | null` (mutable logical parent; `null`
+    detaches as standalone, `undefined` falls back to `openedBySessionId`)
 - Conversations waiting on a human permission approval always surface in
   **Focus** regardless of snooze or settle timestamps.
 - Both 7-day automatic settling and snooze expiration wake-up are pure derived
@@ -149,8 +160,8 @@ All three ship this; the design, its limits and what was verified are in the
 ## Out of scope
 
 - Keyboard reordering of Focus rows.
-- Agent-managed unread suppression and MCP owner directory tools (deferred to
-  separate changes).
+- MCP owner directory tools (deferred to a separate change).
+- Drag-to-reparent sidebar gestures (parent changes use menus and the searchable picker dialog in this phase).
 - Per-user private Focus ordering or per-session LoroDoc scratch pads / Today
   outliner (tracked for a later experimental phase).
 - Encrypted workspaces on the native iOS and Android clients, which do not open

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { defaults, resolveBackendConfig } from './backend-config.mjs';
 
 test('unconfigured mobile builds preserve production endpoints and existing credential namespace', () => {
-  const production = { ...defaults, STORAGE_SUFFIX: '', LORO_STREAMS_WS_ENABLED: '0' };
+  const production = {
+    ...defaults,
+    STORAGE_SUFFIX: '',
+    LORO_STREAMS_WS_ENABLED: '0',
+    POSTHOG_KEY: '',
+    POSTHOG_HOST: '',
+  };
   assert.deepEqual(resolveBackendConfig('', {}), production);
   assert.deepEqual(resolveBackendConfig('CONVEX_URL=\nCF_WORKER_URL=""', {}), production);
 });
@@ -79,5 +85,36 @@ test('the Streams WebSocket switch follows desktop rules and never moves stored 
   assert.equal(
     resolveBackendConfig('', { ...local, LODY_LORO_STREAMS_WS_ENABLED: '1' }).STORAGE_SUFFIX,
     resolveBackendConfig('', local).STORAGE_SUFFIX
+  );
+});
+
+test('optional PostHog settings validate HTTPS origins and never alter storage namespaces', () => {
+  const fromEnv = resolveBackendConfig('', {
+    VITE_PUBLIC_POSTHOG_KEY: 'phc_mobile_123',
+    VITE_PUBLIC_POSTHOG_HOST: 'https://us.i.posthog.com/',
+  });
+  assert.equal(fromEnv.POSTHOG_KEY, 'phc_mobile_123');
+  assert.equal(fromEnv.POSTHOG_HOST, 'https://us.i.posthog.com');
+  assert.equal(fromEnv.STORAGE_SUFFIX, '');
+
+  const fromFile = resolveBackendConfig(
+    'POSTHOG_KEY=phc_file_key\nPOSTHOG_HOST=https://eu.i.posthog.com',
+    {}
+  );
+  assert.equal(fromFile.POSTHOG_KEY, 'phc_file_key');
+  assert.equal(fromFile.POSTHOG_HOST, 'https://eu.i.posthog.com');
+  assert.equal(fromFile.STORAGE_SUFFIX, '');
+
+  assert.throws(
+    () => resolveBackendConfig('', { POSTHOG_HOST: 'http://us.i.posthog.com' }),
+    /Invalid POSTHOG_HOST/
+  );
+  assert.throws(
+    () => resolveBackendConfig('', { POSTHOG_HOST: 'https://us.i.posthog.com/path' }),
+    /Invalid POSTHOG_HOST/
+  );
+  assert.throws(
+    () => resolveBackendConfig('', { POSTHOG_KEY: 'bad key with spaces' }),
+    /Invalid POSTHOG_KEY/
   );
 });

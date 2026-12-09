@@ -5,7 +5,7 @@ import * as Bytes from '../foundation/bytes';
 import { encodeCbor, bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import { requireLedgerContinuation, type LedgerView } from '../ledger';
-import { type DeviceSigner } from '../foundation/signing';
+import type { DeviceKeySigner } from '../crypto/device-signer';
 import type { BackendError } from '../../services/errors';
 import { KeyMailbox } from '../../services/keys';
 import { DeliveryOutbox } from '../../services/stores';
@@ -35,8 +35,8 @@ export function epochDeliveryId(context: EpochEnvelopeContext) {
   return Result.gen(function* () {
     const anchor = yield* Bytes.genesisHash(context.genesis.toBytes());
     const number = yield* Bytes.epochNumber(context.epoch);
-    const sender = yield* Bytes.signingPublicKey(context.sender.toBytes());
-    const recipient = yield* Bytes.signingPublicKey(context.recipient.toBytes());
+    const sender = yield* Bytes.deviceId(context.sender.toBytes());
+    const recipient = yield* Bytes.deviceId(context.recipient.toBytes());
     const value = yield* encodeCbor([
       new TextEncoder().encode('lody-e2ee/local-epoch-delivery/v0'),
       anchor.toBytes(),
@@ -55,13 +55,13 @@ export function epochDeliveryId(context: EpochEnvelopeContext) {
 export const prepareEpochDelivery = Effect.fnUntraced(function* <E, R>(input: {
   readonly context: EpochEnvelopeContext;
   readonly ledger: () => Effect.Effect<LedgerView, E, R>;
-  readonly prepare?: { readonly key: Bytes.EpochKey; readonly signer: DeviceSigner };
+  readonly prepare?: { readonly key: Bytes.EpochKey; readonly signer: DeviceKeySigner };
 }) {
   const context = {
     genesis: yield* Effect.fromResult(Bytes.genesisHash(input.context.genesis.toBytes())),
     epoch: yield* Effect.fromResult(Bytes.epochNumber(input.context.epoch)),
-    sender: yield* Effect.fromResult(Bytes.signingPublicKey(input.context.sender.toBytes())),
-    recipient: yield* Effect.fromResult(Bytes.signingPublicKey(input.context.recipient.toBytes())),
+    sender: yield* Effect.fromResult(Bytes.deviceId(input.context.sender.toBytes())),
+    recipient: yield* Effect.fromResult(Bytes.deviceId(input.context.recipient.toBytes())),
   };
   const slot = yield* Effect.fromResult(epochDeliveryId(context));
   const outbox = own(yield* DeliveryOutbox);
@@ -104,7 +104,7 @@ export const prepareEpochDelivery = Effect.fnUntraced(function* <E, R>(input: {
 export const deliverEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
   readonly context: EpochEnvelopeContext;
   readonly ledger: () => Effect.Effect<LedgerView, E, R>;
-  readonly prepare?: { readonly key: Bytes.EpochKey; readonly signer: DeviceSigner };
+  readonly prepare?: { readonly key: Bytes.EpochKey; readonly signer: DeviceKeySigner };
 }) {
   const mailbox = own(yield* KeyMailbox);
   const { slot, frame } = yield* prepareEpochDelivery(input);

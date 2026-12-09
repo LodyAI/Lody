@@ -7,12 +7,14 @@ import { Folder, Monitor, User } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { MachineId } from '@lody/shared';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { UserAvatar } from '@/components/user-avatar';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { SidebarHoverCard } from '@/components/session-info-hover-card';
 import {
   SessionRowStatusIndicator,
   hasSidebarGroupActivity,
+  sidebarGroupActivityToStatusFlags,
   useSidebarGroupActivityDescription,
   type SidebarGroupActivity,
 } from '@/components/sidebar-row-shared';
@@ -99,6 +101,11 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: themeSpace[1],
+  },
+  actions: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    marginTop: themeSpace[2],
   },
   row: {
     display: 'flex',
@@ -210,6 +217,7 @@ export function SidebarMachineHoverCard({
 
 export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const status = useMachineOnlineStatus(machine.machineId);
   const activityDescription = useSidebarGroupActivityDescription(machine.activity);
   const ownerLabel = machine.isOwn
@@ -263,13 +271,7 @@ export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo })
     rows.push({
       key: 'activity',
       // The same mark the folded header draws, so the card reads as its legend.
-      icon: (
-        <SessionRowStatusIndicator
-          isWaitingPermission={machine.activity.waiting > 0}
-          isWorking={machine.activity.working > 0}
-          hasUnreadMessages={machine.activity.unread > 0}
-        />
-      ),
+      icon: <SessionRowStatusIndicator {...sidebarGroupActivityToStatusFlags(machine.activity)} />,
       label: t('sidebar.machineCard.activity', 'Activity'),
       value: <span {...stylex.props(styles.valueText)}>{activityDescription}</span>,
     });
@@ -312,6 +314,15 @@ export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo })
             <div {...stylex.props(styles.rowValue)}>{row.value}</div>
           </div>
         ))}
+      </div>
+      <div {...stylex.props(styles.actions)}>
+        <Button
+          variant="secondary"
+          size="small"
+          onClick={() => openSettings('machines', { machineId: machine.machineId })}
+        >
+          {t('sidebar.machineCard.machineSettings', 'Machine settings')}
+        </Button>
       </div>
     </div>
   );

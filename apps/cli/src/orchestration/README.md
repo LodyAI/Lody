@@ -189,13 +189,21 @@ shape strictly
 
 ## Chain depth cap
 
-An automatic batch at `LODY_MAX_CHAIN_DEPTH` still runs: that Turn can read its results
-and report, but the MCP guard stops it from delegating. A deeper batch marks its intent
-`depth_limited` and leaves its results queued, so the next human input claims them.
-`CoordinatorWorkflow.reportDepthLimitedResults` upserts one `agent_warning` notice
-(`source: delegationChainResultsHeld`) per such intent, then marks it
-`depth_limited_reported`. A failed write warns and is retried on the next reconciliation;
-it never blocks other reconciliation. Rationale:
+Automatic receipt continuations keep
+`Math.max(current, sessionLastChainDepth, ...memberDepths)` without adding a hop, so
+receiving a delegated target's completion receipt does not accumulate hops across
+back-and-forth exchanges while chained dispatches (`A -> B -> C -> ...`) still advance
+by one per hop and an older idle receipt cannot regress a Session below an intervening
+agent turn's depth (until a fresh human input resets `last_chain_depth`). An automatic
+batch at `LODY_MAX_CHAIN_DEPTH` still runs: that Turn can read its results and report,
+but the MCP guard stops it from delegating. A deeper batch marks its intent
+`depth_limited`, wakes reconciliation via `onDepthLimited`, and leaves its results
+queued so the next human input claims them (and supersedes any unreported
+`depth_limited` intent for that user). `CoordinatorWorkflow.reportDepthLimitedResults`
+upserts one `agent_warning` notice (`source: delegationChainResultsHeld`) per such
+intent with a positive user-scoped pending count, retiring zero-count intents silently,
+then marks it `depth_limited_reported`. A failed write warns and is retried on the next
+reconciliation; it never blocks other reconciliation. Rationale:
 [bound agent message chains](../../../../.agents/notes/implemented/bug-fix/2026-10-11-bound-agent-message-chains.md).
 
 ## Message-author snapshots
@@ -226,3 +234,13 @@ have a consumed Inbox tombstone in the finish transaction: no intent, no future
 human batch, and no duplicate/restart replay, while normal retention still works.
 Partial batches deliver the remaining targets. Requester cancellation, failed
 turns and timeouts do not acquire a user-stop cause.
+
+## Standalone fire-and-forget creates
+
+When a single or batch `lody_session_create` item specifies `standalone: true`, the
+coordinator marks the item terminal (`status: 'succeeded', standalone: true`, without
+`assistantTurnId` per the XOR schema) as soon as its target input is durable, without
+waiting for an assistant reply or inserting an Inbox wake-up receipt. `OperationStore.finish`
+atomically persists the terminal `items_json` snapshot alongside `completion_json` so
+reconciliation stops polling, and `operation_progress` maps standalone terminal items to
+`'created'` (settled once published) rather than prematurely reporting `'succeeded'`.

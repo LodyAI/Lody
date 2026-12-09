@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { setEd25519WasmEnabled } from '../src/internal/foundation/ed25519-wasm';
 import { Cause, Effect, Exit, Fiber, Result } from 'effect';
-import { Point } from '@noble/ed25519';
-import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { verifySignatureEffect } from '../src/internal/foundation/signature';
-import { signVerified } from '../src/internal/foundation/signing';
+import { ed25519 } from '@noble/curves/ed25519.js';
+const Point = ed25519.Point;
+import { createPrivateKey, sign, verify } from 'node:crypto';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
+import { testDevice } from './ledger-devices';
 import {
   accountIdFromUserId,
   accountUserId,
@@ -13,6 +13,18 @@ import {
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   executionIntentBytes,
+  FORK_RESOLUTION_DOMAIN,
+  encodeForkClaimResolutionBody,
+  decodeForkClaimResolution,
+  signForkClaimResolution,
+  verifyForkClaimResolution,
+  classifyLedgerClaim,
+  verifyLedger,
+  signGenesisRecord,
+  prepareLedgerCommand,
+  signLedgerRecord,
+  hashRecordBytes,
+  makeDeviceKeySigner,
   signExecutionIntent,
   verifyExecutionIntent,
   decodeCbor,
@@ -23,9 +35,7 @@ import {
   contentKeyInfo,
   contentHkdfSalt,
   contentAad,
-  contentSigningBytes,
   inspectContentFrame,
-  verifySignature,
   verifyContentSignature,
   type ContentScope,
   type ContentPurpose,
@@ -37,9 +47,16 @@ import {
   decodeSnapshotCbor,
   encodeSnapshotCbor,
   MAX_CANDIDATE_ENVELOPES_BYTES,
-  MAX_SNAPSHOT_BYTES,
 } from '../src/internal/foundation/cbor';
-import vector from './content-vector.json';
+
+const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+import v1 from './content-v1-vector.json';
+
+const unboundDomain = new TextEncoder().encode('lody-content-aad/v1\0').length;
+const vector = {
+  publicKey: 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+  context: v1.contentCases[0]!.aad.slice(2 * unboundDomain, -2 * 39),
+};
 
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -54,7 +71,18 @@ const scope: ContentScope = {
   purpose: 'doc-update',
 };
 const key = ok(Bytes.signingPublicKey(hex(vector.publicKey)));
-const frame = () => hex(vector.frame);
+const frame = () => hex(v1.contentCases[0]!.frame);
+const boundFrame = () => hex(v1.contentCases[1]!.frame);
+const signer = {
+  deviceId: v1.params.ownerDeviceId,
+  signingPublicKey: hex(v1.params.ownerSigningPublicKey),
+};
+const verifyContent = (
+  bytes: Uint8Array,
+  context: ContentScope,
+  expected = signer,
+  binding?: Uint8Array
+) => Effect.runPromise(Effect.result(verifyContentSignature(bytes, context, expected, binding)));
 
 // RFC 8032 section 7.1, test 1 (empty message). No generated key/signature pair.
 const rfcSig = hex(
@@ -115,11 +143,12 @@ describe('bounded canonical CBOR', () => {
     for (const wire of [
       '81'.repeat(10) + '00',
       '9821' + '00'.repeat(33),
-      '590801' + '00'.repeat(2049),
+      '591001' + '00'.repeat(4097),
     ])
       expect(Result.isFailure(decodeCbor(hex(wire)))).toBe(true);
     expect(Result.isFailure(decodeCbor(new Uint8Array(8193)))).toBe(true);
-    expect(Result.isFailure(encodeCbor([new Uint8Array(2049)]))).toBe(true);
+    expect(Result.isSuccess(encodeCbor([new Uint8Array(4096)]))).toBe(true);
+    expect(Result.isFailure(encodeCbor([new Uint8Array(4097)]))).toBe(true);
   });
   it('keeps candidate envelopes compatible while isolating their count and byte budgets', () => {
     const entry = [new Uint8Array(32), new Uint8Array(256)];
@@ -135,7 +164,7 @@ describe('bounded canonical CBOR', () => {
       encodeCbor(envelopes),
       encodeSnapshotCbor(envelopes),
       decodeCbor(bytes),
-      decodeSnapshotCbor(bytes),
+      decodeSnapshotCbor(bytes, MAX_SNAPSHOT_BYTES),
     ])
       expect(Result.isFailure(result) && result.failure.code).toBe('oversize');
     envelopes.push(entry);
@@ -160,7 +189,12 @@ describe('bounded canonical CBOR', () => {
     expect(Buffer.from(decodedXwing[0]![0]!).equals(xwingEntry[0]!)).toBe(true);
     expect(Buffer.from(decodedXwing[0]![1]!).equals(xwingEntry[1]!)).toBe(true);
     expect(Buffer.from(decodedXwing[4095]![1]!).equals(xwingEntry[1]!)).toBe(true);
-    const snapshotAttempt = decodeSnapshotCbor(xwingBytes);
+    // Snapshot encoding has no fixed total: only the caller's budget bounds it.
+    const large = [new Uint8Array(MAX_SNAPSHOT_BYTES + 1)];
+    expect(ok(encodeSnapshotCbor(large)).byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+    const capped = encodeSnapshotCbor(large, MAX_SNAPSHOT_BYTES);
+    expect(Result.isFailure(capped) && capped.failure.code).toBe('oversize');
+    const snapshotAttempt = decodeSnapshotCbor(xwingBytes, MAX_SNAPSHOT_BYTES);
     expect(Result.isFailure(snapshotAttempt) && snapshotAttempt.failure.code).toBe('oversize');
 
     // Array header + bstr header + payload exactly fills the local candidate budget.
@@ -265,23 +299,18 @@ describe('bounded canonical CBOR', () => {
   });
 });
 
-describe('strict Ed25519', () => {
-  it('keeps warmed key validation bound to owned bytes without trusting wrappers or signatures', () => {
+describe('strict Ed25519 transport public keys', () => {
+  it('keeps warmed key validation bound to owned bytes without trusting wrappers', () => {
     const input = hex(vector.publicKey);
     const first = ok(Bytes.signingPublicKey(input));
     const second = ok(Bytes.signingPublicKey(input));
     expect(second).not.toBe(first);
     second.toBytes().fill(0);
     expect(first.toBytes()).toEqual(hex(vector.publicKey));
-    expect(ok(verifySignature(input, new Uint8Array(), rfcSig))).toBeUndefined();
 
     const other = Point.BASE.multiply(2n).toBytes();
     input.set(other);
     expect(ok(Bytes.signingPublicKey(input)).toBytes()).toEqual(other);
-    expect(Result.isFailure(verifySignature(input, new Uint8Array(), rfcSig))).toBe(true);
-    input.set(hex(vector.publicKey));
-    expect(ok(verifySignature(input, new Uint8Array(), rfcSig))).toBeUndefined();
-    expect(Result.isFailure(verifySignature(input, new Uint8Array([1]), rfcSig))).toBe(true);
 
     const Constructor = Object.getPrototypeOf(first).constructor as new (
       kind: string,
@@ -299,30 +328,15 @@ describe('strict Ed25519', () => {
     ]) {
       const forged = new Constructor('SigningPublicKey', bytes);
       expect(Result.isFailure(Bytes.signingPublicKey(forged))).toBe(true);
-      expect(Result.isFailure(verifySignature(forged, new Uint8Array(), rfcSig))).toBe(true);
       input.set(forged.toBytes());
       expect(Result.isFailure(Bytes.signingPublicKey(input))).toBe(true);
-      expect(Result.isFailure(verifySignature(input, new Uint8Array(), rfcSig))).toBe(true);
     }
-    // Churn beyond the retained key budget, then reuse and mutate the original input.
     for (let scalar = 3n; scalar < 261n; scalar++)
       ok(Bytes.signingPublicKey(Point.BASE.multiply(scalar).toBytes()));
-    input.set(hex(vector.publicKey));
-    expect(ok(verifySignature(input, new Uint8Array(), rfcSig))).toBeUndefined();
     input.fill(0);
-    expect(Result.isFailure(verifySignature(input, new Uint8Array(), rfcSig))).toBe(true);
     expect(first.toBytes()).toEqual(hex(vector.publicKey));
   });
-  it('accepts the RFC vector through Result and existing Effect', async () => {
-    expect(ok(verifySignature(key.toBytes(), new Uint8Array(), rfcSig))).toBeUndefined();
-    await Effect.runPromise(
-      Effect.fromResult(verifySignature(key.toBytes(), new Uint8Array(), rfcSig))
-    );
-    expect(Result.isFailure(verifySignature(key.toBytes(), new Uint8Array([1]), rfcSig))).toBe(
-      true
-    );
-  });
-  it('rejects identity, noncanonical and mixed-torsion public keys and R', () => {
+  it('rejects identity, noncanonical and mixed-torsion public keys', () => {
     const torsion = hex('ec' + 'ff'.repeat(30) + '7f');
     const mixed = Point.fromBytes(key.toBytes(), false)
       .add(Point.fromBytes(torsion, false))
@@ -334,275 +348,23 @@ describe('strict Ed25519', () => {
       mixed,
     ]) {
       expect(Result.isFailure(Bytes.signingPublicKey(pk))).toBe(true);
-      expect(Result.isFailure(verifySignature(pk, new Uint8Array(), rfcSig))).toBe(true);
-    }
-    const sig = rfcSig.slice();
-    sig.set(
-      Point.fromBytes(sig.subarray(0, 32), false).add(Point.fromBytes(torsion, false)).toBytes()
-    );
-    expect(Result.isFailure(verifySignature(key.toBytes(), new Uint8Array(), sig))).toBe(true);
-  });
-  it('rejects noncanonical S and incorrect signature lengths', () => {
-    const sig = rfcSig.slice();
-    sig.fill(255, 32);
-    for (const s of [sig, rfcSig.slice(1), new Uint8Array(65)])
-      expect(Result.isFailure(verifySignature(key.toBytes(), new Uint8Array(), s))).toBe(true);
-  });
-});
-
-describe('fixed native Ed25519 verification', () => {
-  // These cover the Web Crypto fallback used when WebAssembly is unavailable.
-  beforeAll(() => setEd25519WasmEnabled(false));
-  afterAll(() => setEd25519WasmEnabled(true));
-  const privateKey = createPrivateKey({
-    format: 'der',
-    type: 'pkcs8',
-    key: Buffer.from(
-      '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-      'hex'
-    ),
-  });
-  const native = (pk: unknown, message: Uint8Array, sig: unknown) =>
-    Effect.runPromise(Effect.result(verifySignatureEffect(pk, message, sig)));
-  it('agrees with the strict synchronous verifier on RFC/native signatures and malformed tuples', async () => {
-    const pk = key.toBytes(),
-      message = Uint8Array.of(173, 1, 2),
-      sig = new Uint8Array(sign(null, message, privateKey));
-    for (const [data, signed] of [
-      [new Uint8Array(), rfcSig],
-      [message, sig],
-    ] as const) {
-      expect(Result.isSuccess(verifySignature(pk, data, signed))).toBe(true);
-      expect(Result.isSuccess(await native(pk, data, signed))).toBe(true);
-    }
-    const torsion = Point.fromBytes(hex('ec' + 'ff'.repeat(30) + '7f'), false);
-    const mixedKey = Point.fromBytes(pk, false).add(torsion).toBytes();
-    const mixedR = sig.slice();
-    mixedR.set(Point.fromBytes(sig.subarray(0, 32), false).add(torsion).toBytes());
-    const noncanonicalR = sig.slice();
-    noncanonicalR.fill(255, 0, 32);
-    const scalar = sig.slice();
-    scalar.fill(255, 32);
-    const malformed = [
-      [pk, Uint8Array.of(173, 1, 3), sig],
-      [Point.BASE.toBytes(), message, sig],
-      [hex('01' + '00'.repeat(31)), message, sig],
-      [new Uint8Array(32), message, sig],
-      [new Uint8Array(32).fill(255), message, sig],
-      [mixedKey, message, sig],
-      [pk, message, mixedR],
-      [pk, message, noncanonicalR],
-      [pk, message, scalar],
-      [pk, message, sig.slice(1)],
-      [pk, message, new Uint8Array(65)],
-    ] as const;
-    for (const [publicKey, data, signed] of malformed) {
-      const expected = verifySignature(publicKey, data, signed),
-        actual = await native(publicKey, data, signed);
-      expect(Result.isFailure(expected)).toBe(true);
-      expect(Result.isFailure(actual) && actual.failure.code).toBe(
-        Result.isFailure(expected) && expected.failure.code
-      );
-    }
-  });
-  it('uses the fixed strict JS verifier when neither WASM nor native Ed25519 is available', async () => {
-    const message = Uint8Array.of(173, 27, 31);
-    const sig = new Uint8Array(sign(null, message, privateKey));
-    const spy = vi
-      .spyOn(globalThis.crypto.subtle, 'importKey')
-      .mockRejectedValue(new DOMException('Ed25519 unsupported', 'NotSupportedError'));
-    try {
-      expect(Result.isSuccess(await native(key.toBytes(), message, sig))).toBe(true);
-      expect(Result.isFailure(await native(key.toBytes(), Uint8Array.of(173, 27, 32), sig))).toBe(
-        true
-      );
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it('owns all inputs before awaiting native import, reuses exact successes and rejects changed messages', async () => {
-    const pk = key.toBytes(),
-      message = Uint8Array.of(173, 2, 3),
-      sig = new Uint8Array(sign(null, message, privateKey));
-    const original = { pk: pk.slice(), message: message.slice(), sig: sig.slice() };
-    const subtle = globalThis.crypto.subtle,
-      importKey = subtle.importKey.bind(subtle);
-    let entered!: () => void, release!: () => void, scratch: Uint8Array | undefined;
-    const arrived = new Promise<void>((resolve) => {
-        entered = resolve;
-      }),
-      gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-    const spy = vi.spyOn(subtle, 'importKey').mockImplementation(async (...args) => {
-      scratch = args[1] as Uint8Array;
-      entered();
-      await gate;
-      return importKey(...args);
-    });
-    try {
-      const work = native(pk, message, sig);
-      await arrived;
-      pk.fill(0);
-      message.fill(0);
-      sig.fill(0);
-      expect(scratch).toEqual(original.pk);
-      release();
-      expect(Result.isSuccess(await work)).toBe(true);
-      expect(scratch).toEqual(new Uint8Array(32));
-      expect(Result.isSuccess(verifySignature(original.pk, original.message, original.sig))).toBe(
-        true
-      );
-      expect(
-        Result.isFailure(verifySignature(original.pk, Uint8Array.of(173, 2, 4), original.sig))
-      ).toBe(true);
-    } finally {
-      release();
-      spy.mockRestore();
-    }
-  });
-  it('awaits an interrupted native verify and clears owned scratch after actual settlement', async () => {
-    const pk = key.toBytes(),
-      message = Uint8Array.of(173, 3, 4),
-      sig = new Uint8Array(sign(null, message, privateKey));
-    const subtle = globalThis.crypto.subtle,
-      verifyNative = subtle.verify.bind(subtle);
-    let scratchMessage: Uint8Array | undefined, scratchSignature: Uint8Array | undefined;
-    let entered!: () => void, release!: () => void;
-    const arrived = new Promise<void>((resolve) => {
-        entered = resolve;
-      }),
-      gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-    const spy = vi.spyOn(subtle, 'verify').mockImplementation(async (...args) => {
-      scratchSignature = args[2] as Uint8Array;
-      scratchMessage = args[3] as Uint8Array;
-      entered();
-      await gate;
-      return verifyNative(...args);
-    });
-    try {
-      await Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const worker = yield* Effect.forkChild(verifySignatureEffect(pk, message, sig));
-            yield* Effect.promise(() => arrived);
-            worker.interruptUnsafe();
-            expect(worker.pollUnsafe()).toBeUndefined();
-            expect(scratchMessage).toEqual(message);
-            expect(scratchSignature).toEqual(sig);
-            release();
-            const exit = yield* Fiber.await(worker);
-            expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
-            expect(scratchMessage).toEqual(new Uint8Array(message.length));
-            expect(scratchSignature).toEqual(new Uint8Array(64));
-          })
-        )
-      );
-      expect(message).toEqual(Uint8Array.of(173, 3, 4));
-    } finally {
-      release();
-      spy.mockRestore();
-    }
-  });
-  it('separates backend failure from bad signatures and clears failed import scratch', async () => {
-    const message = Uint8Array.of(173, 4, 5),
-      sig = new Uint8Array(sign(null, message, privateKey));
-    let scratch: Uint8Array | undefined;
-    const spy = vi
-      .spyOn(globalThis.crypto.subtle, 'importKey')
-      .mockImplementation(async (...args) => {
-        scratch = args[1] as Uint8Array;
-        throw new Error('synthetic native unavailable');
-      });
-    try {
-      const result = await native(key.toBytes(), message, sig);
-      expect(Result.isFailure(result) && result.failure).toMatchObject({
-        _tag: 'NativeSignatureError',
-        code: 'native-unavailable',
-      });
-      expect(scratch).toEqual(new Uint8Array(32));
-      expect(Result.isSuccess(verifySignature(key.toBytes(), message, sig))).toBe(true);
-    } finally {
-      spy.mockRestore();
-    }
-  });
-  it('preserves native-unavailable when checking a borrowed signer result', async () => {
-    const message = Uint8Array.of(173, 6, 7);
-    const signer = {
-      publicKey: key,
-      sign: (data: Uint8Array) =>
-        Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, data, privateKey))))),
-    };
-    const spy = vi
-      .spyOn(globalThis.crypto.subtle, 'importKey')
-      .mockRejectedValue(new Error('synthetic native unavailable'));
-    try {
-      const result = await Effect.runPromise(Effect.result(signVerified(signer, message)));
-      expect(Result.isFailure(result) && result.failure).toMatchObject({
-        _tag: 'ContentError',
-        code: 'native-unavailable',
-      });
-    } finally {
-      spy.mockRestore();
-    }
-  });
-  it('bounds successful tuples and does not retain messages above 8192 bytes', async () => {
-    const pk = key.toBytes(),
-      original = Uint8Array.of(173, 5, 0),
-      originalSig = new Uint8Array(sign(null, original, privateKey));
-    expect(Result.isSuccess(await native(pk, original, originalSig))).toBe(true);
-    for (let i = 0; i < 257; i++) {
-      const message = Uint8Array.of(174, i >>> 8, i & 255),
-        signed = new Uint8Array(sign(null, message, privateKey));
-      expect(Result.isSuccess(await native(pk, message, signed))).toBe(true);
-    }
-    const big = new Uint8Array(8193).fill(175),
-      bigSig = new Uint8Array(sign(null, big, privateKey));
-    expect(Result.isSuccess(await native(pk, big, bigSig))).toBe(true);
-    const limit = new Uint8Array(8192).fill(176),
-      limitSig = new Uint8Array(sign(null, limit, privateKey));
-    expect(Result.isSuccess(await native(pk, limit, limitSig))).toBe(true);
-    const spy = vi
-      .spyOn(globalThis.crypto.subtle, 'importKey')
-      .mockRejectedValue(new Error('synthetic native unavailable'));
-    try {
-      expect(Result.isSuccess(await native(pk, limit, limitSig))).toBe(true);
-      for (const [message, signed] of [
-        [original, originalSig],
-        [big, bigSig],
-      ] as const) {
-        const result = await native(pk, message, signed);
-        expect(Result.isFailure(result) && result.failure.code).toBe('native-unavailable');
-      }
-    } finally {
-      spy.mockRestore();
     }
   });
 });
 
-describe('v0 content context and signature', () => {
-  it('matches fixed context and native-signed frame bytes', () => {
+describe('v1 content context and signature', () => {
+  it('matches fixed context and independent frame bytes', async () => {
     expect(toHex(ok(encodeContentContext(scope)))).toBe(vector.context);
     expect(toHex(ok(encodeDocumentContext(scope)))).toBe(vector.context.slice(0, -2));
-    expect(ok(encodeContentHeader({ ...scope, docEpoch: 0, device: vector.publicKey }))).toEqual(
-      frame().subarray(0, 39)
-    );
-    const bytes = frame();
-    const signing = ok(contentSigningBytes(scope, bytes.subarray(0, -64)));
-    const native = createPublicKey({
-      key: Buffer.from('302a300506032b6570032100' + vector.publicKey, 'hex'),
-      format: 'der',
-      type: 'spki',
-    });
-    expect(verify(null, signing, native, bytes.subarray(-64))).toBe(true);
-    expect(ok(verifyContentSignature(bytes, scope, key))).toEqual({
-      version: 0,
+    expect(
+      ok(encodeContentHeader({ ...scope, docEpoch: 0, signerDeviceId: signer.deviceId }))
+    ).toEqual(frame().subarray(0, 39));
+    const verified = await verifyContent(frame(), scope);
+    expect(Result.isSuccess(verified) && verified.success).toEqual({
+      version: 1,
       docEpoch: 0,
       epoch: scope.epoch,
-      device: vector.publicKey,
+      signerDeviceId: signer.deviceId,
     });
   });
   it('shares document key info but separates purpose in AAD and signatures', () => {
@@ -623,10 +385,10 @@ describe('v0 content context and signature', () => {
       vector.context.slice(0, -2) + '0a'
     );
     expect(toHex(ok(contentKeyInfo(scope)))).toBe(
-      toHex(new TextEncoder().encode('lody-document-key/v0\0')) + vector.context.slice(0, -2)
+      toHex(new TextEncoder().encode('lody-document-key/v1\0')) + vector.context.slice(0, -2)
     );
     contentHkdfSalt().fill(0);
-    expect(new TextDecoder().decode(contentHkdfSalt())).toBe('lody-content-hkdf/v0\0');
+    expect(new TextDecoder().decode(contentHkdfSalt())).toBe('lody-content-hkdf/v1\0');
   });
   it.each([
     { genesis: '12'.repeat(32) },
@@ -635,40 +397,50 @@ describe('v0 content context and signature', () => {
     { purpose: 'doc-snapshot' as ContentPurpose },
     { purpose: 'roost-update' as ContentPurpose },
     { purpose: 'rpc-request' as ContentPurpose },
-  ])('rejects substituted trusted context %j', (change) => {
-    expect(Result.isFailure(verifyContentSignature(frame(), { ...scope, ...change }, key))).toBe(
-      true
-    );
+  ])('rejects substituted trusted context %j', async (change) => {
+    expect(Result.isFailure(await verifyContent(frame(), { ...scope, ...change }))).toBe(true);
   });
-  it('rejects a substituted signer and tampered payload/signature', () => {
-    const other = ok(Bytes.signingPublicKey(Point.BASE.toBytes()));
-    expect(Result.isFailure(verifyContentSignature(frame(), scope, other))).toBe(true);
-    for (const offset of [7, 39, 63, 79, 142]) {
+  it('rejects a substituted signer and tampered payload/signature', async () => {
+    const machine = {
+      deviceId: v1.params.machineDeviceId,
+      signingPublicKey: hex(v1.params.machineSigningPublicKey),
+    };
+    expect(Result.isFailure(await verifyContent(frame(), scope, machine))).toBe(true);
+    expect(
+      Result.isFailure(
+        await verifyContent(frame(), scope, {
+          ...signer,
+          signingPublicKey: machine.signingPublicKey,
+        })
+      )
+    ).toBe(true);
+    for (const offset of [7, 39, 63, 79, frame().length - 1]) {
       const bytes = frame();
       bytes[offset] ^= 1;
-      expect(Result.isFailure(verifyContentSignature(bytes, scope, key))).toBe(true);
+      expect(Result.isFailure(await verifyContent(bytes, scope))).toBe(true);
     }
   });
-  it('authenticates the independent binding and cannot retry as unbound', () => {
-    const bytes = hex(vector.boundFrame);
-    expect(Result.isSuccess(verifyContentSignature(bytes, scope, key, hex('abcd')))).toBe(true);
-    for (const binding of [undefined, hex('abce'), new Uint8Array(1025)])
-      expect(Result.isFailure(verifyContentSignature(bytes, scope, key, binding))).toBe(true);
-    expect(Result.isFailure(verifyContentSignature(frame(), scope, key, hex('abcd')))).toBe(true);
+  it('authenticates the independent binding and cannot retry as unbound', async () => {
+    const bytes = boundFrame();
+    const binding = hex(v1.contentCases[1]!.additionalData!);
+    expect(Result.isSuccess(await verifyContent(bytes, scope, signer, binding))).toBe(true);
+    for (const other of [undefined, hex('abce'), new Uint8Array(1025)])
+      expect(Result.isFailure(await verifyContent(bytes, scope, signer, other))).toBe(true);
+    expect(Result.isFailure(await verifyContent(frame(), scope, signer, binding))).toBe(true);
   });
-  it.each([1, 2, 255])('rejects unsupported content version %s', (version) => {
+  it.each([0, 2, 255])('rejects unsupported content version %s', (version) => {
     const bytes = frame();
     bytes[0] = version;
     expect(Result.isFailure(inspectContentFrame(bytes))).toBe(true);
   });
-  it('rejects nonzero docEpoch, truncation, trailing bytes and invalid context encodings', () => {
+  it('rejects nonzero docEpoch, truncation, trailing bytes and invalid context encodings', async () => {
     const bytes = frame();
     bytes[6] = 1;
     expect(Result.isFailure(inspectContentFrame(bytes))).toBe(true);
     expect(Result.isFailure(inspectContentFrame(frame().subarray(1)))).toBe(true);
-    expect(
-      Result.isFailure(verifyContentSignature(new Uint8Array([...frame(), 0]), scope, key))
-    ).toBe(true);
+    expect(Result.isFailure(await verifyContent(new Uint8Array([...frame(), 0]), scope))).toBe(
+      true
+    );
     for (const change of [
       { genesis: 'AA'.repeat(32) },
       { epoch: -1 },
@@ -683,149 +455,57 @@ describe('v0 content context and signature', () => {
   });
 });
 
-it('agrees across backends on strict Ed25519 subgroup-edge vectors', async () => {
-  const { utils } = await import('@noble/ed25519');
-  const { sha512 } = await import('@noble/hashes/sha2.js');
-  const L = 2n ** 252n + 27742317777372353535851937790883648493n;
-  const le = (bytes: Uint8Array) => {
-    let n = 0n;
-    for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]!);
-    return n;
-  };
-  const le32 = (n: bigint) =>
-    Uint8Array.from({ length: 32 }, (_, i) => Number((n >> BigInt(8 * i)) & 255n));
-  // RFC test seed; synthetic signing only inside this regression fixture.
-  const ext = utils.getExtendedPublicKey(
-    hex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')
-  );
-  const torsion = Point.fromBytes(hex('ec' + 'ff'.repeat(30) + '7f'), false);
-  const message = new Uint8Array([4, 5]);
-  const r = le(sha512(new Uint8Array([...ext.prefix, ...message]))) % L;
-  const vectors: { name: string; A: Uint8Array; sig: Uint8Array; accepted: boolean }[] = [];
-  for (const shift of ['neither', 'A', 'R']) {
-    const A = shift === 'A' ? ext.point.add(torsion).toBytes() : ext.pointBytes;
-    const R =
-      shift === 'R'
-        ? Point.BASE.multiply(r).add(torsion).toBytes()
-        : Point.BASE.multiply(r).toBytes();
-    const k = le(sha512(new Uint8Array([...R, ...A, ...message]))) % L;
-    const sig = new Uint8Array([...R, ...le32((r + k * ext.scalar) % L)]);
-    // Establish the cofactored equation directly; noble's verify policy is
-    // independent of the strict public verifier under test.
-    const S = le(sig.subarray(32));
-    const left = Point.BASE.multiply(S).multiply(8n);
-    const right = Point.fromBytes(R, false).add(Point.fromBytes(A, false).multiply(k)).multiply(8n);
-    expect(left.equals(right)).toBe(true);
-    vectors.push({ name: `torsion shift ${shift}`, A, sig, accepted: shift === 'neither' });
-  }
-  // r=0 gives a valid prime-subgroup equation, but native providers disagree on
-  // this identity R. Both public paths must reject it before native verification.
-  const R = Point.ZERO.toBytes(),
-    k = le(sha512(new Uint8Array([...R, ...ext.pointBytes, ...message]))) % L;
-  const zeroNonceSignature = new Uint8Array([...R, ...le32((k * ext.scalar) % L)]);
-  expect(
-    Point.BASE.multiply(le(zeroNonceSignature.subarray(32))).equals(ext.point.multiply(k))
-  ).toBe(true);
-  vectors.push({ name: 'identity R', A: ext.pointBytes, sig: zeroNonceSignature, accepted: false });
-  // Identity A can satisfy the equation without a signing secret; key validation
-  // rejects it independently of the provider's policy.
-  vectors.push({
-    name: 'identity A',
-    A: Point.ZERO.toBytes(),
-    sig: new Uint8Array([...Point.BASE.multiply(r).toBytes(), ...le32(r)]),
-    accepted: false,
-  });
-  const noncanonicalScalar = vectors[0]!.sig.slice();
-  noncanonicalScalar.set(le32(L), 32);
-  vectors.push({
-    name: 'noncanonical S',
-    A: ext.pointBytes,
-    sig: noncanonicalScalar,
-    accepted: false,
-  });
-  const noncanonicalR = vectors[0]!.sig.slice();
-  noncanonicalR.fill(255, 0, 32);
-  vectors.push(
-    { name: 'noncanonical R', A: ext.pointBytes, sig: noncanonicalR, accepted: false },
-    {
-      name: 'noncanonical A',
-      A: new Uint8Array(32).fill(255),
-      sig: vectors[0]!.sig,
-      accepted: false,
-    }
-  );
-  for (const edgeVector of vectors) {
-    const pure = verifySignature(edgeVector.A, message, edgeVector.sig),
-      native = await Effect.runPromise(
-        Effect.result(verifySignatureEffect(edgeVector.A, message, edgeVector.sig))
-      );
-    expect(Result.isSuccess(pure), edgeVector.name).toBe(edgeVector.accepted);
-    expect(Result.isSuccess(native), edgeVector.name).toBe(edgeVector.accepted);
-    if (Result.isFailure(pure))
-      expect(Result.isFailure(native) && native.failure.code, edgeVector.name).toBe(
-        pure.failure.code
-      );
-  }
-});
-
-describe('device credential binding v1', () => {
-  const publicKey = ok(
-    Bytes.signingPublicKey(hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))
-  );
+describe('device credential binding v2', () => {
+  const device = testDevice(7);
   const context = {
     genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x11))),
     pairingSessionId: new Uint8Array(16).fill(0x22),
-    signingPublicKey: publicKey,
+    deviceId: device.deviceId,
     credentialHash: new Uint8Array(32).fill(0x33),
   };
-  const signatureHex =
-    '76a440ad230b54f0c97391a252aab86a6f242be095b4d017d7428a6688242d9dd6ed6379778c41e52a2b4cd9c381e00441f43a5fb885055cd12ed9325a3e310c';
-  it('matches the fixed concatenation and Ed25519 vector', async () => {
-    expect(toHex(ok(deviceCredentialBindingBytes(context)))).toBe(
-      '6c6f64792d653265652f6465766963652d63726564656e7469616c2d62696e64696e672f763100' +
-        '11'.repeat(32) +
-        '22'.repeat(16) +
-        toHex(publicKey.toBytes()) +
-        '33'.repeat(32)
-    );
-    const bindingPrivateKey = createPrivateKey({
-      format: 'der',
-      type: 'pkcs8',
-      key: Buffer.from(
-        '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-        'hex'
-      ),
-    });
-    const signature = await Effect.runPromise(
+  const domain = new TextEncoder().encode('lody-e2ee/device-credential-binding/v2\0');
+  const signed = () =>
+    Effect.runPromise(
       signDeviceCredentialBinding({
-        ...context,
-        signer: {
-          publicKey,
-          sign: (message) =>
-            Effect.succeed(ok(Bytes.signature(sign(null, message, bindingPrivateKey)))),
-        },
+        genesis: context.genesis,
+        pairingSessionId: context.pairingSessionId,
+        credentialHash: context.credentialHash,
+        signer: device.ledgerSigner,
       })
     );
-    expect(toHex(signature.toBytes())).toBe(signatureHex);
-    expect(Result.isSuccess(verifyDeviceCredentialBinding(context, hex(signatureHex)))).toBe(true);
+  it('signs the fixed 112-byte layout with the device P-384 key (formats-v1 §15)', async () => {
+    const body = ok(deviceCredentialBindingBytes(context));
+    expect(toHex(body)).toBe(
+      '11'.repeat(32) + '22'.repeat(16) + toHex(device.deviceId.toBytes()) + '33'.repeat(32)
+    );
+    const signature = await signed();
+    expect(signature.length).toBe(96);
+    expect(toHex(signature)).toBe(toHex(device.device(domain, body)));
+    expect(
+      Result.isSuccess(
+        verifyDeviceCredentialBinding(context, device.bundle.signingPublicKey, signature)
+      )
+    ).toBe(true);
   });
-  it('rejects another active session, genesis, public key or credential hash and malformed lengths', () => {
+  it('rejects another session, genesis, device, key or credential hash and malformed lengths', async () => {
+    const signature = await signed();
+    const other = testDevice(8);
     for (const altered of [
       { ...context, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
       { ...context, pairingSessionId: new Uint8Array(16).fill(0x23) },
       { ...context, credentialHash: new Uint8Array(32).fill(0x34) },
-      {
-        ...context,
-        signingPublicKey: ok(
-          Bytes.signingPublicKey(
-            hex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')
-          )
-        ),
-      },
+      { ...context, deviceId: other.deviceId },
     ])
-      expect(Result.isFailure(verifyDeviceCredentialBinding(altered, hex(signatureHex)))).toBe(
-        true
-      );
+      expect(
+        Result.isFailure(
+          verifyDeviceCredentialBinding(altered, device.bundle.signingPublicKey, signature)
+        )
+      ).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyDeviceCredentialBinding(context, other.bundle.signingPublicKey, signature)
+      )
+    ).toBe(true);
     for (const [pairingSessionId, credentialHash] of [
       [new Uint8Array(15), context.credentialHash],
       [context.pairingSessionId, new Uint8Array(31)],
@@ -839,24 +519,24 @@ describe('device credential binding v1', () => {
           })
         )
       ).toBe(true);
-    const badSignature = hex(signatureHex);
-    badSignature[63] = 255;
-    expect(Result.isFailure(verifyDeviceCredentialBinding(context, badSignature))).toBe(true);
+    const bad = new Uint8Array(signature);
+    bad[95] ^= 1;
+    expect(
+      Result.isFailure(verifyDeviceCredentialBinding(context, device.bundle.signingPublicKey, bad))
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyDeviceCredentialBinding(
+          context,
+          device.bundle.signingPublicKey,
+          signature.subarray(0, 64)
+        )
+      )
+    ).toBe(true);
   });
 });
 
-describe('execution intent v1', () => {
-  const publicKey = ok(
-    Bytes.signingPublicKey(hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))
-  );
-  const privateKey = createPrivateKey({
-    format: 'der',
-    type: 'pkcs8',
-    key: Buffer.from(
-      '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-      'hex'
-    ),
-  });
+describe('execution intent v2', () => {
   const intent = {
     kind: 1,
     genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x11))),
@@ -865,57 +545,209 @@ describe('execution intent v1', () => {
     scope: 'session',
     messageId: 'turn',
     contentDigest: new Uint8Array(32).fill(0x44),
+    ledgerPosition: 42,
+    ledgerHead: ok(Bytes.recordHash(new Uint8Array(32).fill(0x77))),
   };
-  const signatureHex =
-    '72a84795066233dc6e7a51d99c0108fb97fa33f852b2a9aa5b00afcdbfb12306c6abd3ca9f696d039f5cdd965ff40ebb6c230d265178f6c61d40bc2a8c5bd40b';
-  it('matches the fixed encoding and Ed25519 vector', async () => {
+  const withSigner = <A>(
+    use: (
+      signer: Effect.Success<ReturnType<typeof makeDeviceKeySigner>>
+    ) => Effect.Effect<A, unknown>
+  ) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const signer = yield* makeDeviceKeySigner({
+            signatureSeed: new Uint8Array(32).fill(0x33),
+            encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(0x55))!,
+            transportPublicKey: hex(
+              'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+            ),
+          });
+          return yield* use(signer);
+        })
+      )
+    );
+  it('matches the fixed v2 encoding and P-384 device signature', async () => {
     const field = (text: string) =>
       Buffer.from([0, text.length]).toString('hex') + Buffer.from(text).toString('hex');
     expect(toHex(ok(executionIntentBytes(intent)))).toBe(
-      Buffer.from('lody-e2ee/execution-intent/v1\0').toString('hex') +
+      Buffer.from('lody-e2ee/execution-intent/v2\0').toString('hex') +
         '01' +
         '11'.repeat(32) +
         field('workspace') +
         field('machine') +
         field('session') +
         field('turn') +
-        '44'.repeat(32)
+        '44'.repeat(32) +
+        '000000000000002a' +
+        '77'.repeat(32)
     );
-    const signature = await Effect.runPromise(
-      signExecutionIntent({
-        ...intent,
-        signer: {
-          publicKey,
-          sign: (message) => Effect.succeed(ok(Bytes.signature(sign(null, message, privateKey)))),
-        },
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        expect(signature).toHaveLength(96);
+        expect(
+          Result.isSuccess(
+            verifyExecutionIntent(intent, signer.keyBundle.signingPublicKey, signature)
+          )
+        ).toBe(true);
       })
     );
-    expect(toHex(signature.toBytes())).toBe(signatureHex);
-    expect(
-      Result.isSuccess(verifyExecutionIntent(intent, publicKey.toBytes(), hex(signatureHex)))
-    ).toBe(true);
   });
-  it('rejects any other kind, scope, message, target, workspace, genesis or content', () => {
-    for (const altered of [
-      { ...intent, kind: 2 },
-      { ...intent, scope: 'other-session' },
-      { ...intent, messageId: 'other-turn' },
-      { ...intent, targetMachineId: 'other-machine' },
-      { ...intent, workspaceId: 'other-workspace' },
-      { ...intent, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
-      { ...intent, contentDigest: new Uint8Array(32).fill(0x45) },
-      // Field boundaries are length-prefixed, so moving bytes between fields changes the message.
-      { ...intent, workspaceId: 'workspacem', targetMachineId: 'achine' },
-    ])
-      expect(
-        Result.isFailure(verifyExecutionIntent(altered, publicKey.toBytes(), hex(signatureHex)))
-      ).toBe(true);
+  it('rejects any altered field, ledger claim, or malformed input', async () => {
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        for (const altered of [
+          { ...intent, kind: 2 },
+          { ...intent, kind: 3 },
+          { ...intent, kind: 4 },
+          { ...intent, scope: 'other-session' },
+          { ...intent, messageId: 'other-turn' },
+          { ...intent, targetMachineId: 'other-machine' },
+          { ...intent, workspaceId: 'other-workspace' },
+          { ...intent, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
+          { ...intent, contentDigest: new Uint8Array(32).fill(0x45) },
+          { ...intent, ledgerPosition: 43 },
+          { ...intent, ledgerHead: ok(Bytes.recordHash(new Uint8Array(32).fill(0x78))) },
+          // Field boundaries are length-prefixed, so moving bytes between fields changes the message.
+          { ...intent, workspaceId: 'workspacem', targetMachineId: 'achine' },
+        ])
+          expect(
+            Result.isFailure(
+              verifyExecutionIntent(altered, signer.keyBundle.signingPublicKey, signature)
+            )
+          ).toBe(true);
+      })
+    );
     for (const malformed of [
-      { ...intent, kind: 4 },
+      { ...intent, kind: 0 },
+      { ...intent, kind: 5 },
+      { ...intent, kind: 1, targetMachineId: '' },
+      { ...intent, kind: 2, targetMachineId: '' },
+      { ...intent, kind: 4, targetMachineId: '' },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
+      { ...intent, ledgerPosition: -1 },
+      { ...intent, ledgerPosition: 1.5 },
+      { ...intent, ledgerPosition: Number.MAX_SAFE_INTEGER + 1 },
     ])
       expect(Result.isFailure(executionIntentBytes(malformed))).toBe(true);
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        for (const kind of [1, 2] as const) {
+          const emptyTarget = { ...intent, kind, targetMachineId: '' };
+          expect(
+            Result.isFailure(yield* Effect.result(signExecutionIntent({ ...emptyTarget, signer })))
+          ).toBe(true);
+          expect(
+            Result.isFailure(
+              verifyExecutionIntent(emptyTarget, signer.keyBundle.signingPublicKey, signature)
+            )
+          ).toBe(true);
+        }
+      })
+    );
+  });
+  it('cross-verifies all cryptographic cases in execution-intent-v2-vector.json', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vector = JSON.parse(
+      readFileSync(new URL('./execution-intent-v2-vector.json', import.meta.url), 'utf8')
+    ) as {
+      domain: string;
+      genesis: string;
+      validCases: ReadonlyArray<{
+        name: string;
+        kind: 1 | 2 | 3;
+        signerSigningPublicKey: string;
+        workspaceId: string;
+        targetMachineId: string;
+        scope: string;
+        messageId: string;
+        contentDigest: string;
+        ledgerPosition: number;
+        ledgerHead: string;
+        signingBytesHex: string;
+        signature: string;
+      }>;
+      invalidCases: ReadonlyArray<{
+        name: string;
+        kind?: number;
+        scope?: string;
+        expectedMessageId?: string;
+        recordHex?: string;
+      }>;
+    };
+    const genesis = ok(Bytes.genesisHash(new Uint8Array(Buffer.from(vector.genesis, 'hex'))));
+    const byKind = new Map(vector.validCases.map((c) => [c.kind, c]));
+
+    for (const c of vector.validCases) {
+      const candidate = {
+        kind: c.kind,
+        genesis,
+        workspaceId: c.workspaceId,
+        targetMachineId: c.targetMachineId,
+        scope: c.scope,
+        messageId: c.messageId,
+        contentDigest: new Uint8Array(Buffer.from(c.contentDigest, 'hex')),
+        ledgerPosition: c.ledgerPosition,
+        ledgerHead: ok(Bytes.recordHash(new Uint8Array(Buffer.from(c.ledgerHead, 'hex')))),
+      };
+      expect(Buffer.from(ok(executionIntentBytes(candidate))).toString('hex'), c.name).toBe(
+        c.signingBytesHex
+      );
+      expect(
+        Result.isSuccess(
+          verifyExecutionIntent(
+            candidate,
+            new Uint8Array(Buffer.from(c.signerSigningPublicKey, 'hex')),
+            new Uint8Array(Buffer.from(c.signature, 'hex'))
+          )
+        ),
+        c.name
+      ).toBe(true);
+    }
+
+    const cryptoInvalidNames = new Set([
+      'kind-1-tampered-ledger-position',
+      'kind-2-tampered-ledger-head',
+      'kind-3-mismatched-message-id',
+      'wrong-domain-v1',
+      'high-s-signature',
+    ]);
+    for (const c of vector.invalidCases) {
+      if (!cryptoInvalidNames.has(c.name) || !c.recordHex || !c.kind) continue;
+      const base =
+        c.name === 'kind-3-mismatched-message-id'
+          ? vector.validCases.find((v) => v.name === 'schedule-declaration-kind-3-definition')!
+          : byKind.get(c.kind as 1 | 2 | 3)!;
+      const raw = Buffer.from(c.recordHex, 'hex');
+      const ledgerPosition = Number(raw.readBigUInt64BE(34));
+      const ledgerHead = ok(Bytes.recordHash(new Uint8Array(raw.subarray(42, 74))));
+      const signature = new Uint8Array(raw.subarray(74, 170));
+      const candidate = {
+        kind: c.kind,
+        genesis,
+        workspaceId: base.workspaceId,
+        targetMachineId: base.targetMachineId,
+        scope: c.scope ?? base.scope,
+        messageId: c.expectedMessageId ?? base.messageId,
+        contentDigest: new Uint8Array(Buffer.from(base.contentDigest, 'hex')),
+        ledgerPosition,
+        ledgerHead,
+      };
+      expect(
+        Result.isFailure(
+          verifyExecutionIntent(
+            candidate,
+            new Uint8Array(Buffer.from(base.signerSigningPublicKey, 'hex')),
+            signature
+          )
+        ),
+        c.name
+      ).toBe(true);
+    }
   });
 });
 
@@ -1005,4 +837,195 @@ it('rejects the complete canonical X25519 low-order set, noncanonical aliases, a
   badModulus[0] = 0x01;
   badModulus[1] = 0x0d; // 0x0d01 = 3329 >= q
   expect(Result.isFailure(Bytes.encryptionPublicKey(badModulus))).toBe(true);
+});
+
+describe('ForkClaimResolutionV1 and classifyLedgerClaim (formats-v1 §8.2, §15.1)', () => {
+  it('signs, decodes, and verifies ForkClaimResolutionV1 and rejects tampering or invalid fields', async () => {
+    const resolver = testDevice(101);
+    const other = testDevice(102);
+    const genesis = ok(Bytes.genesisHash(new Uint8Array(32).fill(0x10)));
+    const targetMachineDeviceId = ok(Bytes.deviceId(new Uint8Array(32).fill(0x20)));
+    const conflictSignerDeviceId = ok(Bytes.deviceId(new Uint8Array(32).fill(0x30)));
+    const localHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x40)));
+    const claimedHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x50)));
+    const requestId = ok(Bytes.requestId(new Uint8Array(16).fill(0x60)));
+
+    expect(FORK_RESOLUTION_DOMAIN).toBe('lody-e2ee/fork-resolution/v1\0');
+
+    const envelope = await Effect.runPromise(
+      signForkClaimResolution({
+        workspaceId: 'ws_fork_resolution_1',
+        genesis,
+        targetMachineDeviceId,
+        conflictSignerDeviceId,
+        conflictPosition: 7,
+        localHead,
+        claimedHead,
+        requestId,
+        signer: resolver.ledgerSigner,
+      })
+    );
+
+    const decoded = ok(decodeForkClaimResolution(envelope));
+    expect(decoded.body.version).toBe(1);
+    expect(decoded.body.workspaceId).toBe('ws_fork_resolution_1');
+    expect(decoded.body.genesis.equals(genesis)).toBe(true);
+    expect(decoded.body.targetMachineDeviceId.equals(targetMachineDeviceId)).toBe(true);
+    expect(decoded.body.resolverDeviceId.equals(resolver.deviceId)).toBe(true);
+    expect(decoded.body.conflictSignerDeviceId.equals(conflictSignerDeviceId)).toBe(true);
+    expect(decoded.body.conflictPosition).toBe(7);
+    expect(decoded.body.localHead.equals(localHead)).toBe(true);
+    expect(decoded.body.claimedHead.equals(claimedHead)).toBe(true);
+    expect(decoded.body.requestId.equals(requestId)).toBe(true);
+    expect(decoded.signature.byteLength).toBe(96);
+
+    const verified = ok(verifyForkClaimResolution(envelope, resolver.bundle.signingPublicKey));
+    expect(verified.workspaceId).toBe('ws_fork_resolution_1');
+    expect(verified.conflictPosition).toBe(7);
+
+    expect(
+      Result.isFailure(verifyForkClaimResolution(envelope, other.bundle.signingPublicKey))
+    ).toBe(true);
+
+    const badSig = new Uint8Array(envelope);
+    badSig[badSig.length - 1] ^= 0x01;
+    expect(
+      Result.isFailure(verifyForkClaimResolution(badSig, resolver.bundle.signingPublicKey))
+    ).toBe(true);
+
+    const alteredBody = ok(
+      encodeForkClaimResolutionBody({
+        workspaceId: 'ws_fork_resolution_1',
+        genesis,
+        targetMachineDeviceId,
+        resolverDeviceId: resolver.deviceId,
+        conflictSignerDeviceId,
+        conflictPosition: 8,
+        localHead,
+        claimedHead,
+        requestId,
+      })
+    );
+    const tamperedEnvelope = ok(encodeCbor([alteredBody, decoded.signature]));
+    expect(
+      Result.isFailure(
+        verifyForkClaimResolution(tamperedEnvelope, resolver.bundle.signingPublicKey)
+      )
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        encodeForkClaimResolutionBody({
+          workspaceId: '',
+          genesis,
+          targetMachineDeviceId,
+          resolverDeviceId: resolver.deviceId,
+          conflictSignerDeviceId,
+          conflictPosition: 0,
+          localHead,
+          claimedHead,
+          requestId,
+        })
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        encodeForkClaimResolutionBody({
+          workspaceId: 'a'.repeat(129),
+          genesis,
+          targetMachineDeviceId,
+          resolverDeviceId: resolver.deviceId,
+          conflictSignerDeviceId,
+          conflictPosition: 0,
+          localHead,
+          claimedHead,
+          requestId,
+        })
+      )
+    ).toBe(true);
+    const badUtf8Body = ok(
+      encodeCbor([
+        1,
+        Uint8Array.of(0xff, 0xfe),
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    expect(
+      Result.isFailure(decodeForkClaimResolution(ok(encodeCbor([badUtf8Body, decoded.signature]))))
+    ).toBe(true);
+
+    const bomWorkspaceBytes = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...new TextEncoder().encode('ws_fork_resolution_1'),
+    ]);
+    const bomBody = ok(
+      encodeCbor([
+        1,
+        bomWorkspaceBytes,
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    const decodedBom = ok(decodeForkClaimResolution(ok(encodeCbor([bomBody, decoded.signature]))));
+    expect(decodedBom.body.workspaceId).toBe('\uFEFFws_fork_resolution_1');
+    expect(decodedBom.body.workspaceId).not.toBe('ws_fork_resolution_1');
+  });
+
+  it('classifies ledger claims as match, unknown (behind), or conflict', async () => {
+    const owner = testDevice(105);
+    const { record: genesisRecord, genesis } = await Effect.runPromise(
+      signGenesisRecord({
+        signer: owner.ledgerSigner,
+        userId: ok(Bytes.userId(new Uint8Array(32).fill(3))),
+        membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(1))),
+        initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(2))),
+      })
+    );
+    const h0 = hashRecordBytes(genesisRecord);
+    const v0 = ok(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord],
+        checkpoint: { length: 1, head: h0 },
+      })
+    );
+    const capPrepared = ok(
+      prepareLedgerCommand(v0, owner.deviceId, {
+        _tag: 'DeclareCapabilities',
+        capabilities: [1, 2],
+      })
+    );
+    const capRecord = await Effect.runPromise(signLedgerRecord(capPrepared, owner.ledgerSigner));
+    const h1 = hashRecordBytes(capRecord);
+    const v1 = ok(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord, capRecord],
+        checkpoint: { length: 2, head: h1 },
+      })
+    );
+    const wrong = ok(Bytes.recordHash(new Uint8Array(32).fill(0xee)));
+
+    expect(ok(classifyLedgerClaim(v1, 0, h0))).toEqual({ status: 'match', localHead: h0 });
+    expect(ok(classifyLedgerClaim(v1, 1, h1))).toEqual({ status: 'match', localHead: h1 });
+    expect(ok(classifyLedgerClaim(v1, 2, wrong))).toEqual({ status: 'unknown', reason: 'behind' });
+    expect(ok(classifyLedgerClaim(v1, 0, wrong))).toEqual({ status: 'conflict', localHead: h0 });
+    expect(ok(classifyLedgerClaim(v1, 1, wrong))).toEqual({ status: 'conflict', localHead: h1 });
+    expect(Result.isFailure(classifyLedgerClaim(v1, -1, h0))).toBe(true);
+  });
 });

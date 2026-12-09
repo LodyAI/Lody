@@ -22,11 +22,16 @@ import { REGISTRY_AGENT_ICON_SVGS } from './registry-agent-icons';
 import { ICON_GLYPH_BOX_CLASS, iconSurface } from './surface';
 import bubSvg from '@/assets/bub.svg?raw';
 import dimcodeSvg from '@/assets/dimcode.svg?raw';
-import lodySvg from '@/assets/lody.svg?raw';
+import mcodeLogoSvg from '@/assets/mcode-logo.svg?raw';
+import lodyAgentMarkSvg from '@/assets/lody-agent.svg?raw';
 
-const lodyAgentSvg = lodySvg.replace('fill="#E2E8F0"', 'fill="currentColor"');
+const lodyAgentSvg = lodyAgentMarkSvg.replaceAll('fill="#E2E8F0"', 'fill="currentColor"');
 
-const registryNameMap = new Map(REGISTRY_ACP_AGENTS.map((a) => [a.id, a.name] as const));
+let registryNameMap: Map<string, string> | undefined;
+const getRegistryNameMap = (): Map<string, string> => {
+  registryNameMap ??= new Map(REGISTRY_ACP_AGENTS.map((a) => [a.id, a.name] as const));
+  return registryNameMap;
+};
 
 export function getAgentDisplayName(
   cliType: AgentConfigCliType | null | undefined,
@@ -40,7 +45,7 @@ export function getAgentDisplayName(
   // real display name, which callers with access to the config should prefer.
   if (cliType === 'custom') return 'Custom Agent';
   if (agentType === 'antigravity-acp') return 'Antigravity ACP (Legacy)';
-  return registryNameMap.get(agentType) ?? agentType;
+  return getRegistryNameMap().get(agentType) ?? agentType;
 }
 
 type BrandIconComponent = (props: { className?: string }) => ReactNode;
@@ -106,12 +111,23 @@ export function AgentIcon({
     if (agentType === 'claude') return <AnthropicIcon className={cls} />;
     if (agentType === 'codex') return <OpenAIIcon className={cls} />;
     if (agentType === 'deepseek') return <DeepSeekIcon className={cls} />;
-    if (agentType === 'bub' || agentType === 'dimcode' || agentType === 'sorbet') {
+    if (
+      agentType === 'bub' ||
+      agentType === 'dimcode' ||
+      agentType === 'minimax' ||
+      agentType === 'sorbet'
+    ) {
       return (
         <InlineSvg
           fillParent
           raw={
-            agentType === 'sorbet' ? lodyAgentSvg : agentType === 'dimcode' ? dimcodeSvg : bubSvg
+            agentType === 'sorbet'
+              ? lodyAgentSvg
+              : agentType === 'dimcode'
+                ? dimcodeSvg
+                : agentType === 'minimax'
+                  ? mcodeLogoSvg
+                  : bubSvg
           }
           className={inlineGlyphClass}
         />

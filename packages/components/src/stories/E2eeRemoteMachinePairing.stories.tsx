@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { userEvent, within } from 'storybook/test';
 import { E2eeRemoteMachinePairing } from '@/components/pages/e2ee-remote-machine-pairing';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
-import type { RemoteMachineStatus } from '@lody/shared/e2ee-remote-pairing';
+import type { RemoteMachineStatusV2 as RemoteMachineStatus } from '@lody/shared/e2ee-remote-pairing';
 const session = '11'.repeat(16);
 const summary = Array(8).fill('12345678').join(' ');
 function runtime(
@@ -24,14 +24,14 @@ function runtime(
     location,
     material: {
       ok: true,
+      version: 2,
       type: 'prepare',
       machineId: 'synthetic-build-server',
       pairingSessionId: session,
-      signingPublicKey: '22'.repeat(32),
-      encryptionPublicKey: '33'.repeat(1216),
-      possessionSignature: '44'.repeat(64),
+      deviceId: '11'.repeat(32),
+      possessionEvidenceHex: '44'.repeat(7200),
       credentialHash: '55'.repeat(32),
-      bindingSignature: '66'.repeat(64),
+      bindingSignature: '66'.repeat(96),
       protection,
     },
   });

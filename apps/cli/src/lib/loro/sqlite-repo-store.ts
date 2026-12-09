@@ -1,3 +1,7 @@
+import {
+  LegacyConfirmationUnavailableError,
+  legacyConfirmedVersions,
+} from '@lody/shared/native-legacy-backlog';
 import { createHash, randomUUID } from 'node:crypto';
 import { createAliasedIncompleteRecoveryStore } from '@lody/shared/workspace-streams-persistence';
 import fs from 'fs/promises';
@@ -13,12 +17,11 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { getLoroRepoStorageBaseDir } from '@lody/shared/node/installation-profile';
 import type { LoroDoc } from 'loro-crdt';
 import { sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 
-export const getLoroRepoStorageBaseDir = (workspaceId: WorkspaceId): string =>
-  path.join(getLodyDataDir(), 'loro-repo', workspaceId);
+export { getLoroRepoStorageBaseDir };
 
 export const getLoroRepoSqliteDbPath = (workspaceId: WorkspaceId): string =>
   path.join(getLoroRepoStorageBaseDir(workspaceId), 'repo.sqlite3');
@@ -153,6 +156,71 @@ const findDocumentRemoteCursorUrls = (
       }
     })
     .map(({ stream_url }) => stream_url);
+};
+
+/** Every gateway origin this replica recorded a cursor under for `bucketId`. */
+const bucketCursorOrigins = (store: CliSqliteRepoStore, bucketId: string): string[] => {
+  const marker = `/ds/${encodeURIComponent(bucketId)}/`;
+  const rows = getSqliteRepoDatabase(store)
+    .prepare('SELECT stream_url FROM remote_cursors WHERE stream_url LIKE ?')
+    .all(`%${marker}%`) as Array<{ stream_url: string }>;
+  const origins = new Set<string>();
+  for (const { stream_url } of rows)
+    try {
+      origins.add(new URL(stream_url).origin);
+    } catch {}
+  return [...origins];
+};
+
+/**
+ * The one content bucket this replica recorded cursors under for its workspace's
+ * streams, other than the plaintext bucket; none when it recorded none or several.
+ */
+const recordedEncryptedBucket = (store: CliSqliteRepoStore): string | undefined => {
+  const streamPrefix = encodeURIComponent(`${store.workspaceId}:`);
+  const rows = getSqliteRepoDatabase(store)
+    .prepare('SELECT stream_url FROM remote_cursors WHERE stream_url LIKE ?')
+    .all(`%/ds/%/${streamPrefix}%`) as Array<{ stream_url: string }>;
+  const buckets = new Set<string>();
+  for (const { stream_url } of rows)
+    try {
+      const parts = new URL(stream_url).pathname.split('/');
+      if (parts.at(-3) === 'ds' && parts.at(-1)?.startsWith(streamPrefix))
+        buckets.add(decodeURIComponent(parts.at(-2)!));
+    } catch {}
+  buckets.delete(LORO_STREAMS_BUCKET_ID);
+  return buckets.size === 1 ? [...buckets][0] : undefined;
+};
+
+/**
+ * What this encrypted replica's remote confirmed, room by room
+ * (`legacyConfirmedVersions`). The bucket is read at each lookup: the live
+ * token's, or before the first token the one this replica's cursors recorded.
+ */
+export const cliLegacyConfirmedVersions = (
+  store: CliSqliteRepoStore,
+  liveBucketId: () => string | undefined
+) => {
+  const bucketId = () => liveBucketId() ?? recordedEncryptedBucket(store);
+  const requireBucket = () => {
+    const id = bucketId();
+    if (!id) throw new LegacyConfirmationUnavailableError();
+    return id;
+  };
+  return legacyConfirmedVersions({
+    workspaceId: store.workspaceId,
+    bucketId,
+    storage: store.storageAdapter,
+    docCursors: store.sharedDocumentRemoteCursorStore,
+    docStreamUrls: async (docId) =>
+      findDocumentRemoteCursorUrls(
+        getSqliteRepoDatabase(store),
+        store.workspaceId,
+        docId,
+        requireBucket()
+      ),
+    gatewayOrigins: () => bucketCursorOrigins(store, requireBucket()),
+  });
 };
 
 const initializeNewSqliteAutoVacuum = async (dbPath: string): Promise<void> => {

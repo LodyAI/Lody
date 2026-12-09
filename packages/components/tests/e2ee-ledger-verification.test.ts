@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs';
+import { ledgerVector } from './e2ee-ledger-vector';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { Effect, Result } from 'effect';
+import { Result } from 'effect';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
-  signLedgerSnapshot,
-  verifyLedgerSnapshot,
+  verifyCheckpointJoin,
   exportVerifiedState,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   Bytes,
   extendLedger,
   hashRecordBytes,
@@ -22,10 +23,8 @@ import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import { auditLedgerHistory } from '../src/lib/e2ee-ledger-audit';
 
 describe('e2ee-ledger-verification', () => {
-  // Frozen synthetic ledger v1 vector signed by fixed test keys.
-  const vector = JSON.parse(
-    readFileSync(join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'), 'utf8')
-  ) as { anchor: string; records: { hash: string; hex: string }[] };
+  // Independent synthetic ledger v2 vector signed by fixed test keys.
+  const vector = ledgerVector;
   const head = vector.records[10]!.hash;
   const history = appendLedgerHistory(
     null,
@@ -64,7 +63,7 @@ describe('e2ee-ledger-verification', () => {
     const restored = hostLedgerHistory(received);
     expect(
       Result.getOrThrow(
-        hasVerifiedCheckpoint(restored.view, {
+        hasVerifiedTip(restored.view, {
           length: 6,
           head: Result.getOrThrow(Bytes.recordHash(Buffer.from(sixth, 'hex'))),
         })
@@ -202,34 +201,28 @@ describe('e2ee-ledger-verification', () => {
     });
   });
 
-  it('displays genuine snapshot state with sparse absolute records without inventing a prefix or losing its safety code', async () => {
+  it('displays genuine checkpoint-joined state with sparse absolute records without inventing a prefix or losing its safety code', () => {
     const fixture = envelopeFixture();
-    fixture.append([9, [1]]);
-    const origin = fixture.view();
-    const signed = await Effect.runPromise(
-      signLedgerSnapshot({ signer: fixture.owner.signer, ledger: () => Effect.succeed(origin) })
-    );
+    while (fixture.records().length < 129) fixture.append([9, [1, 2]]);
+    const beforeCheckpoint = fixture.view();
+    const archive = Result.getOrThrow(buildSnapshotArchive(beforeCheckpoint));
+    fixture.append([5, fixture.phone.deviceId.toBytes()]);
+    const records = fixture.records();
+    const checkpointRecord = records[129]!;
+    const suffix = records[130]!;
     const snapshot = Result.getOrThrow(
-      verifyLedgerSnapshot({
-        snapshot: signed.snapshot,
-        trust: {
-          source: 'external-confirmation',
-          genesis: origin.genesis,
-          head: origin.head,
-          length: origin.length,
-          endorser: fixture.owner.publicKey,
-          membershipId: origin.inspectState().owner,
-          role: 'owner',
-          kind: 'personal',
-          headSignature: signed.headSignature,
-        },
+      verifyCheckpointJoin({
+        genesis: fixture.context.genesis,
+        position: 129,
+        checkpointRecord,
+        checkpointHash: hashRecordBytes(checkpointRecord),
+        snapshot: archive.snapshotBytes,
+        budget: 130 * 4096,
       })
     );
     expect(snapshot.verification).toBe('endorsed-snapshot');
-    fixture.append([5, fixture.phone.raw]);
-    const suffix = fixture.records()[3]!;
     const view = Result.getOrThrow(
-      extendLedger(snapshot, [suffix], { head: hashRecordBytes(suffix), length: 4 })
+      extendLedger(snapshot, [suffix], { head: hashRecordBytes(suffix), length: 131 })
     );
     const retained = Result.getOrThrow(exportVerifiedState(view));
     const state = view.inspectState();
@@ -249,27 +242,27 @@ describe('e2ee-ledger-verification', () => {
       },
       stateHex: bytesToHex(retained.bytes),
       recordsHex: [bytesToHex(fixture.genesisRecord), bytesToHex(suffix)],
-      recordPositions: [0, 3],
+      recordPositions: [0, 130],
     };
     const loaded = hostLedgerHistory(received);
-    expect(loaded.records.map((record) => record.index)).toEqual([0, 3]);
+    expect(loaded.records.map((record) => record.index)).toEqual([0, 130]);
     const comparison = ledgerVerificationCode(loaded);
     expect(comparison.headHash).toBe(bytesToHex(view.head.toBytes()));
-    expect(compareVerificationCode(loaded, comparison)).toEqual({ kind: 'match', version: 4 });
+    expect(compareVerificationCode(loaded, comparison)).toEqual({ kind: 'match', version: 131 });
     expect(
       compareVerificationCode(loaded, {
         version: 2,
-        headHash: bytesToHex(hashRecordBytes(fixture.records()[1]!).toBytes()),
+        headHash: bytesToHex(hashRecordBytes(records[1]!).toBytes()),
         stateDigest: '00'.repeat(32),
       })
     ).toEqual({ kind: 'theirs-older', version: 2, prefixConfirmed: false });
     expect(
       compareVerificationCode(loaded, {
-        version: 3,
-        headHash: bytesToHex(origin.head.toBytes()),
+        version: 130,
+        headHash: bytesToHex(snapshot.head.toBytes()),
         stateDigest: '00'.repeat(32),
       })
-    ).toEqual({ kind: 'theirs-older', version: 3, prefixConfirmed: true });
+    ).toEqual({ kind: 'theirs-older', version: 130, prefixConfirmed: true });
     expect(
       compareVerificationCode(loaded, {
         version: 1,
@@ -277,6 +270,8 @@ describe('e2ee-ledger-verification', () => {
         stateDigest: '00'.repeat(32),
       })
     ).toEqual({ kind: 'theirs-older', version: 1, prefixConfirmed: true });
+    // Retained v7 state keeps every historical device's deviceId and membership, so a
+    // device revoked in the unloaded range still shows its owner.
     expect(ledgerOverview(loaded).events[1]).toMatchObject({
       type: 'revokeDevice',
       actor: { membershipId: '0a'.repeat(16) },
@@ -288,13 +283,11 @@ describe('e2ee-ledger-verification', () => {
     expect(() => hostLedgerHistory({ ...received, recordPositions: undefined })).toThrow(
       'incomplete-local'
     );
-  });
+  }, 30_000);
 });
 
 describe('e2ee-ledger-audit', () => {
-  const vector = JSON.parse(
-    readFileSync(join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'), 'utf8')
-  ) as { anchor: string; records: { hash: string; hex: string }[] };
+  const vector = ledgerVector;
   const checkpoint = {
     headHash: vector.records[10]!.hash,
     length: 11,
@@ -369,10 +362,8 @@ describe('e2ee-ledger-audit', () => {
 });
 
 describe('e2ee-ledger-overview', () => {
-  // Frozen synthetic ledger v1 vector signed by fixed test keys.
-  const vector = JSON.parse(
-    readFileSync(join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'), 'utf8')
-  ) as { anchor: string; records: { hex: string; hash: string }[] };
+  // Independent synthetic ledger v2 vector signed by fixed test keys.
+  const vector = ledgerVector;
   const head = vector.records.at(-1)!.hash;
 
   function history() {
@@ -396,49 +387,58 @@ describe('e2ee-ledger-overview', () => {
       const overview = ledgerOverview(history());
       expect(overview.events.map((event) => event.type)).toEqual([
         'genesis',
+        'declareCapabilities',
+        'admitMember',
+        'setRole',
         'admitMember',
         'setRole',
         'admitDevice',
         'admitDevice',
         'admitDevice',
-        'publishEpoch',
+        'admitDevice',
+        'revokeDeviceAndPublishEpoch',
+        'abandonEpoch',
+        'admitDevice',
         'revokeDevice',
-        'removeMemberAndPublishEpoch',
-        'admitMember',
-        'transferOwner',
-        'declareCapabilities',
-        'removeMember',
-        'declareCapabilities',
+        'admitDevice',
       ]);
-      expect(overview.events[6]).toEqual({
-        type: 'publishEpoch',
-        actor: member(2, '0b'),
+      expect(overview.events[1]).toEqual({
+        type: 'declareCapabilities',
+        actor: member(1, 'b1'),
+        capabilities: '1, 2',
+      });
+      // Tag 12 revokes the owner's own phone and publishes epoch 1 in one record.
+      expect(overview.events[10]).toMatchObject({
+        type: 'revokeDeviceAndPublishEpoch',
+        actor: member(1, 'b1'),
+        owner: member(1, 'b1'),
         epoch: 1,
       });
-      // The revoked device was admitted by member 1, so it is shown as theirs.
-      expect(overview.events[7]).toMatchObject({ actor: member(1, '0a'), owner: member(1, '0a') });
-      expect(overview.events[12]).toEqual({
-        type: 'removeMember',
-        actor: member(3, '0c'),
-        member: member(1, '0a'),
+      // A Guest (capability 2) admits its own recovery device; the record names that signer.
+      expect(overview.events[12]).toMatchObject({
+        type: 'admitDevice',
+        actor: member(3, 'b3'),
+        kind: 'recovery',
       });
-      expect(overview.events[10]).toEqual({
-        type: 'transferOwner',
-        actor: member(1, '0a'),
-        member: member(3, '0c'),
+      // The revoked machine was admitted by member 1, so it is shown as theirs.
+      expect(overview.events[13]).toMatchObject({
+        type: 'revokeDevice',
+        actor: member(1, 'b1'),
+        owner: member(1, 'b1'),
       });
     });
 
     it('lists current members owner first, with their devices and the epoch', () => {
       const overview = ledgerOverview(history());
       expect(overview.members).toEqual([
-        expect.objectContaining({
-          ...member(3, '0c'),
-          role: 'owner',
-          devices: [expect.anything()],
-        }),
+        expect.objectContaining({ ...member(1, 'b1'), role: 'owner' }),
+        expect.objectContaining({ ...member(2, 'b2'), role: 'admin' }),
+        expect.objectContaining({ ...member(3, 'b3'), role: 'guest' }),
       ]);
-      expect(overview.deviceCount).toBe(1);
+      expect(
+        overview.members.map((item) => item.devices.map((device) => device.kind).sort())
+      ).toEqual([['machine', 'personal', 'recovery'], ['personal'], ['personal', 'recovery']]);
+      expect(overview.deviceCount).toBe(6);
       expect(overview.epoch).toEqual({ number: 2, rotationRequired: true });
     });
   });

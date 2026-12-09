@@ -165,6 +165,91 @@ describe('share message token estimates', () => {
       2 + estimateTokenCount(JSON.stringify({ result: 'x'.repeat(400) }))
     );
   });
+
+  it('collects image references in order without carrying bytes', () => {
+    const history = [
+      entry('user', [
+        textItem('看一下这个报错'),
+        {
+          type: 'image',
+          imageId: 'img-a',
+          mimeType: 'image/png',
+          sizeBytes: 1234,
+          width: 800,
+          height: 600,
+          fileName: 'error.png',
+        } as MessageContent,
+        {
+          type: 'image_group',
+          images: [
+            {
+              imageId: 'img-b',
+              mimeType: 'image/jpeg',
+              sizeBytes: 4321,
+              transport: 'local',
+              machineId: 'machine-1',
+              localImageId: 'local-b',
+            },
+            {
+              imageId: 'img-c',
+              mimeType: 'image/png',
+              sizeBytes: 9,
+              encryption: {
+                v: 1,
+                key: 'k',
+                resourceId: 'r',
+                kind: 'image',
+                sizeBytes: 9,
+                fileName: 'c.png',
+                mimeType: 'image/png',
+                parts: ['img-c'],
+              },
+            },
+          ],
+        } as MessageContent,
+      ]),
+    ];
+    const [message] = collectConversationMessages(history);
+    expect(message?.text).toBe('看一下这个报错');
+    expect(message?.images?.map((image) => image.imageId)).toEqual(['img-a', 'img-b', 'img-c']);
+    expect(message?.images?.[0]).toEqual({
+      imageId: 'img-a',
+      mimeType: 'image/png',
+      sizeBytes: 1234,
+      width: 800,
+      height: 600,
+      fileName: 'error.png',
+    });
+    expect(message?.images?.[1]?.transport).toBe('local');
+    expect(message?.images?.[2]?.encryption?.resourceId).toBe('r');
+  });
+
+  it('keeps an image-only turn and omits the field for prose-only turns', () => {
+    const history = [
+      entry('user', [
+        {
+          type: 'image',
+          imageId: 'img-only',
+          mimeType: 'image/png',
+          sizeBytes: 5,
+        } as MessageContent,
+      ]),
+      entry('assistant', [textItem('Pure prose')]),
+      entry('assistant', [
+        {
+          type: 'tool_call',
+          toolCallId: 't',
+          title: 'Read',
+          status: 'completed',
+        } as MessageContent,
+      ]),
+    ];
+    const result = collectConversationMessages(history);
+    expect(result).toHaveLength(2);
+    expect(result[0]?.text).toBe('');
+    expect(result[0]?.images?.map((image) => image.imageId)).toEqual(['img-only']);
+    expect(result[1]?.images).toBeUndefined();
+  });
 });
 
 describe('buildConversationMarkdown', () => {

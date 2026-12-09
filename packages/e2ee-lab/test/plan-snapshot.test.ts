@@ -244,8 +244,7 @@ it.each(['loro', 'flock'] as const)(
         artifact.run.properties.find((row) => row.id === 'confidentiality.backend-plaintext')
           ?.verdict
       ).toBe('pass');
-      expect(artifact.measurements.backend.metadata.snapshots).toBe(1);
-      expect(artifact.measurements.backend.metadata.entries).toBeGreaterThan(1);
+      expect(artifact.measurements.backend.metadata).toMatchObject({ snapshots: 1, entries: 1 });
       expect(artifact.run.verdict).toBe('pass');
       passed = true;
     } finally {

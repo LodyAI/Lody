@@ -9,9 +9,16 @@ import type { ElectronPublicBrowserBounds, ElectronPublicBrowserState } from '@l
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
+import { observeBlockingOverlay } from '@/lib/blocking-overlay';
 import { useAtomValue } from 'jotai';
 import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
 import { reportSemanticActionInteraction } from '@/lib/commands/semantic-action-router';
+import { enterPreviewFocus, leavePreviewFocus } from '@/lib/commands/preview-focus-capture';
+import { usePopupWindow } from '@/lib/popup-window-portal';
+import {
+  restoreDockedPreviewFocus,
+  type DockedPreviewFocusTarget,
+} from './use-managed-preview-focus';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeFontSize,
@@ -97,6 +104,7 @@ type PublicBrowserSurfaceProps = {
   className?: string;
   onStateChange: (state: ElectronPublicBrowserState) => void;
   onNavigationRequestConsumed: (request: { id: number; url: string }) => void;
+  focusCapture?: DockedPreviewFocusTarget;
 };
 
 const readBounds = (element: HTMLElement): ElectronPublicBrowserBounds | null => {
@@ -120,6 +128,7 @@ export function PublicBrowserSurface({
   className,
   onStateChange,
   onNavigationRequestConsumed,
+  focusCapture,
 }: PublicBrowserSurfaceProps) {
   const { t } = useTranslation();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -134,9 +143,18 @@ export function PublicBrowserSurface({
     () => (typeof window === 'undefined' ? undefined : (getPublicBrowserBridge() ?? undefined)),
     []
   );
+  const popupWindow = usePopupWindow();
+  const targetWindowName = popupWindow?.host === 'electron' ? popupWindow.windowName : undefined;
+  const ownerWindow =
+    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+  const ownerDocument =
+    popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const electron = isElectronRenderer();
   const nativeViewVisible = active && !blockingOverlayOpen;
   const semanticShortcutsEnabled = useAtomValue(semanticShortcutsFeatureEnabledAtom);
+
+  const focusCaptureRef = useRef(focusCapture);
+  focusCaptureRef.current = focusCapture;
 
   useEffect(() => {
     if (!nativeViewVisible || !semanticShortcutsEnabled || !bridge) return undefined;
@@ -148,24 +166,29 @@ export function PublicBrowserSurface({
   }, [bridge, browserId, nativeViewVisible, semanticShortcutsEnabled]);
 
   useEffect(() => {
-    if (!electron) return undefined;
-    const update = () => {
-      setBlockingOverlayOpen(
-        document.querySelector(
-          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]'
-        ) !== null
-      );
-    };
-    update();
-    const observer = new MutationObserver(update);
-    observer.observe(document.body, {
-      attributes: true,
-      attributeFilter: ['data-state', 'role'],
-      childList: true,
-      subtree: true,
+    const focusId = focusCapture?.id;
+    if (!electron || !bridge || !nativeViewVisible || !focusId) return undefined;
+    const stop = bridge.onFocus((event) => {
+      if (event.browserId !== browserId) return;
+      if (event.focused) {
+        enterPreviewFocus(focusId, {
+          source: 'native-web-contents',
+          onExit: () => restoreDockedPreviewFocus(focusCaptureRef.current?.returnFocusTo),
+        });
+      } else {
+        leavePreviewFocus(focusId);
+      }
     });
-    return () => observer.disconnect();
-  }, [electron]);
+    return () => {
+      stop();
+      leavePreviewFocus(focusId);
+    };
+  }, [bridge, browserId, electron, focusCapture?.id, nativeViewVisible]);
+
+  useEffect(() => {
+    if (!electron || !ownerDocument) return undefined;
+    return observeBlockingOverlay(ownerDocument, setBlockingOverlayOpen);
+  }, [electron, ownerDocument]);
 
   useEffect(() => {
     if (!electron) return undefined;
@@ -204,8 +227,8 @@ export function PublicBrowserSurface({
         const bounds = readBounds(host);
         if (!bounds || cancelled) return;
         const result = createdRef.current
-          ? await bridge.setBounds(browserId, bounds)
-          : await bridge.create(browserId, bounds);
+          ? await bridge.setBounds(browserId, bounds, targetWindowName)
+          : await bridge.create(browserId, bounds, targetWindowName);
         if (cancelled) {
           if (layoutGenerationRef.current === generation && result.ok) {
             await bridge.setVisible(browserId, false);
@@ -235,20 +258,21 @@ export function PublicBrowserSurface({
       void syncBounds();
     });
     const handleWindowLayout = () => void syncBounds();
-    window.addEventListener('scroll', handleWindowLayout, true);
-    window.addEventListener('resize', handleWindowLayout);
+    const layoutWindow = ownerWindow ?? window;
+    layoutWindow.addEventListener('scroll', handleWindowLayout, true);
+    layoutWindow.addEventListener('resize', handleWindowLayout);
     return () => {
       cancelled = true;
       stopObserving();
-      window.removeEventListener('scroll', handleWindowLayout, true);
-      window.removeEventListener('resize', handleWindowLayout);
+      layoutWindow.removeEventListener('scroll', handleWindowLayout, true);
+      layoutWindow.removeEventListener('resize', handleWindowLayout);
       if (createdRef.current) {
         void bridge.setVisible(browserId, false).catch((error: unknown) => {
           console.error('Failed to hide public browser surface', error);
         });
       }
     };
-  }, [bridge, browserId, electron, nativeViewVisible, onStateChange]);
+  }, [bridge, browserId, electron, nativeViewVisible, onStateChange, ownerWindow, targetWindowName]);
 
   /* Re-issue the visibility IPC only when the TARGET changes. This effect
      writes `localError` and also depends on it (an error hides the native

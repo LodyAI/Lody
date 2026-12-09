@@ -47,6 +47,8 @@ export type LodySessionPresenceState = {
   instanceId: LodyPresenceInstanceId;
   status: Exclude<SessionStatus, { type: 'idle' }>;
   updatedAt: number;
+  /** Whole non-negative seconds since the daemon's last visible output, relative to `updatedAt`. */
+  o?: number;
 };
 
 /**
@@ -153,10 +155,7 @@ const PresenceMachineResourcesSchema = z.preprocess(
     })
 );
 
-const sanitizeMachinePresenceInput = (value: unknown): unknown => {
-  const cleaned = omitNullValues(value);
-  if (typeof cleaned !== 'object' || cleaned === null || Array.isArray(cleaned)) return cleaned;
-  const record = cleaned as Record<string, unknown>;
+const sanitizeMachinePresenceInput = (record: Record<string, unknown>): unknown => {
   if (!('r' in record)) return record;
   const parsed = PresenceMachineResourcesSchema.safeParse(record.r);
   if (!parsed.success) {
@@ -190,6 +189,7 @@ const PresenceSessionStateSchema = z.object({
   instanceId: PresenceInstanceIdSchema,
   status: ActiveSessionStatusSchema,
   updatedAt: z.number().finite(),
+  o: z.number().int().nonnegative().optional(),
 });
 
 const PresenceSessionViewingStateSchema = z.object({
@@ -212,11 +212,10 @@ const PresenceDesktopForegroundStateSchema = z.object({
 });
 
 const sanitizePresenceInput = (value: unknown): unknown => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
-  if ((value as Record<string, unknown>).kind === 'machine') {
-    return sanitizeMachinePresenceInput(value);
-  }
-  return value;
+  const cleaned = omitNullValues(value);
+  if (typeof cleaned !== 'object' || cleaned === null || Array.isArray(cleaned)) return cleaned;
+  const record = cleaned as Record<string, unknown>;
+  return record.kind === 'machine' ? sanitizeMachinePresenceInput(record) : record;
 };
 
 export const LodyPresenceStateSchema = z.preprocess(
@@ -282,36 +281,40 @@ const MinimalActiveSessionStatusSchema = z.preprocess(
 );
 
 /** Only IDs, fixed discriminators/enums and timestamps; z.object strips extra fields. */
-export const MinimalLodyPresenceStateSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('machine'),
-    machineId: MinimalMachineIdSchema,
-    instanceId: MinimalInstanceIdSchema,
-    updatedAt: z.number().finite(),
-  }),
-  z.object({
-    kind: z.literal('session'),
-    sessionId: MinimalSessionIdSchema,
-    machineId: MinimalMachineIdSchema,
-    instanceId: MinimalInstanceIdSchema,
-    status: MinimalActiveSessionStatusSchema,
-    updatedAt: z.number().finite(),
-  }),
-  z.object({
-    kind: z.literal('session-viewing'),
-    userId: MinimalUserIdSchema,
-    instanceId: MinimalInstanceIdSchema,
-    sessionId: MinimalSessionIdSchema,
-    since: z.number().finite(),
-    updatedAt: z.number().finite(),
-  }),
-  z.object({
-    kind: z.literal('desktop-foreground'),
-    userId: MinimalUserIdSchema,
-    instanceId: MinimalInstanceIdSchema,
-    updatedAt: z.number().finite(),
-  }),
-]);
+export const MinimalLodyPresenceStateSchema = z.preprocess(
+  omitNullValues,
+  z.discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal('machine'),
+      machineId: MinimalMachineIdSchema,
+      instanceId: MinimalInstanceIdSchema,
+      updatedAt: z.number().finite(),
+    }),
+    z.object({
+      kind: z.literal('session'),
+      sessionId: MinimalSessionIdSchema,
+      machineId: MinimalMachineIdSchema,
+      instanceId: MinimalInstanceIdSchema,
+      status: MinimalActiveSessionStatusSchema,
+      updatedAt: z.number().finite(),
+      o: z.number().int().nonnegative().optional(),
+    }),
+    z.object({
+      kind: z.literal('session-viewing'),
+      userId: MinimalUserIdSchema,
+      instanceId: MinimalInstanceIdSchema,
+      sessionId: MinimalSessionIdSchema,
+      since: z.number().finite(),
+      updatedAt: z.number().finite(),
+    }),
+    z.object({
+      kind: z.literal('desktop-foreground'),
+      userId: MinimalUserIdSchema,
+      instanceId: MinimalInstanceIdSchema,
+      updatedAt: z.number().finite(),
+    }),
+  ])
+);
 
 export const getLodyMachinePresenceKey = (
   machineId: MachineId,
@@ -472,4 +475,26 @@ export const hasFreshDesktopForegroundPresence = (
     }
   }
   return false;
+};
+
+/**
+ * Encodes a session's last visible output instant as whole non-negative seconds
+ * before `updatedAtMs` so the presence entry carries a compact varint (`o`).
+ */
+export const encodeSessionPresenceOutputAgeSec = (
+  updatedAtMs: number,
+  lastOutputAtMs: number
+): number => Math.max(0, Math.floor((updatedAtMs - lastOutputAtMs) / 1000));
+
+/**
+ * Resolves a session presence entry's last visible output instant in server-clock
+ * epoch milliseconds (1-second resolution), or `null` when absent.
+ */
+export const resolveSessionPresenceLastOutputAtMs = (
+  state: Pick<LodySessionPresenceState, 'updatedAt' | 'o'> | null | undefined
+): number | null => {
+  if (!state || typeof state.o !== 'number' || !Number.isFinite(state.o) || state.o < 0) {
+    return null;
+  }
+  return state.updatedAt - state.o * 1000;
 };

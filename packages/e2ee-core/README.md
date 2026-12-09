@@ -46,7 +46,7 @@ A separate client database retains installation and key/snapshot journals; brows
 
 The protocol entry includes `sealPresenceContent` / `openPresenceContent`,
 `sealRpcRequestContent` / `openRpcRequestContent` and `sealRpcResponseContent` /
-`openRpcResponseContent`. They compose existing content v0 cryptography for
+`openRpcResponseContent`. They compose content frame v1 cryptography for
 purposes 7/8/9 over opaque payload bytes. Callers supply trusted resource scope,
 installed epoch key and expected signer; the helpers own and dispose their derived
 leaf. They do not validate an RPC body, request/result correlation, presence TTL,
@@ -87,7 +87,7 @@ full verified endpoint; server hints or removed-policy high waters are insuffici
 | `@lody/e2ee-core/adapters/browser-custody` | single-writer, nonextractable AES-GCM KEK and wrapped originals; no host approval | public |
 | `@lody/e2ee-core/adapters/node-sqlite` | SQLite implementation of every local store, reference mailbox backend | public |
 | `@lody/e2ee-core/adapters/loro-streams` | `LedgerLog` / `LedgerFeedSource` over a Loro / Durable Streams control stream | public |
-| `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so strict Ed25519 and X-Wing HPKE run in WebAssembly (workerd forbids runtime compilation); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
+| `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so strict Ed25519 and X-Wing HPKE run in WebAssembly (workerd forbids runtime compilation; X-Wing has no JS fallback); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
 | `@lody/e2ee-core/internal` | internals for this repository's tests and the Lab | **unstable** |
 
 ## A composition in one screen
@@ -185,8 +185,9 @@ envelope through the mailbox. The new device runs `KeyReceiver.fetchAndInstall`.
 `sealDocument` / `openDocument`. See [workflows](docs/workflows.md#documents).
 
 **How do I rotate the key or remove a member?** `EpochPublisher.publish()` /
-`publishRemoving(membershipId)`. Removal and rotation are one signed record, so
-there is no window where a removed member can read new content. An unknown CAS
+`publishRemoving(membershipId)`, or `publishRevokingDevice(deviceId)` for another device
+of your own membership. Removal and rotation are one signed record, so
+there is no window where a removed member or device can read new content. An unknown CAS
 resumes a matching retained submission instead of staging again
 ([pending publication recovery](../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-pending-publication-recovery.md)).
 

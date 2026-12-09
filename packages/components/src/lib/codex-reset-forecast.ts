@@ -293,13 +293,14 @@ export function canShowCodexResetForecast({
 }: {
   cliType: AgentConfigCliType;
   agentType: string;
-  config?: Pick<AgentConfigMeta, 'brandId' | 'env'> | null;
+  config?: Pick<AgentConfigMeta, 'brandId' | 'env' | 'codexAuth'> | null;
 }): boolean {
   return (
     cliType === 'builtin' &&
     agentType === 'codex' &&
     (!config ||
-      (Object.keys(config.env).length === 0 &&
+      (config.codexAuth?.mode !== 'api-key' &&
+        Object.keys(config.env).length === 0 &&
         !resolveAgentBrandId({ brandId: config.brandId, env: config.env })))
   );
 }

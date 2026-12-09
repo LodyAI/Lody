@@ -12,15 +12,18 @@ import { useHostSettings } from './host-settings';
 import { useAtomValue } from 'jotai';
 import { useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
+  ArrowRight,
   Blocks,
   Boxes,
   KeyRound,
   LifeBuoy,
   MonitorSmartphone,
-  Plus,
+  Pencil,
+  RefreshCw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   type LucideIcon,
 } from 'lucide-react';
@@ -42,7 +45,9 @@ import type { Device } from './catalog';
 import {
   Button,
   DeviceGlyph,
+  NoticeBanner,
   Row,
+  Spinner,
   Switch,
   Segmented,
   SelectionIndicator,
@@ -53,8 +58,10 @@ import {
 import { parts } from './parts';
 import { useSessionDefaults } from './session-defaults';
 import { useHarnessMachine } from './sorbet';
-import { harness, useHarness, type Scope } from './store';
+import { harness } from './store';
 import { settingsStyles } from './settings.styles';
+
+import type { Scope } from './store';
 
 export type HarnessPage =
   | 'devices'
@@ -70,15 +77,6 @@ export interface NavItem {
   icon: LucideIcon;
 }
 
-const navigation = (supportLabel: string): NavItem[] => [
-  { id: 'providers', label: 'Providers', icon: KeyRound },
-  { id: 'models', label: 'Models', icon: Boxes },
-  { id: 'plugins', label: 'Plugins', icon: Blocks },
-  { id: 'permissions', label: 'Permissions', icon: ShieldCheck },
-  { id: 'devices', label: 'Devices', icon: MonitorSmartphone },
-  { id: 'support', label: supportLabel, icon: LifeBuoy },
-];
-
 /** Pages whose values differ per device; MCP defaults on Plugins are workspace-wide. */
 const SCOPED = new Set(['models', 'permissions']);
 
@@ -92,31 +90,42 @@ export function Settings({
   stage,
   page,
   onPage,
-  onPair,
+  onResumeSetup,
   renderEmpty,
 }: {
   stage: HarnessStage;
   page: HarnessPage;
   onPage: (page: HarnessPage) => void;
-  onPair: () => void;
-  /** The pairing surface, drawn where the overview would be. */
+  onResumeSetup?: () => void;
+  /** The no-device notice, drawn where the overview would be. */
   renderEmpty?: () => ReactNode;
 }) {
   const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
   const { device, devices } = useActiveDevice();
   const [scopeKind, setScopeKind] = useState<'profile' | 'device'>('profile');
   const scope: Scope = scopeKind === 'device' && device ? { device: device.id } : 'profile';
-  const defaults = useSessionDefaults(scope);
-  const overrides = device ? defaults.overridesFor(device.id) : 0;
   const tabs = useSlidingSelection(page);
+
+  const navItems: NavItem[] = [
+    { id: 'providers', label: t('harness.nav.providers', 'Providers'), icon: KeyRound },
+    { id: 'models', label: t('harness.nav.models', 'Models'), icon: Boxes },
+    { id: 'plugins', label: t('harness.nav.plugins', 'Plugins'), icon: Blocks },
+    { id: 'permissions', label: t('harness.nav.permissions', 'Permissions'), icon: ShieldCheck },
+    { id: 'devices', label: t('harness.nav.devices', 'Devices'), icon: MonitorSmartphone },
+    { id: 'support', label: t('harness.support.tab', 'Support'), icon: LifeBuoy },
+  ];
 
   return (
     <div {...stylex.props(settingsStyles.page)}>
-      <nav {...stylex.props(settingsStyles.nav)} aria-label="Lody Agent">
+      <nav
+        {...stylex.props(settingsStyles.nav)}
+        aria-label={t('harness.nav.ariaLabel', 'Lody Agent')}
+      >
         <div {...stylex.props(settingsStyles.tabs)} ref={tabs.containerRef}>
-          <SelectionIndicator box={tabs.box} radius={8} />
+          <SelectionIndicator box={tabs.box} animate={tabs.animate} radius={8} />
           <NavRows
-            items={navigation(t('harness.support.tab'))}
+            items={navItems}
             page={page}
             onPage={onPage}
             deviceCount={devices.length}
@@ -126,86 +135,107 @@ export function Settings({
       </nav>
 
       <div {...stylex.props(settingsStyles.main)}>
-        <AnimatePresence initial={false}>
-          {SCOPED.has(page) && device && stage === 'settings' ? (
-            <motion.div
-              {...stylex.props(settingsStyles.scope)}
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              transition={soft}
-            >
-              <div {...stylex.props(settingsStyles.scopeInner)}>
-                <span {...stylex.props(settingsStyles.scopeLabel)}>Editing</span>
-                <Segmented
-                  size="sm"
-                  label="Editing scope"
-                  value={scopeKind}
-                  onChange={setScopeKind}
-                  options={[
-                    { id: 'profile', label: 'Profile · all devices' },
-                    {
-                      id: 'device',
-                      label: (
-                        <>
-                          <DeviceGlyph kind={device.kind} size={13} /> {device.name}
-                        </>
-                      ),
-                    },
-                  ]}
-                />
-                <span {...stylex.props(settingsStyles.scopeHint)}>
-                  {scopeKind === 'profile'
-                    ? `Applies to all ${devices.length} device${devices.length > 1 ? 's' : ''}${overrides ? ` · ${overrides} override${overrides > 1 ? 's' : ''} on ${device.name}` : ''}`
-                    : overrides
-                      ? `${overrides} override${overrides > 1 ? 's' : ''} on ${device.name} · the rest comes from the profile`
-                      : `Nothing overridden yet · only ${device.name}`}
-                </span>
-              </div>
-            </motion.div>
-          ) : null}
-        </AnimatePresence>
-
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={page}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.18 }}
+        {stage === 'setup' && device && onResumeSetup ? (
+          <NoticeBanner
+            tone="info"
+            icon={<Sparkles size={14} />}
+            title={t('harness.setupBanner.title', 'Finish setting up Lody Agent on {{device}}', {
+              device: device.name,
+            })}
+            action={
+              <Button size="sm" variant="primary" onClick={onResumeSetup}>
+                {t('harness.setupBanner.resume', 'Continue setup')} <ArrowRight size={13} />
+              </Button>
+            }
           >
-            {page === 'providers' && stage === 'empty' && renderEmpty ? (
-              renderEmpty()
-            ) : page === 'devices' ? (
-              <Devices onPair={onPair} />
-            ) : page === 'providers' ? (
-              <Section title="Providers" hint="Which agents and endpoints sign requests.">
-                <ProvidersStatus />
-                <ProvidersPanel />
-              </Section>
-            ) : page === 'models' ? (
-              <Section
-                title="Models"
-                hint="Which model plays which role, and what happens when one is unavailable."
-              >
-                <ModelsPanel scope={scope} />
-              </Section>
-            ) : page === 'plugins' ? (
-              <Section title="Plugins" hint="MCP servers and plugins new conversations start with.">
-                <PluginsPanel />
-              </Section>
-            ) : page === 'support' ? (
-              <SupportPanel key={device?.id} />
-            ) : page === 'permissions' ? (
-              <Section
-                title="Permissions"
-                hint="How much the agent does on its own, and where it can reach."
-              >
-                <PermissionsPanel scope={scope} />
-              </Section>
-            ) : null}
-          </motion.div>
-        </AnimatePresence>
+            {t(
+              'harness.setupBanner.hint',
+              'Connect a provider and confirm readiness so new conversations can start on this device.'
+            )}
+          </NoticeBanner>
+        ) : null}
+
+        {SCOPED.has(page) && device && stage === 'settings' ? (
+          <div {...stylex.props(settingsStyles.scope)}>
+            <div {...stylex.props(settingsStyles.scopeInner)}>
+              <span {...stylex.props(settingsStyles.scopeLabel)}>
+                {t('harness.scope.editing', 'Editing')}
+              </span>
+              <Segmented
+                size="sm"
+                label={t('harness.scope.ariaLabel', 'Editing scope')}
+                value={scopeKind}
+                onChange={setScopeKind}
+                options={[
+                  { id: 'profile', label: t('harness.scope.allDevices', 'All devices') },
+                  {
+                    id: 'device',
+                    label: (
+                      <>
+                        <DeviceGlyph kind={device.kind} size={13} /> {device.name}
+                      </>
+                    ),
+                  },
+                ]}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        <motion.div
+          key={page}
+          initial={reducedMotion ? false : { opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+        >
+          {page === 'providers' && stage === 'empty' && renderEmpty ? (
+            renderEmpty()
+          ) : page === 'devices' ? (
+            <Devices />
+          ) : page === 'providers' ? (
+            <Section
+              title={t('harness.nav.providers', 'Providers')}
+              hint={t(
+                'harness.providers.hint',
+                'Connect model subscriptions, API keys, and custom gateways on the selected device.'
+              )}
+            >
+              <ProvidersPanel />
+            </Section>
+          ) : page === 'models' ? (
+            <Section
+              title={t('harness.nav.models', 'Models')}
+              hint={t(
+                'harness.models.hint',
+                'Default models and reasoning depth new conversations start with.'
+              )}
+            >
+              <ModelsPanel scope={scope} />
+            </Section>
+          ) : page === 'plugins' ? (
+            <Section
+              title={t('harness.nav.plugins', 'Plugins')}
+              hint={t(
+                'harness.plugins.hint',
+                'MCP servers and built-in capabilities new conversations start with.'
+              )}
+            >
+              <PluginsPanel scope={scope} />
+            </Section>
+          ) : page === 'support' ? (
+            <SupportPanel key={device?.id} />
+          ) : page === 'permissions' ? (
+            <Section
+              title={t('harness.nav.permissions', 'Permissions')}
+              hint={t(
+                'harness.permissions.hint',
+                'How much Lody Agent can do on its own, and the boundaries of its sandbox.'
+              )}
+            >
+              <PermissionsPanel scope={scope} />
+            </Section>
+          ) : null}
+        </motion.div>
       </div>
     </div>
   );
@@ -214,10 +244,16 @@ export function Settings({
 function SupportPanel() {
   const { t } = useTranslation();
   const host = useHostSettings();
+  const { machine } = useHarnessMachine();
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
-  const label = t('harness.support.feedback');
-  const available = host.supported && host.settings?.harnessFeedback !== undefined;
+  const label = t('harness.support.feedback', 'Harness feedback');
+  const isLoading = host.status === 'loading';
+  const isReadError = host.status === 'error' && host.settings === null;
+  const available =
+    host.supported &&
+    (host.settings?.harnessFeedback !== undefined || (isLoading && host.feedbackSupported));
+
   async function change(enabled: boolean) {
     setSaving(true);
     setFailed(false);
@@ -229,20 +265,55 @@ function SupportPanel() {
       setSaving(false);
     }
   }
+
   return (
-    <Section title={t('harness.support.tab')}>
-      <div {...stylex.props(parts.rows)}>
-        <Row title={label} hint={t('harness.support.description')}>
-          <Switch
-            label={label}
-            checked={host.settings?.harnessFeedback?.enabled === true}
-            disabled={!available || saving}
-            onChange={(enabled) => void change(enabled)}
-          />
-        </Row>
+    <Section
+      title={t('harness.support.tab', 'Support')}
+      hint={t(
+        'harness.support.sectionHint',
+        'Diagnostics and feedback tools for Lody Agent on the selected device.'
+      )}
+    >
+      <div {...stylex.props(parts.panel)}>
+        <div {...stylex.props(parts.rows)}>
+          <Row title={label} hint={t('harness.support.description')}>
+            {isLoading || saving ? <Spinner size={12} /> : null}
+            <Switch
+              label={label}
+              checked={host.settings?.harnessFeedback?.enabled === true}
+              disabled={!available || isLoading || saving}
+              onChange={(enabled) => void change(enabled)}
+            />
+          </Row>
+        </div>
+        {isReadError ? (
+          <NoticeBanner
+            tone="danger"
+            action={
+              <Button size="sm" variant="secondary" onClick={host.retry}>
+                <RefreshCw size={13} /> {t('common.retry', 'Retry')}
+              </Button>
+            }
+          >
+            {t('harness.support.readFailed', 'Could not read settings from this device.')}
+          </NoticeBanner>
+        ) : !isLoading && !available ? (
+          <NoticeBanner tone="neutral">
+            {machine?.name
+              ? t(
+                  'harness.support.updateRequired',
+                  'Update Lody on {{name}} to configure harness feedback remotely.',
+                  { name: machine.name }
+                )
+              : t('harness.support.unavailable', 'This setting is unavailable on this device.')}
+          </NoticeBanner>
+        ) : null}
+        {failed ? (
+          <NoticeBanner tone="danger" role="alert">
+            {t('harness.support.failed')}
+          </NoticeBanner>
+        ) : null}
       </div>
-      {!available && <p>{t('harness.support.unavailable')}</p>}
-      {failed && <p role="alert">{t('harness.support.failed')}</p>}
     </Section>
   );
 }
@@ -288,47 +359,20 @@ function NavRows({
   );
 }
 
-/**
- * What the machine read is doing right now, one line above the provider rows.
- * A ready read needs no line — the rows are the answer.
- */
-function ProvidersStatus() {
-  const state = useHarness();
-  const { machine } = useHarnessMachine();
-  const name = machine?.name || machine?.id || 'this machine';
-  const text =
-    state.status === 'loading'
-      ? 'Reading connections from this machine…'
-      : state.status === 'error'
-        ? 'Could not read this machine’s connections.'
-        : state.status === 'unsupported'
-          ? 'This machine’s daemon is older; update it to manage connections.'
-          : state.status === 'unreachable'
-            ? `These connections stay in Sorbet on ${name}. Lody reads another device’s store only in an end-to-end encrypted workspace, so open Lody on that machine to manage them.`
-            : state.status === 'no-agent'
-              ? 'Lody Agent is not set up on this machine yet.'
-              : state.status === 'no-runtime'
-                ? 'The workspace runtime is unavailable.'
-                : null;
-  if (!text) return null;
-  return <p {...stylex.props(parts.provMeta)}>{text}</p>;
-}
-
 /* ── devices ───────────────────────────────────────────────────────────── */
 
-function Devices({ onPair }: { onPair: () => void }) {
+function Devices() {
+  const { t } = useTranslation();
   const defaults = useSessionDefaults('profile');
   const { devices, machines, activeDevice, select, isLoading } = useHarnessDevices();
 
   return (
     <Section
-      title="Devices"
-      hint="Every machine that can run your agent. Each inherits the profile unless it overrides a value."
-      aside={
-        <Button variant="primary" size="sm" onClick={onPair}>
-          <Plus size={13} /> Pair a device
-        </Button>
-      }
+      title={t('harness.nav.devices', 'Devices')}
+      hint={t(
+        'harness.devices.hint',
+        'Every machine running Lody Agent in this workspace. Each inherits your defaults unless overridden.'
+      )}
     >
       <div {...stylex.props(settingsStyles.devices)}>
         <AnimatePresence initial={false}>
@@ -338,7 +382,7 @@ function Devices({ onPair }: { onPair: () => void }) {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
             >
-              No machines are paired to this workspace yet.
+              {t('harness.devices.empty', 'No machines are paired to this workspace yet.')}
             </motion.p>
           ) : null}
           {devices.map((device) => (
@@ -352,32 +396,10 @@ function Devices({ onPair }: { onPair: () => void }) {
             />
           ))}
         </AnimatePresence>
-        <motion.button
-          layout
-          type="button"
-          {...stylex.props(settingsStyles.device, settingsStyles.deviceAdd)}
-          onClick={onPair}
-          transition={soft}
-        >
-          <span {...stylex.props(settingsStyles.devicePlus)}>
-            <Plus size={16} />
-          </span>
-          <b {...stylex.props(settingsStyles.deviceAddName)}>Pair a device</b>
-          <small {...stylex.props(settingsStyles.deviceAddHint)}>
-            Laptop, server or cloud sandbox
-          </small>
-        </motion.button>
       </div>
     </Section>
   );
 }
-
-/** A word the machine's meta line can show; 'unknown' never claims offline. */
-const ONLINE_WORD = {
-  online: 'Online',
-  offline: 'Offline',
-  unknown: 'Status unknown',
-} as const;
 
 function DeviceCard({
   device,
@@ -392,6 +414,7 @@ function DeviceCard({
   overrides: number;
   onSelect: () => void;
 }) {
+  const { t } = useTranslation();
   const online = useDeviceStatus(device.id as MachineId);
   const { accountId, canManageOthers } = useDeviceManagement();
   const localMachineId = useAtomValue(localMachineIdAtom);
@@ -417,6 +440,23 @@ function DeviceCard({
       localMachineId,
       canManageAllMachines: canManageOthers,
     });
+
+  const onlineWord =
+    online === 'online'
+      ? t('harness.devices.online', 'Online')
+      : online === 'offline'
+        ? t('harness.devices.offline', 'Offline')
+        : t('harness.devices.unknown', 'Status unknown');
+
+  const configSummary = overrides
+    ? overrides > 1
+      ? t('harness.devices.configOverridesMany', 'Default + {{count}} overrides', {
+          count: overrides,
+        })
+      : t('harness.devices.configOverridesOne', 'Default + {{count}} override', {
+          count: overrides,
+        })
+    : t('harness.devices.configProfile', 'Default profile');
 
   const rename = async (name: string) => {
     setEditing(false);
@@ -449,7 +489,14 @@ function DeviceCard({
   return (
     <motion.div
       layout
-      {...stylex.props(settingsStyles.device, active && settingsStyles.deviceActive)}
+      {...stylex.props(
+        settingsStyles.device,
+        !active && !editing && settingsStyles.deviceInteractive,
+        active && settingsStyles.deviceActive
+      )}
+      onClick={() => {
+        if (!active && !editing && !confirm) onSelect();
+      }}
       initial={{ opacity: 0, scale: 0.97 }}
       animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0, scale: 0.97 }}
@@ -460,10 +507,19 @@ function DeviceCard({
           <DeviceGlyph kind={device.kind} size={28} />
         </span>
         {active ? (
-          <span {...stylex.props(parts.tag, parts.tagOk)}>Selected</span>
+          <span {...stylex.props(parts.tag, parts.tagOk)}>
+            {t('harness.devices.selected', 'Selected')}
+          </span>
         ) : (
-          <Button size="sm" variant="ghost" onClick={onSelect}>
-            Select
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={(event) => {
+              event.stopPropagation();
+              onSelect();
+            }}
+          >
+            {t('harness.devices.select', 'Select')}
           </Button>
         )}
       </div>
@@ -471,9 +527,10 @@ function DeviceCard({
         <input
           {...stylex.props(settingsStyles.deviceName)}
           defaultValue={device.name}
-          aria-label="Device name"
+          aria-label={t('harness.devices.nameAria', 'Device name')}
           autoFocus
           disabled={pending}
+          onClick={(event) => event.stopPropagation()}
           onBlur={(event) => void rename(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Enter') event.currentTarget.blur();
@@ -487,10 +544,14 @@ function DeviceCard({
         <button
           type="button"
           {...stylex.props(settingsStyles.deviceName, settingsStyles.deviceNameButton)}
-          title="Rename"
-          onClick={() => setEditing(true)}
+          title={t('harness.devices.rename', 'Rename')}
+          onClick={(event) => {
+            event.stopPropagation();
+            setEditing(true);
+          }}
         >
-          {device.name}
+          <span>{device.name}</span>
+          <Pencil size={11} {...stylex.props(settingsStyles.deviceRenameIcon)} aria-hidden="true" />
         </button>
       )}
       <div {...stylex.props(settingsStyles.deviceMeta)}>
@@ -499,48 +560,60 @@ function DeviceCard({
             status={online === 'online' ? 'online' : online === 'offline' ? 'offline' : 'idle'}
           />
         </span>{' '}
-        {ONLINE_WORD[online]} · {device.host}
+        {onlineWord}
+        {device.host && device.host !== device.name ? ` · ${device.host}` : ''}
       </div>
       <dl {...stylex.props(settingsStyles.deviceFacts)}>
         <div {...stylex.props(settingsStyles.deviceFact)}>
-          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>System</dt>
+          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>
+            {t('harness.devices.system', 'System')}
+          </dt>
           <dd {...stylex.props(settingsStyles.deviceFactValue)}>{device.os || '—'}</dd>
         </div>
         <div {...stylex.props(settingsStyles.deviceFact)}>
-          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>Runtime</dt>
+          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>
+            {t('harness.devices.runtime', 'Runtime')}
+          </dt>
           <dd {...stylex.props(settingsStyles.deviceFactValue)}>
             {device.version ? `v${device.version}` : '—'}
           </dd>
         </div>
         <div {...stylex.props(settingsStyles.deviceFact)}>
-          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>Config</dt>
-          <dd {...stylex.props(settingsStyles.deviceFactValue)}>
-            {overrides ? `Profile + ${overrides} override${overrides > 1 ? 's' : ''}` : 'Profile'}
-          </dd>
+          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>
+            {t('harness.devices.config', 'Configuration')}
+          </dt>
+          <dd {...stylex.props(settingsStyles.deviceFactValue)}>{configSummary}</dd>
         </div>
       </dl>
       {error ? <p {...stylex.props(settingsStyles.deviceFootText)}>{error}</p> : null}
-      <div {...stylex.props(settingsStyles.deviceFoot)}>
-        {confirm ? (
-          <>
-            <span {...stylex.props(settingsStyles.deviceFootText)}>Unpair and revoke its key?</span>
-            <Button size="sm" variant="ghost" onClick={() => setConfirm(false)}>
-              Keep
-            </Button>
-            <Button size="sm" variant="danger" disabled={pending} onClick={() => void unpair()}>
-              Unpair
-            </Button>
-          </>
-        ) : canUnpair ? (
-          <button
-            type="button"
-            {...stylex.props(parts.link, parts.linkDanger)}
-            onClick={() => setConfirm(true)}
-          >
-            <Trash2 size={12} /> Unpair
-          </button>
-        ) : null}
-      </div>
+      {confirm || canUnpair ? (
+        <div
+          {...stylex.props(settingsStyles.deviceFoot)}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {confirm ? (
+            <>
+              <span {...stylex.props(settingsStyles.deviceFootText)}>
+                {t('harness.devices.unpairConfirm', 'Unpair and revoke its key?')}
+              </span>
+              <Button size="sm" variant="ghost" onClick={() => setConfirm(false)}>
+                {t('harness.devices.keep', 'Keep')}
+              </Button>
+              <Button size="sm" variant="danger" disabled={pending} onClick={() => void unpair()}>
+                {t('harness.devices.unpair', 'Unpair')}
+              </Button>
+            </>
+          ) : (
+            <button
+              type="button"
+              {...stylex.props(parts.link, parts.linkDanger)}
+              onClick={() => setConfirm(true)}
+            >
+              <Trash2 size={12} /> {t('harness.devices.unpair', 'Unpair')}
+            </button>
+          )}
+        </div>
+      ) : null}
     </motion.div>
   );
 }

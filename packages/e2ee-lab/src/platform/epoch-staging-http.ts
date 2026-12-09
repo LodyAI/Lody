@@ -1,10 +1,8 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { verifySignature } from '@lody/e2ee-core/protocol';
-import { recordSigningBytes } from '@lody/e2ee-core/protocol';
-import { authenticateEpochEnvelopeSignature } from '@lody/e2ee-core/protocol';
+import { checkEpochStageRequest } from '@lody/e2ee-core/host';
 import { type LedgerView } from '@lody/e2ee-core';
-import { decodeRecord } from '@lody/e2ee-core/protocol';
 import { type EpochStagedGroup } from '@lody/e2ee-core';
 import { type EpochStagedGroupKey } from '@lody/e2ee-core/services';
 import { ownEpochStagedGroup, ownEpochStagedGroupKey } from '@lody/e2ee-core/protocol';
@@ -99,39 +97,15 @@ export const dispatchLabEpochStaging = Effect.fnUntraced(function* (input: {
   const view = yield* ledger();
   const org = hex(genesis.toBytes()),
     device = hex(principal.toBytes());
-  if (
-    !view.genesis.equals(genesis) ||
-    !bound?.equals(genesis) ||
-    !view.inspectState().devices.has(device)
-  )
+  const current = deviceByTransportKey(view.inspectState(), device);
+  if (!view.genesis.equals(genesis) || !bound?.equals(genesis) || !current)
     return yield* fail('unauthorized');
   if (request.op === 'stage') {
     const group = yield* Effect.fromResult(decodeLabEpochGroup(request.group));
     if (group.genesis !== org) return yield* fail('unauthorized');
-    const record = yield* Effect.fromResult(decodeRecord(group.record));
-    if (record.body.type !== 'ordinary' || !record.body.signer.equals(principal))
-      return yield* fail('unauthorized');
     yield* Effect.fromResult(
-      verifySignature(
-        principal.toBytes(),
-        recordSigningBytes(record.bodyBytes),
-        record.signature.toBytes()
-      )
-    );
-    for (const row of group.envelopes)
-      yield* Effect.fromResult(
-        authenticateEpochEnvelopeSignature(
-          {
-            genesis,
-            epoch: yield* Effect.fromResult(Bytes.epochNumber(group.epoch)),
-            sender: principal,
-            recipient: yield* Effect.fromResult(
-              Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.recipient, 'hex')))
-            ),
-          },
-          row.frame
-        )
-      );
+      checkEpochStageRequest({ genesis, principal: current.keyBundle, group })
+    ).pipe(Effect.mapError(() => fail('unauthorized')));
     yield* port.stageGroup(group);
     return { ok: true } as const;
   }
@@ -142,7 +116,7 @@ export const dispatchLabEpochStaging = Effect.fnUntraced(function* (input: {
     return group === null ? null : encodeLabEpochGroup(group);
   }
   yield* port
-    .deleteGroupFor(principal, key, request.occupied)
+    .deleteGroupFor(current.deviceId, key, request.occupied)
     .pipe(
       Effect.mapError((error) => (error.code === 'unauthorized' ? fail('unauthorized') : error))
     );

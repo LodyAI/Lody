@@ -1,5 +1,6 @@
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -130,6 +131,7 @@ function CloudAccountSettings({
   );
   const signOut = useAuthSignOut();
   const router = useRouter();
+  const { openSettings } = useOpenSettings();
   const closeSettings = useSetAtom(settingsDialogOpenAtom);
   const recoverySection = useE2eeRecoverySection();
   const {
@@ -238,14 +240,19 @@ function CloudAccountSettings({
       ),
     [machineMetaMap]
   );
+  const machineCountsByOwnerId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const machine of machineMetaMap.values()) {
+      if (machine.ownerUserId)
+        counts.set(machine.ownerUserId, (counts.get(machine.ownerUserId) ?? 0) + 1);
+    }
+    return counts;
+  }, [machineMetaMap]);
   const billingUiAvailable = !isNativeAppShell();
   const openAdmissionBilling = billingUiAvailable
     ? () => {
         if (!activeOrganization?.slug) return;
-        void router.navigate({
-          to: '/$workspaceName/settings/billing',
-          params: { workspaceName: activeOrganization.slug },
-        });
+        openSettings('billing');
       }
     : undefined;
 
@@ -267,7 +274,7 @@ function CloudAccountSettings({
   );
 
   useEffect(() => {
-    if (!activeOrganizationId || encrypted) {
+    if (!activeOrganizationId || encrypted || !hasAdminPermission) {
       setPendingInvitations([]);
       return;
     }
@@ -278,7 +285,7 @@ function CloudAccountSettings({
       );
     };
     void fetchPendingInvitations();
-  }, [activeOrganizationId, encrypted, listOrganizationInvitations]);
+  }, [activeOrganizationId, encrypted, hasAdminPermission, listOrganizationInvitations]);
 
   useEffect(() => {
     if (memberLimitState?.canInvite === true) {
@@ -894,10 +901,7 @@ function CloudAccountSettings({
         billingUiAvailable
           ? () => {
               if (!activeOrganization.slug) return;
-              void router.navigate({
-                to: '/$workspaceName/settings/billing',
-                params: { workspaceName: activeOrganization.slug },
-              });
+              openSettings('billing');
             }
           : undefined
       }
@@ -917,6 +921,16 @@ function CloudAccountSettings({
       cliApiKeys={cliApiKeys}
       cliApiKeyMachineNames={cliApiKeyMachineNames}
       currentMachineId={localMachineId}
+      onOpenCliApiKeyMachine={(machineId) => {
+        if (machineMetaMap.has(machineId as never))
+          openSettings('machines', { machineId: machineId as never });
+      }}
+      machineCountsByOwnerId={encrypted ? undefined : machineCountsByOwnerId}
+      onOpenMachinesForOwner={
+        encrypted
+          ? undefined
+          : (ownerUserId) => openSettings('machines', { machineOwnerUserId: ownerUserId })
+      }
       isLoadingCliApiKeys={isLoadingCliApiKeys}
       isCreatingCliApiKey={isCreatingCliApiKey}
       hasGeneratedCliApiKey={Boolean(generatedCliApiKey)}

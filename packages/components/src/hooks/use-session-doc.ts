@@ -25,7 +25,12 @@ import {
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import type { RoomSyncState } from '@/lib/room-sync-state';
 import { subscribeLatestOnAnimationFrame } from '@/lib/latest-frame-subscription';
-import { subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
+import {
+  isLatestAssistantForkBlockedByAgentSwitch,
+  subscribeOnFrame,
+  type ConversationView,
+} from '@/lib/conversation-view';
+import type { HistorySendDelivery } from '@/lib/session-send-delivery';
 
 declare global {
   interface Window {
@@ -68,12 +73,11 @@ export type UseSessionDocResult = {
   addHistory: (
     history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     options?: {
-      dispatch?: boolean;
-      guideExpectedTurnId?: string;
+      delivery?: HistorySendDelivery;
       attachments?: SessionAttachmentDraft[];
       onAccepted?: () => void;
     }
-  ) => Promise<{ entry: SessionHistory }>;
+  ) => Promise<{ entry: SessionHistory; accepted?: 'written' | 'pending' }>;
   pushMessageQueue: (
     item: PushMessageQueueInput,
     options?: { onAccepted?: () => void }
@@ -116,6 +120,7 @@ export type UseSessionDocSyncStateResult = {
   synced: boolean;
   syncState: RoomSyncState;
   hasLocalHistory: boolean;
+  forkBlockedByAgentSwitch: boolean;
 };
 
 type SessionHistoryHint = Pick<
@@ -309,8 +314,7 @@ export function useSessionDoc(
     async (
       item: Omit<SessionHistoryInput, 'id'> & { id?: string },
       writeOptions?: {
-        dispatch?: boolean;
-        guideExpectedTurnId?: string;
+        delivery?: HistorySendDelivery;
         attachments?: SessionAttachmentDraft[];
         onAccepted?: () => void;
       }
@@ -318,23 +322,22 @@ export function useSessionDoc(
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
+      const delivery: HistorySendDelivery = writeOptions?.delivery ?? { kind: 'history' };
       const entry = { ...item, id: item.id ?? uuidv4() } as SessionHistory;
       if (entry.role === 'user') {
-        await acceptSessionUserTurn(
+        const accepted = await acceptSessionUserTurn(
           runtime,
           sessionId,
           entry,
-          writeOptions?.guideExpectedTurnId
-            ? { kind: 'guide', expectedTurnId: writeOptions.guideExpectedTurnId }
-            : { kind: writeOptions?.dispatch ? 'dispatch' : 'history' },
+          delivery,
           undefined,
           undefined,
           writeOptions?.attachments,
           writeOptions?.onAccepted
         );
-        return { entry };
+        return { entry, accepted };
       }
-      if (writeOptions?.dispatch) {
+      if (delivery.kind === 'dispatch') {
         const inputConfig = normalizeSessionTurnInputConfig(entry.inputConfig);
         const userId = entry.userId?.trim();
         const timestamp = entry.timestamp?.trim();
@@ -556,6 +559,7 @@ export function useSessionDocSyncState(
   const [ready, setReady] = useState(false);
   const [syncState, setSyncState] = useState<RoomSyncState>('idle');
   const [hasLocalHistory, setHasLocalHistory] = useState(false);
+  const [forkBlockedByAgentSwitch, setForkBlockedByAgentSwitch] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -566,6 +570,7 @@ export function useSessionDocSyncState(
     setReady(false);
     setSyncState('idle');
     setHasLocalHistory(false);
+    setForkBlockedByAgentSwitch(false);
 
     if (!enabled || !runtime) {
       return () => {};
@@ -582,7 +587,10 @@ export function useSessionDocSyncState(
         }
 
         const readHasLocalHistory = () => store.history.turnCount > 0;
+        const readForkBlockedByAgentSwitch = () =>
+          isLatestAssistantForkBlockedByAgentSwitch(store.history);
         setHasLocalHistory(readHasLocalHistory());
+        setForkBlockedByAgentSwitch(readForkBlockedByAgentSwitch());
         setSyncState(store.getSyncState());
         setReady(true);
         releaseSync = store.acquireSync();
@@ -593,6 +601,10 @@ export function useSessionDocSyncState(
               const nextHasLocalHistory = readHasLocalHistory();
               setHasLocalHistory((prev) =>
                 prev === nextHasLocalHistory ? prev : nextHasLocalHistory
+              );
+              const nextForkBlocked = readForkBlockedByAgentSwitch();
+              setForkBlockedByAgentSwitch((prev) =>
+                prev === nextForkBlocked ? prev : nextForkBlocked
               );
             }
           }
@@ -629,5 +641,6 @@ export function useSessionDocSyncState(
     syncState,
     synced: browserOnline && syncState === 'synced',
     hasLocalHistory,
+    forkBlockedByAgentSwitch,
   };
 }

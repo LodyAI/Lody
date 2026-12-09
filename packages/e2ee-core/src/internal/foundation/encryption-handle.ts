@@ -1,5 +1,6 @@
 import { Effect, Result } from 'effect';
 import { deriveXWingPublicKey } from '../crypto/xwing';
+import { xwingHpkeWasmActive } from '../crypto/xwing-hpke-wasm';
 import * as Bytes from './bytes';
 import { ContentError } from './errors';
 
@@ -47,6 +48,9 @@ export function createEncryptionHandle(
 ): Result.Result<ManagedEncryptionKeyPair, ContentError> {
   if (!(seedInput instanceof Uint8Array) || seedInput.length !== 32) {
     return Result.fail(fail('invalid-private-key'));
+  }
+  if (!xwingHpkeWasmActive()) {
+    return Result.fail(fail('wasm-unavailable'));
   }
   const seed = new Uint8Array(seedInput);
   const derived = deriveXWingPublicKey(seed);

@@ -29,7 +29,11 @@ import type {
 import type { Logger } from '@/utils/logger';
 import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type { SessionBackend } from '@/session/session-backend';
+import type {
+  SessionBackend,
+  SessionHistoryReadPort,
+  SessionHistoryWritePort,
+} from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
 import { deriveLocationsFromToolCallContent } from './tool-call-history';
 import { buildMessageContentFromNotification } from './history-apply';
@@ -42,9 +46,10 @@ export {
 } from './history-apply';
 
 type ACPHistoryCallbacksBackend = Pick<
-  SessionBackend,
-  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn' | 'applyAgentBatch' | 'setPlan'
->;
+  SessionHistoryReadPort,
+  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn'
+> &
+  Pick<SessionHistoryWritePort, 'applyAgentBatch' | 'setPlan'>;
 
 /**
  * Production SessionDocuments are always bound during initialization. Keep a
@@ -70,6 +75,10 @@ const resolveBoundHistoryBackend = <T>(
 // may arrive in a separate `handleACPUpdateMessage()` call from the in-progress
 // updates that carried the refined title or tool parameters. We persist the
 // collected state per SessionDocument via a WeakMap so it's GC'd automatically.
+
+// Cache committed subagent run key -> owning assistant turnId per session so
+// streaming tool updates avoid scanning history from index 0 on every flush.
+const subagentEvidenceTurnIdCache = new WeakMap<object, Map<string, string>>();
 
 /** Per-toolCallId metadata collected from in-progress notifications. */
 type ToolCallAccumulator = {
@@ -215,6 +224,10 @@ export const handleACPUpdateMessage = async (
     ) => void | Promise<void>;
     /** Stable per-notification identities aligned with the input batch. */
     operationIds?: readonly string[];
+    onPersistedBatch?: (
+      notifications: readonly AcpSessionNotification[],
+      targetAssistantEntryId?: string
+    ) => void;
     logger?: Logger;
     backend?: ACPHistoryCallbacksBackend;
   },
@@ -329,6 +342,7 @@ export const handleACPUpdateMessage = async (
           createId,
           ...(model ? { model } : {}),
         });
+        callbacks?.onPersistedBatch?.(persistableBatch, targetTurnId);
       }
     }
     // Evidence is derived from the same enriched notification, but it is only
@@ -354,15 +368,20 @@ export const handleACPUpdateMessage = async (
     if (evidenceRunKeys.size > 0 && (callbacks?.editCallback || callbacks?.standardDiffCallback)) {
       // Ownership comes from the committed run, not the turn that happened to flush it.
       const backend = boundBackend;
-      const directory = backend
-        ? await backend.readHistoryDirectory(0, await backend.readHistoryCount())
-        : await doc.sessionData.history.readDirectory(0, await doc.sessionData.history.count());
-      for (const row of directory) {
-        if (!row.turnId || row.scalars?.role !== 'assistant') continue;
+      const cacheOwner: object = backend ?? doc;
+      let runTurnCache = subagentEvidenceTurnIdCache.get(cacheOwner);
+      if (!runTurnCache) {
+        runTurnCache = new Map();
+        subagentEvidenceTurnIdCache.set(cacheOwner, runTurnCache);
+      }
+      const inspectedTurnIds = new Set<string>();
+      const inspectTurn = async (turnId: string): Promise<void> => {
+        if (inspectedTurnIds.has(turnId)) return;
+        inspectedTurnIds.add(turnId);
         const read = backend
-          ? await backend.readTurn(row.turnId)
-          : await doc.sessionData.history.readTurn(row.turnId);
-        if (read.state !== 'ready') continue;
+          ? await backend.readTurn(turnId)
+          : await doc.sessionData.history.readTurn(turnId);
+        if (read.state !== 'ready') return;
         for (const stored of read.turn.items ?? []) {
           if (
             !stored ||
@@ -376,6 +395,11 @@ export const handleACPUpdateMessage = async (
           const item = parsed.data;
           if (!item.run) continue;
           const key = JSON.stringify([item.run.sessionId, item.taskId]);
+          if (runTurnCache.size >= 256 && !runTurnCache.has(key)) {
+            const oldestKey = runTurnCache.keys().next().value;
+            if (oldestKey !== undefined) runTurnCache.delete(oldestKey);
+          }
+          runTurnCache.set(key, read.turn.id);
           if (!evidenceRunKeys.has(key)) continue;
           childEvidenceOwners.set(key, {
             entryId: read.turn.id,
@@ -387,7 +411,33 @@ export const handleACPUpdateMessage = async (
           });
           evidenceRunKeys.delete(key);
         }
-        if (evidenceRunKeys.size === 0) break;
+      };
+
+      for (const key of [...evidenceRunKeys]) {
+        const cachedTurnId = runTurnCache.get(key);
+        if (!cachedTurnId) continue;
+        await inspectTurn(cachedTurnId);
+        if (evidenceRunKeys.has(key)) {
+          runTurnCache.delete(key);
+        }
+      }
+
+      if (evidenceRunKeys.size > 0) {
+        const total = backend
+          ? await backend.readHistoryCount()
+          : await doc.sessionData.history.count();
+        const PAGE_SIZE = 32;
+        for (let hi = total; hi > 0 && evidenceRunKeys.size > 0; hi = Math.max(0, hi - PAGE_SIZE)) {
+          const lo = Math.max(0, hi - PAGE_SIZE);
+          const directory = backend
+            ? await backend.readHistoryDirectory(lo, hi)
+            : await doc.sessionData.history.readDirectory(lo, hi);
+          for (let i = directory.length - 1; i >= 0 && evidenceRunKeys.size > 0; i--) {
+            const row = directory[i];
+            if (!row?.turnId || row.scalars?.role !== 'assistant') continue;
+            await inspectTurn(row.turnId);
+          }
+        }
       }
     }
     if (callbacks?.editCallback) {
@@ -1535,7 +1585,7 @@ const createAssistantHistoryEntry = (id: string): SessionHistoryInput => ({
 export type ThreadGoalHistoryOptions = {
   targetEntryId?: string;
   createId?: () => string;
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>;
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
 };
 
 export const upsertThreadGoalInHistory = async (
@@ -1567,7 +1617,7 @@ export const upsertThreadGoalInHistory = async (
 export const clearThreadGoalFromHistory = async (
   doc: SessionDocument,
   threadId: string,
-  options: { backend?: Pick<SessionBackend, 'applyHistoryAction'> } = {}
+  options: { backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'> } = {}
 ): Promise<void> => {
   // Mark the goal as cleared in-place so the snapshot remains visible until a new
   // goal arrives. The previous behavior removed the entry entirely, which made
@@ -1590,7 +1640,7 @@ export const ensurePermissionRequestOnToolCall = async (
   requestId: string,
   request: RequestPermissionRequest,
   _model?: ModelInfo,
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
@@ -1609,7 +1659,7 @@ export const updatePermissionOutcomeInHistory = async (
   requestId: string,
   outcome: RequestPermissionResponse['outcome'],
   logger: Logger,
-  backend?: Pick<SessionBackend, 'respondPermission'>
+  backend?: Pick<SessionHistoryWritePort, 'respondPermission'>
 ): Promise<boolean> => {
   // Domain command instead of a whole-history callback: the adapter locates the
   // matching tool call by request id and writes only that turn's outcome.

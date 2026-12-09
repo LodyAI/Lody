@@ -149,6 +149,14 @@ function SecuritySettings({
                             await scope.native.revokeDevice(scope.workspaceId!, key, confirmation);
                           })
                         }
+                        {...(scope.native?.revokeDeviceAndRotate
+                          ? {
+                              onRevokeAndRotate: (key: string) =>
+                                perform(() =>
+                                  scope.native!.revokeDeviceAndRotate!(scope.workspaceId!, key)
+                                ),
+                            }
+                          : {})}
                       />
                     </E2eeConsoleSection>
                     {RecoverySection && (

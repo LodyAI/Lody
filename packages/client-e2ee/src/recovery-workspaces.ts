@@ -2,12 +2,9 @@ import { Deferred, Effect, Exit, Option, Result } from 'effect';
 import { readWorkspaceRecoveryProgress, type RecoveryVault } from '@lody/e2ee-core';
 import type { RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
 import { api, type E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
+import { accountPairingOffer, type PersonalPairingOffer } from '@lody/e2ee-client';
 import {
-  accountPairingOffer,
-  verifyPersonalHistory,
-  type PersonalPairingOffer,
-} from '@lody/e2ee-client';
-import {
+  persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
   restoreOutcome,
   scopedRecoveryVault,
@@ -21,7 +18,9 @@ import {
 import {
   Bytes,
   getCommittedEpochStagingKey,
+  decodeRecord,
   hashRecordBytes,
+  hasVerifiedRecordHash,
   wipeRecoveryPackage,
 } from '@lody/e2ee-core/protocol';
 import { decodeEpochStagedGroup, ownEpochStagedGroupKey } from '@lody/e2ee-core/host';
@@ -82,6 +81,27 @@ export type RecoveryWorkspacesOptions = ClientRecoveryOptions & {
   readonly commands: PersonalEntryRecovery;
 };
 /** One vault unlock for the selected workspaces. The caller fixes platform and passkey; pins use that platform's constant namespace. */
+/**
+ * The original already in verified history at the position `record` would take, matched
+ * by record hash. The hash covers the body only and signatures are randomized, so an
+ * earlier attempt's checkpoint has other bytes: the landed original is resumed and
+ * reported, never resubmitted under a fresh signature.
+ */
+export function landedOriginal(
+  pages: readonly { readonly recordsHex: readonly string[] }[],
+  record: Uint8Array
+): Uint8Array | undefined {
+  const target = hex(hashRecordBytes(record).toBytes());
+  for (const page of pages)
+    for (const original of page.recordsHex) {
+      const bytes = raw(original);
+      const decoded = decodeRecord(bytes);
+      if (Result.isSuccess(decoded) && hex(hashRecordBytes(bytes).toBytes()) === target)
+        return bytes;
+    }
+  return undefined;
+}
+
 export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   const recovery = makeClientRecovery(options);
   const pins = personalEntryPins(`lody-e2ee:${options.platform}:v1:entry-pins`);
@@ -110,16 +130,21 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   const rpc = <A>(work: () => Promise<A>) =>
     recoveryRpc(work, check).pipe(Effect.mapError(recoveryFailure));
   const workspaceList = () => rpc(() => options.client.query(api.e2eeMembers.workspaces, {}));
+  const readHistoryPage = (
+    workspaceId: string,
+    query: { readonly fromIndex: number; readonly limit: number } | { readonly cursor: string }
+  ) =>
+    rpc(async () =>
+      historyPage.parse(
+        await options.client.action(api.e2eeWorkspaces.history, {
+          workspaceId,
+          ...query,
+        })
+      )
+    );
   const pages = (workspaceId: string) =>
     readRecoveryHistory<E2eeWorkspaceHistoryPage, Error>((next) =>
-      rpc(async () =>
-        historyPage.parse(
-          await options.client.action(api.e2eeWorkspaces.history, {
-            workspaceId,
-            ...(next ? { cursor: next.cursor, checkpoint: next.checkpoint } : {}),
-          })
-        )
-      )
+      readHistoryPage(workspaceId, next ? { cursor: next.cursor } : { fromIndex: 0, limit: 129 })
     );
   const envelope = (
     workspaceId: string,
@@ -164,13 +189,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     (workspaceId: string) =>
     (
       record: Uint8Array,
-      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null
+      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null,
+      evidence: Uint8Array | null
     ) =>
       rpc(() =>
         options.client.action(api.e2eeWorkspaces.appendRecord, {
           workspaceId,
           requestId: hex(hashRecordBytes(record).toBytes()),
           recordHex: hex(record),
+          ...(evidence ? { evidenceHex: hex(evidence) } : {}),
           ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
         })
       ).pipe(
@@ -200,24 +227,36 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
           );
           if (!reference) return { outcome: 'not-backed-up' } as const;
           const scopedVault = yield* scopedRecoveryVault(vault, reference, index);
-          const offer = yield* Effect.acquireUseRelease(
+          const { offer, genesis, trustTip } = yield* Effect.acquireUseRelease(
             scopedVault.readEntry(reference),
             (bundle) =>
-              Effect.sync(() =>
-                accountPairingOffer(
-                  {
-                    workspaceId: workspace.id,
-                    genesis: Result.getOrThrow(Bytes.genesisHash(raw(bundle.genesis))),
+              Effect.sync(() => {
+                const genesis = Result.getOrThrow(Bytes.genesisHash(raw(bundle.genesis)));
+                return {
+                  genesis,
+                  trustTip: {
+                    head: Result.getOrThrow(Bytes.recordHash(raw(bundle.trust.head))),
+                    length: bundle.trust.length,
                   },
-                  {
-                    genesisRecordHex: hex(bundle.trust.genesisRecord),
-                    membershipId: bundle.membershipId,
-                  }
-                )
-              ),
+                  offer: accountPairingOffer(
+                    {
+                      workspaceId: workspace.id,
+                      genesis,
+                    },
+                    {
+                      genesisRecordHex: hex(bundle.trust.genesisRecord),
+                      membershipId: bundle.membershipId,
+                    }
+                  ),
+                };
+              }),
             (bundle) => Effect.sync(() => wipeRecoveryPackage(bundle))
           );
           let cachedPages: E2eeWorkspaceHistoryPage[] | null = null;
+          let cachedState: {
+            readonly view: import('@lody/e2ee-core').LedgerView;
+            readonly offset?: string;
+          } | null = null;
           const read = () =>
             cachedPages
               ? Effect.succeed(cachedPages)
@@ -226,8 +265,24 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                     cachedPages = rows;
                   })
                 );
-          const view = () => Effect.flatMap(read(), (rows) => verifyPersonalHistory(offer, rows));
-          const fetchCurrentEnvelope = envelope(workspace.id, view);
+          const loadPersistedState = persistedRecoveryLedgerWithOffset({
+            workspaceId: workspace.id,
+            genesis,
+            local,
+            expectedTip: trustTip,
+            readPage: (query) => readHistoryPage(workspace.id, query),
+          });
+          const persistedState = () =>
+            cachedState
+              ? Effect.succeed(cachedState)
+              : Effect.tap(loadPersistedState(), (state) =>
+                  Effect.sync(() => {
+                    cachedState = state;
+                  })
+                );
+          const fetchCurrentEnvelope = envelope(workspace.id, () =>
+            Effect.map(persistedState(), ({ view }) => view)
+          );
           const routed = () =>
             Effect.map(pins.read(options.accountId, workspace.id), (pin) =>
               pin && pin.phase !== 'cancelled' ? pin.offer : undefined
@@ -249,28 +304,36 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
               reference,
               offer: retained,
               pages: read,
+              ledger: persistedState,
               fetchCurrentEnvelope,
-              submitOriginalAsRecovery: (record, _identity, credential, credentialHash) =>
+              submitOriginalAsRecovery: (record, _identity, credential, evidence, credentialHash) =>
                 Effect.acquireUseRelease(
                   Effect.succeed(credential),
                   (borrowed) =>
                     Effect.gen(function* () {
-                      const existing = yield* read();
-                      if (existing.some((page) => page.recordsHex.includes(hex(record))))
-                        return { outcome: 'Committed' as const, record: record.slice() };
+                      const currentState = yield* persistedState();
+                      if (
+                        Result.getOrElse(
+                          hasVerifiedRecordHash(currentState.view, hashRecordBytes(record)),
+                          () => false
+                        )
+                      ) {
+                        return { outcome: 'Committed' as const, record: new Uint8Array(record) };
+                      }
                       const signerCredential = hex(borrowed);
                       const reply = yield* rpc(() =>
                         options.client.action(api.e2eeWorkspaces.appendRecord, {
                           workspaceId: workspace.id,
                           requestId: hex(hashRecordBytes(record).toBytes()),
                           recordHex: hex(record),
-                          credentialHash,
+                          ...(evidence ? { evidenceHex: hex(evidence), credentialHash } : {}),
                           signerCredential,
                         })
                       ).pipe(
                         Effect.ensuring(
                           Effect.sync(() => {
                             cachedPages = null;
+                            cachedState = null;
                           })
                         )
                       );
@@ -317,7 +380,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             vault,
             local,
             fetchCurrentEnvelope: envelope(workspace.id, () =>
-              Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
+              Effect.map(
+                persistedRecoveryLedgerWithOffset({
+                  workspaceId: workspace.id,
+                  genesis: Result.getOrThrow(Bytes.genesisHash(raw(pin.offer.genesisHash))),
+                  local,
+                  readPage: (query) => readHistoryPage(workspace.id, query),
+                })(),
+                ({ view }) => view
+              )
             ),
             submitOriginal: submitOriginalFor(workspace.id),
           })
@@ -612,7 +683,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
           vault,
           local,
           fetchCurrentEnvelope: envelope(workspace.id, () =>
-            Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
+            Effect.map(
+              persistedRecoveryLedgerWithOffset({
+                workspaceId: workspace.id,
+                genesis: Result.getOrThrow(Bytes.genesisHash(raw(pin.offer.genesisHash))),
+                local,
+                readPage: (query) => readHistoryPage(workspace.id, query),
+              })(),
+              ({ view }) => view
+            )
           ),
           submitOriginal: submitOriginalFor(workspace.id),
         };

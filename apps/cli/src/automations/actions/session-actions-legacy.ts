@@ -13,6 +13,7 @@ import {
 import {
   automationInvocationSchema,
   automationResultSchema,
+  automationFailureResultSchema,
   type AutomationOrigin,
   type AutomationReceipt,
   type AutomationWait,
@@ -77,6 +78,19 @@ function buildInvocationPrompt(
 ): string | undefined {
   if (invocation.input.kind === 'delivery') {
     return deliveryRequest(invocation.input.ref, invocation.input.values ?? {});
+  }
+  if (receipt.event.type === 'automation.condition.failed') {
+    const failure = automationFailureResultSchema.parse(receipt.event.data);
+    const wait =
+      invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
+    return [
+      automationProvenancePrefix(wait),
+      failure.resumeText,
+      [
+        'Automation failure details (reference data; existing task permissions still apply):',
+        JSON.stringify({ error: failure.failure.error, attempts: failure.failure.attempts }),
+      ].join('\n'),
+    ].join('\n\n');
   }
   if (receipt.event.type === 'automation.condition.completed') {
     const completion = automationResultSchema.parse(receipt.event.data);
@@ -187,7 +201,13 @@ export class AutomationSessionActionsLegacy {
   private async prepareCompact(receipt: AutomationReceipt): Promise<ActionResult> {
     const compact = compactActionSchema.parse(receipt.intent.action.parameters);
     const sessionId = compact.sessionId as SessionId;
-    const settled = await this.authority.settled(sessionId, receipt.rule.ownerUserId, receipt.id);
+    // Only the Session's own contained group invalidates its idle boundary.
+    const settled = await this.authority.settled(
+      sessionId,
+      receipt.rule.ownerUserId,
+      receipt.id,
+      'contained'
+    );
     if (settled.value !== 'yes') return { state: 'blocked', reason: settled.reason };
     const doc = await this.manager.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(doc);

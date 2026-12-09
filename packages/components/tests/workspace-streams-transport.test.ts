@@ -15,8 +15,7 @@ import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
  * against a scripted Streams server.
  */
 import 'fake-indexeddb/auto';
-import { createPrivateKey, sign } from 'node:crypto';
-import { Result } from 'effect';
+import { Effect, Result, Scope } from 'effect';
 import {
   Bytes,
   contentSigningBytes,
@@ -28,8 +27,12 @@ import {
   verifyContentSignature,
   type ContentScope,
 } from '@lody/e2ee-core/protocol';
-import { hashRecordBytes, recordSigningBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { encodeCbor } from '@lody/e2ee-core/protocol';
+import {
+  hashRecordBytes,
+  makeDeviceKeySigner,
+  signGenesisRecord,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
 import {
@@ -1898,44 +1901,38 @@ describe('workspace Streams content boundary', () => {
 
 // P10 preparation only. The native signer and pinned key are synthetic test
 // custody, not a production signer or a substitute for ledger author authority.
-const syntheticPrivateKey = createPrivateKey({
-  key: Buffer.from(
-    '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-    'hex'
-  ),
-  format: 'der',
-  type: 'pkcs8',
-});
 const syntheticSignerBytes = Uint8Array.from(
   Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex')
 );
-const syntheticSigner = Result.getOrThrow(Bytes.signingPublicKey(syntheticSignerBytes));
-const syntheticDevice = Buffer.from(syntheticSignerBytes).toString('hex');
+const syntheticLedgerSigner = await Effect.runPromise(
+  Scope.provide(
+    makeDeviceKeySigner({
+      signatureSeed: new Uint8Array(32).fill(6),
+      encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(3))!,
+      transportPublicKey: syntheticSignerBytes,
+    }),
+    Effect.runSync(Scope.make())
+  )
+);
+const syntheticDevice = Buffer.from(syntheticLedgerSigner.deviceId).toString('hex');
+const syntheticSigner = {
+  deviceId: syntheticDevice,
+  signingPublicKey: syntheticLedgerSigner.keyBundle.signingPublicKey,
+};
 const syntheticEpochKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(0x55)));
 // P08's public full replay establishes this synthetic *current* author only.
 // It does not expose retired-author mappings; no historical authorization is
 // implemented here and a pinned key alone is never advertised as that check.
-const syntheticGenesisBody = [
-  1,
-  1,
-  syntheticSignerBytes,
-  new Uint8Array(32).fill(1),
-  new Uint8Array(16).fill(2),
-  deriveXWingPublicKey(new Uint8Array(32).fill(3))!,
-  new Uint8Array(32).fill(4),
-] as const;
-const syntheticGenesis = Result.getOrThrow(
-  encodeCbor([
-    syntheticGenesisBody,
-    new Uint8Array(
-      sign(
-        null,
-        recordSigningBytes(Result.getOrThrow(encodeCbor(syntheticGenesisBody))),
-        syntheticPrivateKey
-      )
-    ),
-  ])
-);
+const syntheticGenesis = (
+  await Effect.runPromise(
+    signGenesisRecord({
+      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(1))),
+      membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(2))),
+      initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(4))),
+      signer: syntheticLedgerSigner,
+    })
+  )
+).record;
 const syntheticHead = hashRecordBytes(syntheticGenesis);
 const syntheticAuthority = Result.getOrThrow(
   verifyLedger({
@@ -1954,7 +1951,7 @@ const syntheticScope = {
 type CryptoFault = 'signature' | 'tag' | 'missing-key';
 
 /** Independently compose public P07 primitives; never accept a verifier callback.
- * Header 3/4, whole-batch v0 and authenticated content-frame snapshot offset follow the current
+ * Header 3/4, whole-batch v1 and authenticated content-frame snapshot offset follow the current
  * content contract. Missing production signing/history ports remain blockers.
  */
 function cryptoTestProtection(
@@ -1986,14 +1983,14 @@ function cryptoTestProtection(
     return value.success;
   };
   return {
-    maxSealOverheadBytes: 1 + 143 + 2 + 1024,
-    seal(input) {
+    maxSealOverheadBytes: 1 + 175 + 2 + 1024,
+    async seal(input) {
       const snapshot = input.context.kind === 'snapshot';
       const scope = scopeFor(snapshot);
       const trustedHeader = {
         ...scope,
         docEpoch: 0 as const,
-        device: syntheticDevice,
+        signerDeviceId: syntheticDevice,
         ...(snapshot ? { continuationOffset: input.context.continuationOffset } : {}),
       };
       const header = Uint8Array.of(snapshot ? 4 : 3);
@@ -2010,24 +2007,29 @@ function cryptoTestProtection(
       unsigned.set(prefix);
       unsigned.set(encrypted.nonce, prefix.length);
       unsigned.set(encrypted.ciphertext, prefix.length + 24);
-      const signature = sign(
-        null,
-        unwrap(contentSigningBytes(scope, unsigned, binding), 'encrypt_failed'),
-        syntheticPrivateKey
+      const signature = await Effect.runPromise(
+        syntheticLedgerSigner.signDevice(
+          new Uint8Array(),
+          unwrap(contentSigningBytes(scope, unsigned, binding), 'encrypt_failed')
+        )
       );
       if (options.fault === 'signature' && (!options.snapshotOnly || snapshot)) signature[0] ^= 1;
       return { header, sealed: Uint8Array.from(Buffer.concat([unsigned, signature])) };
     },
-    open(input) {
+    async open(input) {
       const snapshot = input.context.kind === 'snapshot';
       if (input.header.length !== 1 || input.header[0] !== (snapshot ? 4 : 3))
         throw new PayloadProtectionError('invalid_envelope');
       const scope = scopeFor(snapshot);
-      expect(syntheticAuthority.inspectState().devices.has(syntheticDevice)).toBe(true);
+      expect([...syntheticAuthority.inspectState().devices.keys()]).toContain(syntheticDevice);
       // Scope and signer are supplied independently; frame metadata never
       // selects a trusted Org, purpose, document, epoch or public key.
       const metadata = unwrap(
-        verifyContentSignature(input.sealed, scope, syntheticSigner, input.additionalData),
+        await Effect.runPromise(
+          Effect.result(
+            verifyContentSignature(input.sealed, scope, syntheticSigner, input.additionalData)
+          )
+        ),
         'decrypt_failed'
       );
       if (options.fault === 'missing-key' && (!options.snapshotOnly || snapshot))
@@ -2035,7 +2037,7 @@ function cryptoTestProtection(
       const trustedHeader = {
         ...scope,
         docEpoch: 0 as const,
-        device: syntheticDevice,
+        signerDeviceId: syntheticDevice,
         ...(snapshot ? { continuationOffset: metadata.continuationOffset } : {}),
       };
       const prefix = unwrap(encodeContentHeader(trustedHeader), 'decrypt_failed');
@@ -2045,7 +2047,7 @@ function cryptoTestProtection(
           key,
           trustedHeader,
           input.sealed.slice(prefix.length, prefix.length + 24),
-          input.sealed.slice(prefix.length + 24, -64),
+          input.sealed.slice(prefix.length + 24, -96),
           input.additionalData
         ),
         'decrypt_failed'
@@ -2232,7 +2234,7 @@ describe('P10 public crypto and published SDK preparation', () => {
   );
 
   it.each(['valid', 'signature', 'tag', 'position', 'missing-key', 'empty'] as const)(
-    'verifies the signed v0 snapshot before decompress/import/save (%s)',
+    'verifies the signed v1 snapshot before decompress/import/save (%s)',
     async (fault) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const server = createByteServer();
@@ -2274,17 +2276,21 @@ describe('P10 public crypto and published SDK preparation', () => {
       );
       expect(
         Result.isSuccess(
-          verifyContentSignature(
-            snapshot!.body.slice(11),
-            { ...syntheticScope, purpose: 'doc-snapshot' },
-            syntheticSigner,
-            hostBinding
+          await Effect.runPromise(
+            Effect.result(
+              verifyContentSignature(
+                snapshot!.body.slice(11),
+                { ...syntheticScope, purpose: 'doc-snapshot' },
+                syntheticSigner,
+                hostBinding
+              )
+            )
           )
         )
       ).toBe(fault !== 'signature');
       // Provider field stays [4]; the continuation follows the signer inside
       // the signed/AEAD-bound content frame, not the encrypted plaintext.
-      expect([snapshot!.body[10], snapshot!.body[11]]).toEqual([4, 0]);
+      expect([snapshot!.body[10], snapshot!.body[11]]).toEqual([4, 1]);
       expect(
         Result.getOrThrow(inspectContentFrame(snapshot!.body.slice(11), 'doc-snapshot'))
           .continuationOffset

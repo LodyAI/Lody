@@ -712,6 +712,128 @@ describe('acp history apply', () => {
     expect(readCall(updated)?.recordedAtMs).toBe(Date.parse(t0));
   });
 
+  it('latches live tool execution timing excluding pending permission waits and keeps offline replay hash-stable', () => {
+    const tPending = '2026-12-08T09:00:00.000Z';
+    const tExecuting = '2026-12-08T09:15:00.000Z';
+    const tStreaming = '2026-12-08T09:16:30.000Z';
+    const tDone = '2026-12-08T09:18:10.000Z';
+    const tDuplicateDone = '2026-12-08T09:22:00.000Z';
+
+    const readCall = (history: ReturnType<typeof applyNotificationOnHistory>) =>
+      ((history[0]?.items ?? []) as MessageContent[]).find((i) => i.type === 'tool_call') as
+        | Extract<MessageContent, { type: 'tool_call' }>
+        | undefined;
+
+    const pending = applyNotificationOnHistory(
+      [],
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'cargo-1',
+          title: 'cargo test --workspace',
+          kind: 'execute',
+          status: 'pending',
+          rawInput: { command: 'cargo test --workspace' },
+        }),
+      ],
+      undefined,
+      { now: () => tPending, stampToolTimings: true }
+    );
+    expect(readCall(pending)?.startedAtMs).toBeUndefined();
+    expect(readCall(pending)?.endedAtMs).toBeUndefined();
+
+    const running = applyNotificationOnHistory(
+      pending,
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'cargo-1',
+          status: 'in_progress',
+        }),
+      ],
+      undefined,
+      { now: () => tExecuting, stampToolTimings: true }
+    );
+    expect(readCall(running)?.startedAtMs).toBe(Date.parse(tExecuting));
+    expect(readCall(running)?.endedAtMs).toBeUndefined();
+
+    const streaming = applyNotificationOnHistory(
+      running,
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'cargo-1',
+          status: 'in_progress',
+          content: [{ type: 'content', content: { type: 'text', text: 'running 42 tests\n' } }],
+        }),
+      ],
+      undefined,
+      { now: () => tStreaming, stampToolTimings: true }
+    );
+    expect(readCall(streaming)?.startedAtMs).toBe(Date.parse(tExecuting));
+
+    const finished = applyNotificationOnHistory(
+      streaming,
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'cargo-1',
+          status: 'failed',
+        }),
+      ],
+      undefined,
+      { now: () => tDone, stampToolTimings: true }
+    );
+    expect(readCall(finished)?.startedAtMs).toBe(Date.parse(tExecuting));
+    expect(readCall(finished)?.endedAtMs).toBe(Date.parse(tDone));
+
+    const replayedTerminal = applyNotificationOnHistory(
+      finished,
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'cargo-1',
+          status: 'failed',
+        }),
+      ],
+      undefined,
+      { now: () => tDuplicateDone, stampToolTimings: true }
+    );
+    expect(readCall(replayedTerminal)?.endedAtMs).toBe(Date.parse(tDone));
+
+    const offlineFirst = applyNotificationOnHistory(
+      [],
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'cargo-offline',
+          title: 'cargo check',
+          kind: 'execute',
+          status: 'completed',
+        }),
+      ],
+      undefined,
+      { now: () => tPending }
+    );
+    const offlineSecond = applyNotificationOnHistory(
+      [],
+      [
+        makeNotification({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'cargo-offline',
+          title: 'cargo check',
+          kind: 'execute',
+          status: 'completed',
+        }),
+      ],
+      undefined,
+      { now: () => tDuplicateDone }
+    );
+    expect(readCall(offlineFirst)?.startedAtMs).toBeUndefined();
+    expect(readCall(offlineFirst)?.endedAtMs).toBeUndefined();
+    expect(offlineFirst[0]?.items).toEqual(offlineSecond[0]?.items);
+  });
+
   it('stores Pi bash results as terminal output with their line breaks', () => {
     // Pi reports a shell result as `{ content, details }` and mirrors it, and
     // every streamed partial snapshot, as plain text content blocks.

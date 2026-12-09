@@ -227,6 +227,18 @@ describe('desktop session recovery with a stale renderer bearer', () => {
     expect(await service.getSessionToken(staleBearer)).toBe('synthetic-stale');
   });
 
+  it('serves the cached offline session when reading the durable cookie throws transiently', async () => {
+    const service = new AuthService();
+    client.getSession.mockResolvedValueOnce(session);
+    expect(await service.getSession()).toEqual(session);
+
+    client.getCookie.mockImplementationOnce(() => {
+      throw new Error('EBUSY: config.json locked');
+    });
+    client.getSession.mockRejectedValueOnce(new Error('synthetic offline'));
+    expect(await service.getSession()).toEqual(session);
+  });
+
   it('filters null and malformed organizations in listOrganizations and skips leading null in getActiveOrganization', async () => {
     const service = new AuthService();
     client.getSession.mockResolvedValue(session);

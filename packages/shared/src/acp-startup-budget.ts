@@ -118,3 +118,18 @@ const CLIENT_BACKSTOP_MARGIN_MS = 30_000;
  */
 export const ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS =
   ACP_CAPABILITIES_REFRESH_MACHINE_BUDGET_MS + CLIENT_BACKSTOP_MARGIN_MS;
+
+/** Overall daemon timeout for one `machine/provider-rate-limits-refresh` query. */
+export const PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS = 45_000;
+
+/** Bounded confirmation window for syncing updated quota rows before replying. */
+export const PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS = 5_000;
+
+/**
+ * Client-side backstop for one `machine/provider-rate-limits-refresh`.
+ * Strictly larger than the daemon query budget plus Machine Flock sync bound.
+ */
+export const PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS =
+  PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS +
+  PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS +
+  10_000;

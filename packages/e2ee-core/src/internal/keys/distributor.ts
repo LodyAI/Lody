@@ -1,9 +1,9 @@
-import { Context, Effect, Layer, Result, Schema, Semaphore } from 'effect';
+import { Context, Effect, Exit, Layer, Result, Schema, Semaphore } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
 import * as Bytes from '../foundation/bytes';
-import { disposeEpochKey } from '../foundation/epoch-key';
+import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
-import { decodeRecord, type LedgerView } from '../ledger';
+import { decodeRecord, deviceIdHex, type DeviceIdHex, type LedgerView } from '../ledger';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { KeyMailbox } from '../../services/keys';
@@ -91,7 +91,7 @@ const boundedPage = (limit: number, cursor: string | null) =>
   (cursor === null || (typeof cursor === 'string' && /^[0-9a-f]{64}$/.test(cursor)));
 const senderEligible = (view: LedgerView, self: string) => {
   const state = view.inspectState(),
-    device = state.devices.get(self);
+    device = state.devices.get(self as DeviceIdHex);
   return (
     !!device &&
     device.kind !== 'recovery' &&
@@ -195,7 +195,9 @@ export class KeyDistributor extends Context.Service<
     KeyDistributor,
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
-      const signer = ownIdentity(yield* DeviceIdentity).signer;
+      const identity = ownIdentity(yield* DeviceIdentity);
+      const signer = identity.ledgerSigner;
+      const ledgerDeviceId = Result.getOrThrow(Bytes.deviceId(signer.deviceId));
       const ledger = yield* VerifiedLedger;
       const keys = yield* InstalledEpochKeys;
       const receiver = yield* KeyReceiver;
@@ -210,7 +212,7 @@ export class KeyDistributor extends Context.Service<
       // trips still overlap.
       const protection = yield* Semaphore.make(1);
       const org = keyId(anchor.toBytes()),
-        self = keyId(signer.publicKey.toBytes());
+        self = keyId(ledgerDeviceId.toBytes());
       const store = <A>(effect: Effect.Effect<A, LocalStoreError>) =>
         gate.guard.pipe(Effect.flatMap(() => effect.pipe(Effect.mapError(fromStore))));
 
@@ -231,9 +233,9 @@ export class KeyDistributor extends Context.Service<
             const delivery = Result.getOrThrow(
               epochDeliveryId({
                 genesis: anchor,
-                sender: signer.publicKey,
+                sender: ledgerDeviceId,
                 epoch: Result.getOrThrow(Bytes.epochNumber(row.epoch)),
-                recipient: Result.getOrThrow(Bytes.signingPublicKey(fromHex(row.recipient))),
+                recipient: Result.getOrThrow(Bytes.deviceId(fromHex(row.recipient))),
               })
             );
             if (row.id !== taskId(delivery, row.revision)) throw fail('corrupt');
@@ -278,7 +280,8 @@ export class KeyDistributor extends Context.Service<
       const disposition = (view: LedgerView, task: DistributionTaskRow) =>
         view.inspectState().epoch.number !== task.epoch
           ? ('Obsolete' as const)
-          : !senderEligible(view, self) || !view.inspectState().devices.has(task.recipient)
+          : !senderEligible(view, self) ||
+              !view.inspectState().devices.has(task.recipient as DeviceIdHex)
             ? ('Revoked' as const)
             : null;
 
@@ -288,15 +291,15 @@ export class KeyDistributor extends Context.Service<
         if (
           latest.inspectState().epoch.number !== epoch ||
           !senderEligible(latest, self) ||
-          !latest.inspectState().devices.has(target)
+          !latest.inspectState().devices.has(target as DeviceIdHex)
         )
           return yield* fail('context-changed');
         const delivery = yield* Effect.fromResult(
           epochDeliveryId({
             genesis: anchor,
             epoch: yield* Effect.fromResult(Bytes.epochNumber(epoch)),
-            sender: signer.publicKey,
-            recipient: yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(target))),
+            sender: ledgerDeviceId,
+            recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(target))),
           })
         );
         const task: DistributionTaskRow = {
@@ -341,12 +344,13 @@ export class KeyDistributor extends Context.Service<
             return yield* fail('invalid-input');
           const original = new Uint8Array(record),
             decoded = yield* Effect.fromResult(decodeRecord(original));
-          if (decoded.body.signer.equals(signer.publicKey))
+          if (decoded.body.signer.equals(ledgerDeviceId))
             yield* receiver.recordLocalInstallation(original);
         }
         const state = view.inspectState(),
           allowed = recipients ? new Set(recipients) : null,
-          targets = [...state.devices.entries()]
+          targets = [...state.devices.values()]
+            .map((device) => [deviceIdHex(device.deviceId), device] as const)
             .filter(
               ([id, device]) =>
                 id !== self &&
@@ -376,7 +380,10 @@ export class KeyDistributor extends Context.Service<
         return { scheduled, blocked, next: targets.length > limit ? selected.at(-1)! : null };
       });
 
-      const deliver = Effect.fnUntraced(function* (id: string) {
+      const deliver = Effect.fnUntraced(function* (
+        id: string,
+        borrowKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, DistributionFailure>
+      ) {
         const task = yield* load(id),
           reason = disposition(yield* current(), task);
         if (reason) {
@@ -384,13 +391,13 @@ export class KeyDistributor extends Context.Service<
           return true;
         }
         return yield* Effect.acquireUseRelease(
-          protection.withPermit(keys.read(task.epoch)),
+          borrowKey(task.epoch),
           Effect.fnUntraced(function* (key) {
             const context = {
               genesis: anchor,
               epoch: Result.getOrThrow(Bytes.epochNumber(task.epoch)),
-              sender: signer.publicKey,
-              recipient: yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(task.recipient))),
+              sender: ledgerDeviceId,
+              recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(task.recipient))),
             };
             const result = yield* deliverEpochEnvelope({
               context,
@@ -421,11 +428,40 @@ export class KeyDistributor extends Context.Service<
         if (!boundedPage(limit, cursor)) return yield* fail('invalid-input');
         const page = yield* store(journal.pending(cursor, limit));
         const blocked: string[] = [];
-        // Each task owns one recipient's slot and original, so their put/read/status
-        // round trips overlap. Outcomes are checked in page order as before.
-        const attempts = yield* Effect.forEach(page.ids, (id) => Effect.result(deliver(id)), {
-          concurrency: RECIPIENT_CONCURRENCY,
-        });
+        const roundKeys = new Map<number, Uint8Array>();
+        const borrowRoundKey = (epoch: number) =>
+          protection.withPermit(
+            Effect.gen(function* () {
+              const cached = roundKeys.get(epoch);
+              if (cached) {
+                return yield* Effect.fromResult(Bytes.epochKey(cached)).pipe(
+                  Effect.mapError(() => fail('corrupt'))
+                );
+              }
+              return yield* Effect.acquireUseRelease(
+                keys.read(epoch),
+                (key) =>
+                  Effect.sync(() => {
+                    roundKeys.set(epoch, copyEpochKeyBytes(key));
+                    return key;
+                  }),
+                (key, exit) =>
+                  Exit.isSuccess(exit) ? Effect.void : Effect.sync(() => disposeEpochKey(key))
+              );
+            })
+          );
+        const attempts = yield* Effect.forEach(
+          page.ids,
+          (id) => Effect.result(deliver(id, borrowRoundKey)),
+          { concurrency: RECIPIENT_CONCURRENCY }
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              for (const raw of roundKeys.values()) raw.fill(0);
+              roundKeys.clear();
+            })
+          )
+        );
         for (const [index, attempt] of attempts.entries()) {
           const id = page.ids[index]!;
           if (Result.isFailure(attempt)) {
@@ -454,10 +490,8 @@ export class KeyDistributor extends Context.Service<
                       context: {
                         genesis: anchor,
                         epoch: Result.getOrThrow(Bytes.epochNumber(epoch)),
-                        sender: signer.publicKey,
-                        recipient: yield* Effect.fromResult(
-                          Bytes.signingPublicKey(fromHex(recipient))
-                        ),
+                        sender: ledgerDeviceId,
+                        recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(recipient))),
                       },
                       ledger: current,
                       prepare: { key, signer },

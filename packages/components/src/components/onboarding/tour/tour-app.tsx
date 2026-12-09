@@ -27,6 +27,8 @@ import {
   type SessionSidePanelTabItem,
 } from '@/components/sessions/session-side-panel-tab-bar';
 import { SessionTabBar } from '@/components/sessions/session-tab-bar';
+import { SidebarSectionHeader } from '@/components/sidebar-row-shared';
+import type { SessionListRepoState, SessionListRow } from '@/components/session-list';
 import { PrTabView } from '@/components/sessions/pr-tab-view';
 /* xterm stays out of the boot chunk even though the onboarding graph is
    statically imported: the dock only ever mounts after `terminalEverOpened`,
@@ -294,31 +296,64 @@ function TourWindow({
       : null;
 
   /**
-   * The project groups the sidebar renders.
+   * The rows the sidebar's real `SessionList` renders, grouped the production
+   * way: repository worktrees under their repo, never the legacy tray.
    *
    * Derived from the visible rows, so the second project APPEARS with the tasks
    * that belong to it rather than sitting there empty from the first frame.
    */
-  const repoSections = useMemo(() => {
+  const sidebarRows = useMemo(() => {
+    const rows: SessionListRow[] = [
+      ...(sentPrompt
+        ? [
+            {
+              sessionId: TOUR_SESSION_ID,
+              title: sentPrompt,
+              branchName: session.branchName ?? 'main',
+              machineName: 'This machine',
+              repoFullName: identity.projectName,
+              latestMessageAt: session.lastMessageAt ?? 0,
+              addedLines: 0,
+              deletedLines: 0,
+              isWorking: true,
+              hasUnreadMessages: false,
+              isOffline: false,
+              isWaitingPermission: false,
+              isWorktree: true,
+            } satisfies SessionListRow,
+          ]
+        : []),
+      ...visibleTasks.map((task) => ({
+        sessionId: task.taskId,
+        title: task.title,
+        branchName: task.branchName,
+        machineId: task.machineId,
+        machineName: task.machineName,
+        repoFullName: task.repoFullName,
+        prUrl: task.prUrl,
+        prNumber: task.prNumber,
+        prStatus: task.prStatus,
+        prCiState: task.prCiState,
+        prReadiness: task.prReadiness,
+        latestMessageAt: task.latestMessageAt,
+        addedLines: task.addedLines,
+        deletedLines: task.deletedLines,
+        isWorking: task.isWorking,
+        hasUnreadMessages: task.hasUnreadMessages,
+        isOffline: task.isOffline,
+        isWaitingPermission: task.isWaitingPermission,
+        isPinned: task.isPinned,
+        isWorktree: task.isWorktree,
+      })),
+    ];
+    return rows;
+  }, [identity.projectName, sentPrompt, session.branchName, session.lastMessageAt, visibleTasks]);
+
+  const sidebarRepos = useMemo<SessionListRepoState[]>(() => {
     const names = new Set<string>([identity.projectName]);
-    for (const task of visibleTasks) if (task.repoFullName) names.add(task.repoFullName);
-    return [...names].map((repoFullName) => ({
-      id: repoFullName,
-      repoFullName,
-      items: [
-        ...(sentPrompt && repoFullName === identity.projectName
-          ? [{ id: TOUR_SESSION_ID, title: sentPrompt, isSelected: true }]
-          : []),
-        ...visibleTasks
-          .filter((task) => task.repoFullName === repoFullName)
-          .map((task) => ({
-            id: task.taskId,
-            title: task.title,
-            isSelected: !sentPrompt && task.taskId === selectedTaskId,
-          })),
-      ],
-    }));
-  }, [identity.projectName, selectedTaskId, sentPrompt, visibleTasks]);
+    for (const row of sidebarRows) if (row.repoFullName) names.add(row.repoFullName);
+    return [...names].map((repoFullName) => ({ repoFullName, collapsed: false }));
+  }, [identity.projectName, sidebarRows]);
 
   const history = useMemo(
     () =>
@@ -560,9 +595,15 @@ function TourWindow({
               [{ id: 'onboarding-tour-workspace', name: identity.workspaceName }] as never
             }
             activeNav="home"
-            repoSections={repoSections}
-            // Setup previews someone's own, still-empty Lody: no invented chats.
-            chats={configurationState ? [] : undefined}
+            organizeMode="workspace"
+            sessionListProps={{
+              sessions: sidebarRows,
+              repos: sidebarRepos,
+              selectedSessionId: sentPrompt ? TOUR_SESSION_ID : selectedTaskId,
+              sectionHeader: (
+                <SidebarSectionHeader label={t('sidebar.githubWorktrees', 'GitHub Worktrees')} />
+              ),
+            }}
           />
         </div>
 

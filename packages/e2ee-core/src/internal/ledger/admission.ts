@@ -2,101 +2,106 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { encodeCbor, type CborValue } from '../foundation/cbor';
 import { ContentError } from '../foundation/errors';
-import { signVerified, type DeviceSigner } from '../foundation/signing';
+import type { DeviceKeyBundle } from '../crypto/device-keys';
+import type { DeviceKeySigner } from '../crypto/device-signer';
 import { commitEpochKey } from '../keys/history';
 import {
-  joinRequestSigningBytes,
-  possessionSigningBytes,
-  recordSigningBytes,
-  hashRecordBytes,
-  type JoinRequest,
+  RECORD_SIGNATURE_CONTEXT,
+  RECORD_VERSION,
+  decodeRecord,
+  hashRecordBody,
+  keyBundleCbor,
+  kindTag,
   type DeviceKind,
+  type MemberAdmission,
   type Role,
 } from './records';
 import { LedgerError } from './errors';
+import { signDeviceEvidence, signMemberEvidence } from './evidence';
 import { encodeMachineId } from './machine-id';
-import { verifyLedger, requireLedgerContinuation, type LedgerView } from './replay';
+import {
+  authorizeAfterDuePrefix,
+  checkpointDigestOfView,
+  verifyLedger,
+  requireLedgerContinuation,
+  type LedgerView,
+} from './replay';
 import { prepareLedgerRecord } from './signing';
 const invalid = () => Result.fail(new LedgerError({ code: 'canonical' }));
-const kindTag = (kind: DeviceKind) => (kind === 'personal' ? 0 : kind === 'machine' ? 1 : 2);
-const ownSigner = (borrowed: DeviceSigner) =>
-  Result.map(Bytes.signingPublicKey(borrowed.publicKey.toBytes()), (publicKey) =>
-    Object.freeze({ publicKey, sign: borrowed.sign.bind(borrowed) })
-  );
-/** New device consent only. Trusted admission still checks identity, expiry and current permission. */
-export const prepareJoinRequest = Effect.fnUntraced(function* (input: {
+const lift = <A>(result: Result.Result<A, { readonly code: LedgerError['code'] }>) =>
+  Result.mapError(result, (error) => new LedgerError({ code: error.code }));
+
+/**
+ * The joining device's tag 1 admission fields and the exact evidence bytes to
+ * retain and submit with it (formats-v1 §5.2). Consent and possession only:
+ * the admitting device still checks identity, expiry and current permission.
+ */
+export const prepareMemberJoin = Effect.fnUntraced(function* (input: {
   readonly genesis: Bytes.GenesisHash;
   readonly requestId: Bytes.RequestId;
   readonly userId: Bytes.UserId;
-  readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
   readonly expiresAt: number | null;
-  readonly signer: DeviceSigner;
+  readonly signer: DeviceKeySigner;
 }) {
-  const genesis = yield* Effect.fromResult(Bytes.genesisHash(input.genesis.toBytes()));
-  const signer = yield* Effect.fromResult(ownSigner(input.signer));
-  const request = {
-    requestId: yield* Effect.fromResult(Bytes.requestId(input.requestId.toBytes())),
-    userId: yield* Effect.fromResult(Bytes.userId(input.userId.toBytes())),
-    signingPublicKey: signer.publicKey,
-    encryptionPublicKey: yield* Effect.fromResult(
-      Bytes.encryptionPublicKey(input.encryptionPublicKey.toBytes())
-    ),
-    expiresAt: input.expiresAt,
-  };
-  if (
-    request.expiresAt !== null &&
-    (!Number.isSafeInteger(request.expiresAt) || request.expiresAt < 0)
-  )
-    return yield* new LedgerError({ code: 'canonical' });
-  const message = yield* Effect.fromResult(joinRequestSigningBytes(genesis, request));
-  const signature = yield* signVerified(signer, message);
-  return Object.freeze({ ...request, signature }) satisfies JoinRequest;
+  const genesis = yield* Effect.fromResult(lift(Bytes.genesisHash(input.genesis.toBytes())));
+  const requestId = yield* Effect.fromResult(lift(Bytes.requestId(input.requestId.toBytes())));
+  const userId = yield* Effect.fromResult(lift(Bytes.userId(input.userId.toBytes())));
+  const signer = input.signer,
+    expiresAt = input.expiresAt;
+  const signed = yield* signMemberEvidence(signer, { genesis, requestId, userId, expiresAt });
+  const request: MemberAdmission = Object.freeze({
+    requestId,
+    userId,
+    keyBundle: signer.keyBundle,
+    expiresAt,
+    possessionDigest: signed.possessionDigest,
+  });
+  return Object.freeze({ request, evidence: signed.evidence });
 });
-/** The proof binds exact Org/membership/kind; it does not authorize its admission. */
+
+/**
+ * The joining device's tag 4 command and the exact evidence bytes to retain
+ * and submit with it (formats-v1 §5.3). `membershipId` is the membership of
+ * the approving device; the proof does not authorize the admission.
+ */
 export const prepareDeviceAdmission = Effect.fnUntraced(function* (input: {
   readonly genesis: Bytes.GenesisHash;
   readonly membershipId: Bytes.MembershipId;
-  readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
   readonly kind: DeviceKind;
   readonly machineId?: string;
-  readonly signer: DeviceSigner;
+  readonly signer: DeviceKeySigner;
 }) {
-  const genesis = yield* Effect.fromResult(Bytes.genesisHash(input.genesis.toBytes()));
-  const membershipId = yield* Effect.fromResult(Bytes.membershipId(input.membershipId.toBytes()));
-  const encryptionPublicKey = yield* Effect.fromResult(
-    Bytes.encryptionPublicKey(input.encryptionPublicKey.toBytes())
+  const genesis = yield* Effect.fromResult(lift(Bytes.genesisHash(input.genesis.toBytes())));
+  const targetMembershipId = yield* Effect.fromResult(
+    lift(Bytes.membershipId(input.membershipId.toBytes()))
   );
-  const kind = input.kind;
-  const machineId = input.machineId;
+  const kind = input.kind,
+    machineId = input.machineId,
+    signer = input.signer;
   if (kind !== 'personal' && kind !== 'machine' && kind !== 'recovery')
     return yield* new LedgerError({ code: 'canonical' });
-  const signer = yield* Effect.fromResult(ownSigner(input.signer));
-  const message = yield* Effect.fromResult(
-    possessionSigningBytes({
-      genesis,
-      targetMembershipId: membershipId,
-      signingPublicKey: signer.publicKey,
-      encryptionPublicKey,
-      kind,
-      machineId,
-    })
-  );
-  const possessionSignature = yield* signVerified(signer, message);
-  return Object.freeze({
+  const signed = yield* signDeviceEvidence(signer, {
+    genesis,
+    targetMembershipId,
+    kind,
+    ...(kind === 'machine' ? { machineId } : {}),
+  });
+  const command = Object.freeze({
     _tag: 'AdmitDevice' as const,
     kind,
-    signingPublicKey: signer.publicKey,
-    encryptionPublicKey,
-    possessionSignature,
+    keyBundle: signer.keyBundle,
+    possessionDigest: signed.possessionDigest,
     ...(kind === 'machine' ? { machineId, replaces: null } : {}),
   });
+  return Object.freeze({ command, evidence: signed.evidence });
 });
+
 /** Ordinary ledger intents; independent removal requires a prior capability 1 declaration. */
 export type LedgerCommand =
   | {
       readonly _tag: 'AdmitMember';
       readonly membershipId: Bytes.MembershipId;
-      readonly request: JoinRequest;
+      readonly request: MemberAdmission;
     }
   | {
       readonly _tag: 'SetRole';
@@ -106,35 +111,50 @@ export type LedgerCommand =
   | {
       readonly _tag: 'AdmitDevice';
       readonly kind: DeviceKind;
-      readonly signingPublicKey: Bytes.SigningPublicKey;
-      readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
-      readonly possessionSignature: Bytes.Signature;
+      readonly keyBundle: DeviceKeyBundle;
+      readonly possessionDigest: Bytes.PossessionDigest;
       readonly machineId?: string;
-      readonly replaces?: Bytes.SigningPublicKey | null;
+      readonly replaces?: Bytes.DeviceId | null;
     }
   | {
       readonly _tag: 'RevokeDevice';
-      readonly target: Bytes.SigningPublicKey;
+      readonly target: Bytes.DeviceId;
       /** Explicit acknowledgement that recovery credentials are now the only way back. Workflow-only; never encoded. */
       readonly confirmedRecoveryOnly?: boolean;
     }
   | { readonly _tag: 'RemoveMember'; readonly membershipId: Bytes.MembershipId }
   | { readonly _tag: 'DeclareCapabilities'; readonly capabilities: readonly number[] }
-  | { readonly _tag: 'TransferOwner'; readonly successorMembershipId: Bytes.MembershipId };
-function operation(command: LedgerCommand): Result.Result<CborValue, LedgerError> {
+  | { readonly _tag: 'TransferOwner'; readonly successorMembershipId: Bytes.MembershipId }
+  /** Tag 13 at the next position; its state digest is computed from the view. */
+  | { readonly _tag: 'Checkpoint' }
+  /** Tag 14: a cloud machine's admission, or its atomic in-place rekey of `replaces`. */
+  | {
+      readonly _tag: 'AdmitCloudMachine';
+      readonly keyBundle: DeviceKeyBundle;
+      readonly possessionDigest: Bytes.PossessionDigest;
+      readonly machineId: string;
+      readonly replaces: Bytes.DeviceId | null;
+    }
+  /** Tag 15: retires an active cloud machine. Tag 16 is signed by the epoch publisher. */
+  | { readonly _tag: 'RevokeCloudMachine'; readonly target: Bytes.DeviceId };
+function operation(
+  view: LedgerView,
+  command: LedgerCommand
+): Result.Result<CborValue, LedgerError> {
   switch (command._tag) {
     case 'AdmitMember': {
       const r = command.request;
+      if (r.expiresAt !== null && (!Number.isSafeInteger(r.expiresAt) || r.expiresAt < 0))
+        return invalid();
       return Result.succeed([
         1,
         command.membershipId.toBytes(),
         [
           r.requestId.toBytes(),
           r.userId.toBytes(),
-          r.signingPublicKey.toBytes(),
-          r.encryptionPublicKey.toBytes(),
+          keyBundleCbor(r.keyBundle),
           r.expiresAt,
-          r.signature.toBytes(),
+          r.possessionDigest.toBytes(),
         ],
       ]);
     }
@@ -166,9 +186,8 @@ function operation(command: LedgerCommand): Result.Result<CborValue, LedgerError
         return [
           4,
           kindTag(command.kind),
-          command.signingPublicKey.toBytes(),
-          command.encryptionPublicKey.toBytes(),
-          command.possessionSignature.toBytes(),
+          keyBundleCbor(command.keyBundle),
+          command.possessionDigest.toBytes(),
           ...binding,
         ];
       });
@@ -180,6 +199,22 @@ function operation(command: LedgerCommand): Result.Result<CborValue, LedgerError
       return Result.succeed([5, command.target.toBytes()]);
     case 'TransferOwner':
       return Result.succeed([6, command.successorMembershipId.toBytes()]);
+    case 'AdmitCloudMachine':
+      return Result.map(encodeMachineId(command.machineId), (machineId) => [
+        14,
+        keyBundleCbor(command.keyBundle),
+        command.possessionDigest.toBytes(),
+        machineId,
+        command.replaces?.toBytes() ?? null,
+      ]);
+    case 'RevokeCloudMachine':
+      return Result.succeed([15, command.target.toBytes()]);
+    case 'Checkpoint':
+      return Result.map(checkpointDigestOfView(view), (digest) => [
+        13,
+        view.length - 1,
+        digest.toBytes(),
+      ]);
     default:
       return Result.fail(new LedgerError({ code: 'unknown-operation' }));
   }
@@ -187,37 +222,56 @@ function operation(command: LedgerCommand): Result.Result<CborValue, LedgerError
 /** Pure proposal creation uses the existing genuine-view/proof/permission gate before signing. */
 export function prepareLedgerCommand(
   view: LedgerView,
-  signer: Bytes.SigningPublicKey,
+  signer: Bytes.DeviceId,
   command: LedgerCommand
 ) {
   return Result.gen(function* () {
     yield* requireLedgerContinuation(view, view);
-    const op = yield* operation(command);
-    const key = yield* Result.mapError(
-      Bytes.signingPublicKey(signer.toBytes()),
-      (e) => new LedgerError({ code: e.code })
-    );
-    const body = yield* Result.mapError(
-      encodeCbor([view.head.toBytes(), key.toBytes(), op]),
-      (e) => new LedgerError({ code: e.code })
-    );
+    const op = yield* operation(view, command);
+    const deviceId = yield* lift(Bytes.deviceId(signer.toBytes()));
+    const body = yield* lift(encodeCbor([view.head.toBytes(), deviceId.toBytes(), op]));
     return yield* prepareLedgerRecord(view, body);
   });
 }
-/** Produces signed v1 genesis only. Caller retains the initial key durably before publication.
- * No identity/key generation, backup, publication, current endpoint trust or key storage is implied. */
+/**
+ * Checks, without signing, whether `signer` may issue `command` once the writer prefix
+ * due at `view` is appended. Read-only eligibility only: actual signing goes through
+ * `signWriterPrefix`/`appendDuePrefix` first, then {@link prepareLedgerCommand}.
+ */
+export function checkLedgerCommand(
+  view: LedgerView,
+  signer: Bytes.DeviceId,
+  command: LedgerCommand
+): Result.Result<void, LedgerError> {
+  return Result.gen(function* () {
+    yield* requireLedgerContinuation(view, view);
+    const op = yield* operation(view, command);
+    const deviceId = yield* lift(Bytes.deviceId(signer.toBytes()));
+    const unsigned = yield* lift(
+      encodeCbor([[view.head.toBytes(), deviceId.toBytes(), op], new Uint8Array(3405)])
+    );
+    const decoded = yield* decodeRecord(unsigned);
+    if (decoded.body.type !== 'ordinary')
+      return yield* Result.fail(new LedgerError({ code: 'genesis-mismatch' }));
+    return yield* authorizeAfterDuePrefix(view, decoded.body);
+  });
+}
+/**
+ * Produces a signed genesis record (formats-v1 §4.2). The caller retains the
+ * initial key and the signer's seeds durably before publication. No identity
+ * generation, backup, publication, endpoint trust or key storage is implied.
+ * The first writer (the creator, the only device then) appends `[9, [1, 2]]` at
+ * position 1 through `appendDueCheckpoint` (formats-v1 §4.5).
+ */
 export const signGenesisRecord = Effect.fnUntraced(function* (input: {
   readonly userId: Bytes.UserId;
   readonly membershipId: Bytes.MembershipId;
-  readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
   readonly initialKey: Bytes.EpochKey;
-  readonly signer: DeviceSigner;
+  readonly signer: DeviceKeySigner;
 }) {
-  const signer = yield* Effect.fromResult(ownSigner(input.signer));
-  const userId = yield* Effect.fromResult(Bytes.userId(input.userId.toBytes()));
-  const membership = yield* Effect.fromResult(Bytes.membershipId(input.membershipId.toBytes()));
-  const encryption = yield* Effect.fromResult(
-    Bytes.encryptionPublicKey(input.encryptionPublicKey.toBytes())
+  const userId = yield* Effect.fromResult(lift(Bytes.userId(input.userId.toBytes())));
+  const membership = yield* Effect.fromResult(
+    lift(Bytes.membershipId(input.membershipId.toBytes()))
   );
   // Epoch-zero commitment deliberately omits genesis, avoiding circular record-hash input.
   const commitment = yield* Effect.fromResult(
@@ -227,19 +281,18 @@ export const signGenesisRecord = Effect.fnUntraced(function* (input: {
     )
   );
   const body: CborValue = [
+    RECORD_VERSION,
     1,
-    1,
-    signer.publicKey.toBytes(),
+    keyBundleCbor(input.signer.keyBundle),
     userId.toBytes(),
     membership.toBytes(),
-    encryption.toBytes(),
     commitment.toBytes(),
   ];
-  const bodyBytes = yield* Effect.fromResult(encodeCbor(body));
-  const signature = yield* signVerified(signer, recordSigningBytes(bodyBytes));
-  const record = yield* Effect.fromResult(encodeCbor([body, signature.toBytes()]));
-  const head = hashRecordBytes(record),
-    genesis = yield* Effect.fromResult(Bytes.genesisHash(head.toBytes()));
+  const bodyBytes = yield* Effect.fromResult(lift(encodeCbor(body)));
+  const signature = yield* input.signer.signControl(RECORD_SIGNATURE_CONTEXT, bodyBytes);
+  const record = yield* Effect.fromResult(lift(encodeCbor([body, signature])));
+  const head = hashRecordBody(bodyBytes),
+    genesis = yield* Effect.fromResult(lift(Bytes.genesisHash(head.toBytes())));
   yield* Effect.fromResult(
     verifyLedger({ anchor: genesis, records: [record], checkpoint: { head, length: 1 } })
   );

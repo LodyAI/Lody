@@ -1,24 +1,15 @@
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { verifySignature } from '@lody/e2ee-core/protocol';
 import {
   decodeRecord,
   hashRecordBytes,
   verifyLedger,
-  joinRequestSigningBytes,
-  type JoinRequest,
+  verifyMemberEvidence,
 } from '@lody/e2ee-core/protocol';
-import { type DeviceSigner } from '@lody/e2ee-core';
-import { signVerified } from '@lody/e2ee-core/protocol';
-import { labPossessionMessage } from './credentials';
-import { labJoinWire, parseLabJoin } from './join-mailbox';
+import { type DeviceKeySigner } from '@lody/e2ee-core/protocol';
+import { LAB_POSSESSION_DOMAIN, labPossessionMessage } from './credentials';
+import { labJoinWire, parseLabJoin, type LabJoin } from './join-mailbox';
 import { makeLabSdkOwner } from './sdk-owner';
-import {
-  invitationSnapshotWire,
-  parseInvitationSnapshot,
-  InvitationSnapshotWire,
-} from './invitation-wire';
-import type { WorkspaceInvitationSnapshot } from '@lody/e2ee-core';
 import { readBoundedBody } from './bounded-body';
 
 export class LabHttpIdentityError extends Data.TaggedError('LabHttpIdentityError')<{
@@ -46,10 +37,8 @@ const GenesisReply = Schema.Struct({
 const JoinWire = Schema.Struct({
   requestId: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/)),
   userId: HashHex,
-  signingPublicKey: HashHex,
-  encryptionPublicKey: Schema.String.check(Schema.isPattern(/^[0-9a-f]{2432}$/)),
   expiresAt: Schema.NullOr(Timestamp),
-  signature: Schema.String.check(Schema.isPattern(/^[0-9a-f]{128}$/)),
+  evidence: Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{2}){1,16384}$/)),
 });
 const JoinList = Schema.Struct({ requests: Schema.Array(JoinWire) });
 const JoinReceipt = Schema.Struct({ ok: Schema.Literal(true) });
@@ -127,7 +116,10 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
     url,
     stop: owner.stop,
     authenticate: Effect.fnUntraced(function* (
-      signer: DeviceSigner,
+      signer: {
+        readonly publicKey: Bytes.SigningPublicKey;
+        readonly ledgerSigner: DeviceKeySigner;
+      },
       binding: 'workspace' | 'unbound' = 'workspace'
     ) {
       if (owner.signal.aborted) return yield* fail('closed');
@@ -135,7 +127,8 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
         try: () =>
           Object.freeze({
             publicKey: Result.getOrThrow(Bytes.signingPublicKey(signer.publicKey.toBytes())),
-            sign: signer.sign.bind(signer),
+            ledgerSigner: signer.ledgerSigner,
+            signingPublicKeyHex: hex(signer.ledgerSigner.keyBundle.signingPublicKey),
           }),
         catch: () => fail('invalid-response'),
       });
@@ -145,13 +138,17 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
       const challenge = yield* Effect.fromResult(
         Result.mapError(
           Schema.decodeUnknownResult(Challenge)(
-            yield* post('/v1/credentials/challenge', { account, deviceHex })
+            yield* post('/v1/credentials/challenge', {
+              account,
+              deviceHex,
+              signingPublicKeyHex: captured.signingPublicKeyHex,
+            })
           ),
           () => fail('invalid-response')
         )
       );
-      const signature = yield* signVerified(
-        captured,
+      const signature = yield* captured.ledgerSigner.signDevice(
+        LAB_POSSESSION_DOMAIN,
         yield* Effect.fromResult(labPossessionMessage(account, captured.publicKey, challenge.nonce))
       );
       const bound = binding === 'workspace' ? genesisHex : null;
@@ -162,7 +159,7 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
               account,
               deviceHex,
               nonce: challenge.nonce,
-              signature: hex(signature.toBytes()),
+              signature: hex(signature),
               genesisHex: bound,
             })
           ),
@@ -198,17 +195,11 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
             fail('invalid-response')
           )
         );
-        const request = yield* Effect.fromResult(parseLabJoin(wire));
-        yield* Effect.fromResult(
-          verifySignature(
-            request.signingPublicKey.toBytes(),
-            yield* Effect.fromResult(joinRequestSigningBytes(genesis, request)),
-            request.signature.toBytes()
-          )
-        );
-        return Object.freeze(request);
+        const join = yield* Effect.fromResult(parseLabJoin(wire));
+        yield* Effect.fromResult(verifyMemberEvidence(join.evidence, { genesis, ...join.request }));
+        return Object.freeze(join);
       });
-      const submitJoin = Effect.fnUntraced(function* (request: JoinRequest) {
+      const submitJoin = Effect.fnUntraced(function* (request: LabJoin) {
         if (owner.signal.aborted) return yield* fail('closed');
         const owned = yield* validateJoin(
           yield* Effect.try({
@@ -216,7 +207,11 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
             catch: () => fail('invalid-response'),
           })
         );
-        if (!owned.signingPublicKey.equals(captured.publicKey))
+        if (
+          !Buffer.from(owned.request.keyBundle.transportPublicKey).equals(
+            Buffer.from(captured.publicKey.toBytes())
+          )
+        )
           return yield* fail('invalid-response');
         yield* Effect.fromResult(
           Result.mapError(
@@ -228,7 +223,7 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify(labJoinWire(owned)),
                   }),
-                16 * 1024
+                64 * 1024
               )
             ),
             () => fail('invalid-response')
@@ -245,14 +240,14 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
             Schema.decodeUnknownResult(JoinList)(
               yield* readJson(
                 () => authenticatedFetch(`${origin}/v1/spaces/${genesisHex}/joins`),
-                256 * 1024
+                4 * 1024 * 1024
               )
             ),
             () => fail('invalid-response')
           )
         );
         const ids = new Set<string>(),
-          requests: JoinRequest[] = [];
+          requests: LabJoin[] = [];
         for (const value of reply.requests) {
           if (ids.has(value.requestId)) return yield* fail('invalid-response');
           ids.add(value.requestId);
@@ -260,48 +255,6 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
         }
         // A signed candidate is not current eligibility or admission authority.
         return Object.freeze(requests);
-      });
-      const invitationMailbox = Object.freeze({
-        put: Effect.fnUntraced(function* (
-          requestId: Bytes.RequestId,
-          receipt: WorkspaceInvitationSnapshot
-        ) {
-          const original = invitationSnapshotWire(receipt);
-          yield* Effect.fromResult(
-            Schema.decodeUnknownResult(JoinReceipt)(
-              yield* readJson(
-                () =>
-                  authenticatedFetch(
-                    `${origin}/v1/spaces/${genesisHex}/joins/${hex(requestId.toBytes())}/snapshot`,
-                    {
-                      method: 'PUT',
-                      headers: { 'content-type': 'application/json' },
-                      body: JSON.stringify(original),
-                    }
-                  ),
-                16 * 1024
-              )
-            )
-          );
-        }),
-        read: Effect.fnUntraced(function* (requestId: Bytes.RequestId) {
-          const reply = yield* Effect.fromResult(
-            Schema.decodeUnknownResult(
-              Schema.Struct({ snapshot: Schema.NullOr(InvitationSnapshotWire) })
-            )(
-              yield* readJson(
-                () =>
-                  authenticatedFetch(
-                    `${origin}/v1/spaces/${genesisHex}/joins/${hex(requestId.toBytes())}/snapshot`
-                  ),
-                4 * 1024 * 1024 + 4096
-              )
-            )
-          );
-          return reply.snapshot
-            ? yield* Effect.fromResult(parseInvitationSnapshot(reply.snapshot))
-            : null;
-        }),
       });
       const discoverGenesis = Effect.fnUntraced(function* () {
         if (owner.signal.aborted) return yield* fail('closed');
@@ -344,7 +297,9 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
         if (
           original.byteLength > 8192 ||
           decoded.body.type !== 'genesis' ||
-          !decoded.body.signer.equals(captured.publicKey) ||
+          !Buffer.from(decoded.body.keyBundle.transportPublicKey).equals(
+            Buffer.from(captured.publicKey.toBytes())
+          ) ||
           !Buffer.from(head.toBytes()).equals(Buffer.from(genesis.toBytes()))
         )
           return yield* fail('invalid-response');
@@ -386,7 +341,6 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
         discoverGenesis,
         submitJoin,
         listJoins,
-        invitationMailbox,
         createWorkspace,
       });
     }),

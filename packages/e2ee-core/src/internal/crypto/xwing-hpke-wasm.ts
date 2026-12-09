@@ -1,4 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
+import { pqSignatureWasmActive } from './pq-signature-wasm';
 import { XWING_HPKE_WASM_BASE64 } from './xwing-hpke-wasm.generated';
 
 /**
@@ -9,7 +10,7 @@ import { XWING_HPKE_WASM_BASE64 } from './xwing-hpke-wasm.generated';
  * Not injectable: loaded from the embedded bytes or provided at bundle time by
  * `./cloudflare` (where runtime compilation is forbidden). Used only after it
  * passes known-answer checks; otherwise calls return `undefined` and callers
- * use the identical pure-JS `@noble/post-quantum` fallback.
+ * fail closed (there is no pure-JS fallback for private-key operations).
  */
 type Exports = {
   readonly memory: WebAssembly.Memory;
@@ -23,6 +24,7 @@ type Exports = {
 };
 
 let loaded: Exports | null | undefined;
+let compiledModule: WebAssembly.Module | undefined;
 let provided: WebAssembly.Module | undefined;
 let enabled = true;
 
@@ -101,6 +103,13 @@ function hpkeExports(value: WebAssembly.Exports): Exports | null {
     : null;
 }
 
+function discardTrapped(exports: Exports): void {
+  new Uint8Array(exports.memory.buffer).fill(0);
+  if (loaded === exports) {
+    loaded = undefined;
+  }
+}
+
 function runWithOutput(
   exports: Exports,
   parts: readonly Uint8Array[],
@@ -108,6 +117,7 @@ function runWithOutput(
   run: () => number
 ): Uint8Array<ArrayBuffer> | null {
   const total = parts.reduce((sum, part) => sum + part.length, 0);
+  let trapped = false;
   try {
     const ptr = exports.xwing_input(total);
     const dst = new Uint8Array(exports.memory.buffer, ptr, total);
@@ -122,13 +132,29 @@ function runWithOutput(
     const out = new Uint8Array(outLen);
     out.set(new Uint8Array(exports.memory.buffer, outPtr, outLen));
     return out;
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      trapped = true;
+      discardTrapped(exports);
+    }
+    throw error;
   } finally {
-    exports.xwing_wipe();
+    if (!trapped) {
+      try {
+        exports.xwing_wipe();
+      } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) {
+          discardTrapped(exports);
+        }
+        throw error;
+      }
+    }
   }
 }
 
 function runBool(exports: Exports, parts: readonly Uint8Array[], run: () => number): boolean {
   const total = parts.reduce((sum, part) => sum + part.length, 0);
+  let trapped = false;
   try {
     const ptr = exports.xwing_input(total);
     const dst = new Uint8Array(exports.memory.buffer, ptr, total);
@@ -138,8 +164,23 @@ function runBool(exports: Exports, parts: readonly Uint8Array[], run: () => numb
       offset += part.length;
     }
     return run() === 1;
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      trapped = true;
+      discardTrapped(exports);
+    }
+    throw error;
   } finally {
-    exports.xwing_wipe();
+    if (!trapped) {
+      try {
+        exports.xwing_wipe();
+      } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) {
+          discardTrapped(exports);
+        }
+        throw error;
+      }
+    }
   }
 }
 
@@ -209,7 +250,9 @@ function instance(): Exports | null {
   if (loaded === undefined) {
     loaded = null;
     try {
-      const module = provided ?? new WebAssembly.Module(decodeBase64(XWING_HPKE_WASM_BASE64));
+      const module =
+        provided ??
+        (compiledModule ??= new WebAssembly.Module(decodeBase64(XWING_HPKE_WASM_BASE64)));
       const exports = hpkeExports(new WebAssembly.Instance(module).exports);
       loaded = exports && passesKnownAnswers(exports) ? exports : null;
     } catch {
@@ -229,9 +272,21 @@ export function provideXWingHpkeWasmModule(module: WebAssembly.Module): void {
   loaded = undefined;
 }
 
-/** Whether fixed X-Wing HPKE runs in WebAssembly here (false: pure-JS fallback). */
+/** Whether fixed X-Wing HPKE runs in WebAssembly here (false: unavailable, callers fail closed). */
 export function xwingHpkeWasmActive(): boolean {
   return instance() !== null;
+}
+
+/**
+ * Capability check for whether WebAssembly private-key cryptography (X-Wing HPKE
+ * and PQ signature) is available in this runtime. Returns `false` when WebAssembly
+ * is absent or disallowed (for example iOS Lockdown Mode or a CSP without WASM
+ * execution) and no precompiled module was provided via `@lody/e2ee-core/cloudflare`.
+ * Encrypted workspaces fail closed when false; callers with a versioned v1
+ * transition (such as `rpc-secret` in ordinary workspaces) use this to negotiate.
+ */
+export function isWebAssemblyCryptoAvailable(): boolean {
+  return xwingHpkeWasmActive() && pqSignatureWasmActive();
 }
 
 /** Derive a 1216-byte X-Wing public key from a 32-byte seed, or undefined without WASM. */
@@ -292,7 +347,7 @@ export function wasmXWingOpen(
   );
 }
 
-/** Tests and benchmarks only: compare against the pure-JS fallback. Not exported by any public entry. */
+/** Tests only: disable WebAssembly X-Wing HPKE to exercise fail-closed handling. Not exported by any public entry. */
 export function setXWingHpkeWasmEnabled(value: boolean): void {
   enabled = value;
 }
@@ -300,5 +355,29 @@ export function setXWingHpkeWasmEnabled(value: boolean): void {
 /** Tests only: forget the loaded module so the next call loads again. */
 export function resetXWingHpkeWasmForTests(): void {
   loaded = undefined;
+  compiledModule = undefined;
   provided = undefined;
+}
+
+/**
+ * Tests only: inspect the active WASM instance's memory and optionally inject a trap
+ * into its next `xwing_open` call (after executing the real op, before wipe). Not exported
+ * by any public entry.
+ */
+export function inspectXWingHpkeWasmForTests(): {
+  readonly memory: WebAssembly.Memory;
+  readonly trapNextOpen: (trap: () => never) => void;
+} | null {
+  const exports = instance();
+  if (!exports) return null;
+  return {
+    memory: exports.memory,
+    trapNextOpen: (trap) => {
+      const original = exports.xwing_open;
+      exports.xwing_open = (infoLen, aadLen) => {
+        original(infoLen, aadLen);
+        return trap();
+      };
+    },
+  };
 }

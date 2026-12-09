@@ -14,7 +14,7 @@ Agent 对话可能因确认收到或重复回传结果而反复唤醒彼此。�
 
 ## 决策与证据
 
-本决策取代[此前链深度决策](2026-09-08-raise-async-chain-depth.zh.md)中的数值上限。
+本决策取代此前链深度决策中的数值上限。
 [会话编排 Spec](../../../../specs/session-orchestration.zh.md)仍为草稿。
 MCP 接受检查与可执行 Operation 模型使用同一个共享常量；创建、发送、批量派发、
 恢复与完成回传继续传播已有因果深度。深度达到或超过 16 后，新命令在接受前被拒绝，
@@ -43,6 +43,23 @@ MCP 接受检查与可执行 Operation 模型使用同一个共享常量；创�
 - 未采用的方案：只改错误文案，被拦结果仍然不可见；续跑深度只按成员计算，与 Spec
   的当前/成员规则矛盾；新增提示类型，旧客户端无法解析。复用带 `source` 的
   `agent_warning` 可在所有客户端渲染。
+
+## 回执投递不再消耗跳数（2026-12-05）
+
+此前自动 Inbox 续跑会在 `batchDepth` 上额外加一，导致普通的双 Agent 往返协作
+（`A -> B`，Lody 投递回执唤醒 `A`，`A` 继续发给 `B`）持续累积跳数直至撞上限。
+
+- `apps/cli/src/orchestration/inbox/model.ts` 中的 `batchDepth` 对 `automatic`
+  续跑改为保留 `Math.max(input.config.chainDepth ?? 0, sessionChainDepth, ...depths)`，
+  不再加一；`describeLodyChainBudget` 文案也同步不再把回执算作一跳。`inbox_sessions.last_chain_depth`
+  防止会话空闲时收到更早的 0 跳回执而把深度倒退到低于中间已执行的深层 Agent Turn；
+  新的人类输入会将其重置为 0。
+- 链路式调用（`A -> B -> C -> ...` 或 `A -> B -> C -> A`）仍按每次 `create`/`chat`
+  （以及自动化续跑）加一计数，达到 `LODY_MAX_CHAIN_DEPTH` 的 Turn 仍被禁止继续委派。
+- 通过 TLA+/TLC 模型检验还发现并修复了三个 `depth_limited` 状态机缺陷：
+  `depthLimitedIntents` 补齐 `user_id` 过滤防止跨用户计数串扰；新输入接受与 0 条待处理结果
+  不再写出 “0 delegated results” 假提示；intent 标记 `depth_limited` 后通过 `onDepthLimited`
+  主动唤醒协调器上报。
 
 ## 验证与限制
 

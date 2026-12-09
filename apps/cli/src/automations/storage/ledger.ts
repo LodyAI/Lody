@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   automationResultSchema,
+  automationFailureResultSchema,
   automationRegistrationSchema,
   automationRunSchema,
   type AutomationRegistration,
@@ -111,7 +112,7 @@ export class AutomationLedger {
       for (const prior of this.connection.raw
         .prepare(
           `SELECT payload FROM waits WHERE session_id=? AND owner_user_id=? AND slot_key=?
-          AND state IN ('waiting','checking','matched')`
+          AND state IN ('waiting','checking','matched','failed')`
         )
         .all(sessionId, userId, registration.key ?? '') as JsonRow[]) {
         const old = JSON.parse(prior.payload) as AutomationWait;
@@ -124,10 +125,10 @@ export class AutomationLedger {
   }
   /** Unmatched waits stop being checked; a live continuation receipt is durably fenced. */
   private supersedeWaitLocked(wait: AutomationWait, now: number): boolean {
-    if (!['waiting', 'checking', 'matched'].includes(wait.state)) return false;
+    if (!['waiting', 'checking', 'matched', 'failed'].includes(wait.state)) return false;
     const receipt = wait.invocationId && this.receipt(wait.invocationId);
     const receiptLive = receipt && !terminal.has(receipt.state);
-    if (wait.state === 'matched' && !receiptLive) return false;
+    if (['matched', 'failed'].includes(wait.state) && !receiptLive) return false;
     if (receipt && receiptLive) {
       if (['submitting', 'queued', 'running', 'unknown'].includes(receipt.state)) {
         this.update(
@@ -397,6 +398,88 @@ export class AutomationLedger {
         .all(sessionId, since, limit) as JsonRow[]
     ).map((row) => JSON.parse(row.payload) as AutomationEvent);
   }
+  /**
+   * The one-shot outcome pipeline shared by completion and terminal failure: freeze the
+   * invocation identity, publish exactly one outcome event through the wait's internal
+   * rule, and accept its single continuation. Both terminals commit with the wait state.
+   */
+  private commitOutcome(
+    wait: AutomationWait,
+    current: AutomationWait,
+    terminal: {
+      type: 'automation.condition.completed' | 'automation.condition.failed';
+      data: AutomationEvent['data'];
+    },
+    now: number
+  ): AutomationReceipt {
+    const invocation = {
+      target: {
+        kind: 'existing' as const,
+        sessionId: wait.sessionId,
+        onUnavailable: 'blocked' as const,
+      },
+      input: { kind: 'external_event' as const, ref: wait.id },
+      ifBusy: 'enqueue' as const,
+    };
+    const rule = this.upsert(
+      {
+        id: wait.id,
+        name: wait.reason?.slice(0, 200) || 'Session condition',
+        scope: { workspaceId: this.workspaceId, sessionId: wait.sessionId },
+        selector: {
+          types: ['automation.condition.completed', 'automation.condition.failed'],
+          sources: [`automation/${wait.id}`],
+        },
+        enabled: true,
+        handler: { kind: 'agent', invocation },
+        grants: {
+          actions: ['agent.invoke'],
+          sessionIds: [wait.sessionId],
+          agentRoleIds: [],
+          bindingIds: [],
+          allowLinkedSession: false,
+          allowCapacityAttempt: false,
+        },
+        budget: {
+          maxActionsPerEvent: 1,
+          maxInvocationsPerCorrelation: 1,
+          maxPendingActions: 1,
+          maxDepth: 1,
+        },
+      },
+      wait.ownerUserId,
+      now
+    );
+    const event: AutomationEvent = {
+      id: wait.id,
+      source: `automation/${wait.id}`,
+      type: terminal.type,
+      version: 1,
+      subject: wait.id,
+      observedAt: now,
+      scope: rule.scope,
+      data: terminal.data,
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    };
+    const eventKey = this.publish(event);
+    const delivery = this.delivery(automationIdentity(eventKey, rule.id, rule.revision));
+    if (!delivery) throw new Error('AUTOMATION_COMPLETION_DELIVERY_MISSING');
+    const receipt = this.accept(
+      delivery,
+      {
+        key: 'resume',
+        condition: { kind: 'automation.wait.ready', parameters: { waitId: wait.id } },
+        action: { kind: 'agent.invoke', parameters: invocation },
+      },
+      now,
+      current.evidence,
+      current.causal
+    );
+    this.finishDelivery(delivery, undefined, now);
+    return receipt;
+  }
   finishWait(
     wait: AutomationWait,
     result: AutomationResult,
@@ -420,72 +503,12 @@ export class AutomationLedger {
           },
           now
         );
-      const invocation = {
-        target: {
-          kind: 'existing' as const,
-          sessionId: wait.sessionId,
-          onUnavailable: 'blocked' as const,
-        },
-        input: { kind: 'external_event' as const, ref: wait.id },
-        ifBusy: 'enqueue' as const,
-      };
-      const rule = this.upsert(
-        {
-          id: wait.id,
-          name: wait.reason?.slice(0, 200) || 'Session condition',
-          scope: { workspaceId: this.workspaceId, sessionId: wait.sessionId },
-          selector: {
-            types: ['automation.condition.completed'],
-            sources: [`automation/${wait.id}`],
-          },
-          enabled: true,
-          handler: { kind: 'agent', invocation },
-          grants: {
-            actions: ['agent.invoke'],
-            sessionIds: [wait.sessionId],
-            agentRoleIds: [],
-            bindingIds: [],
-            allowLinkedSession: false,
-            allowCapacityAttempt: false,
-          },
-          budget: {
-            maxActionsPerEvent: 1,
-            maxInvocationsPerCorrelation: 1,
-            maxPendingActions: 1,
-            maxDepth: 1,
-          },
-        },
-        wait.ownerUserId,
+      const receipt = this.commitOutcome(
+        wait,
+        current,
+        { type: 'automation.condition.completed', data: result },
         now
       );
-      const event: AutomationEvent = {
-        id: wait.id,
-        source: `automation/${wait.id}`,
-        type: 'automation.condition.completed',
-        version: 1,
-        subject: wait.id,
-        observedAt: now,
-        scope: rule.scope,
-        data: result,
-        provenance: 'callback',
-        completeness: 'observed',
-        depth: 0,
-      };
-      const eventKey = this.publish(event);
-      const delivery = this.delivery(automationIdentity(eventKey, rule.id, rule.revision));
-      if (!delivery) throw new Error('AUTOMATION_COMPLETION_DELIVERY_MISSING');
-      const receipt = this.accept(
-        delivery,
-        {
-          key: 'resume',
-          condition: { kind: 'automation.wait.ready', parameters: { waitId: wait.id } },
-          action: { kind: 'agent.invoke', parameters: invocation },
-        },
-        now,
-        current.evidence,
-        current.causal
-      );
-      this.finishDelivery(delivery, undefined, now);
       return this.updateWait(
         wait.id,
         'checking',
@@ -495,6 +518,44 @@ export class AutomationLedger {
           invocationId: receipt.id,
           consecutiveErrors: 0,
           lastError: undefined,
+        },
+        now
+      );
+    });
+  }
+  /**
+   * A terminal check failure is an outcome too: the registering Session needs the error
+   * to repair or drop the wait, so failure queues one continuation with the frozen facts,
+   * on the same continuation pipeline and causal budget as a match.
+   */
+  failWait(
+    wait: AutomationWait,
+    error: string,
+    attempts: number,
+    now: number
+  ): AutomationWait | undefined {
+    return this.connection.withImmediate(() => {
+      const current = this.wait(wait.id);
+      if (!current || current.state !== 'checking') return undefined;
+      const bounded = error.slice(0, 2000);
+      const result = automationFailureResultSchema.parse({
+        resumeText: `This automation wait failed and will not run again. ${wait.run ? `Command: ${[wait.run.command, ...wait.run.args].join(' ')}. ` : ''}${attempts > 1 ? `The check failed ${attempts} times in a row; the last error is frozen below.` : 'The check error is frozen below.'}`,
+        failure: { error: bounded, attempts },
+      });
+      const receipt = this.commitOutcome(
+        wait,
+        current,
+        { type: 'automation.condition.failed', data: result },
+        now
+      );
+      return this.updateWait(
+        wait.id,
+        'checking',
+        {
+          state: 'failed',
+          invocationId: receipt.id,
+          consecutiveErrors: attempts,
+          lastError: bounded,
         },
         now
       );

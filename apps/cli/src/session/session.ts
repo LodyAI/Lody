@@ -8,7 +8,15 @@ import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
 import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
-import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
+import {
+  ACPSessionId,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type AgentType,
+  getServerNow,
+  MachineId,
+  SessionId,
+} from '@lody/shared';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -22,6 +30,11 @@ import path from 'path';
 import { Logger } from '@/utils/logger';
 import { ndJsonStream } from '@/agent/drivers/protocol-driver';
 import * as fs from 'fs';
+import {
+  prepareProfileSpawn,
+  toProfileExecution,
+  type PreparedProfileLaunch,
+} from '@/agent/managed-profile';
 import type { AcpStartupTimeoutOptions, AgentClient } from '@/agent/agent-client';
 import type { SessionMcpMount } from '@/agent/session-mcp-resolver';
 import { createAcpClient, prepareAcpProcessEnvironmentLegacy } from '@/agent/acp-runner';
@@ -347,16 +360,19 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     await this.sandbox.applyLimits(limits);
   }
 
-  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
-    let accounting: SessionMonitorRuntimeInfo['accounting'];
+  async readResourceAccounting(): Promise<SessionMonitorRuntimeInfo['accounting']> {
     try {
-      accounting = await this.sandbox.readResourceAccounting();
+      return await this.sandbox.readResourceAccounting();
     } catch (error) {
-      accounting = {
+      return {
         kind: 'unavailable',
         reason: formatErrorMessage(error),
       };
     }
+  }
+
+  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
+    const accounting = await this.readResourceAccounting();
     return {
       sessionId: this.sessionId,
       parentSessionId: this.config.parentSessionId ?? null,
@@ -465,8 +481,22 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         customAcp: config.customAcp,
         runtimeOverrides: config.runtimeOverrides,
         codexAuth: config.codexAuth,
+        accountProfile: config.accountProfile,
+        profileSharedAssets: config.profileSharedAssets === true ? true : undefined,
         magpieGatewayUrl: config.magpieGatewayUrl,
       }),
+    };
+  }
+
+  getAgentIdentity(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  } {
+    return {
+      ...(this.config.agentConfigId ? { agentConfigId: this.config.agentConfigId } : {}),
+      cliType: this.config.agentCliType,
+      agentType: this.config.agentType,
     };
   }
 
@@ -659,51 +689,63 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       );
       captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
-      let releaseProfile:
-        | import('../agent/codex-profile-process-usage').CodexProfileProcessUsage
-        | undefined;
-      let closeBroker: (() => Promise<void>) | undefined;
-      const releaseResources = async () => {
-        await closeBroker?.();
-        await releaseProfile?.();
-      };
+      let preparedLaunch: PreparedProfileLaunch | undefined;
       try {
         callbacks.abortSignal?.throwIfAborted();
-        const profile = this.config.codexProfile;
-        if (profile?.profile.mode === 'chatgpt')
-          releaseProfile = await registerCodexProfileProcess(profile);
-        const prepared = profile
-          ? await codexProfileSpawnEnvironment({ profile }, env)
-          : { env, close: undefined };
-        closeBroker = prepared.close;
-        Object.assign(prepared.env, memoryEnvironment(this.config.memory));
-        if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+        const managedProfile = this.config.managedProfile;
+        let spawnEnv = env;
+        let spawnArgs = callbacks.args ?? [];
+        if (managedProfile) {
+          preparedLaunch = await prepareProfileSpawn(toProfileExecution(managedProfile), env, {
+            mode: 'acp',
+            logger: this.logger,
+          });
+          spawnEnv = preparedLaunch.env;
+          spawnArgs = [...preparedLaunch.prependArgs, ...spawnArgs];
+        }
+        Object.assign(spawnEnv, memoryEnvironment(this.config.memory));
         const startupEnv = await prepareAcpProcessEnvironmentLegacy(
-          { command: callbacks.command, args: callbacks.args ?? [], env: callbacks.env },
-          prepared.env,
+          { command: callbacks.command, args: spawnArgs, env: callbacks.env },
+          spawnEnv,
           { logger: this.logger, signal: callbacks.abortSignal, cwd: this.getWorkdir() }
         );
         callbacks.abortSignal?.throwIfAborted();
         const executable = resolveDeepSeekHarnessSpawn({
           command: callbacks.command,
-          args: callbacks.args ?? [],
+          args: spawnArgs,
           env: startupEnv,
           workdir: this.getWorkdir(),
         });
-        agentProcessHandle = await this.sandbox.spawn(executable.command, executable.args, {
-          cwd: this.getWorkdir(),
-          env: resolveElectronRunAsNodeEnv(executable.command, startupEnv),
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const spawn = () =>
+          this.sandbox.spawn(executable.command, executable.args, {
+            cwd: this.getWorkdir(),
+            env: resolveElectronRunAsNodeEnv(
+              executable.command,
+              callbacks.withManagedProvider
+                ? {
+                    ...callbacks.env,
+                    ...Object.fromEntries(
+                      Object.entries(startupEnv).filter(([key]) =>
+                        ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].includes(key)
+                      )
+                    ),
+                  }
+                : startupEnv
+            ),
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        agentProcessHandle = await (callbacks.withManagedProvider
+          ? callbacks.withManagedProvider(spawn)
+          : spawn());
+        preparedLaunch?.recordSpawnedPid(agentProcessHandle.child.pid);
         agentProcessHandle.onExit(() => {
-          void releaseResources().catch(() => {});
+          void preparedLaunch?.release();
         });
         agentProcessHandle.onError(() => {
-          void releaseResources().catch(() => {});
+          void preparedLaunch?.release();
         });
       } catch (error) {
-        await releaseProfile?.abandonBeforeSpawn();
-        await releaseResources();
+        await preparedLaunch?.release();
         captureAcpSpawnFailed({ ...spawnAnalyticsProps, reason: classifyCliSpawnReason(error) });
         throw error;
       }
@@ -732,7 +774,29 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             this.status !== 'terminated' &&
             this.agentClient?.handleUnexpectedProcessExit
           ) {
-            this.agentClient.handleUnexpectedProcessExit(code, signal);
+            const client = this.agentClient;
+            const notifyExit = () => {
+              if (this.status === 'stopping' || this.status === 'terminated') return;
+              client.handleUnexpectedProcessExit(code, signal);
+            };
+            const stdout = agentProcess.stdout;
+            if (stdout && !stdout.readableEnded && !stdout.destroyed) {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallbackTimer);
+                stdout.off('end', finish);
+                stdout.off('close', finish);
+                setImmediate(notifyExit);
+              };
+              const fallbackTimer = setTimeout(finish, 100);
+              fallbackTimer.unref?.();
+              stdout.once('end', finish);
+              stdout.once('close', finish);
+            } else {
+              setImmediate(notifyExit);
+            }
           }
           void this.cleanupExternalMcpServers(releaseMcp).catch(() => {
             this.logger.error(`[${this.sessionId}] MCP connection cleanup failed.`);
@@ -762,7 +826,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       let stderrTail = '';
       agentProcess.stderr?.setEncoding('utf8');
       agentProcess.stderr?.on('data', (chunk: string) => {
-        if (chunk) {
+        if (chunk && !callbacks.withManagedProvider) {
           stderrTail = appendStderrTail(stderrTail, chunk);
           lastStderrTail = stderrTail;
           const preview = truncateLogText(chunk, {
@@ -1182,7 +1246,3 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     this.emit('output', output);
   }
 }
-import {
-  registerCodexProfileProcess,
-  codexProfileSpawnEnvironment,
-} from '../agent/codex-profile-runtime';

@@ -117,8 +117,10 @@ installed source that publishes that fact.
 Each check has a 30-second deadline, at most 32 read, fetch or exec calls, four concurrent calls
 and a 128-KiB bound per operation. Cancellation interrupts the interpreter and
 joins in-flight operations. Five consecutive check errors
-end the wait as `failed`; successful checks reset the error count. `show` retains
-the error, check count, next check time and continuation state.
+end the wait as `failed`; successful checks reset the error count. An input that violates the
+frozen `ctx` shapes — an unknown read resource or parameters, a positional or shell-string
+`ctx.exec` input instead of the options object — cannot be repaired by retrying and fails the
+wait at the first check. `show` retains the error, check count, next check time and continuation state.
 
 A wake is never produced without observation: a check returning a result without
 any `read`, `fetch` or `exec` call fails the wait immediately, because it can only
@@ -161,6 +163,15 @@ limits `run` to work that must continue beyond the current turn and resume the
 Session on exit; ordinary commands stay in the current turn.
 
 ## Completion and cancellation
+
+A terminal failure is an outcome too. When a wait ends as `failed`, the Host commits one
+failure event through the same atomic pipeline as a match and queues one continuation in the
+registering Session: provenance facts, the wait's failure summary and the frozen last error,
+so the owning agent can correct its program or drop the wait. Slot supersession treats that
+failure lineage like a match: a corrected registration into the same slot withdraws the
+not-yet-started failure wake, because the new wait's own outcome replaces it. Failure
+continuations cost the same single causal hop as any continuation, so a repair loop that
+keeps failing terminates at the shared depth cap.
 
 The Host commits the matched result, captured evidence and stable continuation identity atomically.
 The matched result is final: its JS program does not run again. The original result
@@ -246,7 +257,7 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   and 20 seconds; the Host persists the work and applies the same admission checks.
   New Claude scheduled continuations identify the failed Turn and share Session
   admission with this policy. Unassociated unprepared old shortcuts are skipped;
-  prepared or dispatched legacy work retains its Schedule owner. The [overload design](../../../../.agents/notes/proposed/feature/2026-10-27-codex-overload-automation.md) and [legacy overlap analysis](../../../../.agents/notes/proposed/bug-fix/2026-10-27-quota-recovery-legacy-schedule-overlap.md) record recovery trade-offs. The Claude failure banner enables this Session policy rather than creating a Schedule; the [shortcut history](../../../../.agents/notes/implemented/feature/2026-10-30-restore-quota-continue-shortcut.md) records the earlier decision.
+  prepared or dispatched legacy work retains its Schedule owner. The [overload design](../../../../.agents/notes/proposed/feature/2026-10-27-codex-overload-automation.md) and [unassociated reservation cleanup](../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md) record recovery trade-offs. The Claude failure banner enables this Session policy rather than creating a Schedule; the [shortcut history](../../../../.agents/notes/implemented/feature/2026-10-30-restore-quota-continue-shortcut.md) records the earlier decision.
 - **Merge archive:** enabling the policy checks whether the currently linked PR has
   already merged, using the stored provider observation rather than replaying past merge events. Whether the merge is found
   at enablement or observed later, archive waits for the entire Session group,
@@ -261,6 +272,8 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   so a crash repeats nothing. The policy turns the event into the existing Create PR,
   Fix CI, Resolve Conflicts or a merge request. Admission checks that the target
   Session and its contained Tabs are idle and that the PR head still matches.
+  A GitHub merge queue entry keeps delivery waiting without requesting another
+  merge. Only a provider-reported merge completes delivery.
   Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or

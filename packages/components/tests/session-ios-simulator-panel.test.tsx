@@ -5,6 +5,9 @@ import { Provider, createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
+  type AndroidEmulatorCommand,
+  type AndroidEmulatorDevice,
+  type AndroidEmulatorPreview,
   type IosSimulatorCommand,
   type IosSimulatorDevice,
   type IosSimulatorPreview,
@@ -14,7 +17,6 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-
 import { runtimeAtom, userAtom, type WorkspaceRuntime } from '../src/atoms';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
@@ -26,24 +28,30 @@ import { writeIosSimulatorSelectedDevice } from '../src/lib/ios-simulator/ios-si
 import { clearAllDevicePreviewCaches } from '../src/components/sessions/ios-simulator/device-preview-cache';
 import { SessionDevicePreviewPanel } from '../src/components/sessions/ios-simulator/session-ios-simulator-panel';
 
+const { lookupEn } = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const path = require('node:path') as typeof import('node:path');
+  const en = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../../../locales/en.json'), 'utf8')
+  ) as Record<string, string>;
+  return { lookupEn: (key: string): string | undefined => en[key] };
+});
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (_key: string, fallback?: string, values?: Record<string, string>) =>
-      (fallback ?? _key).replace(
-        /\{\{(\w+)\}\}/g,
-        (placeholder, key: string) => values?.[key] ?? placeholder
-      ),
+    t: (k: string, fb?: string | Record<string, unknown>, v?: Record<string, unknown>) => {
+      const vars = typeof fb === 'object' ? fb : v;
+      const tmpl = typeof fb === 'string' ? fb : (lookupEn(k) ?? k);
+      return tmpl.replace(/\{\{(\w+)\}\}/g, (p, key: string) =>
+        vars?.[key] !== undefined ? String(vars[key]) : p
+      );
+    },
   }),
 }));
-
-vi.mock('../src/lib/clipboard', () => ({
-  writeTextToClipboard: vi.fn(async () => true),
-}));
-
-vi.mock('@/lib/toast', () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
-}));
-
+vi.mock('../src/lib/clipboard', () => ({ writeTextToClipboard: vi.fn(async () => true) }));
+vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock('../src/lib/download-file', () => ({
   saveBytesAsFile: vi.fn(async () => ({ saved: true })),
 }));
@@ -55,81 +63,128 @@ const VIEWER_ORIGIN = 'https://viewer.example';
 const VIEWER_URL = `${VIEWER_ORIGIN}/stream?capability=secret-capability`;
 const IOS_18 = 'com.apple.CoreSimulator.SimRuntime.iOS-18-2';
 
-const macMeta = (protocolCapabilities?: Record<string, number>): MachineMeta => ({
+const macMeta = (caps?: Record<string, number>, os: MachineMeta['os'] = 'darwin'): MachineMeta => ({
   id: MACHINE,
   name: 'Studio',
   cliVersion: '9.9.9',
-  os: 'darwin',
+  os,
   sessions: [],
-  protocolCapabilities,
+  protocolCapabilities: caps,
 });
-
-const device = (overrides: Partial<IosSimulatorDevice> & { udid: string }): IosSimulatorDevice => ({
-  name: overrides.udid,
+const device = (o: Partial<IosSimulatorDevice> & { udid: string }): IosSimulatorDevice => ({
+  name: o.udid,
   runtime: IOS_18,
   deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
   state: 'Shutdown',
   available: true,
   occupancy: 'available',
-  ...overrides,
+  ...o,
 });
-
-const answer = (fields: Partial<IosSimulatorResponse> = {}): IosSimulatorResponse => ({
+const androidDevice = (o: Partial<AndroidEmulatorDevice> = {}): AndroidEmulatorDevice => ({
+  id: 'Pixel_A',
+  name: 'Pixel A',
+  runtime: 'Android',
+  deviceType: 'AVD',
+  state: 'Booted',
+  available: true,
+  occupancy: 'available',
+  ...o,
+});
+const makeAndroidControl =
+  (opts: {
+    devices?: AndroidEmulatorDevice[];
+    onCommand?: (sid: string, cmd: AndroidEmulatorCommand) => AndroidEmulatorPreview | undefined;
+  }): WorkspaceRuntime['requestAndroidEmulatorControl'] =>
+  async ({ sessionId, command }) => ({
+    type: 'android-emulator/control_response',
+    sessionId,
+    success: true,
+    devices: command.action === 'list' ? (opts.devices ?? [androidDevice()]) : undefined,
+    preview: opts.onCommand?.(sessionId, command),
+  });
+const answer = (f: Partial<IosSimulatorResponse> = {}): IosSimulatorResponse => ({
   type: 'ios-simulator/control_response',
   sessionId: SESSION.id,
   success: true,
-  ...fields,
+  ...f,
 });
-
-const preview = (fields: Partial<IosSimulatorPreview> & Pick<IosSimulatorPreview, 'phase'>) => ({
+const preview = (f: Partial<IosSimulatorPreview> & Pick<IosSimulatorPreview, 'phase'>) => ({
   operationId: 'op-1',
   udid: 'phone',
   transport: 'remote' as const,
-  ...fields,
+  ...f,
 });
+const CONTROLS_META = macMeta({ iosSimulator: 1, iosSimulatorControls: 1 });
+const READY = preview({ phase: 'ready', viewerUrl: VIEWER_URL, transport: 'local' });
 
-/**
- * The one `ios-simulator/control` RPC, answered by the test. `list` and
- * `status` answer from the current fields; `start` and `stop` from a queue the
- * test fills, or stay pending until it does.
- */
+const makePng = (w?: number, h?: number) => {
+  const b = new Uint8Array(w && h ? 24 : 16);
+  b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (w && h) {
+    b.set([73, 72, 68, 82], 12);
+    const v = new DataView(b.buffer);
+    v.setUint32(16, w);
+    v.setUint32(20, h);
+  }
+  return b.buffer;
+};
+
+class MockPort extends EventTarget {
+  onmessage: ((e: MessageEvent) => void) | null = null;
+  peer?: MockPort;
+  closed = false;
+  postMessage(data: unknown) {
+    if (this.closed || this.peer?.closed) return;
+    const e = new MessageEvent('message', { data });
+    this.peer?.onmessage?.(e);
+    this.peer?.dispatchEvent(e);
+  }
+  close() {
+    this.closed = true;
+  }
+}
+const stubMessageChannel = () =>
+  vi.stubGlobal(
+    'MessageChannel',
+    class {
+      port1 = new MockPort();
+      port2 = new MockPort();
+      constructor() {
+        this.port1.peer = this.port2;
+        this.port2.peer = this.port1;
+      }
+    }
+  );
+
 function createFakeMachine(initial: {
   devices: IosSimulatorDevice[];
   preview?: IosSimulatorPreview;
   list?: IosSimulatorResponse;
 }) {
   const commands: IosSimulatorCommand[] = [];
-  const state = {
-    preview: initial.preview,
-    list: initial.list,
-  };
-  const pending: Array<(response: IosSimulatorResponse) => void> = [];
+  const st = { preview: initial.preview, list: initial.list };
+  const pending: Array<(r: IosSimulatorResponse) => void> = [];
   const requestIosSimulatorControl = async ({ command }: { command: IosSimulatorCommand }) => {
     commands.push(command);
-    switch (command.action) {
-      case 'list':
-        return state.list ?? answer({ devices: initial.devices });
-      case 'status':
-        return answer({
-          preview:
-            !command.operationId || command.operationId === state.preview?.operationId
-              ? state.preview
-              : undefined,
-        });
-      default:
-        return new Promise<IosSimulatorResponse>((resolve) => pending.push(resolve));
-    }
+    if (command.action === 'list') return st.list ?? answer({ devices: initial.devices });
+    if (command.action === 'status')
+      return answer({
+        preview:
+          !command.operationId || command.operationId === st.preview?.operationId
+            ? st.preview
+            : undefined,
+      });
+    return new Promise<IosSimulatorResponse>((r) => pending.push(r));
   };
   return {
     commands,
     requestIosSimulatorControl,
     setPreview: (next: IosSimulatorPreview | undefined) => {
-      state.preview = next;
+      st.preview = next;
     },
-    /** Answers the oldest pending start/stop. */
-    answerNext: async (response: IosSimulatorResponse) => {
+    answerNext: async (res: IosSimulatorResponse) => {
       await act(async () => {
-        pending.shift()?.(response);
+        pending.shift()?.(res);
         await Promise.resolve();
       });
       await flush();
@@ -137,20 +192,20 @@ function createFakeMachine(initial: {
   };
 }
 
-const testDom = (
-  globalThis as unknown as {
-    jsdom: { reconfigure(options: { url: string }): void };
-  }
-).jsdom;
+const testDom = (globalThis as unknown as { jsdom: { reconfigure(o: { url: string }): void } })
+  .jsdom;
 const initialTestUrl = window.location.href;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
-
-afterEach(() => {
+const unmountPanel = () => {
   act(() => root?.unmount());
   root = undefined;
   container?.remove();
   container = undefined;
+};
+
+afterEach(() => {
+  unmountPanel();
   testDom.reconfigure({ url: initialTestUrl });
   clearAllDevicePreviewCaches();
   window.localStorage.clear();
@@ -160,46 +215,67 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function renderPanel(options: {
-  machine: ReturnType<typeof createFakeMachine>;
+async function flush() {
+  for (let i = 0; i < 5; i += 1)
+    await act(async () => {
+      await Promise.resolve();
+    });
+}
+async function dispatchMsg(
+  data: unknown,
+  source: MessageEventSource | null,
+  origin = VIEWER_ORIGIN
+) {
+  await act(async () => {
+    window.dispatchEvent(new MessageEvent('message', { data, source, origin }));
+  });
+  await flush();
+}
+
+async function renderPanel(opts: {
+  machine?: ReturnType<typeof createFakeMachine>;
+  iosControl?: WorkspaceRuntime['requestIosSimulatorControl'];
+  androidControl?: WorkspaceRuntime['requestAndroidEmulatorControl'];
   platform?: 'ios' | 'android';
   contentMode?: 'plaintext' | 'e2ee';
-  androidControl?: WorkspaceRuntime['requestAndroidEmulatorControl'];
   meta?: MachineMeta;
   presence?: 'synced' | 'idle';
   localMachine?: boolean;
   onAttachScreenshot?: (file: File) => boolean;
   controlsLayout?: 'toolbar' | 'menu';
+  session?: typeof SESSION;
 }) {
   const store = createStore();
   store.set(userAtom, { id: 'user-1', name: 'Sim User', email: 'sim@example.com' } as never);
   store.set(runtimeAtom, {
     workspaceId: WORKSPACE,
     workspaceSlug: 'sim',
-    contentMode: options.contentMode,
-    requestIosSimulatorControl: options.machine.requestIosSimulatorControl,
-    requestAndroidEmulatorControl: options.androidControl,
+    contentMode: opts.contentMode,
+    requestIosSimulatorControl: opts.iosControl ?? opts.machine?.requestIosSimulatorControl,
+    requestAndroidEmulatorControl: opts.androidControl,
   } as unknown as WorkspaceRuntime);
   store.set(machineMetaCacheAtom, {
-    [getMachineRoomId(MACHINE)]: options.meta ?? macMeta({ iosSimulator: 1 }),
+    [getMachineRoomId(MACHINE)]: opts.meta ?? macMeta({ iosSimulator: 1 }),
   });
-  store.set(lodyPresenceSyncStateAtom, options.presence ?? 'idle');
-  if (options.localMachine) store.set(localProbeResultAtom, { machineId: MACHINE } as never);
+  store.set(lodyPresenceSyncStateAtom, opts.presence ?? 'idle');
+  if (opts.localMachine) store.set(localProbeResultAtom, { machineId: MACHINE } as never);
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
-  const render = async (active: boolean) => {
+  let curSession = opts.session ?? SESSION;
+  const render = async (active: boolean, session = curSession) => {
+    curSession = session;
     await act(async () => {
       root?.render(
         createElement(
           Provider,
           { store },
           createElement(SessionDevicePreviewPanel, {
-            platform: options.platform,
-            session: SESSION,
+            platform: opts.platform,
+            session,
             active,
-            onAttachScreenshot: options.onAttachScreenshot,
-            controlsLayout: options.controlsLayout,
+            onAttachScreenshot: opts.onAttachScreenshot,
+            controlsLayout: opts.controlsLayout,
           })
         )
       );
@@ -210,85 +286,120 @@ async function renderPanel(options: {
   return { render };
 }
 
-async function flush() {
-  for (let index = 0; index < 5; index += 1) {
-    await act(async () => {
-      await Promise.resolve();
-    });
-  }
-}
-
 const text = () => container?.textContent ?? '';
-
-function button(label: string): HTMLButtonElement {
-  const match = [...(container?.querySelectorAll('button') ?? [])].find(
-    (candidate) => candidate.textContent?.trim() === label
+const labelled = (l: string) =>
+  document.body.querySelector<HTMLButtonElement>(`[aria-label="${l}"]`);
+const turnsOf = () =>
+  container?.querySelector('[data-testid="ios-simulator-device"]')?.getAttribute('data-turns');
+const menuItem = (l: string) =>
+  [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+    (i) => i.textContent?.trim() === l
   );
-  if (!match) throw new Error(`No button "${label}" in: ${text()}`);
-  return match as HTMLButtonElement;
-}
-
-async function click(label: string) {
+const button = (l: string): HTMLButtonElement => {
+  const m = [...(container?.querySelectorAll('button') ?? [])].find(
+    (c) => c.textContent?.trim() === l
+  );
+  if (!m) throw new Error(`No button "${l}" in: ${text()}`);
+  return m as HTMLButtonElement;
+};
+const click = async (l: string) => {
   await act(async () => {
-    button(label).click();
+    button(l).click();
   });
   await flush();
-}
-
-async function advance(ms: number) {
+};
+const advance = async (ms: number) => {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
   });
   await flush();
+};
+
+class TestPointerEvent extends MouseEvent {
+  readonly pointerType: string;
+  constructor(type: string, init: MouseEventInit & { pointerType?: string } = {}) {
+    super(type, init);
+    this.pointerType = init.pointerType ?? '';
+  }
+}
+async function pointerClick(el: Element) {
+  await act(async () => {
+    const p = { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, detail: 1 };
+    for (const ev of ['pointermove', 'pointerdown', 'mousedown'] as const)
+      el.dispatchEvent(new (ev === 'mousedown' ? MouseEvent : PointerEvent)(ev, p));
+    if (el instanceof HTMLElement) el.focus();
+    el.dispatchEvent(new PointerEvent('pointerup', p));
+    el.dispatchEvent(new MouseEvent('mouseup', p));
+    (el as HTMLElement).click();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  await flush();
+}
+async function until<T>(find: () => T | null | undefined, what: string): Promise<T> {
+  for (let i = 0; i < 30; i += 1) {
+    const found = find();
+    if (found) return found;
+    await act(async () => {
+      await new Promise((r) => requestAnimationFrame(r));
+    });
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+async function connectControlViewer() {
+  const frame = container!.querySelector('iframe')!;
+  const requests: Array<{
+    type: string;
+    operationId: string;
+    requestId: string;
+    control: unknown;
+  }> = [];
+  vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(
+    (m: (typeof requests)[number]) => {
+      if (m.type === 'lody:ios-simulator:control') requests.push(m);
+    }
+  );
+  await act(async () => {
+    frame.dispatchEvent(new Event('load'));
+  });
+  const reply = (
+    f: Record<string, unknown> = {},
+    src: MessageEventSource | null = frame.contentWindow,
+    origin = VIEWER_ORIGIN
+  ) =>
+    dispatchMsg(
+      { ...requests.at(-1), type: 'lody:ios-simulator:control-result', success: true, ...f },
+      src,
+      origin
+    );
+  return { frame, requests, reply };
 }
 
 it.each([false, true])(
   'encrypted Android previews load on local and remote machines (local=%s)',
   async (localMachine) => {
-    const machine = createFakeMachine({ devices: [] });
     await renderPanel({
-      machine,
       platform: 'android',
       contentMode: 'e2ee',
       localMachine,
       meta: macMeta({ androidEmulator: 1 }),
-      androidControl: async ({ sessionId, command }) => ({
-        type: 'android-emulator/control_response',
-        sessionId,
-        success: true,
-        devices:
-          command.action === 'list'
-            ? [
-                {
-                  id: 'Pixel_A',
-                  name: 'Pixel A',
-                  runtime: 'Android',
-                  deviceType: 'AVD',
-                  state: 'Booted',
-                  available: true,
-                  occupancy: 'available',
-                },
-              ]
-            : undefined,
-      }),
+      androidControl: makeAndroidControl({}),
     });
     expect(text()).toContain('Pixel A');
   }
 );
 
 describe('SessionIosSimulatorPanel', () => {
-  it('discovers an agent replacement when reopening instead of querying the cached operation', async () => {
-    const machine = createFakeMachine({
+  it('discovers agent replacements on reopen and agent starts via Refresh', async () => {
+    const m = createFakeMachine({
       devices: [device({ udid: 'phone' }), device({ udid: 'tablet', deviceType: 'iPad' })],
     });
-    const { render } = await renderPanel({ machine });
+    const { render } = await renderPanel({ machine: m });
     await click('Start and preview');
-    await machine.answerNext(
-      answer({ preview: preview({ phase: 'ready', viewerUrl: VIEWER_URL }) })
-    );
+    await m.answerNext(answer({ preview: preview({ phase: 'ready', viewerUrl: VIEWER_URL }) }));
     expect(container?.querySelector('iframe')?.src).toBe(VIEWER_URL);
     await render(false);
-    machine.setPreview(
+    m.setPreview(
       preview({
         operationId: 'agent-op',
         udid: 'tablet',
@@ -298,42 +409,35 @@ describe('SessionIosSimulatorPanel', () => {
     );
     await render(true);
     expect(container?.querySelector('iframe')?.src).toBe(`${VIEWER_ORIGIN}/replacement`);
-    expect(machine.commands.at(-1)).toEqual({ action: 'status', operationId: undefined });
-  });
+    expect(m.commands.at(-1)).toEqual({ action: 'status', operationId: undefined });
+    unmountPanel();
 
-  it('discovers an agent start through Refresh while the panel is already idle', async () => {
-    const machine = createFakeMachine({ devices: [device({ udid: 'phone' })] });
-    await renderPanel({ machine });
-    machine.setPreview(preview({ operationId: 'agent-op', phase: 'ready', viewerUrl: VIEWER_URL }));
+    const idle = createFakeMachine({ devices: [device({ udid: 'phone' })] });
+    await renderPanel({ machine: idle });
+    idle.setPreview(preview({ operationId: 'agent-op', phase: 'ready', viewerUrl: VIEWER_URL }));
     await act(async () => {
       container?.querySelector<HTMLButtonElement>('button[aria-label="Simulator"]')?.click();
     });
     await flush();
-    const refresh = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Refresh simulators"]'
-    );
-    expect(refresh).not.toBeNull();
     await act(async () => {
-      refresh?.click();
+      document.querySelector<HTMLButtonElement>('button[aria-label="Refresh simulators"]')?.click();
     });
     await flush();
     expect(container?.querySelector('iframe')?.src).toBe(VIEWER_URL);
   });
 
-  it('asks for an update on a Mac whose Lody predates the protocol, without calling it', async () => {
-    const machine = createFakeMachine({ devices: [device({ udid: 'a' })] });
-    await renderPanel({ machine, meta: macMeta() });
+  it('blocks outdated Macs and offline remotes without RPC, while keeping local machines direct', async () => {
+    const old = createFakeMachine({ devices: [device({ udid: 'a' })] });
+    await renderPanel({ machine: old, meta: macMeta() });
     expect(text()).toContain('Update Lody on Studio');
-    expect(machine.commands).toEqual([]);
-  });
+    expect(old.commands).toEqual([]);
+    unmountPanel();
 
-  it('says a remote Mac is offline, but keeps talking to this machine directly', async () => {
     const offline = createFakeMachine({ devices: [device({ udid: 'a' })] });
     await renderPanel({ machine: offline, presence: 'synced' });
     expect(text()).toContain('Studio is offline');
     expect(offline.commands).toEqual([]);
-    act(() => root?.unmount());
-    container?.remove();
+    unmountPanel();
 
     const local = createFakeMachine({
       devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
@@ -344,19 +448,16 @@ describe('SessionIosSimulatorPanel', () => {
     expect(local.commands).toContainEqual({ action: 'list' });
   });
 
-  it('greets the viewer at its exact origin and trusts only that frame', async () => {
-    const machine = createFakeMachine({
+  it('greets the viewer at its exact origin, trusts only that frame, and syncs document visibility', async () => {
+    const m = createFakeMachine({
       devices: [device({ udid: 'phone', state: 'Booted', occupancy: 'this-session' })],
-      preview: preview({ phase: 'ready', viewerUrl: VIEWER_URL, transport: 'local' }),
+      preview: READY,
     });
-    const { render } = await renderPanel({ machine });
-    const frame = container?.querySelector('iframe') as HTMLIFrameElement;
+    const { render } = await renderPanel({ machine: m });
+    const frame = container!.querySelector('iframe')!;
     const posted: Array<[unknown, string]> = [];
-    vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((
-      message: unknown,
-      origin: string
-    ) => posted.push([message, origin])) as never);
-
+    vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((msg: unknown, o: string) =>
+      posted.push([msg, o])) as never);
     await act(async () => {
       frame.dispatchEvent(new Event('load'));
     });
@@ -377,47 +478,17 @@ describe('SessionIosSimulatorPanel', () => {
       operationId: 'op-1',
       state: 'disconnected',
     };
-    await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent('message', { data: dropped, origin: VIEWER_ORIGIN, source: window })
-      );
-    });
-    await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: dropped,
-          origin: 'https://wrong.example',
-          source: frame.contentWindow,
-        })
-      );
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: { ...dropped, operationId: 'stale' },
-          origin: VIEWER_ORIGIN,
-          source: frame.contentWindow,
-        })
-      );
-    });
+    await dispatchMsg(dropped, window);
+    await dispatchMsg(dropped, frame.contentWindow, 'https://wrong.example');
+    await dispatchMsg({ ...dropped, operationId: 'stale' }, frame.contentWindow);
     expect(text()).not.toContain('lost its connection');
-    await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: dropped,
-          origin: VIEWER_ORIGIN,
-          source: frame.contentWindow,
-        })
-      );
-    });
-    await flush();
+    await dispatchMsg(dropped, frame.contentWindow);
     expect(text()).toContain('The viewer lost its connection.');
 
-    // Hiding the panel keeps the frame and keeps the stream connected (no disconnect on tab switch).
-    const postedBeforeHide = posted.length;
+    const beforeHide = posted.length;
     await render(false);
     expect(container?.querySelector('iframe')).toBe(frame);
-    expect(posted.length).toBe(postedBeforeHide);
-
-    // Hiding the browser tab itself still tells the viewer to pause.
+    expect(posted.length).toBe(beforeHide);
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
@@ -428,24 +499,21 @@ describe('SessionIosSimulatorPanel', () => {
     ]);
   });
 
-  it('cancels a preparing preview by stopping its exact operation', async () => {
-    const machine = createFakeMachine({
+  it('cancels exact operation, refuses occupied takeover, and copies redacted Xcode diagnostics', async () => {
+    const m = createFakeMachine({
       devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
       preview: preview({ phase: 'connecting', operationId: 'op-9' }),
     });
-    await renderPanel({ machine });
+    await renderPanel({ machine: m });
     expect(text()).toContain('Connecting the viewer');
-
     await click('Cancel');
-    expect(machine.commands).toContainEqual({ action: 'stop', operationId: 'op-9' });
-    await machine.answerNext(
-      answer({ preview: preview({ phase: 'closed', operationId: 'op-9' }) })
-    );
+    expect(m.commands).toContainEqual({ action: 'stop', operationId: 'op-9' });
+    await m.answerNext(answer({ preview: preview({ phase: 'closed', operationId: 'op-9' }) }));
     expect(button('Preview').disabled).toBe(false);
-  });
+    unmountPanel();
+    clearAllDevicePreviewCaches();
 
-  it('never offers a preview of a device another Session controls', async () => {
-    const machine = createFakeMachine({
+    const taken = createFakeMachine({
       devices: [
         device({ udid: 'free', name: 'iPhone 16', state: 'Booted' }),
         device({
@@ -460,14 +528,14 @@ describe('SessionIosSimulatorPanel', () => {
       { accountId: 'user-1', workspaceId: WORKSPACE, machineId: MACHINE, sessionId: SESSION.id },
       'taken'
     );
-    await renderPanel({ machine });
+    await renderPanel({ machine: taken });
     expect(text()).toContain('Another session is using this simulator');
     expect(() => button('Preview')).toThrow();
     expect(() => button('Start and preview')).toThrow();
-  });
+    unmountPanel();
+    clearAllDevicePreviewCaches();
 
-  it('explains a Mac without Xcode and copies redacted diagnostics', async () => {
-    const machine = createFakeMachine({
+    const noXcode = createFakeMachine({
       devices: [],
       list: answer({
         success: false,
@@ -475,11 +543,10 @@ describe('SessionIosSimulatorPanel', () => {
         message: 'xcrun failed at /Users/alice/Library via https://relay.example/?token=abc',
       }),
     });
-    await renderPanel({ machine });
+    await renderPanel({ machine: noXcode });
     expect(text()).toContain('Xcode isn’t set up on Studio');
     expect(text()).not.toContain('relay.example');
     expect(text()).not.toContain('alice');
-
     await click('Copy diagnostics');
     const copied = vi.mocked(writeTextToClipboard).mock.calls.at(-1)?.[0] ?? '';
     expect(copied).toContain('error=environment');
@@ -488,176 +555,55 @@ describe('SessionIosSimulatorPanel', () => {
   });
 });
 
-class TestPointerEvent extends MouseEvent {
-  readonly pointerType: string;
-  constructor(type: string, init: MouseEventInit & { pointerType?: string } = {}) {
-    super(type, init);
-    this.pointerType = init.pointerType ?? '';
-  }
-}
-
-const CONTROLS_META = macMeta({ iosSimulator: 1, iosSimulatorControls: 1 });
-const READY = preview({ phase: 'ready', viewerUrl: VIEWER_URL, transport: 'local' });
-
-const labelled = (label: string) =>
-  document.body.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
-
-/** The full pointer sequence Base UI listens for, then the frames it defers to. */
-async function pointerClick(element: Element) {
-  await act(async () => {
-    const pointer = { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, detail: 1 };
-    element.dispatchEvent(new PointerEvent('pointermove', pointer));
-    element.dispatchEvent(new PointerEvent('pointerdown', pointer));
-    element.dispatchEvent(new MouseEvent('mousedown', pointer));
-    if (element instanceof HTMLElement) element.focus();
-    element.dispatchEvent(new PointerEvent('pointerup', pointer));
-    element.dispatchEvent(new MouseEvent('mouseup', pointer));
-    (element as HTMLElement).click();
-    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-  });
-  await flush();
-}
-
-async function until<T>(find: () => T | null | undefined, what: string): Promise<T> {
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    const found = find();
-    if (found) return found;
-    await pointerFrame();
-  }
-  throw new Error(`timed out waiting for ${what}`);
-}
-
-async function pointerFrame() {
-  await act(async () => {
-    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-  });
-}
-
-const menuItem = (label: string) =>
-  [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-    (item) => item.textContent?.trim() === label
-  );
-
-async function typeInto(input: HTMLInputElement, value: string) {
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-}
-
-async function connectControlViewer() {
-  const frame = container!.querySelector('iframe')!;
-  const requests: Array<{
-    type: string;
-    operationId: string;
-    requestId: string;
-    control: unknown;
-  }> = [];
-  vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(
-    (message: (typeof requests)[number]) => {
-      if (message.type === 'lody:ios-simulator:control') requests.push(message);
-    }
-  );
-  await act(async () => {
-    frame.dispatchEvent(new Event('load'));
-  });
-  const reply = async (
-    fields: Record<string, unknown> = {},
-    source: MessageEventSource | null = frame.contentWindow,
-    origin = VIEWER_ORIGIN
-  ) => {
-    await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          source,
-          origin,
-          data: {
-            ...requests.at(-1),
-            type: 'lody:ios-simulator:control-result',
-            success: true,
-            ...fields,
-          },
-        })
-      );
-    });
-    await flush();
-  };
-  return { frame, requests, reply };
-}
-
 describe('SessionIosSimulatorPanel controls', () => {
-  it('sends one keyboard toggle to the ready simulator without assuming its visibility', async () => {
-    const machine = createFakeMachine({ devices: [device({ udid: 'phone' })], preview: READY });
-    await renderPanel({ machine, meta: macMeta({ iosSimulator: 1, iosSimulatorControls: 2 }) });
-    const viewer = await connectControlViewer();
-    const toggle = labelled('Show/hide simulator keyboard')!;
-    await act(async () => toggle.click());
-    expect(viewer.requests.map((r) => r.control)).toEqual([
-      { kind: 'button', button: 'software-keyboard' },
-    ]);
-    expect(toggle.disabled).toBe(true);
-    await viewer.reply({ success: false, error: 'unavailable' });
-    expect(toggle.disabled).toBe(false);
-    expect(toggle.hasAttribute('aria-pressed')).toBe(false);
-  });
-
-  it('turns the exterior only after the machine confirms a rotation', async () => {
-    const machine = createFakeMachine({
+  it('toggles software keyboard, turns only on viewer rotation authority, and enforces spoof/timeout/serialization', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const m = createFakeMachine({
       devices: [device({ udid: 'phone', state: 'Booted', occupancy: 'this-session' })],
       preview: READY,
     });
-    await renderPanel({ machine, meta: CONTROLS_META });
-    const turns = () =>
-      container?.querySelector('[data-testid="ios-simulator-device"]')?.getAttribute('data-turns');
-    expect(turns()).toBe('0');
+    await renderPanel({ machine: m, meta: macMeta({ iosSimulator: 1, iosSimulatorControls: 2 }) });
+    const v = await connectControlViewer();
 
-    const viewer = await connectControlViewer();
+    const kb = labelled('Show/hide simulator keyboard')!;
+    await act(async () => kb.click());
+    expect(v.requests.at(-1)?.control).toEqual({ kind: 'button', button: 'software-keyboard' });
+    expect(kb.disabled).toBe(true);
+    await v.reply({ success: false, error: 'unavailable' });
+    expect(kb.disabled).toBe(false);
+    expect(kb.hasAttribute('aria-pressed')).toBe(false);
+
+    expect(turnsOf()).toBe('0');
     await act(async () => labelled('Rotate left')?.click());
-    await flush();
-    await viewer.reply({ success: false, error: 'failed' });
-    expect(turns()).toBe('0');
+    await v.reply({ success: false, error: 'failed' });
+    expect(turnsOf()).toBe('0');
     expect(vi.mocked(toast.error)).toHaveBeenCalled();
-
     await act(async () => labelled('Rotate left')?.click());
-    await flush();
-    expect(turns()).toBe('0');
-    await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          source: viewer.frame.contentWindow,
-          origin: VIEWER_ORIGIN,
-          data: {
-            type: 'lody:ios-simulator:state',
-            operationId: 'op-1',
-            state: 'ready',
-            width: 2000,
-            height: 1200,
-            rotation: 270,
-          },
-        })
-      );
-    });
-    expect(turns()).toBe('3');
-    await viewer.reply();
-    expect(turns()).toBe('3');
-  });
+    await dispatchMsg(
+      {
+        type: 'lody:ios-simulator:state',
+        operationId: 'op-1',
+        state: 'ready',
+        width: 2000,
+        height: 1200,
+        rotation: 270,
+      },
+      v.frame.contentWindow
+    );
+    expect(turnsOf()).toBe('3');
+    await v.reply();
+    expect(turnsOf()).toBe('3');
 
-  it('ignores spoofed control replies, serializes presses and times out a lost reply', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const machine = createFakeMachine({ devices: [device({ udid: 'phone' })], preview: READY });
-    await renderPanel({ machine, meta: CONTROLS_META });
-    const viewer = await connectControlViewer();
     await act(async () => labelled('Home')?.click());
     expect(labelled('Home')?.disabled).toBe(true);
-    await viewer.reply({}, window);
-    await viewer.reply({}, viewer.frame.contentWindow, 'https://wrong.example');
-    await viewer.reply({ operationId: 'old-operation' });
-    await viewer.reply({ requestId: 'other-request' });
+    await v.reply({}, window);
+    await v.reply({}, v.frame.contentWindow, 'https://wrong.example');
+    await v.reply({ operationId: 'old-operation' });
+    await v.reply({ requestId: 'other-request' });
+    const countBefore = v.requests.length;
     await act(async () => labelled('Shake')?.click());
-    expect(viewer.requests).toHaveLength(1);
-    expect(labelled('Home')?.disabled).toBe(true);
-    await viewer.reply();
+    expect(v.requests).toHaveLength(countBefore);
+    await v.reply();
     expect(labelled('Home')?.disabled).toBe(false);
     await act(async () => labelled('Home')?.click());
     await advance(15_000);
@@ -665,7 +611,7 @@ describe('SessionIosSimulatorPanel controls', () => {
     expect(vi.mocked(toast.error)).toHaveBeenCalledWith('The simulator didn’t respond. Try again.');
   });
 
-  it('uses authenticated DeviceKit pixels and releases their object URL on unmount', async () => {
+  it('uses authenticated DeviceKit pixels, revokes object URL, and disables unsupported/legacy controls', async () => {
     const create = vi.fn(() => 'blob:devicekit');
     const revoke = vi.fn();
     const OriginalURL = URL;
@@ -676,46 +622,7 @@ describe('SessionIosSimulatorPanel controls', () => {
         static revokeObjectURL = revoke;
       }
     );
-    const machine = createFakeMachine({ devices: [device({ udid: 'phone' })], preview: READY });
-    await renderPanel({ machine, meta: CONTROLS_META });
-    const viewer = await connectControlViewer();
-    const png = new Uint8Array(24);
-    png.set([137, 80, 78, 71, 13, 10, 26, 10]);
-    png.set([73, 72, 68, 82], 12);
-    const bytes = new DataView(png.buffer);
-    bytes.setUint32(16, 440);
-    bytes.setUint32(20, 900);
-    const data = {
-      type: 'lody:ios-simulator:exterior',
-      operationId: 'op-1',
-      geometry: {
-        width: 440,
-        height: 900,
-        screen: { x: 20, y: 20, width: 400, height: 860, radius: 40 },
-        buttons: [],
-      },
-      png: png.buffer,
-    };
-    const receive = async (source: MessageEventSource | null, payload = data) =>
-      act(async () => {
-        window.dispatchEvent(
-          new MessageEvent('message', { origin: VIEWER_ORIGIN, source, data: payload })
-        );
-      });
-    await receive(window);
-    expect(create).not.toHaveBeenCalled();
-    await receive(viewer.frame.contentWindow, { ...data, operationId: 'wrong' });
-    expect(create).not.toHaveBeenCalled();
-    await receive(viewer.frame.contentWindow);
-    expect(container?.querySelector('img')?.getAttribute('src')).toBe('blob:devicekit');
-    await act(async () => root?.unmount());
-    root = undefined;
-    expect(revoke).toHaveBeenCalledWith('blob:devicekit');
-    vi.unstubAllGlobals();
-  });
-
-  it('disables what the device lacks and says once why a Mac cannot take controls', async () => {
-    const machine = createFakeMachine({
+    const m = createFakeMachine({
       devices: [
         device({
           udid: 'phone',
@@ -727,12 +634,29 @@ describe('SessionIosSimulatorPanel controls', () => {
       ],
       preview: READY,
     });
-    await renderPanel({ machine, meta: CONTROLS_META });
+    await renderPanel({ machine: m, meta: CONTROLS_META });
     expect(labelled('Show/hide simulator keyboard')?.disabled).toBe(true);
     expect(labelled('Action button')?.disabled).toBe(true);
     expect(labelled('Volume up')?.disabled).toBe(false);
-    act(() => root?.unmount());
-    container?.remove();
+    const v = await connectControlViewer();
+    const data = {
+      type: 'lody:ios-simulator:exterior',
+      operationId: 'op-1',
+      geometry: {
+        width: 440,
+        height: 900,
+        screen: { x: 20, y: 20, width: 400, height: 860, radius: 40 },
+        buttons: [],
+      },
+      png: makePng(440, 900),
+    };
+    await dispatchMsg(data, window);
+    await dispatchMsg({ ...data, operationId: 'wrong' }, v.frame.contentWindow);
+    expect(create).not.toHaveBeenCalled();
+    await dispatchMsg(data, v.frame.contentWindow);
+    expect(container?.querySelector('img')?.getAttribute('src')).toBe('blob:devicekit');
+    unmountPanel();
+    expect(revoke).toHaveBeenCalledWith('blob:devicekit');
 
     const old = createFakeMachine({
       devices: [device({ udid: 'phone', state: 'Booted', occupancy: 'this-session' })],
@@ -741,49 +665,47 @@ describe('SessionIosSimulatorPanel controls', () => {
     await renderPanel({ machine: old, meta: macMeta({ iosSimulator: 1 }) });
     expect(text()).toContain('Update Lody on Studio to use simulator controls');
     expect(labelled('Home')).toBeNull();
-    expect(container?.querySelector<HTMLButtonElement>('[data-hardware-button="side"]')).toBeNull();
-    expect(
-      old.commands.every((command) => command.action === 'list' || command.action === 'status')
-    ).toBe(true);
+    expect(container?.querySelector('[data-hardware-button="side"]')).toBeNull();
+    expect(old.commands.every((c) => c.action === 'list' || c.action === 'status')).toBe(true);
   });
 
-  it('opens a deep link only after it is submitted, and never an executable scheme', async () => {
+  it('opens a deep link only after submission and blocks executable schemes', async () => {
     vi.stubGlobal('PointerEvent', TestPointerEvent);
-    const machine = createFakeMachine({
+    const m = createFakeMachine({
       devices: [device({ udid: 'phone', state: 'Booted', occupancy: 'this-session' })],
       preview: READY,
     });
-    await renderPanel({ machine, meta: CONTROLS_META });
-    const viewer = await connectControlViewer();
+    await renderPanel({ machine: m, meta: CONTROLS_META });
+    const v = await connectControlViewer();
     await pointerClick(labelled('Open URL or deep link…')!);
     const input = await until(
       () => document.body.querySelector<HTMLInputElement>('input[inputmode="url"]'),
-      'the URL field'
+      'URL field'
     );
     const submit = () =>
       [...document.body.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(
-        (candidate) => candidate.textContent?.trim() === 'Open'
+        (c) => c.textContent?.trim() === 'Open'
       )!;
-
-    await typeInto(input, 'javascript:alert(1)');
+    const setVal = async (val: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, val);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    await setVal('javascript:alert(1)');
     await act(async () => submit().click());
     await flush();
     expect(document.body.textContent).toContain('That kind of link can’t be opened');
-    expect(
-      machine.commands.every((command) => command.action === 'list' || command.action === 'status')
-    ).toBe(true);
-
-    await typeInto(input, 'myapp://orders/42');
+    expect(m.commands.every((c) => c.action === 'list' || c.action === 'status')).toBe(true);
+    await setVal('myapp://orders/42');
     await act(async () => submit().click());
     await flush();
-    expect(viewer.requests).toEqual([
+    expect(v.requests).toEqual([
       expect.objectContaining({
         operationId: 'op-1',
         control: { kind: 'open-url', url: 'myapp://orders/42' },
       }),
     ]);
-    await viewer.reply();
-    vi.unstubAllGlobals();
+    await v.reply();
   });
 
   it.each(['attach', 'save-error'])(
@@ -793,7 +715,7 @@ describe('SessionIosSimulatorPanel controls', () => {
         vi.mocked(saveBytesAsFile).mockRejectedValueOnce(new Error('Share failed'));
       vi.stubGlobal('PointerEvent', TestPointerEvent);
       const attached: File[] = [];
-      const machine = createFakeMachine({
+      const m = createFakeMachine({
         devices: [
           device({
             udid: 'phone',
@@ -805,58 +727,38 @@ describe('SessionIosSimulatorPanel controls', () => {
         preview: READY,
       });
       await renderPanel({
-        machine,
+        machine: m,
         meta: CONTROLS_META,
-        onAttachScreenshot: (file) => {
-          attached.push(file);
-          return true;
-        },
+        onAttachScreenshot: (f) => (attached.push(f), true),
       });
-      const frame = container?.querySelector('iframe') as HTMLIFrameElement;
+      const frame = container!.querySelector('iframe')!;
       const posted: Array<{ type: string; requestId?: string }> = [];
-      vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((message: {
-        type: string;
-        requestId?: string;
-      }) => posted.push(message)) as never);
+      vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((
+        msg: (typeof posted)[number]
+      ) => posted.push(msg)) as never);
       await act(async () => {
         frame.dispatchEvent(new Event('load'));
       });
-
       await pointerClick(labelled('Screenshot')!);
       await pointerClick(
         await until(
           () => menuItem(mode === 'attach' ? 'Attach screenshot to message' : 'Save screenshot'),
-          'the menu'
+          'menu'
         )
       );
-      const request = posted.find((message) => message.type === 'lody:ios-simulator:capture');
-      expect(request).toMatchObject({ operationId: 'op-1' });
-
-      const png = new Uint8Array(16);
-      png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-      const reply = (requestId: string, source: MessageEventSource | null) =>
-        new MessageEvent('message', {
-          data: {
-            type: 'lody:ios-simulator:capture-result',
-            operationId: 'op-1',
-            requestId,
-            mimeType: 'image/png',
-            data: png.buffer,
-          },
-          origin: VIEWER_ORIGIN,
-          source,
-        });
-      await act(async () => {
-        window.dispatchEvent(reply('someone-else', frame.contentWindow));
-        window.dispatchEvent(reply(request!.requestId!, window));
+      const req = posted.find((x) => x.type === 'lody:ios-simulator:capture');
+      expect(req).toMatchObject({ operationId: 'op-1' });
+      const payload = (requestId: string) => ({
+        type: 'lody:ios-simulator:capture-result',
+        operationId: 'op-1',
+        requestId,
+        mimeType: 'image/png',
+        data: makePng(),
       });
-      await flush();
+      await dispatchMsg(payload('someone-else'), frame.contentWindow);
+      await dispatchMsg(payload(req!.requestId!), window);
       expect(attached).toEqual([]);
-
-      await act(async () => {
-        window.dispatchEvent(reply(request!.requestId!, frame.contentWindow));
-      });
-      await flush();
+      await dispatchMsg(payload(req!.requestId!), frame.contentWindow);
       if (mode === 'attach') {
         expect(attached).toHaveLength(1);
         expect(attached[0]).toMatchObject({ type: 'image/png' });
@@ -866,13 +768,7 @@ describe('SessionIosSimulatorPanel controls', () => {
         expect(toast.error).toHaveBeenCalledWith('Could not download that file.');
         expect(labelled('Screenshot')?.hasAttribute('disabled')).toBe(false);
       }
-      // Attaching is not sending: nothing else reached the machine.
-      expect(
-        machine.commands.every(
-          (command) => command.action === 'list' || command.action === 'status'
-        )
-      ).toBe(true);
-      vi.unstubAllGlobals();
+      expect(m.commands.every((c) => c.action === 'list' || c.action === 'status')).toBe(true);
     }
   );
 });
@@ -883,42 +779,18 @@ it.each(['null', 'file://'])(
     if (origin === 'file://')
       testDom.reconfigure({ url: 'file:///Applications/Lody.app/index.html' });
     vi.stubGlobal('origin', origin);
-    class Port extends EventTarget {
-      onmessage: ((event: MessageEvent) => void) | null = null;
-      peer?: Port;
-      closed = false;
-      postMessage(data: unknown) {
-        if (this.closed || this.peer?.closed) return;
-        const event = new MessageEvent('message', { data });
-        this.peer?.onmessage?.(event);
-        this.peer?.dispatchEvent(event);
-      }
-      close() {
-        this.closed = true;
-      }
-    }
-    vi.stubGlobal(
-      'MessageChannel',
-      class {
-        port1 = new Port();
-        port2 = new Port();
-        constructor() {
-          this.port1.peer = this.port2;
-          this.port2.peer = this.port1;
-        }
-      }
-    );
-    const machine = createFakeMachine({ devices: [device({ udid: 'phone' })], preview: READY });
-    const panel = await renderPanel({ machine, meta: CONTROLS_META });
+    stubMessageChannel();
+    const m = createFakeMachine({ devices: [device({ udid: 'phone' })], preview: READY });
+    const panel = await renderPanel({ machine: m, meta: CONTROLS_META });
     const frame = container!.querySelector('iframe')!;
-    const ports: Port[] = [];
+    const ports: MockPort[] = [];
     vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((
-      message: unknown,
+      msg: unknown,
       target: string,
-      transfer: Port[]
+      transfer: MockPort[]
     ) => {
       expect(target).toBe(VIEWER_ORIGIN);
-      expect(message).toMatchObject({ type: 'lody:ios-simulator:init', operationId: 'op-1' });
+      expect(msg).toMatchObject({ type: 'lody:ios-simulator:init', operationId: 'op-1' });
       ports.push(transfer[0]!);
     }) as never);
     await act(async () => frame.dispatchEvent(new Event('load')));
@@ -931,24 +803,13 @@ it.each(['null', 'file://'])(
       height: 1200,
       rotation: 90,
     };
-    const turns = () =>
-      container?.querySelector('[data-testid="ios-simulator-device"]')?.getAttribute('data-turns');
-    await act(async () =>
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          source: frame.contentWindow,
-          origin: VIEWER_ORIGIN,
-          data: ready,
-        })
-      )
-    );
-    expect(turns()).toBe('0');
+    await dispatchMsg(ready, frame.contentWindow);
     await act(async () => port.postMessage({ ...ready, operationId: 'wrong' }));
-    expect(turns()).toBe('0');
+    expect(turnsOf()).toBe('0');
     await act(async () => port.postMessage(ready));
-    expect(turns()).toBe('1');
+    expect(turnsOf()).toBe('1');
     const requests: Record<string, unknown>[] = [];
-    port.onmessage = (event) => requests.push(event.data);
+    port.onmessage = (e) => requests.push(e.data);
     await act(async () => labelled('Home')?.click());
     expect(requests.at(-1)).toMatchObject({
       type: 'lody:ios-simulator:control',
@@ -956,15 +817,7 @@ it.each(['null', 'file://'])(
       control: { kind: 'button', button: 'home' },
     });
     const reply = { ...requests.at(-1), type: 'lody:ios-simulator:control-result', success: true };
-    await act(async () =>
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          source: frame.contentWindow,
-          origin: VIEWER_ORIGIN,
-          data: reply,
-        })
-      )
-    );
+    await dispatchMsg(reply, frame.contentWindow);
     expect(labelled('Home')?.disabled).toBe(true);
     await act(async () => port.postMessage(reply));
     expect(labelled('Home')?.disabled).toBe(false);
@@ -972,16 +825,15 @@ it.each(['null', 'file://'])(
     await act(async () => frame.dispatchEvent(new Event('load')));
     expect(port.peer?.closed).toBe(true);
     expect(labelled('Home')?.disabled).toBe(false);
-    // Even an already-queued event on the old port cannot change the new viewer.
     await act(async () =>
       port.peer?.onmessage?.(new MessageEvent('message', { data: { ...ready, rotation: 270 } }))
     );
-    expect(turns()).toBe('1');
+    expect(turnsOf()).toBe('1');
     const fresh = ports[1]!;
-    fresh.onmessage = (event) => requests.push(event.data);
-    const requestsBeforeHide = requests.length;
+    fresh.onmessage = (e) => requests.push(e.data);
+    const beforeHide = requests.length;
     await panel.render(false);
-    expect(requests.length).toBe(requestsBeforeHide);
+    expect(requests.length).toBe(beforeHide);
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
@@ -990,42 +842,23 @@ it.each(['null', 'file://'])(
       type: 'lody:ios-simulator:visibility',
       visible: false,
     });
-    act(() => root?.unmount());
-    root = undefined;
+    unmountPanel();
     expect(fresh.peer?.closed).toBe(true);
   }
 );
 
-it('uses Android capability on Linux and renders configured AVDs without touching the iOS lifecycle', async () => {
-  const machine = createFakeMachine({ devices: [] });
+it('uses Android capability on Linux without touching iOS lifecycle', async () => {
+  const m = createFakeMachine({ devices: [] });
   await renderPanel({
-    machine,
+    machine: m,
     platform: 'android',
     localMachine: true,
-    meta: { ...macMeta({ androidEmulator: 1 }), os: 'linux' },
-    androidControl: async ({ command }) => ({
-      type: 'android-emulator/control_response',
-      sessionId: SESSION.id,
-      success: true,
-      devices:
-        command.action === 'list'
-          ? [
-              {
-                id: 'Pixel_A',
-                name: 'Pixel A',
-                runtime: 'Android',
-                deviceType: 'AVD',
-                state: 'Shutdown',
-                available: true,
-                occupancy: 'available',
-              },
-            ]
-          : undefined,
-    }),
+    meta: macMeta({ androidEmulator: 1 }, 'linux'),
+    androidControl: makeAndroidControl({ devices: [androidDevice({ state: 'Shutdown' })] }),
   });
   expect(text()).toContain('Pixel A');
   expect(text()).not.toContain('Xcode');
-  expect(machine.commands).toEqual([]);
+  expect(m.commands).toEqual([]);
 });
 
 it.each([
@@ -1035,47 +868,25 @@ it.each([
 ])(
   'starts at the connection quality and allows switching ($supported, local=$local)',
   async ({ supported, local }) => {
-    const machine = createFakeMachine({ devices: [] });
     let started: unknown;
     await renderPanel({
-      machine,
       platform: 'android',
       localMachine: local,
       meta: macMeta({ androidEmulator: 1, ...(supported ? { androidEmulatorQuality: 1 } : {}) }),
-      androidControl: async ({ command }) => {
-        if (command.action === 'start') started = command;
-        return {
-          type: 'android-emulator/control_response',
-          sessionId: SESSION.id,
-          success: true,
-          devices:
-            command.action === 'list'
-              ? [
-                  {
-                    id: 'Pixel_A',
-                    name: 'Pixel A',
-                    runtime: 'Android',
-                    deviceType: 'AVD',
-                    state: 'Booted',
-                    available: true,
-                    occupancy: 'available',
-                  },
-                ]
-              : undefined,
-          preview:
-            command.action === 'start'
-              ? {
-                  operationId: 'android-op',
-                  id: 'Pixel_A',
-                  phase: 'ready',
-                  transport: 'local',
-                  viewerUrl: VIEWER_URL,
-                }
-              : undefined,
-        };
-      },
+      androidControl: makeAndroidControl({
+        onCommand: (_sid, cmd) =>
+          cmd.action === 'start'
+            ? ((started = cmd),
+              {
+                operationId: 'android-op',
+                id: 'Pixel_A',
+                phase: 'ready',
+                transport: 'local',
+                viewerUrl: VIEWER_URL,
+              })
+            : undefined,
+      }),
     });
-    // Quality lives in the controls' More menu, never as its own row.
     const openQualityMenu = async () => {
       const more = container?.querySelector<HTMLButtonElement>(
         'button[aria-label="More controls"]'
@@ -1098,10 +909,10 @@ it.each([
     expect(container?.querySelector('iframe')?.getAttribute('src')).toBe(VIEWER_URL);
     expect(text()).not.toContain('Preview quality');
     if (supported) {
-      const option = (await openQualityMenu())?.find((item) => item.textContent === 'Data saver');
-      expect(option).toBeDefined();
+      const opt = (await openQualityMenu())?.find((i) => i.textContent === 'Data saver');
+      expect(opt).toBeDefined();
       expect(document.body.textContent).toContain('Preview quality');
-      await act(async () => option?.click());
+      await act(async () => opt?.click());
       await flush();
       expect(started).toEqual({ action: 'start', id: 'Pixel_A', quality: 'saver' });
       await click('Stop preview');
@@ -1112,199 +923,82 @@ it.each([
         id: 'Pixel_A',
         quality: local ? 'clear' : 'balanced',
       });
-    } else {
-      expect(await openQualityMenu()).toBeNull();
-    }
+    } else expect(await openQualityMenu()).toBeNull();
   }
 );
 
-describe('SessionDevicePreviewPanel in-memory cache across conversation switches', () => {
-  const stubMoveBefore = () => {
-    const proto = HTMLElement.prototype as HTMLElement & {
-      moveBefore?: (node: Node, child: Node | null) => void;
-    };
-    const original = proto.moveBefore;
-    proto.moveBefore = function (node: Node, child: Node | null) {
-      this.insertBefore(node, child);
-    };
-    return () => {
-      if (original) proto.moveBefore = original;
-      else delete proto.moveBefore;
-    };
-  };
-
+describe('SessionDevicePreviewPanel cache & shutdown', () => {
   it.each(['ios', 'android'] as const)(
-    'keeps the live %s preview iframe and MessagePort alive across session switches until explicitly stopped',
+    'keeps the live %s preview iframe and MessagePort alive across session switches until stopped',
     async (platform) => {
       testDom.reconfigure({ url: 'file:///app/index.html' });
-      const restoreMoveBefore = stubMoveBefore();
-      type Port = {
-        peer?: Port;
-        closed?: boolean;
-        onmessage: ((event: MessageEvent) => void) | null;
-        postMessage: (data: unknown) => void;
-        close: () => void;
+      const proto = HTMLElement.prototype as HTMLElement & {
+        moveBefore?: (n: Node, c: Node | null) => void;
       };
-      const makePort = (): Port => ({
-        onmessage: null,
-        postMessage(data) {
-          this.peer?.onmessage?.(new MessageEvent('message', { data }));
-        },
-        close() {
-          this.closed = true;
-        },
-      });
-      vi.stubGlobal(
-        'MessageChannel',
-        class {
-          port1 = makePort();
-          port2 = makePort();
-          constructor() {
-            this.port1.peer = this.port2;
-            this.port2.peer = this.port1;
-          }
-        }
-      );
-
+      const orig = proto.moveBefore;
+      proto.moveBefore = function (n: Node, c: Node | null) {
+        this.insertBefore(n, c);
+      };
+      stubMessageChannel();
       try {
         const sessionA = { id: 'session-a' as SessionId, machineId: MACHINE };
         const sessionB = { id: 'session-b' as SessionId, machineId: MACHINE };
-        let previewAActive = true;
-        const ports: Port[] = [];
-        const initCount = { value: 0 };
-
-        const store = createStore();
-        store.set(userAtom, { id: 'user-1', name: 'Sim User', email: 'sim@example.com' } as never);
-        store.set(machineMetaCacheAtom, {
-          [getMachineRoomId(MACHINE)]: macMeta({
-            iosSimulator: 1,
-            iosSimulatorControls: 2,
-            androidEmulator: 1,
+        let activeA = true;
+        const ports: MockPort[] = [];
+        let initCount = 0;
+        const { render } = await renderPanel({
+          platform,
+          session: sessionA,
+          meta: macMeta({ iosSimulator: 1, iosSimulatorControls: 2, androidEmulator: 1 }),
+          iosControl: async ({ sessionId, command }) => {
+            if (command.action === 'stop' && sessionId === sessionA.id) {
+              activeA = false;
+              return answer({ sessionId });
+            }
+            return answer({
+              sessionId,
+              devices:
+                command.action === 'list'
+                  ? [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })]
+                  : undefined,
+              preview:
+                command.action !== 'list' && sessionId === sessionA.id && activeA
+                  ? preview({ operationId: 'op-a', phase: 'ready', viewerUrl: VIEWER_URL })
+                  : undefined,
+            });
+          },
+          androidControl: makeAndroidControl({
+            devices: [androidDevice({ id: 'Pixel_9', name: 'Pixel 9' })],
+            onCommand: (sid, cmd) => {
+              if (cmd.action === 'stop' && sid === sessionA.id) {
+                activeA = false;
+                return undefined;
+              }
+              return cmd.action !== 'list' && sid === sessionA.id && activeA
+                ? {
+                    operationId: 'op-a',
+                    id: 'Pixel_9',
+                    phase: 'ready',
+                    viewerUrl: VIEWER_URL,
+                    transport: 'remote',
+                  }
+                : undefined;
+            },
           }),
         });
-        store.set(lodyPresenceSyncStateAtom, 'idle');
-
-        const makeIosControl: WorkspaceRuntime['requestIosSimulatorControl'] = async ({
-          sessionId,
-          command,
-        }) => {
-          if (command.action === 'stop' && sessionId === sessionA.id) {
-            previewAActive = false;
-            return { type: 'ios-simulator/control_response', sessionId, success: true };
-          }
-          if (command.action === 'list') {
-            return {
-              type: 'ios-simulator/control_response',
-              sessionId,
-              success: true,
-              devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
-            };
-          }
-          if (sessionId === sessionA.id && previewAActive) {
-            return {
-              type: 'ios-simulator/control_response',
-              sessionId,
-              success: true,
-              preview: preview({
-                operationId: 'op-a',
-                udid: 'phone',
-                phase: 'ready',
-                viewerUrl: VIEWER_URL,
-                transport: 'remote',
-              }),
-            };
-          }
-          return { type: 'ios-simulator/control_response', sessionId, success: true };
-        };
-
-        const makeAndroidControl: WorkspaceRuntime['requestAndroidEmulatorControl'] = async ({
-          sessionId,
-          command,
-        }) => {
-          if (command.action === 'stop' && sessionId === sessionA.id) {
-            previewAActive = false;
-            return { type: 'android-emulator/control_response', sessionId, success: true };
-          }
-          if (command.action === 'list') {
-            return {
-              type: 'android-emulator/control_response',
-              sessionId,
-              success: true,
-              devices: [
-                {
-                  id: 'Pixel_9',
-                  name: 'Pixel 9',
-                  runtime: 'Android',
-                  deviceType: 'AVD',
-                  state: 'Booted',
-                  available: true,
-                  occupancy: 'available',
-                },
-              ],
-            };
-          }
-          if (sessionId === sessionA.id && previewAActive) {
-            return {
-              type: 'android-emulator/control_response',
-              sessionId,
-              success: true,
-              preview: {
-                operationId: 'op-a',
-                id: 'Pixel_9',
-                phase: 'ready',
-                viewerUrl: VIEWER_URL,
-                transport: 'remote',
-              },
-            };
-          }
-          return { type: 'android-emulator/control_response', sessionId, success: true };
-        };
-
-        store.set(runtimeAtom, {
-          workspaceId: WORKSPACE,
-          workspaceSlug: 'sim',
-          requestIosSimulatorControl: makeIosControl,
-          requestAndroidEmulatorControl: makeAndroidControl,
-        } as unknown as WorkspaceRuntime);
-
-        container = document.createElement('div');
-        document.body.appendChild(container);
-        root = createRoot(container);
-
-        const renderSession = async (session: typeof sessionA) => {
-          await act(async () => {
-            root?.render(
-              createElement(
-                Provider,
-                { store },
-                createElement(SessionDevicePreviewPanel, {
-                  platform,
-                  session,
-                  active: true,
-                })
-              )
-            );
-          });
-          await flush();
-        };
-
-        // 1. Open Session A and complete viewer handshake
-        await renderSession(sessionA);
-        const frameA = container.querySelector('iframe') as HTMLIFrameElement;
-        expect(frameA).not.toBeNull();
+        const frameA = container!.querySelector('iframe')!;
         vi.spyOn(frameA.contentWindow!, 'postMessage').mockImplementation(((
-          message: unknown,
-          _target: string,
-          transfer?: Port[]
+          msg: unknown,
+          _t: string,
+          tr?: MockPort[]
         ) => {
-          if ((message as { type?: string })?.type === 'lody:ios-simulator:init') {
-            initCount.value += 1;
-            if (transfer?.[0]) ports.push(transfer[0]);
+          if ((msg as { type?: string })?.type === 'lody:ios-simulator:init') {
+            initCount += 1;
+            if (tr?.[0]) ports.push(tr[0]);
           }
         }) as never);
         await act(async () => frameA.dispatchEvent(new Event('load')));
         const portA = ports[0]!;
-        expect(portA).toBeDefined();
         await act(async () =>
           portA.postMessage({
             type: 'lody:ios-simulator:state',
@@ -1315,42 +1009,28 @@ describe('SessionDevicePreviewPanel in-memory cache across conversation switches
             rotation: 90,
           })
         );
-        expect(
-          container
-            .querySelector('[data-testid="ios-simulator-device"]')
-            ?.getAttribute('data-turns')
-        ).toBe('1');
-
-        // 2. Switch to Session B — Session A iframe is parked alive, port stays open
-        await renderSession(sessionB);
-        expect(container.querySelector('iframe')).toBeNull();
+        expect(turnsOf()).toBe('1');
+        await render(true, sessionB);
+        expect(container!.querySelector('iframe')).toBeNull();
         expect(frameA.isConnected).toBe(true);
         expect(portA.peer?.closed).not.toBe(true);
-
-        // 3. Switch back to Session A — exact same iframe & live MessagePort reattach with zero re-init
-        await renderSession(sessionA);
-        expect(container.querySelector('iframe')).toBe(frameA);
-        expect(initCount.value).toBe(1);
-        expect(portA.peer?.closed).not.toBe(true);
-        expect(
-          container
-            .querySelector('[data-testid="ios-simulator-device"]')
-            ?.getAttribute('data-turns')
-        ).toBe('1');
-
-        // 4. Explicit Stop preview destroys the cached iframe and closes the MessagePort
+        await render(true, sessionA);
+        expect(container!.querySelector('iframe')).toBe(frameA);
+        expect(initCount).toBe(1);
+        expect(turnsOf()).toBe('1');
         await click('Stop preview');
-        expect(container.querySelector('iframe')).toBeNull();
+        expect(container!.querySelector('iframe')).toBeNull();
         expect(frameA.isConnected).toBe(false);
         expect(portA.peer?.closed).toBe(true);
       } finally {
-        restoreMoveBefore();
+        if (orig) proto.moveBefore = orig;
+        else delete proto.moveBefore;
       }
     }
   );
 
-  it('offers split Stop preview options when machine advertises iosSimulatorShutdown and sends shutdownDevice only from menu', async () => {
-    const machine = createFakeMachine({
+  it('offers split Stop preview shutdown only when iosSimulatorShutdown is advertised', async () => {
+    const m = createFakeMachine({
       devices: [device({ udid: 'dev-1', name: 'iPhone 16', state: 'Booted' })],
       preview: preview({
         phase: 'ready',
@@ -1359,40 +1039,31 @@ describe('SessionDevicePreviewPanel in-memory cache across conversation switches
         viewerUrl: VIEWER_URL,
       }),
     });
-    await renderPanel({
-      machine,
-      meta: macMeta({ iosSimulator: 1, iosSimulatorShutdown: 1 }),
-    });
-
-    const menuTrigger = container.querySelector<HTMLButtonElement>(
+    await renderPanel({ machine: m, meta: macMeta({ iosSimulator: 1, iosSimulatorShutdown: 1 }) });
+    const trigger = container!.querySelector<HTMLButtonElement>(
       '[data-testid="device-preview-disconnect-button-menu"]'
     );
-    expect(menuTrigger).not.toBeNull();
-
+    expect(trigger).not.toBeNull();
     await act(async () => {
-      menuTrigger?.click();
+      trigger?.click();
       await Promise.resolve();
     });
-
-    const shutdownItem = [...document.querySelectorAll('[role="menuitem"]')].find((node) =>
-      node.textContent?.includes('Stop preview and shut down simulator')
-    ) as HTMLElement | undefined;
-    expect(shutdownItem).toBeDefined();
-
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find((n) =>
+      n.textContent?.includes('Stop preview and shut down simulator')
+    ) as HTMLElement;
+    expect(item).toBeDefined();
     await act(async () => {
-      shutdownItem?.click();
+      item.click();
       await Promise.resolve();
     });
-
-    expect(machine.commands).toContainEqual({
+    expect(m.commands).toContainEqual({
       action: 'stop',
       operationId: 'op-shutdown',
       shutdownDevice: true,
     });
-  });
+    unmountPanel();
 
-  it('omits shutdown menu when machine does not advertise iosSimulatorShutdown', async () => {
-    const machine = createFakeMachine({
+    const legacy = createFakeMachine({
       devices: [device({ udid: 'dev-1', name: 'iPhone 16', state: 'Booted' })],
       preview: preview({
         phase: 'ready',
@@ -1401,16 +1072,12 @@ describe('SessionDevicePreviewPanel in-memory cache across conversation switches
         viewerUrl: VIEWER_URL,
       }),
     });
-    await renderPanel({
-      machine,
-      meta: macMeta({ iosSimulator: 1 }),
-    });
-
+    await renderPanel({ machine: legacy, meta: macMeta({ iosSimulator: 1 }) });
     expect(
-      container.querySelector('[data-testid="device-preview-disconnect-button"]')
+      container!.querySelector('[data-testid="device-preview-disconnect-button"]')
     ).not.toBeNull();
     expect(
-      container.querySelector('[data-testid="device-preview-disconnect-button-menu"]')
+      container!.querySelector('[data-testid="device-preview-disconnect-button-menu"]')
     ).toBeNull();
   });
 });

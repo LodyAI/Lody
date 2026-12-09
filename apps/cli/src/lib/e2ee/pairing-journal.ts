@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, rm } from 'node:fs/promises';
@@ -6,18 +7,26 @@ import { DatabaseSync } from 'node:sqlite';
 import { Data, Effect, Result, type Scope } from 'effect';
 import { z } from 'zod';
 import {
-  LocalE2eePrepareRequestSchema,
-  LocalE2eePrepareResponseSchema,
+  genesisCheckpointMatches,
+  localE2eeApproverPinsShape,
+  LocalE2eePrepareResponseV2Schema,
 } from '@lody/shared/e2ee-local-pairing';
 import {
+  signDeviceCredentialBindingV2,
+  verifyDeviceCredentialBindingV2,
+} from '@lody/shared/e2ee-device-signature';
+import {
+  authenticateBackwardChain,
   Bytes,
   decodeRecord,
+  deviceIdOf,
+  evidenceKeyBundle,
   hashRecordBytes,
+  hasVerifiedTip,
+  joinAnchorOf,
+  possessionDigestOf,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
-  verifyDeviceCredentialBinding,
-  possessionSigningBytes,
-  verifySignature,
+  verifyDeviceEvidence,
   verifyLedgerEffect,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
@@ -42,9 +51,18 @@ const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const raw = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 // Existing INTEGER state; no schema/version migration or original-byte mutation.
 const SUPERSEDED_GENERATION = -1;
-const ContextSchema = LocalE2eePrepareRequestSchema.omit({ type: true });
+/** The v2 handoff (formats-v1 §16.2) without its `type`: approver pins, checkpoint and session. */
+const ContextSchema = z
+  .object({
+    version: z.literal(2),
+    ...localE2eeApproverPinsShape,
+    membershipId: z.string().regex(/^[0-9a-f]{32}$/),
+    pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
+  })
+  .strict()
+  .refine(genesisCheckpointMatches);
 export type MachinePairingContext = z.infer<typeof ContextSchema>;
-const MaterialSchema = LocalE2eePrepareResponseSchema.omit({
+const MaterialSchema = LocalE2eePrepareResponseV2Schema.omit({
   ok: true,
   type: true,
   machineId: true,
@@ -82,6 +100,7 @@ type Row = {
   context: string;
   material: string | null;
   admission: Uint8Array | null;
+  admission_position: number | null;
   creating: number;
 };
 
@@ -119,7 +138,7 @@ export const acquirePairingMutex = Effect.fnUntraced(function* (directory: strin
   yield* Effect.acquireRelease(
     sql(() => {
       try {
-        mutex.exec('BEGIN EXCLUSIVE');
+        mutex.exec('PRAGMA busy_timeout=500; BEGIN EXCLUSIVE');
       } catch (cause) {
         throw failure('busy', cause);
       }
@@ -150,7 +169,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       db.exec('BEGIN IMMEDIATE');
       try {
         db.exec(
-          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,admission BLOB,creating INTEGER NOT NULL DEFAULT 0); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=3; PRAGMA application_id=1279602762'
+          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,admission BLOB,admission_position INTEGER,creating INTEGER NOT NULL DEFAULT 0); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=3; PRAGMA application_id=1279602762'
         );
         db.exec('COMMIT');
       } catch (cause) {
@@ -158,10 +177,16 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         throw cause;
       }
     } else if (version !== 3 || id !== 1279602762) throw failure('corrupt');
+    const columns = db.prepare('PRAGMA table_info(pairings)').all() as Array<{ name?: string }>;
+    if (!columns.some((col) => col.name === 'admission_position')) {
+      db.exec('ALTER TABLE pairings ADD COLUMN admission_position INTEGER');
+    }
   });
   const read = (session: string) =>
     db
-      .prepare('SELECT context,material,admission,creating FROM pairings WHERE session=?')
+      .prepare(
+        'SELECT context,material,admission,admission_position,creating FROM pairings WHERE session=?'
+      )
       .get(session) as Row | undefined;
   const context = (input: MachinePairingContext) => {
     const parsed = ContextSchema.safeParse(input);
@@ -178,39 +203,48 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       throw failure('corrupt');
     return { expected, row, material: parsed.data };
   };
-  const verifyMaterial = (expected: MachinePairingContext, material: MachinePairingMaterial) => {
+  /** The material's key bundle, once its possess/v3 evidence (formats-v1 §5.3) and its P-384
+   * credential binding v2 (§15) both verify for this exact context. */
+  const verifyMaterial = Effect.fnUntraced(function* (
+    expected: MachinePairingContext,
+    material: MachinePairingMaterial
+  ) {
     const genesis = Result.getOrThrow(Bytes.genesisHash(raw(expected.genesisHash)));
-    const signingPublicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(raw(material.signingPublicKey))
-    );
-    const bound = verifyDeviceCredentialBinding(
-      {
-        genesis,
-        pairingSessionId: raw(expected.pairingSessionId),
-        signingPublicKey,
-        credentialHash: raw(material.credentialHash),
-      },
-      raw(material.bindingSignature)
-    );
-    const possession = Result.getOrThrow(
-      possessionSigningBytes({
-        genesis,
-        targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-        signingPublicKey,
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(material.encryptionPublicKey))
-        ),
-        kind: 'machine',
-        machineId: expected.machineId,
-      })
-    );
+    const evidence = raw(material.possessionEvidenceHex);
+    const keyBundle = evidenceKeyBundle(evidence);
     if (
-      Result.isFailure(bound) ||
+      material.pairingSessionId !== expected.pairingSessionId ||
+      Result.isFailure(keyBundle) ||
+      hex(deviceIdOf(keyBundle.success)) !== material.deviceId ||
       Result.isFailure(
-        verifySignature(signingPublicKey.toBytes(), possession, raw(material.possessionSignature))
+        verifyDeviceEvidence(evidence, {
+          genesis,
+          targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
+          kind: 'machine',
+          machineId: expected.machineId,
+          keyBundle: keyBundle.success,
+          possessionDigest: possessionDigestOf(evidence),
+        })
       )
     )
-      throw failure('corrupt');
+      return yield* failure('corrupt');
+    const bound = yield* verifyDeviceCredentialBindingV2(
+      {
+        genesis: genesis.toBytes(),
+        pairingSessionId: raw(expected.pairingSessionId),
+        deviceId: raw(material.deviceId),
+        credentialHash: raw(material.credentialHash),
+      },
+      keyBundle.success.signingPublicKey,
+      raw(material.bindingSignature)
+    ).pipe(Effect.mapError((cause) => failure('storage', cause)));
+    if (!bound) return yield* failure('corrupt');
+    return keyBundle.success;
+  });
+  /** Transport key of a retained material's device, read from its own evidence. */
+  const materialTransport = (material: MachinePairingMaterial) => {
+    const bundle = evidenceKeyBundle(raw(material.possessionEvidenceHex));
+    return Result.isSuccess(bundle) ? hex(bundle.success.transportPublicKey) : null;
   };
   return {
     /** Look up the retained membershipId for a published machine identity. */
@@ -225,7 +259,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             ctx.success &&
             mat.success &&
             ctx.data.genesisHash === genesisHash &&
-            mat.data.signingPublicKey === signingPublicKey
+            materialTransport(mat.data) === signingPublicKey
           )
             return ctx.data.membershipId;
           return null;
@@ -280,14 +314,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             if (!prior.success) throw failure('corrupt');
             if (
               (
-                [
-                  'accountId',
-                  'workspaceId',
-                  'machineId',
-                  'genesisHash',
-                  'genesisRecordHex',
-                  'membershipId',
-                ] as const
+                ['accountId', 'workspaceId', 'machineId', 'genesisHash', 'membershipId'] as const
               ).some((key) => prior.data[key] !== expected[key])
             )
               throw failure('conflict');
@@ -358,11 +385,13 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         }
       }
       if (missing && original.creating) {
+        // Node custody names each credential by its device's deviceId, which the
+        // published material carries.
         const published = yield* sql(() =>
           db
             .prepare('SELECT material FROM pairings WHERE material IS NOT NULL')
             .all()
-            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))))
+            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))).deviceId)
         );
         const names = yield* io(async () => {
           try {
@@ -374,9 +403,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         });
         const scopedName = (key: string) =>
           `device-credential-${expected.genesisHash}-${key}.sealed`;
-        const publishedNames = new Set(
-          published.map((value) => scopedName(value.signingPublicKey))
-        );
+        const publishedNames = new Set(published.map(scopedName));
         // Old published credentials survive deliberate replacement. Only a
         // credential outside that history belongs to the unfinished generation.
         if (
@@ -414,19 +441,18 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       const custody = yield* acquireCustody;
       const device = yield* reopen ? custody.openDevice(genesis) : custody.createDevice(genesis);
       const credential = yield* reopen
-        ? custody.deviceCredential(genesis, device.publicKey).pipe(
+        ? custody.deviceCredential(genesis, device.deviceId).pipe(
             Effect.map((value) => ({
               credentialHash: createHash('sha256').update(raw(value)).digest('hex'),
             }))
           )
-        : custody.prepareDeviceCredential(genesis, device.publicKey);
+        : custody.prepareDeviceCredential(genesis, device.deviceId);
       if (reopen) {
         const prior = yield* sql(() =>
           MaterialSchema.parse(JSON.parse(String(original.retained?.material)))
         );
         if (
-          prior.signingPublicKey !== hex(device.publicKey.toBytes()) ||
-          prior.encryptionPublicKey !== hex(device.enc.toBytes()) ||
+          prior.deviceId !== hex(device.deviceId) ||
           prior.credentialHash !== credential.credentialHash
         )
           return yield* failure('corrupt');
@@ -436,25 +462,25 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const admission = yield* prepareDeviceAdmission({
           genesis,
           membershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-          encryptionPublicKey: device.enc,
           kind: 'machine',
           machineId: expected.machineId,
-          signer: device,
+          signer: device.ledgerSigner,
         });
-        const binding = yield* signDeviceCredentialBinding({
-          genesis,
-          pairingSessionId: raw(expected.pairingSessionId),
-          signingPublicKey: device.publicKey,
-          credentialHash: raw(credential.credentialHash),
-          signer: device,
-        });
+        const binding = yield* signDeviceCredentialBindingV2(
+          {
+            genesis: genesis.toBytes(),
+            pairingSessionId: raw(expected.pairingSessionId),
+            credentialHash: raw(credential.credentialHash),
+          },
+          device.ledgerSigner
+        ).pipe(Effect.mapError((cause) => failure('storage', cause)));
         const material: MachinePairingMaterial = {
+          version: 2,
           pairingSessionId: expected.pairingSessionId,
-          signingPublicKey: hex(device.publicKey.toBytes()),
-          encryptionPublicKey: hex(device.enc.toBytes()),
+          deviceId: hex(device.deviceId),
+          possessionEvidenceHex: hex(admission.evidence),
           credentialHash: credential.credentialHash,
-          possessionSignature: hex(admission.possessionSignature.toBytes()),
-          bindingSignature: hex(binding.toBytes()),
+          bindingSignature: hex(binding),
           protection: custody.protection,
         };
         yield* sql(() => {
@@ -498,17 +524,16 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
           }
         });
       }
-      return yield* sql(() => {
-        const { material } = load(expected);
-        verifyMaterial(expected, material);
-        if (
-          material.signingPublicKey !== hex(device.publicKey.toBytes()) ||
-          material.encryptionPublicKey !== hex(device.enc.toBytes()) ||
-          material.credentialHash !== credential.credentialHash
-        )
-          throw failure('corrupt');
-        return material;
-      });
+      const { material } = yield* sql(() => load(expected));
+      const bundle = yield* verifyMaterial(expected, material);
+      if (
+        material.deviceId !== hex(device.deviceId) ||
+        hex(bundle.transportPublicKey) !== hex(device.publicKey.toBytes()) ||
+        hex(bundle.encryptionPublicKey) !== hex(device.enc.toBytes()) ||
+        material.credentialHash !== credential.credentialHash
+      )
+        return yield* failure('corrupt');
+      return material;
     }),
     /** Read the current published context pinned by the OS-user socket before
      * any Fleet ownership change. Historical originals remain internal evidence. */
@@ -517,106 +542,236 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const row = read(sessionId);
         const current = db.prepare('SELECT session FROM current_identity WHERE singleton=1').get();
         if (!row || current?.session !== sessionId) throw failure('conflict');
-        return load(context(ContextSchema.parse(JSON.parse(row.context))));
+        const loaded = load(context(ContextSchema.parse(JSON.parse(row.context))));
+        const sameDeviceRows = db
+          .prepare(
+            'SELECT context,material FROM pairings WHERE material IS NOT NULL ORDER BY rowid ASC'
+          )
+          .all() as Array<{ context: string; material: string }>;
+        let anchor = {
+          checkpointPosition: loaded.expected.checkpointPosition,
+          checkpointHash: loaded.expected.checkpointHash,
+        };
+        for (const priorRow of sameDeviceRows) {
+          const priorMaterial = MaterialSchema.parse(JSON.parse(priorRow.material));
+          if (priorMaterial.deviceId !== loaded.material.deviceId) continue;
+          const priorContext = context(ContextSchema.parse(JSON.parse(priorRow.context)));
+          if (
+            priorContext.genesisHash === loaded.expected.genesisHash &&
+            priorContext.workspaceId === loaded.expected.workspaceId
+          ) {
+            anchor = {
+              checkpointPosition: priorContext.checkpointPosition,
+              checkpointHash: priorContext.checkpointHash,
+            };
+            break;
+          }
+        }
+        const admissionHash =
+          loaded.row.admission instanceof Uint8Array
+            ? hex(hashRecordBytes(loaded.row.admission).toBytes())
+            : null;
+        const admissionPosition =
+          typeof loaded.row.admission_position === 'number' &&
+          Number.isSafeInteger(loaded.row.admission_position) &&
+          loaded.row.admission_position >= 0
+            ? loaded.row.admission_position
+            : null;
+        return { ...loaded, anchor, admissionHash, admissionPosition };
       }),
     /** Core already authenticated these original records. Success additionally
-     * requires a retained original admission and the current personal frontend's
-     * same-member authority. A later local frontend never replaces the original signer. */
+     * requires a retained original admission, the approving device's current same-member
+     * personal authority with the P-384 key the handoff pinned, and the pinned checkpoint
+     * in this history. A later local approver never replaces the original signer. */
     confirm: Effect.fnUntraced(function* (
       input: MachinePairingContext,
       view: LedgerView,
-      records: readonly Uint8Array[]
+      recordsOrAdmission:
+        | readonly Uint8Array[]
+        | { readonly admissionRecord: Uint8Array | null; readonly position: number | null }
     ) {
-      yield* sql(() => load(input));
-      const audited = yield* verifyLedgerEffect({
-        anchor: view.genesis,
-        records,
-        checkpoint: { head: view.head, length: view.length },
-      });
+      const { expected, material } = yield* sql(() => load(input));
+      const bundle = yield* verifyMaterial(expected, material);
+      const viewAnchor = yield* Effect.fromResult(joinAnchorOf(view));
+      let audited: LedgerView;
+      let candidateRecords: readonly Uint8Array[];
+      let recordBasePosition = 0;
+      if (Array.isArray(recordsOrAdmission)) {
+        const records = recordsOrAdmission as readonly Uint8Array[];
+        if (viewAnchor === null && records.length === view.length) {
+          audited = yield* verifyLedgerEffect({
+            anchor: view.genesis,
+            records,
+            checkpoint: { head: view.head, length: view.length },
+          });
+          recordBasePosition = 0;
+        } else {
+          if (viewAnchor === null) return yield* failure('conflict');
+          const anchorPosition = viewAnchor.position + 1;
+          if (records.length !== view.length - anchorPosition) return yield* failure('conflict');
+          yield* Effect.fromResult(authenticateBackwardChain(records, view.head));
+          const anchorRecordBody = yield* Effect.fromResult(decodeRecord(records[0]!));
+          if (
+            anchorRecordBody.body.type !== 'ordinary' ||
+            anchorRecordBody.body.operation.type !== 'checkpoint' ||
+            anchorRecordBody.body.operation.parentPosition !== viewAnchor.position ||
+            !anchorRecordBody.body.previousHash.equals(viewAnchor.head) ||
+            !anchorRecordBody.body.operation.stateDigest.equals(viewAnchor.stateDigest)
+          ) {
+            return yield* failure('conflict');
+          }
+          audited = view;
+          recordBasePosition = anchorPosition;
+        }
+        candidateRecords = records;
+      } else {
+        const streamed = recordsOrAdmission as {
+          readonly admissionRecord: Uint8Array | null;
+          readonly position: number | null;
+        };
+        if (!streamed.admissionRecord || streamed.position === null) {
+          return yield* failure('not-admitted');
+        }
+        const admittedOnChain = Result.getOrElse(
+          hasVerifiedTip(view, {
+            head: hashRecordBytes(streamed.admissionRecord),
+            length: streamed.position + 1,
+          }),
+          () => false
+        );
+        if (!admittedOnChain) return yield* failure('conflict');
+        audited = view;
+        candidateRecords = [streamed.admissionRecord];
+        recordBasePosition = streamed.position;
+      }
+      const preparations = yield* sql(
+        () =>
+          db
+            .prepare(
+              'SELECT session,context,material,admission FROM pairings WHERE material IS NOT NULL'
+            )
+            .all() as Array<{
+            session: string;
+            context: string;
+            material: string;
+            admission: Uint8Array | null;
+          }>
+      );
+      const verified: Array<{
+        prior: MachinePairingContext;
+        material: MachinePairingMaterial;
+        admission: Uint8Array | null;
+      }> = [];
+      for (const original of preparations) {
+        const parsedRow = yield* Effect.result(
+          Effect.gen(function* () {
+            const prior = yield* sql(() =>
+              context(ContextSchema.parse(JSON.parse(original.context)))
+            );
+            const retained = yield* sql(() => MaterialSchema.parse(JSON.parse(original.material)));
+            yield* verifyMaterial(prior, retained);
+            return { prior, material: retained, admission: original.admission };
+          })
+        );
+        if (Result.isFailure(parsedRow)) {
+          if (original.session === expected.pairingSessionId) {
+            return yield* parsedRow.failure;
+          }
+          continue;
+        }
+        verified.push(parsedRow.success);
+      }
       yield* sql(() => {
-        const { expected, row, material } = load(input);
-        verifyMaterial(expected, material);
+        const { row } = load(input);
         if (hex(view.genesis.toBytes()) !== expected.genesisHash) throw failure('conflict');
         const current = db.prepare('SELECT session FROM current_identity WHERE singleton=1').get();
         if (current?.session !== expected.pairingSessionId) throw failure('conflict');
         const state = audited.inspectState(),
-          own = state.devices.get(material.signingPublicKey),
-          frontend = state.devices.get(expected.frontendSigningPublicKey);
+          own = deviceByTransportKey(state, bundle.transportPublicKey),
+          approver = [...state.devices.values()].find(
+            (device) => hex(device.deviceId.toBytes()) === expected.approverDeviceId
+          );
         if (
-          !frontend ||
-          frontend.kind !== 'personal' ||
-          hex(frontend.membershipId.toBytes()) !== expected.membershipId
+          !approver ||
+          approver.kind !== 'personal' ||
+          hex(approver.membershipId.toBytes()) !== expected.membershipId ||
+          hex(approver.keyBundle.signingPublicKey) !== expected.approverSigningPublicKey
         )
           throw failure('not-admitted');
+        const checkpointHeld =
+          expected.checkpointPosition === 0
+            ? expected.checkpointHash === expected.genesisHash
+            : expected.checkpointPosition < audited.length &&
+              Result.getOrElse(
+                hasVerifiedTip(audited, {
+                  head: Result.getOrThrow(Bytes.recordHash(raw(expected.checkpointHash))),
+                  length: expected.checkpointPosition + 1,
+                }),
+                () => false
+              );
+        if (!checkpointHeld) throw failure('conflict');
         if (
           !own ||
           own.kind !== 'machine' ||
           own.machineId !== expected.machineId ||
+          hex(own.deviceId.toBytes()) !== material.deviceId ||
           hex(own.membershipId.toBytes()) !== expected.membershipId ||
-          hex(own.encryptionPublicKey.toBytes()) !== material.encryptionPublicKey ||
           !state.members.has(expected.membershipId)
         )
           throw failure('not-admitted');
-        // The same-user socket pins the CURRENT frontend/session. An interrupted
-        // first activation may be continued by a different active personal device
-        // of the same member, but the original admission must still match a
-        // retained preparation from its actual signer, including the credential.
-        const preparations = db
-          .prepare(
-            'SELECT context,material,admission,creating FROM pairings WHERE material IS NOT NULL'
-          )
-          .all() as Row[];
-        const found = records.find((record) => {
+        // An interrupted first activation may be continued by a different active personal
+        // device of the same member, but the original admission must still match a retained
+        // preparation from its actual signer, including the credential.
+        const foundIndex = candidateRecords.findIndex((record) => {
           const body = Result.getOrThrow(decodeRecord(record)).body;
           return (
             body.type === 'ordinary' &&
             body.operation.type === 'admitDevice' &&
             body.operation.kind === 'machine' &&
             body.operation.machineId === expected.machineId &&
-            hex(body.operation.signingPublicKey.toBytes()) === material.signingPublicKey &&
-            hex(body.operation.encryptionPublicKey.toBytes()) === material.encryptionPublicKey &&
-            hex(body.operation.possessionSignature.toBytes()) === material.possessionSignature &&
-            preparations.some((original) => {
-              const prior = context(ContextSchema.parse(JSON.parse(original.context)));
+            hex(deviceIdOf(body.operation.keyBundle)) === material.deviceId &&
+            verified.some(({ prior, material: retained, admission }) => {
               if (
                 prior.machineId !== expected.machineId ||
                 prior.accountId !== expected.accountId ||
                 prior.workspaceId !== expected.workspaceId ||
                 prior.genesisHash !== expected.genesisHash ||
-                prior.genesisRecordHex !== expected.genesisRecordHex ||
                 prior.membershipId !== expected.membershipId ||
-                prior.frontendSigningPublicKey !== hex(body.signer.toBytes())
+                hex(body.signer.toBytes()) !== prior.approverDeviceId ||
+                // Evidence signatures are randomized, so two sessions of one device carry
+                // different evidence bytes; the deviceId commits to every key instead.
+                retained.deviceId !== material.deviceId ||
+                retained.credentialHash !== material.credentialHash
               )
                 return false;
-              const retained = load(prior);
-              verifyMaterial(prior, retained.material);
-              if (
-                retained.material.signingPublicKey !== material.signingPublicKey ||
-                retained.material.encryptionPublicKey !== material.encryptionPublicKey ||
-                retained.material.credentialHash !== material.credentialHash ||
-                retained.material.possessionSignature !== material.possessionSignature
-              )
-                return false;
-              if (
-                retained.row.admission &&
-                !hashRecordBytes(retained.row.admission).equals(hashRecordBytes(record))
-              )
+              if (admission && !hashRecordBytes(admission).equals(hashRecordBytes(record)))
                 throw failure('conflict');
               return true;
             })
           );
         });
-        if (!found) throw failure('not-admitted');
+        if (foundIndex < 0) throw failure('not-admitted');
+        const found = candidateRecords[foundIndex]!;
+        const foundPosition = recordBasePosition + foundIndex;
         if (row.admission && !hashRecordBytes(row.admission).equals(hashRecordBytes(found)))
           throw failure('conflict');
-        db.prepare('UPDATE pairings SET admission=? WHERE session=? AND admission IS NULL').run(
-          found,
-          expected.pairingSessionId
-        );
+        if (typeof row.admission_position === 'number' && row.admission_position !== foundPosition)
+          throw failure('conflict');
+        db.prepare(
+          'UPDATE pairings SET admission=COALESCE(admission, ?), admission_position=COALESCE(admission_position, ?) WHERE session=?'
+        ).run(found, foundPosition, expected.pairingSessionId);
         const actual = read(expected.pairingSessionId);
-        if (!actual?.admission || !Buffer.from(actual.admission).equals(found))
+        if (
+          !actual?.admission ||
+          !Buffer.from(actual.admission).equals(found) ||
+          actual.admission_position !== foundPosition
+        )
           throw failure('corrupt');
       });
+      return {
+        length: audited.length,
+        headHash: hex(audited.head.toBytes()),
+      };
     }),
   };
 });

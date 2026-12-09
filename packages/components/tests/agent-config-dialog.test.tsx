@@ -30,6 +30,9 @@ import {
 import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { getLodyMachinePresenceKey, type LodyPresenceInstanceId } from '@lody/shared';
 import {
   AgentConfigDialog,
   buildCreateFormFromLinkTarget,
@@ -244,7 +247,8 @@ describe('AgentConfigDialog', () => {
     }),
     onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
-    onOpenChange = vi.fn()
+    onOpenChange = vi.fn(),
+    existingConfigs?: AgentConfigMeta[]
   ) => {
     await act(async () => {
       root?.render(
@@ -255,6 +259,7 @@ describe('AgentConfigDialog', () => {
               onOpenChange={onOpenChange}
               mode={mode}
               machine={machine}
+              existingConfigs={existingConfigs}
               onSubmit={onSubmit}
               onRefreshCapabilities={onRefreshCapabilities}
               onCheckBinaryStatus={onCheckBinaryStatus}
@@ -383,7 +388,7 @@ describe('AgentConfigDialog', () => {
     expect(saved).toEqual([]);
   });
 
-  it('shows the immutable account binding without a sign-in action for managed ChatGPT', async () => {
+  it('allows in-place re-authentication for managed ChatGPT while keeping account mode locked', async () => {
     await renderDialog(
       {
         kind: 'edit',
@@ -397,13 +402,22 @@ describe('AgentConfigDialog', () => {
           codexAuth: { mode: 'chatgpt', profileId: '937c8a40-0e27-4d44-9716-0eb60b26a195' },
         },
       },
-      createMachine('Workstation', { codexAuthProfiles: 1 })
+      createMachine('Workstation', { codexAuthProfiles: 1, acpAuthenticationInteractions: 2 })
     );
 
     expect(document.body.textContent).toContain(
-      'This provider is bound to its ChatGPT account. Add a new provider to use another account.'
+      'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
     );
-    expect(document.body.textContent).not.toContain('Sign in again');
+    expect(findSignInAgainButton()).toBeDefined();
+    const defaultTab = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    expect(
+      defaultTab?.getAttribute('aria-disabled') === 'true' ||
+        defaultTab?.hasAttribute('data-disabled') ||
+        (defaultTab as HTMLButtonElement | undefined)?.disabled === true
+    ).toBe(true);
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
   });
 
   it('shows managed Codex endpoint choices only for capable machines and never saves a key in the form', async () => {
@@ -730,7 +744,7 @@ describe('AgentConfigDialog', () => {
     expect(getSelectedOption()?.textContent).toContain('Kimi Code');
     expect(
       getOptionButtons()
-        .slice(0, 10)
+        .slice(0, 11)
         .map((option) => option.textContent)
     ).toEqual([
       expect.stringContaining('Codex'),
@@ -743,6 +757,7 @@ describe('AgentConfigDialog', () => {
       expect.stringContaining('Devin'),
       expect.stringContaining('Bub'),
       expect.stringContaining('Dimcode'),
+      expect.stringContaining('MiniMax Code'),
     ]);
     expect(getOptionButtons().some((option) => option.textContent?.includes('Lody Agent'))).toBe(
       false
@@ -750,16 +765,7 @@ describe('AgentConfigDialog', () => {
     expect(
       getOptionButtons().some((option) => option.textContent?.includes('DeepSeek over Claude Code'))
     ).toBe(false);
-    expect(
-      getOptionButtons()
-        .slice(10, 14)
-        .map((option) => option.textContent)
-    ).toEqual([
-      expect.stringContaining('GLM over Claude Code'),
-      expect.stringContaining('MiMo over Claude Code'),
-      expect.stringContaining('MiniMax over Claude Code'),
-      expect.stringContaining('Custom command'),
-    ]);
+    expect(getOptionButtons()[11]?.textContent).toContain('Custom command');
     expect(
       listAddableProviders(i18next.t).some(
         (provider) =>
@@ -879,6 +885,37 @@ describe('AgentConfigDialog', () => {
     });
   });
 
+  it('offers no presets to browse while keeping manual provider types', async () => {
+    await renderDialog(
+      { kind: 'create' },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(document.body.textContent).not.toContain('Presets');
+    for (const name of ['GLM over', 'MiMo over', 'MiniMax over']) {
+      expect(getOptionButtons().some((option) => option.textContent?.includes(name))).toBe(false);
+    }
+    expect(listAddableProviders(i18next.t).every((p) => p.cliType === 'builtin')).toBe(true);
+
+    const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search"]');
+    expect(search).not.toBeNull();
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(search, 'glm');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getOptionButtons().some((option) => option.textContent?.includes('GLM over'))).toBe(
+      false
+    );
+
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(search, '');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => getOptionByText('Custom command').click());
+    expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
+  });
+
   it('leaves Lody Agent to its own settings page even while its beta is on', async () => {
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, true);
@@ -914,7 +951,8 @@ describe('AgentConfigDialog', () => {
       { kind: 'create', initialForm: glmForm ?? undefined },
       createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
     );
-    expect(getSelectedOption()?.textContent).toContain('GLM over Claude Code');
+    expect(getSelectedOption()).toBeUndefined();
+    expect(document.body.querySelector('#preset-token')).not.toBeNull();
 
     const customForm = buildCreateFormFromLinkTarget({ kind: 'custom' }, i18next.t);
     await renderDialog(
@@ -1835,5 +1873,218 @@ describe('AgentConfigDialog', () => {
         },
       })
     );
+  });
+
+  it('blocks submit and skips binary probe when target cloud machine is still provisioning', async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-test',
+      machines: [
+        {
+          id: 'cm-prov',
+          workspaceId: 'ws-test',
+          lodyMachineId: machineId,
+          displayName: 'Cloud Box',
+          shape: 'm-4',
+          appliedShape: null,
+          lifecycleState: 'provisioning',
+          powerState: 'waking',
+          provisionStage: 'booting_daemon',
+          provisionStartedAt: 1,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Kimi on Cloud',
+          cliType: 'builtin',
+          agentType: 'kimi',
+        },
+      },
+      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      onSubmit,
+      onCheckBinaryStatus
+    );
+
+    expect(document.body.textContent).toContain('Starting Lody daemon…');
+    expect(document.body.textContent).toContain(
+      'Agent configuration will become available once this cloud machine finishes creating.'
+    );
+    expect(onCheckBinaryStatus).not.toHaveBeenCalled();
+    const createBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Create'
+    );
+    expect(createBtn?.disabled).toBe(true);
+  });
+
+  it('defers binary probe while a ready cloud machine is sleeping and runs it once real presence comes online', async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-test',
+      machines: [
+        {
+          id: 'cm-sleep',
+          workspaceId: 'ws-test',
+          lodyMachineId: machineId,
+          displayName: 'Cloud Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          provisionStage: null,
+          provisionStartedAt: null,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Kimi on Cloud',
+          cliType: 'builtin',
+          agentType: 'kimi',
+        },
+      },
+      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      onSubmit,
+      onCheckBinaryStatus
+    );
+
+    expect(document.body.textContent).toContain('Waking cloud machine…');
+    expect(onCheckBinaryStatus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      const instanceId = 'daemon' as LodyPresenceInstanceId;
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, instanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: Date.now(),
+        },
+      });
+    });
+
+    expect(onCheckBinaryStatus).toHaveBeenCalledWith({
+      machineId,
+      agentType: 'kimi',
+    });
+  });
+
+  it('defaults first Claude provider to Machine default, second to New isolated account, hides binary override, and saves profileSharedAssets', async () => {
+    const firstSaved: AgentConfigSubmitPayload[] = [];
+    const capableMachine = createMachine('Workstation', {
+      agentAccountProfiles: 1,
+      providerSetup: 1,
+    });
+    await renderDialog(
+      { kind: 'create', initialForm: { name: 'Claude 1', cliType: 'builtin', agentType: 'claude' } },
+      capableMachine,
+      async (payload) => {
+        firstSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      []
+    );
+
+    const defaultTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    );
+    const isolatedTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(defaultTabFirst?.getAttribute('aria-selected')).toBe('true');
+    expect(isolatedTabFirst?.getAttribute('aria-selected')).toBe('false');
+    expect(document.querySelector('#builtin-runtime-path')).not.toBeNull();
+    expect(document.querySelector('#profile-shared-assets')).toBeNull();
+
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(firstSaved).toHaveLength(1));
+    expect(firstSaved[0]?.accountProfile).toBeUndefined();
+    expect(firstSaved[0]?.profileSharedAssets).toBeUndefined();
+
+    // When another Claude config already exists, create defaults to New isolated account.
+    act(() => root?.unmount());
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const secondSaved: AgentConfigSubmitPayload[] = [];
+    const existingClaude: AgentConfigMeta = {
+      id: claudeConfigId,
+      machineId,
+      name: 'Claude 1',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+    };
+    await renderDialog(
+      { kind: 'create', initialForm: { name: 'Claude 2', cliType: 'builtin', agentType: 'claude' } },
+      capableMachine,
+      async (payload) => {
+        secondSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [existingClaude]
+    );
+
+    const isolatedTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(isolatedTabSecond?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
+
+    // Switching back to Machine default warns about shared global login.
+    const defaultTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    await act(async () => {
+      defaultTabSecond?.click();
+    });
+    expect(document.body.textContent).toContain('shares its global CLI login');
+
+    await act(async () => {
+      (isolatedTabSecond as HTMLElement | undefined)?.click();
+    });
+    const sharedAssetsSwitch = document.querySelector('#profile-shared-assets') as HTMLElement | null;
+    expect(sharedAssetsSwitch).not.toBeNull();
+    await act(async () => {
+      sharedAssetsSwitch?.click();
+    });
+
+    // Switching to New isolated account emits accountProfile and profileSharedAssets without overrides.
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(secondSaved).toHaveLength(1));
+    expect(secondSaved[0]?.accountProfile).toMatchObject({ mode: 'oauth' });
+    expect(secondSaved[0]?.profileSharedAssets).toBe(true);
+    expect(secondSaved[0]?.runtimeOverrides).toBeUndefined();
   });
 });

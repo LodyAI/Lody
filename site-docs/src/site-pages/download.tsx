@@ -79,7 +79,6 @@ const downloadCopy: Record<
 };
 
 const downloadAlternates = buildLocaleAlternates('/download');
-const nightlyDownloadAlternates = buildLocaleAlternates('/download/nightly');
 
 export function downloadHead(locale: SiteLocale): SiteHead {
   const copy = downloadCopy[locale];
@@ -103,6 +102,7 @@ export function nightlyDownloadHead(locale: SiteLocale): SiteHead {
     description: copy.nightlyDescription,
     path: localizeSitePath('/download/nightly', locale),
     locale: localeCode(locale),
-    alternates: nightlyDownloadAlternates,
+    canonical: false,
+    robots: { index: false, follow: true },
   });
 }

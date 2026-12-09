@@ -536,7 +536,10 @@ function toSession(chat: MobileConversationItem) {
     snoozedUntil: chat.snoozedUntil ?? null,
     settledAt: chat.settledAt ?? null,
     focusRestoredAt: chat.focusRestoredAt ?? null,
-    openedById: chat.openedByRowSessionId ?? chat.openedBySessionId ?? null,
+    openedById:
+      chat.openedByRowSessionId !== undefined
+        ? chat.openedByRowSessionId
+        : (chat.openedBySessionId ?? null),
     isWorking: chat.isWorking === true,
     isWaitingPermission: chat.isWaitingPermission === true,
     canManage: chat.readOnly !== true,

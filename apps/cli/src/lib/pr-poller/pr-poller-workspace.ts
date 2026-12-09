@@ -62,11 +62,13 @@ export interface PrPollerWorkspaceHandle {
     gap: boolean,
     observedAt: number
   ): Promise<void>;
+  /** `members` is the owner plus its contained Tabs, sharing the owner's checkout facts. */
   recordObservations?(
     meta: SessionMeta,
     repoFullName: string,
     observations: readonly PrObservation[],
-    observedAt: number
+    observedAt: number,
+    members?: readonly SessionMeta[]
   ): Promise<void>;
   readonly workspaceId: string;
   /** Local machine identity — the pre-write ownership revalidation predicate. */

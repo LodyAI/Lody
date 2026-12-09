@@ -29,10 +29,13 @@ import {
 } from './drivers/protocol-driver';
 import { v4 as uuidV4 } from 'uuid';
 
-import type { Logger } from '@/utils/logger';
+import { rootLogger, type Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   ProcessCleanupFailed,
+  childTree,
+  terminateTree,
+  waitUntilGone,
   runCommandOk,
   runPromiseSquashedLegacy,
   startProcessLegacy,
@@ -77,7 +80,6 @@ import type {
 } from '@lody/shared';
 
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
-import type { SorbetCustomProviderInput } from '@lody/shared/local-machine-rpc';
 import type {
   LodyPromptSuggestion,
   RateLimitsSnapshot,
@@ -329,7 +331,7 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
 };
 
 export type StartLocalAcpAgentOptions = {
-  codexProfile?: CodexProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   cliType: AgentConfigCliType;
   agentType: string;
   customAcp?: CustomAcpLaunchSpec;
@@ -480,12 +482,13 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
         mergeLoginShellEnv(options.env ?? process.env, await getLoginShellEnvLegacy())
       )
     );
+    const quotaArgs = ['--print', '/usage', '--output-format', 'json'];
     delete env.ELECTRON_RUN_AS_NODE;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(
       runCommandOk({
         command: launch.command,
-        args: ['--print', '/usage', '--output-format', 'json'],
+        args: quotaArgs,
         cwd: os.tmpdir(),
         env,
         timeout: 20_000,
@@ -566,6 +569,37 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
       }
     }
   }
+}
+
+// The connector can start a shared service on a cold launch. EOF disconnects it;
+// fallback signals may target the owned connector PID only, never its Windows process tree.
+async function closeSorbetConnector(proxy: ChildProcess) {
+  proxy.stdin?.end();
+  const owned = childTree(proxy);
+  await runPromiseSquashedLegacy(
+    Effect.gen(function* () {
+      if (!(yield* waitUntilGone(owned, 3000)))
+        yield* terminateTree(owned, { graceMs: 1000, killWaitMs: 3000 });
+    })
+  );
+}
+
+export async function runLocalSorbetProviderOperation<T>(
+  signal: AbortSignal,
+  operation: (stream: Stream) => Promise<T>
+): Promise<T> {
+  const started = await startLocalAcpProtocol(
+    { cliType: 'builtin', agentType: 'sorbet', workdir: os.tmpdir(), logger: rootLogger, signal },
+    async ({ stream, startupAbort }) => ({
+      result: await Promise.race([operation(stream), ...(startupAbort ? [startupAbort] : [])]),
+    }),
+    true,
+    true,
+    undefined,
+    closeSorbetConnector
+  );
+  await closeSorbetConnector(started.agentProcess);
+  return started.result;
 }
 
 export type SessionArchiveResult = StandaloneSessionArchiveResult;
@@ -652,7 +686,8 @@ async function startLocalAcpProtocol<T>(
   startClient: (options: LocalAcpConnectionOptions) => Promise<T>,
   retainCleanupFailure = false,
   sensitiveOutput = false,
-  safeOfflineBeforeInitialization?: () => boolean
+  safeOfflineBeforeInitialization?: () => boolean,
+  cleanupOnFailure?: (child: ChildProcess) => Promise<void>
 ) {
   options.signal?.throwIfAborted();
   // Async resolve so registry agents distributed as a platform binary are
@@ -685,8 +720,8 @@ async function startLocalAcpProtocol<T>(
   };
 
   const baseEnv = withoutElectronBootstrapCredentials(
-    options.codexProfile
-      ? codexProfileEnvironment(options.codexProfile.profile, options.env ?? process.env)
+    options.managedProfile
+      ? buildProfileEnvironment(options.managedProfile, options.env ?? process.env)
       : (options.env ?? process.env)
   );
   // Codex CLI reads config from `~/.codex` by default. E2E and title-agent runs use a temporary,
@@ -782,41 +817,36 @@ async function startLocalAcpProtocol<T>(
 
     captureAcpSpawnStarted(spawnAnalyticsProps);
     let agentProcess: ChildProcess;
-    const releaseProfile =
-      options.codexProfile?.profile.profile.mode === 'chatgpt'
-        ? await registerCodexProfileProcess(options.codexProfile.profile)
-        : undefined;
-    let closeBroker: (() => Promise<void>) | undefined;
-    const releaseResources = async () => {
-      await closeBroker?.();
-      await releaseProfile?.();
-    };
+    let preparedLaunch: PreparedProfileLaunch | undefined;
     try {
-      const prepared = options.codexProfile
-        ? await codexProfileSpawnEnvironment(options.codexProfile, envWithAcpStartup)
-        : { env: envWithAcpStartup, close: undefined };
-      closeBroker = prepared.close;
-      if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+      let spawnEnv = envWithAcpStartup;
+      let spawnArgs = [...attemptArgs];
+      if (options.managedProfile) {
+        preparedLaunch = await prepareProfileSpawn(options.managedProfile, envWithAcpStartup, {
+          mode: 'acp',
+          logger: options.logger,
+        });
+        spawnEnv = preparedLaunch.env;
+        spawnArgs = [...preparedLaunch.prependArgs, ...attemptArgs];
+      }
       agentProcess = spawnAcpProcess({
         cliType: options.cliType,
         agentType: options.agentType,
         workdir: options.workdir,
-        env: prepared.env,
+        env: spawnEnv,
         command: launch.command,
-        args: [...attemptArgs],
+        args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
+      preparedLaunch?.recordSpawnedPid(agentProcess.pid);
       agentProcess.once('exit', () => {
-        void releaseResources().catch(() => {});
+        void preparedLaunch?.release();
       });
       agentProcess.once('error', () => {
-        void (
-          agentProcess.pid === undefined ? releaseProfile?.abandonBeforeSpawn() : releaseResources()
-        )?.catch(() => {});
+        void preparedLaunch?.release();
       });
     } catch (error) {
-      await releaseProfile?.abandonBeforeSpawn();
-      await releaseResources();
+      await preparedLaunch?.release();
       // Synchronous spawn failure (e.g. spawnImpl throws). Async ENOENT/EACCES
       // surface later via the startup monitor and are captured in the catch below.
       cleanupCodexHome();
@@ -934,11 +964,15 @@ async function startLocalAcpProtocol<T>(
         });
       }
       // Report a survivor, but keep the startup error: it is why the call failed.
-      await terminateAcpProcessTree(agentProcess, {
-        logger: options.logger,
-        sessionLabel: 'acp-startup',
-        exitTimeoutMs: 3000,
-      }).catch((terminationError: unknown) => {
+      await (
+        cleanupOnFailure
+          ? cleanupOnFailure(agentProcess)
+          : terminateAcpProcessTree(agentProcess, {
+              logger: options.logger,
+              sessionLabel: 'acp-startup',
+              exitTimeoutMs: 3000,
+            })
+      ).catch((terminationError: unknown) => {
         if (retainCleanupFailure) throw new AcpQuotaCleanupError(agentProcess, terminationError);
         options.logger.warn(
           `[acp-startup] ACP agent process could not be terminated after a failed start: ${formatErrorMessage(terminationError)}`
@@ -1049,8 +1083,8 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
   }
 }
 import {
-  codexProfileEnvironment,
-  codexProfileSpawnEnvironment,
-  registerCodexProfileProcess,
-  type CodexProfileExecution,
-} from './codex-profile-runtime';
+  buildProfileEnvironment,
+  prepareProfileSpawn,
+  type ManagedProfileExecution,
+  type PreparedProfileLaunch,
+} from './managed-profile';

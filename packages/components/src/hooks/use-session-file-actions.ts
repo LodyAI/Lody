@@ -40,6 +40,8 @@ import {
   buildPathLauncherProbes,
   getAvailablePathLauncherOptions,
   getPathLauncherId,
+  peekAvailablePathLaunchers,
+  probePathLaunchersCached,
   PATH_LAUNCHER_PREFERENCE_CHANGED_EVENT,
   PATH_LAUNCHER_PREFERENCE_STORAGE_KEY,
   readStoredPathLauncherPreference,
@@ -409,33 +411,47 @@ export function useSessionFileActions({
     [launcherCandidates, pathLauncherPreference.selectedLauncherId]
   );
 
+  const launcherProbes = useMemo(
+    () =>
+      isElectronRenderer && isLocalMachine && workspacePath && launcherCandidates
+        ? buildPathLauncherProbes(launcherCandidates, workspacePath, platform)
+        : null,
+    [isElectronRenderer, isLocalMachine, launcherCandidates, platform, workspacePath]
+  );
+
   // Built-ins need an availability probe. Custom launchers stay reachable so
   // their first explicit use can request native approval before main stores them.
-  const [availableLauncherIds, setAvailableLauncherIds] = useState(new Set<string>());
+  const [availableLauncherIds, setAvailableLauncherIds] = useState<ReadonlySet<string>>(
+    () => (launcherProbes ? peekAvailablePathLaunchers(launcherProbes) : undefined) ?? new Set()
+  );
   useEffect(() => {
-    if (!isElectronRenderer || !workspacePath || !launcherCandidates) {
-      setAvailableLauncherIds(new Set());
+    if (!launcherProbes) {
+      setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return undefined;
+    }
+    const cached = peekAvailablePathLaunchers(launcherProbes);
+    if (cached) {
+      setAvailableLauncherIds((prev) => (prev === cached ? prev : cached));
       return undefined;
     }
     const services = getIpcServices();
     if (!services) return undefined;
     let cancelled = false;
-    void services.app
-      .probePathLaunchers({
-        launchers: buildPathLauncherProbes(launcherCandidates, workspacePath, platform),
-      })
-      .then(
-        (result) => {
-          if (!cancelled) setAvailableLauncherIds(new Set(result.availableIds));
-        },
-        () => {
-          if (!cancelled) setAvailableLauncherIds(new Set());
-        }
-      );
+    void probePathLaunchersCached(
+      (payload) => services.app.probePathLaunchers(payload),
+      launcherProbes
+    ).then(
+      (availableIds) => {
+        if (!cancelled) setAvailableLauncherIds(availableIds);
+      },
+      () => {
+        if (!cancelled) setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+      }
+    );
     return () => {
       cancelled = true;
     };
-  }, [isElectronRenderer, launcherCandidates, platform, workspacePath]);
+  }, [launcherProbes]);
 
   const availableEditorLaunchers = useMemo(() => {
     if (!launcherCandidates) return null;

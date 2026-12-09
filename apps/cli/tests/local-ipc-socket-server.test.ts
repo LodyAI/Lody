@@ -1,10 +1,12 @@
+import { registerTestExtension } from './internal-extension-fixture';
+import { Registry } from '../src/plugins/workflow/plugin-registry';
 import {
   getLocalIpcServerCredentials,
   LOCAL_IPC_TOKEN_HEADER,
 } from '@lody/shared/node/local-ipc-auth';
 import {
-  type LocalE2eePrepareReply,
-  type LocalE2eePrepareResponse,
+  type LocalE2eePrepareReplyV2 as LocalE2eePrepareReply,
+  type LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -22,6 +24,7 @@ import {
   LOCAL_CONTROL_HEADER,
   LOCAL_SESSION_CONTROL_PATH,
   makeLocalControlClientSocket,
+  requestLocalPluginControl,
   makeLocalProbeClientSocket,
   readLocalDaemonRunFile,
 } from '@lody/shared/node/local-ipc';
@@ -165,6 +168,77 @@ function postOversizedControlBody(
 }
 
 describe('local IPC socket server', () => {
+  it('dispatches owner plugin control with credentials discovered from the daemon run file', async () => {
+    const paths = makePaths();
+    const config = makeServerConfig(paths);
+    await startLocalIpcSocketServers({
+      ...config,
+      control: { ...config.control, dispatchPlugin: async (raw) => ({ received: raw }) },
+    });
+    const command = { action: 'logs', pluginId: 'demo' };
+    const reply = await Effect.runPromise(
+      requestLocalPluginControl({ command }, { runFilePath: paths.runFilePath })
+    );
+    expect(reply.payload).toEqual({ ok: true, received: { command } });
+  });
+  it('authenticates builtin controls and retains extension data across reload and disable', async () => {
+    registerTestExtension();
+    const { makePluginRuntime } = await import('../src/plugins/plugin-runtime');
+    const root = makeTempDir(),
+      paths = makePaths(),
+      config = makeServerConfig(paths);
+    const daemon = makePluginRuntime(root, 'workspace', 'machine', () => {});
+    try {
+      await daemon.runPromise(
+        Effect.flatMap(Registry, (r) =>
+          r.dispatch({
+            action: 'enable',
+            pluginId: 'test-extension',
+            changes: { featureEnabled: false },
+          })
+        )
+      );
+      await startLocalIpcSocketServers({
+        ...config,
+        control: {
+          ...config.control,
+          approvePluginAction: async () => true,
+          dispatchPlugin: (raw) =>
+            daemon.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(raw.command))),
+        },
+      });
+      const denied = await Effect.runPromise(
+        requestLocalPluginControl(
+          { command: { action: 'reload', pluginId: 'test-extension' } },
+          { socketPath: paths.controlSocketPath, token: '0'.repeat(64) }
+        ).pipe(Effect.flip)
+      );
+      expect(denied).toMatchObject({ status: 401 });
+      const journal = path.join(root, 'data', 'test-extension', 'journal');
+      await fs.promises.writeFile(journal, 'keep');
+      for (const action of ['reload', 'disable'] as const) {
+        const response = await Effect.runPromise(
+          requestLocalPluginControl(
+            { command: { action, pluginId: 'test-extension' } },
+            { runFilePath: paths.runFilePath }
+          )
+        );
+        expect(response.response.status).toBe(200);
+      }
+      const inspection = await daemon.runPromise(
+        Effect.flatMap(Registry, (r) =>
+          r.dispatch({ action: 'inspect', pluginId: 'test-extension' })
+        )
+      );
+      expect(inspection).toMatchObject({
+        lifecycle: 'Disabled',
+        preferences: { featureEnabled: false },
+      });
+      expect(await fs.promises.readFile(journal, 'utf8')).toBe('keep');
+    } finally {
+      await daemon.dispose();
+    }
+  });
   afterEach(async () => {
     await stopLocalIpcSocketServers();
     for (const tempDir of tempDirs.splice(0)) {
@@ -495,15 +569,18 @@ describe('local E2EE pairing transport', () => {
     });
     const client = makeLocalControlClientSocket({ runFilePath: paths.runFilePath });
     const request = {
+      version: 2 as const,
       type: 'prepare' as const,
       machineId: 'machine-1',
       accountId: 'account',
       workspaceId: 'workspace',
       genesisHash: '78'.repeat(32),
-      genesisRecordHex: '01',
+      approverDeviceId: 'ab'.repeat(32),
+      approverSigningPublicKey: '04' + 'ab'.repeat(96),
+      checkpointPosition: 0,
+      checkpointHash: '78'.repeat(32),
       membershipId: '89'.repeat(16),
       pairingSessionId: receipt.pairingSessionId,
-      frontendSigningPublicKey: 'ab'.repeat(32),
     };
     expect(await Effect.runPromise(client.e2eePrepare(request))).toEqual(receipt);
     expect(calls).toBe(1);
@@ -524,13 +601,13 @@ describe('local E2EE pairing transport', () => {
     const config = makeServerConfig(paths);
     const material: LocalE2eePrepareResponse = {
       ok: true,
+      version: 2,
       type: 'prepare',
       machineId: 'machine-1',
       pairingSessionId: '12'.repeat(16),
-      signingPublicKey: '23'.repeat(32),
-      encryptionPublicKey: '34'.repeat(1216),
-      possessionSignature: '45'.repeat(64),
-      bindingSignature: '56'.repeat(64),
+      deviceId: '89'.repeat(32),
+      possessionEvidenceHex: '45'.repeat(7200),
+      bindingSignature: '56'.repeat(96),
       credentialHash: '67'.repeat(32),
       protection: 'file',
     };
@@ -548,25 +625,28 @@ describe('local E2EE pairing transport', () => {
     });
     const client = makeLocalControlClientSocket({ runFilePath: paths.runFilePath });
     const request = {
+      version: 2 as const,
       type: 'prepare' as const,
       machineId: 'machine-1',
       accountId: 'account',
       workspaceId: 'workspace',
       genesisHash: '78'.repeat(32),
-      genesisRecordHex: '01',
+      approverDeviceId: 'ab'.repeat(32),
+      approverSigningPublicKey: '04' + 'ab'.repeat(96),
+      checkpointPosition: 0,
+      checkpointHash: '78'.repeat(32),
       membershipId: '89'.repeat(16),
       pairingSessionId: material.pairingSessionId,
-      frontendSigningPublicKey: 'ab'.repeat(32),
     };
     expect(await Effect.runPromise(client.e2eePrepare(request))).toEqual(material);
     expect(activated).toBe(false);
-    const { genesisRecordHex: _genesis, membershipId: _member, ...activation } = request;
+    const { membershipId: _member, ...activation } = request;
     expect(
       await Effect.runPromise(
         client.e2eeActivate({
           ...activation,
           type: 'activate',
-          signingPublicKey: material.signingPublicKey,
+          machineDeviceId: material.deviceId,
         })
       )
     ).toEqual({ ok: true, type: 'activate' });

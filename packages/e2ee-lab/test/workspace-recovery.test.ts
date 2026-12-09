@@ -1,3 +1,5 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { KeyDistributor } from '@lody/e2ee-core';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -30,6 +32,7 @@ import { generateDevice } from '../src/platform/device';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 const ok = Result.getOrThrow;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+
 it('uses the public facade to set up/test a real R via HTTP, then restores into independent C after closing the old owner', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lab-workspace-vault-'));
   try {
@@ -78,11 +81,11 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                 }
                 const row = page.items[0];
                 if (!row) throw new Error('actual-R-envelope-required');
-                expect(recipient.equals(identity.publicKey)).toBe(true);
+                expect(
+                  Buffer.from(recipient.toBytes()).equals(Buffer.from(identity.deviceId))
+                ).toBe(true);
                 return {
-                  sender: ok(
-                    Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.sender, 'hex')))
-                  ),
+                  sender: ok(Bytes.deviceId(new Uint8Array(Buffer.from(row.sender, 'hex')))),
                   frame: row.frame,
                 };
               })
@@ -160,9 +163,9 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
             testedEpoch: 0,
           });
           const afterSetup = f.view(),
-            recoveryRows = [...afterSetup.inspectState().devices].filter(
-              ([, device]) => device.kind === 'recovery'
-            );
+            recoveryRows = [...afterSetup.inspectState().devices.values()]
+              .filter((device) => device.kind === 'recovery')
+              .map((device) => [transportKeyHex(device), device] as const);
           expect(recoveryRows).toHaveLength(1);
           const recoveryPublic = ok(
             Bytes.signingPublicKey(new Uint8Array(Buffer.from(recoveryRows[0]![0], 'hex')))
@@ -229,11 +232,11 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                           });
                           temporaryInstalled = installed;
                           return {
-                            personalSigner: fresh,
+                            personalSigner: fresh.ledgerSigner,
                             ledger: f.ledger,
                             installed,
                             fetchCurrentEnvelope,
-                            submitOriginalAsRecovery: (record, identity, _credential) =>
+                            submitOriginalAsRecovery: (record, identity, _credential, evidence) =>
                               Effect.scoped(
                                 Effect.gen(function* () {
                                   const r = yield* openLabExistingWorkspace({
@@ -246,7 +249,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                                     checkpoint: () => Effect.sync(f.point),
                                     budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
                                   });
-                                  const result = yield* r.control.executeOriginal(record);
+                                  const result = yield* r.control.executeOriginal(record, evidence);
                                   yield* r.control.acknowledge(result);
                                   return result;
                                 })
@@ -272,7 +275,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
           const personal = yield* adapter.adapt(restored.workspace);
           yield* personal.pull('loro');
           expect(yield* personal.text('loro')).toBe('history recovered through R');
-          const actual = f.view().inspectState().devices.get(hex(fresh.publicKey.toBytes()));
+          const actual = deviceByTransportKey(f.view().inspectState(), fresh.publicKey);
           expect(actual?.kind).toBe('personal');
           expect(actual?.membershipId.equals(membershipId)).toBe(true);
           const sql = new Database(cInput.keys.keyStore.path, { readonly: true });
@@ -361,9 +364,7 @@ it('resumes a replacement interrupted between selecting the candidate and re-poi
                       const row = page.items[0];
                       if (!row) throw new Error('actual-R-envelope-required');
                       return {
-                        sender: ok(
-                          Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.sender, 'hex')))
-                        ),
+                        sender: ok(Bytes.deviceId(new Uint8Array(Buffer.from(row.sender, 'hex')))),
                         frame: row.frame,
                       };
                     })

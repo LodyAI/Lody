@@ -9,9 +9,18 @@ import type {
   FileSearchResponse,
 } from '../src/components/mentions/file-search/client';
 
+import type { AgentRoleMentionItem } from '../src/components/mentions/mention-agent-role-source';
 import type { SkillMentionItem } from '../src/components/mentions/mention-skill-source';
+import type {
+  PromptShortcut,
+  PromptShortcutIndexEntry,
+  PromptShortcutRuntime,
+} from '@lody/shared/prompt-shortcuts';
+import { projectShortcutIndex } from '@lody/shared/prompt-shortcuts';
+import type { Mention as MentionRange } from '../src/ui/mention/index';
 
 const skillItems: SkillMentionItem[] = [];
+const agentRoleItems: AgentRoleMentionItem[] = [];
 
 let fileEntry: { paths: string[]; fetchedAt: number; truncated: boolean } | null = null;
 import { createRoot, type Root } from 'react-dom/client';
@@ -57,13 +66,14 @@ vi.mock('../src/components/mentions/mention-session-source', async (importOrigin
 // Convex context; the same reason the session source above is stubbed.
 vi.mock('../src/components/mentions/mention-agent-role-source', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useAgentRoleMentionItems: () => [],
+  useAgentRoleMentionItems: () => agentRoleItems,
 }));
 
 import { Provider, createStore } from 'jotai';
 import { currentWorkspaceIdAtom } from '../src/atoms';
 import { UserMessageEditor } from '../src/components/ai-gui/user-message-editor';
 import { CombinedMentionTextarea } from '../src/components/mentions/combined-mention-textarea';
+import { PromptShortcutRuntimeProvider } from '../src/providers/prompt-shortcut-provider';
 import { __resetIssuePrFetchFreshnessForTests } from '../src/components/mentions/issue-pr-hash-mention';
 import { composerIn } from './composer-test-utils';
 import { initI18n } from '../src/i18n';
@@ -87,6 +97,7 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     fileEntry = null;
     skillScanEnabled.length = 0;
     skillItems.length = 0;
+    agentRoleItems.length = 0;
     sessionItems.length = 0;
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -110,10 +121,13 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
   async function render(props: {
     value: string;
     workspaceId?: string;
-    skillAgent?: { machineId?: string; cliType?: string };
+    skillAgent?: { machineId?: string; cliType?: string; agentType?: string };
     mentionSource?: unknown;
     commandsEnabled?: boolean;
     availableCommands?: Array<{ name: string; description: string }>;
+    enablePromptShortcuts?: boolean;
+    shortcutRuntime?: PromptShortcutRuntime;
+    onMentionRangesChange?: (ranges: MentionRange[]) => void;
   }) {
     const store = props.workspaceId ? createStore() : null;
     if (store && props.workspaceId) {
@@ -121,7 +135,7 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     }
     function ControlledComposer() {
       const [value, setValue] = React.useState(props.value);
-      const content = (
+      let content = (
         <CombinedMentionTextarea
           value={value}
           onValueChange={setValue}
@@ -129,9 +143,18 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
           mentionSource={props.mentionSource as never}
           commandsEnabled={props.commandsEnabled}
           availableCommands={props.availableCommands}
+          enablePromptShortcuts={props.enablePromptShortcuts}
+          onMentionRangesChange={props.onMentionRangesChange}
           resetOnEmpty={false}
         />
       );
+      if (props.shortcutRuntime) {
+        content = (
+          <PromptShortcutRuntimeProvider runtime={props.shortcutRuntime}>
+            {content}
+          </PromptShortcutRuntimeProvider>
+        );
+      }
       return store ? <Provider store={store}>{content}</Provider> : content;
     }
 
@@ -686,5 +709,176 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
       fetchSpy.mockRestore();
       uninstallPort();
     }
+  });
+
+  it('lists and inserts prompt shortcuts whose bodies contain mentions', async () => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+    const makeShortcut = (overrides: Partial<PromptShortcut>): PromptShortcut => ({
+      v: 1,
+      id: 'shortcut-1',
+      workspaceId: 'ws-1',
+      ownerUserId: 'user-1',
+      name: 'Ask Reviewer',
+      slug: 'ask-reviewer',
+      prompt: 'Ask @Reviewer to inspect this.',
+      mentions: [
+        {
+          start: 4,
+          end: 13,
+          label: '@Reviewer',
+          target: { kind: 'agent_role', agentRoleId: 'role-1' },
+        },
+      ],
+      scope: {},
+      revision: 'rev-1',
+      createdAt: 1,
+      updatedAt: 1,
+      ...overrides,
+    });
+
+    const localProject = { kind: 'local' as const, id: 'project-1', machineId: 'machine-1' };
+    const shortcuts: PromptShortcut[] = [
+      makeShortcut({}),
+      makeShortcut({
+        id: 'shortcut-offline',
+        name: 'Ask Offline',
+        slug: 'ask-offline',
+        prompt: 'Ask @Offline to inspect.',
+        mentions: [
+          {
+            start: 4,
+            end: 12,
+            label: '@Offline',
+            target: { kind: 'agent_role', agentRoleId: 'role-offline' },
+          },
+        ],
+      }),
+      makeShortcut({
+        id: 'shortcut-file',
+        name: 'Check Entry',
+        slug: 'check-entry',
+        prompt: 'Inspect @src/index.ts carefully.',
+        mentions: [
+          {
+            start: 8,
+            end: 21,
+            label: '@src/index.ts',
+            target: { kind: 'file', project: localProject, path: 'src/index.ts' },
+          },
+        ],
+        scope: { project: localProject, machineId: 'machine-1' },
+      }),
+    ];
+    const entries: PromptShortcutIndexEntry[] = shortcuts.map((item) =>
+      projectShortcutIndex(item, item.id)
+    );
+    const snapshot = { entries, pendingIds: [], errors: {}, loading: false };
+    const shortcutRuntime = {
+      workspaceId: 'ws-1',
+      userId: 'user-1',
+      subscribe: () => () => {},
+      getSnapshot: () => snapshot,
+      read: async (entry: PromptShortcutIndexEntry) =>
+        shortcuts.find((item) => item.id === entry.id)!,
+    } as unknown as PromptShortcutRuntime;
+
+    agentRoleItems.push(
+      {
+        slug: 'Reviewer',
+        value: 'role-1',
+        label: 'Reviewer',
+        role: {
+          v: 1,
+          id: 'role-1' as never,
+          ownerUserId: 'user-1',
+          visibility: 'workspace',
+          name: 'Reviewer',
+          machineId: 'machine-1' as never,
+          agentConfigId: 'agent-1' as never,
+          runConfig: {},
+          createdAt: 0,
+          updatedAt: 0,
+          revision: 1,
+        },
+        availability: { kind: 'available' },
+      },
+      {
+        slug: 'Offline',
+        value: 'role-offline',
+        label: 'Offline',
+        role: {
+          v: 1,
+          id: 'role-offline' as never,
+          ownerUserId: 'user-1',
+          visibility: 'workspace',
+          name: 'Offline',
+          machineId: 'machine-2' as never,
+          agentConfigId: 'agent-2' as never,
+          runConfig: {},
+          createdAt: 0,
+          updatedAt: 0,
+          revision: 1,
+        },
+        availability: { kind: 'unavailable', reason: 'machine_offline' },
+      }
+    );
+
+    let committedRanges: MentionRange[] = [];
+    await render({
+      value: '',
+      workspaceId: 'ws-1',
+      enablePromptShortcuts: true,
+      shortcutRuntime,
+      mentionSource: {
+        kind: 'local',
+        workspaceId: 'ws-1',
+        machineId: 'machine-1',
+        localProjectId: 'project-1',
+      },
+      onMentionRangesChange: (ranges) => {
+        committedRanges = ranges;
+      },
+    });
+
+    // `@shortcut:` lists shortcuts with available role/file mentions and omits offline dependencies.
+    await typeInto('@shortcut:');
+    expect(document.body.textContent).toContain('/ask-reviewer');
+    expect(document.body.textContent).toContain('/check-entry');
+    expect(document.body.textContent).not.toContain('/ask-offline');
+
+    // Exact match surfaces the offline dependency reason as disabled.
+    await typeInto('@shortcut:ask-offline');
+    expect(document.body.textContent).toContain('/ask-offline');
+    expect(document.body.textContent).toContain('Required machine is offline.');
+
+    // Selecting a shortcut with an Agent Role mention inserts its body and committed range.
+    await typeInto('@shortcut:ask-reviewer');
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    await act(async () => {
+      textarea()!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(textarea()!.value).toBe('Ask @Reviewer to inspect this.');
+    expect(committedRanges).toEqual([{ start: 4, end: 13, kind: 'agent_role', value: 'role-1' }]);
+
+    // Selecting a local-project file shortcut works via `/` even without an explicit skillAgent.
+    await typeInto('/check-entry');
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    await act(async () => {
+      textarea()!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(textarea()!.value).toBe('Inspect @src/index.ts carefully.');
+    expect(committedRanges).toEqual([{ start: 8, end: 21, kind: 'file', value: 'src/index.ts' }]);
   });
 });

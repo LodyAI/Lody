@@ -1,19 +1,32 @@
 import { join } from 'node:path';
-import {
-  openSorbetControl,
-  type SorbetHostSettings,
-  type SorbetHostSettingsUpdate,
-} from '@sorbetai/control';
+import '@/agent/sorbet-oauth-flows';
+import { openSorbetControl, type SorbetHostSettings } from '@sorbetai/control';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type {
   SorbetCustomProviderEdit,
   SorbetCustomProviderInput,
+  SorbetHostSettingsUpdate,
 } from '@lody/shared/local-machine-rpc';
 
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 export type { SorbetHostSettings, SorbetHostSettingsUpdate };
+
+/**
+ * The wire patch's `null` means delete: control's merge has no removal
+ * spelling of its own, but an explicit `undefined` key survives its schema
+ * decode and erases the stored field. Omitted keys still merge untouched.
+ */
+function clearablePatch(
+  patch: SorbetHostSettingsUpdate
+): Parameters<Awaited<ReturnType<typeof openSorbetControl>>['hostSettings']['update']>[0] {
+  const translated: Record<string, unknown> = { ...patch };
+  for (const key of ['approvalReviewer', 'defaultChildModel'] as const) {
+    if (translated[key] === null) translated[key] = undefined;
+  }
+  return translated as never;
+}
 
 // Legacy clients strictly validate settings replies and reject new keys.
 function settingsReply(
@@ -45,6 +58,22 @@ export function createSorbetCredentialsHandler(
 
   const dataDirectory = join(getLodyDataDir(), 'sorbet');
 
+  function formatAuthenticationMethods(
+    methods: Awaited<
+      ReturnType<Awaited<ReturnType<typeof openSorbetControl>>['authentication']['methods']>
+    >,
+    customs: Awaited<
+      ReturnType<Awaited<ReturnType<typeof openSorbetControl>>['providers']['listCustom']>
+    >
+  ) {
+    const customIds = new Set(customs.map((provider) => provider.id));
+    return methods.map((method) => ({
+      ...method,
+      id: `sorbet:${method.providerId}:${method.type}`,
+      isCustom: customIds.has(method.providerId),
+    }));
+  }
+
   return {
     async catalog(signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
@@ -53,14 +82,26 @@ export function createSorbetCredentialsHandler(
           control.authentication.methods({ signal }),
           control.providers.listCustom({ signal }),
         ]);
-        const customIds = new Set(customs.map((provider) => provider.id));
         return {
           credentials: [],
-          authenticationMethods: methods.map((method) => ({
-            ...method,
-            id: `sorbet:${method.providerId}:${method.type}`,
-            isCustom: customIds.has(method.providerId),
-          })),
+          authenticationMethods: formatAuthenticationMethods(methods, customs),
+        };
+      } finally {
+        await control.close();
+      }
+    },
+    async listWithCatalog(configId: AgentConfigId, signal?: AbortSignal) {
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const [credentials, methods, customs] = await Promise.all([
+          control.credentials.list({ signal }),
+          control.authentication.methods({ signal }),
+          control.providers.listCustom({ signal }),
+        ]);
+        return {
+          credentials: [...credentials],
+          authenticationMethods: formatAuthenticationMethods(methods, customs),
         };
       } finally {
         await control.close();
@@ -102,13 +143,8 @@ export function createSorbetCredentialsHandler(
       signal?: AbortSignal
     ) {
       await validate(configId);
-      const control = await openSorbetControl({ dataDirectory, signal });
-      try {
-        const created = await control.providers.createCustom(provider, { signal });
-        return { ...created, models: created.models.map((model) => ({ ...model })) };
-      } finally {
-        await control.close();
-      }
+      const { createLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
+      return createLocalSorbetProvider(provider, signal);
     },
     /**
      * Sorbet's update replaces the whole definition, so the edit is applied over
@@ -127,37 +163,24 @@ export function createSorbetCredentialsHandler(
           (provider) => provider.id === providerId
         );
         if (!stored) throw new Error('Custom provider not found');
-        const updated = await control.providers.updateCustom(
-          providerId,
+        const { updateLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
+        return await updateLocalSorbetProvider(
           {
+            providerId,
             ...edit,
             models: stored.models,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
           },
-          { signal }
+          signal
         );
-        return {
-          id: updated.id,
-          name: updated.name,
-          protocol: updated.protocol,
-          baseUrl: updated.baseUrl,
-          models: updated.models.map((model) => ({
-            id: model.id,
-            ...(model.name ? { name: model.name } : {}),
-          })),
-        };
       } finally {
         await control.close();
       }
     },
     async deleteProvider(configId: AgentConfigId, providerId: string, signal?: AbortSignal) {
       await validate(configId);
-      const control = await openSorbetControl({ dataDirectory, signal });
-      try {
-        await control.providers.deleteCustom(providerId, { signal });
-      } finally {
-        await control.close();
-      }
+      const { deleteLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
+      await deleteLocalSorbetProvider(providerId, signal);
     },
     async refreshProviders(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
       await validate(configId);
@@ -200,7 +223,7 @@ export function createSorbetCredentialsHandler(
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return settingsReply(
-          await control.hostSettings.update(patch, { signal }),
+          await control.hostSettings.update(clearablePatch(patch), { signal }),
           patch.harnessFeedback !== undefined
         );
       } finally {

@@ -42,6 +42,7 @@ import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-ro
 import { PendingQueueRow } from './pending-queue-row';
 import type { QueuedRunConfigSummary } from './queued-message-details';
 import { deriveSessionSendProgress } from '@/lib/session-send-status';
+import { isNativeAppShell } from '@/lib/native-platform';
 import { queueSurface } from './surface';
 import {
   usePendingQueueActions,
@@ -93,6 +94,38 @@ const LIST_MAX_HEIGHT = 'min(25vh, 240px)';
 const INLINE_ACTIONS_MIN_WIDTH = 520;
 const TOUCH = '@media (pointer: coarse), (max-width: 600px)';
 const COARSE = '@media (pointer: coarse)';
+
+function readCoarsePointer(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
+/**
+ * Native Capacitor shells (iOS/Android) and coarse-pointer touch devices keep
+ * touch queue interactions (40 × 36 More menu, no drag handle) even in wide
+ * landscape viewports where `useIsMobile()` or `(max-width: 600px)` is false.
+ */
+function useIsTouchQueue(): boolean {
+  const [coarsePointer, setCoarsePointer] = useState(readCoarsePointer);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mql = window.matchMedia('(pointer: coarse)');
+    const update = () => setCoarsePointer(mql.matches);
+    mql.addEventListener?.('change', update);
+    update();
+    return () => {
+      mql.removeEventListener?.('change', update);
+    };
+  }, []);
+
+  return isNativeAppShell() || coarsePointer;
+}
 
 /** Move focus onto the disclosure without leaving the iOS focus ring up. */
 function focusQueueDisclosure(element: HTMLElement) {
@@ -146,6 +179,7 @@ const styles = stylex.create({
       },
     },
   },
+  touchHeader: { minHeight: 32 },
   chevron: {
     display: 'flex',
     flexShrink: 0,
@@ -203,6 +237,7 @@ export function MessageQueueDisplay({
   const [expanded, setExpanded] = useState(true);
   const [overflow, setOverflow] = useState(NO_SCROLL_EDGE_OVERFLOW);
   const [compact, setCompact] = useState(false);
+  const touch = useIsTouchQueue();
 
   const items = sourceItems;
   const ordinaryItems = sourceItems;
@@ -278,9 +313,10 @@ export function MessageQueueDisplay({
         sessionId={sessionId}
         item={item}
         footer={renderItemFooter?.(item)}
-        footerPosition={footerPosition}
+        footerPosition={touch ? 'inline' : footerPosition}
         roomy={roomy}
         compact={compact}
+        touch={touch}
         onMoveToTop={index > 0 ? () => onReorder(item.$cid, items[0]!.$cid) : undefined}
         index={index}
         isFirst={index === 0}
@@ -334,7 +370,7 @@ export function MessageQueueDisplay({
         style={stylex.props(styles.sheet, roomy && styles.joinedSheet, xstyle).style}
       >
         <Collapsible.Trigger
-          {...stylex.props(styles.header)}
+          {...stylex.props(styles.header, touch && styles.touchHeader)}
           data-message-queue-toggle=""
           onPointerDown={(event) => {
             if (event.button === 0) focusQueueDisclosure(event.currentTarget);
@@ -425,6 +461,7 @@ export function MessageQueueDisplay({
                     key={record.id}
                     record={record}
                     index={ordinaryItems.length + index}
+                    touch={touch}
                     busy={pendingActions.busyId === record.id}
                     onRetry={() => void pendingActions.run(record, 'retry')}
                     onCancel={() => void pendingActions.run(record, 'cancel')}
@@ -441,6 +478,7 @@ export function MessageQueueDisplay({
                     item={item}
                     roomy={roomy}
                     compact={compact}
+                    touch={touch}
                     onOpen={onOpenScheduled}
                     onEditTime={onEditScheduledTime}
                     onCancel={onCancelScheduled}

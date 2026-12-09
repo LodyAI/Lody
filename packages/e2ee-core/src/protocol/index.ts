@@ -22,16 +22,35 @@ export {
   type ValidationErrorCode,
 } from '../internal/foundation/errors';
 export { decodeCbor, encodeCbor, type CborValue } from '../internal/foundation/cbor';
-export { verifySignature, verifyContentSignature } from '../internal/foundation/signature';
-/** Whether strict Ed25519 verification runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
-export { ed25519WasmActive } from '../internal/foundation/ed25519-wasm';
-/** Whether fixed X-Wing HPKE runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
-export { xwingHpkeWasmActive } from '../internal/crypto/xwing-hpke-wasm';
+export { verifyContentSignature } from '../internal/foundation/signature';
+/** Whether fixed X-Wing HPKE runs in WebAssembly in this isolate (false: unavailable, private-key operations fail closed); for host diagnostics. */
 export {
-  signVerified,
-  nativeDeviceSigner,
-  type DeviceSigner,
-} from '../internal/foundation/signing';
+  isWebAssemblyCryptoAvailable,
+  xwingHpkeWasmActive,
+} from '../internal/crypto/xwing-hpke-wasm';
+/** Single-shot X-Wing sealed boxes for arbitrary-length plaintext, WebAssembly only
+ * (no JavaScript fallback); used by `rpc-secret` v2 and session-share delivery v2. */
+export {
+  XWING_SEALED_BOX_SEED_BYTES,
+  XWING_SEALED_BOX_PUBLIC_KEY_BYTES,
+  XWING_SEALED_BOX_OVERHEAD_BYTES,
+  XWingSealedBoxError,
+  xwingSealedBoxAvailable,
+  generateXWingSealedBoxKey,
+  sealXWingSealedBox,
+  openXWingSealedBox,
+} from '../internal/crypto/xwing-sealed-box';
+/** Whether the post-quantum signature-key module runs in this isolate (false: key derivation and signing fail closed); for host diagnostics. */
+export { pqSignatureWasmActive } from '../internal/crypto/pq-signature-wasm';
+export {
+  deriveDeviceKeySet,
+  deviceIdOf,
+  deviceKeyBundle,
+  DEVICE_KEY_BUNDLE_BYTES,
+  type DeviceKeyBundle,
+  type DeviceKeySet,
+} from '../internal/crypto/device-keys';
+export { makeDeviceKeySigner, type DeviceKeySigner } from '../internal/crypto/device-signer';
 
 export {
   deviceCredentialBindingBytes,
@@ -45,6 +64,15 @@ export {
   verifyExecutionIntent,
   type ExecutionIntent,
 } from '../internal/foundation/execution-intent';
+export {
+  FORK_RESOLUTION_DOMAIN,
+  encodeForkClaimResolutionBody,
+  decodeForkClaimResolution,
+  signForkClaimResolution,
+  verifyForkClaimResolution,
+  type ForkClaimResolutionV1,
+  type DecodedForkClaimResolutionV1,
+} from '../internal/foundation/fork-resolution';
 
 // Content format and primitives
 export {
@@ -136,16 +164,20 @@ export {
 } from '../internal/ledger/signing';
 export * from '../internal/ledger/snapshot';
 export {
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareDeviceAdmission,
   prepareLedgerCommand,
+  checkLedgerCommand,
   signGenesisRecord,
   type LedgerCommand,
 } from '../internal/ledger/admission';
+export { signWriterPrefix, isWriterPrefixDue } from '../internal/submission/checkpoint';
 export {
   LedgerFeedError,
   validLedgerOffset,
   frameLedgerRecord,
+  frameLedgerAppend,
+  parseLedgerAppend,
   prepareLedgerPage,
   prepareLedgerPageEffect,
   type LedgerReadPage,
@@ -163,10 +195,9 @@ export {
 export {
   authenticateEpochEnvelope,
   authenticateEpochEnvelopeSignature,
-  prepareEpochEnvelope,
-  openEpochEnvelope,
   type EpochEnvelopeContext,
-} from '../internal/keys/envelope';
+} from '../internal/keys/envelope-auth';
+export { prepareEpochEnvelope, openEpochEnvelope } from '../internal/keys/envelope';
 export {
   EpochStagingError,
   ownEpochStagedGroup,
@@ -177,12 +208,12 @@ export {
   getCommittedEpochStagingKey,
   type EpochStagedGroup,
   type EpochStagedGroupKey,
-} from '../internal/keys/staging';
+} from '../internal/keys/staging-core';
 export {
   mailboxDigest,
   slotId,
   installationBody,
-  installationSigningBytes,
+  INSTALLATION_REPORT_DOMAIN,
   encodeInstallationReport,
   decodeInstallationReport,
   envelopeRouting,
@@ -202,6 +233,7 @@ export {
   PAIRING_REQUEST_MAX_LIFETIME_MS,
   PAIRING_CLOCK_SKEW_MS,
   PAIRING_MAX_WORKSPACES,
+  PAIRING_MAX_EVIDENCE_BYTES,
   PairingError,
   encodePairingSecret,
   formatPairingString,
@@ -262,3 +294,13 @@ export {
   type VerifiedPasskeyRegistration,
   type VaultCiphertext,
 } from '../internal/recovery';
+export {
+  authenticateBackwardChain,
+  joinAnchorOf,
+  resolveAdmissionAnchor,
+  verifyCheckpointJoin,
+  type CheckpointJoinInput,
+  type JoinAnchor,
+  type JoinAnchorState,
+  type ResolvedAdmissionAnchor,
+} from '../internal/ledger/checkpoint-join';

@@ -2,6 +2,7 @@ import type { AgentConfigMeta, SessionMeta, SessionStatus } from './schema';
 import { isSessionActiveWithHeartbeat } from './session-status-machine';
 import { resolveAgentBrandId, type AgentBrandId } from './agent-brand';
 import { getSessionLaunchConfigLegacyFields } from './machine-flock';
+import { expiredSnoozeTimestamp, statusViewUnread } from './status-view/tiers';
 import { getServerNow } from './time-sync';
 
 export type LiveActivityConversationStatus = 'permission' | 'question' | 'running' | 'unread';
@@ -48,7 +49,23 @@ export type BuildLiveActivityConversationItemsOptions = {
   formatUpdatedAt: (updatedAt: number) => string;
   maxItems?: number;
   liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
+  /**
+   * Previously displayed items used to preserve relative order among active
+   * same-status sessions (`question`/`permission`/`running`) so parallel
+   * streaming timestamps do not cause ping-pong reordering.
+   */
+  previousItems?: readonly Pick<LiveActivityConversationItem, 'id' | 'status'>[];
 };
+
+export type LiveActivityLifecycle = 'active' | 'ended';
+
+export type LiveActivitySemanticSummaryInput = {
+  totalCount: number;
+  statusCounts: LiveActivityStatusCounts;
+  items: readonly LiveActivityConversationItem[];
+};
+
+export const LIVE_ACTIVITY_STALE_SECONDS = 7200;
 
 export type LodyConversationsLiveActivityIdOptions = {
   workspaceId: string;
@@ -71,6 +88,54 @@ export function buildLodyConversationsLiveActivityId({
   schemaVersion,
 }: LodyConversationsLiveActivityIdOptions): string {
   return `lody-conversations:v${schemaVersion}:${workspaceId}:${userId}`;
+}
+
+export function resolveLiveActivityLifecycle(summary: LiveActivitySemanticSummaryInput): {
+  lifecycle: LiveActivityLifecycle;
+  retainUnreadSummary: boolean;
+} {
+  const activeCount =
+    summary.statusCounts.running + summary.statusCounts.permission + summary.statusCounts.question;
+  const hasItems = summary.totalCount > 0 && summary.items.length > 0;
+  if (activeCount > 0 && hasItems) {
+    return { lifecycle: 'active', retainUnreadSummary: false };
+  }
+  return {
+    lifecycle: 'ended',
+    retainUnreadSummary: hasItems && summary.statusCounts.unread > 0,
+  };
+}
+
+/**
+ * Canonical semantic key covering only visually/interactively meaningful fields.
+ * Deliberately ignores `updatedAt`, `updatedAtLabel`, `statusLabel`, and known-brand
+ * `agentLogoText` so clock ticks and relative-time labels never trigger pushes.
+ */
+export function buildLiveActivitySemanticKey(summary: LiveActivitySemanticSummaryInput): string {
+  const { lifecycle, retainUnreadSummary } = resolveLiveActivityLifecycle(summary);
+  if (lifecycle === 'ended' && !retainUnreadSummary) {
+    return JSON.stringify(['ended', 'dismiss', 0, [0, 0, 0, 0], []]);
+  }
+  return JSON.stringify([
+    lifecycle,
+    retainUnreadSummary ? 'retain' : 'active',
+    summary.totalCount,
+    [
+      summary.statusCounts.permission,
+      summary.statusCounts.question,
+      summary.statusCounts.running,
+      summary.statusCounts.unread,
+    ],
+    summary.items.map((item) => [
+      item.id,
+      item.status,
+      item.title,
+      item.agentLogoKind,
+      item.agentLogoKind === 'agent' ? item.agentLogoText : '',
+      item.permissionRequestId ?? '',
+      item.permissionCommand ?? '',
+    ]),
+  ]);
 }
 
 function parseTimestamp(value: number | string | Date | null | undefined): number | null {
@@ -121,30 +186,27 @@ function resolveStatus(
     }
   }
 
-  const lastMessageAt = parseTimestamp(session.lastMessageAt);
-  const expiredSnoozeAt =
-    typeof session.snoozedUntil === 'number' &&
-    Number.isFinite(session.snoozedUntil) &&
-    session.snoozedUntil <= getServerNow()
-      ? session.snoozedUntil
-      : null;
-  const effectiveLastMessageAt =
-    lastMessageAt !== null && expiredSnoozeAt !== null
-      ? Math.max(lastMessageAt, expiredSnoozeAt)
-      : (lastMessageAt ?? expiredSnoozeAt);
-  if (effectiveLastMessageAt === null) return null;
-  const lastReadAt = parseTimestamp(session.lastReadAt);
-  return lastReadAt === null || effectiveLastMessageAt > lastReadAt ? 'unread' : null;
+  return statusViewUnread(
+    {
+      lastMessageAt: parseTimestamp(session.lastMessageAt),
+      unreadMessageAt:
+        session.unreadMessageAt === null
+          ? null
+          : session.unreadMessageAt !== undefined
+            ? parseTimestamp(session.unreadMessageAt)
+            : undefined,
+      lastReadAt: parseTimestamp(session.lastReadAt),
+      snoozedUntil: session.snoozedUntil,
+    },
+    getServerNow()
+  )
+    ? 'unread'
+    : null;
 }
 
 function resolveUpdatedAt(session: SessionMeta): number {
   const lastMessageAt = parseTimestamp(session.lastMessageAt) ?? 0;
-  const expiredSnoozeAt =
-    typeof session.snoozedUntil === 'number' &&
-    Number.isFinite(session.snoozedUntil) &&
-    session.snoozedUntil <= getServerNow()
-      ? session.snoozedUntil
-      : 0;
+  const expiredSnoozeAt = expiredSnoozeTimestamp(session.snoozedUntil, getServerNow()) ?? 0;
   const effective = Math.max(lastMessageAt, expiredSnoozeAt);
   return effective > 0 ? effective : (parseTimestamp(session.createdAt) ?? 0);
 }
@@ -213,9 +275,21 @@ export function buildLiveActivityConversationItems({
   formatUpdatedAt,
   maxItems = DEFAULT_MAX_ITEMS,
   liveSessionStatuses,
+  previousItems,
 }: BuildLiveActivityConversationItemsOptions): LiveActivityConversationItem[] {
   if (!currentUserId || maxItems <= 0) {
     return [];
+  }
+
+  const previousActiveRank = new Map<string, number>();
+  if (previousItems) {
+    previousItems.forEach((item, index) => {
+      if (item.status === 'unread') return;
+      const key = `${item.status}:${item.id}`;
+      if (!previousActiveRank.has(key)) {
+        previousActiveRank.set(key, index);
+      }
+    });
   }
 
   const agentConfigsById = new Map(agentConfigs.map((config) => [config.id, config]));
@@ -244,7 +318,18 @@ export function buildLiveActivityConversationItems({
     .sort((a, b) => {
       const priorityDelta = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
       if (priorityDelta !== 0) return priorityDelta;
-      return b.updatedAt - a.updatedAt;
+      if (a.status !== 'unread' && previousActiveRank.size > 0) {
+        const rankA = previousActiveRank.get(`${a.status}:${a.id}`);
+        const rankB = previousActiveRank.get(`${b.status}:${b.id}`);
+        if (rankA !== undefined && rankB !== undefined) {
+          return rankA - rankB;
+        }
+        if (rankA !== undefined) return -1;
+        if (rankB !== undefined) return 1;
+      }
+      const updatedDelta = b.updatedAt - a.updatedAt;
+      if (updatedDelta !== 0) return updatedDelta;
+      return a.id.localeCompare(b.id);
     })
     .slice(0, maxItems);
 }

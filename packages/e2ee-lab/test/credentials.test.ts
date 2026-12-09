@@ -8,7 +8,11 @@ import { Bytes } from '@lody/e2ee-core';
 
 import type { LedgerView } from '@lody/e2ee-core';
 import { history } from './ledger-fixture';
-import { makeLabCredentials, labPossessionMessage } from '../src/platform/credentials';
+import {
+  LAB_POSSESSION_DOMAIN,
+  makeLabCredentials,
+  labPossessionMessage,
+} from '../src/platform/credentials';
 import { authorizeLabStream } from '../src/platform/gateway';
 const ok = Result.getOrThrow;
 const directory = () => mkdtempSync(join(tmpdir(), 'lab-credential-'));
@@ -25,7 +29,8 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
           account: 'synthetic-alice',
           device: f.owner.publicKey,
           nonce,
-          signature: yield* f.owner.sign(
+          signature: yield* f.owner.ledgerSigner.signDevice(
+            LAB_POSSESSION_DOMAIN,
             ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, nonce))
           ),
           genesis: f.anchor,
@@ -41,7 +46,11 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
               now: () => now,
               ledger: () => Effect.succeed(f.view),
             });
-            const nonce = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+            const nonce = yield* host.issueChallenge(
+              'synthetic-alice',
+              f.owner.publicKey,
+              f.owner.ledgerSigner.keyBundle.signingPublicKey
+            );
             const proof = yield* request(nonce),
               credential = yield* host.completeChallenge(proof);
             token = credential.token;
@@ -64,7 +73,11 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
               )
             ).toBeUndefined();
             const wrongOrg = ok(Bytes.genesisHash(new Uint8Array(32).fill(201)));
-            const otherNonce = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+            const otherNonce = yield* host.issueChallenge(
+              'synthetic-alice',
+              f.owner.publicKey,
+              f.owner.ledgerSigner.keyBundle.signingPublicKey
+            );
             expect(
               Result.isFailure(
                 yield* Effect.result(
@@ -127,12 +140,17 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
               now: () => now,
               ledger: () => Effect.succeed(fake),
             });
-            const nonce = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+            const nonce = yield* host.issueChallenge(
+              'synthetic-alice',
+              f.owner.publicKey,
+              f.owner.ledgerSigner.keyBundle.signingPublicKey
+            );
             const proof = {
               account: 'synthetic-alice',
               device: f.owner.publicKey,
               nonce,
-              signature: yield* f.owner.sign(
+              signature: yield* f.owner.ledgerSigner.signDevice(
+                LAB_POSSESSION_DOMAIN,
                 ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, nonce))
               ),
               genesis: f.anchor,
@@ -140,11 +158,16 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
             expect(Result.isFailure(yield* Effect.result(host.completeChallenge(proof)))).toBe(
               true
             );
-            const wrong = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+            const wrong = yield* host.issueChallenge(
+              'synthetic-alice',
+              f.owner.publicKey,
+              f.owner.ledgerSigner.keyBundle.signingPublicKey
+            );
             const wrongProof = {
               ...proof,
               nonce: wrong,
-              signature: yield* f.owner.sign(
+              signature: yield* f.owner.ledgerSigner.signDevice(
+                LAB_POSSESSION_DOMAIN,
                 ok(labPossessionMessage('synthetic-bob', f.owner.publicKey, wrong))
               ),
               genesis: null,
@@ -157,18 +180,24 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
                 yield* Effect.result(
                   host.completeChallenge({
                     ...wrongProof,
-                    signature: yield* f.owner.sign(
+                    signature: yield* f.owner.ledgerSigner.signDevice(
+                      LAB_POSSESSION_DOMAIN,
                       ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, wrong))
                     ),
                   })
                 )
               )
             ).toBe(true);
-            const expired = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+            const expired = yield* host.issueChallenge(
+              'synthetic-alice',
+              f.owner.publicKey,
+              f.owner.ledgerSigner.keyBundle.signingPublicKey
+            );
             const expiredProof = {
               ...proof,
               nonce: expired,
-              signature: yield* f.owner.sign(
+              signature: yield* f.owner.ledgerSigner.signDevice(
+                LAB_POSSESSION_DOMAIN,
                 ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, expired))
               ),
               genesis: null,
@@ -209,12 +238,17 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
               db.exec(
                 'CREATE TRIGGER ignore_credentials BEFORE INSERT ON credentials BEGIN SELECT RAISE(IGNORE); END;'
               );
-              const nonce = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+              const nonce = yield* host.issueChallenge(
+                'synthetic-alice',
+                f.owner.publicKey,
+                f.owner.ledgerSigner.keyBundle.signingPublicKey
+              );
               const proof = {
                 account: 'synthetic-alice',
                 device: f.owner.publicKey,
                 nonce,
-                signature: yield* f.owner.sign(
+                signature: yield* f.owner.ledgerSigner.signDevice(
+                  LAB_POSSESSION_DOMAIN,
                   ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, nonce))
                 ),
                 genesis: f.anchor,
@@ -225,13 +259,18 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
                 expect((result.failure as { code: string }).code).toBe('storage');
               expect(db.prepare('SELECT count(*) AS n FROM credentials').get()).toEqual({ n: 0 });
               db.exec(
-                'DROP TRIGGER ignore_credentials; CREATE TRIGGER restore_challenge AFTER DELETE ON credential_challenges BEGIN INSERT INTO credential_challenges(nonce,account,device_hex,expires_at) VALUES(old.nonce,old.account,old.device_hex,old.expires_at); END;'
+                'DROP TRIGGER ignore_credentials; CREATE TRIGGER restore_challenge AFTER DELETE ON credential_challenges BEGIN INSERT INTO credential_challenges(nonce,account,device_hex,signing_public_key_hex,expires_at) VALUES(old.nonce,old.account,old.device_hex,old.signing_public_key_hex,old.expires_at); END;'
               );
-              const fresh = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+              const fresh = yield* host.issueChallenge(
+                'synthetic-alice',
+                f.owner.publicKey,
+                f.owner.ledgerSigner.keyBundle.signingPublicKey
+              );
               const freshProof = {
                 ...proof,
                 nonce: fresh,
-                signature: yield* f.owner.sign(
+                signature: yield* f.owner.ledgerSigner.signDevice(
+                  LAB_POSSESSION_DOMAIN,
                   ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, fresh))
                 ),
               };
@@ -279,12 +318,17 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
                   return view;
                 }),
             });
-            const nonce = yield* host.issueChallenge('synthetic-alice', f.owner.publicKey);
+            const nonce = yield* host.issueChallenge(
+              'synthetic-alice',
+              f.owner.publicKey,
+              f.owner.ledgerSigner.keyBundle.signingPublicKey
+            );
             const initial = yield* host.completeChallenge({
               account: 'synthetic-alice',
               device: f.owner.publicKey,
               nonce,
-              signature: yield* f.owner.sign(
+              signature: yield* f.owner.ledgerSigner.signDevice(
+                LAB_POSSESSION_DOMAIN,
                 ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, nonce))
               ),
               genesis: null,
@@ -325,13 +369,15 @@ describe('synthetic Lab device credentials, not product identity or strict deadl
                 Effect.gen(function* () {
                   const nextNonce = yield* host.issueChallenge(
                     'synthetic-alice',
-                    f.owner.publicKey
+                    f.owner.publicKey,
+                    f.owner.ledgerSigner.keyBundle.signingPublicKey
                   );
                   return yield* host.completeChallenge({
                     account: 'synthetic-alice',
                     nonce: nextNonce,
                     device: f.owner.publicKey,
-                    signature: yield* f.owner.sign(
+                    signature: yield* f.owner.ledgerSigner.signDevice(
+                      LAB_POSSESSION_DOMAIN,
                       ok(labPossessionMessage('synthetic-alice', f.owner.publicKey, nextNonce))
                     ),
                     genesis: null,

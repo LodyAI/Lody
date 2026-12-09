@@ -22,11 +22,15 @@ test('local ignores cloud deployment inputs and keeps release instrumentation di
   delete process.env.LODY_PLATFORM;
   process.env.LODY_ENV = 'production';
   process.env.LODY_AUTH_URL = 'https://auth.example.test';
+  process.env.LODY_POSTHOG_KEY = 'phc_local_ignored';
+  process.env.POSTHOG_HOST = 'https://us.i.posthog.com';
   process.env.LODY_LORO_STREAMS_WS_ENABLED = '1';
   const built = await config();
   assert.equal(built.define['process.env.LODY_PLATFORM'], '"local"');
   assert.equal(built.define['process.env.LODY_ENV'], '""');
   assert.equal(built.define['process.env.LODY_AUTH_URL'], undefined);
+  assert.equal(built.define['process.env.LODY_POSTHOG_KEY'], undefined);
+  assert.equal(built.define['process.env.POSTHOG_HOST'], undefined);
   assert.equal(built.define.__LODY_LORO_STREAMS_WS_DEFAULT__, 'false');
   assert.equal(built.define.__LODY_E2E_CLOCK_BUILD__, 'false');
 });
@@ -38,10 +42,16 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
   process.env.LODY_PLATFORM = 'cloud';
   process.env.LODY_ENV = 'staging';
   process.env.LODY_AUTH_URL = 'https://auth.example.test';
+  process.env.VITE_PUBLIC_POSTHOG_KEY = 'phc_cloud_test';
+  process.env.VITE_PUBLIC_POSTHOG_HOST = 'https://us.i.posthog.com';
+  delete process.env.LODY_POSTHOG_KEY;
+  delete process.env.POSTHOG_HOST;
   delete process.env.LODY_LORO_STREAMS_WS_ENABLED;
   const built = await config();
   assert.equal(built.define['process.env.LODY_PLATFORM'], '"cloud"');
   assert.equal(built.define['process.env.LODY_AUTH_URL'], '"https://auth.example.test"');
+  assert.equal(built.define['process.env.LODY_POSTHOG_KEY'], '"phc_cloud_test"');
+  assert.equal(built.define['process.env.POSTHOG_HOST'], '"https://us.i.posthog.com"');
   assert.equal(built.define.__LODY_LORO_STREAMS_WS_DEFAULT__, 'false');
   process.env.LODY_LORO_STREAMS_WS_ENABLED = '1';
   const wsBuilt = await config();
@@ -50,6 +60,7 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
     '@napi-rs/keyring',
     '@loro-dev/roost-node',
     'better-sqlite3',
+    'loro-crdt',
     '@lydell/node-pty',
     '@sqlite.org/sqlite-wasm',
     'broadcast-channel',
@@ -57,11 +68,10 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
     'tinypool',
   ])
     assert.equal(built.build.rollupOptions.external(id), true, id);
-  const alias = built.resolve.alias.find(
+  const loroAlias = built.resolve.alias.find(
     (a) => a.find instanceof RegExp && a.find.test('loro-crdt')
   );
-  assert.equal(alias.replacement, 'loro-crdt/bundler');
-  assert.equal(alias.find.test('loro-crdt/bundler/foo'), false);
+  assert.equal(loroAlias, undefined);
   const output = built.build.rollupOptions.output;
   assert.equal(output.entryFileNames, '[name].js');
   assert.equal(output.chunkFileNames({ name: 'worker-owner' }), '[name]-[hash].js');

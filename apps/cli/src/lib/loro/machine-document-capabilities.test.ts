@@ -376,6 +376,51 @@ describe('MachineDocument quota publication', () => {
     ]);
   });
 
+  it('batches multi-limit quota updates in one flush and defers background sync when requested', async () => {
+    const flock = new Flock();
+    let flushes = 0;
+    let dirtyMarks = 0;
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock }),
+        flush: async () => {
+          flushes += 1;
+        },
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId,
+      () => {
+        dirtyMarks += 1;
+      }
+    );
+    const configId = 'quota-provider' as AgentConfigId;
+    const batch = [
+      {
+        limitId: 'primary',
+        scope: { providerId: 'example' },
+        windows: [{ usedPercent: 10, windowDurationSeconds: 18_000, resetsAtEpochSeconds: 2000 }],
+      },
+      {
+        limitId: 'secondary',
+        scope: { providerId: 'example' },
+        windows: [{ usedPercent: 40, windowDurationSeconds: 604_800, resetsAtEpochSeconds: 3000 }],
+      },
+    ];
+    await expect(
+      document.updateRateLimits(configId, 'example', batch, undefined, undefined, { sync: 'none' })
+    ).resolves.toBe(true);
+    expect(flushes).toBe(1);
+    expect(dirtyMarks).toBe(0);
+    expect(
+      Object.values(getMachineFlockRateLimits(readMachineFlockRowsFromFlock(flock)))
+    ).toHaveLength(2);
+    // Identical replay is a no-op.
+    await expect(
+      document.updateRateLimits(configId, 'example', batch, undefined, undefined, { sync: 'none' })
+    ).resolves.toBe(false);
+    expect(flushes).toBe(1);
+  });
+
   it('publishes custom quota only while its persisted config and push fence still match', async () => {
     const flock = new FakeMachineFlock();
     const configId = 'quota-provider' as AgentConfigId;

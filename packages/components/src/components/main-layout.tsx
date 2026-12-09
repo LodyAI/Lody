@@ -21,6 +21,7 @@ const MobileWorkspaceLayout = lazy(() =>
   }))
 );
 import { BugReportDialogContainer } from './bug-report/bug-report-dialog-container';
+import { LodyAgentSpotlightHost } from './feature-spotlight/lody-agent-spotlight-host';
 import { JoinCommunityDialogContainer } from './settings/join-community-dialog-container';
 import { StuckConnectionBannerContainer } from './stuck-connection-banner';
 import { settingsDialogOpenAtom } from '@/atoms';
@@ -123,6 +124,7 @@ export function MainLayout({
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
+          {workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}
         </WorkspaceRuntimeShell>

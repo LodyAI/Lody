@@ -651,6 +651,10 @@ const failureCards: Record<
     body: 'e2ee.control.failure.upgrade',
     action: 'update',
   },
+  'wasm-unavailable': {
+    title: 'e2ee.failure.wasmUnavailable.title',
+    body: 'e2ee.failure.wasmUnavailable.body',
+  },
   'identity-conflict': {
     title: 'e2ee.failure.identityConflict.title',
     body: 'e2ee.control.failure.identityConflict',
@@ -858,12 +862,38 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
       return t('e2ee.summary.publishEpoch', { actor, epoch: event.epoch });
     case 'removeMember':
       return t('e2ee.summary.removeMember', { actor, member: name(event.member) });
+    case 'admitCloudMachine':
+      return t(event.rekey ? 'e2ee.summary.rekeyCloudMachine' : 'e2ee.summary.admitCloudMachine', {
+        actor,
+        machine: event.machineId,
+        device: shortId(event.machine),
+      });
+    case 'revokeCloudMachine':
+      return t('e2ee.summary.revokeCloudMachine', { actor, device: shortId(event.machine) });
+    case 'revokeCloudMachineAndPublishEpoch':
+      return t('e2ee.summary.revokeCloudMachineAndPublishEpoch', {
+        actor,
+        device: shortId(event.machine),
+      });
     case 'removeMemberAndPublishEpoch':
       return t('e2ee.summary.removeMemberAndPublishEpoch', {
         actor,
         member: name(event.member),
         epoch: event.epoch,
       });
+    case 'revokeDeviceAndPublishEpoch':
+      return event.owner === null
+        ? t('e2ee.summary.revokeUnknownDeviceAndPublishEpoch', {
+            actor,
+            device: shortId(event.device),
+          })
+        : t('e2ee.summary.revokeDeviceAndPublishEpoch', {
+            actor,
+            owner: name(event.owner),
+            device: shortId(event.device),
+          });
+    case 'checkpoint':
+      return t('e2ee.summary.checkpoint', { actor, position: event.parentPosition });
     case 'declareCapabilities':
     default:
       return t('e2ee.summary.declareCapabilities', { actor, capabilities: event.capabilities });

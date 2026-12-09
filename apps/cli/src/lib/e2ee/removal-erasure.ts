@@ -1,3 +1,4 @@
+import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
 import { randomBytes } from 'node:crypto';
 import { lstat, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -131,7 +132,7 @@ export const recordRemovalReceipt = Effect.fnUntraced(function* (options: {
   const current = yield* options.custody.openDevice(genesis);
   if (
     hex(current.publicKey.toBytes()) !== options.signingPublicKey ||
-    (yield* options.custody.deviceCredential(genesis, current.publicKey)) !== options.credential
+    (yield* options.custody.deviceCredential(genesis, current.deviceId)) !== options.credential
   )
     return false;
 
@@ -251,6 +252,12 @@ export async function eraseRemovedWorkspace(options: {
           if (!same) return false;
         }
         yield* Effect.promise(async () => {
+          await eraseIdentityPluginCustody(
+            join(
+              repositoryDirectory(directory, removal.genesisHash, removal.signingPublicKey),
+              'plugins'
+            )
+          );
           await rm(repositoryDirectory(directory, removal.genesisHash, removal.signingPublicKey), {
             recursive: true,
             force: true,

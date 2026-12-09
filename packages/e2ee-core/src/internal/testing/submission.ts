@@ -18,9 +18,12 @@ const withSubmission = <A, E>(
   Effect.gen(function* () {
     return yield* work(yield* LedgerSubmission);
   }).pipe(Effect.provide(submissionLayer(workspace)));
-/** `LedgerSubmission.submit` for `workspace`. */
-export const submitRecord = (workspace: GenesisHash, record: Uint8Array) =>
-  withSubmission(workspace, (s) => s.submit(record));
+/** `LedgerSubmission.submit` for `workspace`, with an admission's exact evidence. */
+export const submitRecord = (
+  workspace: GenesisHash,
+  record: Uint8Array,
+  evidence: Uint8Array | null = null
+) => withSubmission(workspace, (s) => s.submit(record, evidence));
 /** `LedgerSubmission.resume` for `workspace`. */
 export const resumeSubmission = (workspace: GenesisHash) =>
   withSubmission(workspace, (s) => s.resume());

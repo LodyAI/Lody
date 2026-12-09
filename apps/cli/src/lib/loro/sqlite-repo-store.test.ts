@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JsonObject, RemoteCursor } from '@loro-dev/streams-crdt';
 import { Effect } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -13,6 +13,7 @@ import {
   getMachineRoomId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
+  isAliveDocMetaRecord,
   isLoroRepoDocDeleted,
   LEGACY_LORO_STREAMS_BASE_URL,
   LORO_STREAMS_BUCKET_ID,
@@ -23,6 +24,7 @@ import {
 import { LoroDoc } from 'loro-crdt';
 import { LoroRepo } from 'loro-repo';
 import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
+import { getAliveDocMeta, hasAliveDoc } from './repo-existence';
 import type Database from 'better-sqlite3';
 import BetterSqlite3 from 'better-sqlite3';
 import { createRequire } from 'node:module';
@@ -30,6 +32,7 @@ import { CliRuntimeStateReporter } from '../cli-runtime-state';
 import { createStorageGuard } from '../../../../electron/src/main/services/storage-guard';
 import { observeCliStorageWriteFailures } from '../../../../electron/src/main/services/storage-guard-cli';
 import { getLogger } from '@/utils/logger';
+import { useTestDataDirectory } from '../../../tests/temporary-installation';
 
 import {
   AliasedRemoteCursorStore,
@@ -40,12 +43,11 @@ import { makeSqliteRepoMaintenance, SqliteRepoMaintenanceLegacy } from './sqlite
 
 const createdPaths = new Set<string>();
 const openStores = new Set<SqliteRepoStore>();
-const originalPlatform = process.env.LODY_PLATFORM;
-const originalDataDir = process.env.LODY_DATA_DIR;
-
-beforeEach(() => {
-  process.env.LODY_PLATFORM = 'local';
-  delete process.env.LODY_DATA_DIR;
+beforeEach(async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-installation-'));
+  createdPaths.add(root);
+  vi.stubEnv('LODY_PLATFORM', 'local');
+  useTestDataDirectory(root);
 });
 
 const createCursor = (streamUrl: string): RemoteCursor<JsonObject> => ({
@@ -85,10 +87,7 @@ afterEach(async () => {
     })
   );
   createdPaths.clear();
-  if (originalPlatform === undefined) delete process.env.LODY_PLATFORM;
-  else process.env.LODY_PLATFORM = originalPlatform;
-  if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
-  else process.env.LODY_DATA_DIR = originalDataDir;
+  vi.unstubAllEnvs();
 });
 
 describe('SQLite Loro repo store', () => {
@@ -136,9 +135,9 @@ describe('SQLite Loro repo store', () => {
     }
   );
   it('reports a real SQLITE_FULL through runtime state to the desktop guard', async () => {
-    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-storage-full-'));
-    createdPaths.add(dataDir);
-    process.env.LODY_DATA_DIR = dataDir;
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-storage-full-'));
+    createdPaths.add(root);
+    const dataDir = useTestDataDirectory(root);
     const reporter = new CliRuntimeStateReporter({ now: () => 100 });
     const store = await createCliSqliteRepoStore('disk-full' as WorkspaceId, () =>
       reporter.reportStorageWriteFailure()
@@ -316,6 +315,14 @@ describe('SQLite Loro repo store', () => {
       ).toBeUndefined();
       const deletedMeta = await repo.getDocMeta(deletedRoomId);
       expect(deletedMeta && isLoroRepoDocDeleted(deletedMeta)).toBe(true);
+      expect(await hasAliveDoc({ repo }, deletedRoomId)).toBe(false);
+      expect(await getAliveDocMeta({ repo }, deletedRoomId)).toBeUndefined();
+      expect(await hasAliveDoc({ repo }, 'never-created-doc')).toBe(false);
+      expect(await getAliveDocMeta({ repo }, 'never-created-doc')).toBeUndefined();
+      expect(await hasAliveDoc({ repo }, liveRoomId)).toBe(true);
+      expect(await getAliveDocMeta<{ id?: string }>({ repo }, liveRoomId)).toBeDefined();
+      expect(isAliveDocMetaRecord(null)).toBe(false);
+      expect(isAliveDocMetaRecord(undefined)).toBe(false);
 
       expect(
         db.prepare('SELECT 1 FROM flock_doc_updates WHERE flock_doc_id = ?').get(workspaceFlockId)

@@ -23,6 +23,8 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
+Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; the GitHub sub-page seeds repository search from a `github:<owner/repo>` project key. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+
 ## Loading settings
 
 Component-only settings routes use TanStack `.lazy.tsx` files. Search validation
@@ -49,6 +51,15 @@ composition overhead or navigation latency.
 PR review Markdown offers per-image HTTPS loading; automatic loading is a
 device-local preference, off by default. The isolated desktop image document
 keeps the main renderer's image policy unchanged. [Decision](../../../../../.agents/notes/implemented/feature/2026-11-02-pr-remote-images.md).
+
+## Plugins
+
+Settings → Plugins lists workspace pins and machine installations. Open a plugin to see its workspace page without an online machine, or select an installation for its machine page. Machine detail also hosts machine pages; Project Settings hosts project pages. `useLody().settings.open()` opens the caller's detail; pass `pageId` or `pluginId:pageId` to select a custom page.
+
+Custom pages can embed `PluginConfigForm` for declarative fields or `PluginSecretField` to open the host's password editor. Only the host handles the submitted value; the callback receives configured status after `plugin/control` saves to the selected machine. Approving a remote digest and granting a machine owner's development session permission to hot-reload are separate actions. **Dev HMR Trusted · Revoke** revokes the development lease without opening Settings.
+The setup dialog keeps existing credentials masked; leaving a configured field untouched
+preserves its stored value. Web startup with `?safeMode=1` and desktop startup with
+`--safe-mode` bypass client bundles, themes and styles.
 
 ## Helper text and info buttons
 
@@ -77,6 +88,29 @@ remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
 
+## Provider sign-in
+
+Built-in providers share the browser handoff and waiting states. Codex displays a
+device code for the browser. Claude Code can accept a code returned by the
+browser if the automatic handoff fails. Antigravity signs in with Google and
+waits for the code or final browser URL to be pasted back into the panel.
+**Submitted** confirms receipt of that result, not a completed sign-in.
+
+Authorization panels also expose a **Copy link** action (including
+**Authorize and copy link** when URL consent is pending, accepting consent without
+launching the browser) alongside opening the browser, and suppress automatic browser
+launch for isolated account profiles (`accountProfile` or `codexAuth`) so users can
+sign in with a separate browser profile or private window; both actions perform their
+popup-window preparation or clipboard copy synchronously before awaiting consent RPCs.
+Account-mode defaults, ToS notices, and `runtimeOverrides` clearing on isolated mode live in
+[`agent-account-mode.ts`](agent-account-mode.ts): on creation, the
+first builtin provider for an agent type defaults to the machine default home,
+subsequent providers default to a new isolated account profile (or `ChatGPT` for
+Codex), and all isolated profiles permit in-place re-authentication in edit mode.
+Antigravity and Kimi Code stay on machine-default auth per vendor Terms of Service
+and surface explicit notices in Settings via exhaustive agent matching; supported isolated
+profiles display a lightweight ToS compliance reminder.
+
 ## Lody Agent setup
 
 The Harness keeps its existing onboarding visible before a Sorbet config is
@@ -93,32 +127,56 @@ machine's durable ProviderSetupTask, then authenticate that pending config in th
 existing authentication panel. Add endpoint opens the existing form and starts the
 same preparation in the background; saving waits for a management target. A first
 connection can therefore be a custom gateway without logging into a built-in
-provider. Awaiting-auth and failed pending configs keep their saved endpoint rows
+provider. New sessions see gateways added through Lody without restarting the shared Sorbet
+service or interrupting existing sessions. Awaiting-auth and failed pending configs keep their saved endpoint rows
 editable, with retry available after correcting a failed setup. Only publication
 enables progression to session-default configuration.
+If creation is not acknowledged, the form keeps the submitted fields and offers a
+check of that machine’s endpoint list before another submission. A matching row
+or an acknowledged save leads to the same next step: reload sign-in methods,
+without creating another endpoint.
 Preparation, failure and retry stay in the current Provider section; they never
 replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
-Skipping the wizard does not mark it complete. Review retains its progressive
-check display, but completion also requires an online device, a published config,
-a readable connected provider and an available selected model. Optional MCP
-synchronization remains visible without blocking completion.
+Skipping the wizard does not mark it complete. Opening a fresh browser session
+against a machine that already has a published Sorbet config and at least one
+saved credential marks local setup complete and enters Settings directly. Review
+retains its progressive check display, but completion also requires an online
+device, a published config, a readable connected provider and an available
+selected model. Optional MCP synchronization remains visible without blocking
+completion.
+
+**Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
+without sending. An empty draft can use the configured machine and Agent once,
+without changing the workspace’s remembered Agent. A draft with content, run-setting
+edits, a Role or a conflicting project keeps its selection. If settings already
+covers the composer, its project and pin-section address stay intact. In the local
+context the draft needs a project to send, so the first visible project on the
+configured machine is selected — including when that machine's project data only
+arrives after the intent — while projects on other machines stay untouched.
+Opening chat does not change any run settings: a selected Role supplies its run
+configuration; “Use for new conversations” saves a permission in the Provider’s
+`sessionDefaults`, not in the device’s last-used values.
 
 The Lody Agent page exposes saved connections and custom endpoints while the
 initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
 successful verification publishes the Agent config. Runtime preparation and
 verification do not mount connection-management probes. Selecting a sign-in method
-opens a dialog for its progress, input and errors. Each custom endpoint retains an
-API key action while the advertised-method cache refreshes; the daemon validates
-the selected method against the agent before requesting credentials.
+opens a dialog for its progress, input and errors; connected rows retain that
+action for re-authentication or API-key rotation. A custom endpoint offers the
+API key action advertised by the machine; the daemon validates that method
+before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
 IPC. Remote access requires the operation's encrypted `Remote` capability or its
 ordinary capability together with `sorbetRemoteRpc`. The existing transport retains
-its workspace, machine and authorization checks. Credentials protocol v2 allows
-catalog discovery without a published config; credential reads for an existing
-config and mutations still validate their target.
+its workspace, machine and authorization checks; `machine/sorbet-control` result
+envelopes allow up to 512 KiB of base64url ciphertext for multi-provider model and
+authentication catalogs while keeping request envelopes bounded at 16 KiB. Credentials
+protocol v2 allows catalog discovery without a published config; credential reads for
+an existing config and mutations still validate their target across a single Sorbet
+Control session.
 A custom endpoint row lists the models Sorbet discovered for it (`sorbet/models-list`),
 refreshes discovery for that endpoint alone, and edits its name, protocol and base URL
 through `sorbet/providers-update` (Providers protocol v3). The daemon applies an edit
@@ -144,22 +202,32 @@ assembling a new Session, so changing it leaves existing tool lists intact.
 
 The Models and Permissions pages write the Sorbet Provider's `sessionDefaults`
 (`AgentConfigMeta`), keyed by Sorbet's own config ids: `model`, `thought_level` and
-`permission_mode` (`ask`, `auto`, `full-access`). They take effect in three places:
+`permission_mode` (`ask`, `auto`, `agent-full-access` — the ACP warning-mode id
+Sorbet #445 advertises for its internal `full-access` mode). They take effect in three places:
 the capability probe sets them on its session, so the advertised `currentValue` is
 the default; `readAgentStartDefaults` lets them win over the device's last-used run
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
 unset from them, which covers CLI and MCP sessions. A write re-probes each written
-machine. Controls Sorbet has no setting for (subagent model, fallback, file access,
-network, guarded actions) stay visible and disabled. The Plugins page toggles the
-workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
-built-in plugins, which Sorbet configures per conversation.
+machine. Device-level settings such as the subagent model are editable only when
+supported by the selected machine. The Plugins page toggles the selected
+machine's `mcpDefault` row in device scope (or workspace `enabledByDefault` in
+profile scope), and lists Sorbet's built-in plugins, which Sorbet configures per
+conversation.
 
 ## MCP server rows
 
 Every MCP row, official or custom, shows the same three things: which of the
 viewer's machines loaded the server (`MachineStack`), this machine's next step
-(`LocalAction`) and the quick actions. An official entry only swaps its
-transport and address for the template's logo and description; the first
+(`LocalAction`, hidden when viewing another machine's default tab) and the quick
+actions. When a workspace has multiple machines, Settings → MCP offers a machine
+selector (defaulting to the local machine) whose default switches write that
+machine's Machine Flock `mcpDefault` row (`project > machine > workspace`);
+non-owners view shared machines read-only. `useMachineMcpDefault` gates reads on
+local Machine Flock readiness (never treating an unopened document as "inherits
+workspace defaults"), and `useScopedMcpDefaults` owns both Settings → MCP and
+Harness → Plugins default writes with single-flight serialization so rapid
+toggles cannot clobber a whole-list replacement. An official entry only swaps
+its transport and address for the template's logo and description; the first
 entry made from each template is the one shown as that service.
 
 - `mcp-row-state.ts` is the one place that decides a row's state. What this

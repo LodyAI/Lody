@@ -5,7 +5,6 @@ import {
   MAX_BSTR_BYTES,
   MAX_RECORD_BYTES,
   MAX_RETAINED_STATE_BYTES,
-  MAX_SNAPSHOT_BYTES,
   decodeCbor,
   decodeRetainedCbor,
   decodeSnapshotCbor,
@@ -114,6 +113,8 @@ EDGES.push(
   new Uint8Array([0x5a, 0, 0, 0x20, 0x01, ...new Uint8Array(8193)])
 );
 
+const SNAPSHOT_TEST_BUDGET = 2 * 1024 * 1024;
+
 describe('CBOR fast paths agree with the dag-cbor reference', () => {
   it('encodes every generated value to the same bytes or the same error', () => {
     const r = random(0x5eed);
@@ -121,7 +122,7 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
       const input = value(r, 0) as CborValue;
       for (const [maxBytes, maxBstr, encode] of [
         [MAX_RECORD_BYTES, MAX_BSTR_BYTES, encodeCanonical],
-        [MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_BYTES, encodeSnapshotCbor],
+        [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, encodeSnapshotCbor],
         [MAX_RETAINED_STATE_BYTES, MAX_RETAINED_STATE_BYTES, encodeRetainedCbor],
       ] as const)
         expect(outcome(encode(input))).toEqual(
@@ -136,9 +137,9 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
     for (let i = 0; i < 600; i++) {
       const encoded = referenceCodec.encode(
         value(r, 0) as CborValue,
-        MAX_SNAPSHOT_BYTES,
+        SNAPSHOT_TEST_BUDGET,
         64,
-        MAX_SNAPSHOT_BYTES
+        SNAPSHOT_TEST_BUDGET
       );
       if (Result.isFailure(encoded)) continue;
       const bytes = encoded.success;
@@ -158,9 +159,9 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
       expect(fast).toEqual(
         outcome(referenceCodec.decode(input, MAX_RECORD_BYTES, MAX_ARRAY_LENGTH))
       );
-      expect(outcome(decodeSnapshotCbor(input))).toEqual(
+      expect(outcome(decodeSnapshotCbor(input, SNAPSHOT_TEST_BUDGET))).toEqual(
         outcome(
-          referenceCodec.decode(input, MAX_SNAPSHOT_BYTES, MAX_ARRAY_LENGTH, MAX_SNAPSHOT_BYTES)
+          referenceCodec.decode(input, SNAPSHOT_TEST_BUDGET, MAX_ARRAY_LENGTH, SNAPSHOT_TEST_BUDGET)
         )
       );
       expect(outcome(decodeRetainedCbor(input))).toEqual(

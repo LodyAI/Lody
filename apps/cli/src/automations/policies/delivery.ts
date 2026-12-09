@@ -293,6 +293,7 @@ export function decideDelivery(input: {
   if (pr.status === 'merged') return { ...emit(activeUrl, { state: 'merged' }), finished: true };
   if (pr.status === 'closed') return stalled('pr_closed');
   if (pr.status === 'draft') return stalled('pr_draft');
+  if (pr.mergeability === 'queued') return emit(activeUrl, { state: 'merge' });
   const lastStepForActive = !last?.prUrl || last.prUrl === activeUrl;
   if (!pr.headSha || (lastStepForActive && settledAt !== undefined && pr.observedAt <= settledAt))
     return emit(activeUrl, { state: 'ci' });
@@ -388,6 +389,7 @@ const isMergeability = (value: unknown): value is PullRequestMergeability =>
   value === 'conflicts' ||
   value === 'behind' ||
   value === 'blocked' ||
+  value === 'queued' ||
   value === 'unknown';
 
 const isProvider = (value: unknown): value is PrPromptProvider =>
@@ -616,7 +618,11 @@ export function deliveryStepCurrent(
   if (step.step === 'create_pr' || !step.prUrl) return { value: 'yes', reason: 'delivery_current' };
   const pr = readPullRequestSnapshot(ledger, sessionId, step.prUrl);
   if (!pr) return { value: 'unknown', reason: 'delivery_pr_unobserved' };
-  if (pr.status !== 'open' || pr.headSha !== step.headSha)
+  if (
+    pr.status !== 'open' ||
+    pr.headSha !== step.headSha ||
+    (step.step === 'merge' && pr.mergeability === 'queued')
+  )
     return { value: 'no', reason: 'delivery_pr_changed' };
   return { value: 'yes', reason: 'delivery_current' };
 }
@@ -736,6 +742,25 @@ export class DeliveryCoordinator {
     );
   }
 
+  /** Owner linkage and workspace publication for a child Tab; writes stay Session-scoped. */
+  private async deliveryMeta(
+    manager: LoroDocumentManager,
+    meta: SessionMeta
+  ): Promise<SessionMeta> {
+    if (!meta.parentSessionId) return meta;
+    if (resolveSessionPullRequests(meta).length > 0) return meta;
+    const ownerRecord = await manager.repo.getDocMeta(getSessionRoomId(meta.parentSessionId));
+    const owner = ownerRecord?.meta as SessionMeta | undefined;
+    if (!ownerRecord || !owner || isLoroRepoDocDeleted(ownerRecord)) return meta;
+    return {
+      ...meta,
+      pullRequests: owner.pullRequests,
+      pullRequestState: owner.pullRequestState,
+      workspaceDirty: owner.workspaceDirty,
+      workspaceUnpushed: owner.workspaceUnpushed,
+    };
+  }
+
   /** Advance all enabled Auto delivery rules on this machine and sync status transitions. */
   advanceAll(): Effect.Effect<void, unknown> {
     return this.withStatusLock(async (now) => {
@@ -748,7 +773,12 @@ export class DeliveryCoordinator {
           const record = await manager.repo.getDocMeta(roomId);
           const meta = record?.meta as SessionMeta | undefined;
           if (!record || !meta || isLoroRepoDocDeleted(record) || meta.isArchived) continue;
-          const decision = advanceDelivery({ ledger, meta, options, now });
+          const decision = advanceDelivery({
+            ledger,
+            meta: await this.deliveryMeta(manager, meta),
+            options,
+            now,
+          });
           if (decision.finished) {
             configureSessionPolicies(
               ledger,

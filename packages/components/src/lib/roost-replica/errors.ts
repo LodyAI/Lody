@@ -6,6 +6,13 @@ import {
 import { StoreError } from '@loro-dev/roost';
 import { RoostCloudHistoryRequestError, RoostCloudHistoryTransportError } from '@lody/shared';
 
+export class RoostLocalReadOnlyError extends Error {
+  constructor() {
+    super('Roost history replica is locally read-only');
+    this.name = 'RoostLocalReadOnlyError';
+  }
+}
+
 const WRITE_BLOCKED_SERVER_CODES = new Set([
   'space_read_only',
   'space_quota_exceeded',

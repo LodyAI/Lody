@@ -12,7 +12,7 @@ export type SyncChannelMessage =
       readonly fromTabId: string;
       readonly changedIds?: readonly string[];
     }
-  | { readonly kind: 'request-refresh'; readonly fromTabId: string }
+  | { readonly kind: 'request-refresh'; readonly fromTabId: string; readonly canWrite?: boolean }
   | { readonly kind: 'request-older'; readonly fromTabId: string; readonly requestId: string }
   | {
       readonly kind: 'older-done';

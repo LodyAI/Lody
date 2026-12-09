@@ -74,7 +74,9 @@ describe('Magpie runtime preparation', () => {
       model_catalog_url: `${gateway}/v1/codex/models?agent=lody`,
       requires_openai_auth: false,
       wire_api: 'responses',
+      supports_websockets: true,
     });
+    expect(codex.env.LODY_CODEX_PROFILE_CONFIG).toBe(codex.env.CODEX_CONFIG);
     expect(codex.env.CODEX_HOME?.startsWith(directory)).toBe(true);
     // Codex asks the gateway for the catalog; Lody writes none of its own.
     expect(await readdir(codex.env.CODEX_HOME ?? '')).toEqual([]);
@@ -88,6 +90,7 @@ describe('Magpie runtime preparation', () => {
       api: 'openai-completions',
       apiKey: 'magpie-lody',
     });
+    expect(piCatalog.providers.magpie).not.toHaveProperty('supports_websockets');
     expect(piCatalog.providers.magpie.models[0]).toMatchObject({
       id: 'vendor/model',
       contextWindow: 64000,

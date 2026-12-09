@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { Effect } from 'effect'
+import { Effect, Schedule } from 'effect'
 import {
   makeAccountPairing,
   type AccountPairingAdmissionRecord,
@@ -30,6 +30,7 @@ export type {
  * statement commits before the effect resolves. No secret or private key is stored.
  */
 export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingStore {
+  db.exec('PRAGMA busy_timeout = 50')
   db.exec(`
     CREATE TABLE IF NOT EXISTS account_pairing_terminal(lookup_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK(role IN('requester','approver')),state TEXT NOT NULL CHECK(state IN('approved','declined','expired','cancelled')),settled_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS account_pairing_requests(lookup_id TEXT PRIMARY KEY,request BLOB NOT NULL,request_tag TEXT NOT NULL,direction TEXT NOT NULL,expires_at INTEGER NOT NULL);
@@ -37,8 +38,24 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
     CREATE TABLE IF NOT EXISTS account_pairing_approved_requests(lookup_id TEXT PRIMARY KEY,request BLOB NOT NULL,request_tag TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS account_pairing_admissions(workspace_id TEXT NOT NULL,signing_key TEXT NOT NULL,genesis TEXT NOT NULL,lookup_id TEXT NOT NULL,request_id TEXT NOT NULL,record BLOB NOT NULL,invitation BLOB,PRIMARY KEY(workspace_id,signing_key));
   `)
+  const isSqliteBusy = (error: unknown) => {
+    const errcode =
+      error && typeof error === 'object' && 'errcode' in error
+        ? (error as { errcode?: unknown }).errcode
+        : undefined
+    if (errcode === 5 || errcode === 6) return true
+    const message = error instanceof Error ? error.message : String(error)
+    return (
+      message.includes('database is locked') ||
+      message.includes('SQLITE_BUSY') ||
+      message.includes('SQLITE_LOCKED')
+    )
+  }
+  const busyRetry = Schedule.spaced('25 millis')
   function sql<A>(work: () => A): Effect.Effect<A, unknown> {
-    return Effect.try({ try: work, catch: (error) => error })
+    return Effect.try({ try: work, catch: (error) => error }).pipe(
+      Effect.retry({ times: 40, schedule: busyRetry, while: isSqliteBusy })
+    )
   }
   type AdmissionRow = {
     workspace_id: string
@@ -47,7 +64,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
     lookup_id: string
     request_id: string
     record: Uint8Array
-    invitation: Uint8Array | null
   }
   const admission = (row: AdmissionRow): AccountPairingAdmissionRecord => ({
     workspaceId: row.workspace_id,
@@ -55,8 +71,7 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
     genesis: row.genesis,
     lookupId: row.lookup_id,
     requestId: row.request_id,
-    record: new Uint8Array(row.record),
-    invitation: row.invitation ? new Uint8Array(row.invitation) : null
+    record: new Uint8Array(row.record)
   })
   return {
     terminal: (lookupId) =>
@@ -167,12 +182,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
           record.record
         )
       }),
-    setAdmissionInvitation: (workspaceId, signingKey, invitation) =>
-      sql(() => {
-        db.prepare(
-          'UPDATE account_pairing_admissions SET invitation=? WHERE workspace_id=? AND signing_key=? AND invitation IS NULL'
-        ).run(invitation, workspaceId, signingKey)
-      }),
     deleteAdmission: (workspaceId, signingKey, requestId) =>
       sql(() => {
         db.prepare(
@@ -202,7 +211,7 @@ export function makeDesktopAccountPairing(input: {
     filter?: AccountPairingApproverFilter
   ) => Effect.Effect<readonly AccountPairingApproverWorkspace[], unknown>
   requesterWorkspaces: (
-    hints?: unknown,
+    hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
     filter?: AccountPairingRequesterFilter
   ) => Effect.Effect<readonly AccountPairingRequesterWorkspace[], unknown>
   now?: () => number

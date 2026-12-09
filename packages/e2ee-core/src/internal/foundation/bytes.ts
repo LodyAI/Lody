@@ -1,7 +1,6 @@
 import { Brand, Result } from 'effect';
-import { Point } from '@noble/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
 import { ValidationError } from './errors';
-import { wasmSigningKeyValid } from './ed25519-wasm';
 import { keyId } from './identifiers';
 import { OwnedBytes } from './owned-bytes';
 
@@ -26,6 +25,14 @@ export type RequestId = OwnedBytes<'RequestId'>;
 export type DeliveryId = OwnedBytes<'DeliveryId'>;
 /** A 32-byte user identifier encoding an account ID; it does not by itself prove an account or membership. */
 export type UserId = OwnedBytes<'UserId'>;
+/** A 32-byte device identifier: SHA-256 fingerprint of the device's key bundle (formats-v1 §3.2). It proves neither possession nor authority. */
+export type DeviceId = OwnedBytes<'DeviceId'>;
+/** A 32-byte digest of off-ledger possession evidence (formats-v1 §5.1); the digest alone proves no possession. */
+export type PossessionDigest = OwnedBytes<'PossessionDigest'>;
+/** A 32-byte canonical authorization-state digest (formats-v1 §6.3). */
+export type StateDigest = OwnedBytes<'StateDigest'>;
+/** A 3,405-byte composite control signature frame; its length alone proves neither validity nor authority. */
+export type ControlSignature = OwnedBytes<'ControlSignature'>;
 /** An unsigned 32-bit integer epoch number; parse with epochNumber before use. */
 export type EpochNumber = number & Brand.Brand<'EpochNumber'>;
 const epochBrand = Brand.nominal<EpochNumber>();
@@ -58,17 +65,13 @@ export function signingPublicKey(input: unknown): Result.Result<SigningPublicKey
       validatedSigningKeys.add(id);
       return key;
     }
-    const fast = wasmSigningKeyValid(bytes);
-    const valid =
-      fast === undefined
-        ? Result.try({
-            try: () => {
-              const point = Point.fromBytes(bytes, false);
-              return !point.isSmallOrder() && point.isTorsionFree();
-            },
-            catch: () => new ValidationError({ code: 'invalid-key' }),
-          })
-        : Result.succeed(fast);
+    const valid = Result.try({
+      try: () => {
+        const point = ed25519.Point.fromBytes(bytes, false);
+        return !point.isSmallOrder() && point.isTorsionFree();
+      },
+      catch: () => new ValidationError({ code: 'invalid-key' }),
+    });
     if (!(yield* valid)) return yield* Result.fail(new ValidationError({ code: 'invalid-key' }));
     if (validatedSigningKeys.size === SIGNING_KEY_CACHE_LIMIT)
       validatedSigningKeys.delete(validatedSigningKeys.values().next().value!);
@@ -135,6 +138,14 @@ export const requestId = (input: unknown) => exact('RequestId', 16, input);
 export const deliveryId = (input: unknown) => exact('DeliveryId', 16, input);
 /** Copy exactly 32 bytes as a user id; wrong type or length returns canonical, and parsing grants no authority. */
 export const userId = (input: unknown) => exact('UserId', 32, input);
+/** Copy an exact 32-byte device identifier. */
+export const deviceId = (input: unknown) => exact('DeviceId', 32, input);
+/** Copy an exact 32-byte possession-evidence digest. */
+export const possessionDigest = (input: unknown) => exact('PossessionDigest', 32, input);
+/** Copy an exact 32-byte authorization-state digest. */
+export const stateDigest = (input: unknown) => exact('StateDigest', 32, input);
+/** Copy an exact 3,405-byte composite control signature frame. */
+export const controlSignature = (input: unknown) => exact('ControlSignature', 3405, input);
 
 /** Accept an integer from 0 through 2^32−1; otherwise return invalid-operation without coercion. */
 export function epochNumber(input: unknown): Result.Result<EpochNumber, ValidationError> {

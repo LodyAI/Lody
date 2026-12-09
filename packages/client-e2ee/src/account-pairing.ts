@@ -8,12 +8,15 @@ import {
   type E2eeAppendRecordReply,
   type E2eeWorkspaceHistoryRequest,
 } from '@lody/cloud-api';
+import type { Bytes } from '@lody/e2ee-core/protocol';
+import type { LedgerJoinSource } from '@lody/e2ee-core/services';
 import type { AccountPairingRelay, AccountPairingStore } from '@lody/e2ee-client/account-pairing';
 import { makeIndexedDbAccountPairingStore } from '@lody/e2ee-client/account-pairing/browser';
 import {
   gatewayRequest,
   historyPage,
   mailboxStatus,
+  makePersonalCloudNetwork,
   refusalCode,
   type PersonalCloudConnection,
 } from './network';
@@ -53,7 +56,6 @@ const record = z.object({
 const invitation = z.object({
   workspaceId: z.string().min(1),
   genesisHash: hash,
-  invitationHex: bytes,
   admissionRecordHex: bytes.max(16384).optional().catch(undefined),
   mailboxPreview: z
     .object({
@@ -160,6 +162,11 @@ export function makePersonalCloudAccountPairingPorts(
     readonly retryBackoffMs?: readonly number[];
     /** Runs each bounded call; owning tests pass a TestClock runtime. */
     readonly runExit?: <A, E>(effect: Effect.Effect<A, E>) => Promise<Exit.Exit<A, E>>;
+    readonly snapshotRoutes?: {
+      readonly origin: string;
+      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+      readonly fetch?: typeof fetch;
+    };
   }
 ) {
   const runExit = input.runExit ?? Effect.runPromiseExit;
@@ -237,6 +244,10 @@ export function makePersonalCloudAccountPairingPorts(
           workspaceId: workspace.id,
           name: workspace.name,
           genesisHash: workspace.genesisHash,
+          ...(typeof workspace.membershipId === 'string' &&
+          /^[0-9a-f]{32}$/.test(workspace.membershipId)
+            ? { membershipId: workspace.membershipId }
+            : {}),
         })),
       history: (request: E2eeWorkspaceHistoryRequest) => {
         const original = structuredClone(request);
@@ -244,6 +255,41 @@ export function makePersonalCloudAccountPairingPorts(
           historyPage.parse(await input.client.action(api.e2eeWorkspaces.history, original))
         );
       },
+      joinSource: (() => {
+        const MAX_SOURCES = 64;
+        const sources = new Map<string, LedgerJoinSource['Service']>();
+        return (
+          accountId: string,
+          workspaceId: string,
+          genesis: Bytes.GenesisHash,
+          credential?: string
+        ): LedgerJoinSource['Service'] => {
+          const cred = credential ?? '';
+          const key = `${accountId}:${workspaceId}:${Array.from(genesis.toBytes(), (b) => b.toString(16).padStart(2, '0')).join('')}:${cred}`;
+          let source = sources.get(key);
+          if (source) {
+            sources.delete(key);
+            sources.set(key, source);
+            return source;
+          }
+          source = makePersonalCloudNetwork({
+            client: input.client,
+            currentAccount: input.currentAccount,
+            scope: { accountId, workspaceId, genesis },
+            ...(input.requestTimeoutMs !== undefined
+              ? { requestTimeoutMs: input.requestTimeoutMs }
+              : {}),
+            ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
+            ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
+          }).ledger(cred).join;
+          if (sources.size >= MAX_SOURCES) {
+            const oldest = sources.keys().next().value;
+            if (oldest !== undefined) sources.delete(oldest);
+          }
+          sources.set(key, source);
+          return source;
+        };
+      })(),
     },
   };
 }

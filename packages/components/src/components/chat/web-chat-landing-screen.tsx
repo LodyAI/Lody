@@ -1,7 +1,9 @@
-import { useMemo, useState, type ReactNode, type Ref } from 'react';
+import { useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { conversationWideModeAtom } from '@/atoms/settings';
 import type { DropZone } from '@/hooks/use-drop-zone';
 import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { getSessionChatInputAreaShellClassName } from '@/components/sessions/session-chat-input-area';
@@ -18,6 +20,7 @@ import { WORKSPACE_FOCUS_SCOPES } from '@/atoms';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeSpace } from '../../style/theme-scale.stylex';
 import { LandingStageContext, type LandingStage } from './landing-stage';
+import { useLandingCornerSlotPlacement } from './use-landing-corner-slot';
 
 /*
  * The stage above the docked composer: the heading, the ambient boards and the context switch
@@ -57,6 +60,7 @@ const stage = stylex.create({
   /* The page the landing sits on. */
   screen: {
     position: 'relative',
+    containerType: 'inline-size',
     display: 'flex',
     height: '100%',
     width: '100%',
@@ -93,12 +97,28 @@ const stage = stylex.create({
   /* The composer's column is a container, so the composer can size itself to it. */
   composerColumn: { containerType: 'inline-size' },
   hint: { paddingBottom: themeSpace[2] },
+  cornerSlot: {
+    position: 'absolute',
+    right: '16px',
+    bottom: '16px',
+    zIndex: 15,
+    // Below 1024px even the lifted position crowds the centered composer, so
+    // the slot yields entirely; wider panes are governed by
+    // `useLandingCornerSlotPlacement` against the real composer geometry.
+    display: {
+      default: 'block',
+      '@container (max-width: 1023.5px)': 'none',
+    },
+  },
+  cornerSlotHidden: { display: 'none' },
 });
 
 export type WebChatLandingScreenProps = {
   title: string;
   /** What sits under the greeting, in the composer's column (the last seven days). */
   ambient?: ReactNode;
+  /** Quiet corner card shown when the stage has collision-free space. */
+  cornerAccessory?: ReactNode;
   contextSwitch?: ReactNode;
   composer: ReactNode;
   noMachineHint?: ReactNode;
@@ -118,6 +138,7 @@ export type WebChatLandingScreenProps = {
 export function WebChatLandingScreen({
   title,
   ambient,
+  cornerAccessory,
   contextSwitch,
   composer,
   noMachineHint,
@@ -131,6 +152,7 @@ export function WebChatLandingScreen({
 }: WebChatLandingScreenProps) {
   const isElectron = isElectronRenderer();
   const isElectronFullscreen = useElectronFullscreen();
+  const wideComposer = useAtomValue(conversationWideModeAtom);
   // The stage and its group, for what in the group fits itself to the window (`landing-stage.ts`).
   const [stageElement, setStageElement] = useState<HTMLElement | null>(null);
   const [groupElement, setGroupElement] = useState<HTMLElement | null>(null);
@@ -139,6 +161,8 @@ export function WebChatLandingScreen({
     [stageElement, groupElement]
   );
 
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const cornerPlacement = useLandingCornerSlotPlacement(screenRef);
   const screenStyle = stylex.props(stage.screen, isElectron && stage.selectNone);
   const screenClassName = screenStyle.className;
   const sidebarToggleProps = stylex.props(
@@ -147,9 +171,19 @@ export function WebChatLandingScreen({
       ? stage.sidebarToggleMac
       : stage.sidebarTogglePlain
   );
+  const cornerSlotProps = stylex.props(stage.cornerSlot, wideComposer && stage.cornerSlotHidden);
 
   return (
-    <div ref={dropRef} className={screenClassName} style={screenStyle.style} {...dropHandlers}>
+    <div
+      ref={(node) => {
+        screenRef.current = node;
+        if (typeof dropRef === 'function') dropRef(node);
+        else if (dropRef) dropRef.current = node;
+      }}
+      className={screenClassName}
+      style={screenStyle.style}
+      {...dropHandlers}
+    >
       <WindowDragStrip />
       <ConversationDropOverlay active={dropActive} kind={dropKind} />
       {leftSidebarExpandSlot != null ? (
@@ -177,7 +211,7 @@ export function WebChatLandingScreen({
         <div ref={setStageElement} {...stylex.props(stage.root)}>
           <div aria-hidden="true" {...stylex.props(stage.above)} />
           <div ref={setGroupElement} {...stylex.props(stage.group)}>
-            <h1 {...stylex.props(stage.heading)} style={{ viewTransitionName: 'home-heading' }}>
+            <h1 {...stylex.props(stage.heading)}>
               {title}
             </h1>
             {/* The same column as the composer, so the card and the input share edges. */}
@@ -205,6 +239,22 @@ export function WebChatLandingScreen({
           </ConversationColumn>
         </div>
       </FocusScope>
+      {cornerAccessory != null ? (
+        <div
+          data-testid="chat-landing-corner-slot"
+          className={[cornerSlotProps.className, WINDOW_DRAG_EXEMPT_CLASS]
+            .filter(Boolean)
+            .join(' ')}
+          style={{
+            ...cornerSlotProps.style,
+            ...(cornerPlacement.mode === 'hidden'
+              ? { visibility: 'hidden' }
+              : { bottom: `${cornerPlacement.bottom}px` }),
+          }}
+        >
+          {cornerAccessory}
+        </div>
+      ) : null}
     </div>
   );
 }

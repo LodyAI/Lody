@@ -82,12 +82,27 @@ describe('session resource links', () => {
 });
 
 describe('Today page links', () => {
-  it('reads a member page link, including an encoded local user id', async () => {
+  it('reads a member page link, including an encoded local user id and optional focus', async () => {
     const { parseTodayLink } = await import('../src/session-link');
+    const { buildTodayLink, parseTodayDate } = await import('../src/today-types');
     expect(parseTodayLink('lody://today/local%3Aabc/2026-11-20?workspace=lw_1')).toEqual({
       userId: 'local:abc',
       date: '2026-11-20',
       workspaceId: 'lw_1',
+    });
+    const nodeLink = buildTodayLink('lw_1', 'local:abc', parseTodayDate('2026-11-20')!, '12@987');
+    expect(nodeLink).toBe('lody://today/local%3Aabc/2026-11-20?workspace=lw_1&focus=12%40987');
+    expect(parseTodayLink(nodeLink)).toEqual({
+      userId: 'local:abc',
+      date: '2026-11-20',
+      workspaceId: 'lw_1',
+      focus: '12@987',
+    });
+    expect(parseTodayLink('lody://today/u1/2026-11-20?workspace=w&focus=day')).toEqual({
+      userId: 'u1',
+      date: '2026-11-20',
+      workspaceId: 'w',
+      focus: 'day',
     });
   });
 
@@ -96,6 +111,9 @@ describe('Today page links', () => {
     expect(parseTodayLink('lody://today/local%3aabc/2026-11-20?workspace=w')).toBeNull();
     expect(parseTodayLink('lody://today/u1/2026-02-30?workspace=w')).toBeNull();
     expect(parseTodayLink('lody://today/u1/2026-11-20?workspace=w&x=1')).toBeNull();
+    expect(parseTodayLink('lody://today/u1/2026-11-20?workspace=w&focus=12@987')).toBeNull();
+    expect(parseTodayLink('lody://today/u1/2026-11-20?workspace=w&focus=bad')).toBeNull();
+    expect(parseTodayLink('lody://today/u1/2026-11-20?workspace=w&focus=day&x=1')).toBeNull();
     expect(parseTodayLink('lody://today/../2026-11-20?workspace=w')).toBeNull();
     expect(parseTodayLink('lody://session/abc?workspace=w')).toBeNull();
   });

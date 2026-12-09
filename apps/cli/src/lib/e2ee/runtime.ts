@@ -1,3 +1,5 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, unlink } from 'node:fs/promises';
@@ -12,14 +14,20 @@ import {
   KeyRepair,
   LedgerFeed,
   VerifiedLedger,
+  VerifiedLedgerError,
+  EngineKeyringSync,
+  upgradeHaltOf,
 } from '@lody/e2ee-core';
 import {
   epochHistoryPacket,
   Bytes,
   LedgerError,
+  decodeRecord,
+  deviceIdOf,
+  extendLedgerEffect,
   hashRecordBytes,
   getCommittedEpochStagingKey,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   restoreVerifiedState,
   verifyLedgerEffect,
   signExecutionIntent,
@@ -29,6 +37,8 @@ import type { E2eeIntentSigningRequest } from '@lody/loro-streams-rpc/e2ee-clien
 import {
   CandidateProtector,
   DeviceIdentity,
+  EngineKeyringSink,
+  EngineKeyringSinkError,
   InstalledKeyStore,
   KeyProtector,
   KeyMailbox,
@@ -37,6 +47,7 @@ import {
   LedgerPinStore,
   LocalStoreError,
   WorkspaceScope,
+  type UpgradeHalt,
 } from '@lody/e2ee-core/services';
 import { type NodeE2eeCustody, type NodeE2eeDevice } from '@lody/e2ee-core/adapters/node-custody';
 import {
@@ -60,7 +71,9 @@ export class CliE2eeRuntimeError extends Data.TaggedError('CliE2eeRuntimeError')
     | 'local-evidence-conflict'
     | 'closed'
     | 'local-history-recovery-required'
-    | 'trusted-pin-unavailable';
+    | 'trusted-pin-unavailable'
+    /** The durable formats-v1 §4.5 authorization halt: update Lody. */
+    | 'upgrade-required';
 }> {}
 const failure = (code: CliE2eeRuntimeError['code']) => new CliE2eeRuntimeError({ code });
 const pinFailure = (error: LocalStoreError) =>
@@ -103,27 +116,197 @@ const SavedOriginSchema = z
     offset: z.string().min(1).max(1024),
   })
   .strict();
-type SavedOrigin = z.infer<typeof SavedOriginSchema>;
-const encodeOrigin = (origin: Extract<FeedOrigin, { kind: 'retained' }>) =>
-  JSON.stringify({
-    bytes: hex(origin.state.bytes),
+const SavedOriginMetaSchema = z
+  .object({
+    v: z.literal(2),
+    genesis: z.string().regex(/^[0-9a-f]{64}$/),
+    head: z.string().regex(/^[0-9a-f]{64}$/),
+    length: z.number().int().positive(),
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
+    offset: z.string().min(1).max(1024),
+    byteLength: z.number().int().positive(),
+    chunkCount: z.number().int().positive(),
+  })
+  .strict();
+type SavedOriginMeta = z.infer<typeof SavedOriginMetaSchema>;
+const ORIGIN_CHUNK_BYTES = 16 * 1024 * 1024;
+
+export function saveRetainedOrigin(
+  db: DatabaseSync,
+  origin: Extract<FeedOrigin, { kind: 'retained' }>,
+  chunkSize = ORIGIN_CHUNK_BYTES
+): void {
+  const rawBytes = origin.state.bytes;
+  const chunkCount = Math.max(1, Math.ceil(rawBytes.byteLength / chunkSize));
+  const meta: SavedOriginMeta = {
+    v: 2,
     genesis: hex(origin.state.genesis.toBytes()),
     head: hex(origin.state.head.toBytes()),
     length: origin.state.length,
     digest: hex(origin.state.stateDigest.toBytes()),
     offset: origin.offset,
-  } satisfies SavedOrigin);
-const decodeOrigin = (value: string): Extract<FeedOrigin, { kind: 'retained' }> => {
-  const decoded = SavedOriginSchema.parse(JSON.parse(value));
-  const state: RetainedLedgerState = {
-    bytes: unhex(decoded.bytes),
-    genesis: Result.getOrThrow(Bytes.genesisHash(unhex(decoded.genesis))),
-    head: Result.getOrThrow(Bytes.recordHash(unhex(decoded.head))),
-    length: decoded.length,
-    stateDigest: Result.getOrThrow(Bytes.recordHash(unhex(decoded.digest))),
+    byteLength: rawBytes.byteLength,
+    chunkCount,
   };
-  Result.getOrThrow(restoreVerifiedState(state));
-  return { kind: 'retained', state, offset: decoded.offset };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM origin_chunks').run();
+    const insertChunk = db.prepare('INSERT INTO origin_chunks(chunk_index,data) VALUES(?,?)');
+    for (let index = 0; index < chunkCount; index++) {
+      const start = index * chunkSize;
+      const end = Math.min(rawBytes.byteLength, start + chunkSize);
+      insertChunk.run(index, rawBytes.subarray(start, end));
+    }
+    db.prepare('UPDATE cache SET origin=? WHERE id=1').run(JSON.stringify(meta));
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function readOriginBytesFromDb(
+  db: DatabaseSync,
+  value: string
+): {
+  readonly rawBytes: Uint8Array;
+  readonly genesis: string;
+  readonly head: string;
+  readonly length: number;
+  readonly digest: string;
+  readonly offset: string;
+} {
+  const parsedJson: unknown = JSON.parse(value);
+  const v2 = SavedOriginMetaSchema.safeParse(parsedJson);
+  if (v2.success) {
+    const rows = db
+      .prepare('SELECT chunk_index,data FROM origin_chunks ORDER BY chunk_index ASC')
+      .all() as Array<{ chunk_index: number; data: Uint8Array }>;
+    if (rows.length !== v2.data.chunkCount) throw failure('storage');
+    const out = new Uint8Array(v2.data.byteLength);
+    let offset = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (row.chunk_index !== i || !(row.data instanceof Uint8Array)) throw failure('storage');
+      if (offset + row.data.byteLength > out.byteLength) throw failure('storage');
+      out.set(row.data, offset);
+      offset += row.data.byteLength;
+    }
+    if (offset !== v2.data.byteLength) throw failure('storage');
+    return {
+      rawBytes: out,
+      genesis: v2.data.genesis,
+      head: v2.data.head,
+      length: v2.data.length,
+      digest: v2.data.digest,
+      offset: v2.data.offset,
+    };
+  }
+  const decoded = SavedOriginSchema.parse(parsedJson);
+  return {
+    rawBytes: unhex(decoded.bytes),
+    genesis: decoded.genesis,
+    head: decoded.head,
+    length: decoded.length,
+    digest: decoded.digest,
+    offset: decoded.offset,
+  };
+}
+
+export function loadRetainedOrigin(
+  db: DatabaseSync,
+  value: string
+): Extract<FeedOrigin, { kind: 'retained' }> {
+  const loaded = readOriginBytesFromDb(db, value);
+  const state: RetainedLedgerState = {
+    bytes: loaded.rawBytes,
+    genesis: Result.getOrThrow(Bytes.genesisHash(unhex(loaded.genesis))),
+    head: Result.getOrThrow(Bytes.recordHash(unhex(loaded.head))),
+    length: loaded.length,
+    stateDigest: Result.getOrThrow(Bytes.recordHash(unhex(loaded.digest))),
+  };
+  Result.getOrThrow(
+    restoreVerifiedState({
+      ...state,
+      budget: Math.min(
+        CLI_FEED_ORIGIN_MAX_BYTES,
+        Math.max(CLI_FEED_SUFFIX_MAX_BYTES, loaded.rawBytes.byteLength)
+      ),
+    })
+  );
+  return { kind: 'retained', state, offset: loaded.offset };
+}
+const CLI_FEED_SUFFIX_MAX_BYTES = 64 * 1024 * 1024;
+const CLI_FEED_ORIGIN_MAX_BYTES = 1_000_000_000;
+const CLI_FEED_SUFFIX_BUDGET = {
+  maxRecords: 1_000_000,
+  maxBytes: CLI_FEED_SUFFIX_MAX_BYTES,
+} as const;
+
+export function cliFeedBudget(origin: FeedOrigin): {
+  readonly origin: FeedOrigin;
+  readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
+} {
+  const originBytes =
+    origin.kind === 'checkpoint'
+      ? Math.max(origin.checkpoint.join.snapshot.byteLength, origin.checkpoint.join.budget)
+      : origin.kind === 'retained'
+        ? origin.state.bytes.byteLength
+        : origin.kind === 'genesis'
+          ? origin.record.byteLength
+          : 0;
+  const maxBytes = Math.min(
+    CLI_FEED_ORIGIN_MAX_BYTES,
+    Math.max(CLI_FEED_SUFFIX_MAX_BYTES, originBytes + CLI_FEED_SUFFIX_MAX_BYTES)
+  );
+  const boundedOrigin: FeedOrigin =
+    origin.kind === 'checkpoint'
+      ? {
+          kind: 'checkpoint',
+          checkpoint: {
+            ...origin.checkpoint,
+            suffixBudget: origin.checkpoint.suffixBudget ?? CLI_FEED_SUFFIX_BUDGET,
+          },
+        }
+      : origin.kind === 'genesis'
+        ? {
+            ...origin,
+            suffixBudget: origin.suffixBudget ?? CLI_FEED_SUFFIX_BUDGET,
+          }
+        : origin;
+  return {
+    origin: boundedOrigin,
+    budget: { maxRecords: 1_000_000, maxBytes },
+  };
+}
+
+/** The halt a retained origin written by a newer Lody raises (formats-v1 §4.5), or null.
+ * Such a cache is never rebuilt from the originals by this version. */
+const newerRetainedOrigin = (db: DatabaseSync, value: string): UpgradeHalt | null => {
+  let loaded: ReturnType<typeof readOriginBytesFromDb>;
+  try {
+    loaded = readOriginBytesFromDb(db, value);
+  } catch {
+    return null;
+  }
+  const head = Bytes.recordHash(unhex(loaded.head));
+  const genesis = Bytes.genesisHash(unhex(loaded.genesis));
+  const digest = Bytes.recordHash(unhex(loaded.digest));
+  if (Result.isFailure(head) || Result.isFailure(genesis) || Result.isFailure(digest)) return null;
+  const restored = restoreVerifiedState({
+    bytes: loaded.rawBytes,
+    genesis: genesis.success,
+    head: head.success,
+    length: loaded.length,
+    stateDigest: digest.success,
+    budget: Math.min(
+      CLI_FEED_ORIGIN_MAX_BYTES,
+      Math.max(CLI_FEED_SUFFIX_MAX_BYTES, loaded.rawBytes.byteLength)
+    ),
+  });
+  return Result.isFailure(restored) && restored.failure.code === 'upgrade-required'
+    ? { position: loaded.length - 1, head: head.success }
+    : null;
 };
 
 /** One machine workspace's offline owner. Opening performs only local I/O. Network
@@ -135,18 +318,29 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   workspaceId: string;
   custody: Pick<NodeE2eeCustody, 'protection' | 'installed' | 'candidate' | 'deviceCredential'>;
   device: NodeE2eeDevice;
-  genesisRecord: Uint8Array;
+  genesisRecord?: Uint8Array;
+  genesisHash?: Bytes.GenesisHash;
+  checkpointJoin?: {
+    readonly genesis: Bytes.GenesisHash;
+    readonly origin: Extract<FeedOrigin, { kind: 'checkpoint' }>;
+    readonly view: import('@lody/e2ee-core/protocol').LedgerView;
+  };
   mailbox?: KeyMailbox['Service'];
   onVerifiedLedger?: (
     view: import('@lody/e2ee-core/protocol').LedgerView,
     generation: number
   ) => void;
+  /** The formats-v1 §4.5 halt was recorded: running turns must stop. */
+  onUpgradeRequired?: () => void;
   staging?: Pick<EpochStagingStore['Service'], 'readGroup'>;
 }) {
-  const genesisRecord = new Uint8Array(options.genesisRecord);
-  const genesis = yield* Effect.fromResult(
-    Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes())
-  );
+  const genesisRecord = options.genesisRecord ? new Uint8Array(options.genesisRecord) : undefined;
+  const genesis = genesisRecord
+    ? yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
+    : options.checkpointJoin
+      ? options.checkpointJoin.genesis
+      : options.genesisHash;
+  if (!genesis) return yield* failure('invalid-input');
   yield* Effect.tryPromise({
     try: () => mkdir(options.directory, { recursive: true, mode: 0o700 }),
     catch: () => failure('storage'),
@@ -162,22 +356,43 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       const connection = new DatabaseSync(join(options.directory, 'history.sqlite'));
       try {
         connection.exec(
-          'PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT)'
+          'PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL)'
         );
       } catch (error) {
         connection.close();
         throw error;
       }
-      connection
-        .prepare('INSERT OR IGNORE INTO records(position,record) VALUES(0,?)')
-        .run(genesisRecord);
+      if (genesisRecord) {
+        connection
+          .prepare('INSERT OR IGNORE INTO records(position,record) VALUES(0,?)')
+          .run(genesisRecord);
+      } else if (options.checkpointJoin) {
+        const cp = options.checkpointJoin.origin.checkpoint;
+        connection
+          .prepare('INSERT OR IGNORE INTO records(position,record,locator) VALUES(?,?,?)')
+          .run(cp.join.position, cp.join.checkpointRecord, cp.offset);
+      }
       connection
         .prepare('INSERT OR IGNORE INTO cache(id,name) VALUES(1,?)')
         .run('ledger-feed.sqlite');
-      const first = connection.prepare('SELECT record FROM records WHERE position=0').get();
-      if (!(first?.record instanceof Uint8Array) || hex(first.record) !== hex(genesisRecord)) {
-        connection.close();
-        throw failure('local-evidence-conflict');
+      if (genesisRecord) {
+        const first = connection.prepare('SELECT record FROM records WHERE position=0').get();
+        if (!(first?.record instanceof Uint8Array) || hex(first.record) !== hex(genesisRecord)) {
+          connection.close();
+          throw failure('local-evidence-conflict');
+        }
+      } else if (options.checkpointJoin) {
+        const cp = options.checkpointJoin.origin.checkpoint;
+        const anchorRow = connection
+          .prepare('SELECT record FROM records WHERE position=?')
+          .get(cp.join.position);
+        if (
+          !(anchorRow?.record instanceof Uint8Array) ||
+          hex(anchorRow.record) !== hex(cp.join.checkpointRecord)
+        ) {
+          connection.close();
+          throw failure('local-evidence-conflict');
+        }
       }
       return connection;
     }),
@@ -188,6 +403,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     CandidateProtector.layerFromPromises(options.custody.candidate),
     Layer.succeed(DeviceIdentity, {
       signer: options.device,
+      ledgerSigner: options.device.ledgerSigner,
       encryptionKeyPair: options.device.encryption,
     }),
     Layer.succeed(WorkspaceScope, { genesis })
@@ -205,18 +421,17 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const local = yield* Layer.buildWithScope(stores, scope).pipe(Effect.mapError(pinFailure));
   const pins = Context.get(local, LedgerPinStore);
   const pin = yield* pins.read().pipe(Effect.mapError(pinFailure));
-  const originals = yield* sql(
+  const lastOriginal = yield* sql(
     () =>
       db
-        .prepare('SELECT position,record,locator FROM records ORDER BY position')
-        .all() as unknown as HistoryRow[]
+        .prepare('SELECT position,record,locator FROM records ORDER BY position DESC LIMIT 1')
+        .get() as unknown as HistoryRow | undefined
   );
   // Creation journals the genesis original and the cache row; their absence is local damage.
-  const lastOriginal = originals.at(-1);
   if (!lastOriginal) return yield* failure('storage');
   const endpoint = {
     head: hashRecordBytes(lastOriginal.record),
-    length: originals.length,
+    length: lastOriginal.position + 1,
   };
   const cache = yield* sql(() => db.prepare('SELECT name,origin FROM cache WHERE id=1').get());
   if (!cache) return yield* failure('storage');
@@ -273,17 +488,23 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const openFeed = Effect.fnUntraced(function* (
     name: string,
     origin: FeedOrigin,
-    expected = endpoint
+    expected = endpoint,
+    persistToHistory = true,
+    targetScope: Scope.Scope = scope
   ) {
     if (!/^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(name)) return yield* failure('storage');
+    const sized = cliFeedBudget(origin);
     const feedScope = yield* Scope.make();
+    const storeLayer = persistToHistory
+      ? journalStore(name)
+      : sqliteLedgerFeedStore({ path: join(options.directory, name), mode: 'create-or-open' });
     const opened = yield* Effect.result(
       Layer.buildWithScope(
         LedgerFeed.layer({
-          origin,
+          origin: sized.origin,
           expected,
-          budget: { maxRecords: 1_000_000, maxBytes: 64 * 1024 * 1024 },
-        }).pipe(Layer.provideMerge(journalStore(name)), Layer.provideMerge(base)),
+          budget: sized.budget,
+        }).pipe(Layer.provideMerge(storeLayer), Layer.provideMerge(base)),
         feedScope
       )
     );
@@ -291,20 +512,23 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* Scope.close(feedScope, Exit.void);
       return yield* opened.failure;
     }
-    yield* Effect.addFinalizer(() => Scope.close(feedScope, Exit.void));
+    yield* Scope.addFinalizer(targetScope, Scope.close(feedScope, Exit.void));
     return Context.get(opened.success, LedgerFeed);
   });
   let compactedAt = 1;
   const cached = yield* Effect.result(
     Effect.gen(function* () {
-      const origin = yield* sql(() =>
-        typeof cache.origin === 'string'
-          ? decodeOrigin(cache.origin)
-          : { kind: 'genesis' as const, record: genesisRecord }
-      );
+      const origin = yield* sql(() => {
+        if (typeof cache.origin === 'string') return loadRetainedOrigin(db, cache.origin);
+        if (options.checkpointJoin) return options.checkpointJoin.origin;
+        if (genesisRecord) return { kind: 'genesis' as const, record: genesisRecord };
+        throw failure('storage');
+      });
       if (origin.kind === 'retained') {
         if (!pin || pin.length < origin.state.length) return yield* failure('storage');
         compactedAt = origin.state.length;
+      } else if (origin.kind === 'checkpoint') {
+        compactedAt = origin.checkpoint.join.position + 1;
       }
       return yield* openFeed(String(cache.name), origin);
     })
@@ -312,53 +536,185 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   let feed: LedgerFeed['Service'];
   if (Result.isSuccess(cached)) feed = cached.success;
   else {
-    const view = yield* verifyLedgerEffect({
-      anchor: genesis,
-      records: originals.map((row) => row.record),
-      checkpoint: endpoint,
-    }).pipe(
-      Effect.mapError((error) =>
-        error instanceof LedgerError &&
-        ![
-          'native-unavailable',
-          'upgrade-required',
-          'unknown-version',
-          'unknown-operation',
-        ].includes(error.code)
-          ? failure('local-history-recovery-required')
-          : error
-      )
-    );
-    if (pin && !Result.getOrThrow(hasVerifiedCheckpoint(view, pin)))
-      return yield* failure('local-evidence-conflict');
-    const name = `ledger-feed-${randomUUID()}.sqlite`;
-    feed = yield* openFeed(
-      name,
-      { kind: 'genesis', record: genesisRecord },
-      { length: 1, head: hashRecordBytes(genesisRecord) }
-    );
-    if (lastOriginal.locator)
-      yield* feed.accept(
-        {
-          requestOffset: '-1',
-          nextOffset: lastOriginal.locator,
-          records: originals.map((row) => row.record),
-          upToDate: true,
+    const newer = typeof cache.origin === 'string' ? newerRetainedOrigin(db, cache.origin) : null;
+    if (newer) {
+      yield* pins.upgradeRequired.record(newer).pipe(Effect.mapError(pinFailure));
+      yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
+      return yield* failure('upgrade-required');
+    }
+    const rebuildFeedChunked = Effect.fnUntraced(function* (params: {
+      readonly origin: FeedOrigin;
+      readonly startTip: { readonly length: number; readonly head: Bytes.RecordHash };
+      readonly startOffset: string;
+      readonly afterPosition: number;
+      readonly clearOriginChunks: boolean;
+      readonly isGenesisBootstrap?: boolean;
+    }) {
+      const name = `ledger-feed-${randomUUID()}.sqlite`;
+      const tempScope = yield* Scope.make();
+      return yield* Effect.gen(function* () {
+        const tempFeed = yield* openFeed(name, params.origin, params.startTip, false, tempScope);
+        let rebuildCompactedAt = params.startTip.length;
+        const needsReplay = params.isGenesisBootstrap
+          ? Boolean(lastOriginal.locator)
+          : endpoint.length > params.startTip.length && Boolean(lastOriginal.locator);
+        if (needsReplay && lastOriginal.locator) {
+          let currentOffset = params.startOffset;
+          let cursorPos = params.afterPosition;
+          const selectBatch = db.prepare(
+            'SELECT position,record,locator FROM records WHERE position > ? ORDER BY position ASC LIMIT 1000'
+          );
+          for (;;) {
+            const rawRows = yield* sql(() => selectBatch.all(cursorPos) as unknown as HistoryRow[]);
+            if (rawRows.length === 0) break;
+            let batchIdx = 0;
+            while (batchIdx < rawRows.length) {
+              const chunkRows: HistoryRow[] = [];
+              let chunkBytes = 0;
+              while (batchIdx < rawRows.length) {
+                const row = rawRows[batchIdx]!;
+                if (chunkRows.length > 0 && chunkBytes + row.record.byteLength > 8 * 1024 * 1024)
+                  break;
+                chunkRows.push(row);
+                chunkBytes += row.record.byteLength;
+                batchIdx++;
+              }
+              const chunkRecords = chunkRows.map((row) => row.record);
+              const lastChunkRow = chunkRows.at(-1)!;
+              const chunkLength = lastChunkRow.position + 1;
+              const isFinalChunk = chunkLength === endpoint.length;
+              const chunkNextOffset = isFinalChunk
+                ? lastOriginal.locator
+                : (lastChunkRow.locator ?? `rebuild:${lastChunkRow.position}`);
+              yield* tempFeed
+                .accept(
+                  {
+                    requestOffset: currentOffset,
+                    nextOffset: chunkNextOffset,
+                    records: chunkRecords,
+                    upToDate: isFinalChunk,
+                  },
+                  { length: chunkLength, head: hashRecordBytes(lastChunkRow.record) }
+                )
+                .pipe(
+                  Effect.mapError((error) => {
+                    const cause =
+                      error && typeof error === 'object' && 'cause' in error
+                        ? (error as { cause?: unknown }).cause
+                        : undefined;
+                    if (
+                      cause instanceof LedgerError &&
+                      [
+                        'native-unavailable',
+                        'upgrade-required',
+                        'unknown-version',
+                        'unknown-operation',
+                      ].includes(cause.code)
+                    ) {
+                      return error;
+                    }
+                    return failure('local-history-recovery-required');
+                  })
+                );
+              currentOffset = chunkNextOffset;
+              cursorPos = lastChunkRow.position;
+              if (!isFinalChunk && chunkLength - rebuildCompactedAt >= 64) {
+                const acceptedView = (yield* tempFeed.current()).view;
+                yield* tempFeed
+                  .rebase()
+                  .pipe(
+                    Effect.provideService(VerifiedLedger, {
+                      current: () => Effect.succeed(acceptedView),
+                      ensureCurrent: () => Effect.void,
+                      upgradeRequired: () => Effect.succeed(null),
+                      canWriteRetainedEpoch: () => Effect.succeed(false),
+                    })
+                  )
+                  .pipe(Effect.ignoreCause);
+                rebuildCompactedAt = chunkLength;
+              }
+            }
+          }
+        }
+        const rebuiltView = (yield* tempFeed.current()).view;
+        if (
+          rebuiltView.length !== endpoint.length ||
+          !rebuiltView.head.equals(endpoint.head) ||
+          (pin && !Result.getOrThrow(hasVerifiedTip(rebuiltView, pin)))
+        ) {
+          return yield* failure('local-evidence-conflict');
+        }
+        yield* Scope.close(tempScope, Exit.void);
+        const promotedFeed = yield* openFeed(name, params.origin, endpoint, true, scope);
+        compactedAt = rebuildCompactedAt;
+        yield* sql(() => {
+          if (params.clearOriginChunks) {
+            db.prepare('DELETE FROM origin_chunks').run();
+            db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name);
+          } else {
+            db.prepare('UPDATE cache SET name=? WHERE id=1').run(name);
+          }
+        });
+        // A retired cache is disposable. Cleanup must never undo a verified rebuild.
+        for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
+          ? ['', '-wal', '-shm']
+          : [])
+          yield* Effect.tryPromise({
+            try: () => unlink(join(options.directory, String(cache.name) + suffix)),
+            catch: () => failure('storage'),
+          }).pipe(Effect.catch(() => Effect.void));
+        return promotedFeed;
+      }).pipe(Effect.ensuring(Scope.close(tempScope, Exit.void)));
+    });
+    if (options.checkpointJoin) {
+      const cp = options.checkpointJoin.origin.checkpoint;
+      feed = yield* rebuildFeedChunked({
+        origin: options.checkpointJoin.origin,
+        startTip: {
+          length: cp.join.position + 1,
+          head: cp.join.checkpointHash ?? options.checkpointJoin.view.head,
         },
-        endpoint
-      );
-    yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name));
-    // A retired cache is disposable. Cleanup must never undo a verified rebuild.
-    for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
-      ? ['', '-wal', '-shm']
-      : [])
-      yield* Effect.tryPromise({
-        try: () => unlink(join(options.directory, String(cache.name) + suffix)),
-        catch: () => failure('storage'),
-      }).pipe(Effect.catch(() => Effect.void));
+        startOffset: cp.offset,
+        afterPosition: cp.join.position,
+        clearOriginChunks: true,
+      });
+    } else if (!genesisRecord && typeof cache.origin === 'string') {
+      const retainedOrigin = yield* sql(() => loadRetainedOrigin(db, cache.origin as string));
+      if (!pin || pin.length < retainedOrigin.state.length)
+        return yield* failure('local-history-recovery-required');
+      const restoredOriginView = yield* Effect.fromResult(
+        restoreVerifiedState(retainedOrigin.state)
+      ).pipe(Effect.mapError(() => failure('local-history-recovery-required')));
+      if (!restoredOriginView.genesis.equals(genesis))
+        return yield* failure('local-evidence-conflict');
+      feed = yield* rebuildFeedChunked({
+        origin: retainedOrigin,
+        startTip: { length: retainedOrigin.state.length, head: restoredOriginView.head },
+        startOffset: retainedOrigin.offset,
+        afterPosition: retainedOrigin.state.length - 1,
+        clearOriginChunks: false,
+      });
+    } else {
+      if (!genesisRecord) return yield* failure('local-history-recovery-required');
+      feed = yield* rebuildFeedChunked({
+        origin: { kind: 'genesis', record: genesisRecord },
+        startTip: { length: 1, head: hashRecordBytes(genesisRecord) },
+        startOffset: '-1',
+        afterPosition: -1,
+        clearOriginChunks: true,
+        isGenesisBootstrap: true,
+      });
+    }
   }
+  const feedProxy: LedgerFeed['Service'] = {
+    current: () => feed.current(),
+    accept: (page, checkpoint) => feed.accept(page, checkpoint),
+    rebase: () => feed.rebase(),
+  };
   const verifiedLayer = VerifiedLedger.layer.pipe(
-    Layer.provideMerge(LedgerFeed.viewSource.pipe(Layer.provide(Layer.succeed(LedgerFeed, feed)))),
+    Layer.provideMerge(
+      LedgerFeed.viewSource.pipe(Layer.provide(Layer.succeed(LedgerFeed, feedProxy)))
+    ),
     Layer.provideMerge(Layer.succeed(LedgerPinStore, pins)),
     Layer.provideMerge(base)
   );
@@ -373,8 +729,21 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const verified = Context.get(context, VerifiedLedger);
   const installed = Context.get(context, InstalledEpochKeys);
   const history = Context.get(context, InstalledEpochHistory);
-  const initialVerifiedView = yield* verified.current();
-  options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
+  // A durably recorded upgrade stop still opens the owner offline: status reports it and
+  // every authority read keeps refusing until an upgraded client verifies past it.
+  const initialVerified = yield* Effect.result(verified.current());
+  let cachedUpgradeRequired: number | null = yield* verified.upgradeRequired();
+  let upgradeHaltNotified = cachedUpgradeRequired !== null;
+  if (Result.isSuccess(initialVerified)) {
+    if (typeof cache.origin !== 'string' && options.checkpointJoin) {
+      const origin = yield* feed.rebase().pipe(Effect.provideService(VerifiedLedger, verified));
+      yield* sql(() => saveRetainedOrigin(db, origin));
+      compactedAt = origin.state.length;
+    }
+    options.onVerifiedLedger?.(initialVerified.success, executionGeneration);
+  } else if (cachedUpgradeRequired === null) {
+    return yield* initialVerified.failure;
+  }
   // Key maintenance journals open on first use, in a child scope created here so they
   // still close after the fence below, as when they were built eagerly.
   const mailbox = options.mailbox;
@@ -444,9 +813,59 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     );
   const guard = () => (closed ? Effect.fail(failure('closed')) : Effect.void);
   let retainedWriteEpoch: number | undefined;
+  const notifyUpgradeRequired = (position: number) => {
+    cachedUpgradeRequired =
+      cachedUpgradeRequired === null ? position : Math.min(cachedUpgradeRequired, position);
+    if (upgradeHaltNotified) return;
+    upgradeHaltNotified = true;
+    executionGeneration += 1;
+    executionAuthority.abort(new Error('e2ee_upgrade_required'));
+    executionAuthority = new AbortController();
+    try {
+      options.onUpgradeRequired?.();
+    } catch {
+      undefined;
+    }
+  };
+  const effectiveUpgradeRequired = () =>
+    verified.upgradeRequired().pipe(
+      Effect.tap((stop) =>
+        Effect.sync(() => {
+          if (stop === null) {
+            cachedUpgradeRequired = null;
+            upgradeHaltNotified = false;
+          } else {
+            notifyUpgradeRequired(stop);
+          }
+        })
+      )
+    );
   const status = Effect.fnUntraced(function* () {
     yield* guard();
     const state = yield* feed.current();
+    // After an unsupported capability declaration nothing is authorized; status still
+    // describes the last verified state so the host can show "Update Lody".
+    const upgradeRequired = yield* effectiveUpgradeRequired();
+    if (upgradeRequired !== null) {
+      const stopped = state.view.inspectState();
+      return {
+        writeEpoch: null,
+        length: state.view.length,
+        headHash: hex(state.view.head.toBytes()),
+        position: state.bootstrap ? null : state.offset,
+        epoch: stopped.epoch.number,
+        rotationRequired: stopped.epoch.rotationRequired,
+        hasCurrentKey: false,
+        devicePublicKey: hex(options.device.publicKey.toBytes()),
+        deviceId: hex(options.device.deviceId),
+        membershipId: (() => {
+          const device = deviceByTransportKey(stopped, options.device.publicKey);
+          return device ? hex(device.membershipId.toBytes()) : null;
+        })(),
+        protection: options.custody.protection,
+        upgradeRequired,
+      };
+    }
     const view = yield* verified.current();
     const epoch = view.inspectState().epoch.number;
     const key = yield* Effect.result(installed.check(epoch));
@@ -476,11 +895,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       rotationRequired: view.inspectState().epoch.rotationRequired,
       hasCurrentKey: Result.isSuccess(key),
       devicePublicKey: hex(options.device.publicKey.toBytes()),
+      deviceId: hex(options.device.deviceId),
       membershipId: (() => {
-        const device = view.inspectState().devices.get(hex(options.device.publicKey.toBytes()));
+        const device = deviceByTransportKey(view.inspectState(), options.device.publicKey);
         return device ? hex(device.membershipId.toBytes()) : null;
       })(),
       protection: options.custody.protection,
+      upgradeRequired: null as number | null,
     };
   });
   // Fence new callers, then drain admitted local writes before SQLite closes.
@@ -492,12 +913,24 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   );
   return {
     status: () => serial.withPermit(status()),
+    /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
+    upgradeRequired: () => effectiveUpgradeRequired(),
+    hasExternalUpgradeHalt: () => cachedUpgradeRequired !== null,
     /** Current verified authority only; execution freshness must come from an authenticated read. */
     executionLedger: () =>
       serial.withPermit(
         Effect.gen(function* () {
           yield* guard();
+          if ((yield* effectiveUpgradeRequired()) !== null)
+            return yield* failure('upgrade-required');
           return yield* verified.current();
+        })
+      ),
+    verifiedViewForMaintenance: () =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          return (yield* feed.current()).view;
         })
       ),
     pairingEvidence: () =>
@@ -512,6 +945,65 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               .map((row) => new Uint8Array(row.record as Uint8Array))
           );
           return { view, records };
+        })
+      ),
+    pairingEvidenceAt: (position: number) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          const row = yield* sql(() =>
+            db.prepare('SELECT record FROM records WHERE position=?').get(position)
+          );
+          return {
+            view,
+            admissionRecord: row?.record instanceof Uint8Array ? new Uint8Array(row.record) : null,
+            position,
+          };
+        })
+      ),
+    findAdmissionRecord: (machineId: string, deviceId: string) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          const found = yield* sql(() => {
+            const selectBatch = db.prepare(
+              'SELECT position,record FROM records WHERE position > ? AND position < ? ORDER BY position ASC LIMIT 128'
+            );
+            let cursorPos = -1;
+            for (;;) {
+              const rows = selectBatch.all(cursorPos, view.length) as Array<{
+                position: number;
+                record: Uint8Array;
+              }>;
+              if (rows.length === 0) return null;
+              for (const row of rows) {
+                cursorPos = row.position;
+                if (!(row.record instanceof Uint8Array)) continue;
+                const decoded = decodeRecord(row.record);
+                if (Result.isFailure(decoded)) continue;
+                const body = decoded.success.body;
+                if (
+                  body.type === 'ordinary' &&
+                  body.operation.type === 'admitDevice' &&
+                  body.operation.kind === 'machine' &&
+                  body.operation.machineId === machineId &&
+                  hex(deviceIdOf(body.operation.keyBundle)) === deviceId
+                ) {
+                  return {
+                    admissionRecord: new Uint8Array(row.record),
+                    position: row.position,
+                  };
+                }
+              }
+            }
+          });
+          return {
+            view,
+            admissionRecord: found ? found.admissionRecord : null,
+            position: found ? found.position : null,
+          };
         })
       ),
     /** The caller supplies raw, bounded cloud DTO pages. Every suffix is verified locally.
@@ -536,7 +1028,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             !Number.isSafeInteger(page.startIndex) ||
             page.startIndex < 0 ||
             page.startIndex > start ||
-            page.recordsHex.length > (source === 'local-handoff' ? 2048 : 64) ||
+            page.recordsHex.length >
+              (source === 'local-handoff' ? 2048 : E2EE_HISTORY_MAX_PAGE_RECORDS) ||
             !page.position.startsWith(
               `p1:${options.workspaceId}:${page.startIndex + page.recordsHex.length}:`
             )
@@ -594,17 +1087,48 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               return yield* failure('local-evidence-conflict');
           }
           // A concurrent refresh may have already accepted exactly these bytes.
-          if (!state.bootstrap && length <= start) return yield* status();
-          yield* feed.accept(
-            {
-              requestOffset: state.offset,
-              nextOffset: page.position,
-              records: records.slice(overlap),
-              upToDate: page.nextCursor === null,
-            },
-            { length, head }
-          );
+          if (!state.bootstrap && length <= start) {
+            if (page.nextCursor === null) {
+              const currentVerified = yield* verified.current();
+              cachedUpgradeRequired = null;
+              upgradeHaltNotified = false;
+              options.onVerifiedLedger?.(currentVerified, executionGeneration);
+            }
+            return yield* status();
+          }
+          yield* feed
+            .accept(
+              {
+                requestOffset: state.offset,
+                nextOffset: page.position,
+                records: records.slice(overlap),
+                upToDate: page.nextCursor === null,
+              },
+              { length, head }
+            )
+            .pipe(
+              // A genuine unsupported capability declaration stops all authorization
+              // durably, including from the last verified view (core LedgerPinStore).
+              Effect.tapError((error) => {
+                const halt = upgradeHaltOf(error);
+                return halt
+                  ? pins.upgradeRequired.record(halt).pipe(
+                      Effect.mapError(pinFailure),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          console.warn('[E2EE] Update Lody to keep using this workspace', {
+                            code: 'e2ee_upgrade_required',
+                          });
+                          notifyUpgradeRequired(halt.position);
+                        }).pipe(Effect.ignoreCause)
+                      )
+                    )
+                  : Effect.void;
+              })
+            );
           const updatedVerifiedView = yield* verified.current();
+          cachedUpgradeRequired = null;
+          upgradeHaltNotified = false;
           options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
           if (length - compactedAt >= 64) {
             const compacted = yield* Effect.result(
@@ -612,9 +1136,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                 const origin = yield* feed
                   .rebase()
                   .pipe(Effect.provideService(VerifiedLedger, verified));
-                yield* sql(() =>
-                  db.prepare('UPDATE cache SET origin=? WHERE id=1').run(encodeOrigin(origin))
-                );
+                yield* sql(() => saveRetainedOrigin(db, origin));
               })
             );
             if (Result.isFailure(compacted)) {
@@ -624,8 +1146,9 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   code: 'e2ee_ledger_compaction_pending',
                 })
               ).pipe(Effect.ignoreCause);
+            } else {
+              compactedAt = length;
             }
-            compactedAt = length;
           }
           return yield* status();
         })
@@ -648,6 +1171,47 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ),
     executionGeneration: () => executionGeneration,
     executionAuthoritySignal: () => executionAuthority.signal,
+    resolveVerifiedHistoricalHash: (
+      position: number
+    ): Effect.Effect<
+      | { readonly status: 'verified'; readonly hash: Bytes.RecordHash }
+      | { readonly status: 'missing' }
+      | { readonly status: 'unavailable' },
+      never
+    > =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          if (!Number.isSafeInteger(position) || position < 0 || position >= view.length)
+            return { status: 'missing' as const };
+          if (position === view.length - 1) return { status: 'verified' as const, hash: view.head };
+          const rows = yield* sql(
+            () =>
+              db
+                .prepare(
+                  'SELECT position, record FROM records WHERE position >= ? AND position < ? ORDER BY position DESC'
+                )
+                .all(position, view.length) as Array<{ position: number; record: unknown }>
+          );
+          if (rows.length !== view.length - position) return { status: 'missing' as const };
+          let cursorHash = view.head;
+          for (let index = 0; index < rows.length; index++) {
+            const expectedPos = view.length - 1 - index;
+            const row = rows[index];
+            if (!row || Number(row.position) !== expectedPos || !(row.record instanceof Uint8Array))
+              return { status: 'missing' as const };
+            const actualHash = hashRecordBytes(row.record);
+            if (!actualHash.equals(cursorHash)) return { status: 'missing' as const };
+            if (expectedPos === position) return { status: 'verified' as const, hash: actualHash };
+            const decoded = decodeRecord(row.record);
+            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+              return { status: 'missing' as const };
+            cursorHash = decoded.success.body.previousHash;
+          }
+          return { status: 'missing' as const };
+        }).pipe(Effect.catch(() => Effect.succeed({ status: 'unavailable' as const })))
+      ),
     readSharingEpochKey: (epoch: number) => history.read(epoch),
     /** Pending-key / bounded ledger-lag verdict for a failed content open, matching desktop/portable. */
     keyPending: (
@@ -658,7 +1222,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         Effect.gen(function* () {
           yield* guard();
           const state = (yield* verified.current()).inspectState();
-          const own = state.devices.get(hex(options.device.publicKey.toBytes()));
+          const own = deviceByTransportKey(state, options.device.publicKey);
           if (
             !Number.isSafeInteger(epoch) ||
             epoch < 0 ||
@@ -678,39 +1242,174 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           return checked.failure.reason === 'missing-key' ? 'pending' : false;
         })
       ),
-    binding: (resource: string, model: 'loro' | 'flock', writeEpoch: number | 'current') =>
+    binding: (
+      resource: string,
+      model: 'loro' | 'flock' | 'roost',
+      writeEpoch: number | 'current'
+    ) =>
       makeStreamsUpdateBinding({
         genesis,
         resource,
         model,
         // A cached provider selection cannot authorize new writes at an old epoch.
         writeEpoch: 'current',
-        signer: options.device,
+        signer: options.device.ledgerSigner,
         ledger: () =>
-          verified
-            .current()
-            .pipe(
-              Effect.flatMap((view) =>
-                typeof writeEpoch === 'number' && writeEpoch > view.inspectState().epoch.number
-                  ? Effect.fail(failure('invalid-input'))
-                  : Effect.succeed(view)
-              )
-            ),
-        readEpochKey: (epoch) => history.read(epoch),
-      }).pipe(Effect.provideService(VerifiedLedger, verified)),
-    /** This device's execution intent signature (owner decision 2026-11-10). */
+          Effect.gen(function* () {
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            const view = yield* verified.current();
+            if (typeof writeEpoch === 'number' && writeEpoch > view.inspectState().epoch.number) {
+              return yield* failure('invalid-input');
+            }
+            return view;
+          }),
+        readEpochKey: (epoch) =>
+          Effect.gen(function* () {
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            return yield* history.read(epoch);
+          }),
+      }).pipe(
+        Effect.provideService(VerifiedLedger, {
+          ...verified,
+          current: () =>
+            Effect.gen(function* () {
+              const stop = yield* effectiveUpgradeRequired();
+              if (stop !== null) {
+                return yield* new VerifiedLedgerError({ reason: 'upgrade-required' });
+              }
+              return yield* verified.current();
+            }),
+          upgradeRequired: () => effectiveUpgradeRequired(),
+        })
+      ),
+    /**
+     * Installs this machine's verified state into the native engine keyring through
+     * `sink` (core `EngineKeyringSync`): genesis, admitted devices, epoch keys, the seal
+     * epoch, and its own writer or a hold. Idempotent; key bytes reach only `sink`.
+     */
+    syncEngineKeyring: (sink: EngineKeyringSink['Service']) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const initialStop = yield* effectiveUpgradeRequired();
+          if (initialStop !== null) {
+            yield* sink.holdSealing().pipe(Effect.ignoreCause);
+            return yield* failure('upgrade-required');
+          }
+          const guardedSink: EngineKeyringSink['Service'] = {
+            ...sink,
+            installSigner: () =>
+              Effect.gen(function* () {
+                const stop = yield* effectiveUpgradeRequired().pipe(
+                  Effect.mapError(
+                    (cause) => new EngineKeyringSinkError({ operation: 'installSigner', cause })
+                  )
+                );
+                if (stop !== null) {
+                  yield* sink.holdSealing().pipe(Effect.ignoreCause);
+                  return yield* new EngineKeyringSinkError({
+                    operation: 'installSigner',
+                    cause: failure('upgrade-required'),
+                  });
+                }
+                return yield* sink.installSigner();
+              }),
+            releaseSealing: () =>
+              Effect.gen(function* () {
+                const stop = yield* effectiveUpgradeRequired().pipe(
+                  Effect.mapError(
+                    (cause) => new EngineKeyringSinkError({ operation: 'releaseSealing', cause })
+                  )
+                );
+                if (stop !== null) {
+                  yield* sink.holdSealing().pipe(Effect.ignoreCause);
+                  return yield* new EngineKeyringSinkError({
+                    operation: 'releaseSealing',
+                    cause: failure('upgrade-required'),
+                  });
+                }
+                return yield* sink.releaseSealing();
+              }),
+          };
+          return yield* Effect.scoped(
+            Effect.flatMap(
+              Layer.build(
+                EngineKeyringSync.layer.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      Layer.succeedContext(context),
+                      Layer.succeed(VerifiedLedger, {
+                        ...verified,
+                        current: () =>
+                          Effect.gen(function* () {
+                            const stop = yield* effectiveUpgradeRequired();
+                            if (stop !== null) {
+                              yield* sink.holdSealing().pipe(Effect.ignoreCause);
+                              return yield* new VerifiedLedgerError({
+                                reason: 'upgrade-required',
+                              });
+                            }
+                            return yield* verified.current();
+                          }),
+                        upgradeRequired: () => effectiveUpgradeRequired(),
+                      }),
+                      Layer.succeed(EngineKeyringSink, guardedSink)
+                    )
+                  )
+                )
+              ),
+              (built) => Context.get(built, EngineKeyringSync).sync()
+            )
+          );
+        })
+      ),
+    /** This device's execution intent v2 signature and verified ledger claim (formats-v1 §14). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
       guard().pipe(
-        Effect.andThen(signExecutionIntent({ ...request, genesis, signer: options.device })),
-        Effect.map((signature) => signature.toBytes())
+        Effect.andThen(effectiveUpgradeRequired()),
+        Effect.flatMap((stop) =>
+          stop === null ? Effect.void : Effect.fail(failure('upgrade-required'))
+        ),
+        Effect.andThen(verified.current()),
+        Effect.flatMap((view) => {
+          const ledgerPosition = view.length - 1;
+          return signExecutionIntent({
+            ...request,
+            genesis,
+            ledgerPosition,
+            ledgerHead: view.head,
+            signer: options.device.ledgerSigner,
+          }).pipe(
+            Effect.map((signature) => ({
+              signerDeviceId: options.device.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature,
+            }))
+          );
+        })
       ),
     realtimeBinding: (resource: string) =>
       makeRealtimeContentBinding({
         genesis,
         resource,
-        signer: options.device,
-        ledger: () => guard().pipe(Effect.andThen(verified.current())),
-        readEpochKey: (epoch) => history.read(epoch),
+        signer: options.device.ledgerSigner,
+        ledger: () =>
+          Effect.gen(function* () {
+            yield* guard();
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            return yield* verified.current();
+          }),
+        readEpochKey: (epoch) =>
+          Effect.gen(function* () {
+            yield* guard();
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            return yield* history.read(epoch);
+          }),
       }),
     /** Coalescing belongs to the caller's single background refresh owner. */
     receiveKeys: () =>
@@ -732,7 +1431,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   .pipe(Effect.catch(() => Effect.succeed(null)));
                 if (
                   group?.envelopes.some(
-                    (row) => row.recipient === hex(options.device.publicKey.toBytes())
+                    (row) => row.recipient === hex(options.device.ledgerSigner.deviceId)
                   )
                 )
                   yield* receiver.receiveStagedGroup(group);
@@ -769,7 +1468,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             return undefined;
           })
         : Effect.fail(failure('invalid-input')),
-    credential: () => options.custody.deviceCredential(genesis, options.device.publicKey),
+    credential: () => options.custody.deviceCredential(genesis, options.device.deviceId),
   };
 });
 export type CliE2eeRuntime = Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>;

@@ -9,6 +9,7 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockLocalProjects,
+  getMachineFlockMcpDefault,
   getMachineFlockMcpReadiness,
   getMachineFlockRateLimits,
   getMachineFlockSorbetStore,
@@ -1055,4 +1056,42 @@ describe('MCP readiness rows', () => {
       writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
     ).toThrow();
   });
+});
+
+describe('machine Flock MCP default rows', () => {
+  it('reads, deduplicates, preserves empty lists, and drops malformed machine MCP default rows', () => {
+    const flock = new FakeMachineFlock();
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: ['mac-mcp', 'mac-mcp'] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: ['mac-mcp'] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: [] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [''] });
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+  });
+});
+
+it('preserves bounded namespaced plugin annotations in the synced project row', async () => {
+  const { writePluginAnnotation } = await import('../src/plugins/annotations');
+  const flock = new FakeMachineFlock();
+  const id = 'example' as LocalProjectId;
+  const project = { id, name: 'Example', rootPath: '/repo', createdAtMs: 0 };
+  const first = writePluginAnnotation(undefined, 'one', { value: { color: 'red' } });
+  const exact = 'é'.repeat(2047);
+  const annotations = writePluginAnnotation(first, 'two', { value: exact });
+  expect(() => writePluginAnnotation(annotations, 'two', { value: exact + 'x' })).toThrow('4 KiB');
+  writeMachineFlockRowToFlock(flock, {
+    key: machineFlockKeys.localProject(id),
+    value: { ...project, annotations },
+  });
+  expect(
+    getMachineFlockLocalProjects(readMachineFlockRowsFromFlock(flock))[id]?.annotations
+  ).toEqual({ one: { color: 'red' }, two: exact });
 });

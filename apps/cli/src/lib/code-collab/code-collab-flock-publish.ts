@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
-  readCodeCollabFileGenerations,
   CODE_COLLAB_FILE_GENERATION_MAX_BYTES,
-  readCodeCollabFileIndexFromFlock,
   codeCollabFileIndexValuesEqual,
+  scanCodeCollabFileIndexFlock,
   type CodeCollabFileGenerations,
 } from '@lody/shared';
 const diffGenerationEpoch = randomUUID();
@@ -67,8 +66,9 @@ export async function publishCodeCollabFileIndexFlock(args: {
     await syncFlock(args.repo, handle, args.flockDocId, args.signal);
   }
   args.signal?.throwIfAborted();
-  const previous = readCodeCollabFileIndexFromFlock(handle.flock);
-  const previousGenerations = readCodeCollabFileGenerations(handle.flock);
+  const scanned = scanCodeCollabFileIndexFlock(handle.flock);
+  const previous = scanned.fileIndex;
+  const previousGenerations = scanned.generations;
   const generations: Record<string, string> = {};
   const bumped = new Set(args.bumpDiffPaths);
   for (const [path, value] of Object.entries(args.fileIndex)) {
@@ -87,7 +87,10 @@ export async function publishCodeCollabFileIndexFlock(args: {
   // File rows and generation siblings share the same bounded commit plan.
   // Flush + sync keeps legacy cleanup and generation-only updates within the
   // Streams append budget. Repair re-plans from the replica after a failed batch.
-  const batches = planCodeCollabFileIndexFlockWrite(handle.flock, args.fileIndex, { generations });
+  const batches = planCodeCollabFileIndexFlockWrite(handle.flock, args.fileIndex, {
+    generations,
+    preScanned: scanned,
+  });
   if (batches.length === 0) {
     return { changed: false, generations };
   }

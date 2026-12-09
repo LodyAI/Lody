@@ -11,6 +11,7 @@ import {
 import type { LoroRepo, TransportAdapter, TransportSubscription } from 'loro-repo';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { createE2eeContent } from '../src/providers/desktop-e2ee-content';
+import { resyncMachineFlockRows } from '../src/hooks/use-machine-flock-rows';
 
 const mocks = vi.hoisted(() => {
   const setTransportAdapter = vi.fn(async () => {});
@@ -162,28 +163,28 @@ const enableElectronLocalDataPlane = (): void => {
 
 vi.mock('loro-repo', async (importOriginal) => {
   const actual = await importOriginal<typeof import('loro-repo')>();
+  const makeMockRepo = async () =>
+    mocks.repoOverride ?? {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+    };
   return {
     ...actual,
     LoroRepo: {
-      create: vi.fn(
-        async () =>
-          mocks.repoOverride ?? {
-            setTransportAdapter: mocks.setTransportAdapter,
-            addTransport: mocks.addTransport,
-            removeTransport: mocks.removeTransport,
-            refreshTransportRoutes: mocks.refreshTransportRoutes,
-            transportRooms: mocks.transportRooms,
-            joinMetaRoom: mocks.joinMetaRoom,
-            flush: mocks.flush,
-            destroy: mocks.destroy,
-            reconnect: mocks.reconnect,
-            listDoc: mocks.listDoc,
-            getDocMeta: mocks.getDocMeta,
-            watch: mocks.watch,
-            getMeta: () => mocks.metaFlock,
-            getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
-          }
-      ),
+      create: vi.fn(makeMockRepo),
+      createWithExternalMetadata: vi.fn(makeMockRepo),
     },
   };
 });
@@ -1289,18 +1290,21 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     }
   });
 
-  it('routes remote authentication and probing through protected interaction with translated IDs', async () => {
+  it.each(['sorbet', 'antigravity'])('runs protected %s sign-in', async (agentType) => {
+    const submitCode = agentType === 'antigravity';
+    const action = submitCode ? 'submit-code' : 'submit-input';
+    const authorizationCode = 'https://antigravity.google/oauth-callback?code=synthetic';
     vi.useRealTimers();
     const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
     const repo = await RealRepo.create({});
     mocks.repoOverride = repo;
     await repo.upsertDocMeta('machine-remote-machine', {
-      protocolCapabilities: { e2eeAcpInteraction: 1 },
+      protocolCapabilities: { e2eeAcpInteraction: 2 },
     });
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
     const { e2eeAcpInteractionResponseContext, e2eeAcpInteractionInputContext } =
       await import('@lody/shared/e2ee-rpc');
-    const inputRecipient = await createRpcSecretRecipient();
+    const inputRecipient = await createRpcSecretRecipient(2);
     const device = '22'.repeat(32);
     const calls: any[] = [];
     const inputs: unknown[] = [];
@@ -1346,7 +1350,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       type: 'machine/acp-authenticate_response',
                       machineId: 'remote-machine',
                       requestId: interactionId,
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                       disposition: 'authenticated',
                     }
@@ -1355,7 +1359,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       machineId: 'remote-machine',
                       configId: 'config',
                       cliType: 'builtin',
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                     },
             },
@@ -1366,8 +1370,14 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                 type: 'machine/acp-authentication-progress',
                 machineId: 'remote-machine',
                 requestId: interactionId,
-                agentType: 'sorbet',
-                status: 'starting',
+                agentType,
+                ...(submitCode
+                  ? {
+                      status: 'authorization',
+                      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+                      acceptsAuthorizationCode: true,
+                    }
+                  : { status: 'starting' }),
               },
               progressCursor: 1,
             }
@@ -1446,18 +1456,22 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       } as never);
       const first = await Promise.race([progress.promise, result]);
       if ('error' in first) throw new Error(String(first.error));
-      expect(first).toMatchObject({ requestId, status: 'starting' });
+      expect(first).toMatchObject({
+        requestId,
+        status: submitCode ? 'authorization' : 'starting',
+        ...(submitCode ? { acceptsAuthorizationCode: true } : {}),
+      });
       const submitId = '11234567-89ab-4cde-8fab-0123456789ab';
       const receipt = runtime.waitForMachineAcpAuthenticateResponse(machine, submitId);
       runtime.sendControl({
         type: 'machine/acp-authenticate',
-        action: 'submit-input',
         workspaceId: 'workspace-1',
         machineId: machine,
         requestId: submitId,
         authenticationRequestId: requestId,
-        interactionId: 'form',
-        authenticationInput: 'synthetic-input',
+        ...(submitCode
+          ? { action, authorizationCode }
+          : { action, interactionId: 'form', authenticationInput: 'synthetic-input' }),
       } as never);
       expect(await receipt).toMatchObject({ success: true, disposition: 'input-accepted' });
       expect(await result).toMatchObject({
@@ -1465,7 +1479,12 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         requestId,
         disposition: 'authenticated',
       });
-      expect(inputs).toEqual([{ action: 'submit-input', authenticationInput: 'synthetic-input' }]);
+      expect(inputs).toEqual([
+        submitCode
+          ? { action, authorizationCode }
+          : { action, authenticationInput: 'synthetic-input' },
+      ]);
+      if (submitCode) expect(JSON.stringify(calls)).not.toContain(authorizationCode);
       expect(calls[0].options.requestId).toBe(requestId.replaceAll('-', ''));
       expect(calls.slice(0, 2).map((call) => call.request.params.action)).toEqual([
         'start',
@@ -1503,7 +1522,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       const repo = await RealRepo.create({});
       mocks.repoOverride = repo;
       await repo.upsertDocMeta('machine-remote-machine', {
-        protocolCapabilities: { e2eeAcpInteraction: 1 },
+        protocolCapabilities: { e2eeAcpInteraction: 2 },
       });
       const device = '22'.repeat(32);
       const activated = Promise.withResolvers<void>();
@@ -2302,5 +2321,239 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       await runtime.dispose();
     }
     expect(closedRpcTokens).toEqual([1, 2]);
+  });
+
+  it('marks Machine Flocks as engine-owned on encrypted workspaces when native engine is active', async () => {
+    Object.assign(window, {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        nativeWorkspaceMeta: true,
+        invoke: vi.fn(async (channel: string) => {
+          if (channel === 'nativeWorkspaceMeta.available') return true;
+          if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return false;
+          if (channel === 'loro.isConnected') return false;
+          return undefined;
+        }),
+        on: vi.fn(() => () => {}),
+        send: vi.fn(),
+      },
+    });
+    const fakeRepo = {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+      openFlockDoc: vi.fn(async () => ({
+        flock: { scan: vi.fn(() => []) },
+        syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+      })),
+    };
+    mocks.repoOverride = fakeRepo as unknown as LoroRepo;
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused until protected transport attaches');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'synthetic-encrypted-content',
+        createTokenProvider: vi.fn(() => ({
+          get: async () => ({ token: 'streams-token', bucketId: 'synthetic-encrypted-content' }),
+          invalidate: mocks.tokenProviderInvalidate,
+          dispose: vi.fn(),
+        })),
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'dual',
+    });
+    try {
+      expect(runtime.engineOwnsMachineFlocks).toBe(true);
+      await expect(
+        resyncMachineFlockRows(runtime, 'machine-1' as MachineId, { requireRemoteSync: true })
+      ).resolves.toBeUndefined();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('refreshes active encrypted Roost replicas only on promotion to write, never on demotion, access loss, or teardown', async () => {
+    vi.useRealTimers();
+    const { PersonalHostError } = await import('@lody/e2ee-client');
+    const { IDBFactory, IDBKeyRange } = await import('fake-indexeddb');
+    const { E2EE_ROOST_STREAMS_PROTOCOL_VERSION, MACHINE_PROTOCOL_CAPABILITIES, getMachineRoomId } =
+      await import('@lody/shared');
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    mocks.realTokenProvider = true;
+    let mode: 'ok' | 'revoked' = 'ok';
+    let fetchCalls = 0;
+    let onNextFetch: (() => void) | undefined;
+    const waitNextFetch = () =>
+      new Promise<void>((resolve) => {
+        onNextFetch = resolve;
+      });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetchCalls += 1;
+      const notify = onNextFetch;
+      onNextFetch = undefined;
+      notify?.();
+      return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 });
+    });
+    const access = createE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => {
+          if (mode === 'revoked') {
+            throw new PersonalHostError({ code: 'revoked' });
+          }
+          return {
+            token: 'e2ee-tok-1',
+            bucketId: 'lody-ec',
+            gatewayBaseUrl: 'https://streams.example.test',
+            expiresIn: 600,
+            expiresAt: 1_900_000_000_000,
+          };
+        },
+        seal: async () => ({ header: Uint8Array.of(3), sealed: Uint8Array.of(1) }),
+        openContent: async () => new Uint8Array(),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-roost-role-guard',
+      genesisHash: '55'.repeat(32),
+      epoch: 0,
+      authToken: () => 'synthetic-account-token',
+    });
+    access.updateStatus({
+      epoch: 0,
+      rotationRequired: false,
+      hasCurrentKey: true,
+      memberRole: 'member',
+    });
+
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({
+      metaDebounceCommitMs: 0,
+      resolveRoomTransports: () => ({ transportIds: ['cloud'] }),
+    });
+    const addTransport = repo.addTransport.bind(repo);
+    vi.spyOn(repo, 'addTransport').mockImplementation((id, _adapter, options) =>
+      addTransport(
+        id,
+        {
+          connect: async () => {},
+          close: async () => {},
+          isConnected: () => true,
+          getStatus: () => 'connected',
+          onStatusChange: () => () => {},
+          reconnect: async () => {},
+          syncMeta: async () => ({ ok: true }),
+          syncDoc: async () => ({ ok: true }),
+          joinMetaRoom: () => ({
+            status: 'joined',
+            firstSyncedWithRemote: Promise.resolve(),
+            onStatusChange: () => () => {},
+            unsubscribe: () => {},
+            waitUntilSynced: async () => {},
+            rejoin: async () => {},
+          }),
+        } as TransportAdapter,
+        options
+      )
+    );
+    const machineId = 'remote-machine' as MachineId;
+    await repo.upsertDocMeta(getMachineRoomId(machineId), {
+      id: machineId,
+      protocolCapabilities: {
+        [MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostStreams]: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
+      },
+    });
+    const sessionId = 'sess-roost-role-guard' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    await repo.upsertDocMeta(roomId, {
+      id: sessionId,
+      historyBackend: 'roost',
+      machineId,
+    });
+    mocks.repoOverride = repo;
+
+    const runtime = await createWorkspaceRuntime({
+      content: access.content,
+      e2ee: access.e2ee,
+      e2eeLocalIdentity: {
+        accountId: 'acct-roost-role',
+        workspaceId: 'ws-roost-role-guard',
+        genesisHash: '55'.repeat(32),
+        signingPublicKey: '66'.repeat(32),
+      },
+      accountId: 'acct-roost-role',
+      workspaceSlug: 'ws-roost-role-guard',
+      workspaceId: 'ws-roost-role-guard' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+    try {
+      await runtime.setAuthToken('synthetic-account-token');
+      const firstFetch = waitNextFetch();
+      const store = await runtime.acquireSessionStore(sessionId);
+      const obs = store.sessionData.history.observe(() => {});
+      const initialSettled = obs.initial.catch(() => undefined);
+      await firstFetch;
+      await initialSettled;
+      const settledAfterOpen = fetchCalls;
+
+      access.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'guest',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchCalls).toBe(settledAfterOpen);
+
+      const promoteFetch = waitNextFetch();
+      access.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'member',
+      });
+      await promoteFetch;
+      await vi.waitFor(() => expect(store.getHistorySync?.()?.phase).toBe('retrying'));
+      const settledAfterPromote = fetchCalls;
+
+      mode = 'revoked';
+      await expect(access.e2ee.attachmentToken()).rejects.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchCalls).toBe(settledAfterPromote);
+
+      obs.unsubscribe();
+      runtime.releaseSessionStoreRef(sessionId);
+    } finally {
+      await runtime.dispose();
+      await access.close();
+      fetchSpy.mockRestore();
+    }
   });
 });

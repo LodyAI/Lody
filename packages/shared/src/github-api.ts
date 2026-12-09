@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type {
   CommentAnchor,
   GitHubAuthorAssociation,
+  GitHubAutoMergeState,
   GitHubCheckRun,
   GitHubCheckRunConclusion,
   GitHubCheckRunStatus,
@@ -15,6 +16,8 @@ import type {
   GitHubIssueComment,
   GitHubMergeableState,
   GitHubMergeMethod,
+  GitHubMergeQueueEntryState,
+  GitHubMergeQueueState,
   GitHubPullRequestDetails,
   GitHubCommitComparison,
   GitHubPullRequestCommit,
@@ -440,17 +443,33 @@ export class GitHubFileTooLargeError extends Error {
   }
 }
 
+const GITHUB_API_VERSION = '2022-11-28';
+/** Merge queue and stacked-PR reads/actions need the newer REST version. */
+const GITHUB_MERGE_QUEUE_API_VERSION = '2026-03-10';
+
 const GITHUB_API_HEADERS = {
   accept: 'application/vnd.github+json',
-  'x-github-api-version': '2022-11-28',
 } as const;
 
 export interface GitHubReadRequestOptions {
   cache?: RequestCache;
 }
 
-function authHeaders(token: string) {
-  return { ...GITHUB_API_HEADERS, ...(token ? { authorization: `Bearer ${token}` } : {}) };
+/**
+ * Build request headers with exactly one API version header. Header names are
+ * case-insensitive on the wire, so an override spelled differently from the
+ * default would otherwise be sent twice and GitHub rejects the joined value
+ * (e.g. `2022-11-28,2026-03-10`) with a 400.
+ */
+function authHeaders(
+  token: string,
+  apiVersion: string = GITHUB_API_VERSION
+): Record<string, string> {
+  return {
+    ...GITHUB_API_HEADERS,
+    'x-github-api-version': apiVersion,
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  };
 }
 
 const DEFAULT_GITHUB_FILE_READ_MAX_BYTES = 1024 * 1024;
@@ -1361,7 +1380,7 @@ async function githubFetchFileBodyAtCommit<T>(
     headers: {
       accept: 'application/vnd.github.raw',
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      'x-github-api-version': '2022-11-28',
+      'x-github-api-version': GITHUB_API_VERSION,
     },
   });
 
@@ -2009,6 +2028,30 @@ function normalizeMergeableState(value: string | null | undefined): GitHubMergea
     : 'unknown';
 }
 
+function normalizeMergeMethod(value: string | null | undefined): GitHubMergeMethod | null {
+  if (!value) return null;
+  const lower = value.toLowerCase();
+  if (lower === 'merge' || lower === 'squash' || lower === 'rebase') return lower;
+  return null;
+}
+
+const MERGE_QUEUE_ENTRY_STATES = new Set<GitHubMergeQueueEntryState>([
+  'QUEUED',
+  'AWAITING_CHECKS',
+  'MERGEABLE',
+  'UNMERGEABLE',
+  'LOCKED',
+]);
+
+function normalizeMergeQueueEntryState(
+  value: string | null | undefined
+): GitHubMergeQueueEntryState | null {
+  if (!value) return null;
+  return MERGE_QUEUE_ENTRY_STATES.has(value as GitHubMergeQueueEntryState)
+    ? (value as GitHubMergeQueueEntryState)
+    : null;
+}
+
 const GithubPullRequestDetailsSchema = z
   .object({
     number: z.number(),
@@ -2032,6 +2075,13 @@ const GithubPullRequestDetailsSchema = z
     commits: z.number().optional(),
     mergeable: z.boolean().nullable().optional(),
     mergeable_state: z.string().nullable().optional(),
+    auto_merge: z
+      .object({
+        merge_method: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
     stack: z
       .object({
         number: z.number().int().positive(),
@@ -2073,6 +2123,12 @@ const GithubPullRequestDetailsSchema = z
           position: item.stack.position,
           size: item.stack.size,
           baseRef: item.stack.base.ref,
+        }
+      : null,
+    autoMerge: item.auto_merge
+      ? {
+          enabled: true,
+          mergeMethod: normalizeMergeMethod(item.auto_merge.merge_method),
         }
       : null,
   }));
@@ -2162,6 +2218,141 @@ const GithubCheckRunsResponseSchema = z
   })
   .passthrough();
 
+const GithubPullRequestMergeQueueGraphQlSchema = z
+  .object({
+    data: z
+      .object({
+        repository: z
+          .object({
+            autoMergeAllowed: z.boolean().optional(),
+            mergeCommitAllowed: z.boolean().optional(),
+            squashMergeAllowed: z.boolean().optional(),
+            rebaseMergeAllowed: z.boolean().optional(),
+            mergeQueue: z
+              .object({
+                id: z.string(),
+                configuration: z
+                  .object({ mergeMethod: z.string().nullable().optional() })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+            pullRequest: z
+              .object({
+                isInMergeQueue: z.boolean().optional(),
+                mergeQueueEntry: z
+                  .object({
+                    id: z.string(),
+                    position: z.number().nullable().optional(),
+                    state: z.string().nullable().optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+                autoMergeRequest: z
+                  .object({
+                    enabledAt: z.string().nullable().optional(),
+                    mergeMethod: z.string().nullable().optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+                viewerCanEnableAutoMerge: z.boolean().optional(),
+                viewerCanDisableAutoMerge: z.boolean().optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
+  })
+  .passthrough();
+
+async function fetchPullRequestMergeQueueMetadata(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  baseRef: string,
+  options?: GitHubReadRequestOptions
+): Promise<{
+  mergeQueue: GitHubMergeQueueState;
+  autoMerge: GitHubAutoMergeState;
+  allowedMergeMethods?: GitHubMergeMethod[];
+} | null> {
+  const [owner, name] = repoFullName.split('/');
+  if (!token || !owner || !name || !baseRef) return null;
+  const query = `query PullRequestMergeQueueState($owner: String!, $name: String!, $number: Int!, $baseRef: String!) {
+    repository(owner: $owner, name: $name) {
+      autoMergeAllowed
+      mergeCommitAllowed
+      squashMergeAllowed
+      rebaseMergeAllowed
+      mergeQueue(branch: $baseRef) { id configuration { mergeMethod } }
+      pullRequest(number: $number) {
+        isInMergeQueue
+        mergeQueueEntry { id position state }
+        autoMergeRequest { enabledAt mergeMethod }
+        viewerCanEnableAutoMerge
+        viewerCanDisableAutoMerge
+      }
+    }
+  }`;
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { ...authHeaders(token), 'content-type': 'application/json' },
+    body: JSON.stringify({ query, variables: { owner, name, number: prNumber, baseRef } }),
+    cache: options?.cache,
+  });
+  if (!res.ok) return null;
+  const parsed = GithubPullRequestMergeQueueGraphQlSchema.safeParse(
+    JSON.parse(await res.text()) as unknown
+  );
+  if (!parsed.success) return null;
+  const repo = parsed.data.data?.repository;
+  const pr = repo?.pullRequest;
+  if (!repo || !pr) return null;
+  const entry = pr.mergeQueueEntry
+    ? {
+        id: pr.mergeQueueEntry.id,
+        position: pr.mergeQueueEntry.position ?? null,
+        state: normalizeMergeQueueEntryState(pr.mergeQueueEntry.state),
+      }
+    : null;
+  const inQueue = Boolean(pr.isInMergeQueue || entry);
+  const mergeQueue: GitHubMergeQueueState = {
+    enabled: Boolean(repo.mergeQueue) || inQueue,
+    inQueue,
+    mergeMethod: normalizeMergeMethod(repo.mergeQueue?.configuration?.mergeMethod),
+    entry,
+  };
+  const autoMerge: GitHubAutoMergeState = {
+    enabled: Boolean(pr.autoMergeRequest),
+    mergeMethod: normalizeMergeMethod(pr.autoMergeRequest?.mergeMethod),
+    allowed: repo.autoMergeAllowed ?? false,
+    viewerCanEnable: pr.viewerCanEnableAutoMerge ?? false,
+    viewerCanDisable: pr.viewerCanDisableAutoMerge ?? false,
+  };
+  const allowedMergeMethods: GitHubMergeMethod[] = [];
+  if (repo.mergeCommitAllowed) allowedMergeMethods.push('merge');
+  if (repo.squashMergeAllowed) allowedMergeMethods.push('squash');
+  if (repo.rebaseMergeAllowed) allowedMergeMethods.push('rebase');
+  return {
+    mergeQueue,
+    autoMerge,
+    ...(allowedMergeMethods.length > 0 ? { allowedMergeMethods } : {}),
+  };
+}
+
 /**
  * Fetch the full Pull Request payload (title/body/branches/diff stats/etc.).
  */
@@ -2171,12 +2362,33 @@ export async function githubFetchPullRequestDetails(
   prNumber: number,
   options?: GitHubReadRequestOptions
 ): Promise<GitHubPullRequestDetails> {
-  const details = await fetchGithubJson(
+  let details = await fetchGithubJson(
     `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}`,
     token,
     GithubPullRequestDetailsSchema,
-    { ...options, headers: { 'x-github-api-version': '2026-03-10' } }
+    { ...options, headers: { 'x-github-api-version': GITHUB_MERGE_QUEUE_API_VERSION } }
   );
+  if (token && details.state === 'open' && !details.merged) {
+    try {
+      const queueMeta = await fetchPullRequestMergeQueueMetadata(
+        token,
+        repoFullName,
+        prNumber,
+        details.baseRef,
+        options
+      );
+      if (queueMeta) {
+        details = {
+          ...details,
+          mergeQueue: queueMeta.mergeQueue,
+          autoMerge: queueMeta.autoMerge,
+          ...(queueMeta.allowedMergeMethods
+            ? { allowedMergeMethods: queueMeta.allowedMergeMethods }
+            : {}),
+        };
+      }
+    } catch {}
+  }
   if (!details.stack) return details;
   try {
     const stack = await fetchGithubJson(
@@ -2193,7 +2405,7 @@ export async function githubFetchPullRequestDetails(
           })
         ),
       }),
-      { ...options, headers: { 'x-github-api-version': '2026-03-10' } }
+      { ...options, headers: { 'x-github-api-version': GITHUB_MERGE_QUEUE_API_VERSION } }
     );
     return {
       ...details,
@@ -2423,11 +2635,9 @@ const GithubMergeResponseSchema = z
   .object({ sha: z.string(), merged: z.boolean().optional(), message: z.string().optional() })
   .passthrough();
 
-export interface GitHubMergeResult {
-  sha: string;
-  merged: boolean;
-  message: string;
-}
+export type GitHubMergeResult =
+  | { sha: string; merged: boolean; queued?: false; message: string }
+  | { merged: false; queued: true; message: string };
 
 export class GitHubMergeError extends Error {
   readonly status: number;
@@ -2437,6 +2647,12 @@ export class GitHubMergeError extends Error {
     this.name = 'GitHubMergeError';
     this.status = options.status;
   }
+}
+
+export function isGitHubAutoMergeCleanStatusError(error: unknown): boolean {
+  return (
+    error instanceof GitHubMergeError && /pull request is in clean status/i.test(error.message)
+  );
 }
 
 /**
@@ -2527,27 +2743,231 @@ export async function githubMarkPullRequestReadyForReview(
       pullRequest { id isDraft }
     }
   }`;
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema, {
+    errorMode: 'api',
+  });
+}
+
+const GitHubAsyncMergeResponseSchema = z.object({
+  status: z.enum(['pending', 'merged', 'enqueued', 'failed']),
+  details: z.object({
+    message: z.string(),
+    uuid: z.string().optional(),
+    sha: z.string().optional(),
+    merge_action: z.string().optional(),
+    expected_head_sha: z.string().optional(),
+  }),
+});
+
+function githubMergeError(status: number, text: string): GitHubMergeError {
+  if (status === 401) throw new GitHubAuthError();
+  let message = `GitHub merge failed: ${status}`;
+  try {
+    const body = JSON.parse(text) as { message?: string };
+    if (body.message) message = body.message;
+  } catch {
+    if (text.trim()) message = text;
+  }
+  return new GitHubMergeError({ status, message });
+}
+
+function readGitHubAsyncMergeError(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function githubEnqueuePullRequest(
+  token: string,
+  mergeUrl: string,
+  sha: string | undefined
+): Promise<GitHubMergeResult> {
+  const endpoint = `${mergeUrl}-async`;
+  const signal = AbortSignal.timeout(15_000);
+  const headers = authHeaders(token, GITHUB_MERGE_QUEUE_API_VERSION);
+  let response = await fetch(endpoint, {
+    method: 'PUT',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ merge_action: 'merge_queue', sha }),
+    signal,
+  });
+  let statusUrl: string | undefined;
+  for (let attempt = 0; attempt < 13; attempt += 1) {
+    const text = await response.text();
+    const httpError =
+      !response.ok && response.status !== 409 ? githubMergeError(response.status, text) : undefined;
+    const parsed = GitHubAsyncMergeResponseSchema.safeParse(
+      httpError ? readGitHubAsyncMergeError(text) : (JSON.parse(text) as unknown)
+    );
+    if (!parsed.success) throw httpError ?? parsed.error;
+    const { status, details } = parsed.data;
+    if (httpError) {
+      if (status === 'failed')
+        throw new GitHubMergeError({ status: response.status, message: details.message });
+      throw httpError;
+    }
+    if (
+      response.status === 409 &&
+      (status !== 'pending' ||
+        details.merge_action !== 'merge_queue' ||
+        (sha !== undefined && details.expected_head_sha !== sha))
+    ) {
+      throw new GitHubMergeError({ status: 409, message: details.message });
+    }
+    if (status === 'enqueued') return { merged: false, queued: true, message: details.message };
+    if (status === 'merged' && details.sha) {
+      return { sha: details.sha, merged: true, message: details.message };
+    }
+    if (status !== 'pending') {
+      throw new GitHubMergeError({ status: response.status, message: details.message });
+    }
+    if (!statusUrl && details.uuid) statusUrl = `${endpoint}/${encodeURIComponent(details.uuid)}`;
+    if (!statusUrl || attempt === 12 || signal.aborted) break;
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 750));
+    response = await fetch(statusUrl, { headers, signal, cache: 'no-store' });
+  }
+  throw new GitHubMergeError({
+    status: 504,
+    message:
+      'GitHub accepted the merge request but has not confirmed the result yet. Check the pull request on GitHub.',
+  });
+}
+
+export interface GitHubAutoMergeResult {
+  enabled: boolean;
+  queued: boolean;
+  mergeMethod: GitHubMergeMethod | null;
+}
+
+const GithubGraphQlErrorsSchema = z
+  .object({
+    errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
+  })
+  .passthrough();
+
+async function requestGithubGraphQl<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>,
+  schema: z.ZodType<T>,
+  options?: { errorMode?: 'api' | 'merge' }
+): Promise<T> {
+  const errorMode = options?.errorMode ?? 'merge';
   const res = await fetch('https://api.github.com/graphql', {
     method: 'POST',
     headers: { ...authHeaders(token), 'content-type': 'application/json' },
-    body: JSON.stringify({ query, variables: { id: pullRequestNodeId } }),
+    body: JSON.stringify({ query, variables }),
   });
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) throw new GitHubAuthError();
-    throw new Error(`GitHub API error: ${res.status} ${text}`);
+    if (errorMode === 'api') throw new Error(`GitHub API error: ${res.status} ${text}`);
+    throw githubMergeError(res.status, text);
   }
-  // GraphQL returns 200 even for application errors — surface them explicitly
-  // so the UI can show why marking-ready failed (e.g. PR no longer in draft).
-  const parsed = z
-    .object({
-      errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
-    })
-    .passthrough()
-    .parse(JSON.parse(text) as unknown);
-  if (parsed.errors && parsed.errors.length > 0) {
-    throw new Error(parsed.errors.map((e) => e.message).join('; '));
+  const json = JSON.parse(text) as unknown;
+  const errCheck = GithubGraphQlErrorsSchema.parse(json);
+  if (errCheck.errors && errCheck.errors.length > 0) {
+    const message = errCheck.errors.map((e) => e.message).join('; ');
+    if (errorMode === 'api') throw new Error(message);
+    throw new GitHubMergeError({ status: 422, message });
   }
+  return schema.parse(json);
+}
+
+const GithubEnableAutoMergeResponseSchema = z
+  .object({
+    data: z
+      .object({
+        enablePullRequestAutoMerge: z
+          .object({
+            pullRequest: z
+              .object({
+                isInMergeQueue: z.boolean().optional(),
+                mergeQueueEntry: z.object({ id: z.string() }).passthrough().nullable().optional(),
+                autoMergeRequest: z
+                  .object({
+                    mergeMethod: z.string().nullable().optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+  })
+  .passthrough();
+
+export async function githubEnablePullRequestAutoMerge(
+  token: string,
+  pullRequestNodeId: string,
+  input?: {
+    method?: GitHubMergeMethod;
+    expectedHeadOid?: string;
+  }
+): Promise<GitHubAutoMergeResult> {
+  const mutationInput: Record<string, unknown> = { pullRequestId: pullRequestNodeId };
+  if (input?.method) {
+    mutationInput.mergeMethod = input.method.toUpperCase();
+  }
+  if (input?.expectedHeadOid) {
+    mutationInput.expectedHeadOid = input.expectedHeadOid;
+  }
+  const query = `mutation EnableAutoMerge($input: EnablePullRequestAutoMergeInput!) {
+    enablePullRequestAutoMerge(input: $input) {
+      pullRequest {
+        isInMergeQueue
+        mergeQueueEntry { id }
+        autoMergeRequest { mergeMethod }
+      }
+    }
+  }`;
+  const parsed = await requestGithubGraphQl(
+    token,
+    query,
+    { input: mutationInput },
+    GithubEnableAutoMergeResponseSchema
+  );
+  const pr = parsed.data?.enablePullRequestAutoMerge?.pullRequest;
+  return {
+    enabled: Boolean(pr?.autoMergeRequest ?? true),
+    queued: Boolean(pr?.isInMergeQueue || pr?.mergeQueueEntry),
+    mergeMethod: normalizeMergeMethod(pr?.autoMergeRequest?.mergeMethod) ?? input?.method ?? null,
+  };
+}
+
+export async function githubDisablePullRequestAutoMerge(
+  token: string,
+  pullRequestNodeId: string
+): Promise<void> {
+  const query = `mutation DisableAutoMerge($id: ID!) {
+    disablePullRequestAutoMerge(input: { pullRequestId: $id }) {
+      pullRequest { id }
+    }
+  }`;
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema);
+}
+
+export async function githubDequeuePullRequest(
+  token: string,
+  pullRequestNodeId: string
+): Promise<void> {
+  const query = `mutation DequeuePullRequest($id: ID!) {
+    dequeuePullRequest(input: { id: $id }) {
+      mergeQueueEntry { id }
+    }
+  }`;
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema);
 }
 
 /**
@@ -2564,29 +2984,33 @@ export async function githubMergePullRequest(
     commitTitle?: string;
     commitMessage?: string;
     sha?: string;
+    mergeQueue?: boolean;
   }
 ): Promise<GitHubMergeResult> {
+  const mergeUrl = `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/merge`;
+  if (input.mergeQueue) {
+    return githubEnqueuePullRequest(token, mergeUrl, input.sha);
+  }
   const payload: Record<string, unknown> = { merge_method: input.method };
   if (input.commitTitle) payload.commit_title = input.commitTitle;
   if (input.commitMessage) payload.commit_message = input.commitMessage;
   if (input.sha) payload.sha = input.sha;
 
-  const res = await fetch(`https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/merge`, {
+  const res = await fetch(mergeUrl, {
     method: 'PUT',
     headers: { ...authHeaders(token), 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const text = await res.text();
   if (!res.ok) {
-    if (res.status === 401) throw new GitHubAuthError();
-    let message = `GitHub merge failed: ${res.status}`;
-    try {
-      const body = JSON.parse(text) as { message?: string };
-      if (body.message) message = body.message;
-    } catch {
-      if (text.trim()) message = text;
+    const error = githubMergeError(res.status, text);
+    if (
+      res.status === 405 &&
+      /^changes must be made through the merge queue\.?$/iu.test(error.message.trim())
+    ) {
+      return githubEnqueuePullRequest(token, mergeUrl, input.sha);
     }
-    throw new GitHubMergeError({ status: res.status, message });
+    throw error;
   }
   const parsed = GithubMergeResponseSchema.parse(JSON.parse(text) as unknown);
   return {

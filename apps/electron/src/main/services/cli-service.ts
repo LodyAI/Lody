@@ -5,8 +5,9 @@ import {
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import { totalmem } from 'node:os'
-import { basename, join, resolve as resolvePath } from 'node:path'
+import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { app, powerSaveBlocker, type WebContents } from 'electron'
 import { Effect, Layer, Logger, LogLevel, References } from 'effect'
 import type { AutomationControlRequest } from '@lody/shared/automations'
@@ -18,10 +19,11 @@ import {
   type TerminationPolicy
 } from '@lody/shared/node/process'
 import type {
-  LocalE2eePrepareRequest,
-  LocalE2eeActivateRequest
+  LocalE2eePrepareRequestV2 as LocalE2eePrepareRequest,
+  LocalE2eeActivateRequestV2 as LocalE2eeActivateRequest
 } from '@lody/shared/e2ee-local-pairing'
 import { isLocalSessionControlRequest } from '@lody/shared/node/local-session-control'
+import type { NativeRepoHostLauncher } from '@lody/shared/node/native-repo'
 import { isLocalProjectControlRequest } from '@lody/shared/node/local-project-control'
 import {
   CLI_EXIT_CODE_AUTH_FAILURE,
@@ -39,6 +41,7 @@ import {
   inspectLocalCliHost,
   type LocalCliHostLease
 } from '@lody/shared/node/local-cli-host-lease'
+import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease'
 import {
   LocalMachineRpcRequestSchema,
   type LocalMachineRpcRequest
@@ -82,6 +85,7 @@ import {
 import type { BootstrapSession } from './auth-service'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from '../platform'
 import { getDesktopLog } from '../desktop-log'
+import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
 import {
@@ -89,7 +93,7 @@ import {
   type DesktopExecutionHost
 } from './desktop-execution-host'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
-import { applyProxyEnvFallback, resolveSystemProxyEnv } from './system-proxy-env'
+import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
 import { resolveLocalSessionControlTimeoutMs } from './local-session-control-budget'
 
@@ -242,6 +246,8 @@ type CliRunOptions = {
   envOverrides?: NodeJS.ProcessEnv
   maxOldSpaceMiB?: number
   signal?: AbortSignal
+  preResolvedShellEnv?: NodeJS.ProcessEnv | null
+  preResolvedProxyEnv?: NodeJS.ProcessEnv
   supervisorControl?: {
     instanceId: string
     token: string
@@ -321,6 +327,42 @@ function resolveBundledCliEntry(): string | null {
   }
 
   return null
+}
+
+/** The part of `@loro-dev/loro-repo-engine` main uses; main's bundle does not ship it. */
+interface EmbeddedEngine {
+  spawnDetachedHost(
+    command: string,
+    args: string[],
+    options: { env: Record<string, string> }
+  ): number
+}
+
+/**
+ * The embedded CLI's separate engine host entry, run as Node. The engine package
+ * that starts it is the embedded CLI's own, resolved from its entry: staged under
+ * `resources/cli/node_modules` when packaged or synced, the CLI workspace's
+ * dependency for a bare `apps/cli/dist` build.
+ */
+export async function bundledNativeRepoHostLauncher(): Promise<NativeRepoHostLauncher> {
+  const entry = resolveBundledCliEntry()
+  if (!entry) throw new Error(`Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE})`)
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  const proxyEnv = hasProxyEnv(env)
+    ? {}
+    : await resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+  applyProxyEnvFallback(env, proxyEnv)
+  return {
+    command: resolveBundledCliRuntime(),
+    args: [join(dirname(entry), 'native-repo-host.js')],
+    env,
+    spawn: (command, args, spawnEnv) =>
+      (createRequire(entry)('@loro-dev/loro-repo-engine') as EmbeddedEngine).spawnDetachedHost(
+        command,
+        args,
+        { env: spawnEnv }
+      )
+  }
 }
 
 function resolveBundledCliRuntime(): string {
@@ -405,7 +447,8 @@ function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
     // The public source is shared by local and cloud composition roots. Make
     // the selected platform explicit because the standalone source defaults
     // to local when no selector is present.
-    LODY_PLATFORM: mainPlatformKind
+    LODY_PLATFORM: mainPlatformKind,
+    ...(process.argv.includes('--safe-mode') ? { LODY_PLUGIN_SAFE_MODE: '1' } : {})
   }
 
   if (isLocalPlatform()) {
@@ -417,6 +460,8 @@ function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
   assignEnvIfPresent(env, 'LODY_AUTH_SITE_URL', import.meta.env.VITE_CONVEX_SITE_URL)
   assignEnvIfPresent(env, 'LODY_SERVER_URL', import.meta.env.VITE_SERVER_URL)
   assignEnvIfPresent(env, 'SITE_URL', import.meta.env.VITE_SITE_URL)
+  assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
+  assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
   // The embedded CLI serves encrypted RPC over iroh only with the same relays and
   // a native module that exists on this host; otherwise it keeps Streams RPC.
@@ -441,6 +486,12 @@ function buildSystemProxyProbeUrls(): string[] {
     const serverUrl = import.meta.env.VITE_SERVER_URL?.trim()
     if (serverUrl) {
       urls.add(serverUrl)
+    }
+    const streamsUrl = (
+      import.meta.env.VITE_LORO_STREAMS_BASE_URL ?? process.env.VITE_LORO_STREAMS_BASE_URL
+    )?.trim()
+    if (streamsUrl) {
+      urls.add(streamsUrl)
     }
   }
   return [...urls]
@@ -585,6 +636,9 @@ export class CliService {
           return null
         }
       },
+      isWorkerAlive: async ({ timeoutMs }) =>
+        await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
+      startupProbeIntervalMs: 75,
       decideExit: (result) => traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result)),
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:
@@ -663,6 +717,15 @@ export class CliService {
     this.recordCliMeta('[electron] Preparing CLI autostart\n')
     throwIfAborted(signal)
 
+    // Overlap cloud session bootstrap with the login-shell and system-proxy probes
+    // instead of waiting sequentially behind auth HTTP.
+    const shellEnvPromise = getUserShellEnvCachedLegacy()
+    void shellEnvPromise.catch(() => {})
+    const proxyEnvPromise = hasProxyEnv(process.env)
+      ? Promise.resolve<NodeJS.ProcessEnv>({})
+      : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+    void proxyEnvPromise.catch(() => {})
+
     let bootstrapSession: BootstrapSession | null
     try {
       bootstrapSession = await this.resolveBootstrapSessionForAutoStart()
@@ -690,10 +753,14 @@ export class CliService {
       envOverrides[CLI_ELECTRON_SESSION_USER_ID_ENV] = bootstrapSession.userId
     }
 
+    const [shellEnv, proxyEnv] = await Promise.all([shellEnvPromise, proxyEnvPromise])
+    throwIfAborted(signal)
     const prepared = await this.prepareBundledCli(finalArgs, {
       envOverrides,
       maxOldSpaceMiB: calculateWorkerMaxOldSpaceMiB(totalmem()),
       signal,
+      preResolvedShellEnv: shellEnv,
+      preResolvedProxyEnv: proxyEnv,
       supervisorControl: {
         instanceId: this.supervisorInstanceId,
         token: this.supervisorToken
@@ -1243,16 +1310,32 @@ export class CliService {
       )
     }
 
-    const shellEnv = await getUserShellEnvCachedLegacy()
+    const shellEnvPromise =
+      options?.preResolvedShellEnv !== undefined
+        ? Promise.resolve(options.preResolvedShellEnv)
+        : getUserShellEnvCachedLegacy()
+    const proxyEnvPromise =
+      options?.preResolvedProxyEnv !== undefined
+        ? Promise.resolve(options.preResolvedProxyEnv)
+        : hasProxyEnv(process.env)
+          ? Promise.resolve<NodeJS.ProcessEnv>({})
+          : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+    const [shellEnv, proxyEnv] = await Promise.all([shellEnvPromise, proxyEnvPromise])
     throwIfAborted(options?.signal)
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(shellEnv ?? {}),
+      ...nativeEngineDaemonEnv(),
       ...(options?.envOverrides ?? {}),
       ELECTRON_RUN_AS_NODE: '1'
     }
+    if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
+      // Electron already resolved and merged the user's login-shell environment;
+      // avoid spawning a redundant second interactive shell inside the embedded CLI.
+      env.LODY_DISABLE_SHELL_ENV = '1'
+    }
     delete env.LODY_DAEMON_SUPERVISED
-    applyProxyEnvFallback(env, await resolveSystemProxyEnv(buildSystemProxyProbeUrls()))
+    applyProxyEnvFallback(env, proxyEnv)
     throwIfAborted(options?.signal)
 
     return {

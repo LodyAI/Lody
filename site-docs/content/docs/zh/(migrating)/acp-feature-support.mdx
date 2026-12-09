@@ -38,7 +38,7 @@ Lody 客户端读到的结构都一致。自定义或注册表里的 ACP Agent �
 
 ## 支持一览
 
-下表把标准 ACP 能力（前缀 `ACP：`）和 Lody 扩展能力（前缀 `Lody：`）放在一起。九个 provider
+下表把标准 ACP 能力（前缀 `ACP：`）和 Lody 扩展能力（前缀 `Lody：`）放在一起。十个 provider
 都具备上文所述的 ACP 基线，只有下面这些可选能力会因 provider 而异。Provider 名称可点击，
 会跳转到对应的运行时或适配器仓库。
 
@@ -53,6 +53,7 @@ Lody 客户端读到的结构都一致。自定义或注册表里的 ACP Agent �
 | <a href="https://github.com/LodyAI/acp-extension-dsh" target="_blank" rel="noreferrer"><strong>DeepSeek Harness</strong></a> | ◐⁵ | — | ✓ | ✓ | ✓ | — | HTTP | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓¹ | ✓ | ✓ | ✓ |
 | <a href="https://github.com/bubbuild/bub" target="_blank" rel="noreferrer"><strong>Bub</strong></a> | — | — | ✓ | ✓ | — | — | HTTP+SSE | — | ✓ | — | — | — | — | — | ✓ | — | — | — | — |
 | <a href="https://github.com/arcships/dimcode" target="_blank" rel="noreferrer"><strong>Dimcode</strong></a> | ✓ | ✓ | ✓ | ✓ | ✓ | — | HTTP+SSE | — | ✓ | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| <a href="https://github.com/LodyAI/acp-extension-minimax-code" target="_blank" rel="noreferrer"><strong>MiniMax Code</strong></a> | ✓ | — | ✓ | ✓ | ✓ | — | HTTP+SSE | — | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ | ✓ | — |
 
 图例：
 
@@ -90,9 +91,7 @@ Lody 客户端读到的结构都一致。自定义或注册表里的 ACP Agent �
 6. **Dimcode MCP：** Dimcode 声明 Streamable HTTP 和 SSE，但报告不支持 stdio MCP。
 
 `ACP：MCP` 一列中，`HTTP+SSE` 表示 provider 声明了两种传输，`HTTP` 表示只声明了 HTTP。stdio
-通常是 ACP 的默认 MCP 传输；Dimcode 是注释 6 中的例外。`Devin` 和 `Grok` 的标准 ACP 能力来自
-其官方运行时，Lody 列则显示 Lody 兼容代理额外添加的能力。`Bub` 和 `Dimcode` 是 Lody 启动的
-外部 ACP 服务，它们两行的结果来自这些服务自己的声明，包括它们直接实现的 Lody 扩展。
+通常是 ACP 的默认 MCP 传输；Dimcode 是注释 6 中的例外。`Devin`、`Grok` 和 `MiniMax Code` 的标准 ACP 能力来自其官方运行时，Lody 列则显示 Lody 兼容代理额外添加的能力。`Bub` 和 `Dimcode` 是 Lody 启动的外部 ACP 服务，它们两行的结果来自这些服务自己的声明，包括它们直接实现的 Lody 扩展；`MiniMax Code` 同样使用用户自行安装的本地 `mcode` CLI，并通过 Lody 兼容代理接入。
 
 上表反映 Lody 适配器和外部 ACP 服务随版本声明的能力。Lody 会在会话建立时读取协商结果，因此
 provider 升级后，应用里显示的能力可能先于本页更新。若要查看标准 ACP 实现的独立、带版本的对比，

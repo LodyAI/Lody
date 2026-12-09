@@ -46,7 +46,8 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   sleep/lock, or idle expiry clears engagement so background, untouched, or
   `Cmd+Tab`-only windows never mark sessions read until the user interacts with
   the page. A manual Mark as unread moves `lastReadAt` behind the latest message
-  while a surface may already be visible; `resolveManualUnreadLatch` suppresses
+  (and lifts `unreadMessageAt` on quiet Agent-consumed sessions without moving
+  `lastMessageAt`) while a surface may already be visible; `resolveManualUnreadLatch` suppresses
   subsequent interactions and focus changes on that visit until a new message
   arrives or the user switches away and reopens the surface.
   "Copy as Markdown" renders through `@lody/shared`
@@ -105,6 +106,10 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   use `useResolvedMachineMeta()` so machine Flock capability rows override
   legacy machine meta; never read `acpCapabilities` from the raw machine atom.
   The composer is controlled and must not recompute ACP selector options itself.
+  `useSessionDocSyncState` derives `forkBlockedByAgentSwitch` directly from
+  `ConversationView` index rows via `isLatestAssistantForkBlockedByAgentSwitch`
+  so `SessionDetail` and toolbar Fork actions never mirror view state through a
+  React effect.
 - **The message-list renderer is `../ai-gui/view.tsx`** (markdown/tool calls/terminal);
   most rendering changes land there, not here. `chat_failed` system notices render
   as compact left-aligned Coding Agent errors with no divider or persistent card;

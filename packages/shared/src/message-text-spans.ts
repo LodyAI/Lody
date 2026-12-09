@@ -41,6 +41,7 @@ export const MESSAGE_TEXT_SPAN_KINDS = [
   'agent_role',
   'pasted_text',
   'message_quote',
+  'attachment',
 ] as const;
 
 export type MessageTextSpanKind = (typeof MESSAGE_TEXT_SPAN_KINDS)[number];
@@ -81,6 +82,26 @@ export type MessageTextSpan = {
  * block, which reads as "you typed nothing".
  */
 export const MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH = 16;
+
+/** Zero-based attachment index stored in `MessageTextSpan.target` for `kind: 'attachment'`. */
+export const parseInlineAttachmentSpanIndex = (target: unknown): number | null => {
+  if (typeof target !== 'string' || !/^(0|[1-9]\d*)$/.test(target)) return null;
+  const index = Number(target);
+  return Number.isSafeInteger(index) ? index : null;
+};
+
+export const formatInlineAttachmentPromptReference = (args: {
+  kind: 'image' | 'file';
+  ordinal: number;
+  fileName: string;
+  sizeLabel?: string;
+}): string => {
+  const tag = args.kind === 'image' ? 'Image' : 'File';
+  const safeName =
+    args.fileName.replace(/[\r\n[\]]+/g, ' ').trim() || `${tag.toLowerCase()}-${args.ordinal}`;
+  const detail = args.sizeLabel?.trim() ? ` (${args.sizeLabel.trim()})` : '';
+  return `[${tag} #${args.ordinal}: ${safeName}${detail}]`;
+};
 
 const SPAN_KINDS: ReadonlySet<string> = new Set(MESSAGE_TEXT_SPAN_KINDS);
 
@@ -149,6 +170,7 @@ export const sanitizeMessageTextSpans = (
       readMessageQuote(text.slice(start, end), quoteVersion) === undefined
     )
       continue;
+    if (kind === 'attachment' && parseInlineAttachmentSpanIndex(target) === null) continue;
     const keptMark =
       typeof mark === 'string' &&
       mark.length > 0 &&

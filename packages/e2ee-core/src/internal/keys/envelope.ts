@@ -1,139 +1,103 @@
-import { Effect, Exit, HashMap, Option, Result } from 'effect';
-import * as Bytes from '../foundation/bytes';
+import { Effect, Exit } from 'effect';
+import type * as Bytes from '../foundation/bytes';
 import { bytesEqual, copyBytes } from '../foundation/cbor';
 import { concat } from '../foundation/concat';
 import { keyId } from '../foundation/identifiers';
 import { ContentError } from '../foundation/errors';
 import { disposeEpochKey } from '../foundation/epoch-key';
-import { verifySignature } from '../foundation/signature';
-import { signVerified, type DeviceSigner } from '../foundation/signing';
 import {
-  decodeRecord,
-  epochHistoryPacket,
-  extendLedger,
-  hashRecordBytes,
-  requireLedgerContinuation,
-  type LedgerView,
-} from '../ledger';
-import { internalViewState } from '../ledger/replay';
-import {
-  HPKE_CT_BYTES,
-  HPKE_ENC_BYTES,
-  epochHpkeAad,
-  sealEpochKeyHpke,
-  openEpochKeyHpke,
-  type EpochHpkeContext,
-} from '../crypto/hpke';
+  deviceSigningInput,
+  p384PublicKeyValid,
+  p384SignatureValid,
+  verifyP384,
+} from '../crypto/p384';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import { isEpochPublication, decodeRecord, hashRecordBytes } from '../ledger/records';
+import { extendLedger } from '../ledger/replay-sync';
+import { requireLedgerContinuation, type LedgerView } from '../ledger/replay-view';
+import { HPKE_CT_BYTES, HPKE_ENC_BYTES } from '../crypto/hpke-aad';
+import { openEpochKeyHpke, sealEpochKeyHpke } from '../crypto/hpke';
 import { commitEpochKey } from './history';
+import {
+  DOMAIN,
+  ENVELOPE_OVERHEAD,
+  MAX_ENVELOPE_BYTES,
+  SIGNATURE_BYTES,
+  authenticateEpochEnvelope,
+  authenticateEpochEnvelopeSignature,
+  checkEligibleEpochEnvelope,
+  checkEpochEnvelope,
+  claimedEnvelopeSender,
+  eligibility,
+  envelopeSenderSigningKey,
+  forgetVerifiedEnvelopeSignatures,
+  importedKeys,
+  ownContext,
+  recheck,
+  rememberVerified,
+  verifiedMemoKey,
+  type DeferredEnvelopeSignature,
+  type EpochEnvelopeContext,
+} from './envelope-auth';
 
-const fail = (code: string) => Result.fail(new ContentError({ code }));
-const ENVELOPE_OVERHEAD = HPKE_ENC_BYTES + HPKE_CT_BYTES + 64;
-const MAX_ENVELOPE_BYTES = 2048;
-const signingBytes = (bytes: Uint8Array) =>
-  concat([new TextEncoder().encode('lody-e2ee/epoch-env/v2\0'), bytes]);
-/** Independently expected routing, not values decoded from the incoming frame. */
-export type EpochEnvelopeContext = EpochHpkeContext;
-function ownContext(input: EpochEnvelopeContext) {
-  return Result.try({
-    try: () =>
-      Result.getOrThrow(
-        Result.gen(function* () {
-          return Object.freeze({
-            genesis: yield* Bytes.genesisHash(input.genesis.toBytes()),
-            epoch: yield* Bytes.epochNumber(input.epoch),
-            sender: yield* Bytes.signingPublicKey(input.sender.toBytes()),
-            recipient: yield* Bytes.signingPublicKey(input.recipient.toBytes()),
-          });
-        })
-      ),
-    catch: () => new ContentError({ code: 'invalid-envelope-context' }),
-  });
-}
-function eligibility(view: LedgerView, context: EpochEnvelopeContext) {
-  return Result.gen(function* () {
-    const fact = yield* Result.mapError(
-      epochHistoryPacket(view, context.epoch),
-      () => new ContentError({ code: 'unauthorized' })
+export {
+  ENVELOPE_OVERHEAD,
+  authenticateEpochEnvelope,
+  authenticateEpochEnvelopeSignature,
+  checkEligibleEpochEnvelope,
+  checkEpochEnvelope,
+  claimedEnvelopeSender,
+  envelopeSenderSigningKey,
+  forgetVerifiedEnvelopeSignatures,
+  type DeferredEnvelopeSignature,
+  type EpochEnvelopeContext,
+};
+
+const importedKey = (key: Uint8Array) => {
+  const id = keyId(key);
+  let found = importedKeys.get(id);
+  if (!found) {
+    if (importedKeys.size >= 64) importedKeys.clear();
+    found = globalThis.crypto.subtle.importKey(
+      'raw',
+      new Uint8Array(key),
+      { name: 'ECDSA', namedCurve: 'P-384' },
+      false,
+      ['verify']
     );
-    const aad = yield* epochHpkeAad(context);
-    if (!view.genesis.equals(context.genesis)) return yield* fail('content-context-mismatch');
-    const state = internalViewState(view);
-    if (!state || state.epoch.number !== context.epoch) return yield* fail('unauthorized');
-    const sender = Option.getOrUndefined(
-      HashMap.get(state.devices, keyId(context.sender.toBytes()))
-    );
-    const recipient = Option.getOrUndefined(
-      HashMap.get(state.devices, keyId(context.recipient.toBytes()))
-    );
-    if (
-      !sender ||
-      sender.kind === 'recovery' ||
-      !recipient ||
-      !HashMap.has(state.members, keyId(sender.membershipId.toBytes())) ||
-      !HashMap.has(state.members, keyId(recipient.membershipId.toBytes()))
-    )
-      return yield* fail('unauthorized');
-    return { aad, recipientKey: recipient.encryptionPublicKey, commitment: fact.commitment };
-  });
-}
-function recheck(before: LedgerView, after: LedgerView, context: EpochEnvelopeContext) {
-  return Result.gen(function* () {
-    yield* Result.mapError(
-      requireLedgerContinuation(before, after),
-      () => new ContentError({ code: 'unauthorized' })
-    );
-    const first = yield* eligibility(before, context),
-      latest = yield* eligibility(after, context);
-    if (
-      !first.recipientKey.equals(latest.recipientKey) ||
-      !first.commitment.equals(latest.commitment)
-    )
-      return yield* fail('content-context-mismatch');
-    return latest;
-  });
-}
-/** Fixed outer signature and expected routing only; grants no ledger permission,
- * committed publication, decryption or key-possession evidence. */
-export function authenticateEpochEnvelopeSignature(
-  inputContext: EpochEnvelopeContext,
-  input: Uint8Array
-) {
-  return Result.gen(function* () {
-    const context = yield* ownContext(inputContext);
-    const aad = yield* epochHpkeAad(context);
-    if (
-      !(input instanceof Uint8Array) ||
-      input.byteLength !== aad.length + ENVELOPE_OVERHEAD ||
-      !bytesEqual(input.subarray(0, aad.length), aad)
-    )
-      return yield* fail('invalid-envelope');
-    const bytes = copyBytes(input);
-    yield* Result.mapError(
-      verifySignature(
-        context.sender.toBytes(),
-        signingBytes(bytes.subarray(0, -64)),
-        bytes.subarray(-64)
-      ),
-      () => new ContentError({ code: 'bad-signature' })
-    );
-    return {
-      enc: bytes.slice(aad.length, aad.length + HPKE_ENC_BYTES),
-      ct: bytes.slice(aad.length + HPKE_ENC_BYTES, -64),
-    };
-  });
-}
-/** Signature/admission only: a host cannot verify the encrypted key preimage. */
-export function authenticateEpochEnvelope(
-  view: LedgerView,
-  inputContext: EpochEnvelopeContext,
-  input: Uint8Array
-) {
-  return Result.gen(function* () {
-    const context = yield* ownContext(inputContext);
-    yield* eligibility(view, context);
-    return yield* authenticateEpochEnvelopeSignature(context, input);
-  });
-}
+    importedKeys.set(id, found);
+    found.catch(() => importedKeys.delete(id));
+  }
+  return found;
+};
+/**
+ * Checks deferred device signatures with WebCrypto under the same strict key and
+ * low-S rules as the synchronous verifier, importing each sender key once.
+ */
+export const verifyDeferredEnvelopeSignatures = (pending: readonly DeferredEnvelopeSignature[]) =>
+  Effect.forEach(
+    pending,
+    (item) =>
+      Effect.gen(function* () {
+        const signature = item.frame.subarray(-SIGNATURE_BYTES);
+        if (!p384PublicKeyValid(item.key) || !p384SignatureValid(signature))
+          return yield* Effect.fail(new ContentError({ code: 'bad-signature' }));
+        const ok = yield* Effect.tryPromise({
+          try: async () =>
+            globalThis.crypto.subtle.verify(
+              { name: 'ECDSA', hash: 'SHA-384' },
+              await importedKey(item.key),
+              new Uint8Array(signature),
+              deviceSigningInput(DOMAIN, item.frame.subarray(0, -SIGNATURE_BYTES))
+            ),
+          catch: () => new ContentError({ code: 'native-unavailable' }),
+        });
+        if (!ok) return yield* Effect.fail(new ContentError({ code: 'bad-signature' }));
+        rememberVerified(item.memo);
+        return undefined;
+      }),
+    { concurrency: 16, discard: true }
+  );
 const verifiedCandidates = new WeakMap<
   { readonly before: LedgerView; readonly record: Uint8Array },
   LedgerView
@@ -152,7 +116,7 @@ export function verifiedEpochCandidate(
 export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
   readonly context: EpochEnvelopeContext;
   readonly key: Bytes.EpochKey;
-  readonly signer: DeviceSigner;
+  readonly signer: DeviceKeySigner;
   readonly ledger: () => Effect.Effect<LedgerView, E, R>;
   /** Original signed publication; fixed replay derives its genuine candidate poststate. */
   readonly candidate?: { readonly before: LedgerView; readonly record: Uint8Array };
@@ -174,9 +138,7 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     const record = yield* Effect.fromResult(decodeRecord(candidate.record));
     if (
       record.body.type !== 'ordinary' ||
-      (record.body.operation.type !== 'abandonEpoch' &&
-        record.body.operation.type !== 'publishEpoch' &&
-        record.body.operation.type !== 'removeMemberAndPublishEpoch') ||
+      !isEpochPublication(record.body.operation) ||
       record.body.operation.epoch !== context.epoch ||
       !record.body.signer.equals(context.sender)
     )
@@ -218,7 +180,10 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     : input.ledger;
   const before = yield* lookup();
   const bound = yield* Effect.fromResult(eligibility(before, context));
-  if (!input.signer.publicKey.equals(context.sender))
+  if (
+    !bytesEqual(input.signer.deviceId, context.sender.toBytes()) ||
+    !bytesEqual(input.signer.keyBundle.signingPublicKey, bound.senderKey)
+  )
     return yield* Effect.fail(new ContentError({ code: 'unauthorized' }));
   const commitment = yield* Effect.fromResult(
     commitEpochKey(context.genesis, context.epoch, input.key)
@@ -227,10 +192,22 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     return yield* Effect.fail(new ContentError({ code: 'commitment-mismatch' }));
   const sealed = yield* sealEpochKeyHpke(bound.recipientKey, input.key, context);
   const unsigned = concat([bound.aad, sealed.enc, sealed.ct]);
-  const signature = yield* signVerified(input.signer, signingBytes(unsigned));
+  const frame = concat([unsigned, yield* input.signer.signDevice(DOMAIN, unsigned)]);
+  yield* verifyP384(
+    bound.senderKey,
+    deviceSigningInput(DOMAIN, frame.subarray(0, -SIGNATURE_BYTES)),
+    frame.subarray(-SIGNATURE_BYTES)
+  ).pipe(
+    Effect.mapError(
+      (error) =>
+        new ContentError({
+          code: error._tag === 'NativeSignatureError' ? 'native-unavailable' : 'bad-signature',
+        })
+    )
+  );
+  rememberVerified(verifiedMemoKey(bound.senderKey, frame));
   const after = yield* lookup();
   yield* Effect.fromResult(recheck(before, after, context));
-  const frame = concat([unsigned, signature.toBytes()]);
   if (
     sealed.enc.byteLength !== HPKE_ENC_BYTES ||
     sealed.ct.byteLength !== HPKE_CT_BYTES ||
