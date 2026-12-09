@@ -8,6 +8,7 @@ import { SiteAnchor } from '@site/components/site-anchor';
  */
 
 import { useEffect, useMemo, useState } from 'react';
+import { GithubMark } from './github-mark';
 import {
   DOWNLOAD_BASE,
   detectPlatform,
@@ -24,7 +25,6 @@ export type LandingCtaCopy = {
   allPlatformsHref: string;
   github: string;
   githubHref: string;
-  webAppHref: string;
   /** Low-key "book a call with the founder" link in the secondary row. */
   bookCall: string;
   bookCallHref: string;
@@ -51,7 +51,9 @@ export function LandingCtaSection({ copy }: { copy: LandingCtaCopy }) {
   return (
     <section className="home-cta" aria-labelledby="home-cta-slogan">
       <div className="home-shell home-cta__inner">
-        <span className="home-cta__mark" aria-hidden="true" data-glow="" />
+        <span className="home-cta__app-icon" aria-hidden="true">
+          <img src="/icon-mac.png" width={72} height={72} alt="" decoding="async" />
+        </span>
         <h2 className="home-cta__slogan" id="home-cta-slogan">
           {copy.slogan}
         </h2>
@@ -69,8 +71,19 @@ export function LandingCtaSection({ copy }: { copy: LandingCtaCopy }) {
           >
             {primary.label}
           </SiteAnchor>
-          <SiteAnchor className="home-btn" href={copy.webAppHref}>
-            {copy.labels.browser}
+          <SiteAnchor
+            className="home-btn home-btn--github"
+            href={copy.githubHref}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <GithubMark className="home-btn__icon" />
+            <span>{copy.github}</span>
+            <span className="home-btn__star" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M8 1.25 10.02 5.34l4.52.66-3.27 3.19.77 4.5L8 11.56 3.96 13.69l.77-4.5L1.46 6l4.52-.66L8 1.25Z" />
+              </svg>
+            </span>
           </SiteAnchor>
           <SiteAnchor
             className="home-btn"
@@ -85,9 +98,6 @@ export function LandingCtaSection({ copy }: { copy: LandingCtaCopy }) {
           {primary.key !== 'browser' ? (
             <SiteAnchor href={copy.allPlatformsHref}>{copy.allPlatforms}</SiteAnchor>
           ) : null}
-          <SiteAnchor href={copy.githubHref} rel="noreferrer" target="_blank">
-            {copy.github}
-          </SiteAnchor>
           {platform === 'mac-arm' ? (
             <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
               {copy.labels.macIntel}

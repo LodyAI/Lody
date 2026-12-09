@@ -80,7 +80,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     eyebrow: 'Get the apps',
     title: 'Download Lody',
     subtitle:
-      'Run Claude Code, Codex, and ACP AI coding agents in parallel across desktop, mobile, and web — with real-time session sync.',
+      'Run Claude Code, Codex, and ACP AI coding agents in parallel across desktop, mobile, and web, with real-time session sync.',
     desktop: 'Desktop',
     mobile: 'Mobile and browser',
     detected: 'Detected platform',
@@ -89,7 +89,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Browser',
     openApp: 'Open app',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Native',
+    iosNativeLabel: 'TestFlight (Native)',
     platforms: {
       mac: 'Universal desktop app for macOS with Apple Silicon and Intel builds.',
       win: 'Signed Windows installer for x64 machines.',
@@ -112,7 +112,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '浏览器',
     openApp: '打开应用',
     appStoreHref: APP_STORE_HREF_ZH,
-    iosNativeLabel: 'TestFlight · 原生版',
+    iosNativeLabel: 'TestFlight（原生版）',
     platforms: {
       mac: '适用于 macOS 的桌面应用，提供 Apple Silicon 和 Intel 构建。',
       win: '适用于 x64 Windows 机器的签名安装包。',
@@ -135,7 +135,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '瀏覽器',
     openApp: '開啟應用程式',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · 原生版',
+    iosNativeLabel: 'TestFlight（原生版）',
     platforms: {
       mac: '適用於 macOS 的桌面應用程式，提供 Apple Silicon 與 Intel 版本。',
       win: '適用於 x64 Windows 電腦的已簽署安裝程式。',
@@ -158,7 +158,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'ブラウザー',
     openApp: 'アプリを開く',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · ネイティブ版',
+    iosNativeLabel: 'TestFlight（ネイティブ版）',
     platforms: {
       mac: 'Apple Silicon と Intel 向けビルドを備えた macOS 用デスクトップアプリ。',
       win: 'x64 環境向けの署名済み Windows インストーラー。',
@@ -181,7 +181,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '브라우저',
     openApp: '앱 열기',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · 네이티브 버전',
+    iosNativeLabel: 'TestFlight (네이티브)',
     platforms: {
       mac: 'Apple Silicon 및 Intel 빌드를 지원하는 macOS용 데스크톱 앱.',
       win: 'x64 Windows PC용 서명된 설치 파일.',
@@ -204,7 +204,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Navegador',
     openApp: 'Abrir aplicación',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Versión nativa',
+    iosNativeLabel: 'TestFlight (Nativa)',
     platforms: {
       mac: 'Aplicación de escritorio universal para macOS con compilaciones para Apple Silicon e Intel.',
       win: 'Instalador firmado de Windows para equipos x64.',
@@ -227,7 +227,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Navigateur',
     openApp: "Ouvrir l'application",
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Version native',
+    iosNativeLabel: 'TestFlight (Native)',
     platforms: {
       mac: 'Application de bureau universelle pour macOS avec versions Apple Silicon et Intel.',
       win: 'Installateur Windows signé pour machines x64.',
@@ -250,7 +250,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Браузер',
     openApp: 'Открыть приложение',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Нативная версия',
+    iosNativeLabel: 'TestFlight (Нативная)',
     platforms: {
       mac: 'Настольное приложение для macOS со сборками для Apple Silicon и Intel.',
       win: 'Подписанный установщик Windows для систем x64.',
@@ -392,20 +392,20 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         icon: Laptop,
         downloads: [
           {
-            label: 'AppImage · x86-64',
+            label: 'AppImage (x86-64)',
             file: downloads['Lody-latest-x64.AppImage']
               ? 'Lody-latest-x64.AppImage'
               : 'Lody-latest-x86_64.AppImage',
           },
           {
-            label: 'Debian / Ubuntu · x86-64',
+            label: 'Debian / Ubuntu (x86-64)',
             file: downloads['Lody-latest-x64.deb']
               ? 'Lody-latest-x64.deb'
               : 'Lody-latest-amd64.deb',
           },
           ...[
-            { label: 'AppImage · ARM64', file: 'Lody-latest-arm64.AppImage' },
-            { label: 'Debian / Ubuntu · ARM64', file: 'Lody-latest-arm64.deb' },
+            { label: 'AppImage (ARM64)', file: 'Lody-latest-arm64.AppImage' },
+            { label: 'Debian / Ubuntu (ARM64)', file: 'Lody-latest-arm64.deb' },
           ].filter((item) => Boolean(downloads[item.file])),
         ],
       },

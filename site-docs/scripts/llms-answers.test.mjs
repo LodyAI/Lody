@@ -17,6 +17,8 @@ await test('llms answer blocks cover the GEO questions and only link live docs',
   assert.ok(questions.some((question) => /parallel/iu.test(question)));
   assert.ok(questions.some((question) => /Claude.*Kimi.*DeepSeek|ACP/iu.test(question)));
   assert.ok(questions.some((question) => /share link.*hand/iu.test(question)));
+  assert.ok(questions.some((question) => /remote control.*simulator/iu.test(question)));
+  assert.ok(questions.some((question) => /End-to-End Encrypted/iu.test(question)));
 
   for (const block of LLMS_ANSWERS) {
     assert.ok(block.answer.length > 80, `answer too short: ${block.question}`);

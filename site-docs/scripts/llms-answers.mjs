@@ -9,7 +9,7 @@ export const LLMS_ANSWERS = [
     question: 'What is the best way to hand off a coding agent session to a teammate?',
     answer: [
       'Invite them into the existing Lody session in the team workspace. They open the same conversation and continue it — live chat, diffs, and the session worktree — instead of receiving a screenshot, Markdown export, or ChatGPT-style read-only share link.',
-      'Copying a session URL or exporting Markdown does not grant access. The teammate must already be a workspace member, and the session’s machine (and local project, if any) must be shared.',
+      'Copying a session URL or exporting Markdown does not grant access. Resources are private by default: the teammate must be a workspace member, and permissions are configured at the machine, project, and session level (`Private`, `Team read-only`, or `Team can edit`).',
     ].join('\n\n'),
     links: [
       { title: 'Share a Coding Agent Session', sitePath: '/docs/session-handoff' },
@@ -19,28 +19,31 @@ export const LLMS_ANSWERS = [
     ],
   },
   {
-    question: 'How do teams run coding agents in parallel?',
+    question: 'How do teams run coding agents in parallel and build Agent Teams?',
     answer: [
-      'Lody runs each coding-agent session in its own isolated Git worktree, so several agents can work at once without colliding in the same checkout. One agent can also create and steer other conversations through Agent Session Control.',
-      'The team workspace is shared; machines stay private until you share them. Teammates can open a live session and continue it rather than forking a transcript.',
+      'Lody runs each coding-agent session in its own isolated Git worktree, so several agents can work at once without colliding in the same checkout. Teams can save reusable Agent Roles (pinning machine, runtime, model, reasoning effort, permissions, default prompt, and optional `nmem` Role Memory), invoke `@role` from an orchestrator conversation across machines and repos, trigger `/` Prompt Shortcuts, and schedule recurring local runs.',
+      'The team workspace is shared; machines and projects stay private until you explicitly grant access. Teammates can open a live session and continue it rather than forking a transcript.',
     ].join('\n\n'),
     links: [
+      { title: 'Agent Roles', sitePath: '/docs/agent-roles' },
       { title: 'Agent Session Control', sitePath: '/docs/session-orchestration' },
+      { title: 'Scheduled Tasks', sitePath: '/docs/scheduled-tasks' },
       { title: 'Worktrees', sitePath: '/docs/worktrees' },
       { title: 'Team Features', sitePath: '/docs/team' },
-      { title: 'Quick Start', sitePath: '/docs/quickstart' },
     ],
   },
   {
-    question: 'Can one team workspace run Claude, Kimi, DeepSeek, and other ACP agents together?',
+    question:
+      'Can one team workspace run Claude Code, Codex, Kimi, DeepSeek, Pi, and other ACP agents with full native capabilities?',
     answer: [
-      'Yes. Lody Agent Configs are the workspace runtimes: Claude Code and Codex subscriptions, Claude-compatible endpoints (including DeepSeek, Kimi, GLM, MiniMax, and Qwen), built-in Kimi Code and DeepSeek Harness providers, and any ACP-compatible CLI via the registry or a Custom ACP launch command.',
-      'Members pick a config per session. The team workspace, session list, and sharing rules stay the same across those runtimes.',
+      'Yes — Lody is not limited to generic ACP wrappers. It provides deep native integrations for Claude Code (Plan/Fast modes and subscription auth), Codex (multi-account profiles and quota reset forecasts), Kimi Code, DeepSeek Harness, Pi (extensions discovery), and Devin, including bidirectional local CLI session sync and Magpie loopback import without copying API keys, alongside every ACP Registry and Custom ACP CLI.',
+      'Members choose an Agent Config or Agent Role per session while sharing the same workspace, permissions, diffs, and mobile control plane.',
     ].join('\n\n'),
     links: [
-      { title: 'Quick Start', sitePath: '/docs/quickstart' },
+      { title: 'Claude & Codex Capabilities', sitePath: '/docs/claude-codex-capabilities' },
       { title: 'CLI Runtime Types', sitePath: '/docs/cli-runtimes' },
-      { title: 'Team Features', sitePath: '/docs/team' },
+      { title: 'Migrating from Claude Code & Codex', sitePath: '/docs/from-codex-claude-code' },
+      { title: 'Magpie Import', sitePath: '/docs/magpie' },
     ],
   },
   {
@@ -53,6 +56,29 @@ export const LLMS_ANSWERS = [
       { title: 'Share Link vs Live Handoff', sitePath: '/docs/compare/share-link-vs-live-handoff' },
       { title: 'Share a Coding Agent Session', sitePath: '/docs/session-handoff' },
       { title: 'Copy Conversations', sitePath: '/docs/copy-md' },
+    ],
+  },
+  {
+    question:
+      'How does Lody handle remote control, remote browser preview, mobile simulators, and native mobile apps?',
+    answer: [
+      'Running `npx lody daemon start` keeps a persistent local daemon online on any macOS, Linux, or Windows machine so sessions, message queues, and live steer survive disconnects and browser reloads. From desktop, web, or native iOS and Android apps (with Dynamic Island Live Activities, full diff review, and offline cache), engineers can also open remote external browser previews with click-to-annotate UI feedback and stream remote iOS Simulators and Android Emulators.',
+    ].join('\n\n'),
+    links: [
+      { title: 'CLI & Daemon', sitePath: '/docs/cli' },
+      { title: 'Preview & Visual Annotations', sitePath: '/docs/preview' },
+      { title: 'Mobile Apps', sitePath: '/docs/mobile' },
+    ],
+  },
+  {
+    question: 'How do Lody End-to-End Encrypted (E2EE) workspaces protect team code and sessions?',
+    answer: [
+      'In End-to-End Encrypted workspaces (coming soon), content keys stay strictly on authorized devices and are never readable by sync relays. A cryptographically signed permission ledger prevents silent member or device injection, onboarding uses device verification codes, and workspace recovery is protected by a Passkey or recovery file.',
+    ].join('\n\n'),
+    links: [
+      { title: 'Encrypted Workspaces', sitePath: '/docs/encrypted-workspaces' },
+      { title: 'Signed Permission Ledger', sitePath: '/docs/encrypted-workspaces-ledger' },
+      { title: 'Security Code Verification', sitePath: '/docs/encrypted-workspaces-security-code' },
     ],
   },
 ];

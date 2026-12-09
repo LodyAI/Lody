@@ -139,7 +139,10 @@ test('banner copy reflects configured intervals and feature flags without overpr
     },
     'zh'
   );
-  assert.match(seatOnlyZh.message, /首笔订阅与新增成员席位享年付折上 8 折（相当于月付 6\.4 折）、月付 8 折/);
+  assert.match(
+    seatOnlyZh.message,
+    /首笔订阅与新增成员席位享年付折上 8 折（相当于月付 6\.4 折）、月付 8 折/
+  );
   assert.doesNotMatch(seatOnlyZh.message, /月转年/);
 });
 
@@ -218,7 +221,10 @@ test('supports optional custom string and localized campaign names with locale f
   assert.equal(resolvePublicPromoName(localized.active, 'zh-hant'), '黑五特惠');
   assert.equal(resolvePublicPromoName(localized.active, 'en'), 'Black Friday');
   assert.equal(resolvePublicPromoName(localized.active, 'ja'), 'Black Friday');
-  assert.match(formatLandingPromoBannerCopy(localized.active!, 'zh').message, /^黑五特惠 · Lody Plus：/);
+  assert.match(
+    formatLandingPromoBannerCopy(localized.active!, 'zh').message,
+    /^黑五特惠 Lody Plus：/
+  );
   assert.match(
     formatLandingPromoBannerCopy(localized.active!, 'en').message,
     /^Black Friday: extra 20% off annual \(36% off monthly\)/

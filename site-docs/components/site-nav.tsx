@@ -1,6 +1,7 @@
 'use client';
 
 import { SiteAnchor } from '@site/components/site-anchor';
+import { GITHUB_REPO_URL } from '@site/lib/github';
 import {
   localizeSitePath,
   SITE_LOCALE_META,
@@ -12,6 +13,7 @@ import {
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import { type MouseEvent, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { GithubMark } from './github-mark';
 
 type SiteNavProps = {
   locale: SiteLocale;
@@ -470,15 +472,26 @@ export function SiteNav({ locale }: SiteNavProps) {
                 </div>
               </details>
               <span aria-hidden="true" className="site-nav__divider site-nav__desktop" />
-              <SiteAnchor
-                aria-label="Discord"
-                className="site-nav__link site-nav__social site-nav__desktop"
-                href={DISCORD_HREF}
-                rel="noreferrer"
-                target="_blank"
-              >
-                <DiscordIcon />
-              </SiteAnchor>
+              <div className="site-nav__socials site-nav__desktop">
+                <SiteAnchor
+                  aria-label="GitHub"
+                  className="site-nav__link site-nav__social site-nav__social--github"
+                  href={GITHUB_REPO_URL}
+                  rel="noreferrer"
+                  target="_blank"
+                >
+                  <GithubMark />
+                </SiteAnchor>
+                <SiteAnchor
+                  aria-label="Discord"
+                  className="site-nav__link site-nav__social"
+                  href={DISCORD_HREF}
+                  rel="noreferrer"
+                  target="_blank"
+                >
+                  <DiscordIcon />
+                </SiteAnchor>
+              </div>
               <details
                 className="site-nav__mobile"
                 ref={menuRef}
@@ -508,15 +521,26 @@ export function SiteNav({ locale }: SiteNavProps) {
                           <GlobeIcon />
                           <span>{t.language}</span>
                         </span>
-                        <SiteAnchor
-                          aria-label="Discord"
-                          className="site-nav__menu-secondary site-nav__menu-social"
-                          href={DISCORD_HREF}
-                          rel="noreferrer"
-                          target="_blank"
-                        >
-                          <DiscordIcon />
-                        </SiteAnchor>
+                        <div className="site-nav__menu-socials">
+                          <SiteAnchor
+                            aria-label="GitHub"
+                            className="site-nav__menu-secondary site-nav__menu-social site-nav__social--github"
+                            href={GITHUB_REPO_URL}
+                            rel="noreferrer"
+                            target="_blank"
+                          >
+                            <GithubMark />
+                          </SiteAnchor>
+                          <SiteAnchor
+                            aria-label="Discord"
+                            className="site-nav__menu-secondary site-nav__menu-social"
+                            href={DISCORD_HREF}
+                            rel="noreferrer"
+                            target="_blank"
+                          >
+                            <DiscordIcon />
+                          </SiteAnchor>
+                        </div>
                       </div>
                       <div className="site-nav__menu-lang-grid">
                         {languageItems.map((item) => {

@@ -171,8 +171,8 @@ void test('Linux ARM64 is additive for old manifests but requires a complete mat
     },
   };
   assert.deepEqual(parseNightlyRelease(arm, base).downloads.slice(-2), [
-    { platform: 'linux', label: 'AppImage · ARM64', href: `${base}/${armFiles[0]}` },
-    { platform: 'linux', label: 'Debian / Ubuntu · ARM64', href: `${base}/${armFiles[1]}` },
+    { platform: 'linux', label: 'AppImage (ARM64)', href: `${base}/${armFiles[0]}` },
+    { platform: 'linux', label: 'Debian / Ubuntu (ARM64)', href: `${base}/${armFiles[1]}` },
   ]);
   assert.equal(parseNightlyRelease(manifest, base).downloads.length, 6);
   for (const file of armFiles) {

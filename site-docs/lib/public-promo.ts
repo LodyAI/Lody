@@ -95,7 +95,11 @@ function parsePromoCampaignName(raw: unknown): PromoCampaignName | null {
   }
   const normalized: Record<string, string> = {};
   for (const [rawKey, rawValue] of entries) {
-    if (PROMO_CONTROL_CHARS_RE.test(rawKey) || typeof rawValue !== 'string' || PROMO_CONTROL_CHARS_RE.test(rawValue)) {
+    if (
+      PROMO_CONTROL_CHARS_RE.test(rawKey) ||
+      typeof rawValue !== 'string' ||
+      PROMO_CONTROL_CHARS_RE.test(rawValue)
+    ) {
       throw new Error('Invalid public promo campaign name');
     }
     const key = rawKey.trim().toLowerCase();
@@ -133,7 +137,11 @@ export function resolvePublicPromoName(
   const raw = promo?.name;
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'string') {
-    const trimmed = raw.replace(/[\u0000-\u001f\u007f]/gu, '').trim().slice(0, 80).trim();
+    const trimmed = raw
+      .replace(/[\u0000-\u001f\u007f]/gu, '')
+      .trim()
+      .slice(0, 80)
+      .trim();
     return trimmed.length > 0 ? trimmed : null;
   }
   if (!isRecord(raw)) return null;
@@ -141,7 +149,11 @@ export function resolvePublicPromoName(
   let firstNonEmpty: string | null = null;
   for (const [key, value] of Object.entries(raw)) {
     if (typeof value !== 'string') continue;
-    const cleaned = value.replace(/[\u0000-\u001f\u007f]/gu, '').trim().slice(0, 80).trim();
+    const cleaned = value
+      .replace(/[\u0000-\u001f\u007f]/gu, '')
+      .trim()
+      .slice(0, 80)
+      .trim();
     if (!cleaned) continue;
     if (firstNonEmpty === null) firstNonEmpty = cleaned;
     const exactKey = key.trim().toLowerCase().replace(/_/gu, '-');
@@ -160,7 +172,11 @@ export function resolvePublicPromoName(
 }
 
 export function parsePublicPromoSnapshot(value: unknown): PublicPromoSnapshot {
-  if (!isRecord(value) || typeof value.serverNow !== 'number' || !Number.isFinite(value.serverNow)) {
+  if (
+    !isRecord(value) ||
+    typeof value.serverNow !== 'number' ||
+    !Number.isFinite(value.serverNow)
+  ) {
     throw new Error('Invalid public promo payload');
   }
   const nextChangeAt =
@@ -232,7 +248,10 @@ export function selectLivePublicPromo(
 ): PublicPromoActive | null {
   if (!snapshot?.active) return null;
   const estimatedServerNow = clientNowMs + clockOffsetMs;
-  if (estimatedServerNow < snapshot.active.startsAt || estimatedServerNow >= snapshot.active.endsAt) {
+  if (
+    estimatedServerNow < snapshot.active.startsAt ||
+    estimatedServerNow >= snapshot.active.endsAt
+  ) {
     return null;
   }
   return snapshot.active;
@@ -268,8 +287,7 @@ function formatCentsUsd(cents: number): string {
 }
 
 function formatShortCampaignEndDate(endsAtExclusiveMs: number, locale: SiteLocale): string {
-  const intlLocale =
-    locale === 'zh' ? 'zh-CN' : locale === 'zh-hant' ? 'zh-Hant' : locale;
+  const intlLocale = locale === 'zh' ? 'zh-CN' : locale === 'zh-hant' ? 'zh-Hant' : locale;
   return new Intl.DateTimeFormat(intlLocale, {
     timeZone: 'Asia/Shanghai',
     month: 'short',
@@ -321,8 +339,10 @@ export function formatPublicPromoBadge(
   switch (locale) {
     case 'zh':
     case 'zh-hant':
-      return `限时 ${formatChineseRate(discountPercent)} 折`
-        .replace('限时', locale === 'zh-hant' ? '限時' : '限时');
+      return `限时 ${formatChineseRate(discountPercent)} 折`.replace(
+        '限时',
+        locale === 'zh-hant' ? '限時' : '限时'
+      );
     case 'ja':
       return `${discountPercent}% OFF`;
     case 'ko':
@@ -360,37 +380,37 @@ export function formatPublicPromoNote(args: {
   switch (locale) {
     case 'zh':
       return isYearly
-        ? `年付 8 折基础上再享 ${rateZh} 折（相当于月付 ${combinedRateZh} 折）· 首年 ${firstTotal}/席，次年恢复 ${regularTotal}/年 · 截止 ${endDate}`
-        : `首月 ${firstTotal}/席（次月恢复 ${regularTotal}/月）· 截止 ${endDate}`;
+        ? `年付 8 折基础上再享 ${rateZh} 折（相当于月付 ${combinedRateZh} 折），首年 ${firstTotal}/席，次年恢复 ${regularTotal}/年，截止 ${endDate}`
+        : `首月 ${firstTotal}/席（次月恢复 ${regularTotal}/月），截止 ${endDate}`;
     case 'zh-hant':
       return isYearly
-        ? `年付 8 折基礎上再享 ${rateZh} 折（相當於月付 ${combinedRateZh} 折）· 首年 ${firstTotal}/席，次年恢復 ${regularTotal}/年 · 截止 ${endDate}`
-        : `首月 ${firstTotal}/席（次月恢復 ${regularTotal}/月）· 截止 ${endDate}`;
+        ? `年付 8 折基礎上再享 ${rateZh} 折（相當於月付 ${combinedRateZh} 折），首年 ${firstTotal}/席，次年恢復 ${regularTotal}/年，截止 ${endDate}`
+        : `首月 ${firstTotal}/席（次月恢復 ${regularTotal}/月），截止 ${endDate}`;
     case 'ja':
       return isYearly
-        ? `年額からさらに ${percent}% OFF（月額比 ${combinedOff}% OFF）· 初年度 ${firstTotal}/席（翌年以降 ${regularTotal}/年）· ${endDate} まで`
-        : `初月 ${firstTotal}/席（翌月以降 ${regularTotal}/月）· ${endDate} まで`;
+        ? `年額からさらに ${percent}% OFF（月額比 ${combinedOff}% OFF）、初年度 ${firstTotal}/席（翌年以降 ${regularTotal}/年）、${endDate} まで`
+        : `初月 ${firstTotal}/席（翌月以降 ${regularTotal}/月）、${endDate} まで`;
     case 'ko':
       return isYearly
-        ? `연간 추가 ${percent}% 할인(월간 대비 ${combinedOff}% 할인) · 첫해 ${firstTotal}/좌석 (이후 ${regularTotal}/년) · ${endDate} 마감`
-        : `첫달 ${firstTotal}/좌석 (이후 ${regularTotal}/월) · ${endDate} 마감`;
+        ? `연간 추가 ${percent}% 할인(월간 대비 ${combinedOff}% 할인), 첫해 ${firstTotal}/좌석 (이후 ${regularTotal}/년), ${endDate} 마감`
+        : `첫달 ${firstTotal}/좌석 (이후 ${regularTotal}/월), ${endDate} 마감`;
     case 'es':
       return isYearly
-        ? `−${percent}% extra anual (−${combinedOff}% vs. mensual) · Primer año ${firstTotal}/asiento, luego ${regularTotal}/año · Hasta el ${endDate}`
-        : `Primer mes ${firstTotal}/asiento, luego ${regularTotal}/mes · Hasta el ${endDate}`;
+        ? `−${percent}% extra anual (−${combinedOff}% vs. mensual). Primer año ${firstTotal}/asiento, luego ${regularTotal}/año. Hasta el ${endDate}`
+        : `Primer mes ${firstTotal}/asiento, luego ${regularTotal}/mes. Hasta el ${endDate}`;
     case 'fr':
       return isYearly
-        ? `−${percent} % suppl. annuel (−${combinedOff} % vs mensuel) · 1re année ${firstTotal}/siège, puis ${regularTotal}/an · Jusqu’au ${endDate}`
-        : `1er mois ${firstTotal}/siège, puis ${regularTotal}/mois · Jusqu’au ${endDate}`;
+        ? `−${percent} % suppl. annuel (−${combinedOff} % vs mensuel). 1re année ${firstTotal}/siège, puis ${regularTotal}/an. Jusqu’au ${endDate}`
+        : `1er mois ${firstTotal}/siège, puis ${regularTotal}/mois. Jusqu’au ${endDate}`;
     case 'ru':
       return isYearly
-        ? `Ещё −${percent}% к годовому (−${combinedOff}% к помесячному) · Первый год ${firstTotal}/место, далее ${regularTotal}/год · До ${endDate}`
-        : `Первый месяц ${firstTotal}/место, далее ${regularTotal}/мес · До ${endDate}`;
+        ? `Ещё −${percent}% к годовому (−${combinedOff}% к помесячному). Первый год ${firstTotal}/место, далее ${regularTotal}/год. До ${endDate}`
+        : `Первый месяц ${firstTotal}/место, далее ${regularTotal}/мес. До ${endDate}`;
     case 'en':
     default:
       return isYearly
-        ? `Extra ${percent}% off annual (${combinedOff}% off monthly) · First year ${firstTotal}/seat, then ${regularTotal}/yr · Ends ${endDate}`
-        : `First month ${firstTotal}/seat, then ${regularTotal}/mo · Ends ${endDate}`;
+        ? `Extra ${percent}% off annual (${combinedOff}% off monthly). First year ${firstTotal}/seat, then ${regularTotal}/yr. Ends ${endDate}`
+        : `First month ${firstTotal}/seat, then ${regularTotal}/mo. Ends ${endDate}`;
   }
 }
 
@@ -497,10 +517,10 @@ export function formatLandingPromoBannerCopy(
           : planScope === 'yearly_only'
             ? `享年付折上 ${yearlyRateZh} 折（相当于月付 ${combinedYearlyRateZh} 折）`
             : `立享 ${monthlyRateZh} 折`;
-      const prefix = customName ? `${customName} · Lody Plus` : 'Lody Plus 限时特惠';
+      const prefix = customName ? `${customName} Lody Plus` : 'Lody Plus 限时特惠';
       return {
         badge,
-        message: `${prefix}：${joinLocalizedScopes(scopes, '与', '、')}${discountClause} · ${endDate} 截止`,
+        message: `${prefix}：${joinLocalizedScopes(scopes, '与', '、')}${discountClause}（${endDate} 截止）`,
         cta: '查看定价',
         dismissLabel: '关闭活动提示',
       };
@@ -529,10 +549,10 @@ export function formatLandingPromoBannerCopy(
           : planScope === 'yearly_only'
             ? `享年付折上 ${yearlyRateZh} 折（相當於月付 ${combinedYearlyRateZh} 折）`
             : `立享 ${monthlyRateZh} 折`;
-      const prefix = customName ? `${customName} · Lody Plus` : 'Lody Plus 限時特惠';
+      const prefix = customName ? `${customName} Lody Plus` : 'Lody Plus 限時特惠';
       return {
         badge,
-        message: `${prefix}：${joinLocalizedScopes(scopes, '與', '、')}${discountClause} · ${endDate} 截止`,
+        message: `${prefix}：${joinLocalizedScopes(scopes, '與', '、')}${discountClause}（${endDate} 截止）`,
         cta: '查看定價',
         dismissLabel: '關閉活動提示',
       };
@@ -561,7 +581,7 @@ export function formatLandingPromoBannerCopy(
           : planScope === 'yearly_only'
             ? `年額さらに ${yearlyPercent}% OFF（月額比 ${combinedYearlyOff}% OFF）`
             : `${monthlyPercent}% OFF`;
-      const prefix = customName ? `${customName} · Lody Plus` : 'Lody Plus 期間限定セール';
+      const prefix = customName ? `${customName} Lody Plus` : 'Lody Plus 期間限定セール';
       return {
         badge,
         message: `${prefix}：${scopes.join('・')}が ${rateLabel}（${endDate} まで）`,
@@ -589,11 +609,11 @@ export function formatLandingPromoBannerCopy(
       ];
       const rateLabel =
         planScope === 'both'
-          ? `연간 추가 ${yearlyPercent}% 할인(월간 대비 ${combinedYearlyOff}% 할인) · 월간 ${monthlyPercent}% 할인`
+          ? `연간 추가 ${yearlyPercent}% 할인(월간 대비 ${combinedYearlyOff}% 할인), 월간 ${monthlyPercent}% 할인`
           : planScope === 'yearly_only'
             ? `연간 추가 ${yearlyPercent}% 할인(월간 대비 ${combinedYearlyOff}% 할인)`
             : `${monthlyPercent}% 할인`;
-      const prefix = customName ? `${customName} · Lody Plus` : 'Lody Plus 기간 한정 혜택';
+      const prefix = customName ? `${customName} Lody Plus` : 'Lody Plus 기간 한정 혜택';
       return {
         badge,
         message: `${prefix}: ${joinLocalizedScopes(scopes, ' 및 ', ', ')} ${rateLabel} (${endDate} 마감)`,
@@ -627,7 +647,7 @@ export function formatLandingPromoBannerCopy(
             : `${monthlyPercent}% de dto.`;
       return {
         badge,
-        message: `${customName ?? 'Oferta limitada'}: ${rateLabel} en ${joinLocalizedScopes(scopes, ' y ')} · Hasta el ${endDate}`,
+        message: `${customName ?? 'Oferta limitada'}: ${rateLabel} en ${joinLocalizedScopes(scopes, ' y ')} (hasta el ${endDate})`,
         cta: 'Ver precios',
         dismissLabel: 'Cerrar aviso',
       };
@@ -658,7 +678,7 @@ export function formatLandingPromoBannerCopy(
             : `−${monthlyPercent} %`;
       return {
         badge,
-        message: `${customName ?? 'Offre limitée'} : ${rateLabel} sur ${joinLocalizedScopes(scopes, ' et ')} · Jusqu’au ${endDate}`,
+        message: `${customName ?? 'Offre limitée'} : ${rateLabel} sur ${joinLocalizedScopes(scopes, ' et ')} (jusqu’au ${endDate})`,
         cta: 'Voir les tarifs',
         dismissLabel: 'Fermer la bannière',
       };
@@ -689,7 +709,7 @@ export function formatLandingPromoBannerCopy(
             : `скидка ${monthlyPercent}%`;
       return {
         badge,
-        message: `${customName ?? 'Акция'}: ${rateLabel} на ${joinLocalizedScopes(scopes, ' и ')} · До ${endDate}`,
+        message: `${customName ?? 'Акция'}: ${rateLabel} на ${joinLocalizedScopes(scopes, ' и ')} (до ${endDate})`,
         cta: 'Смотреть тарифы',
         dismissLabel: 'Закрыть баннер',
       };
@@ -721,7 +741,7 @@ export function formatLandingPromoBannerCopy(
             : `${monthlyPercent}% off`;
       return {
         badge,
-        message: `${customName ?? 'Limited-time offer'}: ${rateLabel} ${joinLocalizedScopes(scopes, ' & ')} · Ends ${endDate}`,
+        message: `${customName ?? 'Limited-time offer'}: ${rateLabel} ${joinLocalizedScopes(scopes, ' & ')} (ends ${endDate})`,
         cta: 'View pricing',
         dismissLabel: 'Dismiss promotional banner',
       };

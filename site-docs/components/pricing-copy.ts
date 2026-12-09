@@ -275,7 +275,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: 'Can we start free and upgrade later?',
         answer:
-          'Yes. Free is built for real evaluation. Upgrade the moment the workspace or session limits become the bottleneck — your data and sessions stay put.',
+          'Yes. Free is built for real evaluation. Upgrade the moment the workspace or session limits become the bottleneck; your data and sessions stay put.',
       },
       {
         question: 'Can I switch between monthly and yearly billing?',
@@ -1750,7 +1750,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: 'Что делать, если участника добавили по ошибке?',
         answer:
-          'Удалите участника и напишите на contact@lody.ai в течение 3 дней с даты счёта — мы вернём пропорциональную стоимость этого места.',
+          'Удалите участника и напишите на contact@lody.ai в течение 3 дней с даты счёта, и мы вернём пропорциональную стоимость этого места.',
       },
       {
         question: 'Отменяет ли удаление рабочего пространства уже начисленные платежи?',
@@ -1760,7 +1760,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: 'Можно ли начать бесплатно и обновиться позже?',
         answer:
-          'Да. Тариф Free рассчитан на полноценную проверку в работе. Обновляйтесь, как только упрётесь в лимиты пространств или сессий — все ваши данные и диалоги сохранятся.',
+          'Да. Тариф Free рассчитан на полноценную проверку в работе. Обновляйтесь, как только упрётесь в лимиты пространств или сессий: все ваши данные и диалоги сохранятся.',
       },
       {
         question: 'Можно ли переключаться между помесячной и годовой оплатой?',

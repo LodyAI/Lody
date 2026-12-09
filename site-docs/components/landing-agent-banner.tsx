@@ -7,10 +7,21 @@
 
 import { LANDING_AGENTS } from './landing-agents.generated';
 
-export function LandingAgentBanner({ label }: { label: string }) {
+export function LandingAgentBanner({
+  label,
+  excludeIds,
+}: {
+  label: string;
+  excludeIds?: readonly string[];
+}) {
+  const excluded = excludeIds?.length ? new Set(excludeIds) : null;
+  const agents = excluded
+    ? LANDING_AGENTS.filter((agent) => !excluded.has(agent.id))
+    : LANDING_AGENTS;
+
   return (
     <ul className="home-agents" aria-label={label}>
-      {LANDING_AGENTS.map((agent) => (
+      {agents.map((agent) => (
         <li className="home-agents__tile" key={agent.id} data-glow="">
           <span
             className="home-agents__glyph"

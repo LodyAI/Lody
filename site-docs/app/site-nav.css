@@ -3,9 +3,9 @@
   inset: 0 0 auto;
   z-index: 50;
   height: 64px;
-  border-bottom: 1px solid hsl(var(--landing-border, 0 0% 88%));
-  background: hsl(var(--landing-bg, 0 0% 98.6%));
-  color: hsl(var(--landing-ink, 0 0% 7%));
+  border-bottom: 1px solid hsl(var(--landing-border, 34 14% 89%));
+  background: hsl(var(--landing-bg, 38 22% 97.6%));
+  color: hsl(var(--landing-ink, 28 9% 11%));
 }
 
 .site-nav__inner {
@@ -128,11 +128,22 @@
   color: hsl(var(--landing-ink, 0 0% 10%));
 }
 
-/* Icon-only social link (Discord). The svg fills with currentColor and inherits
-   the muted/hover link colors above. */
+/* Icon-only social links (GitHub, Discord). SVGs fill with currentColor and
+   inherit the muted/hover link colors above. */
+.site-nav__socials {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.9rem;
+}
+
 .site-nav__social svg {
   width: 1.3rem;
   height: 1.3rem;
+}
+
+.site-nav__social--github svg {
+  width: 1.18rem;
+  height: 1.18rem;
 }
 
 .site-nav__divider {
@@ -455,6 +466,12 @@
     color: hsl(var(--landing-ink, 0 0% 10%));
   }
 
+  .site-nav__menu-socials {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.95rem;
+  }
+
   .site-nav__menu-social {
     display: inline-flex;
     align-items: center;
@@ -463,6 +480,11 @@
   .site-nav__menu-social svg {
     width: 1.35rem;
     height: 1.35rem;
+  }
+
+  .site-nav__menu-social.site-nav__social--github svg {
+    width: 1.2rem;
+    height: 1.2rem;
   }
 
   /*

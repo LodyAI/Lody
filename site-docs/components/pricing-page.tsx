@@ -267,7 +267,7 @@ function PricingCard({
   const promoBadge =
     activePromoPercent > 0
       ? customPromoName
-        ? `${customPromoName} · ${formatPublicPromoBadge(activePromoPercent, locale, { isYearly })}`
+        ? `${customPromoName} ${formatPublicPromoBadge(activePromoPercent, locale, { isYearly })}`
         : formatPublicPromoBadge(activePromoPercent, locale, { isYearly })
       : null;
   const isMailto = plan.href.startsWith('mailto:');

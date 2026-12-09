@@ -487,28 +487,33 @@ html.lody-landing,
 .lody-changelog-shell,
 .marketing-shell {
   color-scheme: light;
-  --landing-bg: 0 0% 98.6%;
-  --landing-ink: 0 0% 7%;
-  --landing-ink-muted: 0 0% 36%;
-  --landing-ink-faint: 0 0% 55%;
-  --landing-border: 0 0% 88%;
-  --landing-border-strong: 0 0% 79%;
-  --landing-surface-1: 0 0% 100%;
-  --landing-surface-2: 0 0% 96.6%;
-  --landing-surface-3: 0 0% 93.5%;
-  --landing-surface-4: 0 0% 95%;
-  --landing-surface-5: 0 0% 97.5%;
-  --landing-primary: 0 0% 8%;
-  --landing-primary-contrast: 0 0% 98%;
-  --landing-glow: 0 0% 0%;
-  --landing-glow-strength: 0.06;
-  --landing-dot: 0 0% 0%;
-  --landing-dot-alpha: 0.14;
-  --landing-glow-1: 0 0% 20%;
-  --landing-glow-2: 0 0% 40%;
-  --landing-shadow: 0 24px 60px hsl(0 0% 0% / 0.08);
-  --landing-shadow-soft: 0 12px 28px hsl(0 0% 0% / 0.06);
-  --landing-shadow-button: none;
+  --landing-bg: 38 22% 97.6%;
+  --landing-ink: 28 9% 11%;
+  --landing-ink-muted: 28 6% 39%;
+  --landing-ink-faint: 28 5% 55%;
+  --landing-border: 34 14% 89%;
+  --landing-border-strong: 32 12% 81%;
+  --landing-surface-1: 40 30% 99.6%;
+  --landing-surface-2: 36 18% 95.3%;
+  --landing-surface-3: 34 15% 92%;
+  --landing-surface-4: 36 17% 94.4%;
+  --landing-surface-5: 38 20% 96.5%;
+  --landing-primary: 24 9% 12%;
+  --landing-primary-contrast: 40 25% 98%;
+  --landing-glow: 28 12% 14%;
+  --landing-glow-strength: 0.045;
+  --landing-dot: 28 10% 18%;
+  --landing-dot-alpha: 0.1;
+  --landing-glow-1: 28 8% 24%;
+  --landing-glow-2: 28 6% 42%;
+  --landing-shadow:
+    0 28px 70px -18px hsl(28 20% 14% / 0.11), 0 8px 24px -10px hsl(28 20% 14% / 0.06);
+  --landing-shadow-soft: 0 14px 36px -14px hsl(28 18% 14% / 0.08), 0 2px 8px hsl(28 18% 14% / 0.04);
+  --landing-shadow-button: 0 1px 2px hsl(28 20% 12% / 0.08);
+  --ui-green: 145 58% 36%;
+  --ui-blue: 215 84% 50%;
+  --ui-amber: 34 86% 44%;
+  --ui-rose: 354 68% 50%;
 }
 
 html.lody-landing.dark,
@@ -519,28 +524,33 @@ html.lody-landing.dark,
 .dark .lody-changelog-shell,
 .dark .marketing-shell {
   color-scheme: dark;
-  --landing-bg: 0 0% 3.6%;
-  --landing-ink: 0 0% 95%;
-  --landing-ink-muted: 0 0% 62%;
-  --landing-ink-faint: 0 0% 42%;
-  --landing-border: 0 0% 14%;
-  --landing-border-strong: 0 0% 22%;
-  --landing-surface-1: 0 0% 5.6%;
-  --landing-surface-2: 0 0% 7.6%;
-  --landing-surface-3: 0 0% 10.5%;
-  --landing-surface-4: 0 0% 4.6%;
-  --landing-surface-5: 0 0% 8.6%;
-  --landing-primary: 0 0% 95%;
-  --landing-primary-contrast: 0 0% 5%;
-  --landing-glow: 0 0% 100%;
-  --landing-glow-strength: 0.09;
-  --landing-dot: 0 0% 100%;
-  --landing-dot-alpha: 0.13;
-  --landing-glow-1: 0 0% 85%;
-  --landing-glow-2: 0 0% 65%;
-  --landing-shadow: 0 24px 60px hsl(0 0% 0% / 0.55);
-  --landing-shadow-soft: 0 12px 28px hsl(0 0% 0% / 0.4);
-  --landing-shadow-button: none;
+  --landing-bg: 222 15% 6.4%;
+  --landing-ink: 36 16% 94%;
+  --landing-ink-muted: 220 9% 65%;
+  --landing-ink-faint: 220 8% 46%;
+  --landing-border: 222 12% 16.5%;
+  --landing-border-strong: 222 11% 24.5%;
+  --landing-surface-1: 222 13% 9.4%;
+  --landing-surface-2: 222 12% 12.6%;
+  --landing-surface-3: 222 11% 16.5%;
+  --landing-surface-4: 222 14% 7.8%;
+  --landing-surface-5: 222 13% 11%;
+  --landing-primary: 36 20% 95%;
+  --landing-primary-contrast: 222 16% 8%;
+  --landing-glow: 210 35% 94%;
+  --landing-glow-strength: 0.065;
+  --landing-dot: 215 20% 90%;
+  --landing-dot-alpha: 0.085;
+  --landing-glow-1: 215 16% 82%;
+  --landing-glow-2: 215 12% 62%;
+  --landing-shadow:
+    0 32px 80px -20px hsl(222 30% 2% / 0.72), 0 10px 26px -10px hsl(222 30% 2% / 0.45);
+  --landing-shadow-soft: 0 18px 40px -14px hsl(222 30% 2% / 0.55), 0 4px 12px hsl(222 30% 2% / 0.3);
+  --landing-shadow-button: 0 1px 2px hsl(222 30% 2% / 0.35);
+  --ui-green: 145 64% 52%;
+  --ui-blue: 212 92% 65%;
+  --ui-amber: 38 92% 60%;
+  --ui-rose: 354 78% 66%;
 }
 
 html.lody-landing body {

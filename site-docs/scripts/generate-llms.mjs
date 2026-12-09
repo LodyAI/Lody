@@ -11,7 +11,7 @@ const docsRoot = path.join(packageRoot, 'content', 'docs');
 const blogRoot = path.join(packageRoot, 'content', 'blog', 'en');
 
 const PRODUCT_DESCRIPTION =
-  'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
+  'Lody is a team workspace for AI coding agents with three-tier machine/project/session permissions, integrated Daily Notes, Agent Roles with memory and schedules, rock-solid remote control with remote browser and mobile simulator previews, native iOS & Android apps, full native multi-agent harnesses beyond ACP, and end-to-end encryption.';
 
 function listMdxFiles(dir) {
   const files = [];

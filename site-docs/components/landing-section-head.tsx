@@ -1,9 +1,8 @@
 import type { ReactNode } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
 
-/** Shared landing section heading: mono index label, title, body, optional docs link. */
+/** Shared landing section heading: quiet sans eyebrow, display title, body, optional docs link. */
 export function LandingSectionHead({
-  index,
   eyebrow,
   title,
   titleId,
@@ -11,7 +10,7 @@ export function LandingSectionHead({
   docsLink,
   children,
 }: {
-  index: string;
+  index?: string;
   eyebrow?: string;
   title: string;
   titleId: string;
@@ -21,10 +20,7 @@ export function LandingSectionHead({
 }) {
   return (
     <header className="home-head">
-      <p className="home-label">
-        <span className="home-label__index">{index}</span>
-        {eyebrow ? <span>{eyebrow}</span> : null}
-      </p>
+      {eyebrow ? <p className="home-label">{eyebrow}</p> : null}
       <h2 className="home-h2" id={titleId}>
         {title}
       </h2>

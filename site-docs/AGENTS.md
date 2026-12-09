@@ -23,17 +23,19 @@ tuning shortcut are in [`README.md`](README.md).
 
 ## Marketing visual system
 
-- The landing, pricing, download, changelog and legal pages share one layered
-  black/white/gray system: neutral `--landing-*` channels for light and dark
-  (`app/global.css`), hairlines, static CSS dot grids, and pointer-tracked hover
-  glow from a pre-baked radial gradient (`app/site-theme.css`). Rationale and
-  rejected alternatives: [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
+- The landing, pricing, download, changelog and legal pages share one warm-neutral
+  system: warm-alabaster light and deep-slate dark `--landing-*` channels
+  (`app/global.css`), soft hairlines, subtle semantic micro-accents reserved for
+  tactile product UI slices, and pointer-tracked hover glow from a pre-baked radial
+  gradient (`app/site-theme.css`). History: [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
 - Marketing pages must not use WebGL, `backdrop-filter` or `filter: blur`. The
   only animated canvas is the hero's Canvas2D ASCII mark, which runs only while
   on screen in a visible tab and draws one still frame under reduced motion.
   Decorative CSS motion runs only under `[data-inview='true']` and
-  `prefers-reduced-motion: no-preference`; no auto-advancing carousels,
-  marquees or scroll-scrubbed content.
+  `prefers-reduced-motion: no-preference`. The mobile showcase banner and the
+  community voices wall may glide under those gates when hover/focus pause and
+  manual pause/control buttons are present; avoid unpausable marquees or
+  scroll-scrubbed content.
 - Pricing / download / changelog use `marketing-shell` (`app/marketing-shell.css`):
   solid `--mkt-panel-*` surfaces on `--landing-bg` with a static dot field under
   the header. Nightly tints the same tokens slate-lavender in `app/download.css`.
@@ -48,6 +50,9 @@ tuning shortcut are in [`README.md`](README.md).
 - Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
   `--mkt-*` and reference no `fd-` token — check that before moving a component between
   marketing and reading (blog/docs) surfaces.
+- Never use middots (`·`) or dashes (`-`, `–`, `—`) as layout, metadata, or clause
+  separators in UI chrome or marketing copy; separate sibling items with layout
+  gaps, structured pills, or natural language punctuation.
 
 ## Content pipeline and build
 

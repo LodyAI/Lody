@@ -25,7 +25,6 @@ export type LandingHeroDownloadCopy = {
   secondaryHref: string;
   /** Set when `secondaryHref` leaves the site (source repository). */
   secondaryExternal?: boolean;
-  webAppHref: string;
   labels: PlatformDownloadLabels;
   /** Link to the full multi-platform download page. */
   otherDownloads: string;
@@ -64,9 +63,6 @@ export function LandingHeroDownload({ copy }: { copy: LandingHeroDownloadCopy })
               : {})}
         >
           {primary.label}
-        </SiteAnchor>
-        <SiteAnchor className="home-btn" href={copy.webAppHref}>
-          {copy.labels.browser}
         </SiteAnchor>
         <SiteAnchor
           className="home-btn"

@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 const assetsDir = path.join(repoRoot, 'packages/components/src/components/icons/registry-assets');
+const extraAssetsDir = path.join(repoRoot, 'packages/components/src/assets');
 const outputPath = path.resolve(__dirname, '../components/landing-agents.generated.ts');
 
 // Flagship agents are excluded from the generated ACP registry (they ship as
@@ -28,6 +29,7 @@ const OPENAI_MARK =
 const AGENTS = [
   { id: 'claude-code', name: 'Claude Code', svg: ANTHROPIC_MARK },
   { id: 'codex', name: 'Codex', svg: OPENAI_MARK },
+  { id: 'antigravity', name: 'Antigravity', file: 'antigravity-acp.svg' },
   { id: 'cursor', name: 'Cursor', file: 'cursor.svg' },
   { id: 'gemini', name: 'Gemini', file: 'gemini.svg' },
   { id: 'grok', name: 'Grok', file: 'grok-build.svg' },
@@ -37,9 +39,10 @@ const AGENTS = [
   { id: 'goose', name: 'Goose', file: 'goose.svg' },
   { id: 'opencode', name: 'OpenCode', file: 'opencode.svg' },
   { id: 'qwen', name: 'Qwen', file: 'qwen-code.svg' },
-  { id: 'kimi', name: 'Kimi', file: 'kimi.svg' },
+  { id: 'kimi', name: 'Kimi Code', file: 'kimi.svg' },
   { id: 'amp', name: 'Amp', file: 'amp-acp.svg' },
   { id: 'devin', name: 'Devin', file: 'devin.svg' },
+  { id: 'bub', name: 'Bub', extraFile: 'bub.svg' },
   { id: 'factory', name: 'Factory', file: 'factory-droid.svg' },
   { id: 'auggie', name: 'Auggie', file: 'auggie.svg' },
   { id: 'codebuddy', name: 'CodeBuddy', file: 'codebuddy-code.svg' },
@@ -76,7 +79,14 @@ function normalizeSvg(raw) {
 }
 
 const records = AGENTS.map((agent) => {
-  const raw = agent.svg ?? readFileSync(path.join(assetsDir, agent.file), 'utf8');
+  const raw =
+    agent.svg ??
+    readFileSync(
+      agent.extraFile
+        ? path.join(extraAssetsDir, agent.extraFile)
+        : path.join(assetsDir, agent.file),
+      'utf8'
+    );
   return { id: agent.id, name: agent.name, svg: normalizeSvg(raw) };
 });
 

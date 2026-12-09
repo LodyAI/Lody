@@ -184,7 +184,7 @@ await test('app-owned auth entrypoints receive nofollow without losing existing 
   assert.equal(appOwnedRel('/docs/quickstart', 'noreferrer'), 'noreferrer');
 });
 
-await test('landing SEO maps localized primary keywords, titles, descriptions, and JSON-LD inLanguage across all 8 locales', () => {
+await test('landing SEO maps localized primary keywords, titles, descriptions, and @graph JSON-LD across all 8 locales', () => {
   const titles = new Set();
   const descriptions = new Set();
 
@@ -193,6 +193,9 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
     const title = landingPageTitle(locale);
     const description = landingMetaDescription(locale);
     const jsonLd = landingJsonLd(locale);
+    const graph = Array.isArray(jsonLd['@graph'])
+      ? (jsonLd['@graph'] as Array<Record<string, unknown>>)
+      : [];
 
     assert.ok(title.startsWith('Lody'), `Landing title must lead with brand for ${locale}`);
     assert.equal(brandTitle(title), title, `Landing title must not double-brand for ${locale}`);
@@ -201,13 +204,24 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
       `Landing title for ${locale} ("${title}") must include native primary keyword "${keywords.primary}"`
     );
     assert.ok(
-      keywords.secondary.length >= 5,
+      keywords.secondary.length >= 6,
       `Landing keyword map for ${locale} should include native secondary keywords`
     );
-    assert.equal(jsonLd.inLanguage, localeCode(locale));
-    assert.equal(jsonLd.description, description);
-    assert.equal(jsonLd.url, `https://lody.ai${localePrefix(locale)}/`);
-    assert.equal(Array.isArray(jsonLd.featureList) && jsonLd.featureList.length, 12);
+
+    const org = graph.find((node) => node['@type'] === 'Organization');
+    const website = graph.find((node) => node['@type'] === 'WebSite');
+    const app = graph.find((node) => node['@type'] === 'SoftwareApplication');
+    const faq = graph.find((node) => node['@type'] === 'FAQPage');
+
+    assert.ok(org, `Missing Organization node for ${locale}`);
+    assert.ok(website, `Missing WebSite node for ${locale}`);
+    assert.ok(app, `Missing SoftwareApplication node for ${locale}`);
+    assert.equal(faq, undefined, `Unexpected FAQPage node without visible FAQ for ${locale}`);
+
+    assert.equal(app.inLanguage, localeCode(locale));
+    assert.equal(app.description, description);
+    assert.equal(app.url, `https://lody.ai${localePrefix(locale)}/`);
+    assert.equal(Array.isArray(app.featureList) && app.featureList.length, 14);
 
     titles.add(title);
     descriptions.add(description);

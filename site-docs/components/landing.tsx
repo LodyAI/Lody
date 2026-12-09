@@ -25,14 +25,18 @@ export function LandingPage({ locale }: { locale: LandingLocale }) {
       </OptionalEnhancement>
 
       <HomeExperience
-        subscriptions={t.subscriptions}
-        orchestration={t.orchestration}
-        cli={t.cli}
-        power={t.power}
-        mobileDeep={t.mobileDeep}
-        cta={t.cta}
-        hero={t.hero}
         locale={locale}
+        hero={t.hero}
+        stage={t.stage}
+        team={t.team}
+        dailyNotes={t.dailyNotes}
+        roles={t.roles}
+        remote={t.remote}
+        mobile={t.mobile}
+        community={t.community}
+        agents={t.agents}
+        security={t.security}
+        cta={t.cta}
       />
 
       <SiteFooter locale={locale} />

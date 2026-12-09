@@ -177,7 +177,7 @@ function NightlyDownloadsForPlatform({
       {release ? (
         <>
           <p className="download-nightly__version">
-            {platform === 'android' ? 'Android · ' : ''}v{release.version}
+            {platform === 'android' ? 'Android ' : ''}v{release.version}
           </p>
           {'minimumStableVersion' in release && (
             <p className="download-nightly__description">

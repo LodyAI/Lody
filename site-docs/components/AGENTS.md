@@ -24,13 +24,37 @@ and the product replica's recorded shape are in
   following its links must work before hydration and with JavaScript disabled.
   React may enhance dismissal and scroll locking, not own basic disclosure.
 - The landing (`/`, `/home`, `/<locale>/`, `/<locale>/home`) is `landing.tsx` (copy,
-  nav, promo strip, footer) around `home-experience.tsx`. Page order: hero → product
-  stage → subscriptions (provider cards + the static ACP logo matrix from
-  `landing-agent-banner.tsx`) → agent orchestration (ASCII session tree) → CLI
-  terminal → team / power demos → mobile and Dynamic Island (real device media
-  only) → closing CTA. Sections share `landing-section-head.tsx`; styles live in
-  `app/home.css`. The page is ordinary document flow with free scroll: no hero
-  spring, scroll-snap, or scroll-driven scrubbing.
+  nav, promo strip, 4-column sitemap footer) around `home-experience.tsx`. Page order:
+  hero (individual-first value prop + download & GitHub actions) → product stage (the
+  only desktop screenshot, with a 3-item legend) → native iOS & Android
+  (interactive iOS App Store / Android Google Play QR dock + pauseable scrolling
+  banner of localized light/dark native Simulator captures for Dynamic Island,
+  Live Activity, Chats, Conversation, and Daily Notes framed in
+  `iphone-17-pro-silver.webp`) → community voices wall (3-column
+  counter-drifting vertical slow-scroll X/Discord/GitHub wall in
+  `landing-community-section.tsx` + `landing-community-data.ts`, with hover/focus
+  pause, global pause toggle, reduced-motion static grid, and mobile swipe strip)
+  → full native multi-agent harnesses + open ACP
+  matrix (interactive 10-harness built-in inspector backed by
+  `landing-agents-data.ts` + deduplicated open ACP `landing-agent-banner.tsx`) →
+  local-first real-time sync engine (`landing-remote-section.tsx` with an
+  interactive multi-device encrypted sync constellation SVG showing unlimited
+  device reach, E2EE in transit, and a `.home-cli` daemon command for
+  `landing_cli` copy attribution) → Daily Notes / Today (interactive Today outliner replica in
+  `landing-today-replica.tsx` with fold, zoom breadcrumbs, live `@session`
+  status menus, teammate streams, and `@` picker) → Agent Team (interactive
+  single-pane `@Role` chat replica in `landing-roles-replica.tsx` with
+  inspectable `@Role` popover cards, collapsible child sessions, scenario
+  switch, and `@` follow-up composer) → human teammate collaboration
+  (interactive workspace sharing panel in `landing-team-replica.tsx` with
+  locale-matched portrait avatars under `public/landing/avatars/`, live chat
+  access controls, machine/project sharing toggles, and member directory +
+  Today `@teammate` mentions, synced with 3 clickable tiers) → End-to-End
+  Encryption (Keychain & signed ledger UI slice) → closing CTA with the real
+  macOS app icon (`/icon-mac.png`). Sections share
+  `landing-section-head.tsx`; styles live in `app/home.css`. The page is ordinary
+  document flow with free scroll: no hero spring, scroll-snap, or scroll-driven
+  scrubbing.
 - The hero art is `ascii-jellyfish.tsx` inside `OptionalEnhancement`. It starts
   after load + idle, so the hero H1 stays the LCP element, and its static fallback
   is the CSS dot silhouette `.ascii-jellyfish__dots`. Both draw the logo's shape
@@ -41,17 +65,11 @@ and the product replica's recorded shape are in
   within the visual-system budget in `site-docs/AGENTS.md`: glow is baked into the
   glyph atlas once, never drawn with per-frame shadows or filters.
 - Hover glow is opt-in with `data-glow`; `home-experience.tsx` owns the single
-  delegated pointer listener. Elements whose CSS motion should run only on screen
-  carry `data-inview` and must be present when the experience mounts.
-- The power section's usage and PR frames load lazily on approach, follow the page
-  theme, and keep native scrolling with default scroll chaining. They do not
-  auto-rotate ranges or follow document scroll. The usage preview defines the
-  complete `--chart-1` through `--chart-5` grayscale ramp in `.home-power__demo`;
-  otherwise heatmap cells or later donut segments resolve to transparent. Its
-  narrow 7-day matrix keeps dot height coupled to the constrained width so the
-  24-column layout cannot stretch circles into capsules.
+  delegated pointer listener. Elements whose CSS motion (SVG stroke/pulse/orbit
+  keyframes and terminal cursors) should run only on screen carry `data-inview`
+  and must be present when the experience mounts.
 - Provider marks and the ACP matrix come from `landing-agents.generated.ts`
-  (`pnpm --filter @lody/site-docs generate:landing-agents`).
+  (`node site-docs/scripts/generate-landing-agents.mjs`).
 
 ## Product stage
 

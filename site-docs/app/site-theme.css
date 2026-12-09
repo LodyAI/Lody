@@ -15,11 +15,11 @@
 
 /* Overscroll / rubber-band area matches the page instead of Fumadocs' ground. */
 html:has(.home, .marketing-shell, .legal-page-root) body {
-  background-color: hsl(0 0% 98.6%);
+  background-color: hsl(38 22% 97.6%);
 }
 
 html.dark:has(.home, .marketing-shell, .legal-page-root) body {
-  background-color: hsl(0 0% 3.6%);
+  background-color: hsl(222 15% 6.4%);
 }
 
 /* ---- Primitives ------------------------------------------------------------ */
@@ -69,7 +69,51 @@ html.dark:has(.home, .marketing-shell, .legal-page-root) body {
   position: relative;
   z-index: 1;
   flex-shrink: 0;
-  padding: 0 0 calc(1.5rem + env(safe-area-inset-bottom, 0px));
+  padding: 0 0 calc(2rem + env(safe-area-inset-bottom, 0px));
+}
+
+.site-footer__wrap {
+  width: var(--site-content-width);
+  margin: 0 auto;
+  padding-top: clamp(2.5rem, 5vh, 3.5rem);
+  border-top: 1px solid hsl(var(--landing-border));
+}
+
+.site-footer__grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2rem 1.75rem;
+  padding-bottom: clamp(2rem, 4vh, 2.75rem);
+}
+
+.site-footer__col-title {
+  margin: 0 0 0.85rem;
+  color: hsl(var(--landing-ink));
+  font-family: var(--site-sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.site-footer__list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.52rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.site-footer__list a {
+  color: hsl(var(--landing-ink-muted));
+  font-size: 0.84rem;
+  line-height: 1.45;
+  text-decoration: none;
+  transition: color 0.18s ease;
+}
+
+.site-footer__list a:hover {
+  color: hsl(var(--landing-ink));
 }
 
 .site-footer__inner {
@@ -78,17 +122,19 @@ html.dark:has(.home, .marketing-shell, .legal-page-root) body {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem 1.5rem;
-  width: var(--site-content-width);
-  margin: 0 auto;
   padding-top: 1.25rem;
   border-top: 1px solid hsl(var(--landing-border));
 }
 
 .site-footer__rights {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 1.15rem;
   margin: 0;
   color: hsl(var(--landing-ink-faint));
   font-family: var(--site-mono);
-  font-size: 0.75rem;
+  font-size: 0.74rem;
 }
 
 .site-footer__links {
@@ -111,7 +157,17 @@ html.dark:has(.home, .marketing-shell, .legal-page-root) body {
   color: hsl(var(--landing-ink));
 }
 
-@media (max-width: 640px) {
+@media (max-width: 820px) {
+  .site-footer__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .site-footer__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .site-footer__inner {
     justify-content: center;
     text-align: center;

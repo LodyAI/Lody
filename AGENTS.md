@@ -141,6 +141,9 @@ when migration facts change.
 - Keep edits traceable to the request and preserve unrelated work. Prefer explicit
   contracts over hidden fallbacks; remove only unused code. Update the nearest
   public `AGENTS.md` when an invariant or boundary changes.
+- Never use middots (`·`) or dashes (`-`, `–`, `—`) as layout, metadata, or item
+  separators in UI chrome or copy; use real layout spacing, structured elements,
+  or natural punctuation instead.
 - Lody provides tools. Text it sends to agents (quick-action and synthetic prompts,
   receipts, MCP descriptions and replies, skills, examples) carries the user's request
   and facts the agent cannot discover. Never add workflow steps or review, verify,

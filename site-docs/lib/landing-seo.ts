@@ -1,7 +1,8 @@
 /**
  * Landing SEO / AI-crawler payload: localized keyword mapping, search title,
- * description, feature list, and SoftwareApplication JSON-LD.
- * Kept free of React so route heads can render the payload during prerender.
+ * description, feature catalog, and `@graph` JSON-LD (Organization + WebSite +
+ * SoftwareApplication).
+ * Kept free of React so route heads and Node tests can import it directly.
  */
 
 import type { SiteLocale } from '@site/src/site-pages/shared';
@@ -33,99 +34,106 @@ const IN_LANGUAGE_BY_LOCALE: Record<LandingSeoLocale, string> = {
 
 const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
   en: {
-    primary: 'AI Coding Agents',
+    primary: 'AI Agent Workspace',
     secondary: [
-      'Team Workspace',
-      'Parallel AI Coding Agents',
-      'Git Worktrees',
-      'Claude Code',
-      'Codex',
-      'Live Diff Review',
-      'Mobile Access',
+      'Claude Code, Codex & Antigravity',
+      'Native iOS & Android',
+      'Remote Control',
+      'Remote Browser & Mobile Simulators',
+      'Daily Notes',
+      'Agent Roles & Schedules',
+      'Team Permissions & E2EE',
     ],
   },
   zh: {
-    primary: 'AI 编程 Agent 团队工作区',
+    primary: 'AI Agent 工作区',
     secondary: [
-      '并行多开',
-      'Claude Code',
-      'Codex',
-      'Git Worktree 隔离',
-      '实时 Diff 审查',
-      '团队会话交接',
-      '手机远程控制',
+      'Claude Code、Codex 与 Antigravity',
+      '原生 iOS 与 Android',
+      '稳定远程控制',
+      '远程浏览器与手机模拟器',
+      '每日笔记',
+      'Agent Role 与定时任务',
+      '团队三级权限共享',
+      '端到端加密',
     ],
   },
   'zh-hant': {
-    primary: 'AI 程式設計 Agent 團隊工作區',
+    primary: 'AI Agent 工作區',
     secondary: [
-      '並行開發',
-      'Claude Code',
-      'Codex',
-      'Git Worktree 隔離',
-      '即時 Diff 審查',
-      '團隊工作階段交接',
-      '手機遠端操作',
+      'Claude Code、Codex 與 Antigravity',
+      '原生 iOS 與 Android',
+      '穩定遠端控制',
+      '遠端瀏覽器與行動模擬器',
+      '每日筆記',
+      'Agent Role 與排程',
+      '團隊三級權限共享',
+      '端對端加密',
     ],
   },
   ja: {
-    primary: 'AI コーディングエージェント',
+    primary: 'AI エージェントワークスペース',
     secondary: [
-      '並列実行',
-      'チームワークスペース',
-      'Claude Code',
-      'Codex',
-      'Git worktree',
-      'リアルタイム差分レビュー',
-      'スマホ操作・承認',
+      'Claude Code・Codex・Antigravity',
+      'ネイティブ iOS・Android',
+      '高安定リモートコントロール',
+      '遠隔ブラウザ＆シミュレーター',
+      'デイリーノート',
+      'Agent Role・定期実行',
+      'チーム階層別権限',
+      'エンドツーエンド暗号化',
     ],
   },
   ko: {
-    primary: 'AI 코딩 에이전트',
+    primary: 'AI 에이전트 워크스페이스',
     secondary: [
-      '병렬 실행',
-      '팀 워크스페이스',
-      'Claude Code',
-      'Codex',
-      'Git 워크트리',
-      '실시간 Diff 리뷰',
-      '모바일 원격 제어',
+      'Claude Code, Codex, Antigravity',
+      '네이티브 iOS 및 Android',
+      '안정적인 원격 제어',
+      '원격 브라우저 및 시뮬레이터',
+      '데일리 노트',
+      'Agent Role 및 예약 작업',
+      '팀 3단계 권한 공유',
+      '종단간 암호화',
     ],
   },
   es: {
-    primary: 'Agentes de código IA',
+    primary: 'Espacio de trabajo para agentes IA',
     secondary: [
-      'Espacio de trabajo en equipo',
-      'En paralelo',
-      'Claude Code',
-      'Codex',
-      'Git worktrees aislados',
-      'Diffs en vivo',
-      'Control móvil',
+      'Claude Code, Codex y Antigravity',
+      'Apps nativas iOS y Android',
+      'Control remoto estable',
+      'Navegador y simuladores remotos',
+      'Notas diarias',
+      'Agent Roles y tareas programadas',
+      'Permisos de equipo',
+      'Cifrado de extremo a extremo',
     ],
   },
   fr: {
-    primary: 'Agents de code IA',
+    primary: 'Espace de travail pour agents IA',
     secondary: [
-      'Espace d’équipe',
-      'En parallèle',
-      'Claude Code',
-      'Codex',
-      'Worktrees Git isolés',
-      'Revue de diff en direct',
-      'Contrôle mobile',
+      'Claude Code, Codex & Antigravity',
+      'Apps natives iOS & Android',
+      'Contrôle à distance stable',
+      'Navigateur & simulateurs distants',
+      'Notes quotidiennes',
+      'Agent Roles & planifications',
+      'Permissions d’équipe',
+      'Chiffrement de bout en bout',
     ],
   },
   ru: {
-    primary: 'ИИ-агенты разработки',
+    primary: 'Рабочее пространство для ИИ-агентов',
     secondary: [
-      'Командное пространство',
-      'Параллельный запуск',
-      'Claude Code',
-      'Codex',
-      'Изолированные Git worktree',
-      'Живой diff',
-      'Контроль с телефона',
+      'Claude Code, Codex и Antigravity',
+      'Нативные iOS и Android',
+      'Стабильный удалённый контроль',
+      'Удалённый браузер и симуляторы',
+      'Ежедневные заметки',
+      'Agent Roles и расписание',
+      'Права команды',
+      'Сквозное шифрование',
     ],
   },
 };
@@ -133,467 +141,512 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
 const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]> = {
   en: [
     {
-      name: 'Parallel AI coding agents',
-      description: 'Run multiple coding agents at once, each in its own isolated session.',
-    },
-    {
-      name: 'Isolated Git worktrees',
-      description: 'Branch and experiment in parallel without clobbering your main checkout.',
-    },
-    {
-      name: 'Live diff review',
-      description: 'Review agent code edits and line comments in real time as they land.',
-    },
-    {
-      name: 'Design / preview mode',
-      description: 'Open live previews and iterate on UI from the same workspace.',
-    },
-    {
-      name: 'Agent orchestration',
+      name: 'Silky native iOS and Android apps',
       description:
-        'One agent can start, message, and steer other agents across machines and repos.',
+        'Dynamic Island approvals, remote browser and mobile simulator previews, and local-first sync.',
     },
     {
-      name: 'CLI and automation',
+      name: 'Rock-solid remote daemon control',
       description:
-        'Scripts, CI, and external systems open sessions and kick off work via the same control plane.',
+        'Persistent local daemons keep queues, turns, and live steer running across disconnects.',
     },
     {
-      name: 'Team shared sessions and handoff',
-      description: 'Hand off and continue live agent sessions in a shared team workspace.',
-    },
-    {
-      name: 'PR, CI, and merge',
-      description: 'Follow pull requests, checks, and merge actions inside the product.',
-    },
-    {
-      name: 'Usage by member',
-      description: 'See token and cost usage broken down by model and teammate.',
-    },
-    {
-      name: 'Bring your own subscriptions (ACP)',
+      name: 'Remote external browser with visual annotations',
       description:
-        'Use Claude Code, Codex, Grok, Kimi, and other ACP-compatible agents on your machines.',
+        'Preview remote dev servers and click UI elements to send feedback straight into chat.',
     },
     {
-      name: 'Mobile control and Dynamic Island',
-      description: 'Track progress and answer permission prompts remotely from your phone.',
+      name: 'Remote iOS Simulator and Android Emulator preview',
+      description: 'Stream running mobile simulators from remote hosts directly inside Lody.',
     },
     {
-      name: 'GitHub integration',
-      description: 'Connect agent work to repositories, pull requests, and review loops.',
+      name: 'Integrated Daily Notes (Today)',
+      description:
+        'Keyboard-first outliner linking @teammates, live @sessions, and #PRs via Cmd+Shift+D.',
+    },
+    {
+      name: 'Agent Roles and Orchestrator Teams',
+      description:
+        'Freeze machine, runtime, model, and permissions into @Roles that coordinate across repos.',
+    },
+    {
+      name: 'Role Memory plugins (nmem)',
+      description: 'Bind persistent memory to individual Roles without sharing secrets.',
+    },
+    {
+      name: 'Prompt Shortcuts and Project Skills',
+      description: 'Trigger shared / shortcuts and repo $skills in one keystroke.',
+    },
+    {
+      name: 'Scheduled tasks and daemon automations',
+      description: 'Recurring local schedules, auto-resume after quota resets, and PR CI fixes.',
+    },
+    {
+      name: 'Three-tier team collaboration and permissions',
+      description: 'Private by default. Grant access separately per machine, project, and session.',
+    },
+    {
+      name: 'Live session handoff and co-steering',
+      description:
+        'Join a teammate’s active session and Git worktree instead of static screenshots.',
+    },
+    {
+      name: 'Full native multi-agent harnesses beyond ACP',
+      description:
+        'Native capability sync for Claude Code, Codex, Kimi, DeepSeek, Pi, and Devin, plus ACP.',
+    },
+    {
+      name: 'End-to-End Encrypted (E2EE) workspaces',
+      description:
+        'Device-only keys, signed permission ledger, and Passkey recovery (coming soon).',
+    },
+    {
+      name: 'Live diffs, PR CI checks, and usage by member',
+      description: 'Line diff comments synced to GitHub, PR merges, and token analytics.',
     },
   ],
   zh: [
     {
-      name: '并行多开 AI 编程 Agent',
-      description: '同时运行多个 Claude Code、Codex 等 Agent，每个任务独立会话互不干扰。',
+      name: '原生 iOS 与 Android 丝滑体验',
+      description: '灵动岛审批权限、远端预览浏览器与 iOS/Android 模拟器、本地优先秒开同步。',
     },
     {
-      name: 'Git Worktree 隔离开发',
-      description: '每个会话分配独立 Git worktree，并行改代码不弄乱主分支工作区。',
+      name: '高稳定 Daemon 远程控制',
+      description: '一行命令持久在线，断网不掉任务，支持队列编辑与实时 Steer。',
     },
     {
-      name: '实时 Diff 审查与评论',
-      description: 'Agent 改动实时呈现在差异视图中，边跑边 review 并同步 PR 评论。',
+      name: '远程外屏浏览器与视觉批注',
+      description: '跨网预览远端开发服务器，点击 UI 元素直接批注回传对话修改。',
     },
     {
-      name: '设计 / 实时预览模式',
-      description: '在同一工作区打开页面实时预览，直接标注并迭代界面。',
+      name: '远程 iOS / Android 模拟器预览',
+      description: '在 Lody 内实时流式预览远端宿主机的移动端模拟器。',
     },
     {
-      name: '多 Agent 编排调度',
-      description: '一个对话即可跨机器、跨仓库拉起并指挥其他 Agent 协同推进。',
+      name: '工作区原生每日笔记（Today）',
+      description: '⌘⇧D 随时呼出大纲流，用 @成员、@会话、#PR 串联工作脉络。',
     },
     {
-      name: 'CLI 守护进程与自动化',
-      description: '通过 CLI、脚本和 CI 接入同一控制面，自动创建会话并触发任务。',
+      name: 'Agent Role 与 Orchestrator 团队',
+      description: '固化机器、模型与权限为 @Role，跨仓库互相调用并行协作。',
     },
     {
-      name: '团队共享会话与无缝交接',
-      description: '把同事直接拉进正在运行的会话上下文中接力协作，而非发截图或静态链接。',
+      name: 'Role 记忆插件扩展（nmem）',
+      description: '为角色挂载跨会话持久记忆，沉淀架构规范且隔离密钥。',
     },
     {
-      name: 'PR、CI 与合入管理',
-      description: '在会话内直接跟进 Pull Request、CI 检查项与合入流程。',
+      name: 'Prompt Shortcuts 与项目 $Skills',
+      description: '团队共享 / 快捷提示词与仓库技能，一键触发标准流程。',
     },
     {
-      name: '按成员与模型统计用量',
-      description: '清晰查看团队每位成员与不同模型的 Token 消耗及费用明细。',
+      name: '定时任务与守护自动化',
+      description: '本机定期巡检、额度恢复自动续跑、后台条件触发与 PR 自动修 CI。',
     },
     {
-      name: '自带订阅与 ACP 生态',
-      description: '在自有机器上直接沿用 Claude Code、Codex、Grok、Kimi 等订阅与 ACP Agent。',
+      name: '机器、项目、对话三级团队权限',
+      description: '默认私有，按需逐级授权共享算力、项目与实时会话。',
     },
     {
-      name: '手机远程控制与灵动岛',
-      description: '离开工位也能通过手机和 iPhone 灵动岛查看进度、审批权限并继续发指令。',
+      name: '实时会话交接与共同 Steer',
+      description: '直接进入同事正在运行的会话与 Worktree 接力，告别截图。',
     },
     {
-      name: 'GitHub 深度集成',
-      description: '将 Agent 会话与 GitHub 仓库、Pull Request 及代码审查闭环打通。',
+      name: '超越 ACP 的满血多 Agent 接入',
+      description: '原生适配 Claude Code、Codex、Kimi、DeepSeek、Pi、Devin，并兼容 ACP。',
+    },
+    {
+      name: '端到端加密工作区（即将上线）',
+      description: '零知识设备密钥、防篡改签名权限账本与 Passkey 恢复。',
+    },
+    {
+      name: '实时 Diff、PR 合入与用量统计',
+      description: '会话内同步 GitHub 审查评论、跟进 CI 并按成员统计 Token。',
     },
   ],
   'zh-hant': [
     {
-      name: '並行多開 AI 程式設計 Agent',
-      description: '同時執行多個 Claude Code、Codex 等 Agent，各自擁有獨立工作階段。',
+      name: '原生 iOS 與 Android 流暢體驗',
+      description: '動態島即時核准、遠端預覽瀏覽器與 iOS/Android 模擬器、本機優先同步。',
     },
     {
-      name: 'Git Worktree 隔離開發',
-      description: '在獨立的 Git worktree 中平行修改程式碼，完全不影響主分支工作區。',
+      name: '高穩定遠端控制',
+      description: '一行指令持久連線，斷線不中斷佇列與即時 Steer。',
     },
     {
-      name: '即時 Diff 審查與評論',
-      description: 'Agent 的改動即時呈現在差異檢視中，邊執行邊完成程式碼審查。',
+      name: '遠端外屏瀏覽器與視覺標註',
+      description: '跨網預覽遠端伺服器並點擊元件直接回傳對話修改。',
     },
     {
-      name: '設計 / 即時預覽模式',
-      description: '在同一工作區開啟即時預覽並持續迭代介面。',
+      name: '遠端 iOS / Android 模擬器預覽',
+      description: '於 Lody 內即時檢視遠端主機上的行動模擬器。',
     },
     {
-      name: '多 Agent 調度協作',
-      description: '一個 Agent 可跨機器、跨儲存庫啟動、傳訊並引導其他 Agent。',
+      name: '工作區原生每日筆記（Today）',
+      description: '⌘⇧D 即開大綱，直接連結 @成員、@對話與 #PR。',
     },
     {
-      name: 'CLI 與自動化控制面',
-      description: '指令碼、CI 與外部系統透過同一控制平面開啟工作階段並觸發任務。',
+      name: 'Agent Role 與 Orchestrator 團隊',
+      description: '固化機器、模型與權限為 @Role，跨倉庫互相調用。',
     },
     {
-      name: '團隊共享工作階段與交接',
-      description: '在共享團隊工作區中直接交接即時工作階段，接續同一脈絡開發。',
+      name: 'Role 記憶外掛（nmem）',
+      description: '為角色掛載持久記憶，沉澱規範且不外洩金鑰。',
     },
     {
-      name: 'PR、CI 與合併管理',
-      description: '在產品內直接追蹤 Pull Request、檢查項目與合併操作。',
+      name: 'Prompt Shortcuts 與 $Skills',
+      description: '共用 / 快捷指令與儲存庫技能，一鍵觸發標準流程。',
     },
     {
-      name: '依成員與模型統計用量',
-      description: '依模型與團隊成員檢視 Token 與費用明細。',
+      name: '排程任務與自動化',
+      description: '本機定期執行、額度重置續跑與 PR 自動修補 CI。',
     },
     {
-      name: '自帶訂閱 / ACP 生態',
-      description: '在自己的機器上沿用 Claude Code、Codex、Grok、Kimi 等相容 ACP 的 Agent。',
+      name: '機器、專案、對話三級團隊權限',
+      description: '預設私有，依層級精細開啟機器與對話共享。',
     },
     {
-      name: '手機遠端操作與動態島',
-      description: '透過手機與動態島隨時掌握進度、即時回應權限請求。',
+      name: '即時工作階段交接',
+      description: '直接加入隊友進行中的 Worktree 與 Diff 共同開發。',
     },
     {
-      name: 'GitHub 整合',
-      description: '將 Agent 工作與儲存庫、Pull Request 及審查流程無縫銜接。',
+      name: '超越 ACP 的多 Agent 原生能力',
+      description: '完整支援 Claude Code、Codex、Kimi、DeepSeek、Pi、Devin 與 ACP。',
+    },
+    {
+      name: '端對端加密工作區（即將上線）',
+      description: '裝置金鑰、簽章權限帳本與 Passkey 復原。',
+    },
+    {
+      name: '即時 Diff、PR 與成員用量',
+      description: '同步 GitHub 評論、追蹤 CI 並依成員統計 Token。',
     },
   ],
   ja: [
     {
-      name: 'AI コーディングエージェントの並列実行',
-      description: '複数の Claude Code や Codex などのエージェントを独立したセッションで同時実行。',
-    },
-    {
-      name: 'Git worktree による作業分離',
-      description: 'メインのチェックアウトを汚さずに複数ブランチで安全に並列開発。',
-    },
-    {
-      name: 'リアルタイム差分レビュー',
-      description: 'エージェントの編集内容をリアルタイムに差分ビューで確認・コメント。',
-    },
-    {
-      name: 'デザイン / ライブプレビュー',
-      description: '同じワークスペース内でライブプレビューを開いて UI を反復改善。',
-    },
-    {
-      name: 'エージェントオーケストレーション',
-      description: '1 つのエージェントから複数マシン・リポジトリの他エージェントを起動・制御。',
-    },
-    {
-      name: 'CLI と自動化',
-      description: 'スクリプトや CI、外部システムから同じコントロールプレーンでセッションを起動。',
-    },
-    {
-      name: 'チーム共有セッション・引き継ぎ',
-      description: '共有チームワークスペースで会話・差分ごと作業を引き継ぎ、そのまま継続。',
-    },
-    {
-      name: 'PR・CI・マージ管理',
-      description: 'Pull Request、チェック状況、マージ操作をプロダクト内で一貫管理。',
-    },
-    {
-      name: 'メンバー別トークン・コスト集計',
-      description: 'モデル別・チームメンバー別のトークン使用量とコストを可視化。',
-    },
-    {
-      name: '既存サブスクリプション・ACP 対応',
+      name: '滑らかなネイティブ iOS / Android',
       description:
-        'Claude Code、Codex、Grok、Kimi などの ACP 対応エージェントを自分のマシンで実行。',
+        'Dynamic Island 承認、遠隔ブラウザ・シミュレーター確認、ローカルファースト同期。',
     },
     {
-      name: 'スマホ操作と Dynamic Island',
-      description: 'スマートフォンから進捗を確認し、権限リクエストにリアルタイム承認。',
+      name: '高安定リモートコントロール',
+      description: '常駐デーモンが回線断でもキューとリアルタイム指示を維持。',
     },
     {
-      name: 'GitHub 連携',
-      description: 'エージェントの作業をリポジトリ、PR、レビューサイクルに直接連携。',
+      name: '遠隔ブラウザと視覚注釈',
+      description: '遠隔サーバー画面の要素をクリックして直接チャットへ修正指示。',
+    },
+    {
+      name: '遠隔 iOS / Android シミュレーター',
+      description: '遠隔ホストのモバイルシミュレーターを Lody 内で確認。',
+    },
+    {
+      name: 'ワークスペース統合デイリーノート',
+      description: '⌘⇧D で即開くアウトライナーで @メンバー・@セッション・#PR を接続。',
+    },
+    {
+      name: 'Agent Role とオーケストレーター',
+      description: 'マシン・モデル・権限を @Role 化し、複数 Agent を相互連携。',
+    },
+    {
+      name: 'Role メモリ拡張（nmem）',
+      description: '設計規約や判断を Role 単位で永続化。',
+    },
+    {
+      name: 'Prompt Shortcut と $Skills',
+      description: '共有 / ショートカットとリポジトリスキルを 1 打鍵で実行。',
+    },
+    {
+      name: 'スケジュールタスクと自動化',
+      description: '定期実行、クォータ回復後の自動再開、CI 自動修復に対応。',
+    },
+    {
+      name: '3 階層チーム権限共有',
+      description: 'デフォルト非公開。マシン・プロジェクト・セッション別に権限付与。',
+    },
+    {
+      name: 'ライブセッション引き継ぎ',
+      description: '稼働中セッションと worktree にそのまま合流して共同作業。',
+    },
+    {
+      name: 'ACP を超えるネイティブ多 Agent 統合',
+      description: 'Claude Code・Codex・Kimi・DeepSeek・Pi・Devin と ACP 全般に対応。',
+    },
+    {
+      name: 'エンドツーエンド暗号化（近日公開）',
+      description: 'デバイス鍵、署名付き権限台帳、Passkey 復旧。',
+    },
+    {
+      name: 'ライブ Diff・PR・メンバー別使用量',
+      description: 'GitHub 同期コメント、PR マージ、トークン集計を一画面で。',
     },
   ],
   ko: [
     {
-      name: 'AI 코딩 에이전트 병렬 실행',
-      description: 'Claude Code, Codex 등 여러 에이전트를 독립 세션에서 동시에 실행합니다.',
+      name: '매끄러운 네이티브 iOS 및 Android',
+      description: 'Dynamic Island 승인, 원격 브라우저 및 시뮬레이터 프리뷰, 로컬 퍼스트 동기화.',
     },
     {
-      name: '격리된 Git 워크트리',
-      description: '메인 체크아웃을 건드리지 않고 안전하게 브랜치를 분기하고 병렬 개발합니다.',
+      name: '고안정 원격 제어',
+      description: '상주 데몬이 끊김 없이 대기열과 실시간 Steer를 유지합니다.',
     },
     {
-      name: '실시간 Diff 리뷰',
-      description: '에이전트가 코드를 수정하는 즉시 변경 사항을 실시간으로 검토하고 코멘트합니다.',
+      name: '원격 브라우저 및 시각 주석',
+      description: '원격 개발 서버 UI 요소를 클릭해 채팅으로 바로 수정 피드백.',
     },
     {
-      name: '디자인 / 라이브 프리뷰 모드',
-      description: '같은 워크스페이스에서 라이브 프리뷰를 열고 UI를 반복 개선합니다.',
+      name: '원격 iOS 및 Android 시뮬레이터',
+      description: '원격 호스트의 모바일 시뮬레이터를 Lody 안에서 실시간 확인.',
     },
     {
-      name: '에이전트 오케스트레이션',
-      description:
-        '하나의 에이전트가 여러 머신과 저장소에 걸쳐 다른 에이전트를 시작하고 제어합니다.',
+      name: '내장 데일리 노트(Today)',
+      description: '⌘⇧D 아웃라이너에서 @팀원, @세션, #PR을 실시간 연결.',
     },
     {
-      name: 'CLI 및 자동화',
-      description:
-        '스크립트, CI, 외부 시스템이 동일한 컨트롤 플레인으로 세션을 열고 작업을 실행합니다.',
+      name: 'Agent Role 및 오케스트레이터',
+      description: '머신, 모델, 권한을 @Role로 고정해 에이전트 팀을 자동 편성.',
     },
     {
-      name: '팀 공유 세션 및 인수인계',
-      description: '공유 팀 워크스페이스에서 대화와 diff 맥락 그대로 작업을 인계하고 이어갑니다.',
+      name: 'Role 메모리 확장(nmem)',
+      description: '역할별 영구 메모리로 아키텍처 규칙을 세션 간 유지.',
     },
     {
-      name: 'PR, CI 및 병합',
-      description: '제품 안에서 Pull Request, CI 체크, 병합 작업을 한 번에 추적합니다.',
+      name: 'Prompt Shortcut 및 $Skills',
+      description: '팀 공용 / 단축 명령과 저장소 스킬을 한 번에 실행.',
     },
     {
-      name: '멤버별 사용량 분석',
-      description: '모델과 팀원별 토큰 사용량 및 비용을 한눈에 확인합니다.',
+      name: '예약 작업 및 자동화',
+      description: '로컬 정기 스케줄, 쿼터 복구 자동 재개, PR CI 자동 수정.',
     },
     {
-      name: '기존 구독 연동 / ACP 지원',
-      description: '내 머신에서 Claude Code, Codex, Grok, Kimi 등 ACP 호환 에이전트를 실행합니다.',
+      name: '3단계 팀 권한 공유',
+      description: '기본 비공개 아래 머신, 프로젝트, 세션별로 세밀하게 공유.',
     },
     {
-      name: '모바일 원격 제어 및 Dynamic Island',
-      description: '휴대폰에서 진행 상황을 확인하고 권한 요청에 즉시 응답합니다.',
+      name: '실시간 세션 인수인계',
+      description: '진행 중인 세션과 Git worktree에 바로 합류해 공동 제어.',
     },
     {
-      name: 'GitHub 연동',
-      description: '에이전트 작업을 저장소, Pull Request, 코드 리뷰 흐름과 연결합니다.',
+      name: 'ACP를 넘어선 멀티 에이전트 통합',
+      description: 'Claude Code, Codex, Kimi, DeepSeek, Pi, Devin 네이티브와 ACP 전체 지원.',
+    },
+    {
+      name: '종단간 암호화(출시 예정)',
+      description: '기기 전용 키, 서명된 권한 원장, Passkey 복구.',
+    },
+    {
+      name: '실시간 Diff, PR, 사용량 분석',
+      description: 'GitHub 코멘트 동기화, PR 병합, 멤버별 토큰 통계.',
     },
   ],
   es: [
     {
-      name: 'Agentes de código IA en paralelo',
-      description:
-        'Ejecuta Claude Code, Codex y múltiples agentes a la vez, cada uno en su propia sesión.',
+      name: 'Apps nativas fluidas en iOS y Android',
+      description: 'Dynamic Island, navegador y simuladores remotos, y sincronización local-first.',
     },
     {
-      name: 'Git worktrees aislados',
-      description: 'Crea ramas y desarrolla en paralelo sin alterar tu copia de trabajo principal.',
+      name: 'Control remoto sin cortes',
+      description: 'Demonios persistentes mantienen colas y steer ante cambios de red.',
     },
     {
-      name: 'Revisión de diffs en vivo',
-      description: 'Revisa los cambios de los agentes en tiempo real a medida que llegan.',
+      name: 'Navegador remoto con anotaciones visuales',
+      description: 'Haz clic en elementos UI remotos para enviar feedback directo al chat.',
     },
     {
-      name: 'Modo diseño / vista previa',
-      description:
-        'Abre vistas previas en vivo e itera sobre la interfaz desde el mismo espacio de trabajo.',
+      name: 'Simuladores iOS y Android remotos',
+      description: 'Inspecciona simuladores móviles desde hosts remotos dentro de Lody.',
     },
     {
-      name: 'Orquestación de agentes',
-      description:
-        'Un agente puede iniciar, enviar mensajes y dirigir a otros agentes entre máquinas y repositorios.',
+      name: 'Notas diarias integradas (Today)',
+      description: 'Esquema ⌘⇧D conectado a @compañeros, @sesiones y #PRs.',
     },
     {
-      name: 'CLI y automatización',
-      description:
-        'Scripts, CI y sistemas externos abren sesiones e inician tareas mediante el mismo plano de control.',
+      name: 'Agent Roles y equipos orquestados',
+      description: 'Fija máquina, modelo y permisos en @Roles reutilizables.',
     },
     {
-      name: 'Sesiones compartidas y traspaso en equipo',
-      description: 'Transfiere y continúa sesiones en vivo en un espacio de trabajo compartido.',
+      name: 'Memoria persistente por Rol (nmem)',
+      description: 'Conserva reglas técnicas entre sesiones sin exponer secretos.',
     },
     {
-      name: 'PR, CI y fusión',
-      description:
-        'Sigue pull requests, comprobaciones y fusiones directamente dentro del producto.',
+      name: 'Prompt Shortcuts y $Skills',
+      description: 'Ejecuta atajos / compartidos y skills del repo en un toque.',
     },
     {
-      name: 'Uso por miembro',
-      description: 'Consulta el consumo de tokens y costes desglosado por modelo y compañero.',
+      name: 'Tareas programadas y automatizaciones',
+      description: 'Cron local, reanudación tras cuotas y corrección automática de CI.',
     },
     {
-      name: 'Usa tus propias suscripciones (ACP)',
-      description:
-        'Usa Claude Code, Codex, Grok, Kimi y otros agentes compatibles con ACP en tus máquinas.',
+      name: 'Permisos de equipo en tres niveles',
+      description: 'Privado por defecto: comparte por máquina, proyecto y sesión.',
     },
     {
-      name: 'Control móvil y Dynamic Island',
-      description: 'Sigue el progreso y aprueba permisos de forma remota desde tu teléfono.',
+      name: 'Traspaso en vivo de sesiones',
+      description: 'Continúa en el mismo worktree y diff en lugar de capturas.',
     },
     {
-      name: 'Integración con GitHub',
-      description:
-        'Conecta el trabajo de los agentes con repositorios, pull requests y ciclos de revisión.',
+      name: 'Integración nativa más allá de ACP',
+      description: 'Claude Code, Codex, Kimi, DeepSeek, Pi y Devin completos más ACP.',
+    },
+    {
+      name: 'Cifrado de extremo a extremo (próximamente)',
+      description: 'Claves locales, registro firmado y recuperación Passkey.',
+    },
+    {
+      name: 'Diffs, PRs y consumo por miembro',
+      description: 'Comentarios sincronizados con GitHub, fusiones y métricas de tokens.',
     },
   ],
   fr: [
     {
-      name: 'Agents de code IA en parallèle',
+      name: 'Applications natives iOS et Android',
       description:
-        'Exécutez Claude Code, Codex et plusieurs agents simultanément, chacun dans sa session.',
+        'Dynamic Island, navigateur et simulateurs distants, et synchronisation local-first.',
     },
     {
-      name: 'Worktrees Git isolés',
-      description:
-        'Créez des branches et travaillez en parallèle sans perturber votre copie principale.',
+      name: 'Contrôle à distance ultra-stable',
+      description: 'Le démon persistant garde files et steer actifs malgré les coupures.',
     },
     {
-      name: 'Revue de diff en direct',
-      description:
-        'Passez en revue les modifications des agents en temps réel dès qu’elles arrivent.',
+      name: 'Navigateur distant avec annotations',
+      description: 'Cliquez sur un élément UI distant pour renvoyer le retour au chat.',
     },
     {
-      name: 'Mode design / aperçu en direct',
-      description:
-        'Ouvrez des aperçus en direct et itérez sur l’interface dans le même espace de travail.',
+      name: 'Simulateurs iOS et Android distants',
+      description: 'Prévisualisez vos simulateurs mobiles distants directement dans Lody.',
     },
     {
-      name: 'Orchestration d’agents',
-      description:
-        'Un agent peut démarrer, contacter et piloter d’autres agents sur plusieurs machines et dépôts.',
+      name: 'Notes quotidiennes intégrées (Today)',
+      description: 'Plan ⌘⇧D relié à @collègues, @sessions et #PR.',
     },
     {
-      name: 'CLI et automatisation',
-      description:
-        'Scripts, CI et systèmes externes ouvrent des sessions et lancent des tâches via le même plan de contrôle.',
+      name: 'Agent Roles et orchestrateur',
+      description: 'Figez machine, modèle et permissions en @Roles réutilisables.',
     },
     {
-      name: 'Sessions partagées et passage de relais',
-      description: 'Passez le relais et poursuivez une session en direct dans un espace d’équipe.',
+      name: 'Mémoire par rôle (nmem)',
+      description: 'Conservez vos règles d’architecture entre sessions sans fuite de secrets.',
     },
     {
-      name: 'PR, CI et fusion',
-      description:
-        'Suivez les pull requests, les vérifications et les fusions directement dans le produit.',
+      name: 'Prompt Shortcuts et $Skills',
+      description: 'Déclenchez raccourcis / et skills du dépôt d’une frappe.',
     },
     {
-      name: 'Consommation par membre',
-      description: 'Consultez la consommation de jetons et les coûts par modèle et par coéquipier.',
+      name: 'Tâches planifiées et automatisations',
+      description: 'Cron local, reprise après quota et maintenance CI des PR.',
     },
     {
-      name: 'Vos propres abonnements (ACP)',
-      description:
-        'Utilisez Claude Code, Codex, Grok, Kimi et d’autres agents compatibles ACP sur vos machines.',
+      name: 'Permissions d’équipe sur 3 niveaux',
+      description: 'Privé par défaut : partagez machine, projet et session séparément.',
     },
     {
-      name: 'Contrôle mobile et Dynamic Island',
-      description:
-        'Suivez l’avancement et répondez aux demandes d’autorisation depuis votre téléphone.',
+      name: 'Relais de session en direct',
+      description: 'Rejoignez le worktree et diff actifs plutôt qu’un lien figé.',
     },
     {
-      name: 'Intégration GitHub',
-      description: 'Reliez le travail des agents aux dépôts, pull requests et boucles de revue.',
+      name: 'Intégrations natives au-delà d’ACP',
+      description: 'Claude Code, Codex, Kimi, DeepSeek, Pi et Devin complets plus ACP.',
+    },
+    {
+      name: 'Chiffrement de bout en bout (bientôt)',
+      description: 'Clés locales, registre signé et récupération Passkey.',
+    },
+    {
+      name: 'Diffs, PR et usage par membre',
+      description: 'Commentaires GitHub synchronisés, fusions et coûts en jetons.',
     },
   ],
   ru: [
     {
-      name: 'Параллельный запуск ИИ-агентов для кода',
-      description:
-        'Запускайте Claude Code, Codex и несколько агентов одновременно, каждого в своей сессии.',
+      name: 'Плавные нативные iOS и Android',
+      description: 'Dynamic Island, удалённый браузер и симуляторы, и local-first синхронизация.',
     },
     {
-      name: 'Изолированные Git worktree',
-      description:
-        'Создавайте ветки и ведите параллельную разработку, не затрагивая основную копию.',
+      name: 'Стойкий удалённый контроль',
+      description: 'Фоновый демон сохраняет очередь и steer при обрывах сети.',
     },
     {
-      name: 'Просмотр diff в реальном времени',
-      description: 'Проверяйте правки агентов и оставляйте комментарии сразу по мере их появления.',
+      name: 'Удалённый браузер с аннотациями',
+      description: 'Кликайте по UI-элементам и отправляйте правки сразу в чат.',
     },
     {
-      name: 'Режим дизайна и предпросмотра',
-      description:
-        'Открывайте живой предпросмотр и дорабатывайте интерфейс в том же рабочем пространстве.',
+      name: 'Удалённые симуляторы iOS и Android',
+      description: 'Стримьте мобильные симуляторы с удалённых хостов прямо в Lody.',
     },
     {
-      name: 'Оркестрация агентов',
-      description:
-        'Один агент может запускать, отправлять сообщения и направлять других агентов на разных машинах и в разных репозиториях.',
+      name: 'Ежедневные заметки (Today)',
+      description: 'Аутлайнер ⌘⇧D со ссылками на @коллег, @сессии и #PR.',
     },
     {
-      name: 'CLI и автоматизация',
-      description:
-        'Скрипты, CI и внешние системы открывают сессии и запускают задачи через единую плоскость управления.',
+      name: 'Agent Roles и оркестратор',
+      description: 'Закрепляйте машину, модель и права в @Roles для командной работы.',
     },
     {
-      name: 'Общие сессии команды и передача контекста',
-      description: 'Передавайте живую сессию коллеге и продолжайте работу в общем пространстве.',
+      name: 'Память ролей (nmem)',
+      description: 'Долговременные правила архитектуры без раскрытия секретов.',
     },
     {
-      name: 'PR, CI и слияние',
-      description: 'Отслеживайте pull request, проверки и слияния прямо в приложении.',
+      name: 'Prompt Shortcuts и $Skills',
+      description: 'Запускайте / шорткаты и навыки репозитория одним нажатием.',
     },
     {
-      name: 'Расход по участникам',
-      description:
-        'Просматривайте расход токенов и затрат в разбивке по моделям и участникам команды.',
+      name: 'Расписание и автоматизация',
+      description: 'Локальный cron, автопродолжение после квот и починка CI.',
     },
     {
-      name: 'Собственные подписки и ACP',
-      description:
-        'Используйте Claude Code, Codex, Grok, Kimi и других ACP-совместимых агентов на своих машинах.',
+      name: 'Командные права на трёх уровнях',
+      description: 'Приватно по умолчанию: отдельные права на машины, проекты и сессии.',
     },
     {
-      name: 'Контроль с телефона и Dynamic Island',
-      description: 'Следите за ходом задач и подтверждайте запросы разрешений удалённо с телефона.',
+      name: 'Живая передача сессий',
+      description: 'Подключайтесь к реальному worktree и diff вместо скриншотов.',
     },
     {
-      name: 'Интеграция с GitHub',
-      description: 'Связывайте работу агентов с репозиториями, pull request и процессом ревью.',
+      name: 'Полная нативная интеграция шире ACP',
+      description: 'Полные адаптеры Claude Code, Codex, Kimi, DeepSeek, Pi, Devin и ACP.',
+    },
+    {
+      name: 'Сквозное шифрование E2EE (скоро)',
+      description: 'Ключи на устройствах, подписанный реестр и Passkey-восстановление.',
+    },
+    {
+      name: 'Diff, PR и расход токенов',
+      description: 'Синхронизация комментариев GitHub, слияния и аналитика по участникам.',
     },
   ],
 };
 
 const META_DESCRIPTION_BY_LOCALE: Record<LandingSeoLocale, string> = {
-  en: 'Run Claude Code, Codex, and ACP AI coding agents in parallel with isolated Git worktrees, live diff review, team session handoff, and mobile control.',
-  zh: 'Lody 是面向开发团队的 AI 编程 Agent 工作区：支持 Claude Code、Codex 与 ACP 并行多开、Git Worktree 隔离、实时 Diff 审查、团队会话交接与手机远程控制。',
+  en: 'Run Claude Code, Codex, Antigravity, Kimi, Pi, and ACP agents in parallel on desktop and native iOS/Android. Stable remote control, remote browser & mobile simulators, Daily Notes, Agent Roles, team permissions, and E2EE.',
+  zh: 'Lody 是全平台 AI Agent 工作区：沿用 Claude Code、Codex、Antigravity 等订阅，桌面多开并行、原生 iOS/Android 随时掌控、稳定远程控制与浏览器/模拟器预览、每日笔记、Agent Role 定时任务、团队三级权限与端到端加密。',
   'zh-hant':
-    'Lody 是面向開發團隊的 AI 程式設計 Agent 工作區：支援 Claude Code、Codex 與 ACP 並行開發、Git Worktree 隔離、即時 Diff 審查、團隊工作階段交接與手機遠端操作。',
-  ja: 'Claude Code・Codex など ACP 対応 AI コーディングエージェントを Git worktree で安全に並列実行。リアルタイム差分レビュー、チームでのセッション引き継ぎ、スマホからの進捗確認・承認までひとつのワークスペースで。',
-  ko: 'Claude Code, Codex 등 ACP 호환 AI 코딩 에이전트를 격리된 Git 워크트리로 병렬 실행하세요. 실시간 Diff 리뷰, 팀 세션 인수인계, 모바일 원격 제어까지 하나의 팀 워크스페이스에서 지원합니다.',
-  es: 'Ejecuta Claude Code, Codex y agentes de código IA (ACP) en paralelo con Git worktrees aislados, diffs en vivo, sesiones en equipo y control móvil.',
-  fr: 'Exécutez Claude Code, Codex et vos agents de code IA (ACP) en parallèle : worktrees Git isolés, diff en direct, relais d’équipe et contrôle mobile.',
-  ru: 'Запускайте Claude Code, Codex и ACP ИИ-агентов для кода параллельно в изолированных Git worktree: живой diff, общие сессии команды и контроль с телефона.',
+    'Lody 是全平台 AI Agent 工作區：沿用 Claude Code、Codex、Antigravity 等訂閱，結合桌面多開並行、原生 iOS/Android、穩定遠端控制、瀏覽器與模擬器預覽、每日筆記、Agent Role、團隊三級權限與端對端加密。',
+  ja: 'Claude Code・Codex・Antigravity・ACP を並列実行できる AI エージェントワークスペース。デスクトップ並列、ネイティブ iOS/Android、遠隔ブラウザ＆シミュレーター、デイリーノート、Agent Role、チーム権限、E2EE を統合。',
+  ko: 'Claude Code, Codex, Antigravity 및 ACP 에이전트를 데스크톱과 네이티브 iOS/Android에서 병렬 실행하세요. 안정적인 원격 제어, 브라우저 및 시뮬레이터, 데일리 노트, Agent Role, 3단계 팀 권한과 E2EE 지원.',
+  es: 'Ejecuta Claude Code, Codex, Antigravity y agentes ACP en paralelo en escritorio y apps nativas iOS/Android. Control remoto estable, navegador y simuladores remotos, Notas diarias, Agent Roles, permisos de equipo y E2EE.',
+  fr: 'Exécutez Claude Code, Codex, Antigravity et ACP en parallèle sur ordinateur et mobile natif iOS/Android. Contrôle à distance stable, navigateur et simulateurs distants, Notes quotidiennes, Agent Roles, permissions d’équipe et E2EE.',
+  ru: 'Запускайте Claude Code, Codex, Antigravity и ACP параллельно на десктопе и нативных iOS/Android. Стойкий удалённый контроль, удалённый браузер и симуляторы, ежедневные заметки, Agent Roles, права команды и E2EE.',
 };
 
 const PAGE_TITLE_BY_LOCALE: Record<LandingSeoLocale, string> = {
-  en: 'Lody — Team Workspace for Parallel AI Coding Agents',
-  zh: 'Lody — AI 编程 Agent 团队工作区：并行多开与手机协同',
-  'zh-hant': 'Lody — AI 程式設計 Agent 團隊工作區：並行開發與行動協作',
-  ja: 'Lody — AI コーディングエージェント並列実行チームワークスペース',
-  ko: 'Lody — AI 코딩 에이전트 병렬 실행 팀 워크스페이스',
-  es: 'Lody — Espacio de trabajo para agentes de código IA en paralelo',
-  fr: 'Lody — Espace d’équipe pour agents de code IA en parallèle',
-  ru: 'Lody — ИИ-агенты разработки: командное пространство',
+  en: 'Lody: AI Agent Workspace for Desktop & Native Mobile',
+  zh: 'Lody：AI Agent 工作区，桌面并行、原生手机与团队协作',
+  'zh-hant': 'Lody：AI Agent 工作區，桌面並行、原生行動與團隊協作',
+  ja: 'Lody：AI エージェントワークスペース（デスクトップ＆モバイル）',
+  ko: 'Lody: AI 에이전트 워크스페이스 (데스크톱 및 네이티브 모바일)',
+  es: 'Lody: Espacio de trabajo para agentes IA en escritorio y móvil',
+  fr: 'Lody : Espace de travail pour agents IA sur ordinateur et mobile',
+  ru: 'Lody: Рабочее пространство для ИИ-агентов',
 };
 
 const OFFERS_DESCRIPTION_BY_LOCALE: Record<LandingSeoLocale, string> = {
-  en: 'Free tier and Plus plans available',
-  zh: '提供免费版与 Plus 等方案',
-  'zh-hant': '提供免費版與 Plus 等方案',
-  ja: '無料プランと Plus プランを提供',
-  ko: '무료 플랜 및 Plus 요금제 제공',
-  es: 'Planes Free y Plus disponibles',
-  fr: 'Offre gratuite et forfaits Plus disponibles',
-  ru: 'Доступны бесплатный тариф и планы Plus',
+  en: 'Free tier and Plus plans; bring your own agent subscriptions',
+  zh: '提供免费版与 Plus 方案，直接沿用已有 Agent 订阅',
+  'zh-hant': '提供免費版與 Plus 方案，直接沿用既有 Agent 訂閱',
+  ja: '無料プランと Plus プランを提供（既存サブスクリプション利用可）',
+  ko: '무료 및 Plus 플랜 제공(기존 구독 연동 가능)',
+  es: 'Planes Free y Plus; usa tus propias suscripciones',
+  fr: 'Offre gratuite et forfaits Plus ; utilisez vos abonnements',
+  ru: 'Бесплатный тариф и планы Plus со своими подписками',
 };
 
 const LANDING_URL_BY_LOCALE: Record<LandingSeoLocale, string> = {
@@ -623,29 +676,63 @@ export function landingPageTitle(locale: LandingSeoLocale): string {
   return PAGE_TITLE_BY_LOCALE[locale];
 }
 
-/** SoftwareApplication JSON-LD for crawlers and AI agents (no JS required). */
+/**
+ * Single `@graph` JSON-LD document (Organization + WebSite +
+ * SoftwareApplication) emitted in static HTML for search engines and AI crawlers.
+ */
 export function landingJsonLd(locale: LandingSeoLocale): Record<string, unknown> {
   const features = landingFeatures(locale);
+  const url = LANDING_URL_BY_LOCALE[locale];
+  const inLanguage = IN_LANGUAGE_BY_LOCALE[locale];
+  const description = landingMetaDescription(locale);
+
   return {
     '@context': 'https://schema.org',
-    '@type': 'SoftwareApplication',
-    name: 'Lody',
-    applicationCategory: 'DeveloperApplication',
-    operatingSystem: 'macOS, Windows, Linux, iOS, Android, Web',
-    inLanguage: IN_LANGUAGE_BY_LOCALE[locale],
-    url: LANDING_URL_BY_LOCALE[locale],
-    description: landingMetaDescription(locale),
-    offers: {
-      '@type': 'Offer',
-      price: '0',
-      priceCurrency: 'USD',
-      description: OFFERS_DESCRIPTION_BY_LOCALE[locale],
-    },
-    featureList: features.map((f) => f.name),
-    about: features.map((f) => ({
-      '@type': 'Thing',
-      name: f.name,
-      description: f.description,
-    })),
+    '@graph': [
+      {
+        '@type': 'Organization',
+        '@id': 'https://lody.ai/#organization',
+        name: 'Lody',
+        url: 'https://lody.ai/',
+        logo: 'https://lody.ai/_docs-assets/logo-96.png',
+        sameAs: [
+          'https://github.com/LodyAI/Lody',
+          'https://x.com/lody_ai',
+          'https://discord.gg/E8mZtMu38s',
+        ],
+      },
+      {
+        '@type': 'WebSite',
+        '@id': `${url}#website`,
+        name: 'Lody',
+        url,
+        inLanguage,
+        publisher: { '@id': 'https://lody.ai/#organization' },
+      },
+      {
+        '@type': 'SoftwareApplication',
+        '@id': `${url}#software`,
+        name: 'Lody',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'macOS, Windows, Linux, iOS, Android, Web',
+        inLanguage,
+        url,
+        downloadUrl: 'https://lody.ai/download/',
+        description,
+        publisher: { '@id': 'https://lody.ai/#organization' },
+        offers: {
+          '@type': 'Offer',
+          price: '0',
+          priceCurrency: 'USD',
+          description: OFFERS_DESCRIPTION_BY_LOCALE[locale],
+        },
+        featureList: features.map((f) => f.name),
+        about: features.map((f) => ({
+          '@type': 'Thing',
+          name: f.name,
+          description: f.description,
+        })),
+      },
+    ],
   };
 }

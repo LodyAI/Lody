@@ -26,10 +26,14 @@ builds to `site-docs/out/client`. Binding rules live in
 - `components/landing-hero-download.tsx` and `components/landing-cta-section.tsx` —
   platform-aware download and Web App links on the landing page; unknown platforms
   link to all downloads.
-- `components/home-experience.tsx` — hero, product stage (the localized, lazy
-  Storybook screenshot from `lib/landing-showcase.ts`), feature sections and CTA,
-  plus the shared hover-glow and in-view hooks.
-  Styles in `app/home.css`.
+- `components/home-experience.tsx` — hero, opening product stage (the single
+  localized, lazy Storybook screenshot from `lib/landing-showcase.ts`), bespoke
+  SVG/ASCII capability sections (`landing-team-section.tsx`,
+  `landing-daily-notes-section.tsx`, `landing-roles-section.tsx`,
+  `landing-remote-section.tsx`, `landing-mobile-section.tsx`,
+  `landing-community-section.tsx`, `landing-agents-section.tsx`,
+  `landing-security-section.tsx`), closing CTA,
+  and shared hover-glow and in-view hooks. Styles in `app/home.css`.
 - `components/ascii-jellyfish.tsx` — the hero's Canvas2D ASCII rendering of the
   Lody logo, sampled from `public/landing/lody-mark-mask.png` (a blurred, trimmed
   copy of `apps/electron/build/icon-win-transparent.png`), over a CSS dot-silhouette
