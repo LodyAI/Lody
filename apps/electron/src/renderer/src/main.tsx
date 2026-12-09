@@ -32,6 +32,7 @@ import { getIpcServices, onIpcEvent, sendIpc } from '@lody/components/lib/electr
 import { Provider } from 'jotai'
 
 import { ErrorBoundary } from '@/components/error-boundary'
+import { isPreviewFocusCaptured } from '@lody/components/lib/commands'
 import { authClient } from './auth'
 import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
@@ -48,7 +49,7 @@ const stopClientDiagnostics = installClientLog()
 import.meta.hot?.dispose(stopClientDiagnostics)
 
 // Desktop windows should not Tab-cycle a focus ring through the whole UI like a web page.
-installNativeTabBehavior()
+installNativeTabBehavior({ isPreviewFocused: isPreviewFocusCaptured })
 installResizeObserverLoopErrorHandler()
 
 const rootElement = document.getElementById('root')

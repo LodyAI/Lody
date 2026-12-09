@@ -229,7 +229,7 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -378,6 +378,8 @@ import { localProjectsLegacy } from '@lody/shared/node/local-project';
 import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
+  LiveActivitySyncCoordinator,
+  type LiveActivitySyncRequestOptions,
   type LiveActivitySummarySyncResult,
   type PermissionRequestNotificationInput,
 } from '@/lib/notifications';
@@ -539,7 +541,11 @@ import {
 } from '@/lib/local-workspace-catalog';
 import { resolveSessionLiveStatus } from './session-live-status';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
-import { truncateToolTitleForHistory } from '@lody/shared';
+import {
+  parseInlineAttachmentSpanIndex,
+  sanitizeMessageTextSpans,
+  truncateToolTitleForHistory,
+} from '@lody/shared';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import {
   combineGCSessionSources,
@@ -758,6 +764,13 @@ export interface MessageHandlerConfig {
 
   sorbetCredentials?: {
     catalog: (signal?: AbortSignal) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
+    listWithCatalog?: (
+      configId: AgentConfigId,
+      signal?: AbortSignal
+    ) => Promise<{
       credentials: Array<{ providerId: string; type: string }>;
       authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
     }>;
@@ -1036,6 +1049,7 @@ export class MessageHandler {
     SessionId,
     { lastOutputAt: number; actionToolCallId?: string; actionTitle?: string }
   >();
+  private readonly liveActivitySyncCoordinator: LiveActivitySyncCoordinator;
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
@@ -3115,6 +3129,7 @@ export class MessageHandler {
     sessionId: SessionId;
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
     issuePRMentions?: IssuePRMention[];
     replayPromptText?: string;
   }): Promise<ContentBlock[]> {
@@ -3124,27 +3139,42 @@ export class MessageHandler {
     const fileInputBlocks: Extract<SessionInputBlock, { type: 'file' }>[] = [];
     const commentRefTexts: string[] = [];
     const visualAnnotationRefTexts: string[] = [];
+    const attachmentSlots: Array<
+      | { kind: 'local'; primaryBlocks: ContentBlock[]; repeatBlocks: ContentBlock[] }
+      | { kind: 'image'; orderIndex: number }
+      | { kind: 'file'; orderIndex: number }
+    > = [];
 
     for (const block of args.inputBlocks) {
       if (block.type === 'local_attachment') {
         if (this.encryptedAttachments || args.requesterUserId !== this.userId)
           throw new Error('Local attachment paths require the machine owner');
         const resolved = await resolveLocalAttachment(block, this.machineId);
+        const primary: ContentBlock[] = [];
         if (block.kind === 'image') {
           if (resolved.sizeBytes > 20 * 1024 * 1024)
             throw new Error('Local image exceeds image input limit');
-          localAttachmentBlocks.push({
+          const imageBlock: ContentBlock = {
             type: 'image',
             mimeType: block.mimeType,
             data: (await fs.promises.readFile(resolved.path)).toString('base64'),
-          });
+          };
+          localAttachmentBlocks.push(imageBlock);
+          primary.push(imageBlock);
         }
-        localAttachmentBlocks.push({
+        const linkBlock: ContentBlock = {
           type: 'resource_link',
           uri: pathToFileURL(resolved.path).href,
           name: block.fileName,
           mimeType: block.mimeType,
           size: resolved.sizeBytes,
+        };
+        localAttachmentBlocks.push(linkBlock);
+        primary.push(linkBlock);
+        attachmentSlots.push({
+          kind: 'local',
+          primaryBlocks: primary,
+          repeatBlocks: [linkBlock],
         });
         continue;
       }
@@ -3167,11 +3197,15 @@ export class MessageHandler {
       }
 
       if (block.type === 'file') {
+        const orderIndex = fileInputBlocks.length;
         fileInputBlocks.push(block);
+        attachmentSlots.push({ kind: 'file', orderIndex });
         continue;
       }
 
+      const orderIndex = imageInputBlocks.length;
       imageInputBlocks.push(block);
+      attachmentSlots.push({ kind: 'image', orderIndex });
     }
 
     // Download prompt images in parallel so multi-image turns do not pay per-image RTT serially.
@@ -3222,9 +3256,10 @@ export class MessageHandler {
     // through a baseline ACP resource_link so agents can read/re-upload the file
     // by path when they need to echo or transform it.
     const imageAttachmentBlocks: ContentBlock[] = [];
+    const imageResourceLinksPerSlot: ContentBlock[][] = [];
     for (const attachment of imagePromptAttachments) {
       if (attachment.localPath) {
-        imageAttachmentBlocks.push({
+        const linkBlock: ContentBlock = {
           type: 'resource_link',
           uri: pathToFileURL(attachment.localPath).href,
           name: this.resolveSessionImageAttachmentFileName(
@@ -3233,14 +3268,16 @@ export class MessageHandler {
           ),
           mimeType: attachment.downloaded.mimeType,
           size: attachment.downloaded.sizeBytes,
-        });
+        };
+        imageAttachmentBlocks.push(linkBlock);
+        imageResourceLinksPerSlot.push([linkBlock]);
       } else {
-        imageAttachmentBlocks.push(
-          ...(await this.materializeSessionImageAttachments({
-            sessionId: args.sessionId,
-            imageBlocks: [attachment],
-          }))
-        );
+        const links = await this.materializeSessionImageAttachments({
+          sessionId: args.sessionId,
+          imageBlocks: [attachment],
+        });
+        imageAttachmentBlocks.push(...links);
+        imageResourceLinksPerSlot.push(links);
       }
     }
 
@@ -3258,18 +3295,19 @@ export class MessageHandler {
       this.readReplyContextHeader(args.workspaceId, args.sessionId, args.userTurnId),
       this.readProjectFactsDeltaHeader(args.workspaceId, args.sessionId, args.userTurnId),
     ]);
-    const allTextParts = [
+    const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
-      ...textParts,
     ];
-    const textPrompt = appendIssuePrMentionsToPrompt(
+    const allTextParts = [...prefixParts, ...textParts];
+    const untrimmedTextPrompt = appendIssuePrMentionsToPrompt(
       allTextParts.join('\n\n'),
       args.issuePRMentions
-    ).trim();
+    );
+    const textPrompt = untrimmedTextPrompt.trim();
 
     const hasCurrentRequestContent =
       localAttachmentBlocks.length > 0 ||
@@ -3277,6 +3315,105 @@ export class MessageHandler {
       fileAttachmentBlocks.length > 0 ||
       textPrompt.length > 0;
     const replayText = args.replayPromptText?.trim() ?? '';
+
+    const preparedTurnAttachments = attachmentSlots.map((slot) => {
+      if (slot.kind === 'local') {
+        return { primaryBlocks: slot.primaryBlocks, repeatBlocks: slot.repeatBlocks };
+      }
+      if (slot.kind === 'image') {
+        const image = imagePromptAttachments[slot.orderIndex]!;
+        const links = imageResourceLinksPerSlot[slot.orderIndex] ?? [];
+        return {
+          primaryBlocks: [image.downloaded.block, ...links],
+          repeatBlocks: [...links],
+        };
+      }
+      const fileBlock = fileAttachmentBlocks[slot.orderIndex];
+      return {
+        primaryBlocks: fileBlock ? [fileBlock] : [],
+        repeatBlocks: fileBlock ? [fileBlock] : [],
+      };
+    });
+
+    const authoredSource = args.authoredInputBlocks ?? args.inputBlocks;
+    const authoredTextBlocks = authoredSource.filter(
+      (block): block is Extract<SessionInputBlock, { type: 'text' }> =>
+        block.type === 'text' && block.text.trim().length > 0
+    );
+    if (
+      preparedTurnAttachments.length > 0 &&
+      authoredTextBlocks.length === 1 &&
+      textParts.length > 0 &&
+      textPrompt.length > 0
+    ) {
+      const authoredBlock = authoredTextBlocks[0]!;
+      const authoredText = authoredBlock.text;
+      const sanitizedSpans = sanitizeMessageTextSpans(authoredText, authoredBlock.spans);
+      const attachmentSpans = (sanitizedSpans ?? []).flatMap((span) => {
+        if (span.kind !== 'attachment') return [];
+        const index = parseInlineAttachmentSpanIndex(span.target);
+        return index !== null && index >= 0 && index < preparedTurnAttachments.length
+          ? [{ span, index }]
+          : [];
+      });
+      if (attachmentSpans.length > 0) {
+        const executionBody = textParts.join('\n\n');
+        const offsetInBody = executionBody.startsWith(authoredText)
+          ? 0
+          : executionBody.endsWith(authoredText)
+            ? executionBody.length - authoredText.length
+            : executionBody.indexOf(authoredText);
+        const leadingTrimCount =
+          untrimmedTextPrompt.length - untrimmedTextPrompt.trimStart().length;
+        const prefixLen = prefixParts.length > 0 ? prefixParts.join('\n\n').length + 2 : 0;
+        const authoredOffset = offsetInBody >= 0 ? prefixLen + offsetInBody - leadingTrimCount : -1;
+        if (
+          authoredOffset >= 0 &&
+          textPrompt.slice(authoredOffset, authoredOffset + authoredText.length) === authoredText
+        ) {
+          const promptBlocks: ContentBlock[] = [];
+          if (replayText) {
+            promptBlocks.push({
+              type: 'text',
+              text: hasCurrentRequestContent
+                ? `${replayText}\n\n=== Current Request ===`
+                : replayText,
+            });
+          }
+          const referencedIndices = new Set(attachmentSpans.map((entry) => entry.index));
+          for (let idx = 0; idx < preparedTurnAttachments.length; idx += 1) {
+            if (!referencedIndices.has(idx)) {
+              promptBlocks.push(...preparedTurnAttachments[idx]!.primaryBlocks);
+            }
+          }
+          const emittedPrimary = new Set<number>();
+          let cursor = 0;
+          for (const { span, index } of attachmentSpans) {
+            const sliceEnd = authoredOffset + span.end;
+            const textSlice = textPrompt.slice(cursor, sliceEnd);
+            if (textSlice.trim().length > 0) {
+              promptBlocks.push({ type: 'text', text: textSlice });
+            }
+            const prepared = preparedTurnAttachments[index]!;
+            if (!emittedPrimary.has(index)) {
+              emittedPrimary.add(index);
+              promptBlocks.push(...prepared.primaryBlocks);
+            } else {
+              promptBlocks.push(...prepared.repeatBlocks);
+            }
+            cursor = sliceEnd;
+          }
+          const tailSlice = textPrompt.slice(cursor);
+          if (tailSlice.trim().length > 0) {
+            promptBlocks.push({ type: 'text', text: tailSlice });
+          }
+          if (promptBlocks.length === 0) {
+            throw new Error('Prompt content is empty');
+          }
+          return promptBlocks;
+        }
+      }
+    }
 
     const promptBlocks: ContentBlock[] = [];
     if (replayText) {
@@ -4075,6 +4212,24 @@ export class MessageHandler {
     this.cloudPort = config.cloudPort;
     this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
+    this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
+      buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),
+      sendSummary: async (userId, summary) => {
+        if (!this.notificationService) {
+          return { sent: false, reason: 'notifications_disabled' };
+        }
+        return await this.notificationService.syncLiveActivitySummary({
+          workspaceId: this.workspaceId,
+          userId,
+          ...summary,
+        });
+      },
+      onError: (userId, error) => {
+        this.logger.debug(
+          `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
+        );
+      },
+    });
     this.usageTrackingService = this.cloudPort.usage;
     this.localProjectControlService = new LocalProjectControlService(this.logger);
     this.codeCollabV2DiffStore = new CodeCollabV2DiffStore(this.workspaceId);
@@ -4258,9 +4413,19 @@ export class MessageHandler {
         syncWorkspaceGitState: async (sessionId, session, signal) =>
           await this.turnPostProcessingService.syncWorkspaceGitState(sessionId, session, signal),
         onTurnOutcome: async (fact) => {
-          if (this.deletedSessionIds.has(fact.sessionId)) return;
+          if (this.deletedSessionIds.has(fact.sessionId)) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const attention = projectTurnAttention(fact);
-          if (!attention) return;
+          if (!attention) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const { scope, source, outcome } = attention;
           const presentation = await this.buildNotificationPresentation(
             source.sessionId,
@@ -5370,13 +5535,12 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote:
-                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8247,13 +8411,12 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote:
-                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -9970,6 +10133,15 @@ export class MessageHandler {
           try {
             const { SorbetCredentialsResultSchema } =
               await import('@lody/shared/local-machine-rpc');
+            if (request.params.configId && this.sorbetCredentials.listWithCatalog) {
+              return SorbetCredentialsResultSchema.parse({
+                type: 'sorbet/credentials-list',
+                ...(await this.sorbetCredentials.listWithCatalog(
+                  request.params.configId as AgentConfigId,
+                  signal
+                )),
+              });
+            }
             const credentials = request.params.configId
               ? await this.sorbetCredentials.list(request.params.configId as AgentConfigId, signal)
               : [];
@@ -13394,7 +13566,7 @@ export class MessageHandler {
             presentation,
           });
       });
-      void this.syncLiveActivitySummary(permissionUserId);
+      void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
     // Track when permission was requested for duration calculation
@@ -13586,7 +13758,7 @@ export class MessageHandler {
           ) {
             await doc.setStatus(SessionStatusFactory.running());
             this.setSessionActivePresencePhase(sessionId, 'thinking');
-            void this.syncLiveActivitySummary(permissionUserId);
+            void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
           }
         } catch (error) {
           this.logger.debug(
@@ -13821,31 +13993,27 @@ export class MessageHandler {
       };
     }
 
-    const profileStore = getCodexProfileStore();
-    if (
-      provider &&
-      !provider.codexAuth &&
-      (await profileStore.isAccountBound({
-        workspaceId: this.workspaceId,
-        machineId: this.machineId,
-        configId: provider.id,
-      }))
-    ) {
-      return {
-        ok: false,
-        message: 'Codex account reference is missing for this provider.',
-      };
+    let managedProfile: ResolvedManagedProfile | undefined;
+    if (provider) {
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.workspaceId, machineId: this.machineId },
+          provider
+        );
+      } catch (error) {
+        if (error instanceof MissingBoundAccountProfileError) {
+          return { ok: false, message: error.message };
+        }
+        throw error;
+      }
     }
-    const codexProfile = provider?.codexAuth
-      ? await profileStore.resolve(this.workspaceId, provider)
-      : undefined;
 
     return {
       ok: true,
       launch: {
         agentConfigId: provider?.id,
         magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
         cliType,
         agentType,
         customAcp: overrides?.customAcp ?? provider?.customAcp,
@@ -14729,6 +14897,7 @@ export class MessageHandler {
     ]);
     this.logger.debug('Cleaning up message handler resources');
     this.cleanedUp = true;
+    this.liveActivitySyncCoordinator.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
     if (this.machineRpcServerRetryTimer) {
@@ -14937,7 +15106,10 @@ export class MessageHandler {
     return liveStatuses;
   }
 
-  private async buildLiveActivitySummary(userId: string): Promise<LiveActivitySummary> {
+  private async buildLiveActivitySummary(
+    userId: string,
+    previousItems: readonly LiveActivityConversationItem[] = []
+  ): Promise<LiveActivitySummary> {
     const sessionMetas = (
       await Promise.all(
         [...this.workspaceDocument.sessions.values()].map(async (sessionDoc) => {
@@ -14964,6 +15136,7 @@ export class MessageHandler {
       formatUpdatedAt: (updatedAt) => formatLiveActivityUpdatedAt(updatedAt, nowMs),
       maxItems: 4,
       liveSessionStatuses,
+      previousItems,
     });
     const statusCounts = countLiveActivityConversationStatuses({
       sessions: sessionMetas,
@@ -15000,24 +15173,14 @@ export class MessageHandler {
     return summary;
   }
 
-  private async syncLiveActivitySummary(userId: string): Promise<LiveActivitySummarySyncResult> {
+  private async syncLiveActivitySummary(
+    userId: string,
+    options?: LiveActivitySyncRequestOptions
+  ): Promise<LiveActivitySummarySyncResult> {
     if (!this.notificationService) {
       return { sent: false, reason: 'notifications_disabled' };
     }
-
-    try {
-      const summary = await this.buildLiveActivitySummary(userId);
-      return await this.notificationService.syncLiveActivitySummary({
-        workspaceId: this.workspaceId,
-        userId,
-        ...summary,
-      });
-    } catch (error) {
-      this.logger.debug(
-        `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
-      );
-      return { sent: false, reason: 'summary_build_failed' };
-    }
+    return await this.liveActivitySyncCoordinator.sync(userId, options);
   }
 
   /**
@@ -15340,4 +15503,9 @@ export class MessageHandler {
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import {
+  MissingBoundAccountProfileError,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '@/agent/managed-profile';

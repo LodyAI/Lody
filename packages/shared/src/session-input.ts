@@ -512,6 +512,24 @@ export const normalizeSessionInputBlocks = (
   return [{ type: 'text', text: trimmedFallback }];
 };
 
+/**
+ * Drop only `kind: 'attachment'` UI spans when targeting an older daemon whose
+ * strict `MessageTextSpanSchema` predates `inlineAttachments` v1. The rewritten
+ * positional text (`[Image #1: …]`) and all attachment blocks remain intact.
+ */
+export const stripInlineAttachmentSpansFromInputBlocks = (
+  inputBlocks: readonly SessionInputBlock[]
+): SessionInputBlock[] =>
+  inputBlocks.map((block) => {
+    if (block.type !== 'text' || !block.spans?.some((span) => span.kind === 'attachment')) {
+      return block;
+    }
+    const remaining = block.spans.filter((span) => span.kind !== 'attachment');
+    return remaining.length > 0
+      ? { type: 'text', text: block.text, spans: remaining }
+      : { type: 'text', text: block.text };
+  });
+
 export const extractPromptPreviewFromInputBlocks = (
   inputBlocks: readonly SessionInputBlock[]
 ): string => {

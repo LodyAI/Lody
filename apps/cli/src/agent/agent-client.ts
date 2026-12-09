@@ -113,6 +113,7 @@ import {
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { assembleV1SessionPorts, type V1WireConnection } from './drivers/v1/v1-driver';
 import {
+  V1AntigravityPlanTracker,
   V1CodexRetryTracker,
   buildV1LegacyQuestionCompatMeta,
   getBuiltinToolPermissionOutcome,
@@ -619,6 +620,7 @@ export class AgentClient {
   private activitySnapshot: SessionActivitySnapshot | null = null;
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private readonly codexRetryTracker: V1CodexRetryTracker;
+  private readonly antigravityPlanTracker = new V1AntigravityPlanTracker();
   logger: Logger;
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
@@ -694,6 +696,7 @@ export class AgentClient {
     if (prev.kind === 'v2') {
       void prev.mcpBridgeRegistration?.dispose().catch(() => {});
     }
+    this.antigravityPlanTracker.clear();
     prev.connection.close();
   }
 
@@ -1019,10 +1022,17 @@ export class AgentClient {
       return;
     }
 
-    const notification = normalizeV1AntigravityToolNotification(
+    const isAntigravity = this.isAntigravityServer();
+    const normalized = normalizeV1AntigravityToolNotification(
       parseSessionNotification(params),
-      this.isAntigravityServer()
+      isAntigravity
     );
+    const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
+    if (planTranslation.kind === 'drop') {
+      return;
+    }
+    const notification =
+      planTranslation.kind === 'replace' ? planTranslation.notification : normalized;
 
     if (notification.update.sessionUpdate === 'available_commands_update') {
       this.availableCommands = notification.update.availableCommands.map(
@@ -2081,6 +2091,7 @@ export class AgentClient {
     this.disposeActiveTransport();
     this.availableCommands = undefined;
     this.antigravitySessionCwd = null;
+    this.antigravityPlanTracker.clear();
     this.activitySnapshot = null;
     this.markSubagentsDisconnected();
     this.subagentSnapshots.clear();
@@ -2814,6 +2825,7 @@ export class AgentClient {
     const currentWork = this.getNativeWork();
     if (previousWork !== currentWork) this.options.onNativeWorkChanged?.(currentWork);
     this.devinSubagentTaskIds.clear();
+    this.antigravityPlanTracker.clear();
     this.authenticationRequired = false;
     this.logger.debug(
       `[${this.options.sessionId}] Adopted replacement ACP session: ${sessionResponse.sessionId}`

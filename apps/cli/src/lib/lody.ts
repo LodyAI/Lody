@@ -402,6 +402,7 @@ export class Lody {
           streamsTokens: e2ee?.tokens ?? options.cloudPort.streamsTokens,
           encryptedWorkspace: e2ee,
           cloudBilling: options.cloudPort.billing,
+          localMachineId: options.machineId,
           ownerHistoryRouter,
           onStorageWriteFailure: options.onStorageWriteFailure,
         })

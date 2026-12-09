@@ -15,7 +15,13 @@ import { SessionPreviewPreload } from '../src/components/sessions/session-previe
 import { clearManagedPreviewFrame } from '../src/components/sessions/managed-preview-frame-cache';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { writeTextToClipboard } from '../src/lib/clipboard';
+import { toast } from '@/lib/toast';
 import * as Resume from '../src/components/sessions/session-browser-resume-state';
+import {
+  enterPreviewFocus,
+  isPreviewFocusCaptured,
+  resetPreviewFocusCaptureForTest,
+} from '../src/lib/commands/preview-focus-capture';
 
 const pubRender = vi.hoisted(() => vi.fn());
 let lastMgdNav: ((url: string) => void) | null = null;
@@ -34,12 +40,14 @@ vi.mock('../src/components/sessions/public-browser-surface', () => ({
   PublicBrowserSurface: (p: {
     navigationRequest: { id: number; url: string } | null;
     onStateChange: (s: S.ElectronPublicBrowserState) => void;
+    focusCapture?: { id: string };
   }) => (
     pubRender(p),
     createElement('div', {
       'data-testid': 'public-browser',
       'data-url': p.navigationRequest?.url ?? '',
       'data-navigation-request-id': p.navigationRequest?.id ?? 'restore',
+      'data-focus-capture-id': p.focusCapture?.id ?? '',
     })
   ),
 }));
@@ -48,12 +56,14 @@ vi.mock('../src/components/sessions/managed-preview-surface', () => ({
     viewerUrl: string;
     logicalUrl: string;
     onNavigationRequest: (u: string) => void;
+    focusCapture?: { id: string };
   }) => (
     (lastMgdNav = p.onNavigationRequest),
     createElement('div', {
       'data-testid': 'managed-preview',
       'data-viewer-url': p.viewerUrl,
       'data-logical-url': p.logicalUrl,
+      'data-focus-capture-id': p.focusCapture?.id ?? '',
     })
   ),
 }));
@@ -916,5 +926,166 @@ describe('SessionBrowserPanel controller', () => {
       true,
       'https://preload-fast.trycloudflare.com/dashboard?mode=dev',
     ]);
+  });
+
+  it('shows docked preview focus indicator, captures shortcuts, and exits via the Esc pill', async () => {
+    resetPreviewFocusCaptureForTest();
+    const t = mkRt({ plane: 'local' });
+    const el = await mountPanel(t.runtime);
+    await enterAddr(el, 'https://example.com/');
+
+    const latestPubProps = pubRender.mock.calls.at(-1)?.[0] as {
+      focusCapture?: { id: string };
+    };
+    const focusId = latestPubProps.focusCapture?.id;
+    expect(focusId).toBeTruthy();
+    expect(q(el, '[data-testid="preview-focus-indicator"]')).toBeNull();
+
+    const onExit = vi.fn();
+    await act(async () => {
+      enterPreviewFocus(focusId!, { source: 'native-web-contents', onExit });
+    });
+    const indicator = q<HTMLButtonElement>(el, '[data-testid="preview-focus-indicator"]');
+    expect(indicator).not.toBeNull();
+    expect(q(el, '[data-lody-preview-focused="true"]')).not.toBeNull();
+    expect(isPreviewFocusCaptured(focusId)).toBe(true);
+
+    await act(async () => {
+      indicator?.click();
+    });
+    expect(onExit).toHaveBeenCalledTimes(1);
+    expect(q(el, '[data-testid="preview-focus-indicator"]')).toBeNull();
+    expect(q(el, '[data-lody-preview-focused="true"]')).toBeNull();
+    expect(isPreviewFocusCaptured(focusId)).toBe(false);
+    resetPreviewFocusCaptureForTest();
+  });
+
+  it('makes Electron preview status errors selectable and copyable with feedback while keeping restore', async () => {
+    vi.useFakeTimers();
+    window.__LODY_ELECTRON__ = true;
+    const tunnelError = 'Preview tunnel failed: cloudflared exited (1)';
+    const failedConn: S.PreviewConnection = {
+      status: 'failed',
+      target: tgt,
+      updatedAt: 2,
+      error: {
+        stage: 'create',
+        errorCode: 'tunnel_creation_failed',
+        message: tunnelError,
+        retryable: true,
+      },
+    };
+    const t = mkRt({
+      plane: 'local',
+      createPreview: async () =>
+        ({
+          type: 'session/preview-create_response',
+          sessionId: sid,
+          success: false,
+          message: tunnelError,
+          connection: failedConn,
+        }) as S.SessionPreviewCreateResponse,
+    });
+    const el = await mountPanel(t.runtime);
+    await enterAddr(el, DASH);
+    expect(viewer(el)).toBe(localEp.viewerUrl);
+
+    await clickBtn(el, 'Share preview');
+    expect(viewer(el)).toBe(localEp.viewerUrl);
+
+    const bannerText = q(el, '[role="alert"] [data-text-selectable]');
+    expect(bannerText?.textContent).toBe(tunnelError);
+
+    const trigger = q<HTMLButtonElement>(el, '[data-testid="preview-status-trigger"]');
+    expect(trigger).not.toBeNull();
+    await actFlush(() => trigger!.click());
+
+    const popover = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(popover).not.toBeNull();
+    expect(popover?.textContent).toContain('Preview unavailable');
+    expect(popover?.textContent).toContain('Local viewing continues; remote sharing is unavailable.');
+
+    const diagText = q<HTMLElement>(popover!, '[data-testid="preview-diagnostic-text"]');
+    expect(diagText?.textContent).toBe(tunnelError);
+    expect(diagText?.hasAttribute('data-text-selectable')).toBe(true);
+
+    const copyBtn = q<HTMLButtonElement>(popover!, '[data-testid="preview-diagnostic-copy"]');
+    expect(copyBtn?.getAttribute('aria-label')).toBe('Copy error');
+    expect(copyBtn?.disabled).toBe(false);
+
+    vi.mocked(writeTextToClipboard).mockClear();
+    vi.mocked(writeTextToClipboard).mockResolvedValueOnce(true);
+    await actFlush(() => {
+      copyBtn!.focus();
+      copyBtn!.click();
+    });
+    expect(writeTextToClipboard).toHaveBeenCalledWith(tunnelError);
+    expect(copyBtn?.getAttribute('aria-label')).toBe('Copied');
+    expect(copyBtn?.getAttribute('data-copied')).toBe('true');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(copyBtn?.getAttribute('aria-label')).toBe('Copy error');
+    expect(copyBtn?.getAttribute('data-copied')).toBeNull();
+
+    const restoreBtn = btnText(popover!, 'Restore preview');
+    expect(restoreBtn?.disabled).toBe(false);
+    t.create.mockResolvedValueOnce({
+      type: 'session/preview-create_response',
+      sessionId: sid,
+      success: true,
+      connection: remConn,
+    } as S.SessionPreviewCreateResponse);
+    await actFlush(() => restoreBtn!.click());
+    expect(t.create).toHaveBeenLastCalledWith(
+      mid,
+      sid,
+      'user-1',
+      tgt,
+      expect.objectContaining({ target: tgt }),
+      { restart: true }
+    );
+  });
+
+  it('copies exact long multiline preview errors and surfaces clipboard failures cleanly', async () => {
+    const multilineError = [
+      'Preview tunnel failed: cloudflared exited (1)',
+      'ERR dial tcp 127.0.0.1:5173: connect: connection refused',
+      `detail=${'a'.repeat(180)}`,
+    ].join('\n');
+    const failedConn: S.PreviewConnection = {
+      status: 'failed',
+      target: tgt,
+      updatedAt: 2,
+      error: {
+        stage: 'create',
+        errorCode: 'tunnel_creation_failed',
+        message: multilineError,
+        retryable: true,
+      },
+    };
+    const t = mkRt({ preview: { connection: failedConn } });
+    const el = await mountPanel(t.runtime);
+
+    const diagText = q<HTMLElement>(el, '[data-testid="preview-diagnostic-text"]');
+    expect(diagText?.textContent).toBe(multilineError);
+    expect(diagText?.hasAttribute('data-text-selectable')).toBe(true);
+
+    const copyBtn = q<HTMLButtonElement>(el, '[data-testid="preview-diagnostic-copy"]');
+    expect(copyBtn).not.toBeNull();
+
+    vi.mocked(writeTextToClipboard).mockClear();
+    vi.mocked(writeTextToClipboard).mockResolvedValueOnce(true);
+    await actFlush(() => copyBtn!.click());
+    expect(writeTextToClipboard).toHaveBeenCalledWith(multilineError);
+    expect(copyBtn?.getAttribute('data-copied')).toBe('true');
+
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(writeTextToClipboard).mockResolvedValueOnce(false);
+    await actFlush(() => copyBtn!.click());
+    expect(copyBtn?.getAttribute('data-copied')).toBeNull();
+    expect(toast.error).toHaveBeenCalledWith('Failed to copy error');
+    expect(el.textContent).toContain('Failed to copy error');
   });
 });

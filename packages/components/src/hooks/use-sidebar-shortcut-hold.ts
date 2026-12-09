@@ -6,6 +6,10 @@ import {
   sidebarShortcutOverlayActiveAtom,
   type SidebarShortcutPlatform,
 } from '@/atoms/sidebar-shortcuts';
+import {
+  isPreviewFocusCaptured,
+  subscribePreviewFocusCapture,
+} from '@/lib/commands/preview-focus-capture';
 
 export type UseSidebarShortcutHoldOptions = {
   /** Whether modifier-hold detection is enabled (e.g. disabled on mobile). */
@@ -78,6 +82,10 @@ export function useSidebarShortcutHold({
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isPreviewFocusCaptured()) {
+        reset();
+        return;
+      }
       const platform = store.get(resolvedSidebarShortcutPlatformAtom);
       const isActive = store.get(sidebarShortcutOverlayActiveAtom);
 
@@ -129,6 +137,10 @@ export function useSidebarShortcutHold({
       if (document.hidden) reset();
     };
 
+    const unsubscribePreviewFocus = subscribePreviewFocusCapture(() => {
+      if (isPreviewFocusCaptured()) reset();
+    });
+
     window.addEventListener('keydown', onKeyDown, { capture: true });
     window.addEventListener('keyup', onKeyUp, { capture: true });
     window.addEventListener('blur', reset);
@@ -137,6 +149,7 @@ export function useSidebarShortcutHold({
 
     return () => {
       reset();
+      unsubscribePreviewFocus();
       window.removeEventListener('keydown', onKeyDown, { capture: true });
       window.removeEventListener('keyup', onKeyUp, { capture: true });
       window.removeEventListener('blur', reset);

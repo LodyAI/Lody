@@ -151,6 +151,7 @@ import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
+import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { resolveProgrammaticTurnAgentRole } from '@/lib/composer-agent-roles';
@@ -217,6 +218,7 @@ import {
   isAgentSwitchedEntry,
   isSessionGoalCleared,
   isSessionGoalActive,
+  machineSupportsInlineAttachments,
   machineSupportsScheduledMessagesProtocol,
   machineSupportsMessageQuotes,
   normalizeSessionInputBlocks,
@@ -224,6 +226,7 @@ import {
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   resolveSessionConversationSourceFence,
+  stripInlineAttachmentSpansFromInputBlocks,
   resolveVisibleSessionGoal,
   resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
@@ -4652,12 +4655,12 @@ export const SessionChatInterface = memo(
         }
 
         const originalBlocks = historyItemsToInputBlocks(message.items);
-        const inputBlocks: SessionInputBlock[] = [];
+        const rawInputBlocks: SessionInputBlock[] = [];
         let replacedText = false;
         for (const block of originalBlocks) {
           if (block.type === 'text') {
             if (!replacedText) {
-              inputBlocks.push({
+              rawInputBlocks.push({
                 type: 'text',
                 text: nextText,
                 ...(submission.spans ? { spans: submission.spans } : {}),
@@ -4666,15 +4669,18 @@ export const SessionChatInterface = memo(
             }
             continue;
           }
-          inputBlocks.push(block);
+          rawInputBlocks.push(block);
         }
         if (!replacedText) {
-          inputBlocks.push({
+          rawInputBlocks.push({
             type: 'text',
             text: nextText,
             ...(submission.spans ? { spans: submission.spans } : {}),
           });
         }
+        const inputBlocks = !machineSupportsInlineAttachments(sessionMachine)
+          ? stripInlineAttachmentSpansFromInputBlocks(rawInputBlocks)
+          : rawInputBlocks;
 
         const originalConfig = normalizeSessionTurnInputConfig(message.inputConfig) ?? {};
         const inputConfig: SessionTurnInputConfig = {
@@ -4946,7 +4952,7 @@ export const SessionChatInterface = memo(
         return undefined;
       }
       const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.defaultPrevented) {
+        if (event.defaultPrevented || isPreviewFocusCaptured()) {
           return;
         }
         // Exact chord only: ⌘F (macOS) / Ctrl+F (Windows/Linux). Refuse any extra

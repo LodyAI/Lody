@@ -1,6 +1,6 @@
 import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
-import type { SessionBackend, SessionTranscriptSource } from '@/session/session-backend';
+import type { SessionHistoryReadPort, SessionTranscriptSource } from '@/session/session-backend';
 import {
   readProjectDefaultMcpIds,
   syncMcpCatalog,
@@ -793,7 +793,7 @@ export function selectSessionTranscriptEntries(
  * reads back from the tail only and reports `hasMore` alone.
  */
 export async function readSessionTranscript(
-  backend: Pick<SessionBackend, 'readHistory'> & SessionTranscriptSource,
+  backend: Pick<SessionHistoryReadPort, 'readHistory'> & SessionTranscriptSource,
   options: { all?: boolean; limit?: number; reverse?: boolean }
 ): Promise<{ total?: number; hasMore: boolean; entries: SessionTranscriptEntry[] }> {
   if (options.all) {

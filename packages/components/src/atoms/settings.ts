@@ -439,6 +439,14 @@ export const botModeFeatureEnabledAtom = atom(
   (get) => get(lodyAgentFeatureEnabledAtom) && get(botModeBetaEnabledAtom)
 );
 
+export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
+
+export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
+  LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-internal-extensions-beta-enabled',
   false,

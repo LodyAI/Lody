@@ -26,6 +26,64 @@ const styles = stylex.create({
     paddingInline: '6px',
     paddingBottom: '6px',
     paddingTop: 'calc(0.375rem + var(--safe-area-top))',
+    transitionProperty: 'background-color',
+    transitionDuration: {
+      default: '160ms',
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  toolbarFocused: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary)) 6%, transparent)',
+  },
+  focusPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    flexShrink: 0,
+    height: '24px',
+    paddingInline: '8px',
+    marginInlineEnd: '2px',
+    borderRadius: '9999px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--primary)) 24%, transparent)',
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--primary)) 10%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary)) 16%, transparent)',
+    },
+    color: colors.label,
+    fontSize: '11px',
+    lineHeight: '14px',
+    fontWeight: 500,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: {
+      default: '140ms',
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  focusDot: {
+    width: '6px',
+    height: '6px',
+    borderRadius: '9999px',
+    flexShrink: 0,
+    backgroundColor: 'hsl(var(--primary))',
+  },
+  focusKbd: {
+    fontFamily: 'inherit',
+    fontSize: '10px',
+    lineHeight: '12px',
+    paddingInline: '4px',
+    paddingBlock: '1px',
+    borderRadius: '4px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--primary)) 26%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--background)) 75%, transparent)',
+    color: colors.secondaryLabel,
   },
   form: { minWidth: 0, flex: '1 1 0%', paddingInline: '4px' },
   addressInput: { minWidth: 0, width: '100%' },
@@ -48,6 +106,8 @@ type SessionBrowserToolbarProps = {
   hasShareUrl: boolean;
   hasLocalPreview?: boolean;
   busy: boolean;
+  previewFocused?: boolean;
+  onExitPreviewFocus?: () => void;
   onAddressChange: (address: string) => void;
   onRestoreAddress: () => void;
   onNavigate: () => void;
@@ -105,6 +165,8 @@ export function SessionBrowserToolbar({
   hasShareUrl,
   hasLocalPreview = false,
   busy,
+  previewFocused = false,
+  onExitPreviewFocus,
   onAddressChange,
   onRestoreAddress,
   onNavigate,
@@ -141,7 +203,7 @@ export function SessionBrowserToolbar({
     <Tooltip.Provider delay={350}>
       {/* Pad for the notch on mobile full-screen drawers; desktop keeps
          `--safe-area-top: 0` so the bar height is unchanged. */}
-      <div {...stylex.props(styles.toolbar)}>
+      <div {...stylex.props(styles.toolbar, previewFocused && styles.toolbarFocused)}>
         {leadingSlot}
         <ToolbarButton
           label={t('sessions.browser.back', 'Back')}
@@ -203,6 +265,35 @@ export function SessionBrowserToolbar({
             }
           />
         </form>
+
+        {previewFocused ? (
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              render={
+                <button
+                  type="button"
+                  data-testid="preview-focus-indicator"
+                  aria-label={t(
+                    'sessions.browser.previewFocusedHint',
+                    'Shortcuts are active in preview. Press Esc or click outside to return to Lody.'
+                  )}
+                  onClick={onExitPreviewFocus}
+                  {...stylex.props(styles.focusPill)}
+                >
+                  <span {...stylex.props(styles.focusDot)} aria-hidden="true" />
+                  <span>{t('sessions.browser.previewFocused', 'Preview active')}</span>
+                  <kbd {...stylex.props(styles.focusKbd)}>Esc</kbd>
+                </button>
+              }
+            />
+            <Tooltip.Content side="bottom">
+              {t(
+                'sessions.browser.previewFocusedHint',
+                'Shortcuts are active in preview. Press Esc or click outside to return to Lody.'
+              )}
+            </Tooltip.Content>
+          </Tooltip.Root>
+        ) : null}
 
         <Tooltip.Root>
           <Tooltip.Trigger

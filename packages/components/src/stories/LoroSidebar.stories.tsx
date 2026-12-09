@@ -2024,6 +2024,65 @@ export const StickySectionHeadersWithUpdateBanner: Story = {
   },
 };
 
+function StickyPinnedSectionsStory(args: StoryLayoutProps) {
+  const [collapsedSectionIds, setCollapsedSectionIds] = useState<Record<string, boolean>>({});
+  const makePinned = (id: string, title: string, minutesAgo: number): SidebarUpdatedItem => ({
+    id,
+    kind: 'github',
+    title,
+    sectionLabel: 'LodyAI/Lody',
+    subtitle: 'LodyAI/Lody',
+    latestMessageAt: new Date(NOW - minutesAgo * 60_000),
+    isPinned: true,
+  });
+  const pinnedSections = [
+    { id: null, name: 'Pinned', items: [] },
+    {
+      id: 'sec-scheduled',
+      name: 'Scheduled Tasks',
+      items: [
+        makePinned('pin-sched-1', 'Daily release monitor', 5),
+        makePinned('pin-sched-2', 'Nightly E2E summary', 12),
+      ],
+    },
+    {
+      id: 'sec-ops',
+      name: 'Lody Ops',
+      items: [
+        makePinned('pin-ops-1', 'Cluster health review', 18),
+        makePinned('pin-ops-2', 'Daemon reconnect audit', 24),
+      ],
+    },
+    {
+      id: 'sec-leon',
+      name: 'leon7hao',
+      items: [
+        makePinned('pin-leon-1', 'Lody SEO Topic Map', 30),
+        makePinned('pin-leon-2', 'Desktop sidebar polish', 35),
+      ],
+    },
+  ];
+  return (
+    <StoryLayout
+      {...args}
+      organizeMode="status"
+      pinnedSections={pinnedSections}
+      collapsedPinSectionIds={collapsedSectionIds}
+      onTogglePinSection={(sectionId) =>
+        setCollapsedSectionIds((prev) => ({ ...prev, [sectionId]: !prev[sectionId] }))
+      }
+    />
+  );
+}
+
+export const StickyPinnedSections: Story = {
+  name: 'Sticky custom pinned sections',
+  render: (args) => <StickyPinnedSectionsStory {...args} />,
+  args: {
+    ...StatusMode.args!,
+  },
+};
+
 const themeStyles = stylex.create({
   glyph: { maxWidth: '867px' },
   glyph2: { height: '100%', padding: 'calc(var(--spacing) * 4)' },

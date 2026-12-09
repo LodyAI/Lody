@@ -40,6 +40,7 @@ import {
   SorbetProvidersResultSchema,
   SorbetRemoteControlOperationSchema,
   SorbetRemoteControlResultSchema,
+  SorbetRemoteResultEnvelopeSchema,
 } from '@lody/shared/local-machine-rpc';
 import {
   createRpcSecretRecipient,
@@ -65,6 +66,7 @@ import {
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -2683,7 +2685,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       )
         throw new Error('Sorbet remote operation returned an invalid response.');
       const decoded = JSON.parse(
-        await responseRecipient.decrypt(executed.resultEnvelope, context)
+        await responseRecipient.decrypt(
+          executed.resultEnvelope,
+          context,
+          SorbetRemoteResultEnvelopeSchema
+        )
       ) as { result?: unknown };
       return SorbetRemoteControlResultSchema.parse(decoded.result);
     } finally {
@@ -2871,6 +2877,16 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       !supportsFeedback
     ) {
       throw new Error('Harness feedback is unsupported on this machine.');
+    }
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      (request.params.patch.defaultChildModel === null ||
+        request.params.patch.approvalReviewer === null) &&
+      !supportsVersion(SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION)
+    ) {
+      // An older daemon's strict schema rejects the null silently downstream;
+      // refuse here so the control can say what happened.
+      throw new Error('Update Lody on this machine to clear the subagent model.');
     }
     const operation =
       request.method === 'sorbet/host-settings-get'

@@ -325,9 +325,9 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
             },
             getContentToken: async () => {
               if (revoked) {
-                throw kind === 'device-revoked'
-                  ? new CloudE2eeDeviceRevoked()
-                  : new CloudE2eeMemberRemoved();
+                throw kind === 'member-removed'
+                  ? new CloudE2eeMemberRemoved()
+                  : new CloudE2eeDeviceRevoked();
               }
               return {
                 token: 'tok',
@@ -523,6 +523,147 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
       await host?.close().catch(() => undefined);
       vi.unstubAllEnvs();
       await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('wipes native namespace and retires writer on member-removed and device-revoked even after detachNativeEngine()', async () => {
+    for (const kind of [
+      'member-removed',
+      'device-revoked',
+      'device-revoked-unconfigured',
+    ] as const) {
+      const directory = await mkdtemp(join(tmpdir(), `cli-e2ee-detached-wipe-${kind}-`));
+      vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+      const accountId = `detached-wipe-account-${kind}`;
+      const root = join(
+        getLodyDataDir(),
+        'e2ee',
+        createHash('sha256').update(accountId).digest('hex'),
+        `ws-detached-wipe-${kind}`
+      );
+      let host: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+      try {
+        const fixture = await execute(setup(directory, 2, join(root, 'custody')));
+        const binding = {
+          workspaceId: `ws-detached-wipe-${kind}`,
+          genesisHash: hex(fixture.genesis.toBytes()),
+          genesisRecordHex: hex(fixture.genesisRecord),
+        };
+        await retainCliE2eeWorkspaceBinding(accountId, binding);
+        const key = await execute(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({
+              directory: join(root, 'custody'),
+              keyring: noKeyring,
+            });
+            return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+          })
+        );
+        await writeFile(
+          join(root, 'activation.json'),
+          JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey: key })
+        );
+        let revoked = false;
+        host = await openCliE2eeWorkspaceLegacy({
+          accountId,
+          ...binding,
+          keyring: noKeyring,
+          onUnavailable: () => {},
+          onRemoved: async () => {},
+          cloud: {
+            getHistory: async () => {
+              if (revoked) throw new Error('unauthorized');
+              return page(fixture.records);
+            },
+            getContentToken: async () => {
+              if (revoked) {
+                throw kind === 'member-removed'
+                  ? new CloudE2eeMemberRemoved()
+                  : new CloudE2eeDeviceRevoked();
+              }
+              return {
+                token: 'tok',
+                expiresIn: 900,
+                expiresAt: Date.now() + 900_000,
+                gatewayBaseUrl: 'https://synthetic.invalid',
+                bucketId: 'lody-ec',
+              };
+            },
+            mailboxCall: async (method: string) => {
+              if (method === 'fetch') return { items: [], next: null };
+              throw new Error('unavailable');
+            },
+          } as unknown as CloudE2eePort,
+        });
+        await host.refresh();
+
+        let dropCount = 0;
+        let retireCount = 0;
+        let keyringInstalls = 0;
+        const nativeDir = join(directory, 'native-engine');
+        const fakeClient = {
+          connectionState: 'connected',
+          createRoom: async () => {},
+          flockBatch: async () => {},
+          beginFlockChangesSubscription: () => ({
+            handle: { release: async () => {} },
+            ready: Promise.resolve(),
+          }),
+          registerAuthProvider: async () => {},
+          configureRemote: async () => {},
+          removeRemote: async () => {},
+          dropNamespace: async () => {
+            dropCount += 1;
+          },
+          setSnapshotPolicy: async () => {},
+          setLiveTransport: async () => {},
+          getRemoteStatus: async () => [],
+          subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+          keyringConfigure: async () => {
+            keyringInstalls += 1;
+          },
+          keyringAdmitDevices: async () => {},
+          keyringInstallEpoch: async () => {},
+          keyringSetSealEpoch: async () => {},
+          keyringSetDeviceSigner: async () => {},
+          keyringHoldSealing: async () => {
+            if (kind === 'device-revoked-unconfigured') {
+              throw Object.assign(new Error('unconfigured namespace'), {
+                name: 'RepoRpcError',
+                code: 'protection_blocked',
+              });
+            }
+          },
+          keyringReleaseSealing: async () => {},
+          keyringRemoveSigner: async () => {
+            retireCount += 1;
+          },
+          onConnectionStateChange: () => () => {},
+        };
+
+        await host.attachNativeEngine(fakeClient as never, nativeDir);
+        const installsBeforeDetach = keyringInstalls;
+        host.detachNativeEngine();
+
+        // Subsequent background refresh on the deferred legacy run must NOT touch the detached handle.
+        await host.refresh();
+        expect(keyringInstalls).toBe(installsBeforeDetach);
+
+        // Triggering removal / revocation after detach MUST still wipe the native namespace
+        // (and treat unconfigured-namespace protection_blocked during detached retireWriter as already retired).
+        revoked = true;
+        await host.refresh();
+        await host.removalCleanup();
+        expect(dropCount).toBe(1);
+        if (kind === 'device-revoked') {
+          expect(retireCount).toBeGreaterThanOrEqual(1);
+        }
+        host = undefined;
+      } finally {
+        await host?.close().catch(() => undefined);
+        vi.unstubAllEnvs();
+        await rm(directory, { recursive: true, force: true });
+      }
     }
   });
 });

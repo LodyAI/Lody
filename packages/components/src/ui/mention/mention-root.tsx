@@ -106,6 +106,10 @@ export type MentionPrepare = (request: {
 /** The custom view of an atomic node; the editor owns its canonical text. */
 interface MentionChip {
   icon?: React.ReactNode;
+  /** Optional custom display label replacing the delimiter-trimmed canonical slice. */
+  label?: React.ReactNode;
+  /** Optional muted secondary metadata rendered after the label. */
+  trailing?: React.ReactNode;
   className?: string;
   /** Canonical prefix omitted from the visible label. @default 1 */
   textPrefixLength?: number;

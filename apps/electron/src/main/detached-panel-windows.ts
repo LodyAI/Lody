@@ -12,6 +12,7 @@ import type {
 import { computeDetachedBounds, createCompanionPreparationStore } from './companion-window-policy'
 import { createCompanionWindowResponse, type CompanionWindowHandle } from './companion-windows'
 import { focusMainWindow } from './window'
+import { windowShortcuts } from './window-shortcuts'
 import { isAppQuitting } from './window-state'
 
 const DETACHED_PANEL_NAME_PREFIX = 'lody-detached-panel-'
@@ -82,6 +83,9 @@ export function allowDetachedPanelWindow(
     },
     onCreated: (handle) => {
       detachedWindows.set(handle.name, handle)
+      if (preparation.payload.shortcutPassthrough) {
+        windowShortcuts.markPassthroughWindow(handle.window)
+      }
     },
     onRevealTimeout: (handle) => {
       if (handle.owner.isDestroyed()) return

@@ -1572,35 +1572,6 @@ export const LoroSidebar = memo(function LoroSidebar({
     : null;
   const sessionListClassName = sessionListProps?.className;
   const chatsSessionListClassName = resolvedChatsSessionListProps?.className;
-  if (!isMobile && collapsed) {
-    return null;
-  }
-
-  // The filter trigger is a normal in-flow action on whichever section header
-  // is first — the row's items-center keeps it aligned, so no overlay or
-  // placeholder. The caller supplies the element with lifted open state so
-  // remounting the one instance at a new slot keeps an open popover open; the
-  // local fallback covers direct uses (e.g. stories) that do not pass one.
-  const sectionHeaderFilterAction = !isMobile
-    ? (desktopFilterAction ?? (
-        <SidebarFilterMenu
-          organize={organizeMode}
-          scope={chatScope}
-          onOrganizeChange={onOrganizeModeChange}
-          onScopeChange={onChatScopeChange}
-          showUpdatedProjectNames={showUpdatedProjectNames}
-          onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
-          showBranchNames={showBranchNames}
-          onShowBranchNamesChange={onShowBranchNamesChange}
-          hideEmptyProjects={hideEmptyProjects}
-          onHideEmptyProjectsChange={onHideEmptyProjectsChange}
-          labels={mergedLabels.filter}
-          side="right"
-          align="start"
-          triggerSize="mini"
-        />
-      ))
-    : null;
   const resolvedPinnedSections = useMemo<SidebarPinnedSection[]>(
     () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
     [pinnedItems, pinnedSections]
@@ -1640,6 +1611,35 @@ export const LoroSidebar = memo(function LoroSidebar({
       getUpdatedItemHref,
     ]
   );
+  if (!isMobile && collapsed) {
+    return null;
+  }
+
+  // The filter trigger is a normal in-flow action on whichever section header
+  // is first — the row's items-center keeps it aligned, so no overlay or
+  // placeholder. The caller supplies the element with lifted open state so
+  // remounting the one instance at a new slot keeps an open popover open; the
+  // local fallback covers direct uses (e.g. stories) that do not pass one.
+  const sectionHeaderFilterAction = !isMobile
+    ? (desktopFilterAction ?? (
+        <SidebarFilterMenu
+          organize={organizeMode}
+          scope={chatScope}
+          onOrganizeChange={onOrganizeModeChange}
+          onScopeChange={onChatScopeChange}
+          showUpdatedProjectNames={showUpdatedProjectNames}
+          onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
+          showBranchNames={showBranchNames}
+          onShowBranchNamesChange={onShowBranchNamesChange}
+          hideEmptyProjects={hideEmptyProjects}
+          onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+          labels={mergedLabels.filter}
+          side="right"
+          align="start"
+          triggerSize="mini"
+        />
+      ))
+    : null;
   // An empty user section still renders: it is where conversations get dragged to.
   const hasPinnedItems = resolvedPinnedSections.some(
     (section) => section.id !== null || section.items.length > 0

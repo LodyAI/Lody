@@ -196,6 +196,10 @@ What the four are chosen for is the whole reachable space (2,160 states of the f
 
 Costs, named and accepted. `HOME_NOW_TALLEST_COLUMN` is 21 with every list at its cap; nothing reserves it any more. A compact room with three tiles in the left column still costs rows: with fourteen waiting it shows one of them. And the row budget, the caps, fitting and levelling are as they were — only which list stands where is decided per state, and only for the two middle lists.
 
+## Board switching drops its transition (2026-12-08)
+
+The owner called the board switch's motion meaningless and asked for it gone: the drift and cross-fade of the two boards, the pill gliding between segments, and the ride in and out with the folding line. `morph.ts` is deleted and `show` applies the change at once; the typed `home-board` transition rules and keyframes are out of `style/index.css`, and the segments, pill, labels, fold control, board and heading no longer carry `view-transition-name`. Switching, folding and unfolding now change in place. The tile drill-down motion (`focus-motion.ts`) and the count-up numbers are unaffected — they were never part of the switch. The browser spec now asserts that switching starts no View Transition, and keeps the fixed-switch checks at both widths.
+
 ## Verification and limits## Verification and limits
 
 - Pure suites cover the window, lines and comparison, merged PRs, agents, repository and emptiness, and the plan-usage selection; a jsdom suite covers the tiles' text, the wall's day tooltip and the session count's wide placement, the omitted comparison, both usage windows and their resets, the provider selector's closed states (opening its menu is not exercised in jsdom), the session-count fallback, the forecast line, bar counts and plural units. They use fixed dates but were not run here: the authoring sandbox has no Node runtime, so type checking, linting, formatting, tests, Storybook and documentation checks all remain to be run.

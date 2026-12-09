@@ -128,6 +128,7 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentType,
+  assertManagedAgentAccountProfileConfig,
   assertManagedCodexProfileConfig,
   createReplayPromptBuilder,
   type BuiltinRuntimeOverrides,
@@ -142,6 +143,7 @@ import {
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
   isReplayEntryExcluded,
@@ -177,6 +179,7 @@ import {
   resolveProjectGitHubRepo,
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
+  normalizeSessionInputBlocks,
   resolveSessionExecutionInputBlocks,
   serializeCustomAcpLaunchSpec,
   SessionCancelRequestValidated,
@@ -207,7 +210,13 @@ import { Cause, Clock, Data, Effect, Exit, Fiber, Random, Scope } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
-import { getCodexProfileStore, type ResolvedCodexProfile } from '../agent/codex-profile-store';
+import {
+  isProfileReady,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '../agent/managed-profile';
+import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
   getACPErrorUserMessage,
   isAcpForkError,
@@ -831,6 +840,7 @@ export type SessionExecutionServiceDeps = {
     /** The input's history turn; an agent author adds a provenance header. */
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
     issuePRMentions?: IssuePRMention[];
     replayPromptText?: string;
   }) => Promise<ContentBlock[]>;
@@ -1032,6 +1042,8 @@ type ResolvedMachineAcpCapabilitiesRefreshRequest = MachineAcpCapabilitiesRefres
     | 'magpieGatewayUrl'
     | 'env'
     | 'codexAuth'
+    | 'accountProfile'
+    | 'profileSharedAssets'
     | 'sessionDefaults'
   >;
 
@@ -1613,16 +1625,20 @@ export class SessionExecutionService {
     response.success = await this.providerQuotaRefresh.run(configId, fingerprint, async () => {
       const revision = this.providerQuotaUpdates.get(configId) ?? 0;
       const signal = AbortSignal.timeout(PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS);
-      let codexProfile: ResolvedCodexProfile | undefined;
-      if (config.codexAuth) {
-        // API-key profiles do not have a subscription quota.
-        codexProfile = await getCodexProfileStore().resolve(this.deps.workspaceId, config, true);
-        if (
-          !codexProfile ||
-          codexProfile.profile.mode !== 'chatgpt' ||
-          !(await getCodexProfileStore().isReady(codexProfile))
-        )
+      let managedProfile: ResolvedManagedProfile | undefined;
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+          config,
+          { allowPending: true }
+        );
+      } catch {
+        return false;
+      }
+      if (managedProfile) {
+        if (managedProfile.kind === 'codex-api-key' || !(await isProfileReady(managedProfile))) {
           return false;
+        }
       }
       if (config.cliType === 'builtin' && !config.runtimeOverrides) {
         const status = await this.getMachineAcpBinaryStatus({
@@ -1640,7 +1656,7 @@ export class SessionExecutionService {
         runtimeOverrides: config.runtimeOverrides,
         agentConfigId: config.id,
         magpieGatewayUrl: config.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
         env: { ...process.env, ...config.env },
         workdir: process.cwd(),
         signal,
@@ -1815,26 +1831,21 @@ export class SessionExecutionService {
 
   private async markPromptWorkingEnded(
     sessionId: SessionId,
-    sessionDoc: SessionDocument,
-    userId: string,
-    triggerReason: string
+    sessionDoc: SessionDocument
   ): Promise<void> {
     try {
       // Prompt exit is one phase change, shared by both completion paths.
       // Do not pass detail and do not call this per token or chunk.
+      // Live Activity sync runs once at turn completion after finalization and
+      // completion publication settle (via `onTurnOutcome` or the turn-exit fallback),
+      // avoiding duplicate pushes and premature pre-finalization snapshots.
       this.deps.setSessionActivePresencePhase(sessionId, 'finalizing');
       await sessionDoc.setStatus(SessionStatusFactory.idle());
     } catch (error) {
       this.deps.logger.warn(
         `[${sessionId}] Failed to mark prompt idle: ${formatErrorMessage(error)}`
       );
-      return;
     }
-    this.scheduleLiveActivitySummarySync(userId, {
-      sessionId,
-      triggerReason,
-      status: 'idle',
-    });
   }
 
   // --- Analytics helpers (spec §5b) -----------------------------------------
@@ -2577,6 +2588,7 @@ export class SessionExecutionService {
       const queuedRejection = await rejectBeforeProviderSubmission();
       if (queuedRejection) return queuedRejection;
       const inputBlocks = resolveSessionExecutionInputBlocks(options.inputConfig);
+      const authoredInputBlocks = normalizeSessionInputBlocks(options.inputConfig.inputBlocks, '');
       const promptBlocks = await wait(
         this.deps.buildAcpPromptBlocks({
           requesterUserId: options.userId,
@@ -2584,6 +2596,7 @@ export class SessionExecutionService {
           sessionId: options.sessionId,
           userTurnId: options.userTurnId,
           inputBlocks,
+          authoredInputBlocks,
           issuePRMentions: options.inputConfig.issuePRMentions,
         })
       );
@@ -5085,14 +5098,6 @@ export class SessionExecutionService {
     );
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
-    const requesterUserId = this.turnControl.get(sessionId)?.data.invocation?.requesterUserId;
-    if (requesterUserId) {
-      this.scheduleLiveActivitySummarySync(requesterUserId, {
-        sessionId,
-        triggerReason: 'turn_error',
-        status: 'idle',
-      });
-    }
   }
 
   private refreshCodeCollabSharedStateAfterTurn(sessionId: SessionId): void {
@@ -5280,14 +5285,6 @@ export class SessionExecutionService {
       // unpublished work behind a PR that looks current.
       await this.syncWorkspaceGitStateOnce(sessionId, turnId, session, signal);
       await sessionDoc.setStatus(SessionStatusFactory.idle());
-      const requesterUserId = this.getTurnRuntime(sessionId, turnId)?.invocation?.requesterUserId;
-      if (requesterUserId) {
-        this.scheduleLiveActivitySummarySync(requesterUserId, {
-          sessionId,
-          triggerReason: 'turn_cancelled',
-          status: 'idle',
-        });
-      }
       this.deps.touchSession(sessionId);
       return true;
     };
@@ -6662,8 +6659,25 @@ export class SessionExecutionService {
         }
         for (const run of runtime.afterRelease.splice(0))
           void this.ownBookkeeping(sessionId, Promise.resolve().then(run));
+        const syncTurnExitLiveActivityFallback = () => {
+          const requesterUserId = runtime.invocation?.requesterUserId;
+          if (!requesterUserId) return;
+          this.scheduleLiveActivitySummarySync(requesterUserId, {
+            sessionId,
+            triggerReason: runtime.cancelRequested
+              ? 'turn_cancelled'
+              : completion
+                ? 'prompt_completed'
+                : 'turn_ended',
+            status: 'idle',
+          });
+        };
         const notify = async () => {
-          if (fact) await this.publishTurnOutcomeFact(fact);
+          if (fact) {
+            await this.publishTurnOutcomeFact(fact);
+          } else {
+            syncTurnExitLiveActivityFallback();
+          }
         };
         const own = (work: Promise<unknown>) => {
           const owned = Promise.allSettled([work]);
@@ -6686,9 +6700,9 @@ export class SessionExecutionService {
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
             notify:
-              fact?.outcome.kind !== 'succeeded'
+              fact && fact.outcome.kind !== 'succeeded'
                 ? async () => {}
-                : settlement === 'interrupted'
+                : fact && settlement === 'interrupted'
                   ? () =>
                       this.publishTurnOutcomeFact({
                         ...fact,
@@ -6743,7 +6757,9 @@ export class SessionExecutionService {
               clearPendingSettle();
             });
         } else if (completion) own(publishCompletion('settled', completedAt));
-        if (fact?.outcome.kind !== 'succeeded') own(notify());
+        if ((fact && fact.outcome.kind !== 'succeeded') || (!fact && !completion)) {
+          own(notify());
+        }
       }
     }
   }
@@ -7951,6 +7967,8 @@ export class SessionExecutionService {
       const restoreTarget = {
         agentConfigId: meta?.agentConfigId,
         codexAuth: undefined as SessionConfig['codexAuth'],
+        accountProfile: undefined as SessionConfig['accountProfile'],
+        profileSharedAssets: undefined as SessionConfig['profileSharedAssets'],
         env: undefined as Record<string, string> | undefined,
         customAcp: acpSessionConfig.customAcp,
         runtimeOverrides: acpSessionConfig.runtimeOverrides,
@@ -7977,6 +7995,8 @@ export class SessionExecutionService {
         );
         restoreTarget.env = storedLaunchConfig.config?.env;
         restoreTarget.codexAuth = storedLaunchConfig.config?.codexAuth;
+        restoreTarget.accountProfile = storedLaunchConfig.config?.accountProfile;
+        restoreTarget.profileSharedAssets = storedLaunchConfig.config?.profileSharedAssets;
         restoreTarget.customAcp =
           acpSessionConfig.customAcp ?? storedLaunchConfig.config?.customAcp ?? undefined;
         restoreTarget.runtimeOverrides =
@@ -8039,6 +8059,8 @@ export class SessionExecutionService {
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
+        accountProfile: restoreTarget.accountProfile,
+        profileSharedAssets: restoreTarget.profileSharedAssets,
         workspaceId: message.workspaceId,
         agentCliType: acpSessionConfig.cliType,
         agentType: acpSessionConfig.agentType,
@@ -8361,6 +8383,10 @@ export class SessionExecutionService {
       };
 
       const sessionInputBlocks = resolveSessionExecutionInputBlocks(acpSessionConfig);
+      const authoredSessionInputBlocks = normalizeSessionInputBlocks(
+        acpSessionConfig.inputBlocks,
+        ''
+      );
       const buildPromptBlocksForCurrentResumeState = (): Promise<ContentBlock[]> =>
         traceAsync(
           self.deps.logger,
@@ -8373,6 +8399,7 @@ export class SessionExecutionService {
               sessionId,
               userTurnId: message.userTurnId,
               inputBlocks: sessionInputBlocks,
+              authoredInputBlocks: authoredSessionInputBlocks,
               issuePRMentions: acpSessionConfig.issuePRMentions,
               replayPromptText:
                 usedHistoryReplay && replayPromptResult?.promptText
@@ -8640,13 +8667,7 @@ export class SessionExecutionService {
           self.deps.logger,
           'execution.mark_prompt_completed',
           { sessionId, turnId: completedTurnId },
-          async () =>
-            await self.markPromptWorkingEnded(
-              sessionId,
-              sessionDoc,
-              completedRequesterUserId,
-              'prompt_completed'
-            )
+          async () => await self.markPromptWorkingEnded(sessionId, sessionDoc)
         )
       );
 
@@ -9400,6 +9421,10 @@ export class SessionExecutionService {
                 }
               ),
             });
+            const authoredAgentInputBlocks = normalizeSessionInputBlocks(
+              agentConfig.inputBlocks,
+              ''
+            );
             return traceAsync(
               self.deps.logger,
               'execution.build_acp_prompt_blocks',
@@ -9411,6 +9436,7 @@ export class SessionExecutionService {
                   sessionId,
                   userTurnId,
                   inputBlocks: sessionInputBlocks,
+                  authoredInputBlocks: authoredAgentInputBlocks,
                   replayPromptText:
                     replayPromptResult && replayPromptResult.stats.messagesIncluded > 0
                       ? replayPromptResult.promptText
@@ -9623,13 +9649,7 @@ export class SessionExecutionService {
               self.deps.logger,
               'execution.mark_prompt_completed',
               { sessionId, turnId: completedTurnId },
-              async () =>
-                await self.markPromptWorkingEnded(
-                  sessionId,
-                  sessionDoc,
-                  completedRequesterUserId,
-                  'prompt_completed'
-                )
+              async () => await self.markPromptWorkingEnded(sessionId, sessionDoc)
             )
           );
 
@@ -10246,13 +10266,17 @@ export class SessionExecutionService {
       };
     }
     const resolvedBase = { ...base, agentType: config.agentType };
-    const profileStore = getCodexProfileStore();
-    const codexProfile = await profileStore
-      .resolve(this.deps.workspaceId, config, true)
-      .catch((error: unknown) => {
-        if (options.signal?.aborted) return undefined;
-        throw error;
-      });
+    if (hasManagedAccountProfile(config) || config.profileSharedAssets) {
+      assertManagedAgentAccountProfileConfig(config);
+    }
+    const managedProfile = await resolveProfileForProvider(
+      { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+      config,
+      { allowPending: true }
+    ).catch((error: unknown) => {
+      if (options.signal?.aborted) return undefined;
+      throw error;
+    });
     if (options.signal?.aborted) return cancelled();
 
     const onProgress = (event: AcpAuthenticationProgressEvent): void => {
@@ -10280,6 +10304,7 @@ export class SessionExecutionService {
     options.signal?.addEventListener('abort', cancelAuthentication, { once: true });
     try {
       if (options.signal?.aborted) return cancelled();
+      const apiKeyProfile = managedProfile?.kind === 'codex-api-key' ? managedProfile : undefined;
       const authentication = this.acpAuthenticationManager.authenticate({
         agentConfigId: config.id,
         requestId: message.requestId,
@@ -10291,59 +10316,64 @@ export class SessionExecutionService {
         env: config.env,
         ...(message.methodId ? { methodId: message.methodId } : {}),
         onProgress,
-        codexProfile,
-        authenticateManagedProfile:
-          codexProfile?.profile.mode === 'api-key'
-            ? async ({ signal, requestInput }) => {
-                const frozenBinding = JSON.stringify(config.codexAuth);
-                const input = await requestInput(
-                  {
-                    title: 'Codex API Key',
-                    description: `Confirm the destination: ${codexProfile.profile.mode === 'api-key' ? codexProfile.profile.baseUrl : ''}. The key is stored only on this machine.`,
-                    fields: [{ id: 'apiKey', type: 'secret', label: 'API Key', required: true }],
-                  },
-                  `Enter an API Key for ${codexProfile.profile.mode === 'api-key' ? codexProfile.profile.baseUrl : ''}`
+        managedProfile,
+        authenticateManagedProfile: apiKeyProfile
+          ? async ({ signal, requestInput }) => {
+              const frozenBinding = JSON.stringify(config.codexAuth);
+              const baseUrl = apiKeyProfile.profile.profile.baseUrl;
+              const input = await requestInput(
+                {
+                  title: 'Codex API Key',
+                  description: `Confirm the destination: ${baseUrl}. The key is stored only on this machine.`,
+                  fields: [{ id: 'apiKey', type: 'secret', label: 'API Key', required: true }],
+                },
+                `Enter an API Key for ${baseUrl}`
+              );
+              const assertCurrent = async () => {
+                signal.throwIfAborted();
+                const current = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
+                  config.id,
+                  this.deps.machineId
                 );
-                const assertCurrent = async () => {
-                  signal.throwIfAborted();
-                  const current = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
-                    config.id,
-                    this.deps.machineId
+                if (!current || JSON.stringify(current.codexAuth) !== frozenBinding)
+                  throw new Error('Provider changed during authentication; try again');
+                assertManagedCodexProfileConfig(current);
+              };
+              await assertCurrent();
+              await getCodexProfileStore().withApiKeyCandidate(
+                apiKeyProfile.profile,
+                String(input.apiKey ?? ''),
+                async (candidateKey) => {
+                  await this.deps.fetchAcpCapabilities(
+                    config.cliType,
+                    config.agentType,
+                    config.env,
+                    config.customAcp,
+                    config.runtimeOverrides,
+                    {
+                      signal,
+                      magpieGatewayUrl: config.magpieGatewayUrl,
+                      managedProfile: toProfileExecution(apiKeyProfile, candidateKey),
+                      verifyCodexCredential: true,
+                    }
                   );
-                  if (!current || JSON.stringify(current.codexAuth) !== frozenBinding)
-                    throw new Error('Provider changed during authentication; try again');
-                  assertManagedCodexProfileConfig(current);
-                };
-                await assertCurrent();
-                await profileStore.withApiKeyCandidate(
-                  codexProfile,
-                  String(input.apiKey ?? ''),
-                  async (candidateKey) => {
-                    await this.deps.fetchAcpCapabilities(
-                      config.cliType,
-                      config.agentType,
-                      config.env,
-                      config.customAcp,
-                      config.runtimeOverrides,
-                      {
-                        signal,
-                        magpieGatewayUrl: config.magpieGatewayUrl,
-                        codexProfile: { profile: codexProfile, candidateKey },
-                        verifyCodexCredential: true,
-                      }
-                    );
-                    await assertCurrent();
-                  },
-                  signal
-                );
-              }
-            : undefined,
+                  await assertCurrent();
+                },
+                signal
+              );
+            }
+          : undefined,
       });
       // authenticate reserves its slot synchronously; catch aborts during registration.
       if (options.signal?.aborted) cancelAuthentication();
       const result = await authentication;
       if (options.signal?.aborted) return cancelled();
       if (result.success && result.disposition === 'authenticated') {
+        if (hasManagedAccountProfile(config)) {
+          await this.deps.workspaceDocument
+            .clearRateLimits(this.deps.machineId, config.id)
+            .catch(() => {});
+        }
         const refreshController = new AbortController();
         const refreshTimeoutMs = Math.max(
           1,
@@ -10369,6 +10399,8 @@ export class SessionExecutionService {
               magpieGatewayUrl: config.magpieGatewayUrl,
               env: config.env,
               codexAuth: config.codexAuth,
+              accountProfile: config.accountProfile,
+              profileSharedAssets: config.profileSharedAssets,
               // Authentication changes what the agent will advertise (models and
               // config options gated on the account), and the persisted entry was
               // stamped with the same launch inputs, so only a real probe can tell
@@ -10417,6 +10449,9 @@ export class SessionExecutionService {
             capabilitiesRefreshed: false,
             error: 'Authentication succeeded, but the provider reported no usable models',
           };
+        }
+        if ((config.codexAuth || config.accountProfile) && isSubscriptionQuotaEligible(config)) {
+          void this.refreshProviderRateLimits(config.id).catch(() => {});
         }
         return { ...resolvedBase, ...result, capabilitiesRefreshed: true };
       }
@@ -10469,6 +10504,8 @@ export class SessionExecutionService {
         magpieGatewayUrl: config.magpieGatewayUrl,
         env: config.env,
         codexAuth: config.codexAuth,
+        accountProfile: config.accountProfile,
+        profileSharedAssets: config.profileSharedAssets,
         sessionDefaults: config.sessionDefaults,
       },
       options
@@ -10514,7 +10551,7 @@ export class SessionExecutionService {
       message.customAcp,
       message.runtimeOverrides,
       message.magpieGatewayUrl
-    )}${message.readModelOptions ? ':model-options' : ''}`;
+    )}${message.codexAuth ? `:codex=${message.codexAuth.profileId}` : ''}${message.accountProfile ? `:account=${message.accountProfile.profileId}` : ''}${message.profileSharedAssets ? ':shared-assets' : ''}${message.readModelOptions ? ':model-options' : ''}`;
 
     this.deps.logger.debug(
       `[acp-capabilities] Refresh requested (cliType=${message.cliType} agentType=${message.agentType} force=${message.force === true})`
@@ -10662,17 +10699,38 @@ export class SessionExecutionService {
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
     try {
       options.signal?.throwIfAborted();
-      let codexProfile: ResolvedCodexProfile | undefined;
-      if (message.codexAuth) {
+      let managedProfile: ResolvedManagedProfile | undefined;
+      if (hasManagedAccountProfile(message)) {
         const config = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
           message.configId,
           this.deps.machineId
         );
-        if (!config || JSON.stringify(config.codexAuth) !== JSON.stringify(message.codexAuth))
+        if (
+          !config ||
+          JSON.stringify(config.codexAuth) !== JSON.stringify(message.codexAuth) ||
+          JSON.stringify(config.accountProfile) !== JSON.stringify(message.accountProfile)
+        ) {
           throw new Error('Provider changed during verification');
-        codexProfile = await getCodexProfileStore().resolve(this.deps.workspaceId, config, true);
-        if (!codexProfile || !(await getCodexProfileStore().isReady(codexProfile)))
+        }
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+          config,
+          { allowPending: true }
+        );
+        if (!managedProfile || !(await isProfileReady(managedProfile))) {
           throw new AcpAuthenticationRequiredError([]);
+        }
+      } else {
+        await resolveProfileForProvider(
+          { workspaceId: this.deps.workspaceId, machineId: this.deps.machineId },
+          {
+            id: message.configId,
+            machineId: this.deps.machineId,
+            cliType: message.cliType,
+            agentType: message.agentType,
+            env: {},
+          }
+        );
       }
       await this.emitBuiltinRuntimeStatusForRefresh(message, options.onAcpBinaryProgress);
       options.signal?.throwIfAborted();
@@ -10703,7 +10761,7 @@ export class SessionExecutionService {
           magpieGatewayUrl: message.magpieGatewayUrl,
           sessionDefaults: message.sessionDefaults,
           signal: options.signal,
-          codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+          managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
           onManagedRuntimeProgress: (event) => {
             if (options.signal?.aborted) return;
             options.onAcpBinaryProgress?.(
@@ -11224,6 +11282,9 @@ const fingerprintAcpLaunchInputs = (inputs: {
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;
+  codexAuth?: AgentConfigMeta['codexAuth'];
+  accountProfile?: AgentConfigMeta['accountProfile'];
+  profileSharedAssets?: AgentConfigMeta['profileSharedAssets'];
   sessionDefaults?: AgentConfigMeta['sessionDefaults'];
 }): string =>
   createHash('sha256')
@@ -11238,8 +11299,15 @@ const fingerprintAcpLaunchInputs = (inputs: {
         inputs.magpieGatewayUrl
       )
     )
-    // The probe applies these, so a cached probe taken under other defaults is stale.
-    .update(`\x00${JSON.stringify(inputs.sessionDefaults ?? null)}`)
+    // The probe applies these, so a cached probe taken under other defaults/profile settings is stale.
+    .update(
+      `\x00${JSON.stringify({
+        sessionDefaults: inputs.sessionDefaults ?? null,
+        codexAuth: inputs.codexAuth ?? null,
+        accountProfile: inputs.accountProfile ?? null,
+        profileSharedAssets: inputs.profileSharedAssets === true,
+      })}`
+    )
     .digest('hex');
 
 const computeAcpRefreshDedupeKey = (

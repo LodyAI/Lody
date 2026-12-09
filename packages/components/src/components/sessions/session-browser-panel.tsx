@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as S from '@lody/shared';
@@ -10,6 +10,10 @@ import { writeTextToClipboard } from '@/lib/clipboard';
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { usePopupWindow } from '@/lib/popup-window-portal';
+import {
+  exitPreviewFocus,
+  usePreviewFocusCaptured,
+} from '@/lib/commands/preview-focus-capture';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { verifyRemotePreviewStatus } from '@/lib/preview-health-probe';
@@ -727,6 +731,24 @@ function SessionBrowserPanelController(props: PanelProps) {
     if (isPub && runPub('stop')) return;
     if (isMgd && s.annotAvail) (sendMgd('stop'), patch({ mgdLoad: false }));
   };
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
+  const focusCaptureId =
+    popupWindow === null &&
+    active &&
+    !s.error &&
+    !s.annotOn &&
+    (isPub || (isMgd && Boolean(s.viewerUrl)))
+      ? `session-browser-focus:${browserKey}`
+      : undefined;
+  const focusCapture = useMemo(
+    () => (focusCaptureId ? { id: focusCaptureId, returnFocusTo: panelRootRef } : undefined),
+    [focusCaptureId]
+  );
+  const previewFocused = usePreviewFocusCaptured(focusCaptureId);
+  const handleExitPreviewFocus = () => {
+    if (focusCaptureId) exitPreviewFocus(focusCaptureId);
+  };
+
   const previewStatus = isMgd
     ? {
         local: isLocal,
@@ -745,7 +767,10 @@ function SessionBrowserPanelController(props: PanelProps) {
     : undefined;
   return (
     <SessionBrowserPanelView
+      panelRootRef={panelRootRef}
       className={props.className}
+      previewFocused={previewFocused}
+      onExitPreviewFocus={handleExitPreviewFocus}
       tunnelDisclosure={rt?.contentMode === 'e2ee' && !isLocal}
       toolbar={{
         leadingSlot: props.leadingSlot,
@@ -786,6 +811,7 @@ function SessionBrowserPanelController(props: PanelProps) {
           active={active && !s.error}
           onStateChange={onPubState}
           onNavigationRequestConsumed={onPubConsumed}
+          focusCapture={focusCapture}
         />
       ) : isMgd && s.viewerUrl ? (
         <ManagedPreviewSurface
@@ -806,6 +832,7 @@ function SessionBrowserPanelController(props: PanelProps) {
           onNavigationRequest={(url) => tryOpen(url, { fromPage: true })}
           onAddVisualAnnotationToChat={props.onAddVisualAnnotationToChat}
           onToggleVisualAnnotationInChat={props.onToggleVisualAnnotationInChat}
+          focusCapture={focusCapture}
         />
       ) : null}
     </SessionBrowserPanelView>

@@ -30,6 +30,7 @@ import type { AgentConfigMeta, AgentConfigId, MachineId, MachineViewMeta } from 
 import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { Setup } from '../src/components/harness/setup';
+import { Settings } from '../src/components/harness/settings';
 import { ModelsPanel, ProvidersPanel } from '../src/components/harness/panels';
 import {
   SorbetBridge,
@@ -522,17 +523,22 @@ describe('an unreadable machine store', () => {
     getDefaultStore().set(localMachineIdAtom, machineId);
     await render(
       <SorbetBridge>
-        <span>surface</span>
+        <ProvidersPanel />
       </SorbetBridge>
     );
     expect(getHarness().status).toBe('ready');
+    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(container.textContent).toContain('Anthropic');
     const readsAfterMount = mounted.calls.length;
 
+    // Simulate mergeMachineFlockMachineMeta projecting a fresh MachineViewMeta reference
+    // on an unrelated Flock write (rate limits, local project, ACP capability).
     mounted.rowsVersion = 1;
+    mounted.machine = machine();
     await act(async () => {
       root?.render(
         <SorbetBridge>
-          <span>surface</span>
+          <ProvidersPanel />
         </SorbetBridge>
       );
       await Promise.resolve();
@@ -540,7 +546,10 @@ describe('an unreadable machine store', () => {
 
     expect(mounted.calls.length).toBe(readsAfterMount);
     expect(getHarness().status).toBe('ready');
+    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(getHarness().authenticationMethods.length).toBeGreaterThan(0);
     expect(Object.keys(getHarness().credentials)).toEqual(['anthropic']);
+    expect(container.textContent).toContain('Anthropic');
   });
 
   it('reviews the provider row as unreadable rather than as none', async () => {
@@ -1370,5 +1379,352 @@ describe('original provider onboarding', () => {
     });
     expect(container.querySelector('form')).toBeNull();
     expect(writes).toEqual([]);
+  });
+});
+
+describe('remote host settings and stale-while-revalidate remounts', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let store: ReturnType<typeof createStore>;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    window.localStorage.clear();
+    harness.reset();
+    harness.select(machineId);
+    harness.finish();
+    mounted.showDevices = true;
+    mounted.selected = machineId;
+    mounted.configs = [lodyAgent];
+    mounted.machine = machine({
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 2,
+      },
+    });
+    store = createStore();
+    store.set(localMachineIdAtom, null);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    mounted.showDevices = false;
+    mounted.selected = '';
+  });
+
+  it('does not show false unavailable copy while remote host settings are in flight, and retries on read failure', async () => {
+    let resolveFirst!: (value: {
+      type: 'sorbet/host-settings-get';
+      settings: { harnessFeedback: { enabled: boolean } };
+    }) => void;
+    let attempt = 0;
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws',
+      requestLocalSorbetHostSettings: () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (attempt === 2) {
+          return Promise.reject(new Error('Remote stream timeout'));
+        }
+        return Promise.resolve({
+          type: 'sorbet/host-settings-get',
+          settings: { harnessFeedback: { enabled: true } },
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <SorbetBridge>
+            <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
+          </SorbetBridge>
+        </Provider>
+      );
+    });
+
+    expect(getHarness().hostSettingsStatus).toBe('loading');
+    expect(container.textContent).not.toContain('unavailable on this device');
+    expect(container.textContent).not.toContain('Update Lody on MyMac');
+
+    await act(async () => {
+      resolveFirst({
+        type: 'sorbet/host-settings-get',
+        settings: { harnessFeedback: { enabled: false } },
+      });
+    });
+    expect(getHarness().hostSettingsStatus).toBe('ready');
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(toggle?.disabled).toBe(false);
+    expect(toggle?.getAttribute('aria-checked')).toBe('false');
+
+    const secondMachineId = 'remote-machine-b' as MachineId;
+    mounted.selected = secondMachineId;
+    mounted.configs = [
+      { ...lodyAgent, id: 'sorbet-b' as AgentConfigId, machineId: secondMachineId },
+    ];
+    mounted.machine = machine({
+      id: secondMachineId,
+      name: 'StudioMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 2,
+      },
+    });
+    await act(async () => {
+      harness.select(secondMachineId);
+      root.render(
+        <Provider store={store}>
+          <SorbetBridge>
+            <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
+          </SorbetBridge>
+        </Provider>
+      );
+    });
+
+    expect(getHarness().hostSettingsStatus).toBe('error');
+    expect(container.textContent).toContain('Could not read settings from this device.');
+    expect(container.textContent).not.toContain('unavailable on this device');
+    const retry = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Retry'
+    );
+    expect(retry).toBeDefined();
+
+    await act(async () => retry?.click());
+    expect(getHarness().hostSettingsStatus).toBe('ready');
+    expect(
+      container.querySelector<HTMLButtonElement>('[role="switch"]')?.getAttribute('aria-checked')
+    ).toBe('true');
+  });
+
+  it('keeps painted providers visible across SorbetBridge remounts while revalidating', async () => {
+    let blockRevalidation = false;
+    let releaseCatalog!: () => void;
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws',
+      requestLocalSorbetCredentials: async (_id: string, req: { method: string }) => {
+        if (blockRevalidation) {
+          await new Promise<void>((resolve) => {
+            releaseCatalog = resolve;
+          });
+        }
+        return runtime.requestLocalSorbetCredentials(_id, req);
+      },
+    } as never);
+
+    const mountSurface = () =>
+      root.render(
+        <Provider store={store}>
+          <SorbetBridge>
+            <ProvidersPanel />
+          </SorbetBridge>
+        </Provider>
+      );
+
+    await act(async () => mountSurface());
+    for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(getHarness().status).toBe('ready');
+    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(container.textContent).toContain('Anthropic');
+    expect(container.textContent).toContain('Acme Gateway');
+
+    blockRevalidation = true;
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await act(async () => mountSurface());
+
+    expect(getHarness().status).toBe('ready');
+    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(container.textContent).toContain('Anthropic');
+    expect(container.textContent).toContain('Acme Gateway');
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+
+    releaseCatalog?.();
+  });
+
+  it('opens Settings directly on a fresh browser when the remote machine already has a configured Lody Agent and credentials', async () => {
+    window.localStorage.clear();
+    harness.reset();
+    harness.select(machineId);
+    expect(getHarness().setupDone).toBe(false);
+
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-fresh-browser',
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+
+    expect(container.textContent).not.toContain('Connect a model provider');
+
+    for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(getHarness().status).toBe('ready');
+    expect(getHarness().setupDone).toBe(true);
+    expect(container.textContent).not.toContain('Connect a model provider');
+    expect(container.textContent).toContain('Anthropic');
+    expect(container.querySelector('nav[aria-label="Lody Agent"]')).not.toBeNull();
+  });
+
+  it('offers re-authentication and API-key updates on connected rows, and refreshes a custom endpoint in place without remounting rows', async () => {
+    mounted.authTargets = [];
+    mounted.machine = machine({
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 2,
+        acpAuthenticationInteractions: 2,
+        acpAuthenticationMethodSelection: 1,
+      },
+    });
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: mounted.machine } as never);
+    const gatewayMethod = {
+      id: 'sorbet:gateway:api_key',
+      providerId: 'gateway',
+      providerName: 'Acme Gateway',
+      type: 'api_key' as const,
+      name: 'API key',
+      isCustom: true,
+    };
+    let refreshed = false;
+    let releaseRefresh!: () => void;
+
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-reauth-and-refresh',
+      requestLocalSorbetCredentials: async () => {
+        mounted.calls.push('sorbet/credentials-list');
+        return {
+          type: 'sorbet/credentials-list',
+          credentials: [
+            { providerId: 'anthropic', type: 'oauth' },
+            { providerId: 'zai', type: 'api-key' },
+            { providerId: 'gateway', type: 'api-key' },
+          ],
+          authenticationMethods: [...authenticationMethods, gatewayMethod],
+        };
+      },
+      requestLocalSorbetProviders: async (_id: string, request: { method: string }) => {
+        mounted.calls.push(request.method);
+        if (request.method === 'sorbet/providers-refresh') {
+          await new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          });
+          refreshed = true;
+          return { type: 'sorbet/providers-refresh' };
+        }
+        if (request.method === 'sorbet/models-list') {
+          return {
+            type: 'sorbet/models-list',
+            models: refreshed
+              ? [
+                  {
+                    selector: 'gateway/qwen-3-coder',
+                    providerId: 'gateway',
+                    modelId: 'qwen-3-coder',
+                    displayName: 'Qwen 3 Coder',
+                  },
+                ]
+              : [],
+          };
+        }
+        return runtime.requestLocalSorbetProviders(_id, request);
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <SorbetBridge>
+            <ProvidersPanel />
+          </SorbetBridge>
+        </Provider>
+      );
+    });
+    for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(getHarness().status).toBe('ready');
+
+    const buttons = () => Array.from(container.querySelectorAll('button'));
+    const signInAgain = buttons().find((button) => button.textContent?.trim() === 'Sign in again');
+    const updateKeyButtons = buttons().filter(
+      (button) => button.textContent?.trim() === 'Update API key'
+    );
+    expect(signInAgain).toBeDefined();
+    expect(updateKeyButtons).toHaveLength(2);
+
+    await act(async () => signInAgain?.click());
+    expect(mounted.authTargets.at(-1)).toMatchObject({
+      machineId,
+      configId: lodyAgent.id,
+      methodId: 'sorbet:anthropic:oauth',
+    });
+
+    await act(async () => updateKeyButtons[1]?.click());
+    expect(mounted.authTargets.at(-1)).toMatchObject({
+      machineId,
+      configId: lodyAgent.id,
+      methodId: 'sorbet:gateway:api_key',
+    });
+
+    const refreshButtonBefore = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh models for Acme Gateway"]'
+    );
+    const gatewayRowBefore = refreshButtonBefore?.closest('div');
+    expect(gatewayRowBefore).not.toBeNull();
+    mounted.calls.length = 0;
+
+    await act(async () => {
+      refreshButtonBefore?.click();
+      await Promise.resolve();
+    });
+
+    expect(getHarness().status).toBe('ready');
+    expect(container.contains(gatewayRowBefore!)).toBe(true);
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+
+    await act(async () => {
+      releaseRefresh();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getHarness().status).toBe('ready');
+    expect(container.contains(gatewayRowBefore!)).toBe(true);
+    expect(container.textContent).toContain('Qwen 3 Coder');
+    expect(mounted.calls).not.toContain('sorbet/host-settings-get');
   });
 });

@@ -413,6 +413,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
               state: view.state,
               nextCheckAt: view.nextCheckAt,
               expiresAt: view.expiresAt,
+              ...(view.lastError ? { lastError: view.lastError } : {}),
               ...(view.continuation
                 ? {
                     continuation: {

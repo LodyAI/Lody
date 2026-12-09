@@ -23,6 +23,10 @@ import {
   useAgentRoleMentionItems,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  buildAttachmentMentionRewrites,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { buildPastedTextRewrites, type PastedTextDraft } from '@/lib/pasted-text-draft';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 
@@ -61,6 +65,7 @@ export type MentionPromptExpansionArgs = {
   /** Every committed range, from `CombinedMentionTextarea.onMentionRangesChange`. */
   mentions?: readonly MentionRange[];
   pastedTextDrafts?: readonly PastedTextDraft[];
+  attachmentItems?: readonly ComposerAttachmentMentionItem[];
 };
 
 export type ExpandedMentionPrompt = {
@@ -86,6 +91,7 @@ const REWRITTEN_SPAN_KINDS = [
   'agent_role',
   'pasted_text',
   'message_quote',
+  'attachment',
 ] satisfies MessageTextSpanKind[];
 
 /** Kinds whose composer text is already what the agent should read. */
@@ -134,6 +140,7 @@ export function buildMentionPromptRewrites({
   text,
   mentions = [],
   pastedTextDrafts = [],
+  attachmentItems = [],
   skillRewrites,
   sessionItems,
   agentRoleItems,
@@ -146,6 +153,7 @@ export function buildMentionPromptRewrites({
 }): TextRewrite[] {
   return [
     ...buildPastedTextRewrites(pastedTextDrafts, text),
+    ...buildAttachmentMentionRewrites(text, mentions, attachmentItems),
     ...skillRewrites(text),
     ...buildSessionMentionRewrites(text, mentions, { items: sessionItems, workspaceId }),
     ...buildAgentRoleMentionRewrites(text, mentions, agentRoleItems),
@@ -177,11 +185,17 @@ export function useMentionPromptExpansion({
   const sessionItems = useSessionMentionItems(currentSessionId);
 
   const getRewrites = React.useCallback(
-    ({ text, mentions = [], pastedTextDrafts = [] }: MentionPromptExpansionArgs) =>
+    ({
+      text,
+      mentions = [],
+      pastedTextDrafts = [],
+      attachmentItems = [],
+    }: MentionPromptExpansionArgs) =>
       buildMentionPromptRewrites({
         text,
         mentions,
         pastedTextDrafts,
+        attachmentItems,
         skillRewrites,
         sessionItems,
         agentRoleItems,

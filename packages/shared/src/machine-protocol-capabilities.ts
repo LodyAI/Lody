@@ -31,6 +31,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
+  agentAccountProfiles: 'agentAccountProfiles',
   builtinPi: 'builtinPi',
   subagentCancellation: 'subagentCancellation',
   subagentEvents: 'subagentEvents',
@@ -51,6 +52,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   remoteAutomationControl: 'remoteAutomationControl',
   preparedSessionInput: 'preparedSessionInput',
   messageQuotes: 'messageQuotes',
+  inlineAttachments: 'inlineAttachments',
   sessionInputAttachments: 'sessionInputAttachments',
   localAttachmentDownload: 'localAttachmentDownload',
   localFileResources: 'localFileResources',
@@ -96,6 +98,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionAgentSwitch: 'sessionAgentSwitch',
 } as const;
 
+export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
 export const RPC_SECRET_V2_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/fork` from the owner and shared members. */
@@ -134,6 +137,8 @@ export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCO
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
+/** Update patches may null `defaultChildModel`/`approvalReviewer` to clear them; older daemons reject null. */
+export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
@@ -165,6 +170,7 @@ export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
 export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
+export const INLINE_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const LOCAL_FILE_RESOURCES_PROTOCOL_VERSION = 1;
 export const ACP_PROTOCOL_AUTHENTICATION_VERSION = 2;
@@ -328,6 +334,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentEvents]: SUBAGENT_EVENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.codexAuthProfiles]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles]: AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentCancellation]: SUBAGENT_CANCELLATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.acpAuthenticationInteractions]:
     ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION,
@@ -345,6 +352,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.preparedSessionInput]: PREPARED_SESSION_INPUT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.messageQuotes]: MESSAGE_QUOTES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments]: INLINE_ATTACHMENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localAttachmentDownload]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments]:
     SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION,
@@ -752,6 +760,16 @@ export function machineSupportsMessageQuotes(
   );
 }
 
+export function machineSupportsInlineAttachments(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments,
+    INLINE_ATTACHMENTS_PROTOCOL_VERSION
+  );
+}
+
 /**
  * Whether the target daemon may answer `machine/acp-capabilities-refresh` from
  * its persisted entry, and therefore understands the `force` field that opts out.
@@ -995,6 +1013,16 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsAgentAccountProfiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles,
+    AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION
   );
 }
 

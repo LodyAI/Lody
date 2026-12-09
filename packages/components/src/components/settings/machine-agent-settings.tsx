@@ -1624,6 +1624,8 @@ export function MachineAgentSettings({
           const config: AgentConfigMeta = {
             id: payload.id,
             codexAuth: payload.codexAuth,
+            accountProfile: payload.accountProfile,
+            profileSharedAssets: payload.profileSharedAssets,
             name: payload.name,
             description: payload.description,
             cliType: payload.cliType,
@@ -1646,6 +1648,8 @@ export function MachineAgentSettings({
           await updateConfig({
             id: dialogMode.config.id as AgentConfigId,
             codexAuth: payload.codexAuth,
+            accountProfile: payload.accountProfile,
+            profileSharedAssets: payload.profileSharedAssets,
             machineId: dialogMode.config.machineId,
             name: payload.name,
             description: payload.description,
@@ -1761,6 +1765,7 @@ export function MachineAgentSettings({
         }}
         mode={dialogMode}
         machine={dialogMachine}
+        existingConfigs={allConfigs.filter((c) => c.machineId === dialogMachine.id)}
         onSubmit={handleDialogSubmit}
         onRefreshCapabilities={refreshCapabilities}
         onScanPiExtensions={
@@ -1773,6 +1778,87 @@ export function MachineAgentSettings({
         onInstallBinary={installBinary}
       />
     ) : null;
+
+  const handleInlinePing = useCallback(
+    async (machineId: MachineId) => {
+      if (pingingMachineIds.has(machineId)) return;
+      setPingingMachineIds((prev) => new Set(prev).add(machineId));
+      try {
+        const latencyMs = await pingMachine(machineId);
+        setPingLatencyByMachineId((prev) => ({ ...prev, [machineId]: latencyMs }));
+      } catch (error) {
+        toast.error(t('settings.agent.machinePing.failed', 'Failed to ping machine'), {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        setPingingMachineIds((prev) => {
+          const next = new Set(prev);
+          next.delete(machineId);
+          return next;
+        });
+      }
+    },
+    [pingMachine, pingingMachineIds, t]
+  );
+
+  // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
+  const updateMachineIds = useMemo(
+    () =>
+      new Set(
+        batchUpdateMachines
+          .filter((machine) => !!newerReleaseForMachine(machine.cliVersion, latestByChannel))
+          .map((machine) => machine.id)
+      ),
+    [batchUpdateMachines, latestByChannel]
+  );
+  const allFleetItems = useMemo(
+    () =>
+      separatesPrivateMachines
+        ? [...workspaceMachineSelectionPool, ...ownPrivateItems]
+        : workspaceMachineSelectionPool,
+    [ownPrivateItems, separatesPrivateMachines, workspaceMachineSelectionPool]
+  );
+  const filteredFleetShared = useMemo(
+    () =>
+      filterMachineFleetItems(
+        separatesPrivateMachines
+          ? workspaceMachineSelectionPool.filter((item) => item.sharedWithTeam)
+          : workspaceMachineSelectionPool,
+        {
+          preset: fleetPreset,
+          query: fleetQuery,
+          ownerUserId: ownerFilterUserId ?? undefined,
+          ownerByUserId: machineOwnerMap,
+        }
+      ),
+    [
+      fleetPreset,
+      fleetQuery,
+      ownerFilterUserId,
+      machineOwnerMap,
+      separatesPrivateMachines,
+      workspaceMachineSelectionPool,
+    ]
+  );
+  const filteredFleetPrivate = useMemo(
+    () =>
+      separatesPrivateMachines
+        ? filterMachineFleetItems(ownPrivateItems, {
+            preset: fleetPreset,
+            query: fleetQuery,
+            ownerUserId: ownerFilterUserId ?? undefined,
+            ownerByUserId: machineOwnerMap,
+          })
+        : [],
+    [
+      fleetPreset,
+      fleetQuery,
+      ownerFilterUserId,
+      machineOwnerMap,
+      ownPrivateItems,
+      separatesPrivateMachines,
+    ]
+  );
 
   if (isLoading && !hasMachines) {
     return (
@@ -2109,87 +2195,6 @@ export function MachineAgentSettings({
       </div>
       <p {...stylex.props(styles.headingSubtitle)}>{subtitle}</p>
     </div>
-  );
-
-  const handleInlinePing = useCallback(
-    async (machineId: MachineId) => {
-      if (pingingMachineIds.has(machineId)) return;
-      setPingingMachineIds((prev) => new Set(prev).add(machineId));
-      try {
-        const latencyMs = await pingMachine(machineId);
-        setPingLatencyByMachineId((prev) => ({ ...prev, [machineId]: latencyMs }));
-      } catch (error) {
-        toast.error(t('settings.agent.machinePing.failed', 'Failed to ping machine'), {
-          description: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        setPingingMachineIds((prev) => {
-          const next = new Set(prev);
-          next.delete(machineId);
-          return next;
-        });
-      }
-    },
-    [pingMachine, pingingMachineIds, t]
-  );
-
-  // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
-  const updateMachineIds = useMemo(
-    () =>
-      new Set(
-        batchUpdateMachines
-          .filter((machine) => !!newerReleaseForMachine(machine.cliVersion, latestByChannel))
-          .map((machine) => machine.id)
-      ),
-    [batchUpdateMachines, latestByChannel]
-  );
-  const allFleetItems = useMemo(
-    () =>
-      separatesPrivateMachines
-        ? [...workspaceMachineSelectionPool, ...ownPrivateItems]
-        : workspaceMachineSelectionPool,
-    [ownPrivateItems, separatesPrivateMachines, workspaceMachineSelectionPool]
-  );
-  const filteredFleetShared = useMemo(
-    () =>
-      filterMachineFleetItems(
-        separatesPrivateMachines
-          ? workspaceMachineSelectionPool.filter((item) => item.sharedWithTeam)
-          : workspaceMachineSelectionPool,
-        {
-          preset: fleetPreset,
-          query: fleetQuery,
-          ownerUserId: ownerFilterUserId ?? undefined,
-          ownerByUserId: machineOwnerMap,
-        }
-      ),
-    [
-      fleetPreset,
-      fleetQuery,
-      ownerFilterUserId,
-      machineOwnerMap,
-      separatesPrivateMachines,
-      workspaceMachineSelectionPool,
-    ]
-  );
-  const filteredFleetPrivate = useMemo(
-    () =>
-      separatesPrivateMachines
-        ? filterMachineFleetItems(ownPrivateItems, {
-            preset: fleetPreset,
-            query: fleetQuery,
-            ownerUserId: ownerFilterUserId ?? undefined,
-            ownerByUserId: machineOwnerMap,
-          })
-        : [],
-    [
-      fleetPreset,
-      fleetQuery,
-      ownerFilterUserId,
-      machineOwnerMap,
-      ownPrivateItems,
-      separatesPrivateMachines,
-    ]
   );
 
   const renderFleetRow = (item: MachineTabItem) => {

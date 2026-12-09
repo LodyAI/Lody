@@ -7,6 +7,7 @@ import { commands } from '../lib/commands/registry';
 import { clientPluginEvents } from './client-events';
 import type { WorkspaceRef } from '@lody/plugin-sdk';
 import { PluginCatalogSubscriber } from './catalog-subscriber';
+import { setBuiltinClientPluginEnabled } from './builtins/catalog';
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { ClientPluginHost, type ClientInstallation } from './client-host';
 import { pluginSafeMode } from './safe-mode';
@@ -86,6 +87,21 @@ export class WorkspaceClientPlugins {
   }
   installations() {
     return [...this.catalog];
+  }
+  async setClientPluginEnabled(pluginId: string, enabled: boolean) {
+    if (this.disposed || pluginSafeMode()) throw Error('Extension control unavailable');
+    setBuiltinClientPluginEnabled(this.workspaceId, pluginId, enabled);
+    const hasWorkspaceEntry = this.catalog.some(
+      (entry) => entry.sourceKey === 'workspace' && entry.pluginId === pluginId
+    );
+    if (!hasWorkspaceEntry) return;
+    await this.update(
+      this.catalog.map((entry) =>
+        entry.sourceKey === 'workspace' && entry.pluginId === pluginId
+          ? Object.assign(entry, { enabled })
+          : entry
+      )
+    );
   }
   private projectRows: WorkspaceFlockScanRow[] = [];
   setProjectRows(rows: WorkspaceFlockScanRow[]) {
@@ -201,6 +217,7 @@ export class WorkspaceClientPlugins {
   }
 }
 const Context = createContext<WorkspaceClientPlugins | null>(null);
+export { Context as WorkspaceClientPluginsContext };
 export const useWorkspaceClientPlugins = () => {
   const owner = useContext(Context);
   const enabled = useAtomValue(internalExtensionsFeatureEnabledAtom);

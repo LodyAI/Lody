@@ -401,19 +401,21 @@ export function CoordinatorTaskChangeStrip({
   const { t } = useTranslation();
   const coordinator = useCoordinatorConversation();
   const [expanded, setExpanded] = useState(false);
-  if (!coordinator) return <>{details}</>;
+  const coordinatorTasks = coordinator?.tasks;
   const dedupedSessionIds = useMemo(() => {
+    if (!coordinatorTasks) return [];
     const out: string[] = [];
     const seenWorkItems = new Set<string>();
     for (const id of sessionIds) {
-      const task = coordinator.tasks.get(id);
+      const task = coordinatorTasks.get(id);
       const groupKey = task?.workItemId ?? id;
       if (seenWorkItems.has(groupKey)) continue;
       seenWorkItems.add(groupKey);
       out.push(id);
     }
     return out;
-  }, [coordinator.tasks, sessionIds]);
+  }, [coordinatorTasks, sessionIds]);
+  if (!coordinator) return <>{details}</>;
   const Chevron = expanded ? ChevronDown : ChevronRight;
   return (
     <div {...stylex.props(styles.strip)} data-coordinator-change-strip="">

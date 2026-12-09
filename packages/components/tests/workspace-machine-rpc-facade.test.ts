@@ -1439,6 +1439,99 @@ describe('rpc-secret version selection in the facade', () => {
       if (!caps.rpcSecretV2) expect(prepares[0]).not.toHaveProperty('rpcSecretVersion');
     }
   );
+
+  it.each([1, 2] as const)(
+    'decrypts large remote Sorbet model catalogs (>30 KB) under rpc-secret v%s',
+    async (secretVersion) => {
+      const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
+      const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
+      const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
+      const largeModels = Array.from({ length: 240 }, (_, index) => ({
+        selector: `gateway/enterprise-model-${index}`,
+        providerId: 'gateway',
+        modelId: `enterprise-model-${index}`,
+        displayName: `Enterprise Reasoning Model ${index} (200K Context Window)`,
+      }));
+      let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | undefined;
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+          sorbetRemoteRpc: 1,
+          sorbetProviders: 3,
+          ...(secretVersion === 2 ? { rpcSecretV2: 1 } : {}),
+        }),
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestMachineSorbetControl: async (params: {
+              action: string;
+              requestId: string;
+              operationEnvelope?: never;
+              responseKey?: never;
+            }) => {
+              if (params.action === 'prepare') {
+                machineRecipient = await createRpcSecretRecipient(secretVersion);
+                return {
+                  type: 'machine/sorbet-control_response',
+                  machineId: remoteMachineId,
+                  success: true,
+                  action: 'prepare',
+                  requestId: params.requestId,
+                  runtimeNonce: nonce,
+                  operationPublicKey: machineRecipient.publicKey,
+                  expiresAt: Date.now() + 60_000,
+                };
+              }
+              const context = JSON.stringify([
+                'machine/sorbet-control',
+                workspaceId,
+                remoteMachineId,
+                params.requestId,
+                nonce,
+              ]);
+              const operation = JSON.parse(
+                await machineRecipient!.decrypt(params.operationEnvelope!, context)
+              );
+              expect(operation).toEqual({
+                method: 'sorbet/models-list',
+                params: { configId },
+              });
+              return {
+                type: 'machine/sorbet-control_response',
+                machineId: remoteMachineId,
+                success: true,
+                action: 'execute',
+                requestId: params.requestId,
+                runtimeNonce: nonce,
+                resultEnvelope: await encryptRpcSecret(
+                  params.responseKey!,
+                  JSON.stringify({
+                    result: {
+                      type: 'sorbet/models-list',
+                      models: largeModels,
+                    },
+                  }),
+                  context,
+                  SorbetRemoteResultEnvelopeSchema
+                ),
+              };
+            },
+          }) as never,
+      });
+
+      const response = await facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/models-list',
+        params: { configId },
+      });
+      expect(response).toEqual({
+        type: 'sorbet/models-list',
+        models: largeModels,
+      });
+    }
+  );
 });
 
 describe('machine bug report client log', () => {

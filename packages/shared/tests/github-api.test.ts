@@ -38,7 +38,11 @@ describe('GitHub pull request merge', () => {
 
   it.each([202, 409])('confirms actual enqueue after a %s pending response', async (status) => {
     vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
-      if (url === base && options.method === 'PUT') return requiresQueue();
+      if (url === base && options.method === 'PUT') {
+        const headers = new Headers(options.headers as HeadersInit);
+        expect(headers.get('x-github-api-version')).toBe('2022-11-28');
+        return requiresQueue();
+      }
       if (url === `${base}-async` && options.method === 'PUT') {
         expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
         return Response.json(pending, { status });
@@ -104,6 +108,10 @@ describe('GitHub pull request merge', () => {
     vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
       if (url === `${base}-async` && options?.method === 'PUT') {
         expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        // A second, differently cased version header is joined by GitHub and rejected.
+        const headers = new Headers(options.headers as HeadersInit);
+        expect(headers.get('x-github-api-version')).toBe('2026-03-10');
+        expect(headers.get('authorization')).toBe('Bearer fake-token');
         return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
       }
       throw new Error(`Unexpected request to ${url}`);

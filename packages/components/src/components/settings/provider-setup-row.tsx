@@ -1,9 +1,10 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import {
+  hasManagedAccountProfile,
   machineSupportsProviderSetupProtocol,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
@@ -32,6 +33,7 @@ import { settingsCatalog as catalog } from './surface';
 /** Where the agent's text column starts: the mark, its gap, and the row's inset. */
 const TEXT_INSET = '52px';
 const DIMCODE_INSTALL_COMMAND = 'npm install -g dimcode';
+const MINIMAX_INSTALL_COMMAND = 'npm install -g @minimax-ai/code';
 
 const styles = stylex.create({
   root: { minWidth: 0 },
@@ -128,9 +130,12 @@ export function ProviderSetupRow({
   const config = setup.config;
   const isBubSetup = config.cliType === 'builtin' && config.agentType === 'bub';
   const isDimcodeSetup = config.cliType === 'builtin' && config.agentType === 'dimcode';
+  const isMinimaxSetup = config.cliType === 'builtin' && config.agentType === 'minimax';
   const installDocsUrl = isBubSetup ? BUB_ACP_INSTALL_DOCS_URL : undefined;
   const showDimcodeInstallCommand =
     isDimcodeSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
+  const showMinimaxInstallCommand =
+    isMinimaxSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const showBubInstallCommand =
     isBubSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -218,6 +223,17 @@ export function ProviderSetupRow({
       setActionPending(null);
     }
   };
+
+  // Auth stays dormant until the UI resumes it. Re-opening an already
+  // awaiting-auth row re-probes once so a sign-in completed outside Lody
+  // (terminal `mcode login` or API key setup) finishes without deleting the
+  // provider, while a freshly transitioning row never double-probes.
+  const recheckedAuthRef = useRef(setup.status !== 'awaiting-auth');
+  useEffect(() => {
+    if (setup.status !== 'awaiting-auth' || recheckedAuthRef.current) return;
+    recheckedAuthRef.current = true;
+    void runAction('retry', onRetry);
+  }, [onRetry, setup]);
 
   // A setup row sits in the same list as a published AgentConfig row, so it
   // borrows that row's geometry exactly: the same mark, the same two-line text
@@ -326,6 +342,19 @@ export function ProviderSetupRow({
               }}
             />
           </p>
+        ) : showMinimaxInstallCommand ? (
+          <p {...stylex.props(styles.installCommand)}>
+            <Trans
+              t={t}
+              i18nKey="settings.agent.setup.minimaxInstallHint"
+              defaults="MiniMax Code CLI (mcode) not detected. Install it with <command>{{command}}</command><copy/>."
+              values={{ command: MINIMAX_INSTALL_COMMAND }}
+              components={{
+                command: <code {...stylex.props(styles.command)} />,
+                copy: <MinimaxInstallCopyButton />,
+              }}
+            />
+          </p>
         ) : (
           <p {...stylex.props(styles.status, setup.status === 'failed' && styles.statusFailed)}>
             {statusText}
@@ -355,6 +384,7 @@ export function ProviderSetupRow({
         {showAuthentication && setup.status === 'awaiting-auth' ? (
           <AcpAuthenticationPanel
             codexAuthMode={config.codexAuth?.mode}
+            disableAutoOpenBrowser={hasManagedAccountProfile(config)}
             machineId={setup.machineId}
             configId={config.id}
             cliType={config.cliType}
@@ -373,6 +403,14 @@ export function ProviderSetupRow({
 // Keep the Trans slot childless: a self-closing slot with JSX children gets a
 // new wrapper type on every Trans render, remounting the button during a press.
 function DimcodeInstallCopyButton() {
+  return <InstallCommandCopyButton command={DIMCODE_INSTALL_COMMAND} />;
+}
+
+function MinimaxInstallCopyButton() {
+  return <InstallCommandCopyButton command={MINIMAX_INSTALL_COMMAND} />;
+}
+
+function InstallCommandCopyButton({ command }: { command: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   return (
@@ -383,7 +421,7 @@ function DimcodeInstallCopyButton() {
       icon
       aria-label={copied ? t('common.copied', 'Copied') : t('common.copy', 'Copy')}
       onClick={() => {
-        void writeTextToClipboard(DIMCODE_INSTALL_COMMAND).then(setCopied);
+        void writeTextToClipboard(command).then(setCopied);
       }}
     >
       {copied ? (

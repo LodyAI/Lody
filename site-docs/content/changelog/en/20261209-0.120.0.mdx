@@ -1,0 +1,32 @@
+---
+title: '20261209-0.120.0'
+version: 0.120.0
+date: 2026-12-09
+description: Adds in-place mid-session agent switching, flexible tabs and detached windows, built-in MiniMax Code provider, opt-in Pulse observability and inline attachments plugins, Today CLI/MCP support, PR merge queue support, and faster web previews and mobile performance.
+---
+
+Version 0.120.0
+
+### ✨ Features
+
+- **In-place mid-session agent switching**: Switch to a different Agent Harness directly inside an existing conversation with automatic context handover, without starting a new session.
+- **Flexible tabs, multi-instance panels, and detached windows**: Reorder sidebar and workspace tabs freely, open multiple instances of the same panel, and pop panels out into detached windows. Keyboard shortcuts now forward to both docked and detached browser previews.
+- **Built-in MiniMax Code and AI Provider updates**: Added a built-in MiniMax Code ACP provider, added brand icons for Kimi, Meta, OpenRouter, and xAI, simplified AI Provider creation, and added Ghostty to desktop path launchers.
+- **Plugin system and opt-in plugins**: Redesigned Settings → Plugins and added two opt-in plugins: **Pulse** for live agent observability and tool timings, and **Inline composer attachments**.
+- **Today daily notes CLI, MCP, and deep links**: Added Today CLI commands, daemon-routed MCP tools, and focused deep links.
+- **PR auto-merge and multi-session orchestration**: Added GitHub Merge Queue and "merge when ready" support; added mutable parent hierarchy, `settle` status, and receipt-symmetric unread state for sub-sessions; delivered terminal automation failures back to registering sessions; and mapped Antigravity `update_steps` calls to live ACP plan steps.
+- **Settings entity links**: Settings records now link directly to the entities they reference.
+
+### 🛠️ Improvements
+
+- **Faster web previews and simulator**: Trimmed preview and simulator code paths, simplified auth, accelerated first-frame rendering, and made preview connection error diagnostics selectable and copyable.
+- **Mobile experience and performance**: Improved Android streaming chat rendering performance, kept touch queue menus and quote selection working in landscape, and fixed iOS large-screen bottom clearance and quote link underline offsets.
+- **Lody Agent and UI polish**: Updated the Lody Agent icon to the jellyfish mark, included chat screenshots in shared image cards, removed unnecessary tab-switch animations, and recognized `file://` links in Markdown agent messages.
+
+### 🐛 Fixes
+
+- Fixed Antigravity remote sign-in, `~/.agents/skills` discovery, and built-in CLI type inference.
+- Fixed an ACP child-exit race where stdout was not drained before disconnecting, preventing crashed turns from being re-sent.
+- Fixed conditional React Hooks causing error `#300`, narrow-pane tool verb wrapping, `ScrollArea` scrollbar stacking, and sidebar floating banner overlap.
+- Fixed usage quota popover refresh reliability and surfaced open-invoice banners clearly when billing seats are blocked.
+- Fixed Pi-AI lazy OAuth flow registration in bundled CLI builds and native `gh` fallback for non-GitHub sessions.

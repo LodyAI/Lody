@@ -38,8 +38,9 @@ import {
   MachineProviderRateLimitsRefreshResponseSchema,
 } from './message-schemas';
 import {
-  AnyRpcSecretEnvelopeSchema,
   AnyRpcSecretPublicKeySchema,
+  RPC_SECRET_V2_MAX_SEALED_CHARS,
+  RpcSecretEnvelopeSchema,
   RpcSecretEnvelopeV2Schema,
   RpcSecretPublicKeyV2Schema,
 } from './rpc-secret';
@@ -303,7 +304,17 @@ export const SorbetHostSettingsSchema = z
   })
   .strict();
 export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
-export type SorbetHostSettingsUpdate = SorbetHostSettings;
+
+/**
+ * Update patches admit `null` on the model references: the machine's merge
+ * turns a null field into a deletion, restoring the built-in fallback (the
+ * child model follows the main model again). Reads never carry null.
+ */
+export const SorbetHostSettingsUpdateSchema = SorbetHostSettingsSchema.extend({
+  approvalReviewer: SorbetHostSettingsModelRefSchema.nullable().optional(),
+  defaultChildModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
+}).strict();
+export type SorbetHostSettingsUpdate = z.infer<typeof SorbetHostSettingsUpdateSchema>;
 const SorbetHostSettingsGetParamsSchema = z
   .object({ includeHarnessFeedback: z.literal(true).optional() })
   .strict();
@@ -399,7 +410,7 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
   z
     .object({
       method: z.literal('sorbet/host-settings-update'),
-      params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+      params: z.object({ patch: SorbetHostSettingsUpdateSchema }).strict(),
     })
     .strict(),
 ]);
@@ -410,6 +421,25 @@ export const SorbetRemoteControlResultSchema = z.union([
   SorbetHostSettingsResultSchema,
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
+
+export const SorbetRemoteResultEnvelopeSchema = z.discriminatedUnion('type', [
+  RpcSecretEnvelopeSchema.extend({
+    ciphertext: z
+      .string()
+      .trim()
+      .min(1)
+      .max(524_288)
+      .regex(/^[A-Za-z0-9_-]+$/),
+  }),
+  RpcSecretEnvelopeV2Schema.extend({
+    sealed: z
+      .string()
+      .trim()
+      .min(1579)
+      .max(524_288 + (RPC_SECRET_V2_MAX_SEALED_CHARS - 16_384))
+      .regex(/^[A-Za-z0-9_-]+$/),
+  }),
+]);
 
 export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', [
   z
@@ -432,7 +462,7 @@ export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', 
       action: z.literal('execute'),
       requestId: z.string().uuid(),
       runtimeNonce: z.string().uuid(),
-      resultEnvelope: AnyRpcSecretEnvelopeSchema,
+      resultEnvelope: SorbetRemoteResultEnvelopeSchema,
     })
     .strict(),
 ]);
@@ -587,7 +617,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-update'),
-    params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+    params: z.object({ patch: SorbetHostSettingsUpdateSchema }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/status'),

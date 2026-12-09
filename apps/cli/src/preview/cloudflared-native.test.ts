@@ -98,6 +98,27 @@ describe('cloudflared native process ownership', () => {
     expect(failure?.message).not.toContain('secret');
   });
 
+  it('tolerates message-less zerolog JSON error lines without terminating an active tunnel', async () => {
+    const run = launch();
+    const child = await run.spawned;
+    child.log('| https://fixture-quick.trycloudflare.com |');
+    const handle = await run.result;
+    child.stderr.write(
+      `${JSON.stringify({
+        level: 'error',
+        error: 'Incoming request ended abruptly: context canceled https://local.test/?tok=secret',
+        time: '2026-12-09T05:01:00Z',
+      })}\n`
+    );
+    child.log('Registered tunnel connection');
+    await expect(handle.registered).resolves.toBeUndefined();
+    expect(child.signals).toEqual([]);
+    child.exit(1, null);
+    const failure = await handle.closed;
+    expect(failure?.message).toContain('Incoming request ended abruptly: context canceled [url]');
+    expect(failure?.message).not.toContain('secret');
+  });
+
   it.each([
     ['invalid JSON', JSON.stringify({ message: 42 }), 'Invalid cloudflared JSON output'],
     [
@@ -137,6 +158,31 @@ describe('cloudflared native process ownership', () => {
     c2.log('| https://attacker.test |');
     await rej2;
     expect(c2.signals).toEqual(['SIGTERM']);
+  });
+
+  it('preserves trailing plain-text stderr errors (including 429 rate limits) and clears stale pre-JSON diagnostics', async () => {
+    const r1 = launch();
+    const rej1 = r1.result.catch((e: unknown) => e as Error);
+    const c1 = await r1.spawned;
+    c1.log('Requesting new quick Tunnel on trycloudflare.com...');
+    c1.stderr.write(
+      'quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed https://api.trycloudflare.com/?secret=1'
+    );
+    c1.exit(1, null);
+    const err1 = await rej1;
+    expect(err1.message).toContain(
+      'cloudflared exited (1): quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed [url]'
+    );
+    expect(err1.message).toContain('Cloudflare Quick Tunnel rate-limited');
+    expect(err1.message).not.toContain('secret=1');
+
+    const r2 = launch();
+    const c2 = await r2.spawned;
+    c2.stderr.write('benign startup warning\n');
+    c2.log('| https://fixture-quick.trycloudflare.com |');
+    const h2 = await r2.result;
+    c2.exit(1, null);
+    expect((await h2.closed)?.message).toBe('cloudflared exited (1)');
   });
 
   it('bounds startup and waits for confirmed exit after TERM->KILL escalation', async () => {
