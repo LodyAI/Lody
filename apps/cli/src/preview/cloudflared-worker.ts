@@ -129,18 +129,18 @@ export async function startCloudflaredNative(o: {
           if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Bad JSON');
           const r = raw as Record<string, unknown>;
           const str = (v: unknown) => v === undefined || typeof v === 'string';
-          if (typeof r.message !== 'string' || !str(r.level) || !str(r.error))
-            throw new Error('Bad field');
-          const row = /^\|\s+(https:\/\/\S+)\s+\|$/.exec(r.message.trim());
+          if (!str(r.message) || !str(r.level) || !str(r.error)) throw new Error('Bad field');
+          const message = typeof r.message === 'string' ? r.message : '';
+          const row = message ? /^\|\s+(https:\/\/\S+)\s+\|$/.exec(message.trim()) : null;
           if (row) {
             if (!row[1] || !QUICK_ORIGIN.test(row[1]))
               throw mkErr('start', 'Invalid Quick Tunnel origin');
             origD.resolve(row[1]);
           }
-          if (r.message === 'Registered tunnel connection') regD.resolve();
+          if (message === 'Registered tunnel connection') regD.resolve();
           if (r.level === 'error' || r.level === 'fatal') {
-            const msg = [r.message, r.error].filter(Boolean).join(': ');
-            lastErr = msg.replace(/https?:\/\/\S+/g, '[url]').slice(0, 300);
+            const msg = [message, r.error].filter(Boolean).join(': ');
+            if (msg) lastErr = msg.replace(/https?:\/\/\S+/g, '[url]').slice(0, 300);
           }
         } catch (err) {
           if (!(err instanceof SyntaxError))

@@ -98,6 +98,27 @@ describe('cloudflared native process ownership', () => {
     expect(failure?.message).not.toContain('secret');
   });
 
+  it('tolerates message-less zerolog JSON error lines without terminating an active tunnel', async () => {
+    const run = launch();
+    const child = await run.spawned;
+    child.log('| https://fixture-quick.trycloudflare.com |');
+    const handle = await run.result;
+    child.stderr.write(
+      `${JSON.stringify({
+        level: 'error',
+        error: 'Incoming request ended abruptly: context canceled https://local.test/?tok=secret',
+        time: '2026-12-09T05:01:00Z',
+      })}\n`
+    );
+    child.log('Registered tunnel connection');
+    await expect(handle.registered).resolves.toBeUndefined();
+    expect(child.signals).toEqual([]);
+    child.exit(1, null);
+    const failure = await handle.closed;
+    expect(failure?.message).toContain('Incoming request ended abruptly: context canceled [url]');
+    expect(failure?.message).not.toContain('secret');
+  });
+
   it.each([
     ['invalid JSON', JSON.stringify({ message: 42 }), 'Invalid cloudflared JSON output'],
     [
