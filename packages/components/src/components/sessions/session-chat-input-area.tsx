@@ -30,7 +30,7 @@ import {
 } from '@/components/mentions/mention-attachment-source';
 import { PluginComposerActions } from '../../plugins/shell-surfaces';
 import { eventRefs } from '../../plugins/session-events';
-import { messageSubmitted } from '../../plugins/session-events';
+import { composerDraftChanged, messageSubmitted } from '../../plugins/session-events';
 import { registerPluginDraftComposer } from '../../plugins/workspace-navigation';
 import { SessionMetaIdentityMarker } from './automation/session-meta-identity-marker';
 import { setSessionChatInputTextDraft } from '../../lib/session-text-draft-cache';
@@ -1268,6 +1268,10 @@ export const SessionChatInputArea = memo(
     const [userInput, setUserInputState] = useState(
       () => sessionDraftsCache.get(session.id) ?? initialInputText ?? ''
     );
+    useEffect(() => {
+      if (!workspaceId) return;
+      composerDraftChanged(workspaceId, session, userInput.trim().length > 0);
+    }, [session, userInput, workspaceId]);
     // The visible draft can move into an in-flight submission immediately while
     // its actual state stays intact until the durable writer accepts it. A
     // rejected send simply reveals the preserved draft again.
@@ -1641,10 +1645,7 @@ export const SessionChatInputArea = memo(
             localId: createLocalImageId(),
             previewUrl: URL.createObjectURL(file),
             file,
-            source:
-              source === 'paste' || source === 'drop'
-                ? source
-                : 'picker',
+            source: source === 'paste' || source === 'drop' ? source : 'picker',
             status: 'draft',
             progress: 0,
           };
@@ -2913,8 +2914,7 @@ export const SessionChatInputArea = memo(
         }
         const attachmentIndex = items.length;
         const isImage =
-          block.type === 'image' ||
-          (block.type === 'local_attachment' && block.kind === 'image');
+          block.type === 'image' || (block.type === 'local_attachment' && block.kind === 'image');
         items.push({
           id: getKeptAttachmentMentionId(block),
           kind: isImage ? 'image' : 'file',

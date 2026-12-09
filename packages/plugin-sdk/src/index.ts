@@ -669,6 +669,16 @@ export interface ClientHostEventMap extends MachineHostEventMap {
     readonly commandId: string;
     readonly session?: SessionRef;
   };
+  /**
+   * The composer's draft went from empty to non-empty, or back. Published only on that
+   * transition — never per keystroke — so a listener can wait out a pause before it
+   * does expensive work, without paying for typing.
+   */
+  readonly 'ui.composer.draft': {
+    readonly workspace: WorkspaceRef;
+    readonly session: SessionRef;
+    readonly hasText: boolean;
+  };
 }
 
 export type ClientHostEventType = keyof ClientHostEventMap;

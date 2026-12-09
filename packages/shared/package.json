@@ -168,6 +168,10 @@
       "types": "./src/local-file-preview.ts",
       "import": "./src/local-file-preview.ts"
     },
+    "./plugins/instabox": {
+      "types": "./src/plugins/instabox.ts",
+      "import": "./src/plugins/instabox.ts"
+    },
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"

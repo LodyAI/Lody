@@ -3,13 +3,16 @@ import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { toast } from '@/lib/toast';
 import {
+  type LocalProjectControlRequest,
   type LocalProjectControlResponse,
   type LocalProjectId,
   type MachineId,
 } from '@lody/shared';
-import { userAtom } from '@/atoms';
+import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -60,6 +63,9 @@ export function useAddLocalProjectMachines(): {
 } {
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const security = useWorkspaceSecurityContext(currentWorkspaceId ?? runtime?.workspaceId);
   const { activeOrganization } = useOrganization();
   const { machines: visibleMachines, accessByMachineId } = useVisibleMachineMetas();
   const onlineMachineIds = useOnlineMachineIds();
@@ -79,6 +85,7 @@ export function useAddLocalProjectMachines(): {
         onlineMachineIds,
         localMachineId,
         currentUserId,
+        security,
         ownerNameByUserId,
       }),
     [
@@ -87,6 +94,7 @@ export function useAddLocalProjectMachines(): {
       onlineMachineIds,
       localMachineId,
       currentUserId,
+      security,
       ownerNameByUserId,
     ]
   );
@@ -108,100 +116,117 @@ export function useAddLocalProjectController(
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { activeOrganization } = useOrganization();
   const { machines, machinesLoading } = useAddLocalProjectMachines();
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
   const { openSettings } = useOpenSettings();
 
   const ops = useMemo<RemoteDirectoryOps>(() => {
     const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
-    return {
-      listRoots: async (machineId) =>
-        normalizeResponse(
-          (await runtime?.requestLocalProjectControl(
-            { type: 'local-project/list-roots', machineId },
-            { timeoutMs: 15_000 }
-          )) ?? null,
-          'local-project/list-roots',
-          timeoutMessage
-        ),
-      browseDir: async (machineId, args) =>
-        normalizeResponse(
-          (await runtime?.requestLocalProjectControl(
-            {
-              type: 'local-project/browse-dir',
-              machineId,
-              workspaceId: runtime?.workspaceId,
-              absolutePath: args.absolutePath,
-              cursor: args.cursor,
-            },
-            { timeoutMs: 30_000 }
-          )) ?? null,
-          'local-project/browse-dir',
-          timeoutMessage
-        ),
-      createDirectory: async (machineId, args) => {
-        if (!runtime)
-          return { ok: false, errorCode: 'daemon_unavailable', message: timeoutMessage };
-        return normalizeResponse(
-          await runtime.requestLocalProjectControl(
-            {
-              type: 'local-project/create-directory',
-              machineId,
-              workspaceId: runtime.workspaceId,
-              parentPath: args.parentPath,
-              name: args.name,
-            },
-            { timeoutMs: 30_000 }
-          ),
-          'local-project/create-directory',
-          timeoutMessage
-        );
-      },
-      addProject:
-        selectProject ??
-        (async (machineId, args) => {
-          if (!runtime) {
-            return { ok: false, errorCode: 'timeout', message: timeoutMessage };
-          }
-          try {
-            return {
-              ok: true,
-              value: await prepareAndWriteLocalProject({
-                runtime,
-                machineId,
-                rootPath: args.rootPath,
-                timeoutMessage,
-              }),
-            };
-          } catch (error) {
-            return { ok: false, message: error instanceof Error ? error.message : String(error) };
-          }
-        }),
+    const requestControl = async <T,>(
+      buildRequest: (activeRuntime: NonNullable<typeof runtime>) => LocalProjectControlRequest,
+      expectedType: LocalProjectControlResponse['type'],
+      options: { timeoutMs: number; missingRuntimeErrorCode: 'timeout' | 'daemon_unavailable' }
+    ): Promise<RemoteDirectoryOpResult<T>> => {
+      if (!runtime) {
+        return { ok: false, errorCode: options.missingRuntimeErrorCode, message: timeoutMessage };
+      }
+      const request = buildRequest(runtime);
+      await ensureCloudMachineAwake(request.machineId, { reason: 'send', skipIfRealOnline: true });
+      return normalizeResponse<T>(
+        await runtime.requestLocalProjectControl(request, { timeoutMs: options.timeoutMs }),
+        expectedType,
+        timeoutMessage
+      );
     };
-  }, [runtime, t, selectProject]);
+    return {
+      listRoots: (machineId) =>
+        requestControl(
+          () => ({ type: 'local-project/list-roots', machineId }),
+          'local-project/list-roots',
+          { timeoutMs: 15_000, missingRuntimeErrorCode: 'timeout' }
+        ),
+      browseDir: (machineId, args) =>
+        requestControl(
+          (activeRuntime) => ({
+            type: 'local-project/browse-dir',
+            machineId,
+            workspaceId: activeRuntime.workspaceId,
+            absolutePath: args.absolutePath,
+            cursor: args.cursor,
+          }),
+          'local-project/browse-dir',
+          { timeoutMs: 30_000, missingRuntimeErrorCode: 'timeout' }
+        ),
+      createDirectory: (machineId, args) =>
+        requestControl(
+          (activeRuntime) => ({
+            type: 'local-project/create-directory',
+            machineId,
+            workspaceId: activeRuntime.workspaceId,
+            parentPath: args.parentPath,
+            name: args.name,
+          }),
+          'local-project/create-directory',
+          { timeoutMs: 30_000, missingRuntimeErrorCode: 'daemon_unavailable' }
+        ),
+      addProject: selectProject
+        ? async (machineId, args) => {
+            await ensureCloudMachineAwake(machineId, { reason: 'send', skipIfRealOnline: true });
+            return selectProject(machineId, args);
+          }
+        : async (machineId, args) => {
+            if (!runtime) {
+              return { ok: false, errorCode: 'timeout', message: timeoutMessage };
+            }
+            await ensureCloudMachineAwake(machineId, { reason: 'send', skipIfRealOnline: true });
+            try {
+              return {
+                ok: true,
+                value: await prepareAndWriteLocalProject({
+                  runtime,
+                  machineId,
+                  rootPath: args.rootPath,
+                  timeoutMessage,
+                }),
+              };
+            } catch (error) {
+              return { ok: false, message: error instanceof Error ? error.message : String(error) };
+            }
+          },
+    };
+  }, [ensureCloudMachineAwake, runtime, t, selectProject]);
 
   const onAdded = useCallback<AddLocalProjectDialogProps['onAdded']>(
     (info) => {
       const sharedWorkspace = (activeOrganization?.members.length ?? 0) > 1;
+      const isSharedCloudMachine =
+        machines.find((m) => m.id === info.machineId)?.ownership.kind === 'workspace_cloud';
       toast.success(t('localProjects.add.addedToast', 'Added “{{name}}”', { name: info.name }), {
         description: sharedWorkspace
-          ? t(
-              'localProjects.add.privateByDefault',
-              'This project is private by default. Open project settings when you are ready to share it with the team.'
-            )
+          ? isSharedCloudMachine
+            ? t(
+                'localProjects.add.sharedByDefaultOnCloudMachine',
+                'Available to all workspace members on this cloud machine.'
+              )
+            : t(
+                'localProjects.add.privateByDefault',
+                'This project is private by default. Open project settings when you are ready to share it with the team.'
+              )
           : undefined,
-        action: sharedWorkspace
-          ? {
-              label: t('localProjects.add.openProjectSettings', 'Open project settings'),
-              onClick: () =>
-                openSettings('projects', {
-                  machineId: info.machineId,
-                  projectKey: getLocalProjectVisibilityKey(info.machineId, info.localProjectId),
-                }),
-            }
-          : undefined,
+        action:
+          sharedWorkspace && !isSharedCloudMachine
+            ? {
+                label: t('localProjects.add.openProjectSettings', 'Open project settings'),
+                onClick: () =>
+                  openSettings('projects', {
+                    machineId: info.machineId,
+                    projectKey: getLocalProjectVisibilityKey(info.machineId, info.localProjectId),
+                  }),
+              }
+            : undefined,
       });
       onProjectAdded?.(info);
     },
-    [activeOrganization?.members.length, onProjectAdded, openSettings, t]
+    [activeOrganization?.members.length, machines, onProjectAdded, openSettings, t]
   );
 
   const onLocateRegistered = useCallback<

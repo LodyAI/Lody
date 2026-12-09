@@ -1,7 +1,16 @@
 import type { AgentSelection } from '@/components/shared';
+import {
+  applyAcpSessionUserConfigEdit,
+  EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
+  fenceAcpSessionUserEdits,
+  type AcpSessionConfigEdit,
+  type AcpSessionConfigEditModelContext,
+  type AcpSessionConfigPreferences,
+  type AcpSessionUserConfigEdits,
+} from '@/lib/acp-session-config-selection';
 import { atom } from 'jotai';
 import { atomFamily } from 'jotai/utils';
-import type { SessionFilePayload, SessionId, SessionImagePayload } from '@lody/shared';
+import type { AgentRoleId, SessionFilePayload, SessionId, SessionImagePayload } from '@lody/shared';
 import type { SessionFileTransferPhase } from '@/lib/session-file-upload';
 
 /**
@@ -92,4 +101,162 @@ export const chatLandingPendingFilesAtomFamily = atomFamily((_draftKey: string) 
 
 export const chatLandingDraftSessionIdAtomFamily = atomFamily((_draftKey: string) =>
   atom<SessionId | null>(null)
+);
+
+export type ChatLandingAgentRoleDraft =
+  | { readonly kind: 'cleared' }
+  | { readonly kind: 'selected'; readonly roleId: AgentRoleId; readonly token: number };
+
+export type ChatLandingRunConfigTargetDraft = {
+  readonly preferenceRevision: string | null;
+  readonly edits: AcpSessionUserConfigEdits;
+};
+
+export type ChatLandingRunConfigDraft = {
+  /** Unsent per-target run-config edits keyed by `${machineId}:${agentId}`. */
+  readonly byTarget: Readonly<Record<string, ChatLandingRunConfigTargetDraft>>;
+  /** Absent until initialized (restores workspace default); `'cleared'` or `'selected'` once explicit. */
+  readonly role?: ChatLandingAgentRoleDraft;
+};
+
+const EMPTY_CHAT_LANDING_RUN_CONFIG_DRAFT: ChatLandingRunConfigDraft = {
+  byTarget: {},
+};
+
+let chatLandingRoleTokenSeq = 0;
+
+/**
+ * Pure read-phase fencing for a landing target's unsent edits.
+ *
+ * INVARIANT: Never mutate `chatLandingRunConfigDraftsAtom` on a revision
+ * mismatch during render — transient remount frames (`targetKey === null` or
+ * Role catalog still hydrating) must not wipe stored edits.
+ */
+export const readChatLandingRunConfigEdits = (
+  draft: ChatLandingRunConfigDraft | undefined,
+  targetKey: string | null,
+  options: {
+    preferenceRevision: string;
+    preserveUnsentUserEdits: boolean;
+    preferences: AcpSessionConfigPreferences;
+  }
+): AcpSessionUserConfigEdits => {
+  const entry = targetKey ? draft?.byTarget[targetKey] : undefined;
+  if (!entry) return EMPTY_ACP_SESSION_USER_CONFIG_EDITS;
+  if (entry.preferenceRevision === options.preferenceRevision) return entry.edits;
+  return fenceAcpSessionUserEdits(entry.edits, {
+    targetChanged: false,
+    preserveUnsentUserEdits: options.preserveUnsentUserEdits,
+    preferences: options.preferences,
+  });
+};
+
+/**
+ * In-memory run-config drafts for unsent Chat Landing sessions, keyed by
+ * `chatLandingDraftKey` (`<owner>:<workspaceSlug>` or `<owner>#<surface>:<workspaceSlug>`).
+ * Kept separate from `sessionRunConfigDraftsAtom` (whose entries are probed as
+ * persisted session docs) and mutated solely through `updateChatLandingRunConfigDraftAtom`.
+ */
+export const chatLandingRunConfigDraftsAtom = atom<ReadonlyMap<string, ChatLandingRunConfigDraft>>(
+  new Map()
+);
+
+export type ChatLandingRunConfigDraftAction =
+  | {
+      type: 'edit';
+      draftKey: string;
+      targetKey: string;
+      preferenceRevision: string;
+      preserveUnsentUserEdits: boolean;
+      preferences: AcpSessionConfigPreferences;
+      edit: AcpSessionConfigEdit;
+      modelContext: AcpSessionConfigEditModelContext;
+    }
+  | {
+      type: 'select-role';
+      draftKey: string;
+      roleId: AgentRoleId;
+      targetKey: string;
+    }
+  | {
+      type: 'clear-role';
+      draftKey: string;
+      clearTargetKey?: string;
+    }
+  | {
+      type: 'clear-draft';
+      draftKey: string;
+      preserveRole?: boolean;
+    }
+  | {
+      type: 'clear-all';
+    };
+
+export const updateChatLandingRunConfigDraftAtom = atom(
+  null,
+  (get, set, action: ChatLandingRunConfigDraftAction) => {
+    const current = get(chatLandingRunConfigDraftsAtom);
+    if (action.type === 'clear-all') {
+      if (current.size > 0) set(chatLandingRunConfigDraftsAtom, new Map());
+      return;
+    }
+    const existing = current.get(action.draftKey);
+    const next = new Map(current);
+    switch (action.type) {
+      case 'edit': {
+        const base = existing ?? EMPTY_CHAT_LANDING_RUN_CONFIG_DRAFT;
+        const prevEdits = readChatLandingRunConfigEdits(base, action.targetKey, action);
+        const nextEdits = applyAcpSessionUserConfigEdit(
+          prevEdits,
+          action.edit,
+          action.modelContext
+        );
+        next.set(action.draftKey, {
+          ...base,
+          byTarget: {
+            ...base.byTarget,
+            [action.targetKey]: {
+              preferenceRevision: action.preferenceRevision,
+              edits: nextEdits,
+            },
+          },
+        });
+        break;
+      }
+      case 'select-role': {
+        const base = existing ?? EMPTY_CHAT_LANDING_RUN_CONFIG_DRAFT;
+        const { [action.targetKey]: _clearedTarget, ...restTargets } = base.byTarget;
+        chatLandingRoleTokenSeq += 1;
+        next.set(action.draftKey, {
+          byTarget: restTargets,
+          role: { kind: 'selected', roleId: action.roleId, token: chatLandingRoleTokenSeq },
+        });
+        break;
+      }
+      case 'clear-role': {
+        const base = existing ?? EMPTY_CHAT_LANDING_RUN_CONFIG_DRAFT;
+        const nextTargets = action.clearTargetKey
+          ? Object.fromEntries(
+              Object.entries(base.byTarget).filter(([key]) => key !== action.clearTargetKey)
+            )
+          : base.byTarget;
+        next.set(action.draftKey, {
+          byTarget: nextTargets,
+          role: { kind: 'cleared' },
+        });
+        break;
+      }
+      case 'clear-draft': {
+        if (!existing) return;
+        if (action.preserveRole && existing.role !== undefined) {
+          if (Object.keys(existing.byTarget).length === 0) return;
+          next.set(action.draftKey, { byTarget: {}, role: existing.role });
+        } else {
+          next.delete(action.draftKey);
+        }
+        break;
+      }
+    }
+    set(chatLandingRunConfigDraftsAtom, next);
+  }
 );

@@ -196,9 +196,9 @@ What the four are chosen for is the whole reachable space (2,160 states of the f
 
 Costs, named and accepted. `HOME_NOW_TALLEST_COLUMN` is 21 with every list at its cap; nothing reserves it any more. A compact room with three tiles in the left column still costs rows: with fourteen waiting it shows one of them. And the row budget, the caps, fitting and levelling are as they were — only which list stands where is decided per state, and only for the two middle lists.
 
-## Board switching drops its transition (2026-12-08)
+## Board switching keeps its transition (2026-12-08, reversed same week)
 
-The owner called the board switch's motion meaningless and asked for it gone: the drift and cross-fade of the two boards, the pill gliding between segments, and the ride in and out with the folding line. `morph.ts` is deleted and `show` applies the change at once; the typed `home-board` transition rules and keyframes are out of `style/index.css`, and the segments, pill, labels, fold control, board and heading no longer carry `view-transition-name`. Switching, folding and unfolding now change in place. The tile drill-down motion (`focus-motion.ts`) and the count-up numbers are unaffected — they were never part of the switch. The browser spec now asserts that switching starts no View Transition, and keeps the fixed-switch checks at both widths.
+The owner called the board switch's motion meaningless and asked for it gone: `morph.ts` was deleted, the typed `home-board` transition rules came out of `style/index.css`, and switching, folding and unfolding applied in place. Days later the same owner complained the page opens with no motion and asked for it back, so the removal was reversed and the View Transition was restored as designed: it is not decorative after all, it is the only motion that says what happened when the boards, the pill and the folding line move. The settings tab bar's sliding indicator stayed gone — that removal was a separate change the owner did not reverse. If this transition is questioned again, the rejection already happened twice in both directions: cut it only with a replacement that keeps the geometry change legible.
 
 ## Verification and limits## Verification and limits
 

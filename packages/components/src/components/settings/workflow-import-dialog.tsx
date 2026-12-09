@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -10,10 +10,17 @@ import { Switch } from '@lody/ui/switch';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
-import type { AgentConfigMeta, MachineViewMeta } from '@lody/shared';
+import {
+  machineSupportsSchedulesProtocol,
+  type AgentConfigMeta,
+  type MachineId,
+  type MachineViewMeta,
+} from '@lody/shared';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
+import { resolveMachineAccess } from '@/lib/machine-access';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import type { MachineId } from '@lody/shared';
 import type { Recipe } from '@/lib/workflow-sharing/portable';
 import type {
   InstallPlan,
@@ -143,10 +150,29 @@ type DialogProps = {
 /** Reads the workspace's Agents and machines, then hands them to the view. */
 export function WorkflowImportDialog(props: DialogProps) {
   const configs = useAtomValue(getAllAgentConfigAtom);
-  const { machines } = useVisibleMachineMetas();
+  const { machines, accessByMachineId } = useVisibleMachineMetas();
   const userId = useWorkspaceLocalAccountId();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const security = useWorkspaceSecurityContext(runtime?.workspaceId);
+  const canManageMachine = useCallback(
+    (machineId: MachineId) =>
+      resolveMachineAccess({
+        machineId,
+        machineOwnerUserId: machines.get(machineId)?.ownerUserId,
+        currentUserId: userId,
+        security,
+        shareEvidence: { kind: 'visibility_row', access: accessByMachineId.get(machineId) },
+      }).canManageResources,
+    [machines, accessByMachineId, userId, security]
+  );
   return (
-    <WorkflowImportDialogView {...props} configs={configs} machines={machines} userId={userId} />
+    <WorkflowImportDialogView
+      {...props}
+      configs={configs}
+      machines={machines}
+      userId={userId}
+      canManageMachine={canManageMachine}
+    />
   );
 }
 
@@ -160,10 +186,13 @@ export function WorkflowImportDialogView({
   configs,
   machines,
   userId,
+  canManageMachine,
 }: DialogProps & {
   configs: readonly AgentConfigMeta[];
   machines: ReadonlyMap<MachineId, MachineViewMeta>;
   userId: string | null;
+  /** A workflow may only be installed on a machine whose resources this person manages. */
+  canManageMachine: (machineId: MachineId) => boolean;
 }) {
   const { t } = useTranslation();
   const [step, setStep] = useState(1);
@@ -186,9 +215,8 @@ export function WorkflowImportDialogView({
         : t('workflow.kindSchedule', 'Schedule');
 
   const ownedConfigs = useMemo(
-    () =>
-      configs.filter((entry) => machines.get(entry.machineId as MachineId)?.ownerUserId === userId),
-    [configs, machines, userId]
+    () => configs.filter((entry) => canManageMachine(entry.machineId as MachineId)),
+    [configs, canManageMachine]
   );
   const matched = useMemo(
     () => (service && recipe ? service.matching(recipe) : { installed: [], candidates: [] }),
@@ -264,6 +292,11 @@ export function WorkflowImportDialogView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, service, recipe, bindingKey, targetId]);
 
+  const needsScheduleSupport = Boolean(
+    recipe?.resources.some((resource) => resource.definition.kind === 'schedule')
+  );
+  const scheduleUnsupported =
+    needsScheduleSupport && machine !== undefined && !machineSupportsSchedulesProtocol(machine);
   const agentsOnMachine = useMemo(
     () =>
       configs
@@ -563,7 +596,7 @@ export function WorkflowImportDialogView({
                 ) : (
                   <div {...stylex.props(styles.choices)}>
                     {[...machines.values()]
-                      .filter((entry) => entry.ownerUserId === userId)
+                      .filter((entry) => canManageMachine(entry.id))
                       .filter((entry) => configs.some((config) => config.machineId === entry.id))
                       .map((entry) => (
                         <Button
@@ -625,6 +658,11 @@ export function WorkflowImportDialogView({
               {!machineId ? (
                 <p role="alert" {...stylex.props(styles.alert)}>
                   {t('workflow.noMachine', 'Add an Agent on one of your machines first.')}
+                </p>
+              ) : null}
+              {scheduleUnsupported ? (
+                <p role="alert" {...stylex.props(styles.alert)}>
+                  {t('workflow.upgrade', 'Update the target machine to import Schedules.')}
                 </p>
               ) : null}
             </>

@@ -1,28 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { LocalProjectBrowseDirectoryResult, MachineId, MachineViewMeta } from '@lody/shared';
+import type { MachineId, MachineViewMeta, WorkspaceId } from '@lody/shared';
 
 import { buildAddLocalProjectMachineOptions } from '../src/components/local-projects/local-project-machine-options';
-
+import type { WorkspaceSecurityContext } from '../src/lib/machine-access';
 import type { MachineVisibilityAccess } from '../src/lib/visible-machine-index';
 
-function directoryPage(
-  path: string,
-  names: string[],
-  nextCursor?: string
-): LocalProjectBrowseDirectoryResult {
-  return {
-    path,
-    parentPath: '/home/user',
-    entries: names.map((name) => ({
-      name,
-      absolutePath: `${path}/${name}`,
-      isSymlink: false,
-      hidden: false,
-    })),
-    truncated: nextCursor !== undefined,
-    ...(nextCursor === undefined ? {} : { nextCursor }),
-  };
-}
+const plaintextSecurity: WorkspaceSecurityContext = {
+  mode: 'plaintext',
+  workspaceId: 'ws-1' as WorkspaceId,
+};
 
 function machine(id: string, name: string, ownerUserId: string): MachineViewMeta {
   return {
@@ -34,11 +20,15 @@ function machine(id: string, name: string, ownerUserId: string): MachineViewMeta
   };
 }
 
-function access(machineId: string, ownerUserId: string): MachineVisibilityAccess {
+function access(
+  machineId: string,
+  ownerUserId: string,
+  sharedWithTeam = ownerUserId !== 'user-me'
+): MachineVisibilityAccess {
   return {
     machineId,
     ownerUserId,
-    sharedWithTeam: ownerUserId !== 'user-me',
+    sharedWithTeam,
     updatedAt: 1,
   };
 }
@@ -48,22 +38,21 @@ describe('buildAddLocalProjectMachineOptions', () => {
     const ownMachine = machine('machine-own', 'My Mac', 'user-me');
     ownMachine.protocolCapabilities = { localProjectCreateDirectory: 1, projectFolderSelection: 1 };
     const teammateMachine = machine('machine-team', 'Build server', 'user-alex');
-    const visibleMachines = new Map([
-      [ownMachine.id, ownMachine],
-      [teammateMachine.id, teammateMachine],
-    ]);
-    const accessByMachineId = new Map([
-      [ownMachine.id, access(ownMachine.id, 'user-me')],
-      [teammateMachine.id, access(teammateMachine.id, 'user-alex')],
-    ]);
 
     expect(
       buildAddLocalProjectMachineOptions({
-        visibleMachines,
-        accessByMachineId,
+        visibleMachines: new Map([
+          [ownMachine.id, ownMachine],
+          [teammateMachine.id, teammateMachine],
+        ]),
+        accessByMachineId: new Map([
+          [ownMachine.id, access(ownMachine.id, 'user-me')],
+          [teammateMachine.id, access(teammateMachine.id, 'user-alex')],
+        ]),
         onlineMachineIds: new Set([ownMachine.id, teammateMachine.id]),
         localMachineId: null,
         currentUserId: 'user-me',
+        security: plaintextSecurity,
         ownerNameByUserId: new Map([
           ['user-me', 'Zoe'],
           ['user-alex', 'Alex Chen'],
@@ -76,8 +65,7 @@ describe('buildAddLocalProjectMachineOptions', () => {
         online: true,
         supportsCreateDirectory: true,
         supportsProjectFolderSelection: true,
-        canAddProjects: true,
-        ownerName: 'Zoe',
+        ownership: { kind: 'own' },
       },
       {
         id: teammateMachine.id,
@@ -85,49 +73,75 @@ describe('buildAddLocalProjectMachineOptions', () => {
         online: true,
         supportsCreateDirectory: false,
         supportsProjectFolderSelection: false,
-        canAddProjects: false,
-        ownerName: 'Alex Chen',
+        ownership: { kind: 'teammate', ownerName: 'Alex Chen' },
       },
     ]);
   });
 
-  it('treats the locally probed machine as online without cloud presence', () => {
+  it('treats the locally probed machine as online without cloud presence and returns empty when signed out', () => {
     const ownMachine = machine('machine-own', 'My Mac', 'user-me');
+    const sharedArgs = {
+      visibleMachines: new Map([[ownMachine.id, ownMachine]]),
+      accessByMachineId: new Map([[ownMachine.id, access(ownMachine.id, 'user-me')]]),
+      onlineMachineIds: new Set<MachineId>(),
+      localMachineId: ownMachine.id,
+      security: plaintextSecurity,
+      ownerNameByUserId: new Map([['user-me', 'Zoe']]),
+    };
+
+    expect(buildAddLocalProjectMachineOptions({ ...sharedArgs, currentUserId: 'user-me' })).toEqual(
+      [
+        {
+          id: ownMachine.id,
+          name: 'My Mac',
+          online: true,
+          supportsCreateDirectory: false,
+          supportsProjectFolderSelection: false,
+          ownership: { kind: 'own' },
+        },
+      ]
+    );
+    expect(buildAddLocalProjectMachineOptions({ ...sharedArgs, currentUserId: null })).toEqual([]);
+  });
+
+  it('sorts shared workspace cloud machines into the addable bucket in plaintext and fails closed in E2EE or unverified mode', () => {
+    const cloudMachine = machine('machine-cloud', 'Z-Cloud', 'svc_ws_ws-1');
+    const teammateMachine = machine('machine-team', 'Alex Mac', 'user-alex');
+    const unsharedCloud = machine('machine-unshared', 'Private Cloud', 'svc_ws_ws-1');
+    const args = {
+      visibleMachines: new Map([
+        [teammateMachine.id, teammateMachine],
+        [cloudMachine.id, cloudMachine],
+        [unsharedCloud.id, unsharedCloud],
+      ]),
+      accessByMachineId: new Map([
+        [cloudMachine.id, access(cloudMachine.id, 'svc_ws_ws-1', true)],
+        [unsharedCloud.id, access(unsharedCloud.id, 'svc_ws_ws-1', false)],
+        [teammateMachine.id, access(teammateMachine.id, 'user-alex')],
+      ]),
+      onlineMachineIds: new Set([cloudMachine.id, teammateMachine.id]),
+      localMachineId: null,
+      currentUserId: 'user-me',
+      ownerNameByUserId: new Map([['user-alex', 'Alex Chen']]),
+    };
 
     expect(
-      buildAddLocalProjectMachineOptions({
-        visibleMachines: new Map([[ownMachine.id, ownMachine]]),
-        accessByMachineId: new Map([[ownMachine.id, access(ownMachine.id, 'user-me')]]),
-        onlineMachineIds: new Set(),
-        localMachineId: ownMachine.id,
-        currentUserId: 'user-me',
-        ownerNameByUserId: new Map([['user-me', 'Zoe']]),
-      })
+      buildAddLocalProjectMachineOptions({ ...args, security: plaintextSecurity }).map((item) => ({
+        id: item.id,
+        ownership: item.ownership,
+      }))
     ).toEqual([
-      {
-        id: ownMachine.id,
-        name: 'My Mac',
-        online: true,
-        supportsCreateDirectory: false,
-        supportsProjectFolderSelection: false,
-        canAddProjects: true,
-        ownerName: 'Zoe',
-      },
+      { id: cloudMachine.id, ownership: { kind: 'workspace_cloud' } },
+      { id: teammateMachine.id, ownership: { kind: 'teammate', ownerName: 'Alex Chen' } },
+      { id: unsharedCloud.id, ownership: { kind: 'teammate', ownerName: null } },
     ]);
-  });
 
-  it('does not classify ownership until the current user resolves', () => {
-    const ownMachine = machine('machine-own', 'My Mac', 'user-me');
-
-    expect(
-      buildAddLocalProjectMachineOptions({
-        visibleMachines: new Map([[ownMachine.id, ownMachine]]),
-        accessByMachineId: new Map([[ownMachine.id, access(ownMachine.id, 'user-me')]]),
-        onlineMachineIds: new Set([ownMachine.id]),
-        localMachineId: null,
-        currentUserId: null,
-        ownerNameByUserId: new Map([['user-me', 'Zoe']]),
-      })
-    ).toEqual([]);
+    for (const security of [{ mode: 'e2ee' } as const, { mode: 'unverified' } as const]) {
+      expect(
+        buildAddLocalProjectMachineOptions({ ...args, security }).find(
+          (item) => item.id === cloudMachine.id
+        )?.ownership
+      ).toEqual({ kind: 'teammate', ownerName: null });
+    }
   });
 });

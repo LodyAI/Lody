@@ -134,6 +134,7 @@ it('shows what changes, keeps an edited resource by default, and applies a chose
           configs: [config],
           machines: new Map([[machine.id as MachineId, machine]]),
           userId: 'owner',
+          canManageMachine: () => true,
         })
       );
     });

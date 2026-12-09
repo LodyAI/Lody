@@ -41,7 +41,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
+import { atom, useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { RESET } from 'jotai/utils';
 import {
   ACP_CAPABILITY_ROW_FAMILIES,
@@ -511,6 +511,8 @@ import {
   draftAgentChoiceAtomFamily,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
+  chatLandingRunConfigDraftsAtom,
+  updateChatLandingRunConfigDraftAtom,
   type ChatLandingSurface,
 } from '@/atoms/chat-landing-draft';
 import { useChatLandingImageDraft } from '@/hooks/use-chat-landing-image-draft';
@@ -1905,6 +1907,7 @@ function WorkspaceChatLanding({
     sessionId: draftSessionId,
     ensureSessionId: ensureDraftSessionId,
   });
+  const updateLandingRunConfigDraft = useSetAtom(updateChatLandingRunConfigDraftAtom);
   // The page keeps its draft across route unmounts; an embedded landing's
   // draft lives only as long as its host, so closing it releases previews,
   // uploads, the reserved id and the stored text.
@@ -1912,6 +1915,7 @@ function WorkspaceChatLanding({
     clearPendingImages();
     clearPendingFiles();
     resetDraftSessionId();
+    updateLandingRunConfigDraft({ type: 'clear-draft', draftKey: chatLandingDraftKey });
     setSessionState(RESET);
   });
   useLayoutEffect(() => {
@@ -2226,16 +2230,19 @@ function WorkspaceChatLanding({
   useEffect(() => {
     setAgentRoleRestored(false);
   }, [workspaceId]);
-  const agentRolePreferenceTokenRef = useRef(0);
   /* The preference NAMES a Role; it does not hold a copy of one. Editing a Role
      bumps its `revision`, which rides in `preferenceRevision` below, so the
      composer re-seeds from what the Role says NOW — a captured copy would keep
      running the old values under the edited Role's name. A deleted Role simply
-     stops resolving. */
-  const [agentRolePreference, setAgentRolePreference] = useState<{
-    roleId: AgentRoleId;
-    token: number;
-  } | null>(null);
+     stops resolving. Held in the landing draft store so switching to another
+     session and back preserves both Role selection and hand edits on top of it. */
+  const agentRoleDraftSelector = useMemo(
+    () => atom((get) => get(chatLandingRunConfigDraftsAtom).get(chatLandingDraftKey)?.role),
+    [chatLandingDraftKey]
+  );
+  const storedAgentRoleDraft = useAtomValue(agentRoleDraftSelector);
+  const agentRolePreference =
+    storedAgentRoleDraft?.kind === 'selected' ? storedAgentRoleDraft : null;
   /* A Role binds `machineId + agentConfigId` exactly, so its preference applies
      only while the composer is on that agent. Derived rather than cleared: a
      Role never re-points at whichever agent happens to be selected. */
@@ -2276,6 +2283,7 @@ function WorkspaceChatLanding({
       ? `role:${activeAgentRolePreference.role.id}:${activeAgentRolePreference.role.revision}:${activeAgentRolePreference.token}`
       : (selectedAgent?.agentId ?? 'none'),
     preferences: selectedAgentDefaults,
+    storage: { kind: 'landing-draft', draftKey: chatLandingDraftKey },
   });
   const selectorOptions = useAcpSelectorOptions({
     configId: selectedConfig?.id,
@@ -4074,6 +4082,11 @@ function WorkspaceChatLanding({
       clearPendingFiles();
       resetDraftSessionId();
       setDraftChoice(null);
+      updateLandingRunConfigDraft({
+        type: 'clear-draft',
+        draftKey: chatLandingDraftKey,
+        preserveRole: activeAgentRole != null,
+      });
       if (embeddingRef.current) {
         // The host's handoff runs once the turn is accepted; its failure is
         // not a start failure, so it must not reach the catch below.
@@ -4657,7 +4670,7 @@ function WorkspaceChatLanding({
       // seeded are now the user's own, and silently rolling them back would
       // undo choices they never asked to undo.
       if (roleId === null) {
-        setAgentRolePreference(null);
+        updateLandingRunConfigDraft({ type: 'clear-role', draftKey: chatLandingDraftKey });
         return;
       }
       const item = composerAgentRoleItems.find((entry) => entry.role.id === roleId);
@@ -4665,12 +4678,16 @@ function WorkspaceChatLanding({
       // it is never something the composer quietly starts a chat with.
       if (!item || item.availability.kind !== 'available') return;
       const { role } = item;
-      agentRolePreferenceTokenRef.current += 1;
       setPendingRecentRunConfig(null);
       setSelectedAgent({ agentId: role.agentConfigId, machineId: role.machineId });
-      setAgentRolePreference({ roleId: role.id, token: agentRolePreferenceTokenRef.current });
+      updateLandingRunConfigDraft({
+        type: 'select-role',
+        draftKey: chatLandingDraftKey,
+        roleId: role.id,
+        targetKey: `${role.machineId}:${role.agentConfigId}`,
+      });
     },
-    [composerAgentRoleItems]
+    [chatLandingDraftKey, composerAgentRoleItems, setSelectedAgent, updateLandingRunConfigDraft]
   );
 
   const [intent, setIntent] = useAtom(firstChatIntentAtom);
@@ -4845,6 +4862,19 @@ function WorkspaceChatLanding({
      loaded yet", so giving up then would silently drop the stored Role. */
   useEffect(() => {
     if (agentRoleRestored || !defaultsReady) return;
+    if (storedAgentRoleDraft) {
+      if (storedAgentRoleDraft.kind === 'cleared') {
+        setAgentRoleRestored(true);
+        return;
+      }
+      const present = composerAgentRoleItems.some(
+        (entry) => entry.role.id === storedAgentRoleDraft.roleId
+      );
+      if (present || agentRolesSynced) {
+        setAgentRoleRestored(true);
+      }
+      return;
+    }
     const storedRoleId = readChatLandingDefaults(workspaceId)?.agentRoleId as
       | AgentRoleId
       | undefined;
@@ -4865,6 +4895,7 @@ function WorkspaceChatLanding({
     composerAgentRoleItems,
     defaultsReady,
     handleAgentRoleSelect,
+    storedAgentRoleDraft,
     workspaceId,
   ]);
   const agentRolePinsPermissionMode = useMemo(() => {
@@ -4925,11 +4956,22 @@ function WorkspaceChatLanding({
       if (!config) return;
       // A recent entry and a Role are two whole configurations; the one just
       // picked owns the selection, so the other stops driving it.
-      setAgentRolePreference(null);
+      updateLandingRunConfigDraft({
+        type: 'clear-role',
+        draftKey: chatLandingDraftKey,
+        clearTargetKey: `${config.machineId}:${config.id}`,
+      });
       setSelectedAgent({ agentId: config.id, machineId: config.machineId });
       setPendingRecentRunConfig(record);
     },
-    [handleAgentRoleSelect, recentRunConfigAgentConfigs, recentRunConfigRecords]
+    [
+      chatLandingDraftKey,
+      handleAgentRoleSelect,
+      recentRunConfigAgentConfigs,
+      recentRunConfigRecords,
+      setSelectedAgent,
+      updateLandingRunConfigDraft,
+    ]
   );
 
   const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
