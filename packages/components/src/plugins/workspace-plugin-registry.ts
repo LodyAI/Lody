@@ -14,7 +14,11 @@ import type {
   ReadonlyJsonPrimitive,
 } from '@lody/plugin-sdk/client';
 import type { ClientCatalogInstallation, WorkspaceClientPlugins } from './client-host-provider';
-import { createPluginQueryBindings, type PluginCallPort } from './query-bindings';
+import {
+  createPluginQueryBindings,
+  type PluginCallPort,
+  type PluginMutationCaller,
+} from './query-bindings';
 import { clientPluginEvents } from './client-events';
 
 type Surfaces = Omit<
@@ -26,6 +30,8 @@ export type SurfaceFactory = (
   signal: AbortSignal,
   queries: Pick<ClientHostBindings, 'useQuery' | 'useMutation'> &
     ReturnType<WorkspacePluginReads['bindings']> & {
+      /** Imperative mutation caller: event handlers cannot reach React hooks. */
+      mutate: PluginMutationCaller;
       storage: import('@lody/plugin-sdk').PluginStorage;
       port: PluginCallPort;
       resolveMachine: (machineId: string) => ClientCatalogInstallation;
