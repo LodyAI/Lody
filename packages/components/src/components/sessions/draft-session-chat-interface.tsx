@@ -82,7 +82,10 @@ import {
   useAcpSessionConfigSelectionState,
   useResolvedAcpSessionConfigSelection,
 } from '@/hooks/use-acp-session-config-selection';
-import { filterAcpSessionConfigOptionValues } from '@/lib/acp-session-config-selection';
+import {
+  filterAcpSessionConfigOptionValues,
+  overlayFlatAcpSessionConfigPreferences,
+} from '@/lib/acp-session-config-selection';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { ChildTabEmptyState } from './child-tab-empty-state';
 import { useSessionDoc } from '@/hooks/use-session-doc';
@@ -268,36 +271,21 @@ export const DraftSessionChatInterface = memo(
         if (agentRolePreference) {
           return agentRolePreference.runConfig;
         }
-        const inheritedConfigOptionValues = preferAgentDefaults
-          ? draftAgentDefaults?.configOptionValues
-          : parentConversationConfig.configOptionValues;
-        return {
-          modeId:
-            draft.modeId ??
-            (preferAgentDefaults ? draftAgentDefaults?.modeId : parentConversationConfig.modeId),
-          modelId:
-            draft.modelId ??
-            (preferAgentDefaults ? draftAgentDefaults?.modelId : parentConversationConfig.modelId),
-          configOptionValues: {
-            ...(inheritedConfigOptionValues ?? {}),
-            ...(draft.configOptionValues ?? {}),
-          },
-          ...(preferAgentDefaults && draftAgentDefaults?.modelConfigOptionValues
-            ? { modelConfigOptionValues: draftAgentDefaults.modelConfigOptionValues }
-            : {}),
-        };
+        return overlayFlatAcpSessionConfigPreferences(
+          preferAgentDefaults ? draftAgentDefaults : parentConversationConfig,
+          {
+            modeId: draft.modeId,
+            modelId: draft.modelId,
+            configOptionValues: draft.configOptionValues,
+          }
+        );
       }, [
         agentRolePreference,
         draft.configOptionValues,
         draft.modeId,
         draft.modelId,
-        draftAgentDefaults?.configOptionValues,
-        draftAgentDefaults?.modeId,
-        draftAgentDefaults?.modelId,
-        draftAgentDefaults?.modelConfigOptionValues,
-        parentConversationConfig.configOptionValues,
-        parentConversationConfig.modeId,
-        parentConversationConfig.modelId,
+        draftAgentDefaults,
+        parentConversationConfig,
         preferAgentDefaults,
       ]);
       const sessionConfigPreferenceRevision = agentRolePreference

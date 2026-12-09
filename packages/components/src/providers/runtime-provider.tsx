@@ -58,6 +58,7 @@ import {
   workspaceRuntimeInitFailureAtom,
 } from '@/atoms/runtime';
 import { setSessionRunConfigDraftAccountAtom } from '@/atoms/session-run-config-drafts';
+import { updateChatLandingRunConfigDraftAtom } from '@/atoms/chat-landing-draft';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import {
   clearDocMetaCacheAtom,
@@ -334,6 +335,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     (isLocalPlatform ? 'local' : offlineEncryptedCandidate ? offlineE2eeAccountId : null);
   const draftAccountId = currentUser?.id ?? null;
   const setRunConfigDraftAccount = useSetAtom(setSessionRunConfigDraftAccountAtom);
+  const updateChatLandingRunConfigDraft = useSetAtom(updateChatLandingRunConfigDraftAtom);
   useEffect(() => {
     // An absent auth snapshot can be hydration. Only confirmed logout below
     // ends ownership; a positive identity also handles direct account changes.
@@ -348,6 +350,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const unsubscribe = subscribeLocalAuthStateCleared(() => {
       setRunConfigDraftAccount(null);
+      updateChatLandingRunConfigDraft({ type: 'clear-all' });
       clearAllManagedPreviewFrames();
       clearAllSessionBrowserResumeStates();
       clearAllDevicePreviewCaches();
@@ -355,10 +358,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     return () => {
       unsubscribe();
       setRunConfigDraftAccount(null);
+      updateChatLandingRunConfigDraft({ type: 'clear-all' });
     };
     // This is the app owner, not the workspace runtime. Route/workspace changes
     // and transport restarts must preserve unsent drafts.
-  }, [setRunConfigDraftAccount]);
+  }, [setRunConfigDraftAccount, updateChatLandingRunConfigDraft]);
   const telemetryEnabled = platform.capabilities.has('telemetry');
   const implicitLocalWorkspace = useImplicitLocalWorkspace();
   // Start the local Repo and metadata sync while the spare still has no route.
