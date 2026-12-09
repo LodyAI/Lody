@@ -26,6 +26,20 @@ describe('sidebar local project order', () => {
     ).toEqual(['local', 'own-a', 'own-b', 'own-z', 'team']);
   });
 
+  it('keeps shared workspace cloud machines before personal teammate machines', () => {
+    const machines = [
+      { id: 'team-personal' as MachineId, name: 'A-Team', ownerUserId: 'user-2' },
+      { id: 'other-ws-cloud' as MachineId, name: 'A-OtherCloud', ownerUserId: 'svc_ws_ws-2' },
+      { id: 'ws-cloud' as MachineId, name: 'Z-Cloud', ownerUserId: 'svc_ws_ws-1' },
+      { id: 'own' as MachineId, name: 'M-Own', ownerUserId: 'user-1' },
+    ];
+    expect(
+      machines
+        .sort((left, right) => compareSidebarMachineOrder(left, right, null, 'user-1', 'ws-1'))
+        .map((machine) => machine.id)
+    ).toEqual(['own', 'ws-cloud', 'other-ws-cloud', 'team-personal']);
+  });
+
   it('moves visible peers while retaining temporarily hidden and other-machine entries', () => {
     expect(
       moveLocalProjectOrder(

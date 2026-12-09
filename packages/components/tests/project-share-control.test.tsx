@@ -195,4 +195,23 @@ describe('ProjectShareControl', () => {
     });
     expect(onSharedWithTeamChange).not.toHaveBeenCalled();
   });
+
+  it('shows a non-interactive Shared badge without a switch or preparing notice on workspace cloud machines', async () => {
+    await render({
+      row: makeRow({
+        isSharedWorkspaceMachine: true,
+        sharedWithTeam: true,
+        canUpdateSharing: false,
+      }),
+    });
+
+    expect(container.textContent).toContain('Shared');
+    expect(container.textContent).toContain(
+      'Folders on a workspace cloud machine are open to all workspace members.'
+    );
+    expect(container.textContent).not.toContain(
+      'Sharing will be available when this machine finishes connecting.'
+    );
+    expect(container.querySelector('[role="switch"]')).toBeNull();
+  });
 });

@@ -194,4 +194,81 @@ describe('visible local project index', () => {
     expect(result.accessByProjectKey.get(key)?.ownerUserId).toBe('new-owner');
     expect(result.projects.get(key)?.machine.ownerUserId).toBe('new-owner');
   });
+
+  it('exposes registered shared cloud machine projects without Convex local-project rows and keeps unshared or cross-workspace machines hidden', () => {
+    const cloudId = 'cloud-1' as MachineId;
+    const otherWsId = 'cloud-other' as MachineId;
+    const unsharedId = 'cloud-unshared' as MachineId;
+    const syntheticId = 'cloud-synthetic' as MachineId;
+
+    const result = buildVisibleLocalProjectIndex({
+      rawMachines: new Map([
+        [cloudId, machineMeta({ id: cloudId, ownerUserId: 'svc_ws_ws-1', hostType: 'cloud' })],
+        [otherWsId, machineMeta({ id: otherWsId, ownerUserId: 'svc_ws_ws-2', hostType: 'cloud' })],
+        [
+          unsharedId,
+          machineMeta({ id: unsharedId, ownerUserId: 'svc_ws_ws-1', hostType: 'cloud' }),
+        ],
+        [
+          syntheticId,
+          machineMeta({ id: syntheticId, ownerUserId: 'svc_ws_ws-1', hostType: 'cloud' }),
+        ],
+      ]),
+      machineAccessByMachineId: new Map([
+        [
+          cloudId,
+          machineAccess({
+            machineId: cloudId,
+            ownerUserId: 'svc_ws_ws-1',
+            sharedWithTeam: true,
+            updatedAt: 25,
+          }),
+        ],
+        [
+          otherWsId,
+          machineAccess({
+            machineId: otherWsId,
+            ownerUserId: 'svc_ws_ws-2',
+            sharedWithTeam: true,
+            updatedAt: 25,
+          }),
+        ],
+        [
+          unsharedId,
+          machineAccess({
+            machineId: unsharedId,
+            ownerUserId: 'svc_ws_ws-1',
+            sharedWithTeam: false,
+            updatedAt: 25,
+          }),
+        ],
+        [
+          syntheticId,
+          machineAccess({
+            machineId: syntheticId,
+            ownerUserId: 'svc_ws_ws-1',
+            sharedWithTeam: true,
+            updatedAt: 0,
+          }),
+        ],
+      ]),
+      convexAccessRows: [],
+      currentUserId: 'member-1',
+      workspaceId: 'ws-1',
+      isLoading: false,
+    });
+
+    const cloudKey = getLocalProjectVisibilityKey(cloudId, projectId);
+    expect(result.projects.has(cloudKey)).toBe(true);
+    expect(result.accessByProjectKey.get(cloudKey)).toEqual({
+      machineId: cloudId,
+      localProjectId: projectId,
+      ownerUserId: 'svc_ws_ws-1',
+      sharedWithTeam: true,
+      updatedAt: 25,
+    });
+    expect(result.projects.has(getLocalProjectVisibilityKey(otherWsId, projectId))).toBe(false);
+    expect(result.projects.has(getLocalProjectVisibilityKey(unsharedId, projectId))).toBe(false);
+    expect(result.projects.has(getLocalProjectVisibilityKey(syntheticId, projectId))).toBe(false);
+  });
 });

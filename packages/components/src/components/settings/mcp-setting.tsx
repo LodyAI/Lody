@@ -66,6 +66,7 @@ import { OfficialMcpIcon } from './mcp-official-icons';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { canUserManageMachineResources } from '@/lib/cloud-machines';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
 import { useRequestedMachineSelection } from './machine-selection-request';
 import { MachineSettingsLink } from './machine-settings-link';
@@ -176,24 +177,44 @@ export function McpSetting() {
   }, [servers]);
 
   const machines = useAtomValue(getMachineMetaMapAtom);
+  const manageableWorkspaceId =
+    runtime?.contentMode === 'e2ee' ? null : (runtime?.workspaceId ?? null);
   const ownMachines = useMemo(
     () =>
       [...machines.values()]
-        .filter((machine) => user?.id && machine.ownerUserId === user.id)
+        .filter((machine) =>
+          canUserManageMachineResources({
+            ownerUserId: machine.ownerUserId,
+            currentUserId: user?.id,
+            workspaceId: manageableWorkspaceId,
+          })
+        )
         .sort((left, right) => left.name.localeCompare(right.name)),
-    [machines, user?.id]
+    [machines, manageableWorkspaceId, user?.id]
   );
   const sortedMachines = useMemo(
     () =>
       [...machines.values()].sort(
         (left, right) =>
           Number(right.id === localMachineId) - Number(left.id === localMachineId) ||
-          Number(Boolean(user?.id && right.ownerUserId === user.id)) -
-            Number(Boolean(user?.id && left.ownerUserId === user.id)) ||
+          Number(
+            canUserManageMachineResources({
+              ownerUserId: right.ownerUserId,
+              currentUserId: user?.id,
+              workspaceId: manageableWorkspaceId,
+            })
+          ) -
+            Number(
+              canUserManageMachineResources({
+                ownerUserId: left.ownerUserId,
+                currentUserId: user?.id,
+                workspaceId: manageableWorkspaceId,
+              })
+            ) ||
           Number(onlineIds.has(right.id)) - Number(onlineIds.has(left.id)) ||
           (left.name || left.id).localeCompare(right.name || right.id)
       ),
-    [localMachineId, machines, onlineIds, user?.id]
+    [localMachineId, machines, manageableWorkspaceId, onlineIds, user?.id]
   );
   const [selectedMachineIdState, setSelectedMachineIdState] = useRequestedMachineSelection({
     available: (machineId) => machines.has(machineId),

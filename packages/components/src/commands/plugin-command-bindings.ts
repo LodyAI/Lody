@@ -15,6 +15,7 @@ import type { SessionId } from '@lody/shared';
 import { useSessionActions } from '../hooks/use-session-actions';
 import { useEnsureCloudMachineAwake } from '../hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '../hooks/use-cloud-machine-schedule-alarms';
+import { canUserManageMachineResources } from '../lib/cloud-machines';
 
 export function usePluginCommandBindings(
   workspaceId: string,
@@ -67,6 +68,15 @@ export function usePluginCommandBindings(
       const actor = store.get(userAtom)?.id;
       const check = () => {
         stillCurrent();
+        const ownerUserId = store.get(getMachineMetaMapAtom).get(machine)?.ownerUserId;
+        const canManageProject =
+          runtime?.contentMode === 'e2ee'
+            ? ownerUserId === actor
+            : canUserManageMachineResources({
+                ownerUserId,
+                currentUserId: actor,
+                workspaceId: runtime?.workspaceId,
+              });
         if (
           !runtime ||
           !actor ||
@@ -79,7 +89,7 @@ export function usePluginCommandBindings(
           target.machineId !== machine ||
           store.get(activeWorkspaceRuntimeAtom) !== runtime ||
           store.get(userAtom)?.id !== actor ||
-          store.get(getMachineMetaMapAtom).get(machine)?.ownerUserId !== actor
+          !canManageProject
         )
           throw Error('Project annotation forbidden');
       };

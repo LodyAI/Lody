@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   projects: new Map<string, VisibleLocalProjectEntry>(),
   online: new Set<MachineId>(),
   access: new Map(),
+  machineAccess: new Map(),
   setup: {} as Record<string, WorktreeSetupScriptConfig>,
   cleanup: {} as Record<string, WorktreeSetupScriptConfig>,
   requests: [] as {
@@ -42,7 +43,7 @@ vi.mock('../src/hooks/use-visible-local-projects', () => ({
   useVisibleLocalProjects: () => ({
     projects: state.projects,
     accessByProjectKey: state.access,
-    accessByMachineId: state.access,
+    accessByMachineId: state.machineAccess,
     isLoading: false,
   }),
 }));
@@ -115,6 +116,8 @@ async function finish(config = { scripts: { bash: 'echo fresh' } }) {
 beforeEach(() => {
   state.projects.clear();
   state.online.clear();
+  state.access.clear();
+  state.machineAccess.clear();
   state.requests = [];
   state.setup = {};
   state.cleanup = {};
@@ -193,4 +196,95 @@ it('waits for an opened remote project to come online without probing other proj
   await finish();
   expect(row('project-3').worktreeSetup.scripts.bash).toBe('echo fresh');
   expect(row('project-4').worktreeSetup.scripts).toEqual({});
+});
+
+it('includes shared workspace cloud machine projects for non-owner members, locks sharing toggle, and loads worktree config', async () => {
+  state.projects.clear();
+  state.online.clear();
+  const cloudMachineId = 'cloud-1' as MachineId;
+  const cloudProjectId = 'cloud-proj' as LocalProjectId;
+  const cloudKey = `${cloudMachineId}:${cloudProjectId}`;
+  state.online.add(cloudMachineId);
+  state.machineAccess.set(cloudMachineId, {
+    machineId: cloudMachineId,
+    ownerUserId: 'svc_ws_workspace',
+    sharedWithTeam: true,
+    updatedAt: 10,
+  });
+  state.projects.set(cloudKey, {
+    key: cloudKey,
+    machineId: cloudMachineId,
+    machine: {
+      id: cloudMachineId,
+      name: 'Workspace Cloud',
+      ownerUserId: 'svc_ws_workspace',
+      hostType: 'cloud',
+      os: 'linux',
+    },
+    project: { id: cloudProjectId, name: 'cloud-repo', rootPath: '/workspace/cloud-repo' },
+    isMachineRegistered: true,
+  } as VisibleLocalProjectEntry);
+
+  const otherCloudId = 'cloud-other' as MachineId;
+  const otherProjId = 'other-proj' as LocalProjectId;
+  const otherKey = `${otherCloudId}:${otherProjId}`;
+  state.online.add(otherCloudId);
+  state.machineAccess.set(otherCloudId, {
+    machineId: otherCloudId,
+    ownerUserId: 'svc_ws_other',
+    sharedWithTeam: true,
+    updatedAt: 10,
+  });
+  state.projects.set(otherKey, {
+    key: otherKey,
+    machineId: otherCloudId,
+    machine: {
+      id: otherCloudId,
+      name: 'Other Workspace Cloud',
+      ownerUserId: 'svc_ws_other',
+      hostType: 'cloud',
+      os: 'linux',
+    },
+    project: { id: otherProjId, name: 'other-repo', rootPath: '/workspace/other-repo' },
+    isMachineRegistered: true,
+  } as VisibleLocalProjectEntry);
+
+  const unsharedCloudId = 'cloud-unshared' as MachineId;
+  const unsharedProjId = 'unshared-proj' as LocalProjectId;
+  const unsharedKey = `${unsharedCloudId}:${unsharedProjId}`;
+  state.online.add(unsharedCloudId);
+  state.machineAccess.set(unsharedCloudId, {
+    machineId: unsharedCloudId,
+    ownerUserId: 'svc_ws_workspace',
+    sharedWithTeam: false,
+    updatedAt: 10,
+  });
+  state.projects.set(unsharedKey, {
+    key: unsharedKey,
+    machineId: unsharedCloudId,
+    machine: {
+      id: unsharedCloudId,
+      name: 'Unshared Cloud',
+      ownerUserId: 'svc_ws_workspace',
+      hostType: 'cloud',
+      os: 'linux',
+    },
+    project: { id: unsharedProjId, name: 'unshared-repo', rootPath: '/workspace/unshared-repo' },
+    isMachineRegistered: true,
+  } as VisibleLocalProjectEntry);
+
+  await render(cloudKey);
+  expect(data.sections).toHaveLength(1);
+  expect(row(cloudProjectId)).toMatchObject({
+    isSharedWorkspaceMachine: true,
+    sharedWithTeam: true,
+    machineSharedWithTeam: true,
+    canUpdateSharing: false,
+  });
+  expect(state.requests.map(({ type, localProjectId }) => ({ type, localProjectId }))).toEqual([
+    { type: 'local-project/get-worktree-setup', localProjectId: cloudProjectId },
+    { type: 'local-project/get-worktree-cleanup', localProjectId: cloudProjectId },
+  ]);
+  await finish({ scripts: { bash: 'pnpm install' } });
+  expect(row(cloudProjectId).worktreeSetup.scripts.bash).toBe('pnpm install');
 });

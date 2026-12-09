@@ -23,6 +23,7 @@ import {
   type WorkspaceProject,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
+import { isWorkspaceServicePrincipalForWorkspace } from './cloud-machines';
 
 /**
  * Catalog mutations: durable locally, shared optimistically.
@@ -194,7 +195,12 @@ export const deleteWorkspaceMemberGitIdentity = (
  * repository is connected to.
  */
 export type ProjectMcpDefaultAccess =
-  | { kind: 'local'; currentUserId: string | null; machineOwnerUserId: string | null }
+  | {
+      kind: 'local';
+      currentUserId: string | null;
+      machineOwnerUserId: string | null;
+      workspaceId?: string | null;
+    }
   | { kind: 'github'; currentUserId: string | null; repoInWorkspace: boolean };
 
 /** The project a default belongs to; `machineId` identifies a local project only. */
@@ -225,6 +231,7 @@ export const ProjectMcpDefaultWriteError = McpDefaultWriteError;
 export type MachineMcpDefaultAccess = {
   currentUserId: string | null;
   machineOwnerUserId: string | null;
+  workspaceId?: string | null;
   isLocalMachine?: boolean;
 };
 
@@ -242,7 +249,8 @@ const resolveMachineOwnerAccess = (
 ): { kind: 'manage' } | { kind: 'read_only'; reason: 'signed_out' | 'not_owner' } => {
   if (access.machineOwnerUserId) {
     if (!access.currentUserId) return { kind: 'read_only', reason: 'signed_out' };
-    return access.machineOwnerUserId === access.currentUserId
+    return access.machineOwnerUserId === access.currentUserId ||
+      isWorkspaceServicePrincipalForWorkspace(access.machineOwnerUserId, access.workspaceId)
       ? { kind: 'manage' }
       : { kind: 'read_only', reason: 'not_owner' };
   }
@@ -294,7 +302,10 @@ export const putProjectMcpDefault = async (
   access: ProjectMcpDefaultAccess,
   ids: readonly McpServerId[]
 ): Promise<void> => {
-  if (target.workspaceId !== deps.workspaceId) {
+  if (
+    target.workspaceId !== deps.workspaceId ||
+    (access.kind === 'local' && access.workspaceId && access.workspaceId !== deps.workspaceId)
+  ) {
     throw new McpDefaultWriteError('workspace_mismatch', 'Project');
   }
   const management = resolveProjectMcpDefaultManagement(target, access);
@@ -314,7 +325,10 @@ export const putMachineMcpDefault = async (
   access: MachineMcpDefaultAccess,
   ids: readonly McpServerId[]
 ): Promise<void> => {
-  if (target.workspaceId !== deps.workspaceId) {
+  if (
+    target.workspaceId !== deps.workspaceId ||
+    (access.workspaceId && access.workspaceId !== deps.workspaceId)
+  ) {
     throw new McpDefaultWriteError('workspace_mismatch', 'Machine');
   }
   const management = resolveMachineMcpDefaultManagement(target, access);

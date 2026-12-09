@@ -130,4 +130,101 @@ describe('buildAddLocalProjectMachineOptions', () => {
       })
     ).toEqual([]);
   });
+
+  it('allows any workspace member to browse and add projects on a shared workspace cloud machine while blocking cross-workspace and unshared service machines', () => {
+    const cloudMachine = machine('machine-cloud', 'Cloud Box', 'svc_ws_ws-1');
+    cloudMachine.protocolCapabilities = {
+      localProjectCreateDirectory: 1,
+      projectFolderSelection: 1,
+    };
+    const otherWorkspaceCloud = machine('machine-other-ws', 'Other Cloud', 'svc_ws_ws-2');
+    const unsharedCloud = machine('machine-unshared', 'Private Cloud', 'svc_ws_ws-1');
+    const teammateMachine = machine('machine-team', 'Alex Mac', 'user-alex');
+    const visibleMachines = new Map([
+      [cloudMachine.id, cloudMachine],
+      [otherWorkspaceCloud.id, otherWorkspaceCloud],
+      [unsharedCloud.id, unsharedCloud],
+      [teammateMachine.id, teammateMachine],
+    ]);
+    const accessByMachineId = new Map<MachineId, MachineVisibilityAccess>([
+      [
+        cloudMachine.id,
+        {
+          machineId: cloudMachine.id,
+          ownerUserId: 'svc_ws_ws-1',
+          sharedWithTeam: true,
+          updatedAt: 1,
+        },
+      ],
+      [
+        otherWorkspaceCloud.id,
+        {
+          machineId: otherWorkspaceCloud.id,
+          ownerUserId: 'svc_ws_ws-2',
+          sharedWithTeam: true,
+          updatedAt: 1,
+        },
+      ],
+      [
+        unsharedCloud.id,
+        {
+          machineId: unsharedCloud.id,
+          ownerUserId: 'svc_ws_ws-1',
+          sharedWithTeam: false,
+          updatedAt: 1,
+        },
+      ],
+      [teammateMachine.id, access(teammateMachine.id, 'user-alex')],
+    ]);
+
+    expect(
+      buildAddLocalProjectMachineOptions({
+        visibleMachines,
+        accessByMachineId,
+        onlineMachineIds: new Set([cloudMachine.id, otherWorkspaceCloud.id, teammateMachine.id]),
+        localMachineId: null,
+        currentUserId: 'user-me',
+        workspaceId: 'ws-1',
+        ownerNameByUserId: new Map([['user-alex', 'Alex Chen']]),
+      })
+    ).toEqual([
+      {
+        id: cloudMachine.id,
+        name: 'Cloud Box',
+        online: true,
+        supportsCreateDirectory: true,
+        supportsProjectFolderSelection: true,
+        canAddProjects: true,
+        isSharedWorkspaceMachine: true,
+        ownerName: null,
+      },
+      {
+        id: teammateMachine.id,
+        name: 'Alex Mac',
+        online: true,
+        supportsCreateDirectory: false,
+        supportsProjectFolderSelection: false,
+        canAddProjects: false,
+        ownerName: 'Alex Chen',
+      },
+      {
+        id: otherWorkspaceCloud.id,
+        name: 'Other Cloud',
+        online: true,
+        supportsCreateDirectory: false,
+        supportsProjectFolderSelection: false,
+        canAddProjects: false,
+        ownerName: null,
+      },
+      {
+        id: unsharedCloud.id,
+        name: 'Private Cloud',
+        online: false,
+        supportsCreateDirectory: false,
+        supportsProjectFolderSelection: false,
+        canAddProjects: false,
+        ownerName: null,
+      },
+    ]);
+  });
 });

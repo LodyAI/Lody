@@ -45,6 +45,7 @@ import { reconcileLocalProjectHistoryCatalog } from '@/lib/local-project-history
 import { worktreeCleanupConfigCache, worktreeSetupConfigCache } from '@/lib/local-storage-cache';
 import { projectSharingReducer } from '@/lib/project-sharing-state';
 import { useAppCapability } from '@/lib/app-platform';
+import { canUserManageMachineResources, isSharedWorkspaceCloudMachine } from '@/lib/cloud-machines';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import type {
   ProjectHistoryImportState,
@@ -210,6 +211,7 @@ export function useLocalProjectsAdmin(
      The desktop path doesn't hit this because Electron loads the
      route synchronously from the URL on cold start. */
   const runtime = useAtomValue(runtimeAtom);
+  const resourceWorkspaceId = runtime?.contentMode === 'e2ee' ? null : workspaceId;
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const sessionMetas = useAtomValue(sessionMetaCacheAtom);
   const { projects, accessByProjectKey, accessByMachineId, isLoading } = useVisibleLocalProjects();
@@ -276,7 +278,16 @@ export function useLocalProjectsAdmin(
     if (typeof window !== 'undefined' && window.__LODY_ELECTRON__ && !localMachineId) return;
     const target = projects.get(worktreeProjectKey);
     const ownedEntries = (target ? [target] : []).filter((entry) => {
-      if (entry.machine.ownerUserId !== currentUserId) return false;
+      if (
+        !canUserManageMachineResources({
+          ownerUserId: entry.machine.ownerUserId,
+          currentUserId,
+          workspaceId: resourceWorkspaceId,
+          sharedWithTeam: accessByMachineId.get(entry.machineId)?.sharedWithTeam,
+        })
+      ) {
+        return false;
+      }
       // Offline remotes have no RPC stream. Probing them surfaces
       // `machine_rpc_unavailable` in the worktree editors. The local
       // machine still answers even if presence is stale.
@@ -396,11 +407,13 @@ export function useLocalProjectsAdmin(
       cache: worktreeCleanupConfigCache,
     });
   }, [
+    accessByMachineId,
     worktreeProjectKey,
     currentUserId,
     localMachineId,
     onlineMachineIds,
     projects,
+    resourceWorkspaceId,
     runtime,
     setWorktreeCleanupByKey,
     setWorktreeCleanupErrorByKey,
@@ -427,7 +440,22 @@ export function useLocalProjectsAdmin(
     const grouped = new Map<MachineId, ProjectSettingsSection>();
 
     for (const entry of projects.values()) {
-      if (!currentUserId || entry.machine.ownerUserId !== currentUserId) continue;
+      const machineAccess = accessByMachineId.get(entry.machineId);
+      if (
+        !canUserManageMachineResources({
+          ownerUserId: entry.machine.ownerUserId,
+          currentUserId,
+          workspaceId: resourceWorkspaceId,
+          sharedWithTeam: machineAccess?.sharedWithTeam,
+        })
+      ) {
+        continue;
+      }
+      const isSharedWorkspaceMachine = isSharedWorkspaceCloudMachine({
+        ownerUserId: entry.machine.ownerUserId,
+        workspaceId: resourceWorkspaceId,
+        sharedWithTeam: machineAccess?.sharedWithTeam,
+      });
       const access = accessByProjectKey.get(entry.key);
       const machineName = entry.machine.name.trim() || entry.machine.id;
       const sharingUpdate = sharingByKey[entry.key];
@@ -492,21 +520,28 @@ export function useLocalProjectsAdmin(
         machineId: entry.machineId,
         machineName,
         machineOwnerUserId: entry.machine.ownerUserId ?? null,
+        ...(isSharedWorkspaceMachine ? { isSharedWorkspaceMachine: true } : {}),
         shell: resolveWorktreeSetupShellForPlatform(entry.machine.os),
         project: entry.project,
-        sharedWithTeam: sharingUpdate?.desired ?? access?.sharedWithTeam ?? false,
-        machineSharedWithTeam: accessByMachineId.get(entry.machineId)?.sharedWithTeam ?? false,
+        sharedWithTeam: isSharedWorkspaceMachine
+          ? true
+          : (sharingUpdate?.desired ?? access?.sharedWithTeam ?? false),
+        machineSharedWithTeam: isSharedWorkspaceMachine
+          ? true
+          : (machineAccess?.sharedWithTeam ?? false),
         conversationCount: conversationCountByKey.get(entry.key) ?? 0,
         // Keep the control locked until the reactive query confirms the write.
         // This prevents a second toggle from racing a delayed first query result.
         isUpdating: sharingUpdate !== undefined,
-        canUpdateSharing: Boolean(
-          teamSharingAvailable &&
-          workspaceId &&
-          isAuthenticated &&
-          !isConvexAuthLoading &&
-          entry.isMachineRegistered
-        ),
+        canUpdateSharing: isSharedWorkspaceMachine
+          ? false
+          : Boolean(
+              teamSharingAvailable &&
+              workspaceId &&
+              isAuthenticated &&
+              !isConvexAuthLoading &&
+              entry.isMachineRegistered
+            ),
         worktreeSetup: worktreeSetupByKey[entry.key] ?? EMPTY_WORKTREE_SETUP,
         isWorktreeSetupLoading: worktreeSetupLoadingByKey[entry.key] === true,
         isWorktreeSetupSaving: worktreeSetupSavingByKey[entry.key] === true,
@@ -525,7 +560,9 @@ export function useLocalProjectsAdmin(
         grouped.set(entry.machineId, {
           machineId: entry.machineId,
           machineName,
-          sharedWithTeam: accessByMachineId.get(entry.machineId)?.sharedWithTeam ?? false,
+          sharedWithTeam: isSharedWorkspaceMachine
+            ? true
+            : (machineAccess?.sharedWithTeam ?? false),
           rows: [row],
         });
       }
@@ -551,6 +588,7 @@ export function useLocalProjectsAdmin(
     projects,
     resolvedConflictByKey,
     resolvingByKey,
+    resourceWorkspaceId,
     runtime,
     selectedSessionIdsByKey,
     sessionMetaList,
@@ -571,7 +609,7 @@ export function useLocalProjectsAdmin(
 
   const onSharedWithTeamChange = useCallback(
     async (row: ProjectSettingsRow, sharedWithTeam: boolean) => {
-      if (row.isUpdating) return;
+      if (row.isUpdating || row.isSharedWorkspaceMachine) return;
       if (!workspaceId || !row.canUpdateSharing) {
         toast.error(
           t(

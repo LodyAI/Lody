@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, Folder, FolderOpen, FolderPlus, Folders, Github } from 'lucide-react';
+import { ChevronRight, Folder, FolderOpen, FolderPlus, Folders, Github, Users } from 'lucide-react';
+import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import type { MachineId } from '@lody/shared';
@@ -185,6 +186,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[2],
   },
+  shareStatusIcon: { width: '100%', height: '100%' },
   /** The chevron at the end of a row. */
   chevron: {
     width: themeSpace[4],
@@ -644,7 +646,16 @@ function MobileProjectRow({
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
-  const shareControl = legacyQueriesEnabled ? (
+  const shareControl = !legacyQueriesEnabled ? null : row.isSharedWorkspaceMachine ? (
+    <div {...stylex.props(styles.shareControl)}>
+      <Badge
+        tone="success"
+        icon={<Users {...stylex.props(styles.shareStatusIcon)} aria-hidden="true" />}
+      >
+        {t('workspace.projects.shareState.shared', 'Shared')}
+      </Badge>
+    </div>
+  ) : (
     <div {...stylex.props(styles.shareControl)}>
       {row.isUpdating ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" {...stylex.props(styles.spinnerMuted)} />
@@ -668,7 +679,7 @@ function MobileProjectRow({
         }}
       />
     </div>
-  ) : null;
+  );
 
   return (
     <div {...stylex.props(hasDivider && styles.rowDivider)}>

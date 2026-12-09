@@ -938,7 +938,9 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
       {renameSaving ? <Spinner size="small" /> : null}
       {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
       {isLocal ? <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge> : null}
-      {!isOwn ? <Badge>{t('settings.machines.readOnly', 'Read-only')}</Badge> : null}
+      {!isOwn && !cloudMachine ? (
+        <Badge>{t('settings.machines.readOnly', 'Read-only')}</Badge>
+      ) : null}
     </>
   );
 

@@ -81,12 +81,14 @@ import {
 } from '@/components/shared/cloud-machine-status';
 import {
   buildCloudMachineDisplayInfo,
+  canUserManageMachineResources,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineDisplayStateShortLabel,
   formatCloudMachineProvisionStage,
   isErrorCloudMachineLifecycle,
   isProvisioningCloudMachineLifecycle,
   isReadyCloudMachineLifecycle,
+  isSharedWorkspaceCloudMachine,
 } from '@/lib/cloud-machines';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
@@ -1179,6 +1181,15 @@ export function MachineAgentSettings({
     resolvedSelectedMachine && accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId
       ? accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId
       : resolvedSelectedMachine?.ownerUserId;
+  const selectedIsSharedCloudMachine = Boolean(
+    resolvedSelectedMachine &&
+    legacyQueriesEnabled &&
+    isSharedWorkspaceCloudMachine({
+      ownerUserId: selectedOwnerUserId,
+      workspaceId,
+      sharedWithTeam,
+    })
+  );
   const selectedCanManageLifecycle =
     legacyQueriesEnabled &&
     remoteMachinesAvailable &&
@@ -1558,6 +1569,17 @@ export function MachineAgentSettings({
       setActionIntent(null);
       return;
     }
+    const canManageTargetMachine = (targetMachine: MachineViewMeta) =>
+      isOwnMachine(targetMachine) ||
+      (legacyQueriesEnabled &&
+        canUserManageMachineResources({
+          ownerUserId:
+            effectiveAccessByMachineId.get(targetMachine.id)?.ownerUserId ??
+            targetMachine.ownerUserId,
+          currentUserId,
+          workspaceId,
+          sharedWithTeam: effectiveAccessByMachineId.get(targetMachine.id)?.sharedWithTeam,
+        }));
     if (act.configId) {
       const config = allConfigs.find(
         (item) => item.id === act.configId && (!act.machineId || item.machineId === act.machineId)
@@ -1576,7 +1598,7 @@ export function MachineAgentSettings({
         return;
       }
       setActionIntent(null);
-      if (isOwnMachine(targetMachine) && !providerUnavailableReason) {
+      if (canManageTargetMachine(targetMachine) && !providerUnavailableReason) {
         openEditDialog(targetMachine, config);
       }
       return;
@@ -1594,7 +1616,7 @@ export function MachineAgentSettings({
         return;
       }
       setActionIntent(null);
-      if (!isOwnMachine(targetMachine) || providerUnavailableReason) return;
+      if (!canManageTargetMachine(targetMachine) || providerUnavailableReason) return;
       const initialForm = buildCreateFormFromLinkTarget(act.create, t);
       if (initialForm) {
         openCreateDialog(targetMachine, initialForm);
@@ -1603,8 +1625,11 @@ export function MachineAgentSettings({
   }, [
     actionIntent,
     allConfigs,
+    currentUserId,
+    effectiveAccessByMachineId,
     isLoading,
     isOwnMachine,
+    legacyQueriesEnabled,
     machines,
     mode,
     onSelectedMachineChange,
@@ -1614,6 +1639,7 @@ export function MachineAgentSettings({
     resolvedSelectedMachine,
     setActionIntent,
     t,
+    workspaceId,
   ]);
 
   const handleDialogSubmit = useCallback(
@@ -2095,7 +2121,7 @@ export function MachineAgentSettings({
                     connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
                   }
                   projectsLoading={visibleLocalProjectsLoading}
-                  readOnly={!isOwn}
+                  readOnly={!isOwn && !selectedIsSharedCloudMachine}
                   onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
                 />
               }
@@ -2342,7 +2368,7 @@ export function MachineAgentSettings({
                   connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
                 }
                 projectsLoading={visibleLocalProjectsLoading}
-                readOnly={!isOwn}
+                readOnly={!isOwn && !selectedIsSharedCloudMachine}
                 flush
                 onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
               />

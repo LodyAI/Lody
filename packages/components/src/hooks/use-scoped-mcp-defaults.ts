@@ -61,14 +61,7 @@ export function useMachineMcpDefault(
     if (!localLoadedMachineIds.has(normalizedId)) return { status: 'loading', retry };
     const rows = rowsByMachineId.get(normalizedId) ?? {};
     return { status: 'ready', preference: getMachineFlockMcpDefault(rows), retry };
-  }, [
-    localFailedMachineIds,
-    localLoadedMachineIds,
-    normalizedId,
-    retry,
-    rowsByMachineId,
-    runtime,
-  ]);
+  }, [localFailedMachineIds, localLoadedMachineIds, normalizedId, retry, rowsByMachineId, runtime]);
 }
 
 export type ScopedMcpDefaults = {
@@ -116,10 +109,18 @@ export function useScopedMcpDefaults(
         ? {
             currentUserId: user?.id ?? null,
             machineOwnerUserId: machine?.ownerUserId ?? null,
+            workspaceId: runtime?.contentMode === 'e2ee' ? null : (runtime?.workspaceId ?? null),
             isLocalMachine: machineId === localMachineId,
           }
         : null,
-    [localMachineId, machine?.ownerUserId, machineId, user?.id]
+    [
+      localMachineId,
+      machine?.ownerUserId,
+      machineId,
+      runtime?.contentMode,
+      runtime?.workspaceId,
+      user?.id,
+    ]
   );
 
   const management = useMemo<MachineMcpDefaultManagement | { readonly kind: 'manage' }>(

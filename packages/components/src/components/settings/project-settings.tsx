@@ -128,6 +128,8 @@ export type ProjectSettingsRow = {
   machineName: string;
   /** Owner of the project's machine: who may manage the project's defaults. */
   machineOwnerUserId?: string | null;
+  /** True when the project lives on a workspace cloud machine shared with the whole team. */
+  isSharedWorkspaceMachine?: boolean;
   /** Shell this project's machine runs, probed from the machine OS. Local
      projects only edit this shell; the value drives which textarea we show. */
   shell: WorktreeSetupShell;
@@ -1920,11 +1922,12 @@ function ProjectWindow({
             kind: 'local',
             currentUserId,
             machineOwnerUserId: localRow.machineOwnerUserId ?? null,
+            workspaceId: legacyQueriesEnabled ? workspaceId : null,
           }
         : // A GitHub project is listed here only while its repository is
           // connected to the workspace.
           { kind: 'github', currentUserId, repoInWorkspace: githubRow != null },
-    [currentUserId, githubRow, localRow]
+    [currentUserId, githubRow, legacyQueriesEnabled, localRow, workspaceId]
   );
 
   return (
@@ -2869,6 +2872,23 @@ export function ProjectShareControl({
   }
 
   const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
+  if (row.isSharedWorkspaceMachine) {
+    return (
+      <CompactSection>
+        <CompactRow
+          label={toggleLabel}
+          helper={t(
+            'workspace.projects.shareCloudMachineAlwaysShared',
+            'Folders on a workspace cloud machine are open to all workspace members.'
+          )}
+        >
+          <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
+            {t('workspace.projects.shareState.shared', 'Shared')}
+          </Badge>
+        </CompactRow>
+      </CompactSection>
+    );
+  }
   const machineName = row.machineName;
   const machinePrivate = row.machineSharedWithTeam === false;
   const blockedByPrivateMachine = row.canUpdateSharing && row.sharedWithTeam && machinePrivate;

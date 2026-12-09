@@ -11,6 +11,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { canUserManageMachineResources } from '@/lib/cloud-machines';
 import { usePromptShortcuts } from '../../providers/prompt-shortcut-provider';
 import { machineSupportsSchedulesProtocol, type MachineId } from '@lody/shared';
 import { parseRecipe, recipeZip, type Recipe } from '@/lib/workflow-sharing/portable';
@@ -129,7 +130,8 @@ export function WorkflowSharingSetting() {
   const userId = useWorkspaceLocalAccountId();
   const shortcuts = usePromptShortcuts();
   const configs = useAtomValue(getAllAgentConfigAtom);
-  const { machines } = useVisibleMachineMetas();
+  const { machines, accessByMachineId } = useVisibleMachineMetas();
+  const workspaceId = runtime?.contentMode === 'e2ee' ? null : (runtime?.workspaceId ?? null);
   const currentScope = useRef({ runtime, userId });
   currentScope.current = { runtime, userId };
   useEffect(
@@ -174,9 +176,15 @@ export function WorkflowSharingSetting() {
   const receipts = listing.rows;
   const selected = configs.find((entry) => entry.id === selection);
   const machine = selected ? machines.get(selected.machineId as MachineId) : undefined;
-  const ownedConfigs = configs.filter(
-    (entry) => machines.get(entry.machineId as MachineId)?.ownerUserId === userId
-  );
+  const canManageMachine = (machineId: MachineId) =>
+    canUserManageMachineResources({
+      ownerUserId:
+        accessByMachineId.get(machineId)?.ownerUserId ?? machines.get(machineId)?.ownerUserId,
+      currentUserId: userId,
+      workspaceId,
+      sharedWithTeam: accessByMachineId.get(machineId)?.sharedWithTeam,
+    });
+  const ownedConfigs = configs.filter((entry) => canManageMachine(entry.machineId as MachineId));
   async function act(run: () => Promise<void>) {
     setBusy(true);
     setError('');
@@ -298,7 +306,12 @@ export function WorkflowSharingSetting() {
             ))}
           </div>
           <div {...stylex.props(styles.actions)}>
-            <Button size="small" variant="secondary" disabled={busy} onClick={() => setRecipe(null)}>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => setRecipe(null)}
+            >
               {t('common.cancel', 'Cancel')}
             </Button>
             <Button
@@ -306,8 +319,10 @@ export function WorkflowSharingSetting() {
               disabled={busy || !service || !selected || !machine}
               onClick={() =>
                 void act(async () => {
-                  if (!service || !selected || !machine || machine.ownerUserId !== userId)
-                    throw Error(t('workflow.bindingRequired', 'Choose an owned machine and Agent.'));
+                  if (!service || !selected || !machine || !canManageMachine(machine.id))
+                    throw Error(
+                      t('workflow.bindingRequired', 'Choose an owned machine and Agent.')
+                    );
                   if (
                     recipe.resources.some((r) => r.definition.kind === 'schedule') &&
                     !machineSupportsSchedulesProtocol(machine)
@@ -422,9 +437,7 @@ export function WorkflowSharingSetting() {
       >
         <AlertDialog.Content>
           <AlertDialog.Header>
-            <AlertDialog.Title>
-              {t('workflow.remove', 'Remove workflow')}
-            </AlertDialog.Title>
+            <AlertDialog.Title>{t('workflow.remove', 'Remove workflow')}</AlertDialog.Title>
             <AlertDialog.Description>
               {t(
                 'workflow.removeHelp',

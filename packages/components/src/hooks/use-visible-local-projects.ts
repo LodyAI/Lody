@@ -117,6 +117,7 @@ export function useVisibleLocalProjectsFromMachineIndex(
         machineAccessByMachineId: accessByMachineId,
         convexAccessRows: rawAccessRows,
         currentUserId: enabled ? currentUserId : null,
+        workspaceId: enabled && legacyQueriesEnabled ? workspaceId : null,
         isLoading,
         includeMemberOnly: options.includeMemberOnly,
       }),
@@ -125,8 +126,10 @@ export function useVisibleLocalProjectsFromMachineIndex(
       currentUserId,
       enabled,
       isLoading,
+      legacyQueriesEnabled,
       rawAccessRows,
       visibleMachines,
+      workspaceId,
       options.includeMemberOnly,
     ]
   );

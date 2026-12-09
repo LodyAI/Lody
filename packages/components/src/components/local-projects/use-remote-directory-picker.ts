@@ -46,6 +46,7 @@ export interface RemoteDirectoryPickerMachine {
   online: boolean;
   ownerName: string | null;
   canAddProjects: boolean;
+  isSharedWorkspaceMachine?: boolean;
   supportsCreateDirectory?: boolean;
   supportsProjectFolderSelection?: boolean;
 }

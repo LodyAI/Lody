@@ -189,6 +189,32 @@ export function MobileLocalProjectSettings({
               legacyQueriesEnabled &&
               (() => {
                 const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
+                if (row.isSharedWorkspaceMachine) {
+                  return (
+                    <MobileSettingsSection
+                      title={t('workspace.projects.workspaceShareTitle', '工作区共享')}
+                    >
+                      <MobileSettingsRow
+                        label={toggleLabel}
+                        helper={t(
+                          'workspace.projects.shareCloudMachineAlwaysShared',
+                          'Folders on a workspace cloud machine are open to all workspace members.'
+                        )}
+                      >
+                        <div {...stylex.props(styles.shareControl)}>
+                          <Badge
+                            tone="success"
+                            icon={
+                              <Users {...stylex.props(styles.shareStatusIcon)} aria-hidden="true" />
+                            }
+                          >
+                            {t('workspace.projects.shareState.shared', 'Shared')}
+                          </Badge>
+                        </div>
+                      </MobileSettingsRow>
+                    </MobileSettingsSection>
+                  );
+                }
                 const machinePrivate = row.machineSharedWithTeam === false;
                 const blockedByPrivateMachine =
                   row.canUpdateSharing && row.sharedWithTeam && machinePrivate;

@@ -251,7 +251,11 @@ function MachineConnectedResourcesContent({
           </span>
           <ChevronRight aria-hidden {...stylex.props(styles.rowChevron)} />
         </button>
-        {!readOnly && adminRow && ordinarySharing && onSharedWithTeamChange ? (
+        {!readOnly &&
+        adminRow &&
+        !adminRow.isSharedWorkspaceMachine &&
+        ordinarySharing &&
+        onSharedWithTeamChange ? (
           <>
             <span {...stylex.props(styles.access)}>
               {t('workspace.projects.shareToggle', 'Share project with team')}

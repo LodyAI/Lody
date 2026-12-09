@@ -165,16 +165,18 @@ function MobileMachineList({ controller: c }: { controller: RemoteDirectoryPicke
             <span {...stylex.props(surface.rowText)}>
               <span {...stylex.props(surface.rowTitle)}>{machine.name}</span>
               <span {...stylex.props(surface.rowName)}>
-                {machine.canAddProjects
-                  ? t('localProjects.add.yourMachine', 'Your machine')
-                  : machine.ownerName
-                    ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
-                        owner: machine.ownerName,
-                      })
-                    : t(
-                        'localProjects.add.ownedByWorkspaceMember',
-                        'Owned by another workspace member'
-                      )}
+                {machine.isSharedWorkspaceMachine
+                  ? t('localProjects.add.workspaceCloudMachine', 'Workspace cloud machine')
+                  : machine.canAddProjects
+                    ? t('localProjects.add.yourMachine', 'Your machine')
+                    : machine.ownerName
+                      ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
+                          owner: machine.ownerName,
+                        })
+                      : t(
+                          'localProjects.add.ownedByWorkspaceMember',
+                          'Owned by another workspace member'
+                        )}
               </span>
             </span>
             <span {...stylex.props(surface.rowTrailing)}>

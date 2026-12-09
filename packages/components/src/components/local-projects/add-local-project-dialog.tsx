@@ -543,16 +543,18 @@ function MachineStep({
                 <span {...stylex.props(styles.machineText)}>
                   <span {...stylex.props(styles.machineName, styles.truncate)}>{machine.name}</span>
                   <span {...stylex.props(styles.machineMeta, styles.truncate)}>
-                    {machine.canAddProjects
-                      ? t('localProjects.add.yourMachine', 'Your machine')
-                      : machine.ownerName
-                        ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
-                            owner: machine.ownerName,
-                          })
-                        : t(
-                            'localProjects.add.ownedByWorkspaceMember',
-                            'Owned by another workspace member'
-                          )}
+                    {machine.isSharedWorkspaceMachine
+                      ? t('localProjects.add.workspaceCloudMachine', 'Workspace cloud machine')
+                      : machine.canAddProjects
+                        ? t('localProjects.add.yourMachine', 'Your machine')
+                        : machine.ownerName
+                          ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
+                              owner: machine.ownerName,
+                            })
+                          : t(
+                              'localProjects.add.ownedByWorkspaceMember',
+                              'Owned by another workspace member'
+                            )}
                   </span>
                 </span>
                 <span {...stylex.props(styles.machineStatus)}>

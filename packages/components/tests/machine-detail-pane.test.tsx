@@ -1041,6 +1041,59 @@ describe('MachineDetailPane Cloud Compute section', () => {
     ).toBe(false);
   });
 
+  it('omits the Read-only badge on a workspace cloud machine in desktop nested view while keeping admin compute controls gated and Read-only on personal teammate machines', async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud', ownerUserId: 'svc_ws_ws-1' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isRealOnline={false}
+            cloudMachine={{ ...cloudMachineSummary, lifecycleState: 'ready', powerState: 'asleep' }}
+            cloudMachineControlsEnabled
+            onBack={vi.fn()}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).not.toContain('Read-only');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (b) =>
+          b.textContent?.trim() === 'Sleep now' ||
+          b.textContent?.trim() === 'Remove' ||
+          b.textContent?.includes('8 vCPU · 16 GB')
+      )
+    ).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'user', ownerUserId: 'user-2' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isRealOnline={false}
+            onBack={vi.fn()}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Read-only');
+  });
+
   it('renders disabled provisioning cloud machine placeholder in DesktopMachineMenu', async () => {
     const onChange = vi.fn();
     await act(async () => {

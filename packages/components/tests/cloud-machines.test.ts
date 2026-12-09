@@ -25,6 +25,7 @@ import {
   buildMobileProjectMachines,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
+  canUserManageMachineResources,
   canUserRunScheduleOnMachine,
   createCloudMachineProvisionTrackerState,
   detectCloudMachineProvisionTransitions,
@@ -38,6 +39,7 @@ import {
   isHostedCloudMachineTarget,
   isPendingCloudMachineReadyForAutoSelect,
   isReadyCloudMachineLifecycle,
+  isSharedWorkspaceCloudMachine,
   isWorkspaceServicePrincipalForWorkspace,
   machineSupportsManagedCloudSchedules,
   mapCloudMachineOperationError,
@@ -1470,5 +1472,83 @@ describe('cloud machine provisioning lifecycle, decoding, error mapping, notific
       cloud: expect.objectContaining({ displayState: 'awake', provisionStage: null }),
     });
     expect(afterReady[1]?.disabled).toBeUndefined();
+  });
+
+  it('grants shared workspace cloud machine resource access to workspace members while isolating other workspaces and unshared or personal machines', () => {
+    expect(
+      isSharedWorkspaceCloudMachine({
+        ownerUserId: 'svc_ws_ws-1',
+        workspaceId: 'ws-1',
+        sharedWithTeam: true,
+      })
+    ).toBe(true);
+    expect(
+      isSharedWorkspaceCloudMachine({
+        ownerUserId: 'svc_ws_ws-1',
+        workspaceId: 'ws-1',
+      })
+    ).toBe(true);
+    expect(
+      isSharedWorkspaceCloudMachine({
+        ownerUserId: 'svc_ws_ws-1',
+        workspaceId: 'ws-1',
+        sharedWithTeam: false,
+      })
+    ).toBe(false);
+    expect(
+      isSharedWorkspaceCloudMachine({
+        ownerUserId: 'svc_ws_ws-2',
+        workspaceId: 'ws-1',
+        sharedWithTeam: true,
+      })
+    ).toBe(false);
+    expect(
+      isSharedWorkspaceCloudMachine({
+        ownerUserId: 'svc_ws_ws-1',
+        workspaceId: null,
+        sharedWithTeam: true,
+      })
+    ).toBe(false);
+
+    expect(
+      canUserManageMachineResources({
+        ownerUserId: 'svc_ws_ws-1',
+        currentUserId: 'member-1',
+        workspaceId: 'ws-1',
+        sharedWithTeam: true,
+      })
+    ).toBe(true);
+    expect(
+      canUserManageMachineResources({
+        ownerUserId: 'svc_ws_ws-1',
+        currentUserId: null,
+        workspaceId: 'ws-1',
+        sharedWithTeam: true,
+      })
+    ).toBe(false);
+    expect(
+      canUserManageMachineResources({
+        ownerUserId: 'svc_ws_ws-2',
+        currentUserId: 'member-1',
+        workspaceId: 'ws-1',
+        sharedWithTeam: true,
+      })
+    ).toBe(false);
+    expect(
+      canUserManageMachineResources({
+        ownerUserId: 'member-1',
+        currentUserId: 'member-1',
+        workspaceId: 'ws-1',
+        sharedWithTeam: false,
+      })
+    ).toBe(true);
+    expect(
+      canUserManageMachineResources({
+        ownerUserId: 'member-2',
+        currentUserId: 'member-1',
+        workspaceId: 'ws-1',
+        sharedWithTeam: true,
+      })
+    ).toBe(false);
   });
 });

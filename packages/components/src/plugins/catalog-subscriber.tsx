@@ -8,6 +8,7 @@ import { useStore } from 'jotai';
 import { userAtom } from '../atoms';
 import { getMachineMetaMapAtom } from '../atoms/machines';
 import { writeProjectConfig } from './project-config-write';
+import { canUserManageMachineResources } from '../lib/cloud-machines';
 import { type MachineId } from '@lody/shared';
 import { uploadWorkspaceCatalog } from '../lib/workspace-catalog-write';
 import { getWorkspaceFlockDocId, getMachineFlockRateLimits } from '@lody/shared';
@@ -137,7 +138,12 @@ export function PluginCatalogSubscriber() {
           (encrypted
             ? runtime.accountId !== account || runtime.protectedCodeCollabRole?.get() !== 'write'
             : store.get(userAtom)?.id !== account ||
-              store.get(getMachineMetaMapAtom).get(machine as MachineId)?.ownerUserId !== account)
+              !canUserManageMachineResources({
+                ownerUserId: store.get(getMachineMetaMapAtom).get(machine as MachineId)
+                  ?.ownerUserId,
+                currentUserId: account,
+                workspaceId: runtime.workspaceId,
+              }))
         )
           throw Error('Project configuration forbidden');
       };

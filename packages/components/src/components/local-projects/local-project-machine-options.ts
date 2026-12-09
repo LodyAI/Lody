@@ -5,6 +5,7 @@ import {
   type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
+import { isSharedWorkspaceCloudMachine } from '@/lib/cloud-machines';
 import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
 import type { RemoteDirectoryPickerMachine } from './use-remote-directory-picker';
 
@@ -14,6 +15,7 @@ export function buildAddLocalProjectMachineOptions({
   onlineMachineIds,
   localMachineId,
   currentUserId,
+  workspaceId,
   ownerNameByUserId,
 }: {
   visibleMachines: ReadonlyMap<MachineId, MachineViewMeta>;
@@ -21,6 +23,7 @@ export function buildAddLocalProjectMachineOptions({
   onlineMachineIds: ReadonlySet<MachineId>;
   localMachineId: MachineId | null;
   currentUserId: string | null;
+  workspaceId?: string | null;
   ownerNameByUserId: ReadonlyMap<string, string>;
 }): RemoteDirectoryPickerMachine[] {
   if (!currentUserId) {
@@ -30,12 +33,19 @@ export function buildAddLocalProjectMachineOptions({
   const options: RemoteDirectoryPickerMachine[] = [];
 
   for (const [machineId, meta] of visibleMachines) {
-    const ownerUserId = accessByMachineId.get(machineId)?.ownerUserId ?? meta.ownerUserId ?? null;
+    const access = accessByMachineId.get(machineId);
+    const ownerUserId = access?.ownerUserId ?? meta.ownerUserId ?? null;
+    const isSharedWorkspaceMachine = isSharedWorkspaceCloudMachine({
+      ownerUserId,
+      workspaceId,
+      sharedWithTeam: access?.sharedWithTeam,
+    });
     options.push({
       id: machineId,
       name: meta.name || machineId,
       online: machineId === localMachineId || onlineMachineIds.has(machineId),
-      canAddProjects: ownerUserId === currentUserId,
+      canAddProjects: ownerUserId === currentUserId || isSharedWorkspaceMachine,
+      ...(isSharedWorkspaceMachine ? { isSharedWorkspaceMachine: true } : {}),
       supportsProjectFolderSelection: machineSupportsProtocolCapability(
         meta,
         MACHINE_PROTOCOL_CAPABILITIES.projectFolderSelection,

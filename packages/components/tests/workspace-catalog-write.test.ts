@@ -23,6 +23,7 @@ import {
   putMachineMcpDefault,
   putProjectMcpDefault,
   resolveMachineMcpDefaultManagement,
+  resolveProjectMcpDefaultManagement,
   writeWorkspaceAgentRole,
   writeWorkspaceMemberGitIdentity,
   writeWorkspacePinSection,
@@ -230,6 +231,40 @@ describe('project default MCP writes', () => {
     expect(deps.writer.flockRowPut).not.toHaveBeenCalled();
   });
 
+  it('allows signed-in workspace members to manage project default MCP on a workspace cloud machine', async () => {
+    const { deps } = createDeps();
+    const cloudAccess = {
+      kind: 'local' as const,
+      currentUserId: 'member-2',
+      machineOwnerUserId: `svc_ws_${workspaceId}`,
+      workspaceId,
+    };
+    expect(resolveProjectMcpDefaultManagement(localTarget, cloudAccess)).toEqual({
+      kind: 'manage',
+      projectKey: getProjectMcpKey(localTarget.project, localTarget.machineId),
+    });
+
+    await putProjectMcpDefault(deps, localTarget, cloudAccess, ids);
+    expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
+
+    await expect(
+      putProjectMcpDefault(deps, localTarget, { ...cloudAccess, currentUserId: null }, ids)
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    await expect(
+      putProjectMcpDefault(
+        deps,
+        localTarget,
+        { ...cloudAccess, machineOwnerUserId: 'svc_ws_other' },
+        ids
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    await expect(
+      putProjectMcpDefault(deps, localTarget, { ...cloudAccess, workspaceId: 'workspace-2' }, ids)
+    ).rejects.toMatchObject({ code: 'workspace_mismatch' });
+  });
+
   it('refuses a repository that is not connected to the workspace', async () => {
     const { deps } = createDeps();
     const github = {
@@ -364,5 +399,42 @@ describe('machine default MCP writes', () => {
       putMachineMcpDefault(deps, target, owner, [' '] as McpServerId[])
     ).rejects.toMatchObject({ code: 'invalid_selection' });
     expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows signed-in workspace members to manage machine default MCP on a workspace cloud machine', async () => {
+    const { deps } = createDeps();
+    const cloudAccess = {
+      currentUserId: 'member-2',
+      machineOwnerUserId: `svc_ws_${workspaceId}`,
+      workspaceId,
+    };
+    expect(resolveMachineMcpDefaultManagement({ machineId }, cloudAccess)).toEqual({
+      kind: 'manage',
+      machineId,
+    });
+
+    await putMachineMcpDefault(deps, target, cloudAccess, ids);
+    expect(deps.writer.flockRowPut).toHaveBeenCalledWith(
+      getMachineFlockDocId(workspaceId, machineId),
+      machineFlockKeys.mcpDefault(),
+      { ids }
+    );
+
+    await expect(
+      putMachineMcpDefault(deps, target, { ...cloudAccess, currentUserId: null }, ids)
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    await expect(
+      putMachineMcpDefault(
+        deps,
+        target,
+        { ...cloudAccess, machineOwnerUserId: 'svc_ws_other' },
+        ids
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    await expect(
+      putMachineMcpDefault(deps, target, { ...cloudAccess, workspaceId: 'workspace-2' }, ids)
+    ).rejects.toMatchObject({ code: 'workspace_mismatch' });
   });
 });
