@@ -200,25 +200,16 @@ function SyncConstellationSvg({
   onSelect: (id: SyncDeviceId) => void;
 }) {
   const uid = useId().replace(/:/g, '');
-  const coreGlowId = `sync-glow-${uid}`;
   const hubGradId = `sync-hub-${uid}`;
 
   return (
     <svg className="sync-svg" viewBox="0 0 720 268" role="img" aria-label={diagram.ariaLabel}>
       <defs>
-        <radialGradient id={coreGlowId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="hsl(var(--landing-ink))" stopOpacity="0.06" />
-          <stop offset="55%" stopColor="hsl(var(--ui-green))" stopOpacity="0.03" />
-          <stop offset="100%" stopColor="hsl(var(--landing-ink))" stopOpacity="0" />
-        </radialGradient>
         <linearGradient id={hubGradId} x1="0%" y1="0%" x2="100%" y2="100%">
           <stop offset="0%" stopColor="hsl(var(--landing-surface-2))" />
           <stop offset="100%" stopColor="hsl(var(--landing-surface-1))" />
         </linearGradient>
       </defs>
-
-      {/* Whisper-quiet ambient center depth */}
-      <circle cx="360" cy="134" r="118" fill={`url(#${coreGlowId})`} />
 
       {/* Minimal architectural concentric rings */}
       <circle className="sync-svg__orbit sync-svg__orbit--outer" cx="360" cy="134" r="106" />

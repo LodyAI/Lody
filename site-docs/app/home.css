@@ -449,30 +449,6 @@
   padding: clamp(1rem, 3vh, 2rem) 0 clamp(6.75rem, 15vh, 10.5rem);
 }
 
-.home-stage::before {
-  position: absolute;
-  inset: -4rem 0;
-  z-index: 0;
-  pointer-events: none;
-  content: '';
-  background: radial-gradient(
-    ellipse 68% 54% at 50% 48%,
-    hsl(35 28% 92% / 0.48) 0%,
-    hsl(36 22% 95% / 0.18) 40%,
-    transparent 68%
-  );
-}
-
-html.dark .home-stage::before {
-  background: radial-gradient(
-    ellipse 68% 54% at 50% 48%,
-    hsl(214 38% 72% / 0.068) 0%,
-    hsl(216 30% 60% / 0.03) 34%,
-    hsl(220 24% 48% / 0.008) 54%,
-    transparent 70%
-  );
-}
-
 .home-stage__bar {
   display: flex;
   align-items: center;
@@ -560,136 +536,6 @@ html:not(.dark) .home-stage__shot--dark {
 .home-section {
   position: relative;
   padding: clamp(6.75rem, 16vh, 10.75rem) 0;
-}
-
-/* Seamless ambient atmosphere: edge-free radial light pools (plus hero-matched
-   18px dot whisper on the centerpiece and finale) that fade to transparent in
-   all directions so the entire page reads as one continuous canvas with zero
-   horizontal section cuts. Pure CSS gradients, zero blur or WebGL. */
-.home-mobile::after,
-.home-remote::after,
-.home-team::after,
-.home-cta::after {
-  position: absolute;
-  inset: -4rem 0;
-  z-index: 0;
-  pointer-events: none;
-  content: '';
-}
-
-.home-mobile::after {
-  background: radial-gradient(
-    ellipse 52% 54% at 72% 52%,
-    hsl(35 26% 92.2% / 0.44) 0%,
-    hsl(36 22% 95% / 0.16) 40%,
-    transparent 68%
-  );
-}
-
-html.dark .home-mobile::after {
-  background: radial-gradient(
-    ellipse 52% 54% at 72% 52%,
-    hsl(214 38% 68% / 0.056) 0%,
-    hsl(218 28% 56% / 0.024) 36%,
-    transparent 68%
-  );
-}
-
-.home-remote::after {
-  background-image:
-    radial-gradient(
-      ellipse 56% 52% at 50% 54%,
-      hsl(35 28% 91.6% / 0.52) 0%,
-      hsl(36 22% 95% / 0.18) 40%,
-      transparent 68%
-    ),
-    radial-gradient(
-      circle,
-      hsl(var(--landing-dot) / calc(var(--landing-dot-alpha) * 0.65)) 0.85px,
-      transparent 1.2px
-    );
-  background-position:
-    50% 54%,
-    0 0;
-  background-repeat: no-repeat, repeat;
-  background-size:
-    100% 100%,
-    18px 18px;
-  mask-image: radial-gradient(ellipse 56% 52% at 50% 54%, black 8%, transparent 68%);
-}
-
-html.dark .home-remote::after {
-  background-image:
-    radial-gradient(
-      ellipse 56% 52% at 50% 54%,
-      hsl(210 46% 68% / 0.082) 0%,
-      hsl(216 34% 56% / 0.036) 34%,
-      hsl(220 24% 46% / 0.01) 54%,
-      transparent 70%
-    ),
-    radial-gradient(
-      circle,
-      hsl(var(--landing-dot) / calc(var(--landing-dot-alpha) * 0.62)) 0.85px,
-      transparent 1.2px
-    );
-}
-
-.home-team::after {
-  background: radial-gradient(
-    ellipse 54% 56% at 28% 52%,
-    hsl(35 26% 92.2% / 0.44) 0%,
-    hsl(36 22% 95% / 0.16) 40%,
-    transparent 68%
-  );
-}
-
-html.dark .home-team::after {
-  background: radial-gradient(
-    ellipse 54% 56% at 28% 52%,
-    hsl(215 36% 68% / 0.054) 0%,
-    hsl(218 28% 56% / 0.022) 36%,
-    transparent 68%
-  );
-}
-
-.home-cta::after {
-  inset: 0;
-  background-image:
-    radial-gradient(
-      ellipse 56% 66% at 50% 44%,
-      hsl(35 28% 91.6% / 0.5) 0%,
-      hsl(36 22% 95% / 0.18) 40%,
-      transparent 68%
-    ),
-    radial-gradient(
-      circle,
-      hsl(var(--landing-dot) / calc(var(--landing-dot-alpha) * 0.65)) 0.85px,
-      transparent 1.2px
-    );
-  background-position:
-    50% 44%,
-    0 0;
-  background-repeat: no-repeat, repeat;
-  background-size:
-    100% 100%,
-    18px 18px;
-  mask-image: radial-gradient(ellipse 56% 66% at 50% 44%, black 8%, transparent 68%);
-}
-
-html.dark .home-cta::after {
-  background-image:
-    radial-gradient(
-      ellipse 56% 66% at 50% 44%,
-      hsl(212 44% 68% / 0.085) 0%,
-      hsl(216 32% 56% / 0.038) 36%,
-      hsl(220 24% 46% / 0.01) 56%,
-      transparent 70%
-    ),
-    radial-gradient(
-      circle,
-      hsl(var(--landing-dot) / calc(var(--landing-dot-alpha) * 0.62)) 0.85px,
-      transparent 1.2px
-    );
 }
 
 .home-split {
@@ -1295,13 +1141,8 @@ html.dark .home-mobile__banner-pill[aria-pressed='true'] {
   position: relative;
   overflow: hidden;
   padding: 0.75rem 0 1.4rem;
-  background: radial-gradient(86% 78% at 50% 62%, hsl(214 34% 86% / 0.36), transparent 72%);
   mask-image: linear-gradient(90deg, transparent 0%, #000 7%, #000 93%, transparent 100%);
   -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 7%, #000 93%, transparent 100%);
-}
-
-html.dark .home-mobile__viewport {
-  background: radial-gradient(86% 78% at 50% 62%, hsl(214 48% 22% / 0.32), transparent 72%);
 }
 
 .home-mobile__track {
