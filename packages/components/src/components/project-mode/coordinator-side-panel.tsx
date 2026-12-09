@@ -29,6 +29,7 @@ import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
  * only the shared fixed panels, so the board is re-selected on entry instead.
  */
 export const PROJECT_BOARD_PANEL_TAB_ID = 'project-board';
+export const PROJECT_CONNECTORS_PANEL_TAB_ID = 'project-connectors';
 
 /**
  * Conversations opened from the board into the coordinator's right panel. They

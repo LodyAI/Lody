@@ -24,7 +24,6 @@ import {
   useCoordinatorNeedsYouController,
 } from '@/components/project-mode/coordinator-needs-you-island';
 import { CoordinatorObservabilityHeaderButton } from '@/components/project-mode/coordinator-observability-panel';
-import { CoordinatorTriggersHeaderButton } from '@/components/project-mode/coordinator-triggers-panel';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { MessageQuoteAction } from '../ai-gui/message-quote-action';
@@ -8633,12 +8632,6 @@ export const SessionChatInterface = memo(
       history: sessionHistory,
       hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
     });
-    const coordinatorTriggersNode = isCoordinatorHeader ? (
-      <CoordinatorTriggersHeaderButton
-        coordinatorSessionId={session.id}
-        machineId={session.machineId}
-      />
-    ) : null;
     const coordinatorObservabilityNode = isCoordinatorHeader ? (
       <CoordinatorObservabilityHeaderButton
         coordinatorSessionId={session.id}
@@ -8651,7 +8644,6 @@ export const SessionChatInterface = memo(
     const toolbarNode = (
       <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
         <div {...stylex.props(styles.toolbarHeader)}>
-          {coordinatorTriggersNode}
           {coordinatorObservabilityNode}
           {!isCoordinatorHeader ? (
             <>
@@ -8753,7 +8745,6 @@ export const SessionChatInterface = memo(
                           isMobile && styles.hiddenHeaderActions
                         )}
                       >
-                        {coordinatorTriggersNode}
                         {coordinatorObservabilityNode}
                         {!isCoordinatorHeader ? (
                           <>

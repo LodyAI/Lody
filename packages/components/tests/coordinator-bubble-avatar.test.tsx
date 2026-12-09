@@ -33,8 +33,10 @@ import {
   CoordinatorBubbleSideActions,
   CoordinatorInlineQuoteChip,
 } from '../src/components/project-mode/coordinator-reply-ui';
+import { Provider, createStore } from 'jotai';
+import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { CoordinatorObservabilityHeaderButton } from '../src/components/project-mode/coordinator-observability-panel';
-import { CoordinatorTriggersHeaderButton } from '../src/components/project-mode/coordinator-triggers-panel';
+import { CoordinatorConnectorsPanel } from '../src/components/project-mode/coordinator-triggers-panel';
 import { ProjectBoardView } from '../src/components/project-mode/project-board';
 import { initI18n } from '../src/i18n';
 import {
@@ -527,40 +529,101 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(sentPrompts).toHaveLength(1);
   });
 
-  it('opens the Coordinator Triggers & Integrations Hub with rounded brand cards and GitHub configurator', async () => {
+  it('renders added connectors with live status in the Connectors side-panel tab and opens catalog + GitHub configurator', async () => {
     await initI18n('zh_CN');
+    const store = createStore();
+    store.set(scheduleRegistryAtom, {
+      workspaceId: undefined as never,
+      ready: true,
+      rows: [
+        {
+          scheduleId: 'sched-active',
+          title: '每日 PR 巡检',
+          ownerId: 'user-1',
+          machineId: 'machine-1',
+          enabled: true,
+          activationId: 'act-1',
+          activeFrom: Date.now() - 60_000,
+          trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Shanghai' },
+          destination: { kind: 'existing_session', sessionId: 'coord-triggers-1' },
+          createdAt: Date.now() - 60_000,
+          updatedAt: Date.now() - 60_000,
+          elevatedPermissions: false,
+          definitionFingerprint: 'a'.repeat(64),
+          agentConfigId: 'agent-1',
+        } as never,
+        {
+          scheduleId: 'sched-paused',
+          title: '周报汇总',
+          ownerId: 'user-1',
+          machineId: 'machine-1',
+          enabled: false,
+          activationId: 'act-2',
+          activeFrom: Date.now() - 60_000,
+          trigger: { kind: 'cron', expression: '0 10 * * 1', timeZone: 'Asia/Shanghai' },
+          destination: { kind: 'existing_session', sessionId: 'coord-triggers-1' },
+          createdAt: Date.now() - 60_000,
+          updatedAt: Date.now() - 60_000,
+          elevatedPermissions: false,
+          definitionFingerprint: 'b'.repeat(64),
+          agentConfigId: 'agent-1',
+        } as never,
+      ],
+      runtimes: [
+        {
+          scheduleId: 'sched-active',
+          machineId: 'machine-1',
+          activationId: 'act-1',
+          observedDefinitionFingerprint: 'a'.repeat(64),
+          queueState: 'blocked',
+          blockedCode: 'machine_offline',
+          updatedAt: Date.now(),
+        } as never,
+      ],
+    });
 
     await act(async () => {
       root!.render(
-        React.createElement(CoordinatorTriggersHeaderButton, {
-          coordinatorSessionId: 'coord-triggers-1' as never,
-          machineId: 'machine-1',
-        })
+        React.createElement(
+          Provider,
+          { store },
+          React.createElement(CoordinatorConnectorsPanel, {
+            coordinatorSessionId: 'coord-triggers-1' as never,
+            machineId: 'machine-1',
+          })
+        )
       );
     });
 
-    const triggerBtn = container!.querySelector<HTMLButtonElement>(
-      '[data-coordinator-triggers-button]'
+    const panel = container!.querySelector('[data-testid="coordinator-connectors-panel"]');
+    expect(panel).not.toBeNull();
+    expect(panel!.textContent).toContain('已添加连接器 (2)');
+    expect(panel!.textContent).toContain('每日 PR 巡检');
+    expect(panel!.textContent).toContain('周报汇总');
+
+    const statusPills = Array.from(panel!.querySelectorAll('[data-connector-status-pill]')).map(
+      (node) => node.textContent
     );
-    expect(triggerBtn).not.toBeNull();
-    expect(triggerBtn!.textContent).toContain('触发器');
+    expect(statusPills).toHaveLength(2);
+    expect(statusPills[0]).toBeTruthy();
+    expect(statusPills[1]).toContain('暂停');
+
+    const addBtn = panel!.querySelector<HTMLButtonElement>('[data-coordinator-add-connector]');
+    expect(addBtn).not.toBeNull();
+    expect(addBtn!.textContent).toContain('添加连接器');
 
     await act(async () => {
-      triggerBtn!.click();
+      addBtn!.click();
     });
 
-    const dialog = document.querySelector('[data-testid="coordinator-triggers-dialog"]');
-    expect(dialog).not.toBeNull();
-    expect(dialog!.textContent).toContain('触发器与集成');
-
-    const scheduleCard = dialog!.querySelector<HTMLButtonElement>(
+    const scheduleCard = panel!.querySelector<HTMLButtonElement>(
       '[data-connector-card="schedule"]'
     );
-    const githubCard = dialog!.querySelector<HTMLButtonElement>('[data-connector-card="github"]');
-    const linearCard = dialog!.querySelector<HTMLButtonElement>('[data-connector-card="linear"]');
-    const slackCard = dialog!.querySelector<HTMLButtonElement>('[data-connector-card="slack"]');
-    const gmailCard = dialog!.querySelector<HTMLButtonElement>('[data-connector-card="gmail"]');
-    const webhookCard = dialog!.querySelector<HTMLButtonElement>('[data-connector-card="webhook"]');
+    const githubCard = panel!.querySelector<HTMLButtonElement>('[data-connector-card="github"]');
+    const linearCard = panel!.querySelector<HTMLButtonElement>('[data-connector-card="linear"]');
+    const slackCard = panel!.querySelector<HTMLButtonElement>('[data-connector-card="slack"]');
+    const gmailCard = panel!.querySelector<HTMLButtonElement>('[data-connector-card="gmail"]');
+    const webhookCard = panel!.querySelector<HTMLButtonElement>('[data-connector-card="webhook"]');
 
     expect(scheduleCard?.disabled).toBe(false);
     expect(githubCard?.disabled).toBe(false);
@@ -574,9 +637,9 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       githubCard!.click();
     });
 
-    expect(dialog!.textContent).toContain('添加 GitHub 事件监测');
-    expect(dialog!.textContent).toContain('仅总结提醒（默认）');
-    expect(dialog!.textContent).toContain('允许自动创建子对话');
+    expect(panel!.textContent).toContain('添加 GitHub 连接器');
+    expect(panel!.textContent).toContain('仅总结提醒（默认）');
+    expect(panel!.textContent).toContain('允许自动创建子对话');
   });
 
   it('caps and ellipsizes long coordinator reply quotes so user bubbles never overflow', async () => {

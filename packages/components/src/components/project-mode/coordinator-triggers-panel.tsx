@@ -22,6 +22,7 @@ import {
   type MachineId,
   type ScheduleRecurrence,
   type ScheduleRegistryRow,
+  type ScheduleRuntimeRow,
   type SessionCoordinatorTriggersResponse,
   type SessionId,
   type SessionMeta,
@@ -29,7 +30,6 @@ import {
 } from '@lody/shared';
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import { Button } from '@lody/ui/button';
-import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
 import { Switch } from '@lody/ui/switch';
 import { Textarea } from '@lody/ui/textarea';
@@ -42,13 +42,14 @@ import {
   Bell,
   CalendarClock,
   Check,
+  ChevronRight,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Sparkles,
   Trash2,
-  Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -58,13 +59,19 @@ import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { describeTrigger } from '@/components/schedules/schedule-format';
+import {
+  describeScheduleState,
+  describeTrigger,
+  scheduleRowTimeZone,
+} from '@/components/schedules/schedule-format';
 import { resolveScheduleProposalTarget } from '@/components/schedules/schedule-proposal-target';
 import { ScheduleRecurrenceEditor } from '@/components/schedules/schedule-recurrence-editor';
 import { useSchedules } from '@/hooks/use-schedules';
 import { useSessionDoc } from '@/hooks/use-session-doc';
+import { useStableNow } from '@/hooks/use-stable-now';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { toast } from '@/lib/toast';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
@@ -75,101 +82,46 @@ const DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 14%)
 const SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4.5%)`;
 const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 8%)`;
 
-const pulseDot = stylex.keyframes({
-  '0%, 100%': { opacity: 1, transform: 'scale(1)' },
-  '50%': { opacity: 0.45, transform: 'scale(0.84)' },
-});
-
 const styles = stylex.create({
-  headerBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-    height: 28,
-    paddingInline: 10,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.full,
-    backgroundColor: { default: colors.elevatedBackground, ':hover': colors.hoverFill },
-    color: colors.label,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 500,
-    cursor: 'pointer',
-    flexShrink: 0,
-    transitionProperty: 'background-color, border-color, color',
-    transitionDuration: '140ms',
-  },
-  headerBtnActive: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
-  },
-  headerDot: {
-    width: 7,
-    height: 7,
-    borderRadius: radius.full,
-    backgroundColor: colors.accent,
-    flexShrink: 0,
-    animationName: pulseDot,
-    animationDuration: '2s',
-    animationIterationCount: 'infinite',
-  },
-  headerCount: {
-    paddingInline: 5,
-    borderRadius: radius.full,
-    backgroundColor: SUBTLE_FILL,
-    color: colors.secondaryLabel,
-    fontVariantNumeric: 'tabular-nums',
-    fontSize: 11,
-  },
-
-  shell: {
+  panel: {
+    boxSizing: 'border-box',
     display: 'flex',
     flexDirection: 'column',
     width: '100%',
-    maxHeight: 'min(800px, 86vh)',
-    backgroundColor: colors.background,
+    height: '100%',
+    minWidth: 0,
+    backgroundColor: colors.secondaryBackground,
     color: colors.label,
     overflow: 'hidden',
+    containerType: 'inline-size',
+    containerName: 'connectors',
   },
-  topBar: {
+  headerBar: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: space[3],
-    paddingBlock: space[3],
-    paddingLeft: space[4],
-    paddingRight: 48,
+    gap: space[2],
+    paddingBlock: 10,
+    paddingInline: space[3],
     borderBottomWidth: 1,
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
     flexShrink: 0,
   },
-  topTitleRow: {
+  headerLeft: {
     display: 'flex',
     alignItems: 'center',
-    gap: 10,
+    gap: space[2],
     minWidth: 0,
-  },
-  topBadge: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 32,
-    height: 32,
-    borderRadius: radius.medium,
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-    flexShrink: 0,
+    flex: 1,
   },
   backBtn: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 28,
-    height: 28,
+    width: 26,
+    height: 26,
     borderRadius: radius.medium,
     borderWidth: 1,
     borderStyle: 'solid',
@@ -189,51 +141,65 @@ const styles = stylex.create({
     lineHeight: text.subheadlineLeading,
     fontWeight: 600,
     color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   titleSub: {
+    fontSize: 11,
+    lineHeight: '1.35',
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  summaryCount: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    fontWeight: 600,
     color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  addHeaderBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    height: 28,
+    paddingInline: 10,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: ACCENT_BORDER,
+    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
+    color: colors.accent,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
   },
 
   bodyScroll: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 20,
-    padding: space[4],
+    gap: space[3],
+    padding: space[3],
     overflowY: 'auto',
     flex: 1,
-  },
-  section: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 10,
-  },
-  sectionHeader: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-  },
-  sectionTitle: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 600,
-    color: colors.secondaryLabel,
-    letterSpacing: '0.01em',
+    minHeight: 0,
   },
 
   mountedList: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
+    gap: 10,
   },
-  mountedRow: {
+  connectorCard: {
     display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[3],
-    paddingBlock: 10,
+    flexDirection: 'column',
+    gap: space[2],
+    paddingBlock: 11,
     paddingInline: space[3],
     borderRadius: radius.large,
     borderWidth: 1,
@@ -241,39 +207,47 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
   },
-  mountedRowPaused: {
-    opacity: 0.68,
+  connectorCardPaused: {
+    opacity: 0.72,
   },
-  mountedLeft: {
+  connectorTopRow: {
     display: 'flex',
-    alignItems: 'center',
-    gap: space[3],
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 10,
+    minWidth: 0,
+  },
+  connectorIdentity: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 10,
     minWidth: 0,
     flex: 1,
   },
-  mountedText: {
+  connectorText: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 2,
+    gap: 3,
     minWidth: 0,
     flex: 1,
   },
-  mountedTitleRow: {
+  connectorTitleRow: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: space[2],
+    gap: 6,
     minWidth: 0,
   },
-  mountedTitle: {
+  connectorTitle: {
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
-    fontWeight: 500,
+    fontWeight: 600,
     color: colors.label,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  mountedSummary: {
+  connectorSummary: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
@@ -281,17 +255,39 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  mountedError: {
+  connectorMetaRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: 11,
+    lineHeight: '1.4',
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  connectorError: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 4,
     fontSize: 11,
+    lineHeight: '1.4',
     color: colors.destructive,
   },
-  mountedActions: {
+  connectorFooter: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingTop: space[1.5],
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: `color-mix(in oklab, transparent, ${colors.separator} 60%)`,
+  },
+  connectorActions: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[1.5],
+    gap: 2,
     flexShrink: 0,
   },
   policyChip: {
@@ -299,7 +295,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 5,
     height: 24,
-    paddingInline: 9,
+    paddingInline: 8,
     borderRadius: radius.full,
     borderWidth: 1,
     borderStyle: 'solid',
@@ -320,8 +316,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 28,
-    height: 28,
+    width: 26,
+    height: 26,
     borderRadius: radius.medium,
     borderWidth: 0,
     backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
@@ -332,32 +328,52 @@ const styles = stylex.create({
     color: { default: colors.secondaryLabel, ':hover': colors.destructive },
     backgroundColor: { default: 'transparent', ':hover': DANGER_SOFT },
   },
-  emptyMountedBox: {
+
+  emptyBox: {
     display: 'flex',
+    flexDirection: 'column',
     alignItems: 'center',
-    gap: 10,
-    paddingBlock: space[3],
-    paddingInline: 14,
+    justifyContent: 'center',
+    gap: space[3],
+    paddingBlock: space[8],
+    paddingInline: space[4],
     borderRadius: radius.large,
     borderWidth: 1,
     borderStyle: 'dashed',
     borderColor: colors.separator,
+    backgroundColor: colors.elevatedBackground,
+    textAlign: 'center',
+  },
+  emptyIconTile: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 40,
+    height: 40,
+    borderRadius: radius.large,
+    backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
+  },
+  emptyText: {
+    margin: 0,
+    maxWidth: 280,
     fontSize: text.footnoteSize,
+    lineHeight: '1.5',
+    color: colors.secondaryLabel,
   },
 
-  cardGrid: {
+  catalogList: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(238px, 1fr))',
-    gap: space[3],
+    gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))',
+    gap: 10,
   },
   pluginCard: {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
-    gap: space[3],
-    padding: 14,
+    gap: 10,
+    padding: 12,
     borderRadius: radius.large,
     borderWidth: 1,
     borderStyle: 'solid',
@@ -365,13 +381,13 @@ const styles = stylex.create({
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_FILL },
     textAlign: 'left',
     cursor: 'pointer',
-    transitionProperty: 'border-color, background-color, transform',
+    transitionProperty: 'border-color, background-color',
     transitionDuration: '140ms',
   },
   pluginCardDisabled: {
     borderColor: { default: colors.separator, ':hover': colors.separator },
     backgroundColor: { default: colors.elevatedBackground, ':hover': colors.elevatedBackground },
-    opacity: 0.72,
+    opacity: 0.68,
     cursor: 'default',
   },
   pluginCardTop: {
@@ -385,8 +401,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 40,
-    height: 40,
+    width: 36,
+    height: 36,
     borderRadius: radius.medium,
     backgroundColor: SUBTLE_FILL,
     borderWidth: 1,
@@ -395,33 +411,51 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   logoTileSmall: {
-    width: 34,
-    height: 34,
+    width: 32,
+    height: 32,
   },
   statusPill: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 4,
-    height: 22,
-    paddingInline: 8,
+    gap: 5,
+    height: 20,
+    paddingInline: 7,
     borderRadius: radius.full,
     backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
     fontSize: 11,
+    lineHeight: '1',
     fontWeight: 500,
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
   },
-  statusPillConnected: {
+  statusPillSuccess: {
     backgroundColor: SUCCESS_SOFT,
     color: colors.success,
+  },
+  statusPillAccent: {
+    backgroundColor: ACCENT_SOFT,
+    color: colors.accent,
   },
   statusPillWarn: {
     backgroundColor: WARNING_SOFT,
     color: colors.warning,
   },
+  statusPillDanger: {
+    backgroundColor: DANGER_SOFT,
+    color: colors.destructive,
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radius.full,
+    backgroundColor: 'currentColor',
+    flexShrink: 0,
+  },
   pluginCardBody: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 4,
+    gap: 3,
     width: '100%',
   },
   pluginCardTitleRow: {
@@ -446,7 +480,7 @@ const styles = stylex.create({
   formStack: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[4],
+    gap: 14,
   },
   fieldBlock: {
     display: 'flex',
@@ -460,7 +494,8 @@ const styles = stylex.create({
     color: colors.label,
   },
   fieldHint: {
-    fontSize: 12,
+    fontSize: 11,
+    lineHeight: '1.4',
     color: colors.secondaryLabel,
   },
   chipRow: {
@@ -472,15 +507,15 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 28,
-    paddingInline: 10,
+    height: 26,
+    paddingInline: 9,
     borderRadius: radius.full,
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: text.footnoteSize,
+    fontSize: 12,
     cursor: 'pointer',
   },
   selectChipActive: {
@@ -494,7 +529,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 4,
     paddingBlock: 4,
-    paddingInline: 9,
+    paddingInline: 8,
     borderRadius: radius.medium,
     borderWidth: 1,
     borderStyle: 'solid',
@@ -509,7 +544,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[3],
-    paddingBlock: 10,
+    paddingBlock: 9,
     paddingInline: space[3],
     borderRadius: radius.medium,
     borderWidth: 1,
@@ -519,15 +554,15 @@ const styles = stylex.create({
   },
   modeGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
-    gap: 10,
+    gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+    gap: space[2],
   },
   modeCard: {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'flex-start',
-    gap: 6,
-    padding: space[3],
+    gap: 5,
+    padding: 10,
     borderRadius: radius.large,
     borderWidth: 1,
     borderStyle: 'solid',
@@ -556,12 +591,12 @@ const styles = stylex.create({
     color: colors.label,
   },
   modeCardDesc: {
-    fontSize: 12,
+    fontSize: 11,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
   },
   recurrenceBox: {
-    padding: space[3],
+    padding: 10,
     borderRadius: radius.large,
     borderWidth: 1,
     borderStyle: 'solid',
@@ -573,8 +608,8 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: space[2],
-    paddingBlock: space[3],
-    paddingInline: space[4],
+    paddingBlock: 10,
+    paddingInline: space[3],
     borderTopWidth: 1,
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
@@ -652,10 +687,19 @@ export function ConnectorBrandLogo({
   }
 }
 
-type DialogView =
-  | { kind: 'hub' }
+type PanelView =
+  | { kind: 'list' }
+  | { kind: 'catalog' }
   | { kind: 'github'; editDoc?: CoordinatorTriggerDoc }
   | { kind: 'schedule' };
+
+type ConnectorItemStatusTone = 'success' | 'accent' | 'warning' | 'danger' | 'muted';
+
+type ConnectorItemStatus = {
+  readonly label: string;
+  readonly tone: ConnectorItemStatusTone;
+  readonly detail?: string;
+};
 
 type UnifiedMountedItem =
   | {
@@ -666,6 +710,8 @@ type UnifiedMountedItem =
       summary: string;
       enabled: boolean;
       policyMode: CoordinatorTriggerPolicyMode;
+      lastCheckAt?: number;
+      lastTriggeredAt?: number;
       lastError?: string;
       doc: CoordinatorTriggerDoc;
     }
@@ -679,22 +725,20 @@ type UnifiedMountedItem =
       enabled: boolean;
       policyMode: CoordinatorTriggerPolicyMode;
       row: ScheduleRegistryRow;
+      runtime?: ScheduleRuntimeRow;
     };
 
-function CoordinatorTriggersDialog({
-  open,
-  onOpenChange,
+export function CoordinatorConnectorsPanel({
   coordinatorSessionId,
   machineId,
-  mountedItems,
+  active = true,
 }: {
-  open: boolean;
-  onOpenChange: (next: boolean) => void;
   coordinatorSessionId: SessionId;
   machineId?: string;
-  mountedItems: readonly UnifiedMountedItem[];
+  active?: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const stableNow = useStableNow();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const currentUser = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -704,14 +748,15 @@ function CoordinatorTriggersDialog({
   const agents = useAtomValue(getAllAgentConfigAtom);
   const { roles } = useWorkspaceAgentRoles();
   const machines = useAtomValue(getMachineMetaMapAtom);
+  const { doc: coordinatorDoc } = useSessionDoc(coordinatorSessionId, { syncEnabled: false });
+  const schedules = useSchedules();
 
-  const [view, setView] = useState<DialogView>({ kind: 'hub' });
+  const [view, setView] = useState<PanelView>({ kind: 'list' });
   const [connectorsStatus, setConnectorsStatus] =
     useState<CoordinatorConnectorStatusSummary | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // GitHub form state
   const [ghTitle, setGhTitle] = useState('');
   const [ghRepo, setGhRepo] = useState('');
   const [ghEvents, setGhEvents] = useState<GitHubTriggerEventKind[]>(['issue.opened']);
@@ -722,7 +767,6 @@ function CoordinatorTriggersDialog({
     useState<CoordinatorTriggerPolicyMode>('summarize_and_notify');
   const [ghAllowedRoles, setGhAllowedRoles] = useState<string[]>([]);
 
-  // Schedule form state
   const effectiveMachineId = (machineId ?? coordinatorSession?.machineId) as MachineId | undefined;
   const targetMachine = effectiveMachineId ? machines.get(effectiveMachineId) : undefined;
   const machineTimeZone = targetMachine?.timeZone ?? getDeviceTimeZone();
@@ -733,6 +777,72 @@ function CoordinatorTriggersDialog({
   const [schedPrompt, setSchedPrompt] = useState('');
   const [schedPolicyMode, setSchedPolicyMode] =
     useState<CoordinatorTriggerPolicyMode>('summarize_and_notify');
+
+  useEffect(() => {
+    setView({ kind: 'list' });
+  }, [coordinatorSessionId]);
+
+  const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
+    const triggersMap = normalizeCoordinatorTriggersMap(coordinatorDoc.triggers);
+    const runtimeByScheduleId = new Map<string, ScheduleRuntimeRow>();
+    for (const rt of schedules.runtimes) {
+      if (!runtimeByScheduleId.has(rt.scheduleId)) {
+        runtimeByScheduleId.set(rt.scheduleId, rt);
+      }
+    }
+
+    const items: UnifiedMountedItem[] = [];
+    for (const doc of Object.values(triggersMap)) {
+      if (doc.pluginId === 'schedule' || doc.id.startsWith('sched:')) continue;
+      items.push({
+        kind: 'connector',
+        id: doc.id,
+        pluginId: doc.pluginId,
+        title: doc.title,
+        summary: doc.summary ?? doc.instruction,
+        enabled: doc.enabled,
+        policyMode: doc.policyMode,
+        lastCheckAt: doc.lastCheckAt,
+        lastTriggeredAt: doc.lastTriggeredAt,
+        lastError: doc.lastError,
+        doc,
+      });
+    }
+
+    for (const row of schedules.rows) {
+      if (
+        row.destination.kind === 'existing_session' &&
+        row.destination.sessionId === coordinatorSessionId &&
+        !row.scheduledMessage
+      ) {
+        const policyDoc = triggersMap[schedulePolicyTriggerId(row.scheduleId)];
+        items.push({
+          kind: 'schedule',
+          id: schedulePolicyTriggerId(row.scheduleId),
+          scheduleId: row.scheduleId,
+          pluginId: 'schedule',
+          title: row.title,
+          summary: describeTrigger(row.trigger, t, i18n.language),
+          enabled: row.enabled,
+          policyMode: policyDoc?.policyMode ?? 'summarize_and_notify',
+          row,
+          runtime:
+            schedules.runtimes.find(
+              (rt) => rt.scheduleId === row.scheduleId && rt.machineId === row.machineId
+            ) ?? runtimeByScheduleId.get(row.scheduleId),
+        });
+      }
+    }
+
+    return items;
+  }, [
+    coordinatorDoc.triggers,
+    coordinatorSessionId,
+    i18n.language,
+    schedules.rows,
+    schedules.runtimes,
+    t,
+  ]);
 
   const dispatchTriggerAction = useCallback(
     async (
@@ -750,7 +860,7 @@ function CoordinatorTriggersDialog({
         action,
       });
       if (!res.ok) {
-        toast.error(t('projectMode.triggers.saveError', 'Failed to save trigger'), {
+        toast.error(t('projectMode.triggers.saveError', 'Failed to save connector'), {
           description: res.error,
         });
         return null;
@@ -760,7 +870,7 @@ function CoordinatorTriggersDialog({
           item.type === 'session/coordinator-triggers_response'
       );
       if (!reply?.ok) {
-        toast.error(t('projectMode.triggers.saveError', 'Failed to save trigger'), {
+        toast.error(t('projectMode.triggers.saveError', 'Failed to save connector'), {
           description: reply?.error,
         });
         return null;
@@ -774,7 +884,7 @@ function CoordinatorTriggersDialog({
   );
 
   useEffect(() => {
-    if (!open || !workspaceId || !effectiveMachineId) return;
+    if (!active || !workspaceId || !effectiveMachineId) return;
     let cancelled = false;
     void sendLocalSessionControl({
       type: 'session/coordinator-triggers',
@@ -795,7 +905,7 @@ function CoordinatorTriggersDialog({
     return () => {
       cancelled = true;
     };
-  }, [coordinatorSessionId, effectiveMachineId, open, workspaceId]);
+  }, [active, coordinatorSessionId, effectiveMachineId, workspaceId]);
 
   const openGitHubForm = useCallback(
     (editDoc?: CoordinatorTriggerDoc) => {
@@ -874,7 +984,7 @@ function CoordinatorTriggersDialog({
     }
     if (!ghInstruction.trim()) {
       toast.error(
-        t('projectMode.triggers.requireInstruction', 'Describe what the coordinator should do.')
+        t('projectMode.triggers.requireInstruction', 'Describe what the assistant should do.')
       );
       return;
     }
@@ -914,9 +1024,9 @@ function CoordinatorTriggersDialog({
       });
       if (reply) {
         toast.success(
-          t('projectMode.triggers.enabledToast', 'Trigger “{{title}}” enabled', { title })
+          t('projectMode.triggers.enabledToast', 'Connector “{{title}}” enabled', { title })
         );
-        setView({ kind: 'hub' });
+        setView({ kind: 'list' });
       }
     } finally {
       setSaving(false);
@@ -929,11 +1039,11 @@ function CoordinatorTriggersDialog({
       return;
     }
     const cleanTitle =
-      schedTitle.trim() || t('projectMode.triggers.schedule.defaultTitle', 'Coordinator Check-in');
+      schedTitle.trim() || t('projectMode.triggers.schedule.defaultTitle', 'Scheduled Check-in');
     const cleanPrompt = schedPrompt.trim();
     if (!cleanPrompt) {
       toast.error(
-        t('projectMode.triggers.requireInstruction', 'Describe what the coordinator should do.')
+        t('projectMode.triggers.requireInstruction', 'Describe what the assistant should do.')
       );
       return;
     }
@@ -1011,9 +1121,11 @@ function CoordinatorTriggersDialog({
         });
       }
       toast.success(
-        t('projectMode.triggers.enabledToast', 'Trigger “{{title}}” enabled', { title: cleanTitle })
+        t('projectMode.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+          title: cleanTitle,
+        })
       );
-      setView({ kind: 'hub' });
+      setView({ kind: 'list' });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1130,6 +1242,70 @@ function CoordinatorTriggersDialog({
     }
   };
 
+  const resolveItemStatus = useCallback(
+    (item: UnifiedMountedItem): ConnectorItemStatus => {
+      if (item.kind === 'schedule') {
+        const state = describeScheduleState(t, item.row, item.runtime, {
+          timeZone: scheduleRowTimeZone(item.row),
+          now: stableNow.getTime(),
+          locale: i18n.language,
+        });
+        const tone: ConnectorItemStatusTone =
+          state.tone === 'attention'
+            ? item.runtime?.queueState === 'blocked'
+              ? 'danger'
+              : 'warning'
+            : state.tone === 'progress'
+              ? 'accent'
+              : state.tone === 'normal'
+                ? 'success'
+                : 'muted';
+        return {
+          label: state.label,
+          tone,
+          ...(state.detail ? { detail: state.detail } : {}),
+        };
+      }
+
+      if (!item.enabled) {
+        return {
+          label: t('projectMode.triggers.status.paused', 'Paused'),
+          tone: 'muted',
+        };
+      }
+      if (item.lastError) {
+        return {
+          label: t('projectMode.triggers.status.error', 'Error'),
+          tone: 'danger',
+          detail: item.lastError,
+        };
+      }
+      if (item.pluginId === 'github') {
+        const gh = connectorsStatus?.github;
+        if (gh?.status === 'needs_auth') {
+          return {
+            label: t('projectMode.triggers.status.needsAuth', 'Sign in required'),
+            tone: 'warning',
+          };
+        }
+        if (gh?.status === 'connected' || gh?.status === 'local_cli') {
+          return {
+            label:
+              gh.source === 'gh'
+                ? t('projectMode.triggers.status.ghCli', 'GitHub CLI')
+                : t('projectMode.triggers.status.connected', 'Connected'),
+            tone: 'success',
+          };
+        }
+      }
+      return {
+        label: t('projectMode.triggers.status.active', 'Active'),
+        tone: 'success',
+      };
+    },
+    [connectorsStatus?.github, i18n.language, stableNow, t]
+  );
+
   const eventLabels: Record<GitHubTriggerEventKind, string> = {
     'issue.opened': t('projectMode.triggers.github.events.issueOpened', 'New Issue'),
     'issue.commented': t('projectMode.triggers.github.events.issueCommented', 'Issue Comment'),
@@ -1172,7 +1348,7 @@ function CoordinatorTriggersDialog({
           <span {...stylex.props(styles.modeCardDesc)}>
             {t(
               'projectMode.triggers.policy.notifyDesc',
-              'Default. Coordinator summarizes the update without automatically creating child conversations; offers a 1-click card when action is needed.'
+              'Default. Your assistant summarizes the update without automatically creating child conversations; offers a 1-click card when action is needed.'
             )}
           </span>
         </button>
@@ -1195,7 +1371,7 @@ function CoordinatorTriggersDialog({
           <span {...stylex.props(styles.modeCardDesc)}>
             {t(
               'projectMode.triggers.policy.delegateDesc',
-              'Allows the coordinator to automatically spawn child conversations (up to 2 per wake) when your instruction criteria are met.'
+              'Allows your assistant to automatically spawn child conversations (up to 2 per wake) when your instruction criteria are met.'
             )}
           </span>
         </button>
@@ -1213,7 +1389,7 @@ function CoordinatorTriggersDialog({
     }
     if (plugin.id === 'schedule') {
       return (
-        <span {...stylex.props(styles.statusPill, styles.statusPillConnected)}>
+        <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
           {t('projectMode.triggers.status.builtin', 'Built-in')}
         </span>
       );
@@ -1223,7 +1399,7 @@ function CoordinatorTriggersDialog({
       if (!gh) return null;
       if (gh.status === 'connected' || gh.status === 'local_cli') {
         return (
-          <span {...stylex.props(styles.statusPill, styles.statusPillConnected)}>
+          <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
             {gh.source === 'gh'
               ? t('projectMode.triggers.status.ghCli', 'GitHub CLI')
               : t('projectMode.triggers.status.connected', 'Connected')}
@@ -1239,575 +1415,528 @@ function CoordinatorTriggersDialog({
     return null;
   };
 
+  const renderStatusPill = (status: ConnectorItemStatus) => {
+    const toneStyle =
+      status.tone === 'success'
+        ? styles.statusPillSuccess
+        : status.tone === 'accent'
+          ? styles.statusPillAccent
+          : status.tone === 'warning'
+            ? styles.statusPillWarn
+            : status.tone === 'danger'
+              ? styles.statusPillDanger
+              : undefined;
+    return (
+      <span data-connector-status-pill="" {...stylex.props(styles.statusPill, toneStyle)}>
+        <span {...stylex.props(styles.statusDot)} aria-hidden="true" />
+        {status.label}
+      </span>
+    );
+  };
+
+  const handleBack = () => {
+    if (view.kind === 'github' && !view.editDoc) {
+      setView({ kind: 'catalog' });
+      return;
+    }
+    if (view.kind === 'schedule') {
+      setView({ kind: 'catalog' });
+      return;
+    }
+    setView({ kind: 'list' });
+  };
+
+  const isFormView = view.kind === 'github' || view.kind === 'schedule';
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content
-        width="min(860px, 94vw)"
-        padding="none"
-        gap="none"
-        data-testid="coordinator-triggers-dialog"
-      >
-        <div {...stylex.props(styles.shell)}>
-          <div {...stylex.props(styles.topBar)}>
-            <div {...stylex.props(styles.topTitleRow)}>
-              {view.kind !== 'hub' ? (
-                <button
-                  type="button"
-                  onClick={() => setView({ kind: 'hub' })}
-                  aria-label={t('projectMode.triggers.backToHub', 'Back to integrations')}
-                  {...stylex.props(styles.backBtn)}
-                >
-                  <ArrowLeft size={15} />
-                </button>
-              ) : (
-                <span {...stylex.props(styles.topBadge)}>
-                  <Zap size={16} />
-                </span>
-              )}
-              <div {...stylex.props(styles.titleStack)}>
-                <Dialog.Title xstyle={styles.titleMain}>
-                  {view.kind === 'github'
+    <div {...stylex.props(styles.panel)} data-testid="coordinator-connectors-panel">
+      <div {...stylex.props(styles.headerBar)}>
+        <div {...stylex.props(styles.headerLeft)}>
+          {view.kind !== 'list' ? (
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label={
+                view.kind === 'catalog' || (view.kind === 'github' && view.editDoc)
+                  ? t('projectMode.triggers.backToList', 'Back to connectors')
+                  : t('projectMode.triggers.backToHub', 'Back to connector catalog')
+              }
+              {...stylex.props(styles.backBtn)}
+            >
+              <ArrowLeft size={14} />
+            </button>
+          ) : null}
+
+          {view.kind === 'list' ? (
+            <span {...stylex.props(styles.summaryCount)}>
+              {t('projectMode.triggers.mountedSection', 'Added Connectors')} ({mountedItems.length})
+            </span>
+          ) : (
+            <div {...stylex.props(styles.titleStack)}>
+              <span {...stylex.props(styles.titleMain)}>
+                {view.kind === 'catalog'
+                  ? t('projectMode.triggers.addConnector', 'Add Connector')
+                  : view.kind === 'github'
                     ? view.editDoc
-                      ? t('projectMode.triggers.github.editTitle', 'Edit GitHub Monitor')
-                      : t('projectMode.triggers.github.newTitle', 'Add GitHub Event Trigger')
-                    : view.kind === 'schedule'
-                      ? t('projectMode.triggers.schedule.newTitle', 'Add Recurring Schedule')
-                      : t('projectMode.triggers.hubTitle', 'Coordinator Triggers & Integrations')}
-                </Dialog.Title>
-                <Dialog.Description xstyle={styles.titleSub}>
-                  {view.kind === 'hub'
-                    ? t(
-                        'projectMode.triggers.hubSubtitle',
-                        'Connect schedules and external event monitors to wake this coordinator. Triggers summarize & notify by default unless you grant child-session delegation.'
-                      )
-                    : t(
-                        'projectMode.triggers.formSubtitle',
-                        'Configure trigger conditions, coordinator instructions, and child-session delegation policy.'
-                      )}
-                </Dialog.Description>
-              </div>
+                      ? t('projectMode.triggers.github.editTitle', 'Edit GitHub Connector')
+                      : t('projectMode.triggers.github.newTitle', 'Add GitHub Connector')
+                    : t('projectMode.triggers.schedule.newTitle', 'Add Schedule Connector')}
+              </span>
+              <span {...stylex.props(styles.titleSub)}>
+                {view.kind === 'catalog'
+                  ? t(
+                      'projectMode.triggers.hubSubtitle',
+                      'Connect schedules and external event sources to wake your assistant.'
+                    )
+                  : t(
+                      'projectMode.triggers.formSubtitle',
+                      'Configure connector rules, assistant instructions, and child-session delegation policy.'
+                    )}
+              </span>
             </div>
-          </div>
+          )}
+        </div>
 
-          <div {...stylex.props(styles.bodyScroll)}>
-            {view.kind === 'hub' ? (
-              <>
-                <div {...stylex.props(styles.section)}>
-                  <div {...stylex.props(styles.sectionHeader)}>
-                    <span {...stylex.props(styles.sectionTitle)}>
-                      {t('projectMode.triggers.mountedSection', 'Mounted on This Coordinator')} (
-                      {mountedItems.length})
-                    </span>
-                  </div>
-                  {mountedItems.length === 0 ? (
-                    <div {...stylex.props(styles.emptyMountedBox)}>
-                      <Zap size={15} />
-                      <span>
-                        {t(
-                          'projectMode.triggers.emptyMounted',
-                          'No triggers mounted yet. Pick an integration card below or tell the coordinator in chat what to monitor.'
-                        )}
-                      </span>
-                    </div>
-                  ) : (
-                    <div {...stylex.props(styles.mountedList)}>
-                      {mountedItems.map((item) => {
-                        const isBusy = busyId === item.id;
-                        const isDelegate = item.policyMode === 'auto_delegate';
-                        return (
-                          <div
-                            key={item.id}
-                            data-testid={`mounted-trigger-${item.id}`}
-                            {...stylex.props(
-                              styles.mountedRow,
-                              !item.enabled && styles.mountedRowPaused
-                            )}
-                          >
-                            <div {...stylex.props(styles.mountedLeft)}>
-                              <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
-                                <ConnectorBrandLogo pluginId={item.pluginId} size={18} />
-                              </span>
-                              <div {...stylex.props(styles.mountedText)}>
-                                <div {...stylex.props(styles.mountedTitleRow)}>
-                                  <span {...stylex.props(styles.mountedTitle)}>{item.title}</span>
-                                </div>
-                                <span {...stylex.props(styles.mountedSummary)}>{item.summary}</span>
-                                {item.kind === 'connector' && item.lastError ? (
-                                  <span {...stylex.props(styles.mountedError)}>
-                                    <AlertCircle size={11} />
-                                    {item.lastError}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </div>
+        {view.kind === 'list' ? (
+          <button
+            type="button"
+            onClick={() => setView({ kind: 'catalog' })}
+            data-coordinator-add-connector=""
+            {...stylex.props(styles.addHeaderBtn)}
+          >
+            <Plus size={14} aria-hidden="true" />
+            <span>{t('projectMode.triggers.addConnector', 'Add Connector')}</span>
+          </button>
+        ) : null}
+      </div>
 
-                            <div {...stylex.props(styles.mountedActions)}>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleFlipPolicy(item)}
-                                title={t(
-                                  'projectMode.triggers.policy.clickToSwitch',
-                                  'Click to switch between Notify Only and Auto-Delegate'
-                                )}
-                                {...stylex.props(
-                                  styles.policyChip,
-                                  isDelegate && styles.policyChipDelegate
-                                )}
-                              >
-                                {isDelegate ? <Sparkles size={11} /> : <Bell size={11} />}
-                                {isDelegate
-                                  ? t('projectMode.triggers.policy.badgeDelegate', 'Auto-delegate')
-                                  : t('projectMode.triggers.policy.badgeNotify', 'Notify only')}
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleRunNow(item)}
-                                title={
-                                  item.kind === 'connector'
-                                    ? t('projectMode.triggers.checkNow', 'Check now')
-                                    : t('projectMode.triggers.runNow', 'Run now')
-                                }
-                                {...stylex.props(styles.iconActionBtn)}
-                              >
-                                {item.kind === 'connector' ? (
-                                  <RefreshCw size={14} />
-                                ) : (
-                                  <Play size={14} />
-                                )}
-                              </button>
-
-                              {item.kind === 'connector' && item.pluginId === 'github' ? (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => openGitHubForm(item.doc)}
-                                  title={t('common.edit', 'Edit')}
-                                  {...stylex.props(styles.iconActionBtn)}
-                                >
-                                  <Pencil size={14} />
-                                </button>
-                              ) : null}
-
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleDeleteItem(item)}
-                                title={t('common.delete', 'Delete')}
-                                {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
-                              >
-                                <Trash2 size={14} />
-                              </button>
-
-                              <Switch
-                                checked={item.enabled}
-                                disabled={isBusy}
-                                onCheckedChange={() => void handleToggleItem(item)}
-                                aria-label={item.title}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div {...stylex.props(styles.section)}>
-                  <div {...stylex.props(styles.sectionHeader)}>
-                    <span {...stylex.props(styles.sectionTitle)}>
-                      {t('projectMode.triggers.catalogSection', 'Add Trigger or Integration')}
-                    </span>
-                  </div>
-
-                  <div {...stylex.props(styles.cardGrid)} data-testid="connector-plugin-grid">
-                    {CONNECTOR_PLUGIN_CATALOG.map((plugin) => {
-                      const available = plugin.status === 'available';
-                      return (
-                        <button
-                          key={plugin.id}
-                          type="button"
-                          disabled={!available}
-                          data-connector-card={plugin.id}
-                          onClick={() => handleSelectPlugin(plugin)}
-                          {...stylex.props(
-                            styles.pluginCard,
-                            !available && styles.pluginCardDisabled
-                          )}
-                        >
-                          <div {...stylex.props(styles.pluginCardTop)}>
-                            <span {...stylex.props(styles.logoTile)}>
-                              <ConnectorBrandLogo pluginId={plugin.id} size={22} />
-                            </span>
-                            {renderPluginStatusBadge(plugin)}
-                          </div>
-                          <div {...stylex.props(styles.pluginCardBody)}>
-                            <div {...stylex.props(styles.pluginCardTitleRow)}>
-                              <span {...stylex.props(styles.pluginCardTitle)}>
-                                {t(plugin.titleKey, plugin.defaultTitle)}
-                              </span>
-                              {available ? <Plus size={14} /> : null}
-                            </div>
-                            <span {...stylex.props(styles.pluginCardDesc)}>
-                              {t(plugin.descriptionKey, plugin.defaultDescription)}
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </>
-            ) : view.kind === 'github' ? (
-              <div {...stylex.props(styles.formStack)}>
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.github.repoLabel', 'GitHub Repository')}
-                  </span>
-                  <Input
-                    value={ghRepo}
-                    onChange={(event) => setGhRepo(event.target.value)}
-                    placeholder="owner/repo"
-                  />
-                  {connectorsStatus?.github.suggestedRepos.length ? (
-                    <div {...stylex.props(styles.chipRow)}>
-                      {connectorsStatus.github.suggestedRepos.map((repo) => (
-                        <button
-                          key={repo}
-                          type="button"
-                          onClick={() => setGhRepo(repo)}
-                          {...stylex.props(
-                            styles.selectChip,
-                            ghRepo.trim() === repo && styles.selectChipActive
-                          )}
-                        >
-                          {repo}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.github.eventsLabel', 'Events to Monitor')}
-                  </span>
-                  <div {...stylex.props(styles.chipRow)}>
-                    {GITHUB_TRIGGER_EVENT_KINDS.map((kind) => {
-                      const active = ghEvents.includes(kind);
-                      return (
-                        <button
-                          key={kind}
-                          type="button"
-                          onClick={() => toggleGitHubEvent(kind)}
-                          {...stylex.props(styles.selectChip, active && styles.selectChipActive)}
-                        >
-                          {active ? <Check size={12} /> : null}
-                          {eventLabels[kind]}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.titleLabel', 'Trigger Name (Optional)')}
-                  </span>
-                  <Input
-                    value={ghTitle}
-                    onChange={(event) => setGhTitle(event.target.value)}
-                    placeholder={
-                      ghRepo.trim() ? `GitHub · ${ghRepo.trim()}` : 'GitHub Issue Monitor'
-                    }
-                  />
-                </div>
-
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.github.labelsFilter', 'Filter by Labels (Optional)')}
-                  </span>
-                  <Input
-                    value={ghLabels}
-                    onChange={(event) => setGhLabels(event.target.value)}
-                    placeholder={t(
-                      'projectMode.triggers.github.labelsPlaceholder',
-                      'e.g. bug, regression, priority:high'
-                    )}
-                  />
-                </div>
-
-                <div {...stylex.props(styles.inlineSwitchRow)}>
-                  <div {...stylex.props(styles.titleStack)}>
-                    <span {...stylex.props(styles.fieldLabel)}>
-                      {t('projectMode.triggers.github.excludeBots', 'Ignore Bot Accounts')}
-                    </span>
-                    <span {...stylex.props(styles.fieldHint)}>
-                      {t(
-                        'projectMode.triggers.github.excludeBotsHint',
-                        'Skips noisy automated comments and PRs from dependabot, github-actions, etc.'
-                      )}
-                    </span>
-                  </div>
-                  <Switch
-                    checked={ghExcludeBots}
-                    onCheckedChange={(checked) => setGhExcludeBots(checked)}
-                  />
-                </div>
-
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.instructionLabel', 'Coordinator Instruction')}
-                  </span>
-                  <div {...stylex.props(styles.chipRow)}>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGhInstruction(
-                          t(
-                            'projectMode.triggers.github.tplSummarizeIssue',
-                            'Summarize each new Issue concisely (problem, impact area, urgency) and ask if I want to spin up a child conversation.'
-                          )
-                        )
-                      }
-                      {...stylex.props(styles.templateChip)}
-                    >
-                      {t('projectMode.triggers.github.tplChipIssue', 'Summarize new Issues')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGhInstruction(
-                          t(
-                            'projectMode.triggers.github.tplCiFail',
-                            'When CI fails, summarize the failing workflow and likely cause, and offer a one-click action to investigate.'
-                          )
-                        )
-                      }
-                      {...stylex.props(styles.templateChip)}
-                    >
-                      {t('projectMode.triggers.github.tplChipCi', 'Triage CI failures')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGhInstruction(
-                          t(
-                            'projectMode.triggers.github.tplPrReview',
-                            'Summarize newly opened or review-requested Pull Requests with key changes and risk areas.'
-                          )
-                        )
-                      }
-                      {...stylex.props(styles.templateChip)}
-                    >
-                      {t('projectMode.triggers.github.tplChipPr', 'Summarize PR reviews')}
-                    </button>
-                  </div>
-                  <Textarea
-                    rows={3}
-                    value={ghInstruction}
-                    onChange={(event) => setGhInstruction(event.target.value)}
-                  />
-                </div>
-
-                {renderPermissionModeCards(ghPolicyMode, setGhPolicyMode)}
-
-                {ghPolicyMode === 'auto_delegate' && roles.length > 0 ? (
-                  <div {...stylex.props(styles.fieldBlock)}>
-                    <span {...stylex.props(styles.fieldLabel)}>
-                      {t(
-                        'projectMode.triggers.policy.allowedRolesLabel',
-                        'Restrict Auto-Delegated Agent Roles (Optional)'
-                      )}
-                    </span>
-                    <div {...stylex.props(styles.chipRow)}>
-                      {roles.map((role) => {
-                        const selected = ghAllowedRoles.includes(role.id);
-                        return (
-                          <button
-                            key={role.id}
-                            type="button"
-                            onClick={() =>
-                              setGhAllowedRoles((prev) =>
-                                prev.includes(role.id)
-                                  ? prev.filter((id) => id !== role.id)
-                                  : [...prev, role.id]
-                              )
-                            }
-                            {...stylex.props(
-                              styles.selectChip,
-                              selected && styles.selectChipActive
-                            )}
-                          >
-                            {selected ? <Check size={12} /> : null}
-                            {role.name}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <div {...stylex.props(styles.formStack)}>
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.titleLabel', 'Trigger Name (Optional)')}
-                  </span>
-                  <Input
-                    value={schedTitle}
-                    onChange={(event) => setSchedTitle(event.target.value)}
-                    placeholder={t(
-                      'projectMode.triggers.schedule.defaultTitle',
-                      'Coordinator Check-in'
-                    )}
-                  />
-                </div>
-
-                <div {...stylex.props(styles.recurrenceBox)}>
-                  <ScheduleRecurrenceEditor
-                    value={schedRecurrence}
-                    onChange={setSchedRecurrence}
-                    now={getServerNow()}
-                    timeZone={machineTimeZone}
-                  />
-                </div>
-
-                <div {...stylex.props(styles.fieldBlock)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('projectMode.triggers.instructionLabel', 'Coordinator Instruction')}
-                  </span>
-                  <Textarea
-                    rows={3}
-                    value={schedPrompt}
-                    onChange={(event) => setSchedPrompt(event.target.value)}
-                  />
-                </div>
-
-                {renderPermissionModeCards(schedPolicyMode, setSchedPolicyMode)}
-              </div>
-            )}
-          </div>
-
-          {view.kind !== 'hub' ? (
-            <div {...stylex.props(styles.footerBar)}>
-              <Button variant="ghost" onClick={() => setView({ kind: 'hub' })} disabled={saving}>
-                {t('common.cancel', 'Cancel')}
-              </Button>
+      <div {...stylex.props(styles.bodyScroll)}>
+        {view.kind === 'list' ? (
+          mountedItems.length === 0 ? (
+            <div {...stylex.props(styles.emptyBox)}>
+              <span {...stylex.props(styles.emptyIconTile)}>
+                <Plug size={18} />
+              </span>
+              <p {...stylex.props(styles.emptyText)}>
+                {t(
+                  'projectMode.triggers.emptyMounted',
+                  'No connectors added yet. Click "Add Connector" to connect schedules, GitHub, or other sources.'
+                )}
+              </p>
               <Button
                 variant="primary"
-                disabled={saving}
-                onClick={() =>
-                  void (view.kind === 'github' ? handleSaveGitHub() : handleSaveSchedule())
-                }
+                onClick={() => setView({ kind: 'catalog' })}
+                data-coordinator-empty-add-connector=""
               >
-                {saving
-                  ? t('common.saving', 'Saving…')
-                  : t('projectMode.triggers.saveAndEnable', 'Save & Enable')}
+                <Plus size={14} />
+                {t('projectMode.triggers.addConnector', 'Add Connector')}
               </Button>
             </div>
-          ) : null}
-        </div>
-      </Dialog.Content>
-    </Dialog.Root>
-  );
-}
+          ) : (
+            <div {...stylex.props(styles.mountedList)}>
+              {mountedItems.map((item) => {
+                const isBusy = busyId === item.id;
+                const isDelegate = item.policyMode === 'auto_delegate';
+                const status = resolveItemStatus(item);
+                const metaParts: string[] = [];
+                if (item.kind === 'connector') {
+                  if (item.lastCheckAt) {
+                    metaParts.push(
+                      t('projectMode.triggers.meta.lastChecked', 'Checked {{time}}', {
+                        time: formatLocalizedRelativeTime(item.lastCheckAt, t, stableNow),
+                      })
+                    );
+                  }
+                  if (item.lastTriggeredAt) {
+                    metaParts.push(
+                      t('projectMode.triggers.meta.lastTriggered', 'Last triggered {{time}}', {
+                        time: formatLocalizedRelativeTime(item.lastTriggeredAt, t, stableNow),
+                      })
+                    );
+                  }
+                }
+                return (
+                  <div
+                    key={item.id}
+                    data-testid={`mounted-connector-${item.id}`}
+                    {...stylex.props(
+                      styles.connectorCard,
+                      !item.enabled && styles.connectorCardPaused
+                    )}
+                  >
+                    <div {...stylex.props(styles.connectorTopRow)}>
+                      <div {...stylex.props(styles.connectorIdentity)}>
+                        <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
+                          <ConnectorBrandLogo pluginId={item.pluginId} size={17} />
+                        </span>
+                        <div {...stylex.props(styles.connectorText)}>
+                          <div {...stylex.props(styles.connectorTitleRow)}>
+                            <span {...stylex.props(styles.connectorTitle)}>{item.title}</span>
+                            {renderStatusPill(status)}
+                          </div>
+                          <span {...stylex.props(styles.connectorSummary)}>{item.summary}</span>
+                          {metaParts.length > 0 ? (
+                            <div {...stylex.props(styles.connectorMetaRow)}>
+                              <span>{metaParts.join(' · ')}</span>
+                            </div>
+                          ) : null}
+                          {status.detail ? (
+                            <span {...stylex.props(styles.connectorError)}>
+                              <AlertCircle size={11} />
+                              {status.detail}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
 
-/**
- * Header trigger button inside every Project Coordinator conversation toolbar.
- * Opens the Integrations & Triggers Hub with active triggers and rounded brand cards.
- */
-export function CoordinatorTriggersHeaderButton({
-  coordinatorSessionId,
-  machineId,
-}: {
-  coordinatorSessionId: SessionId;
-  machineId?: string;
-}) {
-  const { t, i18n } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const { doc: coordinatorDoc } = useSessionDoc(coordinatorSessionId, { syncEnabled: false });
-  const schedules = useSchedules();
+                      <Switch
+                        checked={item.enabled}
+                        disabled={isBusy}
+                        onCheckedChange={() => void handleToggleItem(item)}
+                        aria-label={item.title}
+                      />
+                    </div>
 
-  const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
-    const triggersMap = normalizeCoordinatorTriggersMap(coordinatorDoc.triggers);
-    const items: UnifiedMountedItem[] = [];
+                    <div {...stylex.props(styles.connectorFooter)}>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleFlipPolicy(item)}
+                        title={t(
+                          'projectMode.triggers.policy.clickToSwitch',
+                          'Click to switch between Notify Only and Auto-Delegate'
+                        )}
+                        {...stylex.props(
+                          styles.policyChip,
+                          isDelegate && styles.policyChipDelegate
+                        )}
+                      >
+                        {isDelegate ? <Sparkles size={11} /> : <Bell size={11} />}
+                        {isDelegate
+                          ? t('projectMode.triggers.policy.badgeDelegate', 'Auto-delegate')
+                          : t('projectMode.triggers.policy.badgeNotify', 'Notify only')}
+                      </button>
 
-    for (const doc of Object.values(triggersMap)) {
-      if (doc.pluginId === 'schedule' || doc.id.startsWith('sched:')) continue;
-      items.push({
-        kind: 'connector',
-        id: doc.id,
-        pluginId: doc.pluginId,
-        title: doc.title,
-        summary: doc.summary ?? doc.instruction,
-        enabled: doc.enabled,
-        policyMode: doc.policyMode,
-        lastError: doc.lastError,
-        doc,
-      });
-    }
+                      <div {...stylex.props(styles.connectorActions)}>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleRunNow(item)}
+                          title={
+                            item.kind === 'connector'
+                              ? t('projectMode.triggers.checkNow', 'Check now')
+                              : t('projectMode.triggers.runNow', 'Run now')
+                          }
+                          {...stylex.props(styles.iconActionBtn)}
+                        >
+                          {item.kind === 'connector' ? <RefreshCw size={13} /> : <Play size={13} />}
+                        </button>
 
-    for (const row of schedules.rows) {
-      if (
-        row.destination.kind === 'existing_session' &&
-        row.destination.sessionId === coordinatorSessionId &&
-        !row.scheduledMessage
-      ) {
-        const policyDoc = triggersMap[schedulePolicyTriggerId(row.scheduleId)];
-        items.push({
-          kind: 'schedule',
-          id: schedulePolicyTriggerId(row.scheduleId),
-          scheduleId: row.scheduleId,
-          pluginId: 'schedule',
-          title: row.title,
-          summary: describeTrigger(row.trigger, t, i18n.language),
-          enabled: row.enabled,
-          policyMode: policyDoc?.policyMode ?? 'summarize_and_notify',
-          row,
-        });
-      }
-    }
+                        {item.kind === 'connector' && item.pluginId === 'github' ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => openGitHubForm(item.doc)}
+                            title={t('common.edit', 'Edit')}
+                            {...stylex.props(styles.iconActionBtn)}
+                          >
+                            <Pencil size={13} />
+                          </button>
+                        ) : null}
 
-    return items;
-  }, [coordinatorDoc.triggers, coordinatorSessionId, i18n.language, schedules.rows, t]);
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDeleteItem(item)}
+                          title={t('common.delete', 'Delete')}
+                          {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : view.kind === 'catalog' ? (
+          <div {...stylex.props(styles.catalogList)} data-testid="connector-plugin-grid">
+            {CONNECTOR_PLUGIN_CATALOG.map((plugin) => {
+              const available = plugin.status === 'available';
+              return (
+                <button
+                  key={plugin.id}
+                  type="button"
+                  disabled={!available}
+                  data-connector-card={plugin.id}
+                  onClick={() => handleSelectPlugin(plugin)}
+                  {...stylex.props(styles.pluginCard, !available && styles.pluginCardDisabled)}
+                >
+                  <div {...stylex.props(styles.pluginCardTop)}>
+                    <span {...stylex.props(styles.logoTile)}>
+                      <ConnectorBrandLogo pluginId={plugin.id} size={20} />
+                    </span>
+                    {renderPluginStatusBadge(plugin)}
+                  </div>
+                  <div {...stylex.props(styles.pluginCardBody)}>
+                    <div {...stylex.props(styles.pluginCardTitleRow)}>
+                      <span {...stylex.props(styles.pluginCardTitle)}>
+                        {t(plugin.titleKey, plugin.defaultTitle)}
+                      </span>
+                      {available ? <ChevronRight size={14} /> : null}
+                    </div>
+                    <span {...stylex.props(styles.pluginCardDesc)}>
+                      {t(plugin.descriptionKey, plugin.defaultDescription)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        ) : view.kind === 'github' ? (
+          <div {...stylex.props(styles.formStack)}>
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.github.repoLabel', 'GitHub Repository')}
+              </span>
+              <Input
+                value={ghRepo}
+                onChange={(event) => setGhRepo(event.target.value)}
+                placeholder="owner/repo"
+              />
+              {connectorsStatus?.github.suggestedRepos.length ? (
+                <div {...stylex.props(styles.chipRow)}>
+                  {connectorsStatus.github.suggestedRepos.map((repo) => (
+                    <button
+                      key={repo}
+                      type="button"
+                      onClick={() => setGhRepo(repo)}
+                      {...stylex.props(
+                        styles.selectChip,
+                        ghRepo.trim() === repo && styles.selectChipActive
+                      )}
+                    >
+                      {repo}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
 
-  const activeCount = useMemo(
-    () => mountedItems.filter((item) => item.enabled).length,
-    [mountedItems]
-  );
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.github.eventsLabel', 'Events to Monitor')}
+              </span>
+              <div {...stylex.props(styles.chipRow)}>
+                {GITHUB_TRIGGER_EVENT_KINDS.map((kind) => {
+                  const activeEvent = ghEvents.includes(kind);
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => toggleGitHubEvent(kind)}
+                      {...stylex.props(styles.selectChip, activeEvent && styles.selectChipActive)}
+                    >
+                      {activeEvent ? <Check size={12} /> : null}
+                      {eventLabels[kind]}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-  return (
-    <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        data-coordinator-triggers-button=""
-        title={t(
-          'projectMode.triggers.headerTooltip',
-          'Add schedules, GitHub monitors, and external event triggers to this coordinator'
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.titleLabel', 'Connector Name (Optional)')}
+              </span>
+              <Input
+                value={ghTitle}
+                onChange={(event) => setGhTitle(event.target.value)}
+                placeholder={
+                  ghRepo.trim() ? `GitHub · ${ghRepo.trim()}` : 'GitHub Issue Monitor'
+                }
+              />
+            </div>
+
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.github.labelsFilter', 'Filter by Labels (Optional)')}
+              </span>
+              <Input
+                value={ghLabels}
+                onChange={(event) => setGhLabels(event.target.value)}
+                placeholder={t(
+                  'projectMode.triggers.github.labelsPlaceholder',
+                  'e.g. bug, regression, priority:high'
+                )}
+              />
+            </div>
+
+            <div {...stylex.props(styles.inlineSwitchRow)}>
+              <div {...stylex.props(styles.titleStack)}>
+                <span {...stylex.props(styles.fieldLabel)}>
+                  {t('projectMode.triggers.github.excludeBots', 'Ignore Bot Accounts')}
+                </span>
+                <span {...stylex.props(styles.fieldHint)}>
+                  {t(
+                    'projectMode.triggers.github.excludeBotsHint',
+                    'Skips noisy automated comments and PRs from dependabot, github-actions, etc.'
+                  )}
+                </span>
+              </div>
+              <Switch
+                checked={ghExcludeBots}
+                onCheckedChange={(checked) => setGhExcludeBots(checked)}
+              />
+            </div>
+
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.instructionLabel', 'Assistant Instruction')}
+              </span>
+              <div {...stylex.props(styles.chipRow)}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGhInstruction(
+                      t(
+                        'projectMode.triggers.github.tplSummarizeIssue',
+                        'Summarize each new Issue concisely (problem, impact area, urgency) and ask if I want to spin up a child conversation.'
+                      )
+                    )
+                  }
+                  {...stylex.props(styles.templateChip)}
+                >
+                  {t('projectMode.triggers.github.tplChipIssue', 'Summarize new Issues')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGhInstruction(
+                      t(
+                        'projectMode.triggers.github.tplCiFail',
+                        'When CI fails, summarize the failing workflow and likely cause, and offer a one-click action to investigate.'
+                      )
+                    )
+                  }
+                  {...stylex.props(styles.templateChip)}
+                >
+                  {t('projectMode.triggers.github.tplChipCi', 'Triage CI failures')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGhInstruction(
+                      t(
+                        'projectMode.triggers.github.tplPrReview',
+                        'Summarize newly opened or review-requested Pull Requests with key changes and risk areas.'
+                      )
+                    )
+                  }
+                  {...stylex.props(styles.templateChip)}
+                >
+                  {t('projectMode.triggers.github.tplChipPr', 'Summarize PR reviews')}
+                </button>
+              </div>
+              <Textarea
+                rows={3}
+                value={ghInstruction}
+                onChange={(event) => setGhInstruction(event.target.value)}
+              />
+            </div>
+
+            {renderPermissionModeCards(ghPolicyMode, setGhPolicyMode)}
+
+            {ghPolicyMode === 'auto_delegate' && roles.length > 0 ? (
+              <div {...stylex.props(styles.fieldBlock)}>
+                <span {...stylex.props(styles.fieldLabel)}>
+                  {t(
+                    'projectMode.triggers.policy.allowedRolesLabel',
+                    'Restrict Auto-Delegated Agent Roles (Optional)'
+                  )}
+                </span>
+                <div {...stylex.props(styles.chipRow)}>
+                  {roles.map((role) => {
+                    const selected = ghAllowedRoles.includes(role.id);
+                    return (
+                      <button
+                        key={role.id}
+                        type="button"
+                        onClick={() =>
+                          setGhAllowedRoles((prev) =>
+                            prev.includes(role.id)
+                              ? prev.filter((id) => id !== role.id)
+                              : [...prev, role.id]
+                          )
+                        }
+                        {...stylex.props(styles.selectChip, selected && styles.selectChipActive)}
+                      >
+                        {selected ? <Check size={12} /> : null}
+                        {role.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div {...stylex.props(styles.formStack)}>
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.titleLabel', 'Connector Name (Optional)')}
+              </span>
+              <Input
+                value={schedTitle}
+                onChange={(event) => setSchedTitle(event.target.value)}
+                placeholder={t('projectMode.triggers.schedule.defaultTitle', 'Scheduled Check-in')}
+              />
+            </div>
+
+            <div {...stylex.props(styles.recurrenceBox)}>
+              <ScheduleRecurrenceEditor
+                value={schedRecurrence}
+                onChange={setSchedRecurrence}
+                now={getServerNow()}
+                timeZone={machineTimeZone}
+              />
+            </div>
+
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('projectMode.triggers.instructionLabel', 'Assistant Instruction')}
+              </span>
+              <Textarea
+                rows={3}
+                value={schedPrompt}
+                onChange={(event) => setSchedPrompt(event.target.value)}
+              />
+            </div>
+
+            {renderPermissionModeCards(schedPolicyMode, setSchedPolicyMode)}
+          </div>
         )}
-        {...stylex.props(styles.headerBtn, open && styles.headerBtnActive)}
-      >
-        {activeCount > 0 ? <span {...stylex.props(styles.headerDot)} /> : null}
-        <Zap size={13} aria-hidden="true" />
-        <span>{t('projectMode.triggers.headerLabel', 'Triggers')}</span>
-        {mountedItems.length > 0 ? (
-          <span {...stylex.props(styles.headerCount)}>{mountedItems.length}</span>
-        ) : null}
-      </button>
+      </div>
 
-      {open ? (
-        <CoordinatorTriggersDialog
-          open={open}
-          onOpenChange={setOpen}
-          coordinatorSessionId={coordinatorSessionId}
-          machineId={machineId}
-          mountedItems={mountedItems}
-        />
+      {isFormView ? (
+        <div {...stylex.props(styles.footerBar)}>
+          <Button variant="ghost" onClick={handleBack} disabled={saving}>
+            {t('common.cancel', 'Cancel')}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={saving}
+            onClick={() =>
+              void (view.kind === 'github' ? handleSaveGitHub() : handleSaveSchedule())
+            }
+          >
+            {saving
+              ? t('common.saving', 'Saving…')
+              : t('projectMode.triggers.saveAndEnable', 'Save & Enable')}
+          </Button>
+        </div>
       ) : null}
-    </>
+    </div>
   );
 }

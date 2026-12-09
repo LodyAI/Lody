@@ -461,6 +461,7 @@ import {
 } from '@lody/shared';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { ProjectBoard } from '@/components/project-mode/project-board';
+import { CoordinatorConnectorsPanel } from '@/components/project-mode/coordinator-triggers-panel';
 import { CoordinatorConversationProvider } from '@/components/project-mode/coordinator-conversation';
 import { ConnectedCoordinatorThreadPanel } from '@/components/project-mode/coordinator-thread-panel';
 import {
@@ -472,6 +473,7 @@ import {
   OwnedSessionFileViewer,
   OwnedUrlViewer,
   PROJECT_BOARD_PANEL_TAB_ID,
+  PROJECT_CONNECTORS_PANEL_TAB_ID,
   usePanelSessionMetas,
 } from '@/components/project-mode/coordinator-side-panel';
 
@@ -1598,7 +1600,9 @@ const SessionDetail = ({
     }
     if (
       tabId !== null &&
-      (tabId === PROJECT_BOARD_PANEL_TAB_ID || Boolean(parseCoordinatorThreadPanelTabId(tabId)))
+      (tabId === PROJECT_BOARD_PANEL_TAB_ID ||
+        tabId === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+        Boolean(parseCoordinatorThreadPanelTabId(tabId)))
     ) {
       setActiveSidebarTab(tabId as SidePanelInstance['id']);
       setActiveSideSessionId(null);
@@ -5509,6 +5513,12 @@ const SessionDetail = ({
               kind: 'board' as const,
               closeable: false,
             },
+            {
+              id: PROJECT_CONNECTORS_PANEL_TAB_ID,
+              label: t('projectMode.triggers.headerLabel', 'Connectors'),
+              kind: 'connectors' as const,
+              closeable: false,
+            },
             ...openedThreadTabs.map((threadTab): SessionSidePanelTabItem => {
               const shortHint = threadTab.previewHint?.trim()
                 ? threadTab.previewHint.trim().slice(0, 28)
@@ -6139,6 +6149,7 @@ const SessionDetail = ({
       activeViewerTab && isPersistableViewerTab(activeViewerTab) ? activeViewerTab : null;
     const isTransientCoordinatorSidebarTab =
       (activeSidebarTab as string | null) === PROJECT_BOARD_PANEL_TAB_ID ||
+      (activeSidebarTab as string | null) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
       Boolean(activeSidebarTab && parseCoordinatorThreadPanelTabId(activeSidebarTab as string));
     const persistedActiveTabId = persistableActiveViewerTab
       ? persistableActiveViewerTab.id
@@ -6301,6 +6312,7 @@ const SessionDetail = ({
       if (
         parseSideSessionPanelTabId(tabId) ||
         tabId === PROJECT_BOARD_PANEL_TAB_ID ||
+        tabId === PROJECT_CONNECTORS_PANEL_TAB_ID ||
         parseCoordinatorThreadPanelTabId(tabId) !== null
       ) {
         selectSidePanelTab(tabId);
@@ -9524,6 +9536,7 @@ const SessionDetail = ({
                   activeSidebarTab === null ||
                   activeSidebarTabKind === 'browser' ||
                   (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID ||
+                  (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
                   activeCoordinatorThreadRootId !== null) &&
                   detailStyles.invisibleFill
               ).className
@@ -9533,6 +9546,7 @@ const SessionDetail = ({
               activeSidebarTab === null ||
               activeSidebarTabKind === 'browser' ||
               (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID ||
+              (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
               activeCoordinatorThreadRootId !== null
             }
             aria-hidden={
@@ -9540,6 +9554,7 @@ const SessionDetail = ({
               activeSidebarTab === null ||
               activeSidebarTabKind === 'browser' ||
               (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID ||
+              (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
               activeCoordinatorThreadRootId !== null
             }
           >
@@ -9575,6 +9590,33 @@ const SessionDetail = ({
                 onSendCoordinatorPrompt={handleSendCoordinatorTaskCardPrompt}
                 onPrefillCoordinatorPrompt={handlePrefillCoordinatorTaskCardPrompt}
                 hideTitle
+              />
+            </div>
+            <div
+              className={
+                stylex.props(
+                  detailStyles.absoluteFill,
+                  !(
+                    showFixedSidePanelBody &&
+                    (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID
+                  ) && detailStyles.hidden
+                ).className
+              }
+              aria-hidden={
+                !(
+                  showFixedSidePanelBody &&
+                  (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID
+                )
+              }
+            >
+              <CoordinatorConnectorsPanel
+                coordinatorSessionId={activeSession.id}
+                machineId={activeSession.machineId}
+                active={
+                  showFixedSidePanelBody &&
+                  (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID &&
+                  isSidebarVisible
+                }
               />
             </div>
             {openedThreadTabs.map((threadTab) => {

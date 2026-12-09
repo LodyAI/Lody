@@ -136,6 +136,14 @@ export const SIDE_PANEL_REGISTRY = {
     redockOnDetachedClose: false,
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
+  connectors: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
 } as const satisfies Record<string, SidePanelDefinition>;
 
 export type SidePanelKind = keyof typeof SIDE_PANEL_REGISTRY;
@@ -156,7 +164,7 @@ export type MultiPanelTabId<K extends MultiInstanceSidePanelKind = MultiInstance
 
 export type SplittableSidePanelTabId = MultiPanelTabId<SplittableSidePanelKind>;
 export type SideSessionTabId = `side-session:${SessionId}`;
-export type ViewerTabKind = Exclude<KeyedSidePanelKind, 'session' | 'board'>;
+export type ViewerTabKind = Exclude<KeyedSidePanelKind, 'session' | 'board' | 'connectors'>;
 export type ViewerTabId = `${ViewerTabKind | 'pr'}:${string}`;
 
 export type SidePanelInstance =

@@ -7347,7 +7347,7 @@ export function buildSessionToolServer(
                   {
                     id: 'enable_delegate',
                     label: '启用并允许自动创建子对话',
-                    description: '开启此 GitHub 监测触发器，并允许条件满足时自动拉起子对话处理。',
+                    description: '开启此 GitHub 监测连接器，并允许条件满足时自动拉起子对话处理。',
                     tone: 'primary' as const,
                     intent: {
                       kind: 'client_command' as const,
@@ -7370,7 +7370,7 @@ export function buildSessionToolServer(
               : [
                   {
                     id: 'enable_notify',
-                    label: '启用触发器（仅总结提醒）',
+                    label: '启用连接器（仅总结提醒）',
                     description: '捕获新动态后在对话中为你总结提醒，默认不自动创建子对话。',
                     tone: 'primary' as const,
                     intent: {
@@ -7382,7 +7382,7 @@ export function buildSessionToolServer(
                   {
                     id: 'enable_delegate',
                     label: '启用并允许自动创建子对话',
-                    description: '除提醒外，允许该触发器在命中时直接创建子对话跟进处理。',
+                    description: '除提醒外，允许该连接器在命中时直接创建子对话跟进处理。',
                     tone: 'default' as const,
                     intent: {
                       kind: 'client_command' as const,
