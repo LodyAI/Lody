@@ -33,7 +33,9 @@ Import resolves portable resource references to explicitly selected local bindin
 
 Export produces portable resources in the same format, not a workspace database snapshot. Private bindings and runtime state stay local. External Skill recommendations remain recommendations unless a supported installation operation actually installs their content.
 
-Lody keeps installation bookkeeping separately from the shared files: source revision, resource-to-local-object mappings, which resources it created or reused, and the installed content baseline. Retries use those records to avoid duplicate creation. Partial failures retain enough state to identify what succeeded.
+Lody keeps installation bookkeeping separately from the shared files: source identity, source revision, resource-to-local-object mappings, which resources it created or recognized, and a content baseline for each. Retries use those records to avoid duplicate creation. Partial failures retain enough state to identify what succeeded.
+
+The sharing format v1 carries no entry id or version, so source identity is the upstream URL a recipe declares, or the selected folder with the entry's title and authors. Choosing the same folder again updates the recorded installation: an untouched resource follows the folder, a resource the person edited stays as it is, and a resource changed on both sides is the person's decision. Resources that already hold identical content are recognized rather than duplicated. A folder or title the record cannot match is offered to the person as a candidate update instead of being matched silently. The machine, Agent and time zone say where a workflow is installed; installing it elsewhere is a separate installation.
 
 Removing an imported workflow removes only its owned resources that the user is authorized to remove. Reused resources are not owned by the import. Locally modified resources must be preserved or explicitly resolved by the user. Removal must not erase conversation history or unrelated files.
 
