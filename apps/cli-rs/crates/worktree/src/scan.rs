@@ -39,6 +39,15 @@ fn estimate_entry_json_bytes(entry: &ScannedFileEntry) -> usize {
 }
 
 fn collect_git_tracked_files(root: &Path) -> Vec<String> {
+    if let Some(raw_paths) = crate::git_meta::read_git_index_paths(root) {
+        return raw_paths
+            .into_iter()
+            .filter_map(|p| normalize_relative_path(&p))
+            .collect();
+    }
+    if crate::git_meta::resolve_git_dirs(root).is_none() {
+        return Vec::new();
+    }
     let Ok(out) = Command::new("git")
         .args(["ls-files", "-z"])
         .current_dir(root)
@@ -78,9 +87,7 @@ pub fn collect_project_file_paths(
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
 
-    let collected: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let root_for_filter = canonical_root.clone();
-
     let mut builder = WalkBuilder::new(&canonical_root);
     builder
         .hidden(false)
@@ -104,36 +111,27 @@ pub fn collect_project_file_paths(
             true
         });
 
-    let root_ref = &canonical_root;
-    let collected_ref = &collected;
-    builder.build_parallel().run(|| {
-        Box::new(move |entry_res| {
-            let Ok(entry) = entry_res else {
-                return WalkState::Continue;
-            };
-            let path = entry.path();
-            if path == root_ref || entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return WalkState::Continue;
-            }
-            let Ok(rel) = path.strip_prefix(root_ref) else {
-                return WalkState::Continue;
-            };
-            let rel_lossy = rel.to_string_lossy();
-            if rel_lossy.contains('\u{FFFD}') {
-                return WalkState::Skip;
-            }
-            if let Some(normalized) = normalize_relative_path(&rel_lossy)
-                && let Ok(mut guard) = collected_ref.lock()
-            {
-                guard.insert(normalized);
-            }
-            WalkState::Continue
-        })
-    });
+    let mut set = BTreeSet::new();
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if path == canonical_root || entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(&canonical_root) else {
+            continue;
+        };
+        let rel_lossy = rel.to_string_lossy();
+        if rel_lossy.contains('\u{FFFD}') {
+            continue;
+        }
+        if let Some(normalized) = normalize_relative_path(&rel_lossy) {
+            set.insert(normalized);
+        }
+    }
 
-    let mut set = collected
-        .into_inner()
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     for tracked in collect_git_tracked_files(&canonical_root) {
         set.insert(tracked);
     }

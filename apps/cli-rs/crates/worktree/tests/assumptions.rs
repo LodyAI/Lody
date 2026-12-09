@@ -312,6 +312,12 @@ fn non_worktree_diff_scope_tracks_only_uncommitted_changes_and_branch_queries_pa
         Some("dist/tracked.js")
     );
 
+    let sub_list = mgr.list_project_files(&repo.join("dist"), 100).unwrap();
+    assert_eq!(sub_list.paths, vec!["tracked.js".to_string()]);
+    let sub_git = mgr.inspect_git_summary(&repo.join("dist"));
+    assert!(sub_git.git);
+    assert_eq!(sub_git.current_branch.as_deref(), Some("feat/branch-one"));
+
     let full = scan_directory_parallel(&repo, 1_000, 100 * 1024).unwrap();
     assert!(
         !full

@@ -4,7 +4,8 @@ use lody_ports::{
     ProjectLocalMemberProbe, ProjectSubmoduleProbe,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_HOST_SEARCH_CANDIDATE_FILES: usize = 100_000;
@@ -32,6 +33,184 @@ fn run_git_text(root: &Path, args: &[&str]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+pub(crate) struct GitDirInfo {
+    pub(crate) worktree_root: PathBuf,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_dir: PathBuf,
+}
+
+pub(crate) fn resolve_git_dirs(root: &Path) -> Option<GitDirInfo> {
+    let mut cursor = Some(root);
+    while let Some(dir) = cursor {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(GitDirInfo {
+                worktree_root: dir.to_path_buf(),
+                git_dir: dot_git.clone(),
+                common_dir: dot_git,
+            });
+        }
+        if dot_git.is_file() {
+            let content = fs::read_to_string(&dot_git).ok()?;
+            let raw_dir = content
+                .lines()
+                .next()?
+                .trim()
+                .strip_prefix("gitdir:")?
+                .trim();
+            if raw_dir.is_empty() {
+                return None;
+            }
+            let raw_path = Path::new(raw_dir);
+            let git_dir = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                dir.join(raw_path)
+            };
+            let common_dir = fs::read_to_string(git_dir.join("commondir"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|rel| {
+                    let p = Path::new(&rel);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        git_dir.join(p)
+                    }
+                })
+                .unwrap_or_else(|| git_dir.clone());
+            return Some(GitDirInfo {
+                worktree_root: dir.to_path_buf(),
+                git_dir,
+                common_dir,
+            });
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn read_packed_ref_exists(common_dir: &Path, full_ref: &str) -> bool {
+    let Ok(text) = fs::read_to_string(common_dir.join("packed-refs")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('^')
+            && trimmed
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|r| r == full_ref)
+    })
+}
+
+fn local_ref_exists(common_dir: &Path, full_ref: &str) -> bool {
+    if common_dir.join(full_ref).is_file() {
+        return true;
+    }
+    read_packed_ref_exists(common_dir, full_ref)
+}
+
+fn read_symbolic_ref_target(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    trimmed
+        .strip_prefix("ref:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn read_origin_remote_url(common_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(common_dir.join("config")).ok()?;
+    let mut in_origin = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = &line[1..line.len() - 1];
+            in_origin = header.trim() == "remote \"origin\"";
+            continue;
+        }
+        if in_origin
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let url = v.trim();
+            if !url.is_empty() {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn read_git_index_paths(root: &Path) -> Option<Vec<String>> {
+    let info = resolve_git_dirs(root)?;
+    let subdir_prefix = root
+        .strip_prefix(&info.worktree_root)
+        .ok()
+        .map(|rel| {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            s.trim_matches('/').to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}/"));
+    let bytes = match fs::read(info.git_dir.join("index")) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    if bytes.len() < 12 || &bytes[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let mut paths = Vec::with_capacity(count.min(65_536));
+    let mut pos = 12usize;
+    for _ in 0..count {
+        if pos + 62 > bytes.len() {
+            return None;
+        }
+        let flags = u16::from_be_bytes([bytes[pos + 60], bytes[pos + 61]]);
+        let mut name_start = pos + 62;
+        if version == 3 && (flags & 0x4000) != 0 {
+            if name_start + 2 > bytes.len() {
+                return None;
+            }
+            name_start += 2;
+        }
+        let nul_rel = bytes[name_start..].iter().position(|b| *b == 0)?;
+        let name_end = name_start + nul_rel;
+        if let Ok(path_str) = std::str::from_utf8(&bytes[name_start..name_end])
+            && !path_str.is_empty()
+        {
+            match &subdir_prefix {
+                None => paths.push(path_str.to_string()),
+                Some(prefix) => {
+                    if let Some(rest) = path_str.strip_prefix(prefix.as_str())
+                        && !rest.is_empty()
+                    {
+                        paths.push(rest.to_string());
+                    }
+                }
+            }
+        }
+        let entry_len = (name_end - pos) + 1;
+        let padded = (entry_len + 7) & !7;
+        pos += padded;
+    }
+    Some(paths)
+}
+
 pub fn parse_github_repo_full_name(remote_url: &str) -> Option<String> {
     let trimmed = remote_url.trim().trim_end_matches('/');
     let rest = trimmed
@@ -49,46 +228,38 @@ pub fn parse_github_repo_full_name(remote_url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn ref_exists(root: &Path, full_ref: &str) -> bool {
-    Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", full_ref])
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 pub fn inspect_git_summary(root: &Path) -> LocalProjectGitSummary {
     if !root.exists() {
         return LocalProjectGitSummary::non_git();
     }
-    let is_git = run_git_text(root, &["rev-parse", "--is-inside-work-tree"])
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    if !is_git {
+    let Some(GitDirInfo {
+        git_dir,
+        common_dir,
+        ..
+    }) = resolve_git_dirs(root)
+    else {
         return LocalProjectGitSummary::non_git();
-    }
+    };
 
-    let current_branch = run_git_text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let origin_head = run_git_text(
-        root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-    )
-    .and_then(|s| s.strip_prefix("origin/").map(ToOwned::to_owned));
+    let current_branch = read_symbolic_ref_target(&git_dir.join("HEAD"))
+        .and_then(|r| r.strip_prefix("refs/heads/").map(ToOwned::to_owned));
+
+    let origin_head = read_symbolic_ref_target(&common_dir.join("refs/remotes/origin/HEAD"))
+        .and_then(|r| {
+            r.strip_prefix("refs/remotes/origin/")
+                .or_else(|| r.strip_prefix("origin/"))
+                .map(ToOwned::to_owned)
+        });
 
     let default_branch = origin_head
-        .or_else(|| ref_exists(root, "refs/heads/main").then(|| "main".to_string()))
-        .or_else(|| ref_exists(root, "refs/heads/master").then(|| "master".to_string()))
+        .or_else(|| local_ref_exists(&common_dir, "refs/heads/main").then(|| "main".to_string()))
+        .or_else(|| {
+            local_ref_exists(&common_dir, "refs/heads/master").then(|| "master".to_string())
+        })
         .or_else(|| current_branch.clone());
 
-    let github_repo_full_name = run_git_text(root, &["config", "--get", "remote.origin.url"])
-        .and_then(|u| parse_github_repo_full_name(&u));
+    let github_repo_full_name =
+        read_origin_remote_url(&common_dir).and_then(|u| parse_github_repo_full_name(&u));
 
     LocalProjectGitSummary {
         git: true,

@@ -686,61 +686,6 @@ fn is_excluded_by_rules(rel_path: &str, rules: &[SimpleGitignoreRule]) -> bool {
     ignored
 }
 
-fn list_files_from_git(canonical_root: &Path, max_files: usize) -> Option<FileSearchResult> {
-    let tracked = Command::new("git")
-        .args(["ls-files", "-z"])
-        .current_dir(canonical_root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !tracked.status.success() {
-        return None;
-    }
-    let untracked = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .current_dir(canonical_root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !untracked.status.success() {
-        return None;
-    }
-
-    let mut deduped = BTreeSet::new();
-    let mut truncated = false;
-    for chunk in tracked
-        .stdout
-        .split(|b| *b == 0)
-        .chain(untracked.stdout.split(|b| *b == 0))
-    {
-        if chunk.is_empty() {
-            continue;
-        }
-        let Ok(raw) = std::str::from_utf8(chunk) else {
-            continue;
-        };
-        let normalized = normalize_project_relative_path(raw);
-        if normalized.is_empty() || has_blocked_git_segment(&normalized) {
-            continue;
-        }
-        if deduped.contains(&normalized) {
-            continue;
-        }
-        if deduped.len() >= max_files {
-            truncated = true;
-            break;
-        }
-        deduped.insert(normalized);
-    }
-
-    Some(FileSearchResult {
-        paths: deduped.into_iter().collect(),
-        truncated,
-    })
-}
-
 pub fn list_project_files(root: &Path, max_files: usize) -> PortResult<FileSearchResult> {
     let (_, _, canonical_root) = prepare_project_root(root)?;
     let clamped_max = if max_files == 0 {
@@ -748,9 +693,6 @@ pub fn list_project_files(root: &Path, max_files: usize) -> PortResult<FileSearc
     } else {
         max_files.clamp(1, HARD_PROJECT_MAX_FILES)
     };
-    if let Some(git_res) = list_files_from_git(&canonical_root, clamped_max) {
-        return Ok(git_res);
-    }
     let (paths, truncated) = collect_project_file_paths(&canonical_root, clamped_max)?;
     Ok(FileSearchResult { paths, truncated })
 }

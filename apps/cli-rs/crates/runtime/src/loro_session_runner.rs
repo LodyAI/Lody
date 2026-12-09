@@ -59,6 +59,7 @@ struct SessionSlot {
     fsm: LoroRunnerMachine,
     warm: Option<WarmLoroAgent>,
     interrupt_cancel: bool,
+    queued_inputs: usize,
 }
 
 impl SessionSlot {
@@ -67,6 +68,7 @@ impl SessionSlot {
             fsm: LoroRunnerMachine::new(session_id),
             warm: None,
             interrupt_cancel: false,
+            queued_inputs: 0,
         }
     }
 }
@@ -284,7 +286,7 @@ impl LoroSessionRunner {
             }
         };
 
-        let (resolved_ws, state, reason, turn_started_at, last_output_at, current_action) =
+        let (resolved_ws, state, reason, turn_started_at, last_output_at, current_action, cached_queued) =
             if let Some((ws, slot)) = slot_opt {
                 let guard = slot.lock();
                 let snap = guard.fsm.live_snapshot();
@@ -295,6 +297,7 @@ impl LoroSessionRunner {
                     snap.turn_started_at,
                     snap.last_output_at,
                     snap.current_action,
+                    Some(guard.queued_inputs),
                 )
             } else {
                 (
@@ -307,15 +310,19 @@ impl LoroSessionRunner {
                     None,
                     None,
                     None,
+                    None,
                 )
             };
 
         let activity = if include_activity {
-            let queued_inputs = self
-                .data_plane
-                .read_loro_session_control(&resolved_ws, session_id)
-                .map(|c| c.queued_count)
-                .unwrap_or(0);
+            let queued_inputs = match cached_queued {
+                Some(q) => q,
+                None => self
+                    .data_plane
+                    .read_loro_session_control(&resolved_ws, session_id)
+                    .map(|c| c.queued_count)
+                    .unwrap_or(0),
+            };
             Some(SessionLiveActivity {
                 turn_started_at,
                 last_output_at,
@@ -547,6 +554,10 @@ impl LoroSessionRunner {
                 })
                 .await
                 {
+                    {
+                        let slot = self.slot_for(&workspace_id.0, &session_id);
+                        slot.lock().queued_inputs = ctrl.queued_count;
+                    }
                     if let Some(cancel_id) = ctrl.cancel_request_id {
                         let pause_inbox = ctrl.cancel_pause_inbox.unwrap_or(true);
                         self.maybe_apply_cancel_marker(
@@ -770,6 +781,11 @@ impl LoroSessionRunner {
         .and_then(Result::ok)
         .flatten();
         if let Some(promoted_id) = promoted {
+            {
+                let slot = self.slot_for(&workspace_id.0, session_id);
+                let mut guard = slot.lock();
+                guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
+            }
             if is_roost
                 && let Some(cb) = self.roost_mutated.read().clone()
             {
