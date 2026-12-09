@@ -666,9 +666,16 @@ describe('Lody workspace cloud-port composition', () => {
               },
               { machineOwner: true, userId: id }
             );
-          expect(await catalog()).toMatchObject({
-            installations: [{ manifest: { id: 'test-extension' }, enabled: index !== 1 }],
-          });
+          // Other built-in extensions share this catalog, so address the one this
+          // test registered instead of its position.
+          const catalogInstallations = (
+            (await catalog()) as {
+              installations: { manifest: { id: string }; enabled: boolean }[];
+            }
+          ).installations;
+          expect(
+            catalogInstallations.find((entry) => entry.manifest.id === 'test-extension')
+          ).toMatchObject({ enabled: index !== 1 });
           if (index === 2) {
             controller.abort();
             await expect(catalog()).rejects.toThrow('unavailable');
