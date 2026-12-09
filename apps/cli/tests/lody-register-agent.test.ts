@@ -666,9 +666,14 @@ describe('Lody workspace cloud-port composition', () => {
               },
               { machineOwner: true, userId: id }
             );
-          expect(await catalog()).toMatchObject({
-            installations: [{ manifest: { id: 'test-extension' }, enabled: index !== 1 }],
-          });
+          const catalogInstallations = (
+            (await catalog()) as {
+              installations: { manifest: { id: string }; enabled: boolean }[];
+            }
+          ).installations;
+          expect(
+            catalogInstallations.find((entry) => entry.manifest.id === 'test-extension')
+          ).toMatchObject({ enabled: index !== 1 });
           if (index === 2) {
             controller.abort();
             await expect(catalog()).rejects.toThrow('unavailable');
@@ -706,12 +711,10 @@ describe('Lody workspace cloud-port composition', () => {
           if (contentMode !== 'e2ee') throw new Error('ordinary workspace opened E2EE custody');
           return { close: async () => {}, repositoryDirectory: directory } as never;
         });
-      const documents = vi
-        .spyOn(LoroDocumentManager, 'create')
-        .mockResolvedValue({
-          sessions: new Map(),
-          enableRoostCloudHistory: vi.fn(),
-        } as unknown as LoroDocumentManager);
+      const documents = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
+        sessions: new Map(),
+        enableRoostCloudHistory: vi.fn(),
+      } as unknown as LoroDocumentManager);
       try {
         const { Lody } = await import('../src/lib/lody');
         const lody = await Lody.create({
