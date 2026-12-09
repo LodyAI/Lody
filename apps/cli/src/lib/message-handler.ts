@@ -13741,31 +13741,27 @@ export class MessageHandler {
       };
     }
 
-    const profileStore = getCodexProfileStore();
-    if (
-      provider &&
-      !provider.codexAuth &&
-      (await profileStore.isAccountBound({
-        workspaceId: this.workspaceId,
-        machineId: this.machineId,
-        configId: provider.id,
-      }))
-    ) {
-      return {
-        ok: false,
-        message: 'Codex account reference is missing for this provider.',
-      };
+    let managedProfile: ResolvedManagedProfile | undefined;
+    if (provider) {
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.workspaceId, machineId: this.machineId },
+          provider
+        );
+      } catch (error) {
+        if (error instanceof MissingBoundAccountProfileError) {
+          return { ok: false, message: error.message };
+        }
+        throw error;
+      }
     }
-    const codexProfile = provider?.codexAuth
-      ? await profileStore.resolve(this.workspaceId, provider)
-      : undefined;
 
     return {
       ok: true,
       launch: {
         agentConfigId: provider?.id,
         magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
         cliType,
         agentType,
         customAcp: overrides?.customAcp ?? provider?.customAcp,
@@ -15251,4 +15247,9 @@ export class MessageHandler {
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import {
+  MissingBoundAccountProfileError,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '@/agent/managed-profile';

@@ -7,6 +7,8 @@ import { useAtomValue } from 'jotai';
 import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
+  hasManagedAccountProfile,
+  isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
   type AgentConfigMeta,
@@ -203,6 +205,19 @@ export function ProviderRow({
       : cliType === 'custom'
         ? t('settings.agent.dialog.group.custom', 'Custom')
         : t('settings.agent.dialog.group.registry', 'ACP Provider');
+  const accountModeFact =
+    cliType === 'builtin' &&
+    !config.brandId &&
+    !config.magpieGatewayUrl &&
+    (agentType === 'codex' || isManagedAccountProfileAgentType(agentType))
+      ? config.codexAuth?.mode === 'api-key'
+        ? t('settings.agent.codex.customApi', 'Custom API')
+        : hasManagedAccountProfile(config)
+          ? config.profileSharedAssets
+            ? t('settings.agent.provider.isolatedSharedAssets', 'Isolated account · Shared host assets')
+            : t('settings.agent.provider.isolatedAccount', 'Isolated account')
+          : t('settings.agent.provider.machineDefaultAccount', 'Machine default')
+      : null;
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -257,6 +272,7 @@ export function ProviderRow({
   const facts = compact
     ? [
         kind,
+        accountModeFact,
         defaultModel,
         usage && usage.conversations > 0
           ? t('settings.agent.provider.conversationCount', '{{count}} conversations', {
@@ -270,7 +286,7 @@ export function ProviderRow({
           : null,
         envCount > 0 ? t('settings.agent.provider.envCount', { count: envCount }) : null,
       ].filter((fact): fact is string => fact != null)
-    : [kind].filter((fact): fact is string => fact != null);
+    : [kind, accountModeFact].filter((fact): fact is string => fact != null);
   return (
     <div
       data-testid="agent-provider"
@@ -379,11 +395,17 @@ export function ProviderRow({
               {t('agents.deleteConfigConfirm', 'Delete Configuration')}
             </AlertDialog.Title>
             <AlertDialog.Description>
-              {t('agents.deleteConfigConfirmDescription', {
-                name: config.name,
-                defaultValue:
-                  'Are you sure you want to delete "{{name}}"? This action cannot be undone.',
-              })}
+              {hasManagedAccountProfile(config)
+                ? t('settings.agent.provider.deleteIsolatedDescription', {
+                    name: config.name,
+                    defaultValue:
+                      'Delete "{{name}}"? Its isolated account credentials on this machine will be cleared, while existing conversation history is kept.',
+                  })
+                : t('agents.deleteConfigConfirmDescription', {
+                    name: config.name,
+                    defaultValue:
+                      'Are you sure you want to delete "{{name}}"? This action cannot be undone.',
+                  })}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>

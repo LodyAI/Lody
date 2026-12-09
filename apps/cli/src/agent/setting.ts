@@ -626,7 +626,11 @@ const AGENT_HOME_PATH_ENV_KEYS = [
   'CODEX_HOME',
   'GROK_HOME',
   'GROK_CONFIG',
+  'KIMI_CODE_HOME',
+  'PI_CODING_AGENT_DIR',
+  'MINIMAX_DATA_DIR',
   'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
 ] as const;
 
 /**
@@ -654,9 +658,10 @@ export function normalizeAgentProcessEnv(
       continue;
     }
     const expanded = expandHomePath(trimmed, homeDir);
-    if (expanded !== raw) {
+    const normalized = key === 'CLAUDE_CONFIG_DIR' ? resolve(expanded) : expanded;
+    if (normalized !== raw) {
       out ??= { ...env };
-      out[key] = expanded;
+      out[key] = normalized;
     }
   }
   return out ?? env;

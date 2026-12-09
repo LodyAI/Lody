@@ -1624,6 +1624,8 @@ export function MachineAgentSettings({
           const config: AgentConfigMeta = {
             id: payload.id,
             codexAuth: payload.codexAuth,
+            accountProfile: payload.accountProfile,
+            profileSharedAssets: payload.profileSharedAssets,
             name: payload.name,
             description: payload.description,
             cliType: payload.cliType,
@@ -1646,6 +1648,8 @@ export function MachineAgentSettings({
           await updateConfig({
             id: dialogMode.config.id as AgentConfigId,
             codexAuth: payload.codexAuth,
+            accountProfile: payload.accountProfile,
+            profileSharedAssets: payload.profileSharedAssets,
             machineId: dialogMode.config.machineId,
             name: payload.name,
             description: payload.description,
@@ -1761,6 +1765,7 @@ export function MachineAgentSettings({
         }}
         mode={dialogMode}
         machine={dialogMachine}
+        existingConfigs={allConfigs.filter((c) => c.machineId === dialogMachine.id)}
         onSubmit={handleDialogSubmit}
         onRefreshCapabilities={refreshCapabilities}
         onScanPiExtensions={

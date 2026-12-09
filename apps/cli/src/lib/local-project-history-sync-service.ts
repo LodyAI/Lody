@@ -463,19 +463,20 @@ export class LocalProjectHistorySyncService {
   private async launchProvider(
     config: AgentConfigMeta | null | undefined
   ): Promise<HistoryProviderLaunch> {
-    return config
-      ? {
-          ...this.provider,
-          agentConfigId: config.id,
-          magpieGatewayUrl: config.magpieGatewayUrl,
-          customAcp: config.customAcp,
-          runtimeOverrides: config.runtimeOverrides,
-          env: config.env,
-          codexProfile: config.codexAuth
-            ? await getCodexProfileStore().resolve(this.context.workspaceId, config)
-            : undefined,
-        }
-      : this.provider;
+    if (!config) return this.provider;
+    const managedProfile = await resolveProfileForProvider(
+      { workspaceId: this.context.workspaceId, machineId: this.context.machineId },
+      config
+    );
+    return {
+      ...this.provider,
+      agentConfigId: config.id,
+      magpieGatewayUrl: config.magpieGatewayUrl,
+      customAcp: config.customAcp,
+      runtimeOverrides: config.runtimeOverrides,
+      env: config.env,
+      managedProfile,
+    };
   }
 
   private async loadReplay(
@@ -1148,4 +1149,4 @@ export class LocalProjectHistorySyncService {
     } satisfies Partial<SessionMeta>);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { resolveProfileForProvider } from '@/agent/managed-profile';

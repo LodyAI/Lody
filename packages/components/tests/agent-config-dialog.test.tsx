@@ -247,7 +247,8 @@ describe('AgentConfigDialog', () => {
     }),
     onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
-    onOpenChange = vi.fn()
+    onOpenChange = vi.fn(),
+    existingConfigs?: AgentConfigMeta[]
   ) => {
     await act(async () => {
       root?.render(
@@ -258,6 +259,7 @@ describe('AgentConfigDialog', () => {
               onOpenChange={onOpenChange}
               mode={mode}
               machine={machine}
+              existingConfigs={existingConfigs}
               onSubmit={onSubmit}
               onRefreshCapabilities={onRefreshCapabilities}
               onCheckBinaryStatus={onCheckBinaryStatus}
@@ -386,7 +388,7 @@ describe('AgentConfigDialog', () => {
     expect(saved).toEqual([]);
   });
 
-  it('shows the immutable account binding without a sign-in action for managed ChatGPT', async () => {
+  it('allows in-place re-authentication for managed ChatGPT while keeping account mode locked', async () => {
     await renderDialog(
       {
         kind: 'edit',
@@ -400,13 +402,22 @@ describe('AgentConfigDialog', () => {
           codexAuth: { mode: 'chatgpt', profileId: '937c8a40-0e27-4d44-9716-0eb60b26a195' },
         },
       },
-      createMachine('Workstation', { codexAuthProfiles: 1 })
+      createMachine('Workstation', { codexAuthProfiles: 1, acpAuthenticationInteractions: 2 })
     );
 
     expect(document.body.textContent).toContain(
-      'This provider is bound to its ChatGPT account. Add a new provider to use another account.'
+      'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
     );
-    expect(document.body.textContent).not.toContain('Sign in again');
+    expect(findSignInAgainButton()).toBeDefined();
+    const defaultTab = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    expect(
+      defaultTab?.getAttribute('aria-disabled') === 'true' ||
+        defaultTab?.hasAttribute('data-disabled') ||
+        (defaultTab as HTMLButtonElement | undefined)?.disabled === true
+    ).toBe(true);
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
   });
 
   it('shows managed Codex endpoint choices only for capable machines and never saves a key in the form', async () => {
@@ -1974,5 +1985,106 @@ describe('AgentConfigDialog', () => {
       machineId,
       agentType: 'kimi',
     });
+  });
+
+  it('defaults first Claude provider to Machine default, second to New isolated account, hides binary override, and saves profileSharedAssets', async () => {
+    const firstSaved: AgentConfigSubmitPayload[] = [];
+    const capableMachine = createMachine('Workstation', {
+      agentAccountProfiles: 1,
+      providerSetup: 1,
+    });
+    await renderDialog(
+      { kind: 'create', initialForm: { name: 'Claude 1', cliType: 'builtin', agentType: 'claude' } },
+      capableMachine,
+      async (payload) => {
+        firstSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      []
+    );
+
+    const defaultTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    );
+    const isolatedTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(defaultTabFirst?.getAttribute('aria-selected')).toBe('true');
+    expect(isolatedTabFirst?.getAttribute('aria-selected')).toBe('false');
+    expect(document.querySelector('#builtin-runtime-path')).not.toBeNull();
+    expect(document.querySelector('#profile-shared-assets')).toBeNull();
+
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(firstSaved).toHaveLength(1));
+    expect(firstSaved[0]?.accountProfile).toBeUndefined();
+    expect(firstSaved[0]?.profileSharedAssets).toBeUndefined();
+
+    // When another Claude config already exists, create defaults to New isolated account.
+    act(() => root?.unmount());
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const secondSaved: AgentConfigSubmitPayload[] = [];
+    const existingClaude: AgentConfigMeta = {
+      id: claudeConfigId,
+      machineId,
+      name: 'Claude 1',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+    };
+    await renderDialog(
+      { kind: 'create', initialForm: { name: 'Claude 2', cliType: 'builtin', agentType: 'claude' } },
+      capableMachine,
+      async (payload) => {
+        secondSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [existingClaude]
+    );
+
+    const isolatedTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(isolatedTabSecond?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
+
+    // Switching back to Machine default warns about shared global login.
+    const defaultTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    await act(async () => {
+      defaultTabSecond?.click();
+    });
+    expect(document.body.textContent).toContain('shares its global CLI login');
+
+    await act(async () => {
+      (isolatedTabSecond as HTMLElement | undefined)?.click();
+    });
+    const sharedAssetsSwitch = document.querySelector('#profile-shared-assets') as HTMLElement | null;
+    expect(sharedAssetsSwitch).not.toBeNull();
+    await act(async () => {
+      sharedAssetsSwitch?.click();
+    });
+
+    // Switching to New isolated account emits accountProfile and profileSharedAssets without overrides.
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(secondSaved).toHaveLength(1));
+    expect(secondSaved[0]?.accountProfile).toMatchObject({ mode: 'oauth' });
+    expect(secondSaved[0]?.profileSharedAssets).toBe(true);
+    expect(secondSaved[0]?.runtimeOverrides).toBeUndefined();
   });
 });

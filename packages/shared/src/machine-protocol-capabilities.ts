@@ -31,6 +31,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
+  agentAccountProfiles: 'agentAccountProfiles',
   builtinPi: 'builtinPi',
   subagentCancellation: 'subagentCancellation',
   subagentEvents: 'subagentEvents',
@@ -96,6 +97,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionAgentSwitch: 'sessionAgentSwitch',
 } as const;
 
+export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
 export const RPC_SECRET_V2_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/fork` from the owner and shared members. */
@@ -325,6 +327,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentEvents]: SUBAGENT_EVENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.codexAuthProfiles]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles]: AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentCancellation]: SUBAGENT_CANCELLATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.acpAuthenticationInteractions]:
     ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION,
@@ -977,6 +980,16 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsAgentAccountProfiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles,
+    AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION
   );
 }
 

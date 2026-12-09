@@ -247,6 +247,7 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.lody', 'run', 'daemon.json'),
       path.join(homeDir, '.lody', 'sorbet', 'auth.json'),
       path.join(homeDir, '.lody', 'codex-profiles', 'default', 'auth.json'),
+      path.join(homeDir, '.lody', 'agent-profiles', 'claude', 'default', '.credentials.json'),
       path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
       path.join(homeDir, '.lody', 'logs', 'daemon.log'),
       path.join(homeDir, '.lody-oss', 'local-identity.json'),
