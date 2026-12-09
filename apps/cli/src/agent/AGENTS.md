@@ -48,7 +48,12 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
   that gate.
 - Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`. [Codex profiles](../../../../specs/codex-account-profiles.md)
-  forbid upstream keys in shared/child env. Process records delay deletion, never
+  and [builtin agent profiles](../../../../specs/agent-account-profiles.md)
+  forbid upstream keys in shared/child env and allow in-place re-authentication inside
+  a profile's own isolated home. Keep profile roots real directories (`profileSharedAssets`
+  links allowlisted read-only skills/instructions), canonicalize `CLAUDE_CONFIG_DIR`,
+  isolate MiniMax with `MINIMAX_DATA_DIR` (`MINIMAX_CODE_PATH` NUL guard on older daemons;
+  protocol auth marks ready), and exclude Antigravity/Kimi per ToS. Process records delay deletion, never
   restrict same-profile concurrency.
   Catalog scans skip unreadable profiles with one warning per file; selected-account validation stays strict.
 - `deepseek-harness-runtime.ts` is not managed: no download/prefetch/override/auth.

@@ -476,6 +476,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         customAcp: config.customAcp,
         runtimeOverrides: config.runtimeOverrides,
         codexAuth: config.codexAuth,
+        accountProfile: config.accountProfile,
+        profileSharedAssets: config.profileSharedAssets === true ? true : undefined,
         magpieGatewayUrl: config.magpieGatewayUrl,
       }),
     };
@@ -685,31 +687,48 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       let releaseProfile:
         | import('../agent/codex-profile-process-usage').CodexProfileProcessUsage
         | undefined;
+      let releaseAgentProfile:
+        | import('../agent/agent-profile-process-usage').AgentProfileProcessUsage
+        | undefined;
       let closeBroker: (() => Promise<void>) | undefined;
       const releaseResources = async () => {
         await closeBroker?.();
         await releaseProfile?.();
+        await releaseAgentProfile?.();
       };
       try {
         callbacks.abortSignal?.throwIfAborted();
         const profile = this.config.codexProfile;
+        const agentProfile = this.config.agentProfile;
         if (profile?.profile.mode === 'chatgpt')
           releaseProfile = await registerCodexProfileProcess(profile);
-        const prepared = profile
-          ? await codexProfileSpawnEnvironment({ profile }, env)
-          : { env, close: undefined };
-        closeBroker = prepared.close;
-        Object.assign(prepared.env, memoryEnvironment(this.config.memory));
-        if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+        if (agentProfile) {
+          releaseAgentProfile = await registerAgentProfileProcess(agentProfile, {
+            directNative: true,
+          });
+        }
+        let spawnEnv = env;
+        let spawnArgs = callbacks.args ?? [];
+        if (profile) {
+          const prepared = await codexProfileSpawnEnvironment({ profile }, env);
+          spawnEnv = prepared.env;
+          closeBroker = prepared.close;
+        } else if (agentProfile) {
+          const prepared = await agentProfileSpawnEnvironment({ profile: agentProfile }, env);
+          spawnEnv = prepared.env;
+          spawnArgs = [...spawnArgs, ...prepared.extraArgs];
+        }
+        Object.assign(spawnEnv, memoryEnvironment(this.config.memory));
+        if (releaseProfile) spawnEnv.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
         const startupEnv = await prepareAcpProcessEnvironmentLegacy(
-          { command: callbacks.command, args: callbacks.args ?? [], env: callbacks.env },
-          prepared.env,
+          { command: callbacks.command, args: spawnArgs, env: callbacks.env },
+          spawnEnv,
           { logger: this.logger, signal: callbacks.abortSignal, cwd: this.getWorkdir() }
         );
         callbacks.abortSignal?.throwIfAborted();
         const executable = resolveDeepSeekHarnessSpawn({
           command: callbacks.command,
-          args: callbacks.args ?? [],
+          args: spawnArgs,
           env: startupEnv,
           workdir: this.getWorkdir(),
         });
@@ -734,6 +753,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         agentProcessHandle = await (callbacks.withManagedProvider
           ? callbacks.withManagedProvider(spawn)
           : spawn());
+        releaseAgentProfile?.recordNativePid(agentProcessHandle.child.pid);
         agentProcessHandle.onExit(() => {
           void releaseResources().catch(() => {});
         });
@@ -742,6 +762,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         });
       } catch (error) {
         await releaseProfile?.abandonBeforeSpawn();
+        await releaseAgentProfile?.abandonBeforeSpawn();
         await releaseResources();
         captureAcpSpawnFailed({ ...spawnAnalyticsProps, reason: classifyCliSpawnReason(error) });
         throw error;
@@ -1246,3 +1267,7 @@ import {
   registerCodexProfileProcess,
   codexProfileSpawnEnvironment,
 } from '../agent/codex-profile-runtime';
+import {
+  registerAgentProfileProcess,
+  agentProfileSpawnEnvironment,
+} from '../agent/agent-profile-runtime';

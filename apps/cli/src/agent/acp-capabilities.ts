@@ -17,6 +17,7 @@ import { normalizeAgentProcessEnv } from '@/agent/setting';
 import type { ManagedRuntimeProgressCallback } from '@/agent/managed-agent-runtime';
 import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
 import type { CodexProfileExecution } from './codex-profile-runtime';
+import type { AgentProfileExecution } from './agent-profile-runtime';
 import { startCodexCredentialBroker } from './codex-credential-broker';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -36,6 +37,7 @@ export type FetchAcpCapabilitiesOptions = {
   agentConfigId?: string;
   magpieGatewayUrl?: string;
   codexProfile?: CodexProfileExecution;
+  agentProfile?: AgentProfileExecution;
   verifyCodexCredential?: boolean;
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
   signal?: AbortSignal;
@@ -271,6 +273,7 @@ export async function fetchAcpCapabilities(
     runtimeOverrides,
     env: probeEnv,
     userExplicitEnv: env,
+    agentProfile: options.agentProfile?.profile,
     onManagedRuntimeProgress: options.onManagedRuntimeProgress,
     signal: options.signal,
     logger,
@@ -303,6 +306,7 @@ export async function fetchAcpCapabilities(
       capabilitySourceVersion,
     } = await startLocalAcpAgent({
       codexProfile: options.codexProfile,
+      agentProfile: options.agentProfile,
       cliType,
       agentType,
       customAcp,

@@ -123,6 +123,7 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentType,
+  assertManagedAgentAccountProfileConfig,
   assertManagedCodexProfileConfig,
   createReplayPromptBuilder,
   type BuiltinRuntimeOverrides,
@@ -139,6 +140,7 @@ import {
   hasEmptyModelSelectOption,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
+  isManagedAccountProfileAgentType,
   isReplayEntryExcluded,
   isSessionCollaborationStopped,
   type IssuePRMention,
@@ -204,6 +206,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
 import { getCodexProfileStore, type ResolvedCodexProfile } from '../agent/codex-profile-store';
+import { getAgentProfileStore, type ResolvedAgentProfile } from '../agent/agent-profile-store';
 import {
   getACPErrorUserMessage,
   isAcpForkError,
@@ -1028,6 +1031,8 @@ type ResolvedMachineAcpCapabilitiesRefreshRequest = MachineAcpCapabilitiesRefres
     | 'magpieGatewayUrl'
     | 'env'
     | 'codexAuth'
+    | 'accountProfile'
+    | 'profileSharedAssets'
     | 'sessionDefaults'
   >;
 
@@ -1620,6 +1625,21 @@ export class SessionExecutionService {
         )
           return false;
       }
+      let agentProfile: ResolvedAgentProfile | undefined;
+      if (config.accountProfile) {
+        agentProfile = await getAgentProfileStore().resolve(this.deps.workspaceId, config, true);
+        if (!agentProfile || !(await getAgentProfileStore().isReady(agentProfile))) return false;
+      } else if (
+        config.cliType === 'builtin' &&
+        isManagedAccountProfileAgentType(config.agentType) &&
+        (await getAgentProfileStore().isAccountBound({
+          workspaceId: this.deps.workspaceId,
+          machineId: this.deps.machineId,
+          configId: config.id,
+        }))
+      ) {
+        return false;
+      }
       if (config.cliType === 'builtin' && !config.runtimeOverrides) {
         const status = await this.getMachineAcpBinaryStatus({
           type: 'machine/acp-binary-status',
@@ -1637,6 +1657,7 @@ export class SessionExecutionService {
         agentConfigId: config.id,
         magpieGatewayUrl: config.magpieGatewayUrl,
         codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        agentProfile: agentProfile ? { profile: agentProfile } : undefined,
         env: { ...process.env, ...config.env },
         workdir: process.cwd(),
         signal,
@@ -7942,6 +7963,8 @@ export class SessionExecutionService {
       const restoreTarget = {
         agentConfigId: meta?.agentConfigId,
         codexAuth: undefined as SessionConfig['codexAuth'],
+        accountProfile: undefined as SessionConfig['accountProfile'],
+        profileSharedAssets: undefined as SessionConfig['profileSharedAssets'],
         env: undefined as Record<string, string> | undefined,
         customAcp: acpSessionConfig.customAcp,
         runtimeOverrides: acpSessionConfig.runtimeOverrides,
@@ -7968,6 +7991,8 @@ export class SessionExecutionService {
         );
         restoreTarget.env = storedLaunchConfig.config?.env;
         restoreTarget.codexAuth = storedLaunchConfig.config?.codexAuth;
+        restoreTarget.accountProfile = storedLaunchConfig.config?.accountProfile;
+        restoreTarget.profileSharedAssets = storedLaunchConfig.config?.profileSharedAssets;
         restoreTarget.customAcp =
           acpSessionConfig.customAcp ?? storedLaunchConfig.config?.customAcp ?? undefined;
         restoreTarget.runtimeOverrides =
@@ -8028,6 +8053,8 @@ export class SessionExecutionService {
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
+        accountProfile: restoreTarget.accountProfile,
+        profileSharedAssets: restoreTarget.profileSharedAssets,
         workspaceId: message.workspaceId,
         agentCliType: acpSessionConfig.cliType,
         agentType: acpSessionConfig.agentType,
@@ -10230,8 +10257,32 @@ export class SessionExecutionService {
       };
     }
     const resolvedBase = { ...base, agentType: config.agentType };
+    if (config.codexAuth || config.accountProfile || config.profileSharedAssets) {
+      assertManagedAgentAccountProfileConfig(config);
+    }
     const profileStore = getCodexProfileStore();
     const codexProfile = await profileStore
+      .resolve(this.deps.workspaceId, config, true)
+      .catch((error: unknown) => {
+        if (options.signal?.aborted) return undefined;
+        throw error;
+      });
+    if (options.signal?.aborted) return cancelled();
+
+    const agentProfileStore = getAgentProfileStore();
+    if (
+      config.cliType === 'builtin' &&
+      isManagedAccountProfileAgentType(config.agentType) &&
+      !config.accountProfile &&
+      (await agentProfileStore.isAccountBound({
+        workspaceId: this.deps.workspaceId,
+        machineId: this.deps.machineId,
+        configId: config.id,
+      }))
+    ) {
+      throw new Error('This provider account reference is missing; restore its configuration');
+    }
+    const agentProfile = await agentProfileStore
       .resolve(this.deps.workspaceId, config, true)
       .catch((error: unknown) => {
         if (options.signal?.aborted) return undefined;
@@ -10276,6 +10327,7 @@ export class SessionExecutionService {
         ...(message.methodId ? { methodId: message.methodId } : {}),
         onProgress,
         codexProfile,
+        agentProfile,
         authenticateManagedProfile:
           codexProfile?.profile.mode === 'api-key'
             ? async ({ signal, requestInput }) => {
@@ -10328,6 +10380,11 @@ export class SessionExecutionService {
       const result = await authentication;
       if (options.signal?.aborted) return cancelled();
       if (result.success && result.disposition === 'authenticated') {
+        if (config.codexAuth || config.accountProfile) {
+          await this.deps.workspaceDocument
+            .clearRateLimits(this.deps.machineId, config.id)
+            .catch(() => {});
+        }
         const refreshController = new AbortController();
         const refreshTimeoutMs = Math.max(
           1,
@@ -10353,6 +10410,8 @@ export class SessionExecutionService {
               magpieGatewayUrl: config.magpieGatewayUrl,
               env: config.env,
               codexAuth: config.codexAuth,
+              accountProfile: config.accountProfile,
+              profileSharedAssets: config.profileSharedAssets,
               // Authentication changes what the agent will advertise (models and
               // config options gated on the account), and the persisted entry was
               // stamped with the same launch inputs, so only a real probe can tell
@@ -10401,6 +10460,9 @@ export class SessionExecutionService {
             capabilitiesRefreshed: false,
             error: 'Authentication succeeded, but the provider reported no usable models',
           };
+        }
+        if ((config.codexAuth || config.accountProfile) && isSubscriptionQuotaEligible(config)) {
+          void this.refreshProviderRateLimits(config.id).catch(() => {});
         }
         return { ...resolvedBase, ...result, capabilitiesRefreshed: true };
       }
@@ -10453,6 +10515,8 @@ export class SessionExecutionService {
         magpieGatewayUrl: config.magpieGatewayUrl,
         env: config.env,
         codexAuth: config.codexAuth,
+        accountProfile: config.accountProfile,
+        profileSharedAssets: config.profileSharedAssets,
         sessionDefaults: config.sessionDefaults,
       },
       options
@@ -10498,7 +10562,7 @@ export class SessionExecutionService {
       message.customAcp,
       message.runtimeOverrides,
       message.magpieGatewayUrl
-    )}${message.readModelOptions ? ':model-options' : ''}`;
+    )}${message.codexAuth ? `:codex=${message.codexAuth.profileId}` : ''}${message.accountProfile ? `:account=${message.accountProfile.profileId}` : ''}${message.profileSharedAssets ? ':shared-assets' : ''}${message.readModelOptions ? ':model-options' : ''}`;
 
     this.deps.logger.debug(
       `[acp-capabilities] Refresh requested (cliType=${message.cliType} agentType=${message.agentType} force=${message.force === true})`
@@ -10658,6 +10722,33 @@ export class SessionExecutionService {
         if (!codexProfile || !(await getCodexProfileStore().isReady(codexProfile)))
           throw new AcpAuthenticationRequiredError([]);
       }
+      let agentProfile: ResolvedAgentProfile | undefined;
+      if (message.accountProfile) {
+        const config = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
+          message.configId,
+          this.deps.machineId
+        );
+        if (
+          !config ||
+          JSON.stringify(config.accountProfile) !== JSON.stringify(message.accountProfile)
+        ) {
+          throw new Error('Provider changed during verification');
+        }
+        agentProfile = await getAgentProfileStore().resolve(this.deps.workspaceId, config, true);
+        if (!agentProfile || !(await getAgentProfileStore().isReady(agentProfile))) {
+          throw new AcpAuthenticationRequiredError([]);
+        }
+      } else if (
+        message.cliType === 'builtin' &&
+        isManagedAccountProfileAgentType(message.agentType) &&
+        (await getAgentProfileStore().isAccountBound({
+          workspaceId: this.deps.workspaceId,
+          machineId: this.deps.machineId,
+          configId: message.configId,
+        }))
+      ) {
+        throw new Error('This provider account reference is missing; restore its configuration');
+      }
       await this.emitBuiltinRuntimeStatusForRefresh(message, options.onAcpBinaryProgress);
       options.signal?.throwIfAborted();
       const {
@@ -10687,6 +10778,7 @@ export class SessionExecutionService {
           sessionDefaults: message.sessionDefaults,
           signal: options.signal,
           codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+          agentProfile: agentProfile ? { profile: agentProfile } : undefined,
           onManagedRuntimeProgress: (event) => {
             if (options.signal?.aborted) return;
             options.onAcpBinaryProgress?.(
@@ -11206,6 +11298,9 @@ const fingerprintAcpLaunchInputs = (inputs: {
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;
+  codexAuth?: AgentConfigMeta['codexAuth'];
+  accountProfile?: AgentConfigMeta['accountProfile'];
+  profileSharedAssets?: AgentConfigMeta['profileSharedAssets'];
   sessionDefaults?: AgentConfigMeta['sessionDefaults'];
 }): string =>
   createHash('sha256')
@@ -11220,8 +11315,15 @@ const fingerprintAcpLaunchInputs = (inputs: {
         inputs.magpieGatewayUrl
       )
     )
-    // The probe applies these, so a cached probe taken under other defaults is stale.
-    .update(`\x00${JSON.stringify(inputs.sessionDefaults ?? null)}`)
+    // The probe applies these, so a cached probe taken under other defaults/profile settings is stale.
+    .update(
+      `\x00${JSON.stringify({
+        sessionDefaults: inputs.sessionDefaults ?? null,
+        codexAuth: inputs.codexAuth ?? null,
+        accountProfile: inputs.accountProfile ?? null,
+        profileSharedAssets: inputs.profileSharedAssets === true,
+      })}`
+    )
     .digest('hex');
 
 const computeAcpRefreshDedupeKey = (

@@ -13760,12 +13760,34 @@ export class MessageHandler {
       ? await profileStore.resolve(this.workspaceId, provider)
       : undefined;
 
+    const agentProfileStore = getAgentProfileStore();
+    if (
+      provider &&
+      provider.cliType === 'builtin' &&
+      isManagedAccountProfileAgentType(provider.agentType) &&
+      !provider.accountProfile &&
+      (await agentProfileStore.isAccountBound({
+        workspaceId: this.workspaceId,
+        machineId: this.machineId,
+        configId: provider.id,
+      }))
+    ) {
+      return {
+        ok: false,
+        message: 'Account profile reference is missing for this provider.',
+      };
+    }
+    const agentProfile = provider?.accountProfile
+      ? await agentProfileStore.resolve(this.workspaceId, provider)
+      : undefined;
+
     return {
       ok: true,
       launch: {
         agentConfigId: provider?.id,
         magpieGatewayUrl: provider?.magpieGatewayUrl,
         codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        agentProfile: agentProfile ? { profile: agentProfile } : undefined,
         cliType,
         agentType,
         customAcp: overrides?.customAcp ?? provider?.customAcp,
@@ -15252,3 +15274,5 @@ export class MessageHandler {
   }
 }
 import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { getAgentProfileStore } from '@/agent/agent-profile-store';
+import { isManagedAccountProfileAgentType } from '@lody/shared';

@@ -424,6 +424,7 @@ type BaseIsolatedTitleOptions = {
   env?: Record<string, string>;
   userExplicitEnv?: Record<string, string>;
   codexProfile?: import('./codex-profile-runtime').CodexProfileExecution;
+  agentProfile?: import('./agent-profile-runtime').AgentProfileExecution;
   titleConfig?: TitleGenerationConfig;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -527,6 +528,7 @@ const runIsolatedTitlePrompt = async (
     );
     const { agentProcess, client, acpSessionId, sessionResponse } = await startLocalAcpAgent({
       codexProfile: options.codexProfile,
+      agentProfile: options.agentProfile,
       cliType: options.cliType,
       agentType: options.agentType,
       customAcp: options.customAcp,

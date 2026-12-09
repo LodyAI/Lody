@@ -18,6 +18,8 @@ import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/s
 import { AcpAuthenticationManager, probeBuiltinAuthentication } from './acp-authentication';
 import * as profileUsage from './codex-profile-process-usage';
 import { CodexProfileStore, getCodexProfileStore } from './codex-profile-store';
+import * as agentProfileStoreModule from './agent-profile-store';
+import { AgentProfileStore, getAgentProfileStore } from './agent-profile-store';
 import type { resolveBuiltinAuthenticationProcessLaunch } from './setting';
 
 const sorbetControl = vi.hoisted(() => ({ open: vi.fn() }));
@@ -147,6 +149,145 @@ describe('AcpAuthenticationManager', () => {
       expect(JSON.parse(observedEnv?.CODEX_CONFIG ?? '{}')).not.toHaveProperty(
         'cli_auth_credentials_store'
       );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('allows in-place re-authentication on an already ready Codex ChatGPT profile', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-codex-reauth-'));
+    try {
+      const store = new CodexProfileStore(root);
+      const profile = await store.resolve(
+        'workspace-fixture',
+        {
+          id: randomUUID() as AgentConfigMeta['id'],
+          machineId: 'machine-fixture',
+          name: 'ChatGPT',
+          cliType: 'builtin',
+          agentType: 'codex',
+          env: {},
+          codexAuth: { mode: 'chatgpt', profileId: randomUUID() },
+        } as AgentConfigMeta,
+        true
+      );
+      if (!profile) throw new Error('Missing ChatGPT profile');
+      await store.markChatgptReady(profile);
+      vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
+      const child = createFakeChild();
+      const spawnProcess = vi.fn(() => {
+        queueMicrotask(() => {
+          child.exitCode = 0;
+          child.emit('exit', 0, null);
+        });
+        return child;
+      });
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+        resolveAuthenticationProcessLaunch: (async () => ({
+          command: '/test/codex',
+          args: ['login', '--device-auth'],
+          env: {},
+        })) as never,
+      });
+
+      await expect(
+        manager.authenticate({
+          requestId: 'reauth-chatgpt',
+          agentConfigId: profile.configId,
+          cliType: 'builtin',
+          agentType: 'codex',
+          codexProfile: profile,
+        })
+      ).resolves.toEqual({ success: true, disposition: 'authenticated' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('authenticates multiple isolated Grok profiles concurrently with isolated GROK_HOME', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-grok-concurrent-'));
+    try {
+      const store = new AgentProfileStore(root, async () => {});
+      vi.spyOn(agentProfileStoreModule, 'getAgentProfileStore').mockReturnValue(store);
+      const configA: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'Grok A',
+        cliType: 'builtin',
+        agentType: 'grok',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const configB: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'Grok B',
+        cliType: 'builtin',
+        agentType: 'grok',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const profileA = await store.resolve('workspace-fixture', configA, true);
+      const profileB = await store.resolve('workspace-fixture', configB, true);
+      if (!profileA || !profileB) throw new Error('Missing Grok profiles');
+
+      const children: ChildProcess[] = [];
+      const calls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
+      const spawnProcess = vi.fn(
+        (_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+          const child = createFakeChild();
+          children.push(child);
+          calls.push({ args, env: options.env });
+          return child;
+        }
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+        resolveAuthenticationProcessLaunch: (async () => ({
+          command: '/test/grok',
+          args: ['login', '--device-auth'],
+          env: { GROK_DISABLE_AUTOUPDATER: '1' },
+        })) as never,
+      });
+
+      const firstPromise = manager.authenticate({
+        requestId: 'auth-grok-a',
+        agentConfigId: configA.id,
+        cliType: 'builtin',
+        agentType: 'grok',
+        agentProfile: profileA,
+      });
+      const secondPromise = manager.authenticate({
+        requestId: 'auth-grok-b',
+        agentConfigId: configB.id,
+        cliType: 'builtin',
+        agentType: 'grok',
+        agentProfile: profileB,
+      });
+
+      await vi.waitFor(() => {
+        expect(children.length).toBe(2);
+      });
+      for (const child of children) {
+        child.exitCode = 0;
+        child.emit('exit', 0, null);
+      }
+
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+      expect(first).toEqual({ success: true, disposition: 'authenticated' });
+      expect(second).toEqual({ success: true, disposition: 'authenticated' });
+      expect(await store.isReady(profileA)).toBe(true);
+      expect(await store.isReady(profileB)).toBe(true);
+      expect(calls).toHaveLength(2);
+      const callA = calls.find((call) => call.env.GROK_HOME === profileA.home);
+      const callB = calls.find((call) => call.env.GROK_HOME === profileB.home);
+      expect(callA?.args).toEqual(['login', '--device-auth']);
+      expect(callA?.env.GROK_DISABLE_AUTOUPDATER).toBe('1');
+      expect(callB?.args).toEqual(['login', '--device-auth']);
+      expect(callB?.env.GROK_DISABLE_AUTOUPDATER).toBe('1');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1031,6 +1172,97 @@ describe('AcpAuthenticationManager', () => {
       })
     );
     expect(progress).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'output' }));
+  });
+
+  it('isolates MINIMAX_DATA_DIR and marks isolated MiniMax profiles ready after protocol authentication', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-minimax-proto-auth-'));
+    try {
+      const store = new AgentProfileStore(root, async () => {});
+      vi.spyOn(agentProfileStoreModule, 'getAgentProfileStore').mockReturnValue(store);
+      const config: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'MiniMax Work',
+        cliType: 'builtin',
+        agentType: 'minimax',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const profile = await store.resolve('workspace-fixture', config, true);
+      if (!profile) throw new Error('Missing MiniMax profile');
+
+      vi.stubEnv('MINIMAX_PROFILE', 'leaked-profile');
+      vi.stubEnv('MCODE_PROVIDER_API_KEY', 'leaked-api-key');
+      vi.stubEnv('MINIMAX_CODE_PATH', '/host/mcode');
+      vi.stubEnv('MCODE_INSTALL_DIR', '/host/mcode-install');
+
+      const child = createFakeChild();
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      const agent = acp
+        .agent({ name: 'test-minimax-auth-agent' })
+        .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
+          protocolVersion: params.protocolVersion,
+          authMethods: [
+            { id: 'minimax-cn-oauth', name: 'Mainland China' },
+            { id: 'minimax-global-oauth', name: 'Global' },
+          ],
+        }))
+        .onRequest(acp.methods.agent.authenticate, async () => ({}));
+      agent.connect(
+        acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+      );
+
+      let spawnedEnv: NodeJS.ProcessEnv | undefined;
+      const methodsReceived = createDeferred<{ interactionId: string }>();
+      const spawnProcess = vi.fn(
+        (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+          spawnedEnv = options.env;
+          return child;
+        }
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+      });
+      const authentication = manager.authenticate({
+        requestId: 'auth-minimax-isolated',
+        agentConfigId: config.id,
+        cliType: 'builtin',
+        agentType: 'minimax',
+        agentProfile: profile,
+        onProgress: (event) => {
+          if (event.status === 'auth-methods') {
+            methodsReceived.resolve({ interactionId: event.interactionId });
+          }
+        },
+      });
+
+      const { interactionId } = await methodsReceived.promise;
+      expect(
+        manager.submitAuthenticationInput(
+          'auth-minimax-isolated',
+          interactionId,
+          JSON.stringify({ action: 'accept', methodId: 'minimax-global-oauth' })
+        )
+      ).toEqual({ success: true, disposition: 'input-accepted' });
+
+      await expect(authentication).resolves.toEqual({
+        success: true,
+        disposition: 'authenticated',
+      });
+      expect(spawnedEnv?.MINIMAX_DATA_DIR).toBe(profile.home);
+      expect(spawnedEnv?.MINIMAX_CODE_PATH).toBe('/host/mcode');
+      expect(spawnedEnv?.MCODE_INSTALL_DIR).toBe('/host/mcode-install');
+      expect(spawnedEnv?.MINIMAX_PROFILE).toBeUndefined();
+      expect(spawnedEnv?.MCODE_PROVIDER_API_KEY).toBeUndefined();
+      expect(await store.isReady(profile)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('declines non-HTTP ACP authorization URLs without forwarding them to the renderer', async () => {

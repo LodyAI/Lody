@@ -463,19 +463,35 @@ export class LocalProjectHistorySyncService {
   private async launchProvider(
     config: AgentConfigMeta | null | undefined
   ): Promise<HistoryProviderLaunch> {
-    return config
-      ? {
-          ...this.provider,
-          agentConfigId: config.id,
-          magpieGatewayUrl: config.magpieGatewayUrl,
-          customAcp: config.customAcp,
-          runtimeOverrides: config.runtimeOverrides,
-          env: config.env,
-          codexProfile: config.codexAuth
-            ? await getCodexProfileStore().resolve(this.context.workspaceId, config)
-            : undefined,
-        }
-      : this.provider;
+    if (!config) return this.provider;
+    if (
+      config.cliType === 'builtin' &&
+      isManagedAccountProfileAgentType(config.agentType) &&
+      !config.accountProfile &&
+      (await getAgentProfileStore().isAccountBound({
+        workspaceId: this.context.workspaceId,
+        machineId: this.context.machineId,
+        configId: config.id,
+      }))
+    ) {
+      throw new Error(
+        'This provider account reference is missing; restore its configuration before syncing history'
+      );
+    }
+    return {
+      ...this.provider,
+      agentConfigId: config.id,
+      magpieGatewayUrl: config.magpieGatewayUrl,
+      customAcp: config.customAcp,
+      runtimeOverrides: config.runtimeOverrides,
+      env: config.env,
+      codexProfile: config.codexAuth
+        ? await getCodexProfileStore().resolve(this.context.workspaceId, config)
+        : undefined,
+      agentProfile: config.accountProfile
+        ? await getAgentProfileStore().resolve(this.context.workspaceId, config)
+        : undefined,
+    };
   }
 
   private async loadReplay(
@@ -1149,3 +1165,5 @@ export class LocalProjectHistorySyncService {
   }
 }
 import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { getAgentProfileStore } from '@/agent/agent-profile-store';
+import { isManagedAccountProfileAgentType } from '@lody/shared';

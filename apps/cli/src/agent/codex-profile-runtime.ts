@@ -1,4 +1,6 @@
 export { registerCodexProfileProcess } from './codex-profile-process-usage';
+import path from 'node:path';
+import { syncAgentProfileSharedAssets } from './agent-profile-shared-assets';
 import { getCodexProfileStore, type ResolvedCodexProfile } from './codex-profile-store';
 import { startCodexCredentialBroker } from './codex-credential-broker';
 
@@ -71,6 +73,14 @@ export async function codexProfileSpawnEnvironment(
 ): Promise<{ env: NodeJS.ProcessEnv; close: () => Promise<void> }> {
   if (!execution.candidateKey && !(await getCodexProfileStore().isReady(execution.profile)))
     throw new Error('This Codex account is not ready; authenticate this provider again');
+  if (execution.profile.profileDir || execution.profile.shareHostAssets === true) {
+    await syncAgentProfileSharedAssets({
+      agentType: 'codex',
+      profileHome: execution.profile.home,
+      profileDir: execution.profile.profileDir ?? path.dirname(execution.profile.home),
+      enabled: execution.profile.shareHostAssets === true,
+    });
+  }
   const env = codexProfileEnvironment(execution.profile, inherited);
   // CODEX_PATH is resolved by Lody's managed-runtime owner after user env validation.
   if (inherited.CODEX_PATH) env.CODEX_PATH = inherited.CODEX_PATH;

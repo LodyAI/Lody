@@ -47,6 +47,7 @@ import {
   MachineId,
   getManagedBuiltinRuntimeByAgentType,
   getManagedBuiltinRuntimeByRuntimeName,
+  isManagedAccountProfileAgentType,
   isManagedBuiltinAgentType,
   RepoId,
   SessionContextWindowUsage,
@@ -1019,6 +1020,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     signal?.throwIfAborted();
     this.reportStartStage(config, 'credentials');
     await this.freezeCodexProfile(config);
+    await this.freezeAgentProfile(config);
     signal?.throwIfAborted();
     if (config.sessionId && agentStart?.resumeSessionId && !agentStart.forkSessionId) {
       await this.archiveObservations.get(config.sessionId)?.done;
@@ -1392,6 +1394,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         )
           throw new Error('Codex account changed before session launch');
         config.codexAuth = provider.codexAuth;
+        if (provider.profileSharedAssets !== undefined) {
+          config.profileSharedAssets = provider.profileSharedAssets;
+        }
       }
     }
     if (!config.codexAuth) {
@@ -1418,6 +1423,61 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       cliType: config.agentCliType,
       agentType: config.agentType,
       codexAuth: config.codexAuth,
+      profileSharedAssets: config.profileSharedAssets,
+      env: config.env ?? {},
+      customAcp: config.customAcp,
+      runtimeOverrides: config.runtimeOverrides,
+      magpieGatewayUrl: config.magpieGatewayUrl,
+    });
+  }
+
+  private async freezeAgentProfile(config: SessionConfig): Promise<void> {
+    if (config.agentCliType !== 'builtin' || !isManagedAccountProfileAgentType(config.agentType)) {
+      return;
+    }
+    const store = getAgentProfileStore();
+    if (config.agentConfigId) {
+      const provider = await this.workspaceDocument.getAgentConfigById(
+        config.agentConfigId,
+        this.machineId
+      );
+      if (config.accountProfile && !provider?.accountProfile) {
+        throw new Error('This provider account is no longer available');
+      }
+      if (provider?.accountProfile) {
+        if (
+          config.accountProfile &&
+          JSON.stringify(config.accountProfile) !== JSON.stringify(provider.accountProfile)
+        ) {
+          throw new Error('Provider account changed before session launch');
+        }
+        config.accountProfile = provider.accountProfile;
+        if (provider.profileSharedAssets !== undefined) {
+          config.profileSharedAssets = provider.profileSharedAssets;
+        }
+      }
+    }
+    if (!config.accountProfile) {
+      if (
+        config.agentConfigId &&
+        (await store.isAccountBound({
+          workspaceId: this.workspaceId,
+          machineId: this.machineId,
+          configId: config.agentConfigId,
+        }))
+      ) {
+        throw new Error('This provider account reference is missing; restore its configuration');
+      }
+      return;
+    }
+    if (!config.agentConfigId) throw new Error('A managed account requires a provider');
+    config.agentProfile = await store.resolve(this.workspaceId, {
+      id: config.agentConfigId,
+      machineId: this.machineId,
+      cliType: config.agentCliType,
+      agentType: config.agentType,
+      accountProfile: config.accountProfile,
+      profileSharedAssets: config.profileSharedAssets,
       env: config.env ?? {},
       customAcp: config.customAcp,
       runtimeOverrides: config.runtimeOverrides,
@@ -2787,6 +2847,23 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     )
       throw new Error('This Codex provider account reference is missing');
     const profile = codex ? await profiles.resolve(this.workspaceId, provider) : undefined;
+    const agentProfiles = getAgentProfileStore();
+    const managedProfileAgent =
+      provider.cliType === 'builtin' && isManagedAccountProfileAgentType(provider.agentType);
+    if (
+      managedProfileAgent &&
+      !provider.accountProfile &&
+      (await agentProfiles.isAccountBound({
+        workspaceId: this.workspaceId,
+        machineId: this.machineId,
+        configId: provider.id,
+      }))
+    ) {
+      throw new Error('This provider account reference is missing');
+    }
+    const agentProfile = managedProfileAgent
+      ? await agentProfiles.resolve(this.workspaceId, provider)
+      : undefined;
     const result = await this.syncAgentSessionArchive({
       cliType: provider.cliType,
       agentType: provider.agentType,
@@ -2795,6 +2872,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       agentConfigId: provider.id,
       magpieGatewayUrl: provider.magpieGatewayUrl,
       codexProfile: profile ? { profile } : undefined,
+      agentProfile: agentProfile ? { profile: agentProfile } : undefined,
       env: withoutElectronBootstrapCredentials({ ...process.env, ...provider.env }),
       nativeSessionId,
       archived,
@@ -2981,3 +3059,4 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 }
 import { getCodexProfileStore } from '../agent/codex-profile-store';
+import { getAgentProfileStore } from '../agent/agent-profile-store';

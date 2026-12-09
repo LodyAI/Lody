@@ -383,6 +383,7 @@ export function ProviderSetupRow({
         {showAuthentication && setup.status === 'awaiting-auth' ? (
           <AcpAuthenticationPanel
             codexAuthMode={config.codexAuth?.mode}
+            disableAutoOpenBrowser={Boolean(config.codexAuth || config.accountProfile)}
             machineId={setup.machineId}
             configId={config.id}
             cliType={config.cliType}

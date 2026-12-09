@@ -42,6 +42,8 @@ export type ResolvedCodexProfile = CodexProfileOwner & {
   profile: CodexAuthProfile;
   home: string;
   authStore: 'codex-default' | 'keyring';
+  profileDir?: string;
+  shareHostAssets?: boolean;
 };
 
 function resolveAuthStore(record: ProfileRecord): ResolvedCodexProfile['authStore'] {
@@ -189,7 +191,14 @@ export class CodexProfileStore {
       });
       if ((await lstat(home)).isSymbolicLink() || (await realpath(home)) !== home)
         throw new Error('Invalid Codex account home');
-      return { ...owner, profile, home, authStore: resolveAuthStore(record) };
+      return {
+        ...owner,
+        profile,
+        profileDir: directory,
+        home,
+        authStore: resolveAuthStore(record),
+        shareHostAssets: config.profileSharedAssets === true,
+      };
     });
   }
 
@@ -355,8 +364,10 @@ export class CodexProfileStore {
         if (record?.workspaceId === workspaceId)
           profiles.push({
             ...record,
+            profileDir: directory,
             home: path.join(directory, 'home'),
             authStore: resolveAuthStore(record),
+            shareHostAssets: false,
           });
       } catch {
         if (!this.warnedProfiles.has(entry.name)) {

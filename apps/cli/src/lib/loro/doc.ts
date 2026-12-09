@@ -118,6 +118,7 @@ import {
   isBuiltinAgentType,
   resolveSessionHistoryStatus,
   writeMachineFlockRowToFlock,
+  clearProviderRateLimitsFromFlock,
   writeSorbetStoreMirrorToFlock,
   writeMcpReadinessToFlock,
   type SorbetStoreMirror,
@@ -4601,6 +4602,24 @@ export class LoroDocumentManager {
     await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
   }
 
+  async clearRateLimits(
+    machineId: MachineId,
+    agentConfigId: AgentConfigId,
+    options?: { readonly awaitSync?: { readonly reason: string; readonly timeoutMs: number } }
+  ): Promise<void> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    const awaitSync = options?.awaitSync;
+    const changed = await this.machine.clearRateLimits(
+      agentConfigId,
+      awaitSync ? { sync: 'none' } : undefined
+    );
+    if (!changed || !awaitSync) return;
+    await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
+  }
+
   async updateAcpCapabilities(
     machineId: MachineId,
     configId: AgentConfigId,
@@ -7149,6 +7168,27 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
         if (options?.sync !== 'none') {
           if (this.markMachineFlockDirty) {
             this.markMachineFlockDirty('rate-limit-update');
+          } else {
+            await handle.syncOnce().catch(() => undefined);
+          }
+        }
+      }
+      return changed;
+    });
+  }
+
+  async clearRateLimits(
+    agentConfigId: AgentConfigId,
+    options?: { readonly sync?: 'background' | 'none' }
+  ): Promise<boolean> {
+    return this.enqueueRateLimitsUpdate(async () => {
+      const handle = await this.openMachineFlockDoc();
+      const changed = clearProviderRateLimitsFromFlock(handle.flock, agentConfigId, getServerNow());
+      if (changed) {
+        await this.repo.flush();
+        if (options?.sync !== 'none') {
+          if (this.markMachineFlockDirty) {
+            this.markMachineFlockDirty('rate-limit-clear');
           } else {
             await handle.syncOnce().catch(() => undefined);
           }

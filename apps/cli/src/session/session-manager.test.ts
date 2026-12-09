@@ -34,6 +34,7 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentProfiles from '../agent/agent-profile-store';
 import * as agentSetting from '../agent/setting';
 import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
 import { useTestDataDirectory } from '../../tests/temporary-installation';
@@ -720,6 +721,78 @@ describe('SessionManager Codex provider binding', () => {
       await expect(freezeProfile(restoredConfig())).rejects.toThrow('metadata could not be read');
       writeFileSync(profileFile, original);
       await expect(freezeProfile(restoredConfig())).resolves.toBeUndefined();
+    } finally {
+      storeSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('freezes managed non-Codex agent profiles and fails closed when the account reference is missing', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'lody-agent-freeze-test-'));
+    const store = new agentProfiles.AgentProfileStore(root, async () => {});
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const provider: AgentConfigMeta = {
+        id: 'claude-provider' as AgentConfigId,
+        machineId: 'machine-1' as MachineId,
+        name: 'Work Claude',
+        description: undefined,
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '31f7f0f4-7491-4582-b8b8-4382ef379619',
+        },
+        profileSharedAssets: true,
+      };
+      const readyProfile = await store.resolve('workspace-1', provider, true);
+      if (!readyProfile) throw new Error('Expected a managed agent profile');
+      await store.markReady(readyProfile);
+
+      const workspaceDocument = createWorkspaceDocument(new Map());
+      const getProvider = vi.mocked(workspaceDocument.getAgentConfigById);
+      const manager = new SessionManager(
+        createLogger(),
+        'test-token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      const freezeAgentProfile = async (config: SessionConfig) =>
+        await (
+          manager as unknown as { freezeAgentProfile(config: SessionConfig): Promise<void> }
+        ).freezeAgentProfile(config);
+      const restoredConfig = () =>
+        createSessionConfig({
+          sessionId: 'claude-restore' as SessionId,
+          agentCliType: 'builtin',
+          agentType: 'claude',
+          agentConfigId: provider.id,
+          accountProfile: provider.accountProfile,
+        });
+
+      getProvider.mockResolvedValue(provider);
+      const validConfig = restoredConfig();
+      await freezeAgentProfile(validConfig);
+      expect(validConfig.agentProfile).toMatchObject({
+        configId: provider.id,
+        agentType: 'claude',
+        profile: provider.accountProfile,
+        shareHostAssets: true,
+      });
+
+      getProvider.mockResolvedValue({ ...provider, accountProfile: undefined });
+      await expect(
+        freezeAgentProfile({ ...restoredConfig(), accountProfile: undefined })
+      ).rejects.toThrow('This provider account reference is missing');
+      await expect(freezeAgentProfile(restoredConfig())).rejects.toThrow(
+        'This provider account is no longer available'
+      );
     } finally {
       storeSpy.mockRestore();
       rmSync(root, { recursive: true, force: true });

@@ -174,6 +174,8 @@ const BUILTIN_AUTH_METHODS = {
 } satisfies Record<BuiltinCliType, readonly AuthMethod[]>;
 
 type RunningAuthentication = {
+  agentType: string;
+  slotKey: string;
   child?: ChildProcess;
   requestId: string;
   cancelled: boolean;
@@ -223,6 +225,7 @@ type ProbeBuiltinAuthenticationOptions = {
   magpieGatewayUrl?: string;
   env?: NodeJS.ProcessEnv;
   userExplicitEnv?: Record<string, string>;
+  agentProfile?: ResolvedAgentProfile;
   onManagedRuntimeProgress?: Parameters<
     typeof resolveBuiltinAuthenticationProcessLaunch
   >[0]['onManagedRuntimeProgress'];
@@ -475,7 +478,7 @@ export async function probeBuiltinAuthentication(
   options.signal?.throwIfAborted();
   if (!launch) return { status: 'unknown' };
 
-  const env = await buildAuthenticationProcessEnv({
+  let env = await buildAuthenticationProcessEnv({
     launch,
     cliType: options.cliType,
     agentType: options.agentType,
@@ -483,6 +486,11 @@ export async function probeBuiltinAuthentication(
     userExplicitEnv: options.userExplicitEnv,
     resolveLoginShellEnv: options.resolveLoginShellEnv ?? getLoginShellEnvLegacy,
   });
+  let probeArgs = launch.args;
+  if (options.agentProfile) {
+    env = agentProfileEnvironment(options.agentProfile, env);
+    probeArgs = [...launch.args, ...agentProfileLaunchArgs(options.agentProfile)];
+  }
   options.signal?.throwIfAborted();
   if (hasBuiltinEnvAuthentication(options.agentType, env)) {
     return { status: 'unknown' };
@@ -492,7 +500,7 @@ export async function probeBuiltinAuthentication(
   const { child } = startProcessLegacy(
     {
       command: launch.command,
-      args: launch.args,
+      args: probeArgs,
       options: { cwd: os.homedir(), env, stdio: 'ignore' },
       processGroup: true,
     },
@@ -765,6 +773,7 @@ export class AcpAuthenticationManager {
     magpieGatewayUrl?: string;
     env?: Record<string, string>;
     codexProfile?: ResolvedCodexProfile;
+    agentProfile?: ResolvedAgentProfile;
     /**
      * Sign-in method the reader picked from the advertised list, when the
      * Machine RPC carried one. Protocol-driven sign-in uses it instead of
@@ -789,7 +798,12 @@ export class AcpAuthenticationManager {
       ? getBuiltinDisplayName(options.agentType)
       : options.agentType;
 
-    if (this.runningByAgentType.has(options.agentType)) {
+    const slotKey =
+      options.codexProfile || options.agentProfile
+        ? `profile:${options.agentConfigId ?? options.codexProfile?.configId ?? options.agentProfile?.configId}`
+        : options.agentType;
+
+    if (this.runningByAgentType.has(slotKey)) {
       return {
         success: false,
         disposition: 'error',
@@ -798,6 +812,8 @@ export class AcpAuthenticationManager {
     }
 
     const running: RunningAuthentication = {
+      agentType: options.agentType,
+      slotKey,
       requestId: options.requestId,
       cancelled: false,
       timedOut: false,
@@ -808,12 +824,13 @@ export class AcpAuthenticationManager {
     };
     // Reserve the slot before any async launch preparation. This makes
     // concurrent starts and cancellation deterministic even before spawn.
-    this.runningByAgentType.set(options.agentType, running);
+    this.runningByAgentType.set(slotKey, running);
 
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let releaseProfile:
       | import('./codex-profile-process-usage').CodexProfileProcessUsage
       | undefined;
+    let releaseAgentProfile: AgentProfileProcessUsage | undefined;
     const interruptedResult = (): AcpAuthenticationResult | null => {
       if (running.cancelled) {
         options.onProgress?.({ status: 'cancelled' });
@@ -833,8 +850,8 @@ export class AcpAuthenticationManager {
       running.abortController.abort();
       running.pendingInteraction?.resolve({ action: 'cancel' });
       running.pendingInteraction = undefined;
-      if (!running.child && this.runningByAgentType.get(options.agentType) === running) {
-        this.runningByAgentType.delete(options.agentType);
+      if (!running.child && this.runningByAgentType.get(slotKey) === running) {
+        this.runningByAgentType.delete(slotKey);
       }
       this.terminateAuthentication(options.agentType, running, 'timed out');
     }, this.authenticationTimeoutMs);
@@ -864,17 +881,17 @@ export class AcpAuthenticationManager {
         return { success: true, disposition: 'authenticated' };
       }
       if (options.codexProfile) {
-        if (await getCodexProfileStore().isReady(options.codexProfile)) {
-          throw new Error(
-            'This provider already has a Codex account. Add a new provider to sign in to another account.'
-          );
-        }
         releaseProfile = await registerCodexProfileProcess(options.codexProfile, {
           directNative: true,
         });
       }
+      if (options.agentProfile) {
+        releaseAgentProfile = await registerAgentProfileProcess(options.agentProfile, {
+          directNative: true,
+        });
+      }
       if (!isBuiltinAuthentication) {
-        return await this.authenticateProtocolDrivenAcp(options, running);
+        return await this.authenticateProtocolDrivenAcp(options, running, releaseAgentProfile);
       }
       const agentType = options.agentType as BuiltinCliType;
       // Resolving the launch can download a managed runtime first. Wire the
@@ -911,7 +928,18 @@ export class AcpAuthenticationManager {
         userExplicitEnv: options.env,
         resolveLoginShellEnv: this.resolveLoginShellEnv,
       });
-      if (options.codexProfile) env = codexProfileEnvironment(options.codexProfile, env);
+      let profileExtraArgs: string[] = [];
+      if (options.codexProfile) {
+        env = codexProfileEnvironment(options.codexProfile, env);
+      } else if (options.agentProfile) {
+        const prepared = await agentProfileSpawnEnvironment(
+          { profile: options.agentProfile },
+          env,
+          { allowPending: true }
+        );
+        env = prepared.env;
+        profileExtraArgs = prepared.extraArgs;
+      }
       const preparationInterruption = interruptedResult();
       if (preparationInterruption) return preparationInterruption;
 
@@ -921,7 +949,9 @@ export class AcpAuthenticationManager {
           command: launch.command,
           args: options.codexProfile
             ? ['-c', 'forced_login_method="chatgpt"', ...launch.args]
-            : launch.args,
+            : options.agentProfile
+              ? [...launch.args, ...profileExtraArgs]
+              : launch.args,
           options: { cwd: os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe'] },
           processGroup: true,
         },
@@ -929,6 +959,7 @@ export class AcpAuthenticationManager {
       );
       running.child = child;
       releaseProfile?.recordNativePid(child.pid);
+      releaseAgentProfile?.recordNativePid(child.pid);
       child.stdin?.on('error', (error: unknown) => {
         this.logger.debug(
           `[acp-auth] ${displayName} authorization input failed: ${formatErrorMessage(error)}`
@@ -980,6 +1011,7 @@ export class AcpAuthenticationManager {
       }
 
       if (options.codexProfile) await getCodexProfileStore().markChatgptReady(options.codexProfile);
+      if (options.agentProfile) await getAgentProfileStore().markReady(options.agentProfile);
 
       options.onProgress?.({ status: 'authenticated' });
       return { success: true, disposition: 'authenticated' };
@@ -992,24 +1024,25 @@ export class AcpAuthenticationManager {
     } finally {
       try {
         await releaseProfile?.();
+        await releaseAgentProfile?.();
       } catch {
         this.logger.warn(
-          'Codex authentication process record cleanup failed; retained for recovery'
+          'Profile authentication process record cleanup failed; retained for recovery'
         );
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
-        if (this.runningByAgentType.get(options.agentType) === running) {
+        if (this.runningByAgentType.get(slotKey) === running) {
           const child = running.child;
           if (child && child.exitCode == null && child.signalCode == null) {
             child.once('exit', () => {
-              if (this.runningByAgentType.get(options.agentType) === running)
-                this.runningByAgentType.delete(options.agentType);
+              if (this.runningByAgentType.get(slotKey) === running)
+                this.runningByAgentType.delete(slotKey);
             });
             // An exit may have arrived between the state check and listener registration.
             if (child.exitCode != null || child.signalCode != null)
-              this.runningByAgentType.delete(options.agentType);
+              this.runningByAgentType.delete(slotKey);
           } else {
-            this.runningByAgentType.delete(options.agentType);
+            this.runningByAgentType.delete(slotKey);
           }
         }
       }
@@ -1025,14 +1058,14 @@ export class AcpAuthenticationManager {
     if (!active) {
       return { success: true, disposition: 'not-running' };
     }
-    const { agentType, running } = active;
+    const { slotKey, agentType, running } = active;
 
     running.cancelled = true;
     running.abortController.abort();
     running.pendingInteraction?.resolve({ action: 'cancel' });
     running.pendingInteraction = undefined;
-    if (!running.child && this.runningByAgentType.get(agentType) === running) {
-      this.runningByAgentType.delete(agentType);
+    if (!running.child && this.runningByAgentType.get(slotKey) === running) {
+      this.runningByAgentType.delete(slotKey);
     }
     this.terminateAuthentication(agentType, running, 'cancelled');
     return { success: true, disposition: 'cancelled' };
@@ -1127,9 +1160,11 @@ export class AcpAuthenticationManager {
 
   private findRunningAuthentication(
     requestId: string
-  ): { agentType: string; running: RunningAuthentication } | undefined {
-    for (const [agentType, running] of this.runningByAgentType) {
-      if (running.requestId === requestId) return { agentType, running };
+  ): { slotKey: string; agentType: string; running: RunningAuthentication } | undefined {
+    for (const [slotKey, running] of this.runningByAgentType) {
+      if (running.requestId === requestId) {
+        return { slotKey, agentType: running.agentType, running };
+      }
     }
     return undefined;
   }
@@ -1163,10 +1198,12 @@ export class AcpAuthenticationManager {
       agentConfigId?: string;
       magpieGatewayUrl?: string;
       env?: Record<string, string>;
+      agentProfile?: ResolvedAgentProfile;
       methodId?: string;
       onProgress?: (event: AcpAuthenticationProgressEvent) => void;
     },
-    running: RunningAuthentication
+    running: RunningAuthentication,
+    releaseAgentProfile?: AgentProfileProcessUsage
   ): Promise<AcpAuthenticationResult> {
     const launch = await resolveACPProcessLaunchAsync({
       cliType: options.cliType,
@@ -1177,7 +1214,7 @@ export class AcpAuthenticationManager {
       magpieGatewayUrl: options.magpieGatewayUrl,
       signal: running.abortController.signal,
     });
-    const env = await prepareAcpProcessEnvironmentLegacy(
+    let env = await prepareAcpProcessEnvironmentLegacy(
       launch,
       await buildAuthenticationProcessEnv({
         launch,
@@ -1193,6 +1230,14 @@ export class AcpAuthenticationManager {
     // TERM can make browser launchers fall back to w3m/lynx and render HTML
     // onto stdout, corrupting that channel.
     delete env.TERM;
+    let profileExtraArgs: string[] = [];
+    if (options.agentProfile) {
+      const prepared = await agentProfileSpawnEnvironment({ profile: options.agentProfile }, env, {
+        allowPending: true,
+      });
+      env = prepared.env;
+      profileExtraArgs = prepared.extraArgs;
+    }
     running.abortController.signal.throwIfAborted();
     let lastStderrTail = '';
     await withAcpSessionStartSlot(
@@ -1204,7 +1249,7 @@ export class AcpAuthenticationManager {
       async () =>
         await runNpxStartupWithRecovery({
           command: launch.command,
-          args: launch.args,
+          args: [...launch.args, ...profileExtraArgs],
           env,
           logger: this.logger,
           logPrefix: '[acp-auth]',
@@ -1226,6 +1271,7 @@ export class AcpAuthenticationManager {
               spawnImpl: this.nodeProcess?.spawn,
             });
             running.child = child;
+            releaseAgentProfile?.recordNativePid(child.pid);
             running.terminating = false;
             child.stdout?.on('data', () => {});
             child.stderr?.setEncoding('utf8');
@@ -1600,6 +1646,7 @@ export class AcpAuthenticationManager {
     // cancellation or timeout that lands during cleanup must not be overwritten
     // by a late authenticated result.
     running.abortController.signal.throwIfAborted();
+    if (options.agentProfile) await getAgentProfileStore().markReady(options.agentProfile);
     options.onProgress?.({ status: 'authenticated' });
     return { success: true, disposition: 'authenticated' };
   }
@@ -1629,3 +1676,13 @@ export class AcpAuthenticationManager {
 }
 import { getCodexProfileStore, type ResolvedCodexProfile } from './codex-profile-store';
 import { registerCodexProfileProcess, codexProfileEnvironment } from './codex-profile-runtime';
+import { getAgentProfileStore, type ResolvedAgentProfile } from './agent-profile-store';
+import {
+  agentProfileEnvironment,
+  agentProfileLaunchArgs,
+  agentProfileSpawnEnvironment,
+} from './agent-profile-runtime';
+import {
+  registerAgentProfileProcess,
+  type AgentProfileProcessUsage,
+} from './agent-profile-process-usage';

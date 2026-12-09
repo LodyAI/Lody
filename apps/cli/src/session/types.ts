@@ -21,6 +21,9 @@ import type { SessionStartStage } from './session-start-stage';
 export interface SessionConfig {
   codexAuth?: import('@lody/shared').CodexAuthProfile;
   codexProfile?: import('../agent/codex-profile-store').ResolvedCodexProfile;
+  accountProfile?: import('@lody/shared').AgentAccountProfile;
+  profileSharedAssets?: boolean;
+  agentProfile?: import('../agent/agent-profile-store').ResolvedAgentProfile;
   workspaceId: WorkspaceId;
   requesterUserId: string;
   machineId: string;

@@ -1,6 +1,6 @@
 import {
   applyProviderSetupCancellationToFlock,
-  encodeCodexProfileConfig,
+  encodeAgentAccountProfileConfig,
   deleteMachineFlockRowFromFlock,
   getMachineFlockAgentConfigs,
   getMachineFlockDocId,
@@ -29,6 +29,7 @@ import type { SessionExecutionService } from '@/session/session-execution-servic
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { getAgentProfileStore } from '@/agent/agent-profile-store';
 
 type ProviderSetupExecution = Pick<
   SessionExecutionService,
@@ -172,6 +173,11 @@ export class ProviderSetupManager {
         await this.reconcileCodexProfiles();
       } catch {
         this.logger.warn('[provider-setup] Codex profile scan failed; continuing setup queue');
+      }
+      try {
+        await this.reconcileAgentProfiles();
+      } catch {
+        this.logger.warn('[provider-setup] Agent profile scan failed; continuing setup queue');
       }
       const setups = (await this.readSetups())
         .filter((setup) => RESUMABLE_STATUSES.has(setup.status))
@@ -358,6 +364,36 @@ export class ProviderSetupManager {
     }
   }
 
+  private async reconcileAgentProfiles(): Promise<void> {
+    const store = getAgentProfileStore();
+    const profiles = await store.list(this.workspaceId);
+    if (!profiles.length) return;
+    const handle = await this.repo.openFlockDoc(
+      getMachineFlockDocId(this.workspaceId, this.machineId)
+    );
+    const rows = readMachineFlockRowsFromFlock(handle.flock, {
+      families: ['agentConfig', 'providerSetup'],
+    });
+    const configs = getMachineFlockAgentConfigs(rows);
+    const setups = getMachineFlockProviderSetups(rows);
+    for (const profile of profiles) {
+      if (profile.machineId !== this.machineId) continue;
+      const config =
+        configs[profile.configId as AgentConfigId] ??
+        setups[profile.configId as AgentConfigId]?.config;
+      try {
+        if (config?.accountProfile?.profileId === profile.profile.profileId) continue;
+        if (profile.credentialsRemoved) continue;
+        if (!(await store.remove(profile))) this.scheduleCleanupRetry();
+      } catch {
+        this.scheduleCleanupRetry();
+        this.logger.debug(
+          '[provider-setup] Agent credential cleanup is pending; it will retry on the next scan'
+        );
+      }
+    }
+  }
+
   private scheduleCleanupRetry(): void {
     if (this.stopped || this.cleanupRetry) return;
     this.cleanupRetry = setTimeout(() => {
@@ -492,10 +528,16 @@ export class ProviderSetupManager {
     }
     if (setup.config.codexAuth)
       await getCodexProfileStore().resolve(this.workspaceId, setup.config);
+    if (setup.config.accountProfile)
+      await getAgentProfileStore().resolve(this.workspaceId, setup.config);
 
     const now = getServerNow();
     const flock = handle.flock as unknown as MachineFlockWritableFlock;
-    flock.set(machineFlockKeys.agentConfig(setupId), encodeCodexProfileConfig(setup.config), now);
+    flock.set(
+      machineFlockKeys.agentConfig(setupId),
+      encodeAgentAccountProfileConfig(setup.config),
+      now
+    );
     // Publishing is the user adding the provider explicitly, so the earlier same-type
     // removal intent has to be retracted too, or the list holds it while startup still
     // treats it as removed.

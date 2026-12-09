@@ -19,6 +19,7 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
 | Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
 | Codex process uses | [Usage records](codex-profile-process-usage.ts)                          | Independent process records for deletion cleanup; same-profile sessions remain concurrent. |
+| Agent profiles     | [Agent profile store](agent-profile-store.ts), [runtime](agent-profile-runtime.ts), [shared assets](agent-profile-shared-assets.ts) | Host-bound isolated homes for `claude`, `grok`, `minimax`, plus optional read-only host asset links (`profileSharedAssets`). |
 
 ## Files
 
@@ -419,6 +420,12 @@ owns isolation, generation rotation, concurrency and compatibility guarantees.
 Each new ChatGPT profile lets Codex use its native credential-storage default inside
 the profile's private `CODEX_HOME`; older ready profiles retain their keyring setting.
 The host never moves a global `auth.json` to switch accounts.
+[Builtin agent account profiles](../../../../specs/agent-account-profiles.md) extends
+host-bound account isolation (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`)
+to `claude`, `grok`, and `minimax` (excluding `antigravity` and `kimi` per vendor
+Terms of Service), marks MiniMax profiles ready after protocol-driven ACP login,
+allows in-place re-authentication for all isolated profiles, and optionally mirrors
+allowlisted read-only host skills/instructions when `profileSharedAssets` is enabled.
 
 Remote Web transport stores only an ephemeral-ECDH/AES-GCM envelope in the 24-hour request
 stream; the target machine keeps the recipient private key in memory and decrypts

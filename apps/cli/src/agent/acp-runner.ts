@@ -332,6 +332,7 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
 
 export type StartLocalAcpAgentOptions = {
   codexProfile?: CodexProfileExecution;
+  agentProfile?: AgentProfileExecution;
   cliType: AgentConfigCliType;
   agentType: string;
   customAcp?: CustomAcpLaunchSpec;
@@ -482,12 +483,13 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
         mergeLoginShellEnv(options.env ?? process.env, await getLoginShellEnvLegacy())
       )
     );
+    const quotaArgs = ['--print', '/usage', '--output-format', 'json'];
     delete env.ELECTRON_RUN_AS_NODE;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(
       runCommandOk({
         command: launch.command,
-        args: ['--print', '/usage', '--output-format', 'json'],
+        args: quotaArgs,
         cwd: os.tmpdir(),
         env,
         timeout: 20_000,
@@ -721,7 +723,9 @@ async function startLocalAcpProtocol<T>(
   const baseEnv = withoutElectronBootstrapCredentials(
     options.codexProfile
       ? codexProfileEnvironment(options.codexProfile.profile, options.env ?? process.env)
-      : (options.env ?? process.env)
+      : options.agentProfile
+        ? agentProfileEnvironment(options.agentProfile.profile, options.env ?? process.env)
+        : (options.env ?? process.env)
   );
   // Codex CLI reads config from `~/.codex` by default. E2E and title-agent runs use a temporary,
   // repo-local Codex home so their rollout/history state stays isolated. A title agent copies the
@@ -820,36 +824,60 @@ async function startLocalAcpProtocol<T>(
       options.codexProfile?.profile.profile.mode === 'chatgpt'
         ? await registerCodexProfileProcess(options.codexProfile.profile)
         : undefined;
+    const releaseAgentProfile = options.agentProfile
+      ? await registerAgentProfileProcess(options.agentProfile.profile, { directNative: true })
+      : undefined;
     let closeBroker: (() => Promise<void>) | undefined;
     const releaseResources = async () => {
       await closeBroker?.();
       await releaseProfile?.();
+      await releaseAgentProfile?.();
     };
     try {
-      const prepared = options.codexProfile
-        ? await codexProfileSpawnEnvironment(options.codexProfile, envWithAcpStartup)
-        : { env: envWithAcpStartup, close: undefined };
-      closeBroker = prepared.close;
-      if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+      let spawnEnv = envWithAcpStartup;
+      let spawnArgs = [...attemptArgs];
+      if (options.codexProfile) {
+        const prepared = await codexProfileSpawnEnvironment(
+          options.codexProfile,
+          envWithAcpStartup
+        );
+        spawnEnv = prepared.env;
+        closeBroker = prepared.close;
+      } else if (options.agentProfile) {
+        const prepared = await agentProfileSpawnEnvironment(
+          options.agentProfile,
+          envWithAcpStartup
+        );
+        spawnEnv = prepared.env;
+        spawnArgs = [...attemptArgs, ...prepared.extraArgs];
+      }
+      if (releaseProfile) spawnEnv.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
       agentProcess = spawnAcpProcess({
         cliType: options.cliType,
         agentType: options.agentType,
         workdir: options.workdir,
-        env: prepared.env,
+        env: spawnEnv,
         command: launch.command,
-        args: [...attemptArgs],
+        args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
+      releaseAgentProfile?.recordNativePid(agentProcess.pid);
       agentProcess.once('exit', () => {
         void releaseResources().catch(() => {});
       });
       agentProcess.once('error', () => {
         void (
-          agentProcess.pid === undefined ? releaseProfile?.abandonBeforeSpawn() : releaseResources()
+          agentProcess.pid === undefined
+            ? Promise.all([
+                releaseProfile?.abandonBeforeSpawn(),
+                releaseAgentProfile?.abandonBeforeSpawn(),
+              ])
+            : releaseResources()
         )?.catch(() => {});
       });
     } catch (error) {
       await releaseProfile?.abandonBeforeSpawn();
+      await releaseAgentProfile?.abandonBeforeSpawn();
       await releaseResources();
       // Synchronous spawn failure (e.g. spawnImpl throws). Async ENOENT/EACCES
       // surface later via the startup monitor and are captured in the catch below.
@@ -1092,3 +1120,10 @@ import {
   registerCodexProfileProcess,
   type CodexProfileExecution,
 } from './codex-profile-runtime';
+import {
+  agentProfileEnvironment,
+  agentProfileLaunchArgs,
+  agentProfileSpawnEnvironment,
+  registerAgentProfileProcess,
+  type AgentProfileExecution,
+} from './agent-profile-runtime';

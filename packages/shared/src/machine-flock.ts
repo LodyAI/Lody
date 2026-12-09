@@ -5,6 +5,13 @@ import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provid
 import type { RateLimit } from 'acp-extension-core';
 import { CodexAuthProfileSchema, assertManagedCodexProfileConfig } from './codex-auth-profile';
 import {
+  AgentAccountProfileSchema,
+  assertManagedAgentAccountProfileConfig,
+  encodeAgentAccountProfileConfig,
+  stripAgentAccountProfileLegacyEnvGuard,
+  stripAgentAccountProfileLegacyGuard,
+} from './agent-account-profile';
+import {
   getAcpCapabilityCacheKey,
   hasBuiltinRuntimeOverrideValues,
   hasPersistedBuiltinRuntimeOverrides,
@@ -1328,6 +1335,25 @@ export function deleteAgentConfigFromFlock(
   return true;
 }
 
+export function clearProviderRateLimitsFromFlock(
+  flock: MachineFlockWritableFlock,
+  agentConfigId: AgentConfigId,
+  nowMs: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, {
+    families: ['rateLimit'],
+  });
+  const rateLimitKeys = getProviderRateLimitKeys(rows, agentConfigId);
+  if (rateLimitKeys.length === 0) {
+    return false;
+  }
+  for (const rateLimitKey of rateLimitKeys) {
+    flock.delete(rateLimitKey, nowMs);
+  }
+  flock.commit();
+  return true;
+}
+
 export function getMachineFlockSessionLaunchConfig(
   rows: MachineFlockRowMap,
   sessionId: SessionId
@@ -1349,6 +1375,12 @@ export function buildSessionLaunchConfig(
   if (input.magpieGatewayUrl !== undefined)
     config.magpieGatewayUrl = normalizeMagpieGateway(input.magpieGatewayUrl);
   if (input.codexAuth) config.codexAuth = CodexAuthProfileSchema.parse(input.codexAuth);
+  if (input.accountProfile) {
+    config.accountProfile = AgentAccountProfileSchema.parse(input.accountProfile);
+  }
+  if (input.profileSharedAssets === true && (config.codexAuth || config.accountProfile)) {
+    config.profileSharedAssets = true;
+  }
   if (input.customAcp) {
     config.customAcp = input.customAcp;
   }
@@ -1373,6 +1405,8 @@ export function mergeSessionLaunchConfig(
 ): SessionLaunchConfig | undefined {
   return buildSessionLaunchConfig({
     codexAuth: primary?.codexAuth ?? fallback?.codexAuth,
+    accountProfile: primary?.accountProfile ?? fallback?.accountProfile,
+    profileSharedAssets: primary?.profileSharedAssets ?? fallback?.profileSharedAssets,
     magpieGatewayUrl: primary?.magpieGatewayUrl ?? fallback?.magpieGatewayUrl,
     customAcp: primary?.customAcp ?? fallback?.customAcp,
     runtimeOverrides: primary?.runtimeOverrides ?? fallback?.runtimeOverrides,
@@ -1445,11 +1479,11 @@ export function writeMachineFlockRowToFlock(
   }
   const persisted =
     normalized.key[0] === 'agentConfig'
-      ? encodeCodexProfileConfig(normalized.value as AgentConfigMeta)
+      ? encodeAgentAccountProfileConfig(normalized.value as AgentConfigMeta)
       : normalized.key[0] === 'providerSetup'
         ? {
             ...(normalized.value as ProviderSetupTask),
-            config: encodeCodexProfileConfig((normalized.value as ProviderSetupTask).config),
+            config: encodeAgentAccountProfileConfig((normalized.value as ProviderSetupTask).config),
           }
         : normalized.value;
   flock.set(normalized.key, persisted, nowMs);
@@ -1774,6 +1808,18 @@ const normalizeSessionLaunchConfig = (value: unknown): SessionLaunchConfig | und
     const profile = CodexAuthProfileSchema.safeParse(value.codexAuth);
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
+  }
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && (config.codexAuth || config.accountProfile)) {
+      config.profileSharedAssets = true;
+    }
   }
   if (!isMissing(value.magpieGatewayUrl)) {
     if (!isMagpieGatewayUrl(value.magpieGatewayUrl)) return undefined;
@@ -2152,6 +2198,32 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     }
   }
 
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+    const stripped = stripAgentAccountProfileLegacyGuard(config.agentType, config.runtimeOverrides);
+    if (stripped) config.runtimeOverrides = stripped;
+    else delete config.runtimeOverrides;
+    config.env = stripAgentAccountProfileLegacyEnvGuard(config.agentType, config.env);
+  }
+
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && (config.codexAuth || config.accountProfile)) {
+      config.profileSharedAssets = true;
+    }
+  }
+
+  if (config.codexAuth || config.accountProfile) {
+    try {
+      assertManagedAgentAccountProfileConfig(config);
+    } catch {
+      return undefined;
+    }
+  }
+
   return config;
 };
 
@@ -2469,7 +2541,7 @@ export function writeSorbetStoreMirrorToFlock(
   return changed;
 }
 
-import { encodeCodexProfileConfig, CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from './codex-auth-profile';
+import { CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from './codex-auth-profile';
 
 export function getMachineFlockMemories(
   rows: MachineFlockRowMap,
