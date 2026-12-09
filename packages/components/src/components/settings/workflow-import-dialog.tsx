@@ -170,7 +170,6 @@ export function WorkflowImportDialog(props: DialogProps) {
       {...props}
       configs={configs}
       machines={machines}
-      userId={userId}
       canManageMachine={canManageMachine}
     />
   );
@@ -185,12 +184,10 @@ export function WorkflowImportDialogView({
   onApplied,
   configs,
   machines,
-  userId,
   canManageMachine,
 }: DialogProps & {
   configs: readonly AgentConfigMeta[];
   machines: ReadonlyMap<MachineId, MachineViewMeta>;
-  userId: string | null;
   /** A workflow may only be installed on a machine whose resources this person manages. */
   canManageMachine: (machineId: MachineId) => boolean;
 }) {
