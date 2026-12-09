@@ -3366,6 +3366,8 @@
   "sessions.browser.connection.closed": "预览已停止",
   "sessions.browser.connection.closedDetail": "远端分享已停止。",
   "sessions.browser.connection.connecting": "正在创建预览链接…",
+  "sessions.browser.connection.copyError": "复制错误",
+  "sessions.browser.connection.copyErrorFailed": "复制错误信息失败",
   "sessions.browser.connection.copyNewLink": "复制新链接",
   "sessions.browser.connection.creatingDetail": "正在为此 localhost 目标创建远端分享链接。",
   "sessions.browser.connection.enterConsent": "回车即授权此 localhost 目标；持有链接的人均可访问。",

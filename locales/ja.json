@@ -3301,6 +3301,8 @@
   "sessions.browser.connection.closed": "プレビュー停止",
   "sessions.browser.connection.closedDetail": "リモート共有が停止されました。",
   "sessions.browser.connection.connecting": "プレビューリンクを作成中…",
+  "sessions.browser.connection.copyError": "エラーをコピー",
+  "sessions.browser.connection.copyErrorFailed": "エラーのコピーに失敗しました",
   "sessions.browser.connection.copyNewLink": "新しいリンクをコピー",
   "sessions.browser.connection.creatingDetail": "この localhost ターゲット用のリモート共有リンクを開いています。",
   "sessions.browser.connection.enterConsent": "Enter キーでこの localhost ターゲットを承認します。リンクを知っている人は誰でもアクセスできるようになります。",

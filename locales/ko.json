@@ -3301,6 +3301,8 @@
   "sessions.browser.connection.closed": "미리보기 중지됨",
   "sessions.browser.connection.closedDetail": "원격 공유가 중지되었습니다.",
   "sessions.browser.connection.connecting": "미리보기 링크 생성 중…",
+  "sessions.browser.connection.copyError": "오류 복사",
+  "sessions.browser.connection.copyErrorFailed": "오류를 복사하지 못했습니다",
   "sessions.browser.connection.copyNewLink": "새 링크 복사",
   "sessions.browser.connection.creatingDetail": "이 localhost 대상에 대한 원격 공유 링크를 여는 중입니다.",
   "sessions.browser.connection.enterConsent": "Enter 키를 누르면 이 localhost 대상을 승인합니다. 링크가 있는 사람은 누구나 접근할 수 있습니다.",
