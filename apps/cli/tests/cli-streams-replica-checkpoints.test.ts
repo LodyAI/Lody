@@ -27,7 +27,7 @@ import { LoroRepo } from 'loro-repo';
 import {
   createCliSqliteRepoStore,
   createCliIncompleteRecoveryStore,
-  hasPersistedFlockRemoteState,
+  hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
   ProcessDocumentRemoteCursorStore,
   type CliSqliteRepoStore,
@@ -401,7 +401,8 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
     const local = await daemon.repo.openFlockDoc(docId);
     local.flock.set(['project', 'locally-authored'], 'local');
     await daemon.repo.flush();
-    expect(hasPersistedFlockRemoteState(daemon.store.dbPath, docId)).toBe(false);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, docId)).toBe(false);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, undefined)).toBe(false);
     const remote = new Flock('remote');
     remote.set(['project', 'remote-project'], 'remote');
     createStreamsServer(remote.exportFile());
@@ -409,12 +410,16 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
       (await withTransport(daemon, (adapter) => adapter.syncFlockDoc(docId, local.flock))).ok
     ).toBe(true);
     expect(local.flock.get(['project', 'remote-project'])).toBe('remote');
-    expect(hasPersistedFlockRemoteState(daemon.store.dbPath, docId)).toBe(true);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, docId)).toBe(true);
+    createStreamsServer(metaSnapshotWithA());
+    expect((await syncMeta(daemon)).ok).toBe(true);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, undefined)).toBe(true);
     await closeCliProcess(daemon);
     const restarted = await openCliProcess();
-    expect(hasPersistedFlockRemoteState(restarted.store.dbPath, docId)).toBe(true);
+    expect(hasPersistedCatalogRemoteState(restarted.store.dbPath, docId)).toBe(true);
+    expect(hasPersistedCatalogRemoteState(restarted.store.dbPath, undefined)).toBe(true);
     await restarted.store.storageAdapter.deleteFlockDoc?.(docId);
-    expect(hasPersistedFlockRemoteState(restarted.store.dbPath, docId)).toBe(false);
+    expect(hasPersistedCatalogRemoteState(restarted.store.dbPath, docId)).toBe(false);
   });
 
   it('bootstraps a process that hydrated before another process advanced the shared file', async () => {

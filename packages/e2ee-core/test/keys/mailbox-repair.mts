@@ -14,7 +14,7 @@ try {
           genesis: f.context.genesis,
           ledger: f.ledger,
         });
-        const recipient = Result.getOrThrow(host.bind(f.phone.publicKey));
+        const recipient = Result.getOrThrow(host.bind(f.phone.deviceId));
         yield* Effect.promise(
           () =>
             new Promise<void>((resolve) => {

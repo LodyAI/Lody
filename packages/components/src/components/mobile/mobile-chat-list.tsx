@@ -34,6 +34,7 @@ import {
   countOpenedByTreeRoots,
   pinnedFirstRootRank,
   placeOpenedSessionsWithOpeners,
+  resolveSidebarRowParentId,
 } from '@/lib/session-opened-by-tree';
 import {
   sidebarCollapsedOpenedBySessionsAtom,
@@ -140,8 +141,7 @@ export const MOBILE_CHAT_PREVIEW_MAX_ROOTS = 5;
    that decides what renders. */
 const CHAT_OPENED_BY_TREE_ACCESSORS = {
   getId: (chat: MobileConversationItem) => chat.id,
-  getOpenedBySessionId: (chat: MobileConversationItem) =>
-    chat.openedByRowSessionId ?? chat.openedBySessionId,
+  getOpenedBySessionId: resolveSidebarRowParentId,
 } as const;
 
 /* Per-bucket preview state. Owned by `MobileChatList` (one flag per bucket id)

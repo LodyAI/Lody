@@ -19,7 +19,7 @@ clipboard writes to Electron 44's asynchronous API and raises the macOS floor to
 ## Decision and evidence
 
 Keep DSH on the host's `process.execPath` with `ELECTRON_RUN_AS_NODE=1`, preserving
-the [bundled-runtime decision](2026-09-16-dsh-bundled-node-runtime.md). Change the
+the bundled-runtime decision. Change the
 desktop pin and its exact release-age exception to 44.7.0, without exempting later
 Electron versions. The existing electron-vite 6.0.0-beta.5 target table already
 maps Electron 44 to Node 24.18 and Chromium 152.
@@ -36,7 +36,7 @@ encode PNG, construct a MIME-typed `ClipboardItem`, and await `clipboard.write`
 before returning success. Rejections remain recoverable IPC results. This completes
 the deferred image migration from the [API preparation](2026-09-13-electron-api-preparation.md).
 
-This supersedes the runtime selection in the [Electron 43 decision](../process/2026-09-30-electron-43-runtime.md),
+This supersedes the runtime selection in the Electron 43 decision,
 including its macOS 12 support. The [native interaction Spec](../../../../specs/desktop-native-interactions.md)
 remains draft. The [Harness upgrade](../feature/2026-10-09-dsh-harness-upgrade.md)
 had left the packaged desktop path unverified.

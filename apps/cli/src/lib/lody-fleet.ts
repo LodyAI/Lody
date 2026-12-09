@@ -1,4 +1,10 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
+import { projectConfigStore } from '../plugins/project-config-store';
+import { makePluginApproval } from '../plugins/plugin-control-approval';
+import {
+  composeMachineHostDispatch,
+  type ResolveStandalonePluginOperation,
+} from '../plugins/workflow/daemon-command-executor';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
@@ -8,17 +14,18 @@ import { worktreeGitLegacy } from '@/session/worktree/git-execution-legacy';
 import type {
   LocalE2eeResetRequest,
   LocalE2eeResetResponse,
-  LocalE2eePairingRequest,
-  LocalE2eePrepareReply,
+  LocalE2eePairingRequestV2,
+  LocalE2eePrepareReplyV2,
   LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
-import { initCliAnalytics } from '@/lib/analytics/posthog';
+import { initCliAnalytics, setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
+import { TonboHoldManager } from '@/lib/tonbo-hold';
 import type { CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
   startLocalIpcSocketServers,
@@ -116,6 +123,7 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import type { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
+import type { PluginRuntime } from '../plugins/plugin-runtime';
 import { Effect } from 'effect';
 import { ScheduleConfigurationError } from './schedules/schedule-engine';
 import {
@@ -188,6 +196,9 @@ function keepsEncryptedMode(
 }
 
 export class LodyFleet {
+  private readonly resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
+  private pluginWorkspaceId?: string;
+  private plugins?: PluginRuntime;
   private readonly logger: Logger;
   private readonly builtinAgentConfigCliTypes: CliType[];
   private readonly supportRegistryAgentTypes: string[];
@@ -215,6 +226,7 @@ export class LodyFleet {
   ) => Promise<string>;
   private readonly prStatusPoller: PrStatusPollerShape;
   private readonly workspaceWatchCoordinator: WorkspaceWatchCoordinator;
+  private readonly tonboHold: TonboHoldManager;
 
   private readonly runtimes = new Map<string, WorkspaceRuntimeState>();
   private readonly startInFlight = new Map<string, Promise<void>>();
@@ -251,7 +263,11 @@ export class LodyFleet {
   private hasControlOfflineIssue = false;
   private hasControlReconnectingIssue = false;
   private lastConnectivity: CliRuntimeConnectivity | null = null;
+  private static readonly REJECTED_MACHINE_ACCESS_TIMEOUT_MS = 15_000;
   private invalidTokenReported = false;
+  private pairedMachineRemoval?: Promise<void>;
+  private rejectedMachineAccessSettlement?: Promise<void>;
+  private rejectedMachineAccessAbort?: AbortController;
   private lastCachedWorkspaceSignature: string | null = null;
   private remoteBridgeOfflineTimer: NodeJS.Timeout | null = null;
   private remoteBridgeOfflineRefused = false;
@@ -277,6 +293,7 @@ export class LodyFleet {
   private reconcileRetryDelayMs = 0;
 
   constructor(options: {
+    resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
     logger: Logger;
     builtinAgentConfigCliTypes: CliType[];
     supportRegistryAgentTypes?: string[];
@@ -297,7 +314,9 @@ export class LodyFleet {
     ) => Promise<string>;
     onFatalAuthFailure?: (error: Error) => void;
     onProcessLifecycleAction?: (action: MachineProcessLifecycleAction) => void;
+    tonboHold?: TonboHoldManager;
   }) {
+    this.resolveStandalonePluginOperation = options.resolveStandalonePluginOperation;
     this.logger = options.logger;
     this.builtinAgentConfigCliTypes = options.builtinAgentConfigCliTypes;
     this.supportRegistryAgentTypes = options.supportRegistryAgentTypes ?? [];
@@ -349,22 +368,18 @@ export class LodyFleet {
       logger: this.logger,
     });
     this.workspaceWatchCoordinator = new WorkspaceWatchCoordinator(this.logger);
+    this.tonboHold = options.tonboHold ?? new TonboHoldManager({ logger: this.logger });
   }
 
   async start(): Promise<void> {
+    this.tonboHold.markActivity('daemon-start');
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
+      setCliAnalyticsUserId(this.userId);
       initCliAnalytics();
     }
     this.memoryPressure.start();
-    // Await the first calibration attempt before time-sensitive operations (heartbeats, unread
-    // detection). Local platform: no time server; getServerNow() falls back to
-    // the local clock.
-    if (this.startupTimeSync) {
-      this.runtimeStateReporter.setStartupStage('sync-time');
-      await this.startupTimeSync;
-    }
 
     const localProbeConfig: LocalProbeConfig = {
       machineId: this.machineId,
@@ -375,6 +390,18 @@ export class LodyFleet {
 
     this.runtimeStateReporter.setStartupStage('fleet-start');
     const localControlConfig: LocalSessionControlConfig = {
+      approvePluginAction: makePluginApproval(),
+      dispatchPlugin: async ({ command, encryptedWorkspaceId }) => {
+        if (encryptedWorkspaceId !== undefined) {
+          const runtime = this.runtimes.get(encryptedWorkspaceId);
+          if (!runtime) throw Error('Encrypted workspace not running');
+          return runtime.lody.dispatchEncryptedPluginControl(command);
+        }
+        if (!this.plugins) throw new Error('Plugin host unavailable');
+        const { Registry } = await import('../plugins/workflow/plugin-registry');
+        if (!this.plugins || this.stopped) throw new Error('Plugin host unavailable');
+        return this.plugins.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(command)));
+      },
       machineId: this.machineId,
       logger: this.logger,
       dispatchSession: async (message, options) =>
@@ -435,6 +462,15 @@ export class LodyFleet {
               },
               localOnly: this.localPlatform,
               requesterSessionId: message.requesterSessionId as SessionId | undefined,
+              authorizeMember: async ({ ownerId, machineId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: runtime.workspace.id as WorkspaceId,
+                  machineId: (machineId ?? this.machineId) as MachineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
             },
             message.command
           );
@@ -490,6 +526,14 @@ export class LodyFleet {
       }),
     ]);
 
+    // Await the first server-time calibration after local sockets are bound so
+    // Electron/CLI probes and the local Loro data plane can connect immediately,
+    // while still calibrating before time-sensitive heartbeats and unread detection.
+    if (this.startupTimeSync) {
+      this.runtimeStateReporter.setStartupStage('sync-time');
+      await this.startupTimeSync;
+    }
+
     // Start the PR poller BEFORE any workspace runtime can connect: the
     // local-first catalog bootstrap below registers each workspace with the
     // poller as it connects, and registration on a not-yet-started poller is
@@ -502,13 +546,43 @@ export class LodyFleet {
       // D-O14: the single implicit workspace is provisioned before bootstrap
       // so a first run and a restart take the same path.
       await traceAsync(this.logger, 'startup.local_workspace_provision', undefined, async () => {
-        await ensureImplicitLocalWorkspace({
+        const workspace = await ensureImplicitLocalWorkspace({
           catalog: this.localWorkspaceCatalog,
           identity: { userId: this.userId, createdAt: new Date(getServerNow()).toISOString() },
           machineId: this.machineId,
           machineName: this.machineName,
           logger: this.logger,
         });
+        if (workspace.role === 'owner' && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
+          const plugin = await import('../plugins/plugin-runtime').catch(() => {
+            this.logger.warn('Plugin runtime unavailable');
+            return undefined;
+          });
+          if (!plugin || this.stopped) return;
+          const { makePluginRuntime, Registry } = plugin;
+          const daemon = makePluginRuntime(
+            path.join(getLodyDataDir(), 'plugins', encodeURIComponent(workspace.id)),
+            workspace.id,
+            this.machineId,
+            (m) => this.logger.warn(m),
+            undefined,
+            composeMachineHostDispatch(this.resolveStandalonePluginOperation),
+            async (frame) =>
+              (await this.runtimes.get(workspace.id)?.lody.admitPluginEvent(frame)) ?? false,
+            projectConfigStore(
+              () => this.runtimes.get(workspace.id)?.lody.documentManager,
+              workspace.id as WorkspaceId,
+              this.machineId
+            )
+          );
+          this.pluginWorkspaceId = workspace.id;
+          this.plugins = daemon;
+          void daemon.runPromise(Effect.flatMap(Registry, (r) => r.start)).catch(async () => {
+            if (this.plugins === daemon) this.plugins = undefined;
+            this.logger.warn('Plugin catalog unavailable');
+            await daemon.dispose().catch(() => this.logger.warn('Plugin cleanup failed'));
+          });
+        }
       });
     }
 
@@ -636,21 +710,32 @@ export class LodyFleet {
         void this.handleRemoteBridgeOffline();
         this.settleFirstRemoteWorkspaceList();
         const error = new Error(message);
-        if (!initialResolved) {
-          initialResolved = true;
-          if (options.waitForInitial) {
+        const duringStartup = !initialResolved;
+        initialResolved = true;
+        const finish = () => {
+          if (duringStartup && options.waitForInitial) {
             reject(error);
           } else {
-            this.onFatalAuthFailure?.(error);
-            resolve();
+            if (!this.stopped) this.onFatalAuthFailure?.(error);
+            if (duringStartup) resolve();
           }
+        };
+        if (this.cloudPort.e2eeMachineScope) {
+          void this.settleRejectedMachineAccess()
+            .catch((cause: unknown) =>
+              this.logger.warn(
+                `[fleet] Machine access cleanup failed: ${formatErrorMessage(cause)}`
+              )
+            )
+            .finally(finish);
         } else {
-          this.onFatalAuthFailure?.(error);
+          finish();
         }
       };
 
       const unsubscribe = this.cloudPort.access.watchWorkspaceAccess(
         (result) => {
+          if (this.invalidTokenReported) return;
           if (result.status === 'unauthorized') {
             rejectRemoteAuthentication(result.reason);
             return;
@@ -752,6 +837,159 @@ export class LodyFleet {
     });
   }
 
+  private awaitRejectedAccessBounded(
+    work: Promise<unknown>,
+    timeoutMs: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (signal.aborted) {
+      void work.catch(() => undefined);
+      return Promise.resolve();
+    }
+    if (timeoutMs <= 0) {
+      void work.catch(() => undefined);
+      return Promise.reject(new Error('Timed out settling rejected machine access'));
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = () => done(resolve);
+      const timer = setTimeout(() => {
+        done(() => reject(new Error('Timed out settling rejected machine access')));
+      }, timeoutMs);
+      timer.unref?.();
+      signal.addEventListener('abort', onAbort, { once: true });
+      void work.then(
+        () => done(resolve),
+        (cause: unknown) => done(() => reject(cause))
+      );
+    });
+  }
+
+  private settleRejectedMachineAccess(): Promise<void> {
+    if (this.rejectedMachineAccessSettlement) return this.rejectedMachineAccessSettlement;
+    const abort = new AbortController();
+    this.rejectedMachineAccessAbort = abort;
+    if (this.stopped) abort.abort();
+    const settlement = this.runSettleRejectedMachineAccess(abort.signal).finally(() => {
+      if (this.rejectedMachineAccessAbort === abort) this.rejectedMachineAccessAbort = undefined;
+      if (this.rejectedMachineAccessSettlement === settlement) {
+        this.rejectedMachineAccessSettlement = undefined;
+      }
+    });
+    this.rejectedMachineAccessSettlement = settlement;
+    return settlement;
+  }
+
+  private async runSettleRejectedMachineAccess(signal: AbortSignal): Promise<void> {
+    const scope = this.cloudPort.e2eeMachineScope;
+    const cloud = this.cloudPort.e2ee;
+    if (!scope || !cloud || this.stopped || signal.aborted) return;
+    this.parkForPairing(scope.workspaceId);
+    const deadline = Date.now() + LodyFleet.REJECTED_MACHINE_ACCESS_TIMEOUT_MS;
+    const remainingMs = () => Math.max(0, deadline - Date.now());
+    const waitBounded = (work: Promise<unknown>): Promise<void> =>
+      this.awaitRejectedAccessBounded(work, remainingMs(), signal);
+
+    if (this.pairedMachineRemoval) {
+      await waitBounded(this.pairedMachineRemoval);
+      return;
+    }
+    const running = this.runtimes.get(scope.workspaceId);
+    if (running) {
+      await waitBounded(running.lody.settleRejectedMachineAccess());
+      return;
+    }
+    const inFlight = this.startInFlight.get(scope.workspaceId);
+    if (inFlight) {
+      await waitBounded(inFlight.catch(() => undefined));
+    }
+    if (this.stopped || signal.aborted) return;
+    if (this.pairedMachineRemoval) {
+      await waitBounded(this.pairedMachineRemoval);
+      return;
+    }
+    const started = this.runtimes.get(scope.workspaceId);
+    if (started) {
+      await waitBounded(started.lody.settleRejectedMachineAccess());
+      return;
+    }
+    if (
+      this.startupCleanupOwners.has(scope.workspaceId) ||
+      this.cleanupOwners.has(scope.workspaceId)
+    ) {
+      await waitBounded(this.retryWorkspaceCleanup(scope.workspaceId));
+      if (
+        this.stopped ||
+        signal.aborted ||
+        this.startupCleanupOwners.has(scope.workspaceId) ||
+        this.cleanupOwners.has(scope.workspaceId)
+      ) {
+        return;
+      }
+    }
+    const { openCliE2eeWorkspaceLegacy } = await import('@/lib/e2ee/workspace-legacy');
+    if (this.stopped || signal.aborted) return;
+    const coldAbort = new AbortController();
+    const onShutdownAbort = () => coldAbort.abort();
+    if (signal.aborted) coldAbort.abort();
+    else signal.addEventListener('abort', onShutdownAbort, { once: true });
+    const coldTimer = setTimeout(() => coldAbort.abort(), remainingMs());
+    coldTimer.unref?.();
+    try {
+      const openPromise = openCliE2eeWorkspaceLegacy({
+        ...scope,
+        machineId: this.machineId,
+        accountId: this.userId,
+        cloud,
+        onUnavailable: () => {},
+        signal: coldAbort.signal,
+      });
+      let workspace: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+      const cancelPendingOpen = () => {
+        coldAbort.abort();
+        void openPromise.then(
+          (opened) => opened.close().catch(() => undefined),
+          () => undefined
+        );
+      };
+      try {
+        await waitBounded(
+          openPromise.then((opened) => {
+            workspace = opened;
+          })
+        );
+      } catch (cause) {
+        cancelPendingOpen();
+        throw cause;
+      }
+      if (!workspace) {
+        cancelPendingOpen();
+        return;
+      }
+      if (this.stopped || signal.aborted) {
+        coldAbort.abort();
+        await workspace.close();
+        return;
+      }
+      try {
+        await waitBounded(workspace.settleRejectedMachineAccess());
+      } finally {
+        coldAbort.abort();
+        await workspace.close();
+      }
+    } finally {
+      clearTimeout(coldTimer);
+      signal.removeEventListener('abort', onShutdownAbort);
+    }
+  }
+
   async prepareForShutdown(): Promise<void> {
     const releases = [...this.runtimes.values()].map(({ lody }) => lody.prepareForShutdown());
     await Promise.allSettled(releases);
@@ -789,6 +1027,7 @@ export class LodyFleet {
 
   private async shutdownOnce(): Promise<void> {
     this.stopped = true;
+    this.rejectedMachineAccessAbort?.abort();
     this.settleFirstRemoteWorkspaceList();
     this.stopRuntimeStateLoop();
     this.memoryPressure.stop();
@@ -799,6 +1038,7 @@ export class LodyFleet {
     // Host lease remains held until this shutdown barrier completes.
     const localServicesStopped = Promise.allSettled([
       stopLocalIpcSocketServers(),
+      this.plugins?.dispose(),
       stopLocalTerminalServer(),
       stopLocalLoroDataPlaneServer(),
       stopLodyMcpHttpServer(),
@@ -866,11 +1106,17 @@ export class LodyFleet {
       [...this.e2eeActivationInFlight.values()]
         .map((flight) => flight.completion)
         .concat([...this.e2eeResets.values()].map((work) => work.then(() => undefined)))
+        .concat(
+          this.rejectedMachineAccessSettlement
+            ? [this.rejectedMachineAccessSettlement.then(() => undefined)]
+            : []
+        )
     );
     await this.workspaceWatchCoordinator.dispose();
     await this.cloudPort.dispose();
 
     this.terminalPtyService.closeAll();
+    await this.tonboHold.stop();
   }
 
   /**
@@ -1227,7 +1473,9 @@ export class LodyFleet {
       const workspaceStartAt = Date.now();
       try {
         lody = await Lody.create({
+          resolveStandalonePluginOperation: this.resolveStandalonePluginOperation,
           logger: workspaceLogger,
+          localPlugin: workspace.id === this.pluginWorkspaceId ? () => this.plugins : undefined,
           onEncryptedAuthorityConfirmed: (startedAt) =>
             this.confirmEncryptedAuthority(workspace.id, startedAt),
           onEncryptedWindowNotice: (active, window) => {
@@ -1261,6 +1509,14 @@ export class LodyFleet {
           onEncryptedAccessLost: async (owner, reason) => {
             // Either loss stops this owner and any start still in flight for it.
             accessLost = true;
+            if (this.cloudPort.e2eeMachineScope?.workspaceId === workspace.id) {
+              const removal = owner.encryptedRemovalCleanup();
+              this.pairedMachineRemoval = removal;
+              const release = () => {
+                if (this.pairedMachineRemoval === removal) this.pairedMachineRemoval = undefined;
+              };
+              void removal.then(release, release);
+            }
             const state = this.runtimes.get(workspace.id);
             if (!state || state.lody === owner) {
               // Only a removed member loses the workspace. A revoked machine identity
@@ -1269,8 +1525,16 @@ export class LodyFleet {
               if (reason === 'member-removed') this.desiredWorkspaces.delete(workspace.id);
               else this.parkForPairing(workspace.id);
             }
-            if (state?.lody === owner) await this.stopWorkspace(workspace.id);
-            else await owner.cleanup();
+            if (state?.lody === owner) {
+              try {
+                await this.stopWorkspace(workspace.id);
+              } catch (cause) {
+                if (!owner.documentManager?.canDrainDeferredEncryptedCleanup?.(cause)) throw cause;
+                await owner.documentManager.waitForDeferredEncryptedCleanup(cause);
+                await this.retryWorkspaceCleanup(workspace.id);
+                this.refreshRuntimeState();
+              }
+            } else await owner.cleanup();
           },
           builtinAgentConfigCliTypes: this.builtinAgentConfigCliTypes,
           supportRegistryAgentTypes: this.supportRegistryAgentTypes,
@@ -1321,6 +1585,7 @@ export class LodyFleet {
           genesisHash: workspace.genesisHash,
           workspaceSlug: workspace.slug ?? undefined,
           readWorkspaceAccess: () => this.readWorkspaceAccess(workspace.id),
+          tonboHold: this.tonboHold,
           token: this.cliToken,
           userId: this.userId,
           machineId: this.machineId,
@@ -1416,7 +1681,18 @@ export class LodyFleet {
                 machineName: this.machineName,
               },
               localOnly: this.localPlatform,
+              isEncryptedWorkspace: workspace.contentMode === 'e2ee',
+              tonboHold: this.tonboHold,
               authorize: (request) => startedLody.authorizeScheduleExecution(request),
+              authorizeMember: async ({ ownerId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: workspace.id as WorkspaceId,
+                  machineId: this.machineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
               logger: workspaceLogger,
               hasSessionWork: (sessionId) => startedLody.hasAutomationSessionWork(sessionId),
               dispatchQuotaSchedule: async (run, prepared) => {
@@ -2591,8 +2867,8 @@ export class LodyFleet {
   }
 
   private async dispatchLocalE2eePairing(
-    message: LocalE2eePairingRequest
-  ): Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse> {
+    message: LocalE2eePairingRequestV2
+  ): Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse> {
     if (
       this.stopped ||
       this.localPlatform ||
@@ -2643,16 +2919,13 @@ export class LodyFleet {
       workspaceId: workspace.id,
       genesisHash: message.genesisHash,
       pairingSessionId: message.pairingSessionId,
-      frontendSigningPublicKey: message.frontendSigningPublicKey,
-      signingPublicKey: message.signingPublicKey,
+      approverDeviceId: message.approverDeviceId,
+      approverSigningPublicKey: message.approverSigningPublicKey,
+      deviceId: message.machineDeviceId,
+      checkpointPosition: message.checkpointPosition,
+      checkpointHash: message.checkpointHash,
     };
-    // The ledger handoff is a transport hint, not intent: retries with or without it
-    // join the same flight.
     const intent = JSON.stringify(captured);
-    const ledgerHandoff =
-      message.ledgerRecordsHex && message.ledgerPosition
-        ? { recordsHex: message.ledgerRecordsHex, position: message.ledgerPosition }
-        : undefined;
     let flight = this.e2eeActivationInFlight.get(workspace.id);
     if (flight && flight.intent !== intent) throw new Error('e2ee_binding_conflict');
     if (!flight) {
@@ -2669,12 +2942,14 @@ export class LodyFleet {
           accountId: captured.accountId,
           workspaceId: captured.workspaceId,
           genesisHash: captured.genesisHash,
-          expectedSigningPublicKey: captured.signingPublicKey,
+          expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
-          frontendSigningPublicKey: captured.frontendSigningPublicKey,
+          approverDeviceId: captured.approverDeviceId,
+          approverSigningPublicKey: captured.approverSigningPublicKey,
+          checkpointPosition: captured.checkpointPosition,
+          checkpointHash: captured.checkpointHash,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
-          ledgerHandoff,
         });
         this.waitingForPairing.delete(workspace.id);
         // Activation verified admission and installed the current key; the runtime start
@@ -3042,9 +3317,13 @@ export class LodyFleet {
         return {
           ok: true,
           type: 'local-project/read-file',
-          result: this.localProjectControlService.readProjectFile(rootPath, message.relativePath, {
-            maxBytes: message.maxBytes,
-          }),
+          result: await this.localProjectControlService.readProjectFileAsync(
+            rootPath,
+            message.relativePath,
+            {
+              maxBytes: message.maxBytes,
+            }
+          ),
         };
       }
 
@@ -3170,7 +3449,7 @@ export class LodyFleet {
         return {
           ok: true,
           type: 'worktree/read-file',
-          result: this.localProjectControlService.readWorktreeFile(
+          result: await this.localProjectControlService.readWorktreeFileAsync(
             message.repoFullName,
             message.sessionId,
             message.relativePath,

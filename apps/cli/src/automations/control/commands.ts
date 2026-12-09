@@ -5,7 +5,7 @@ import {
   LODY_MAX_CHAIN_DEPTH,
   normalizeSessionTurnInputConfig,
   type MachineId,
-  type RpcSecretPublicKey,
+  type AnyRpcSecretPublicKey,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -30,7 +30,11 @@ import { ManagedRunsService } from '../runtime/managed-runs';
 import { TERMINAL_STATES as TERMINAL_RECEIPT_STATES } from '../storage/schema';
 import { resolveAutomationCwd } from '../context/exec';
 import { evaluateAutomationProgram } from '../programs/codemode';
-import { configureSessionPolicies, sessionPolicySettings } from '../policies/session';
+import {
+  configureSessionPolicies,
+  sessionPolicySettings,
+  sessionPullRequestOwnerMeta,
+} from '../policies/session';
 import { startDeliveryEpoch, type DeliveryCoordinator } from '../policies/delivery';
 import { readSessionMeta } from '../actions/authorization';
 import { actionActivity, publicActivity, workActivity } from './activities';
@@ -249,6 +253,12 @@ export function createAutomationController(deps: AutomationControlDeps) {
             const enablesDelivery =
               typeof command.settings.autoDeliver === 'object' &&
               typeof previous.autoDeliver !== 'object';
+            let policyMeta = meta;
+            if (meta.parentSessionId) {
+              const ownerRead = await readSessionMeta(lody.documentManager, meta.parentSessionId);
+              if (ownerRead.status === 'ok')
+                policyMeta = sessionPullRequestOwnerMeta(meta, ownerRead.meta);
+            }
             ledger.configureSession(
               () => {
                 if (enablesDelivery) startDeliveryEpoch(ledger, sessionId, lockedNow);
@@ -258,7 +268,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
                   principal,
                   command.settings,
                   lockedNow,
-                  meta
+                  policyMeta
                 );
               },
               sessionId,
@@ -349,7 +359,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
       requesterUserId: string;
       operation: RemoteAutomationOperation;
       proof: RemoteAutomationProof;
-      responseKey: RpcSecretPublicKey;
+      responseKey: AnyRpcSecretPublicKey;
     }) =>
       deps.ownedCall(async () => {
         const verify = deps.verifyRemoteControl;
@@ -403,6 +413,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
               state: view.state,
               nextCheckAt: view.nextCheckAt,
               expiresAt: view.expiresAt,
+              ...(view.lastError ? { lastError: view.lastError } : {}),
               ...(view.continuation
                 ? {
                     continuation: {

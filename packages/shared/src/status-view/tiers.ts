@@ -28,8 +28,37 @@ export type StatusViewTierInput = {
   focusRestoredAt?: number | null;
 };
 
-const finite = (value: number | null | undefined): number | null =>
+const finite = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+export type SessionUnreadRecord = {
+  lastMessageAt?: number | null;
+  unreadMessageAt?: number | null;
+};
+
+/**
+ * Normalizes a persisted `unreadMessageAt` tri-state without coercing
+ * `undefined` (legacy fallback to `lastMessageAt`) into `null` (explicitly quiet).
+ */
+export const normalizeUnreadMessageAt = (value: unknown): number | null | undefined =>
+  value === null ? null : (finite(value) ?? undefined);
+
+/**
+ * Resolves the effective message timestamp that drives human unread indicators.
+ *
+ * - `unreadMessageAt === null`: explicitly quiet (e.g. only Agent-consumed turns).
+ * - Finite `unreadMessageAt`: latest human-alertable turn completion.
+ * - `unreadMessageAt === undefined`: legacy fallback to `lastMessageAt`.
+ */
+export function resolveSessionEffectiveUnreadAt(
+  session: SessionUnreadRecord | null | undefined
+): number | null {
+  if (!session) return null;
+  if (session.unreadMessageAt === null) return null;
+  const unreadAt = finite(session.unreadMessageAt);
+  if (unreadAt !== null) return unreadAt;
+  return finite(session.lastMessageAt);
+}
 
 /**
  * Later and Settled start collapsed so Focus remains the sole active list.
@@ -77,18 +106,20 @@ export function statusViewActivityAt(
 }
 
 /**
- * Unread when the latest message, or an expired snooze, is newer than the read
- * receipt. `lastMessageAt` is the conversation's own message time.
+ * Unread when the latest human-alertable message, or an expired snooze, is newer
+ * than the read receipt. `unreadMessageAt === null` suppresses unread for quiet
+ * Agent-consumed turns; `undefined` falls back to `lastMessageAt`.
  */
 export function statusViewUnread(
   input: {
     lastMessageAt?: number | null;
+    unreadMessageAt?: number | null;
     lastReadAt?: number | null;
     snoozedUntil?: number | null;
   },
   nowMs: number
 ): boolean {
-  const message = finite(input.lastMessageAt);
+  const message = resolveSessionEffectiveUnreadAt(input);
   const woken = expiredSnoozeTimestamp(input.snoozedUntil, nowMs);
   const effective =
     message !== null && woken !== null ? Math.max(message, woken) : (message ?? woken);

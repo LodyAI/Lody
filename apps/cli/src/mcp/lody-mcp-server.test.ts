@@ -53,11 +53,7 @@ import {
   validateTurnModeAndModel,
 } from '@/commands/session';
 
-import {
-  LODY_HELP_FIRST_COMMANDS,
-  LODY_HELP_INSTRUCTIONS,
-  registeredCommandSchemas,
-} from './tool-help';
+import { LODY_HELP_FIRST_COMMANDS, registeredCommandSchemas } from './tool-help';
 import { allDescriptions } from './tool-signature';
 import {
   __lodyMcpServerInternals,
@@ -325,39 +321,6 @@ describe('Lody MCP tool catalog', () => {
     }
   });
 
-  it('serves bounded catalog retry guidance through help for every create/chat tool', async () => {
-    const server = buildLodyMcpServer();
-    const client = new Client({ name: 'retry-guidance-test-client', version: '1.0.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    try {
-      expect(client.getInstructions()).toMatch(
-        /^Lody tools coordinate work across Lody conversations/
-      );
-      expect(client.getInstructions()).toContain(LODY_HELP_INSTRUCTIONS);
-      for (const name of [
-        'lody_session_create',
-        'lody_session_create',
-        'lody_session_chat',
-        'lody_session_chat',
-      ]) {
-        const help = CallToolResultSchema.parse(
-          await client.callTool({ name: 'lody_help', arguments: { command: name } })
-        );
-        const block = help.content.find((item) => item.type === 'text');
-        if (!block || block.type !== 'text') throw new Error('Missing tool help');
-        const { description } = z.object({ description: z.string() }).parse(JSON.parse(block.text));
-        expect(description).toContain('wait at least 5 seconds between attempts');
-        expect(description).toContain('at most 3 total attempts (the initial call plus 2 retries)');
-        expect(description).toContain('reuse the identical request and operationId');
-        expect(description).toContain('do not create a new operationId to retry');
-        expect(description).toContain('let the daemon recover it and await automatic completion');
-      }
-    } finally {
-      await Promise.all([client.close(), server.close()]);
-    }
-  });
-
   // Guards the published names: every name costs eager context in each Lody-started Agent,
   // and paired single/batch or get/list tools are merged into one tool per job.
   it('publishes exactly the merged Lody tool catalog, with no Task family', async () => {
@@ -383,6 +346,8 @@ describe('Lody MCP tool catalog', () => {
       'lody_session_queue',
       'lody_session_status_many',
       'lody_simulator_preview',
+      'lody_today',
+      'lody_today_edit',
       'lody_upload',
     ]);
     expect(names.filter((name) => name.startsWith('lody_task_'))).toEqual([]);
@@ -436,7 +401,7 @@ describe('Lody MCP tool catalog', () => {
           .filter((tool) => tool.annotations?.readOnlyHint === true)
           .map((tool) => tool.name)
           .sort()
-      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation']);
+      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation', 'lody_today']);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -2167,6 +2132,7 @@ describe('session MCP input schemas', () => {
     const data = createLoroSessionData({ sessionId, doc, writer });
     const manager = {
       getOrCreateSessionDoc: async () => ({ sessionData: data, getMessageQueue: async () => [{}] }),
+      openIdleSessionReader: async () => undefined,
     };
     const spy = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(() => {
       throw new Error('Status must not materialize a body');

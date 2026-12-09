@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Effect, Exit, Result, Scope } from 'effect';
 import { IDBFactory } from 'fake-indexeddb';
 import { getFunctionName } from 'convex/server';
@@ -6,15 +7,16 @@ import {
   Bytes,
   hashRecordBytes,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
   signGenesisRecord,
   signLedgerRecord,
   prepareLedgerCommand,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareEpochEnvelope,
   openEpochEnvelope,
   commitEpochKey,
   verifyLedger,
+  deviceByTransportKey,
+  type DeviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -22,8 +24,14 @@ import {
   makeRemoteMachinePairing,
   type RemoteMachineJournal,
 } from '@lody/e2ee-client/remote-machine';
-import type { LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing';
-import type { RemoteMachineStatus, RemoteMachineOffer } from '@lody/shared/e2ee-remote-pairing';
+import type { LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing';
+import {
+  remoteMachineClaimMacV1,
+  verifyRemoteMachineCommandV2,
+  type RemoteMachineStatusV2 as RemoteMachineStatus,
+  type RemoteMachineOfferV2 as RemoteMachineOffer,
+} from '@lody/shared/e2ee-remote-pairing';
+import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature';
 import { remoteMachineStore } from '../src/remote-machine-store';
 import { makePersonalCloudNetwork, hex, raw, type PersonalCloudConnection } from '../src/network';
 
@@ -50,19 +58,39 @@ async function fixture() {
       scope
     )
   );
+  const deviceLedger = await run(Scope.provide(ledgerSignerFor(device), scope));
+  const machineLedger = await run(Scope.provide(ledgerSignerFor(machine), scope));
   const membershipId = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10)));
   const initialKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(42)));
   const signed = await run(
     signGenesisRecord({
-      signer: device,
-      encryptionPublicKey: device.enc,
+      signer: deviceLedger,
       initialKey,
       membershipId,
       userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),
     })
   );
-  let approver = device;
-  const records: Uint8Array[] = [signed.record];
+  let approver = device,
+    approverLedger = deviceLedger;
+  const declaration = await run(
+    signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(
+          Result.getOrThrow(
+            verifyLedger({
+              anchor: signed.genesis,
+              records: [signed.record],
+              checkpoint: { head: hashRecordBytes(signed.record), length: 1 },
+            })
+          ),
+          Result.getOrThrow(Bytes.deviceId(deviceLedger.deviceId)),
+          { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+        )
+      ),
+      deviceLedger
+    )
+  );
+  const records: Uint8Array[] = [signed.record, declaration];
   const verify = (): LedgerView =>
     Result.getOrThrow(
       verifyLedger({
@@ -74,7 +102,9 @@ async function fixture() {
   let view = verify();
   let backendRecords: Uint8Array[] = [...records];
   let offer: RemoteMachineOffer | undefined;
+  let lastCommand: string | undefined;
   let material: LocalE2eePrepareResponse | null = null;
+  let claimMac: string | null = null;
   let phase: RemoteMachineStatus['status'] = 'pending';
   let appendGate: { entered(): void; wait: Promise<void>; done(): void } | undefined;
   let lostAck = false;
@@ -89,6 +119,7 @@ async function fixture() {
     status: phase,
     expiresAt: offer!.expiresAt,
     material,
+    claimMac,
     location: { city: 'Test City', country: 'Test Country' },
     ...(['cancelled', 'expired'].includes(phase) ? { noAdmissionReserved: sent.length === 0 } : {}),
   });
@@ -101,7 +132,9 @@ async function fixture() {
     if (args.workspaceId !== 'workspace-A') throw new Error('wrong workspace');
     if (revokedRefusal) throw { data: { code: 'e2ee_pairing_key_revoked' } };
     if (name === 'e2eeMachinePairing:begin') {
+      expect((args.offer as Record<string, unknown>).claimSecret).toBeUndefined();
       offer = args.offer as RemoteMachineOffer;
+      claimMac = null;
       return reply();
     }
     if (name === 'e2eeMachinePairing:inspect' || name === 'e2eeMachinePairing:authorizeExisting')
@@ -139,13 +172,14 @@ async function fixture() {
   });
   const store = remoteMachineStore('test-remote-machine');
   let unauthorized = false;
-  const make = () =>
-    makeRemoteMachinePairing({
+  const make = (overrides?: { readonly records?: () => Effect.Effect<readonly Uint8Array[]> }) => {
+    const workflow = makeRemoteMachinePairing({
       accountId: 'account-A',
       workspaceId: 'workspace-A',
       genesisRecordHex: hex(signed.record),
       credential: 'credential',
       signer: approver,
+      ledgerSigner: approverLedger,
       endpoints: {
         deploymentUrl: 'https://deployment.example',
         ingressUrl: 'https://ingress.example',
@@ -155,7 +189,8 @@ async function fixture() {
       current: () =>
         unauthorized ? Effect.fail(new Error('e2ee_device_revoked')) : Effect.succeed(view),
       local: (work) => work,
-      records: () => Effect.succeed(records),
+      records: overrides?.records ?? (() => Effect.succeed(records)),
+      appendDuePrefix: () => Effect.void,
       refresh: () =>
         Effect.sync(() => {
           records.splice(0, records.length, ...backendRecords);
@@ -165,17 +200,18 @@ async function fixture() {
         distributionFailure
           ? Effect.fail(new Error('mailbox unavailable'))
           : Effect.gen(function* () {
-              expect(view.inspectState().devices.has(recipient)).toBe(true);
+              expect(recipient).toBe(hex(machineLedger.deviceId));
+              expect(view.inspectState().devices.has(recipient as DeviceIdHex)).toBe(true);
               const context = {
                 genesis: signed.genesis,
                 epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                sender: approver.publicKey,
-                recipient: machine.publicKey,
+                sender: Result.getOrThrow(Bytes.deviceId(approverLedger.deviceId)),
+                recipient: Result.getOrThrow(Bytes.deviceId(machineLedger.deviceId)),
               };
               const frame = yield* prepareEpochEnvelope({
                 context,
                 key: initialKey,
-                signer: approver,
+                signer: approverLedger,
                 ledger: () => Effect.succeed(view),
               });
               const installed = yield* openEpochEnvelope({
@@ -191,44 +227,82 @@ async function fixture() {
               phase = 'ready';
             }),
     });
-  const claim = async () => {
+    return {
+      ...workflow,
+      begin: () =>
+        Effect.tap(workflow.begin(), (started) =>
+          Effect.sync(() => {
+            lastCommand = started.command;
+          })
+        ),
+    };
+  };
+  const claim = async (options?: {
+    readonly claimMac?: string | null;
+    readonly tamperMaterial?: Partial<LocalE2eePrepareResponse>;
+  }) => {
     const proof = await run(
       prepareDeviceAdmission({
         genesis: signed.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(raw(offer!.membershipId))),
         kind: 'machine',
         machineId: 'machine-A',
-        signer: machine,
-        encryptionPublicKey: machine.enc,
+        signer: machineLedger,
       })
     );
     const credentialHash = new Uint8Array(32).fill(0x73);
     const bound = await run(
-      signDeviceCredentialBinding({
-        genesis: signed.genesis,
-        pairingSessionId: raw(offer!.pairingSessionId),
-        signingPublicKey: machine.publicKey,
-        credentialHash,
-        signer: machine,
-      })
+      signDeviceCredentialBindingV2(
+        {
+          genesis: signed.genesis.toBytes(),
+          pairingSessionId: raw(offer!.pairingSessionId),
+          credentialHash,
+        },
+        machineLedger
+      )
     );
-    material = {
+    const nextMaterial: LocalE2eePrepareResponse = {
       ok: true,
+      version: 2,
       type: 'prepare',
       machineId: 'machine-A',
       pairingSessionId: offer!.pairingSessionId,
-      signingPublicKey: hex(machine.publicKey.toBytes()),
-      encryptionPublicKey: hex(machine.enc.toBytes()),
-      possessionSignature: hex(proof.possessionSignature.toBytes()),
+      deviceId: hex(machineLedger.deviceId),
+      possessionEvidenceHex: hex(proof.evidence),
       credentialHash: hex(credentialHash),
-      bindingSignature: hex(bound.toBytes()),
+      bindingSignature: hex(bound),
       protection: 'file',
     };
+    if (options && 'claimMac' in options) {
+      claimMac = options.claimMac ?? null;
+    } else {
+      const encoded = lastCommand?.split('--offer ')[1]?.trim();
+      const parsed = encoded
+        ? await run(
+            verifyRemoteMachineCommandV2(
+              JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+            )
+          )
+        : null;
+      claimMac = parsed?.claimSecret
+        ? await remoteMachineClaimMacV1({
+            claimSecret: parsed.claimSecret,
+            pairingSessionId: offer!.pairingSessionId,
+            genesisHash: offer!.genesisHash,
+            material: nextMaterial,
+          })
+        : null;
+    }
+    material = options?.tamperMaterial
+      ? { ...nextMaterial, ...options.tamperMaterial }
+      : nextMaterial;
     phase = 'claimed';
   };
   const command = async (command: Parameters<typeof prepareLedgerCommand>[2]) => {
-    const proposal = Result.getOrThrow(prepareLedgerCommand(view, device.publicKey, command));
-    backendRecords.push(await run(signLedgerRecord(proposal, device)));
+    const proposal = Result.getOrThrow(
+      prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(deviceLedger.deviceId)), command)
+    );
+    backendRecords.push(await run(signLedgerRecord(proposal, deviceLedger)));
     records.splice(0, records.length, ...backendRecords);
     view = verify();
   };
@@ -242,24 +316,26 @@ async function fixture() {
         scope
       )
     );
+    const personalLedger = await run(Scope.provide(ledgerSignerFor(personal), scope));
     const membership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(20)));
-    const request = await run(
-      prepareJoinRequest({
+    const { request } = await run(
+      prepareMemberJoin({
         genesis: signed.genesis,
         requestId: Result.getOrThrow(Bytes.requestId(membership.toBytes())),
         userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(20))),
-        encryptionPublicKey: personal.enc,
         expiresAt: 9000000000000,
-        signer: personal,
+        signer: personalLedger,
       })
     );
     await command({ _tag: 'AdmitMember', membershipId: membership, request });
     if (role !== 'member') await command({ _tag: 'SetRole', membershipId: membership, role });
     approver = personal;
+    approverLedger = personalLedger;
     return membership;
   };
   return {
     make,
+    machineDeviceId: Result.getOrThrow(Bytes.deviceId(machineLedger.deviceId)),
     holdAppend: () => {
       let entered!: () => void, release!: () => void, done!: () => void;
       const started = new Promise<void>((resolve) => {
@@ -314,6 +390,10 @@ async function fixture() {
     get material() {
       return material!;
     },
+    /** The machine's Ed25519 transport key, which names it in the device table. */
+    get machineKey() {
+      return hex(machine.publicKey.toBytes());
+    },
     close: () => run(Scope.close(scope, Exit.void)),
   };
 }
@@ -338,8 +418,9 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
       admitted: true,
       ready: true,
     });
-    expect(f.view.inspectState().devices.get(f.material.signingPublicKey)?.kind).toBe('machine');
-    expect(f.mailbox).toEqual([{ recipient: f.material.signingPublicKey, epoch: 0 }]);
+    expect(deviceByTransportKey(f.view.inspectState(), f.machineKey)?.kind).toBe('machine');
+    const machine = deviceByTransportKey(f.view.inspectState(), f.machineKey)!;
+    expect(f.mailbox).toEqual([{ recipient: hex(machine.deviceId.toBytes()), epoch: 0 }]);
     expect((await run(workflow.inspect(begin.pairingSessionId))).status).toBe('ready');
   } finally {
     await f.close();
@@ -363,14 +444,22 @@ it('reopens retained command and approval after a committed append loses its ack
     expect(await run(f.store.read())).toEqual(original);
     f.distributionFailure = false;
     const reopened = f.make();
-    expect((await run(reopened.begin())).command).toBe(begin.command);
+    const reopenedBegin = await run(reopened.begin());
+    expect(reopenedBegin.pairingSessionId).toBe(begin.pairingSessionId);
+    const decodeOfferOnly = (cmd: string) => {
+      const { claimSecret: _secret, ...rest } = JSON.parse(
+        Buffer.from(cmd.split('--offer ')[1]!.trim(), 'base64url').toString('utf8')
+      ) as Record<string, unknown>;
+      return rest;
+    };
+    expect(decodeOfferOnly(reopenedBegin.command)).toEqual(decodeOfferOnly(begin.command));
     expect(await run(reopened.approve(begin.pairingSessionId, preview.summary!))).toEqual({
       admitted: true,
       ready: true,
     });
     expect(f.sent).toHaveLength(2);
     expect(f.sent[1]).toEqual(f.sent[0]);
-    expect(f.view.length).toBe(2);
+    expect(f.view.length).toBe(3);
   } finally {
     await f.close();
   }
@@ -412,7 +501,7 @@ it('rejects a claimed identity once its signing key has been revoked, even on ap
     await f.claim();
     const preview = await run(w.inspect(first.pairingSessionId));
     await run(w.approve(first.pairingSessionId, preview.summary!));
-    await f.command({ _tag: 'RevokeDevice', target: f.machine.publicKey });
+    await f.command({ _tag: 'RevokeDevice', target: f.machineDeviceId });
     await expect(run(f.make().approve(first.pairingSessionId, preview.summary!))).rejects.toThrow(
       'e2ee_pairing_key_revoked'
     );
@@ -460,7 +549,7 @@ it.each(['admin', 'member'] as const)(
         ready: true,
       });
       expect(
-        f.view.inspectState().devices.get(f.material.signingPublicKey)?.membershipId.equals(member)
+        deviceByTransportKey(f.view.inspectState(), f.machineKey)?.membershipId.equals(member)
       ).toBe(true);
     } finally {
       await f.close();
@@ -568,7 +657,74 @@ it('resumes the same admission after its waiting caller is interrupted during di
       ready: true,
     });
     expect(f.sent).toEqual([original, original]);
-    expect(f.view.length).toBe(2);
+    expect(f.view.length).toBe(3);
+  } finally {
+    await f.close();
+  }
+});
+
+it('approve and cancel succeed after LedgerFeed.rebase() when raw suffix records are empty', async () => {
+  const f = await fixture();
+  try {
+    const rebased = f.make({ records: () => Effect.succeed([]) });
+    const first = await run(rebased.begin());
+    await f.claim();
+    const preview = await run(rebased.inspect(first.pairingSessionId));
+    expect(await run(rebased.approve(first.pairingSessionId, preview.summary!))).toEqual({
+      admitted: true,
+      ready: true,
+    });
+    // Admission landed while raw suffix is empty after rebase: cancel must settle via hasVerifiedRecordHash.
+    const cancelled = await run(rebased.cancel(first.pairingSessionId));
+    expect(cancelled.status).toBe('cancelled');
+    expect((await run(f.store.read()))?.retired).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects missing, forged, tampered, or reload-orphaned claimMac before admission', async () => {
+  const f = await fixture();
+  try {
+    const w = f.make();
+    const started = await run(w.begin());
+    await f.claim({ claimMac: null });
+    const missing = await run(w.inspect(started.pairingSessionId));
+    expect(missing.macVerified).toBe(false);
+    expect(missing.summary).toBeNull();
+    await expect(run(w.approve(started.pairingSessionId, '00000000'))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+
+    await f.claim({ claimMac: '00'.repeat(32) });
+    const forged = await run(w.inspect(started.pairingSessionId));
+    expect(forged.macVerified).toBe(false);
+    expect(forged.summary).toBeNull();
+    await expect(run(w.approve(started.pairingSessionId, '00000000'))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+
+    await f.claim({ tamperMaterial: { protection: 'os-keystore' } });
+    const tampered = await run(w.inspect(started.pairingSessionId));
+    expect(tampered.macVerified).toBe(false);
+    expect(tampered.summary).toBeNull();
+    await expect(run(w.approve(started.pairingSessionId, '00000000'))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+
+    await f.claim();
+    const valid = await run(w.inspect(started.pairingSessionId));
+    expect(valid.macVerified).toBe(true);
+    expect(valid.summary).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/);
+
+    const reloaded = f.make();
+    const afterReload = await run(reloaded.inspect(started.pairingSessionId));
+    expect(afterReload.macVerified).toBe(false);
+    await expect(run(reloaded.approve(started.pairingSessionId, valid.summary!))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+    expect(f.sent).toEqual([]);
+    expect(f.mailbox).toEqual([]);
   } finally {
     await f.close();
   }

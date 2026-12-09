@@ -1,10 +1,22 @@
 import type { AcpCapabilityAuthority, AcpCapabilityCacheEntry } from '@lody/shared';
 
+export type NativeSteerSupport = 'supported' | 'unsupported' | 'unknown';
+
+export function resolveNativeSteerSupport(
+  authority: AcpCapabilityAuthority,
+  capability: Pick<AcpCapabilityCacheEntry, 'acknowledgedSteer'> | undefined
+): NativeSteerSupport {
+  if (authority !== 'authoritative') return 'unknown';
+  if (capability?.acknowledgedSteer === true) return 'supported';
+  if (capability?.acknowledgedSteer === false) return 'unsupported';
+  return 'unknown';
+}
+
 export function shouldRequestNativeQueueSteer(
   authority: AcpCapabilityAuthority,
   capability: Pick<AcpCapabilityCacheEntry, 'acknowledgedSteer'> | undefined
 ): boolean {
-  return authority === 'authoritative' && capability?.acknowledgedSteer === true;
+  return resolveNativeSteerSupport(authority, capability) === 'supported';
 }
 
 /**

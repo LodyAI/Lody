@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
@@ -12,10 +13,11 @@ import {
   resolveAccountProfileLegacy,
   resolveGitIdentityPreferenceLegacy,
 } from './git-identity-policy';
-import { inspectMachineGitIdentity, type MachineGitIdentity } from './git-identity';
+import { inspectMachineGitIdentityAsync, type MachineGitIdentity } from './git-identity';
 import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
   acquireSessionCredentialsLegacy,
+  createOwnerNativeSessionCredentials,
   nativeSessionCredentials,
   type SessionCredentials,
 } from './session-credentials';
@@ -39,6 +41,7 @@ import {
   ACPSessionId,
   type AcpSessionNotification,
   type AgentConfigCliType,
+  type AgentType,
   type MessageContent,
   SessionStatusFactory,
   MachineId,
@@ -252,6 +255,11 @@ export interface ISession {
   getAcpCapabilities?(): AcpCapabilitiesResult | null;
   getAcpCapabilitySourceVersion?(): string | null;
   getProviderBinding?(): import('./automation-observations').ProviderBinding | undefined;
+  getAgentIdentity?(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  };
   getMemoryBinding?(): SessionConfig['memory'];
   getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
   getMcpMount?(): SessionMcpMount | undefined;
@@ -268,6 +276,7 @@ export interface ISession {
   /** Machine-held inputs that chose this process's directories; synced metadata may differ. */
   getExecutionScope?(): Pick<SessionConfig, 'project' | 'projectRun' | 'parentSessionId'>;
   applyExecutionPlaneLimits(limits: SessionSandboxLimits): Promise<void>;
+  readResourceAccounting?(): Promise<SessionMonitorRuntimeInfo['accounting']>;
   getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo>;
   exec(command: string, args: string[], workdir: string, isAI: boolean): Promise<string>;
   terminate(force?: boolean): Promise<void>;
@@ -312,6 +321,9 @@ export type SessionMonitorRuntimeInfo = {
 };
 
 export interface CreateAgentConfig {
+  withManagedProvider?: (
+    spawn: () => Promise<import('./session-sandbox').SessionProcessHandle>
+  ) => Promise<import('./session-sandbox').SessionProcessHandle>;
   resolveWorktreeProject?: AgentClientOptions['resolveWorktreeProject'];
   resolveAdditionalDirectories?: AgentClientOptions['resolveAdditionalDirectories'];
   cliType: AgentConfigCliType;
@@ -449,6 +461,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   protected token: string;
   private githubTokenManager: CloudGithubTokenManager | null = null;
   private gitCredentialBroker: GitCredentialBroker | null = null;
+  private readonly pluginToolMounts = new WeakMap<ISession, () => boolean>();
+  hasTurnScopedPluginTools(session: ISession) {
+    return this.pluginToolMounts.has(session);
+  }
+  pluginToolMountExpired(session: ISession) {
+    return this.pluginToolMounts.get(session)?.() === false;
+  }
   private readonly sessions = new Map<SessionId, Session>();
   private readonly gitIdentityProfileCache = new Map<
     string,
@@ -462,7 +481,17 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly pendingTerminationPromises = new Map<SessionId, Promise<void>>();
   private readonly sessionSandboxFactory: SessionSandboxFactory;
   private readonly cloudPort: CloudPort;
+  private readonly cloudMachine: boolean;
   readonly mcpAuthentication: McpAuthenticationLegacy;
+  capturePluginToolTurn?: (id: SessionId) =>
+    | {
+        turnId: string;
+        sourceTurnId: string;
+        userId: string;
+        isCurrent(): boolean;
+        executeHostCall: import('../plugins/machine-host-port').DispatchMachineHostCall;
+      }
+    | undefined;
   // Rebalance requests are serialized because the per-session limit is derived from a
   // shared machine-wide budget. This avoids create/exit races briefly applying stale
   // shares of the 90% execution-plane budget. See docs/exec-sandbox.md.
@@ -492,6 +521,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     options: {
       sessionSandboxFactory?: SessionSandboxFactory;
       cloudPort: CloudPort;
+      cloudMachine?: boolean;
       syncAgentSessionArchive?: typeof setLocalAcpSessionArchived;
       now?: () => number;
     }
@@ -505,6 +535,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       throw new Error('SessionManager requires an assembled CloudPort');
     }
     this.cloudPort = options.cloudPort;
+    this.cloudMachine = options.cloudMachine ?? false;
     this.syncAgentSessionArchive = options.syncAgentSessionArchive ?? setLocalAcpSessionArchived;
     this.now = options.now ?? Date.now;
     this.mcpAuthentication = new McpAuthenticationLegacy({
@@ -717,6 +748,21 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const sessionId = config.sessionId!;
     const mcpOwner = randomUUID();
     const mcpRequesterUserId = config.requesterUserId;
+    const bindings = new Map<
+      string,
+      Promise<{ entry: import('@lody/shared').ResolvedMcpServer; release: () => Promise<void> }>
+    >();
+    const admitWorkflow = (kind: 'acpProviders' | 'mcpServers', id: string) =>
+      mcpRequesterUserId === this.cloudPort.identity.userId
+        ? undefined
+        : this.workspaceDocument.authorizeWorkflowChild(
+            sessionId,
+            mcpRequesterUserId,
+            config.project?.kind === 'local' ? config.project.localProjectId : undefined,
+            config.agentRoleId,
+            kind,
+            id
+          );
     const localProjectId =
       config.project?.kind === 'local' ? config.project.localProjectId : undefined;
     return {
@@ -836,21 +882,127 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           this.emit('onNativeWorkChanged', sessionId, work);
       },
       onAgentWarning: (warning) => this.emit('onAgentWarning', sessionId, warning),
-      loadExternalMcpServers: () =>
-        loadSessionMcpCatalog({
+      loadExternalMcpServers: async () => {
+        const base = await loadSessionMcpCatalog({
           repo: this.workspaceDocument.repo,
           waitForCatalogBaseline: () =>
             waitForMcpCatalogBaseline(this.workspaceDocument, this.workspaceId),
           workspaceId: this.workspaceId,
           sessionId,
-          selectedIds: config.mcpServerIds,
+          selectedIds: config.mcpServerIds.filter((id) => !id.startsWith('plugin:')),
           logger: this.logger,
           env: this.mcpEnvironmentFor(mcpRequesterUserId),
           prepare: (entry, resolved) =>
             this.mcpAuthentication.prepare(entry, resolved, mcpOwner, mcpRequesterUserId),
           getAuthRevision: this.mcpAuthRevisionFor(mcpRequesterUserId),
-        }),
-      releaseExternalMcpServers: () => this.mcpAuthentication.release(mcpOwner),
+        });
+        const selected = new Set<string>(
+          config.mcpServerIds.filter((id) => id.startsWith('plugin:'))
+        );
+        const workflowSelected = selected.size > 0 || config.agentRoleId?.startsWith('plugin:');
+        const turn = this.capturePluginToolTurn?.(sessionId);
+        if (!workflowSelected && !turn) return base;
+        const runtime = await this.workspaceDocument.pluginRuntime?.();
+        if (!runtime) {
+          if (workflowSelected) throw Error('Workflow server forbidden');
+          return base;
+        }
+        const { Registry } = await import('../plugins/workflow/plugin-registry');
+        const rows = workflowSelected
+          ? await runtime.runPromise(Effect.map(Registry, (r) => r.workflow.catalog()))
+          : [];
+        for (const row of rows)
+          for (const id of row.roles.get(config.agentRoleId ?? '')?.mcpServers ?? [])
+            selected.add(id);
+        const servers: import('@lody/shared').ResolvedMcpServer[] = [];
+        if (
+          turn &&
+          turn.userId === mcpRequesterUserId &&
+          (await runtime.runPromise(Effect.map(Registry, (r) => r.sessionTools()))).length &&
+          turn.isCurrent()
+        ) {
+          const key = `lody-plugin-tools:${turn.turnId}:${turn.sourceTurnId}`;
+          for (const [old, binding] of bindings)
+            if (old.startsWith('lody-plugin-tools:') && old !== key) {
+              bindings.delete(old);
+              await (await binding).release();
+            }
+          let binding = bindings.get(key);
+          if (!binding) {
+            binding = import('../plugins/workflow/plugin-tool-mcp').then(({ bindPluginToolMcp }) =>
+              bindPluginToolMcp(
+                runtime,
+                {
+                  ...turn,
+                  sessionId,
+                  projectId: localProjectId,
+                  executeHostCall: turn.executeHostCall,
+                },
+                async (toolCallId, signal) => {
+                  const { createSessionBackend } = await import('./session-backend');
+                  const history = await createSessionBackend(
+                    await this.workspaceDocument.getOrCreateSessionDoc(sessionId)
+                  );
+                  return {
+                    documents: this.workspaceDocument,
+                    history,
+                    sessionId,
+                    turnId: turn.turnId,
+                    toolCallId,
+                    signal,
+                    authorize: async () => {
+                      if (!turn.isCurrent()) throw Error('Plugin turn ended');
+                    },
+                  };
+                }
+              )
+            );
+            bindings.set(key, binding);
+          }
+          servers.push((await binding).entry);
+          this.pluginToolMounts.set(session, turn.isCurrent);
+        }
+        for (const id of selected) {
+          const row = rows.find((g) => g.mcpServers.has(id))?.mcpServers.get(id);
+          if (!row) throw Error('Workflow MCP unavailable');
+          let binding = bindings.get(id);
+          if (!binding) {
+            const { bindWorkflowStdio, bindWorkflowHttp, spawnWorkflowMcp } =
+              await import('../plugins/workflow/plugin-mcp-session');
+            binding = spawnWorkflowMcp(
+              runtime,
+              id,
+              options?.abortSignal,
+              await admitWorkflow('mcpServers', id)
+            ).then(async (child) =>
+              child.socketPath
+                ? await bindWorkflowHttp(id, child, child.socketPath)
+                : await bindWorkflowStdio(id, child)
+            );
+            bindings.set(id, binding);
+          }
+          servers.push((await binding).entry);
+        }
+        return (capabilities) => {
+          const native = base(capabilities);
+          return { ...native, servers: [...native.servers, ...servers] };
+        };
+      },
+      releaseExternalMcpServers: async () => {
+        try {
+          await Promise.all(
+            [...bindings.values()].map((b) =>
+              b.then(
+                (v) => v.release(),
+                () => {}
+              )
+            )
+          );
+        } finally {
+          bindings.clear();
+          await this.mcpAuthentication.release(mcpOwner);
+        }
+      },
       onImageGenerationBegin: (event) => this.emit('onImageGenerationBegin', sessionId, event),
       onImageGenerationEnd: (event) => this.emit('onImageGenerationEnd', sessionId, event),
       onWriteTextFile: (event) => {
@@ -872,17 +1024,74 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       await this.archiveObservations.get(config.sessionId)?.done;
       signal?.throwIfAborted();
     }
+    const requestedResumeSessionId = agentStart?.resumeSessionId;
+    const requestedForkSessionId = agentStart?.forkSessionId;
+    const requestedForkSessionTurnId = agentStart?.forkSessionTurnId;
+    if (requestedResumeSessionId && requestedForkSessionId) {
+      throw new Error('ACP resume and fork startup hints are mutually exclusive');
+    }
     const credentials = await this.prepareGitHubRepoSessionConfig(config);
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
     const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
-    try {
-      const requestedResumeSessionId = agentStart?.resumeSessionId;
-      const requestedForkSessionId = agentStart?.forkSessionId;
-      const requestedForkSessionTurnId = agentStart?.forkSessionTurnId;
-      if (requestedResumeSessionId && requestedForkSessionId) {
-        throw new Error('ACP resume and fork startup hints are mutually exclusive');
+    // Overlap ACP runtime binary resolution (fs/metadata check or download) with
+    // worktree creation, git fetch, setup scripts, and git-identity resolution.
+    // Scope its AbortController to this attempt so an earlier startup failure
+    // cancels any unconsumed download and silences late presence callbacks.
+    const launchResolutionStartedAt = performance.now();
+    let managedRuntimeReadyLogged = false;
+    let inAgentRuntimeStage = false;
+    let latestManagedRuntimeDetail: string | undefined;
+    let launchSettled = false;
+    const launchAbortController = new AbortController();
+    const forwardParentAbort = () => {
+      launchAbortController.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal?.aborted) {
+      forwardParentAbort();
+    } else {
+      signal?.addEventListener('abort', forwardParentAbort, { once: true });
+    }
+    const isPluginProvider = Boolean(config.agentConfigId?.startsWith('plugin:'));
+    const onManagedRuntimeProgress = (
+      event: Parameters<
+        NonNullable<Parameters<typeof resolveACPProcessLaunchAsync>[0]['onManagedRuntimeProgress']>
+      >[0]
+    ) => {
+      if (launchAbortController.signal.aborted) return;
+      const detail = formatManagedRuntimeProgressDetail(event);
+      if (event.phase === 'complete') {
+        latestManagedRuntimeDetail = undefined;
+        if (!managedRuntimeReadyLogged) {
+          managedRuntimeReadyLogged = true;
+          this.logger.debug(
+            `[${config.sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
+          );
+        }
+      } else {
+        latestManagedRuntimeDetail = detail;
       }
+      if (inAgentRuntimeStage) {
+        config.onPresencePhase?.('managed-runtime', detail);
+      }
+    };
+    const prestartedLaunchPromise: Promise<ResolvedAcpProcessLaunch> | undefined = isPluginProvider
+      ? undefined
+      : resolveACPProcessLaunchAsync({
+          signal: launchAbortController.signal,
+          agentConfigId: config.agentConfigId,
+          magpieGatewayUrl: config.magpieGatewayUrl,
+          cliType: config.agentCliType,
+          agentType: config.agentType,
+          customAcp: config.customAcp,
+          runtimeOverrides: config.runtimeOverrides,
+          env: config.env,
+          onManagedRuntimeProgress,
+        });
+    // Observe early rejections while worktree setup is still running so an earlier
+    // failure never triggers an unhandled rejection from the overlapped launch leg.
+    void prestartedLaunchPromise?.catch(() => {});
+    try {
       this.logger.debug(
         `[${config.sessionId}] Creating session (cliType=${config.agentCliType} agentType=${config.agentType} assumeDocExisting=${
           config.assumeDocExisting ? 'yes' : 'no'
@@ -925,59 +1134,92 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       let acpSessionId: string | undefined;
 
       this.reportStartStage(config, 'agent-runtime');
-      const launchResolutionStartedAt = performance.now();
-      let managedRuntimeReadyLogged = false;
-      const launch = await resolveACPProcessLaunchAsync({
-        signal,
-        agentConfigId: config.agentConfigId,
-        magpieGatewayUrl: config.magpieGatewayUrl,
-        cliType: config.agentCliType,
-        agentType: config.agentType,
-        customAcp: config.customAcp,
-        runtimeOverrides: config.runtimeOverrides,
-        env: config.env,
-        onManagedRuntimeProgress: (event) => {
-          config.onPresencePhase?.('managed-runtime', formatManagedRuntimeProgressDetail(event));
-          if (event.phase === 'complete' && !managedRuntimeReadyLogged) {
-            managedRuntimeReadyLogged = true;
-            this.logger.debug(
-              `[${sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
+      let withManagedProvider: CreateAgentConfig['withManagedProvider'];
+      if (isPluginProvider) {
+        const id = config.agentConfigId!,
+          runtime = await this.workspaceDocument.pluginRuntime?.();
+        if (
+          !runtime ||
+          config.agentCliType !== 'builtin' ||
+          config.customAcp ||
+          config.runtimeOverrides ||
+          config.magpieGatewayUrl
+        )
+          throw Error('Workflow provider unavailable');
+        const { Registry } = await import('../plugins/workflow/plugin-registry');
+        const bind = await runtime.runPromise(
+          Effect.map(Registry, (r) => r.workflow.provider(id, config.agentType))
+        );
+        const admit =
+          config.requesterUserId === this.cloudPort.identity.userId
+            ? undefined
+            : await this.workspaceDocument.authorizeWorkflowChild(
+                sessionId,
+                config.requesterUserId,
+                config.project?.kind === 'local' ? config.project.localProjectId : undefined,
+                config.agentRoleId,
+                'acpProviders',
+                id
+              );
+        withManagedProvider = (spawn) => {
+          admit?.();
+          return bind(spawn);
+        };
+      }
+      inAgentRuntimeStage = true;
+      if (latestManagedRuntimeDetail) {
+        config.onPresencePhase?.('managed-runtime', latestManagedRuntimeDetail);
+      }
+      const launch: ResolvedAcpProcessLaunch = await (
+        prestartedLaunchPromise ??
+        resolveACPProcessLaunchAsync({
+          signal: launchAbortController.signal,
+          agentConfigId: config.agentConfigId,
+          magpieGatewayUrl: config.magpieGatewayUrl,
+          cliType: config.agentCliType,
+          agentType: config.agentType,
+          customAcp: config.customAcp,
+          runtimeOverrides: config.runtimeOverrides,
+          env: config.env,
+          onManagedRuntimeProgress,
+        })
+      )
+        .finally(() => {
+          launchSettled = true;
+          inAgentRuntimeStage = false;
+        })
+        .catch((error: unknown) => {
+          if (error instanceof ManagedRuntimeError) {
+            const runtimeName = resolveManagedRuntimeNameForBuiltin(config.agentType);
+            const runtimeDiagnostics = runtimeName
+              ? getManagedAgentRuntimeManager().getDiagnostics(runtimeName)
+              : undefined;
+            captureCli(
+              'managed_runtime/install_failed',
+              {
+                workspace_id: config.workspaceId,
+                session_id: sessionId,
+                machine_id: config.machineId,
+                agent_type: config.agentType,
+                ...(runtimeName ? { runtime_name: runtimeName } : {}),
+                ...(runtimeDiagnostics
+                  ? {
+                      runtime_version: runtimeDiagnostics.version,
+                      platform_arch: runtimeDiagnostics.platformArch,
+                      proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
+                      proxy_configured_for_runtime_url:
+                        runtimeDiagnostics.proxyConfiguredForRuntimeUrl,
+                    }
+                  : {}),
+                source: 'session_start',
+                reason: classifyManagedRuntimeFailureReason(error),
+                error_message: truncateAnalyticsString(formatManagedRuntimeFailureMessage(error)),
+              },
+              { tier: 'A' }
             );
           }
-        },
-      }).catch((error: unknown) => {
-        if (error instanceof ManagedRuntimeError) {
-          const runtimeName = resolveManagedRuntimeNameForBuiltin(config.agentType);
-          const runtimeDiagnostics = runtimeName
-            ? getManagedAgentRuntimeManager().getDiagnostics(runtimeName)
-            : undefined;
-          captureCli(
-            'managed_runtime/install_failed',
-            {
-              workspace_id: config.workspaceId,
-              session_id: sessionId,
-              machine_id: config.machineId,
-              agent_type: config.agentType,
-              ...(runtimeName ? { runtime_name: runtimeName } : {}),
-              ...(runtimeDiagnostics
-                ? {
-                    runtime_version: runtimeDiagnostics.version,
-                    platform_arch: runtimeDiagnostics.platformArch,
-                    runtime_base_host: runtimeDiagnostics.runtimeBaseHost,
-                    proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
-                    proxy_configured_for_runtime_url:
-                      runtimeDiagnostics.proxyConfiguredForRuntimeUrl,
-                  }
-                : {}),
-              source: 'session_start',
-              reason: classifyManagedRuntimeFailureReason(error),
-              error_message: truncateAnalyticsString(formatManagedRuntimeFailureMessage(error)),
-            },
-            { tier: 'A' }
-          );
-        }
-        throw error;
-      });
+          throw error;
+        });
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const publishAcpStep = (step: 'spawn' | 'initialize' | 'new-session') => {
         if (step === 'new-session' && requestedResumeSessionId) {
@@ -1011,6 +1253,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             }
           },
         });
+        agentConfig.withManagedProvider = withManagedProvider;
         const deliverUsage = agentConfig.onUsageUpdate;
         agentConfig.onUsageUpdate = (usage, accountingId) => {
           if (usageState === 'starting') pendingUsage.push([usage, accountingId]);
@@ -1094,6 +1337,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(`[${sessionId}] createSessionInnerWithAgent returning session`);
       return session;
     } catch (error) {
+      inAgentRuntimeStage = false;
+      if (!launchSettled && !launchAbortController.signal.aborted) {
+        launchAbortController.abort(
+          error instanceof Error ? error : new Error('Session initialization failed before launch')
+        );
+      }
       usageState = 'failed';
       pendingUsage.length = 0;
       // Cleanup runs to the end and never replaces the start failure: callers
@@ -1114,6 +1363,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         );
       });
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', forwardParentAbort);
     }
   }
 
@@ -1211,7 +1462,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
     let probedMachine: MachineGitIdentity | undefined;
     if (preferMachineIdentity && !effectivePreference.overrideMyMachine) {
-      const inspected = inspectMachineGitIdentity(workdir);
+      const inspected = await inspectMachineGitIdentityAsync(workdir);
       probedMachine = inspected.machine;
       if (inspected.usable) {
         return {
@@ -1278,11 +1529,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {
+    let parentProjectKind: ProjectRef['kind'] | undefined;
     if (config.parentSessionId && !config.projectRun) {
       const ownerDoc = await this.workspaceDocument.getOrCreateSessionDoc(
         config.parentSessionId ?? config.sessionId
       );
-      config.projectRun = (await ownerDoc.getMetaState())?.projectRun;
+      const ownerMeta = await ownerDoc.getMetaState();
+      config.projectRun = ownerMeta?.projectRun;
+      parentProjectKind = ownerMeta?.project?.kind;
       if (config.projectRun)
         await config.authorizeExecutionInputs?.({ projectRun: config.projectRun });
     }
@@ -1332,13 +1586,33 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         config.githubRepoUrl = buildGitHubCloneUrl(githubRepo);
       }
     }
-    const brokerEnv = await this.ensureGitCredentialBrokerEnv();
-    if (!brokerEnv) return nativeSessionCredentials;
+    const isGitHubSession = Boolean(
+      config.projectRun ||
+      config.project?.kind === 'github' ||
+      parentProjectKind === 'github' ||
+      githubRepo
+    );
+    if (!this.githubTokenManager && !this.cloudPort.githubTokens) return nativeSessionCredentials;
     if (!config.sessionId) throw new Error('SessionId is required for GitHub credentials');
     const credentialOwner = await this.resolveGitHubOwner(
       config.sessionId,
       config.resume ? undefined : config.requesterUserId
     );
+    const ownerUserId = this.cloudPort.identity.userId ?? undefined;
+    // Non-GitHub sessions (e.g. plain chat) on the machine owner's own non-cloud
+    // host use native local gh/git directly without installing the managed shim.
+    // Non-owners still enroll to isolate machine credentials, and Cloud Machines
+    // still enroll because they lack a local user gh login.
+    if (
+      !isGitHubSession &&
+      !this.cloudMachine &&
+      ownerUserId !== undefined &&
+      credentialOwner === ownerUserId
+    ) {
+      return createOwnerNativeSessionCredentials(credentialOwner);
+    }
+    const brokerEnv = await this.ensureGitCredentialBrokerEnv();
+    if (!brokerEnv) return nativeSessionCredentials;
     const broker = this.gitCredentialBroker;
     if (!broker) throw new Error('GitHub credential broker is required');
     const credentials = acquireSessionCredentialsLegacy(broker, {
@@ -1445,7 +1719,24 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   ): Promise<void | 'retired'> {
     await session.validateMcpRequester?.(requesterUserId);
     const credentials = session.getGitHubCredentials();
-    if (credentials.mode === 'native') return;
+    if (credentials.mode === 'native') {
+      if (!credentials.ownerUserId) return;
+      const owner = await this.resolveGitHubOwner(
+        session.sessionId,
+        credentials.ownerUserId === requesterUserId ? requesterUserId : undefined
+      );
+      if (credentials.ownerUserId !== owner) {
+        const replace =
+          ownerChange === 'replace-before-prompt' && this.getSession(session.sessionId) === session;
+        if (replace) {
+          await this.retireSessionForReconfiguration(session);
+          return 'retired';
+        }
+        await session.terminate(true);
+        throw new GitCredentialContextError({ message: 'github_owner_changed' });
+      }
+      return;
+    }
     const { lease } = credentials;
     if (
       !lease.active ||

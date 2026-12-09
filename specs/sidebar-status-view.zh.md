@@ -19,7 +19,7 @@ Translation: current
   1. **进行中（Focus）**：默认展开。按 `SessionMeta.orderKey`（与 Pinned 共用的 fractional index）手动固定排序，支持指针拖拽重排（复用 Pinned 的拖拽交互与落位动画）。新建的顶层对话会写入一个低于所有现有键的 `orderKey`，使其出现在「进行中」顶部；由其它对话打开的子对话（或子 Tab）创建时不写键，渲染为嵌套在其打开者之下，永远不会改变该打开者行的位置。尚无 `orderKey` 的对话排在有键对话之后并按 `session.id` 稳定升序排列，普通新回复不会导致跳位。不做键盘移动。
   2. **稍后（Later）**：默认折叠（显示条目数）。包含 `snoozedUntil > now` 的对话。展开后按 `snoozedUntil` 升序排列（最快唤醒的在前）。每行展示紧凑的倒计时提示（倒计时图标 + `3d`、`2h`、`45m`、`<1m`）。一旦 `now >= snoozedUntil`（统一采用服务端同步时钟），唤醒完全由 `snoozedUntil` 纯导出、不产生后台 CRDT 写入：对话自动回到「进行中」（超过 7 天的旧会话也会浮上来）、浮到「进行中」最前面（仍在 Pinned 下方），并由 `max(lastMessageAt, snoozedUntil)` 导出未读状态与展示时间；真实 `lastMessageAt`、用户手动拖拽的 `orderKey` 与重新设定的 `snoozedUntil` 不会被他端覆盖。
   3. **已完成（Settled）**：默认折叠（显示条目数）。包含手动标记为已完成（存在 `settledAt` 且之后无新消息）或最近 7 天无新消息（`now - lastMessageAt >= 7d`、非运行中、非等待审批，且 7 天内未被手动移回进行中）的对话。展开后按最近活动时间降序排列。收到更新消息（`lastMessageAt > settledAt`）时自动回到「进行中」。
-- **opened-by 子对话交互**：每个对话均按自身元数据判定所属状态分组。当父对话 `A` 与子对话 `B` 位于同一状态分组时，`B` 缩进显示在 `A` 下方；在 `B` 的菜单中执行「稍后」「标记为已完成」或「移回进行中」仅修改 `B` 自身。`A`、`B` 位于不同分组时各自在所属分组中独立显示，回到同一分组后自动恢复缩进。菜单展示的状态与该行所在分组保持一致。
+- **逻辑子对话交互（`parentConversationId` / `openedBySessionId`）**：每个对话均按自身元数据判定所属状态分组，父子层级按解析后的逻辑父对话（显式 `parentConversationId`，`null` 表示独立对话，未设置时沿用 `openedBySessionId`）决定。当父对话 `A` 与子对话 `B` 位于同一状态分组时，`B` 缩进显示在 `A` 下方（侧栏最多一层缩进）；在 `B` 的菜单中执行「稍后」「标记为已完成」或「移回进行中」仅修改 `B` 自身。`A`、`B` 位于不同分组时各自独立显示，回到同一分组后自动恢复缩进。根对话菜单同时提供「设为子对话 / 更改父对话…」与「脱离为独立对话」。手动折叠父对话行时，其右侧状态标记聚合被隐藏子对话的最高优先级状态（等待授权 > 运行中 > 失败 > 未读），数量放在悬停提示与无障碍标签中。
 
 ### 入口与交互
 
@@ -48,6 +48,8 @@ Translation: current
   - `snoozedUntil?: number`（毫秒时间戳）
   - `settledAt?: number`（毫秒时间戳；写入 `max(serverNow, lastMessageAt)` 避免时钟偏差）
   - `focusRestoredAt?: number`（毫秒时间戳；用于覆盖 7 天无消息自动沉降，自该时间起 7 天内保持在进行中）
+  - `unreadMessageAt?: number | null`（毫秒时间戳；独立于 `lastMessageAt` 驱动人类未读点，`null` 表示仅 Agent 消费的静默状态，`undefined` 沿用 `lastMessageAt`）
+  - `parentConversationId?: SessionId | null`（可变逻辑父对话；`null` 脱离为独立对话，`undefined` 沿用 `openedBySessionId`）
 - 正在等待人类权限审批的对话无论是否处于暂缓或已完成，都会强制归入 **进行中（Focus）**。
 - 7 天自动归入已完成与稍后到期唤醒均由服务端同步时钟与元数据时间戳纯计算得出（derived state），避免后台 CRDT 写风暴与多端互相覆盖。
 - 不新增 room，不新增文档类型。
@@ -60,7 +62,8 @@ Translation: current
 ## 不在范围内
 
 - 进行中列表的键盘排序移动。
-- Agent 托管未读抑制与 MCP 成员目录/Owner 指定工具（留待独立改动）。
+- MCP 成员目录/Owner 指定工具（留待独立改动）。
+- 侧栏拖拽挂载/脱离父节点（本期通过菜单与搜索选择器调整）。
 - 个人私有的排序布局与基于 LoroDoc 的 Today 大纲编辑器（留待后续实验特性阶段）。
 - 原生 iOS / Android 客户端上的加密工作区：它们目前完全打不开加密工作区。手机 WebView 支持。
 - 原生客户端上的实时会话在线状态。

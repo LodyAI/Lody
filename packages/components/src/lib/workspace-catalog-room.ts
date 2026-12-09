@@ -86,6 +86,18 @@ type SharedCatalogRoom = {
 const ROOMS = new WeakMap<WorkspaceRuntime, SharedCatalogRoom>();
 
 /**
+ * Synchronously peeks an already-opened workspace catalog snapshot so freshly
+ * mounted composers/landings do not wait an extra effect commit before submit
+ * controls become ready.
+ */
+export function peekWorkspaceCatalog(
+  runtime: WorkspaceRuntime | null | undefined
+): WorkspaceCatalogSnapshot | undefined {
+  if (!runtime) return undefined;
+  return ROOMS.get(runtime)?.snapshot;
+}
+
+/**
  * Keep the previous array when a family's contents did not move.
  *
  * The two families share a document, so every Role write re-lists the MCP

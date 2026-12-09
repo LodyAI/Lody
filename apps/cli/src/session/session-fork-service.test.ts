@@ -611,6 +611,37 @@ describe('SessionForkService durability boundary', () => {
     expect(harness.sessionManager.terminateSession).not.toHaveBeenCalled();
   });
 
+  it('retains workflow attribution and rolls back a shared fork when its grant is revoked after preparation', async () => {
+    const principal = 'plugin-workflow:example:installation';
+    for (const revokeAfterPrepare of [false, true]) {
+      const h = createForkHarness(undefined, {
+        sourceMeta: { agentRoleId: 'role' as SessionMeta['agentRoleId'] },
+      });
+      const room = getSessionRoomId(targetSessionId);
+      const result = await h.service.fork({
+        ...forkSpec,
+        requestedByUserId: principal,
+        executionRequesterUserId: principal,
+        authorizeWorkflow: async () => {
+          if (
+            revokeAfterPrepare &&
+            ((await h.repo.getDocMeta(room)) as Partial<SessionMeta> | undefined)?.userId ===
+              principal
+          )
+            throw Error('Grant revoked');
+        },
+      });
+      expect(result.success).toBe(!revokeAfterPrepare);
+      const target = await h.repo.getDocMeta(room);
+      if (revokeAfterPrepare) expect(target).toBeUndefined();
+      else
+        expect(target).toMatchObject({
+          userId: principal,
+          agentRoleId: 'role',
+          acpSessionId: expect.any(String),
+        });
+    }
+  });
   it('runs an encrypted member fork as the verified signer while the member account owns it', async () => {
     const harness = createForkHarness();
 
@@ -1470,4 +1501,87 @@ it('preserves direct local file payloads in a same-machine fork', async () => {
     target.dispose();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it.each([
+  [
+    'hydrated notice',
+    {
+      id: 'switch-notice-1',
+      timestamp: '2026-07-27T00:00:02.000Z',
+      role: 'system' as const,
+      items: [
+        {
+          type: 'system_notice' as const,
+          name: 'agent_switched' as const,
+          meta: { toCliType: 'builtin' as const, toAgentType: 'claude' as const },
+        },
+      ],
+      fileDiff: [],
+      read: true,
+    },
+  ],
+  [
+    'unhydrated agent-switched placeholder id',
+    {
+      id: 'agent-switched:turn-user-1',
+      timestamp: '2026-07-27T00:00:02.000Z',
+      role: 'system' as const,
+      items: [],
+      fileDiff: [],
+      read: true,
+    },
+  ],
+])(
+  'rejects forking an earlier turn followed by an agent switch (%s)',
+  async (_label, switchEntry) => {
+    const harness = createForkHarness(undefined, {
+      sourceHistory: [...sourceHistory, switchEntry],
+    });
+    const result = await harness.service.fork(forkSpec);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'SOURCE_TURN_NOT_FORKABLE' },
+    });
+  }
+);
+
+it('guards pendingAgentSwitchHandover before notice write without blocking later turns on a stale marker', async () => {
+  const preNoticeBlocked = createForkHarness(undefined, {
+    sourceMeta: {
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'user-2',
+        acpSessionId: 'acp-switched',
+        stage: 'committed',
+      },
+    },
+    sourceHistory: [
+      ...sourceHistory,
+      {
+        id: 'user-2',
+        timestamp: '2026-07-27T00:00:02.000Z',
+        role: 'user',
+        items: [{ type: 'text', text: 'Switched turn' }],
+        fileDiff: [],
+        finished: true,
+        read: true,
+        status: 'pending',
+      },
+    ],
+  });
+  expect(await preNoticeBlocked.service.fork(forkSpec)).toMatchObject({
+    success: false,
+    error: { code: 'SOURCE_TURN_NOT_FORKABLE' },
+  });
+
+  const staleAllowed = createForkHarness(undefined, {
+    sourceMeta: {
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'user-1',
+        acpSessionId: 'acp-source',
+        stage: 'committed',
+      },
+    },
+  });
+  expect(await staleAllowed.service.fork(forkSpec)).toMatchObject({ success: true });
 });

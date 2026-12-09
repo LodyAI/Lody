@@ -2,7 +2,15 @@ import { userAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import type { WorktreeCleanupScriptConfig, WorktreeSetupScriptConfig } from '@lody/shared';
@@ -124,6 +132,8 @@ type SettingsDataCacheContextValue = {
   canManageGithub: boolean;
   usageTimelineByRange: Partial<Record<SettingsUsageRange, SettingsUsageTimelineData | undefined>>;
   usageCalendar: SettingsUsageCalendarData | undefined;
+  rememberUsageTimeline: (range: SettingsUsageRange, data: SettingsUsageTimelineData) => void;
+  rememberUsageCalendar: (data: SettingsUsageCalendarData) => void;
   repositories: SettingsWorkspaceRepository[] | undefined;
   /** All repos linked to the workspace with enabled status (reactive query). */
   workspaceReposWithStatus: SettingsWorkspaceRepoWithStatus[] | undefined;
@@ -167,36 +177,47 @@ export function SettingsDataCacheProvider({ children }: { children: ReactNode })
   const cachedRepositories = useAtomValue(workspaceReposCacheAtomFamily(githubWorkspaceId));
   const setWorkspaceReposCache = useSetAtom(setWorkspaceReposCacheAtom);
 
-  // Preload all stats ranges once at settings-root level to avoid re-fetch when switching tabs.
-  const dayUsage = useCloudQuery(
-    cloudOperations.usage.getWorkspaceUsageTimeline,
-    workspaceId ? { workspaceId, range: 'day', granularity: 'hour' } : 'skip'
-  ) as SettingsUsageTimelineData | undefined;
-  const weekUsage = useCloudQuery(
-    cloudOperations.usage.getWorkspaceUsageTimeline,
-    workspaceId ? { workspaceId, range: 'week', granularity: 'hour' } : 'skip'
-  ) as SettingsUsageTimelineData | undefined;
-  const monthUsage = useCloudQuery(
-    cloudOperations.usage.getWorkspaceUsageTimeline,
-    workspaceId ? { workspaceId, range: 'month' } : 'skip'
-  ) as SettingsUsageTimelineData | undefined;
-  const totalUsage = useCloudQuery(
-    cloudOperations.usage.getWorkspaceUsageTimeline,
-    workspaceId ? { workspaceId, range: 'total' } : 'skip'
-  ) as SettingsUsageTimelineData | undefined;
-  const usageCalendar = useCloudQuery(
-    cloudOperations.usage.getWorkspaceUsageCalendar,
-    workspaceId ? { workspaceId } : 'skip'
-  ) as SettingsUsageCalendarData | undefined;
+  // Keep last-fetched usage snapshots in memory per workspace so switching ranges
+  // or tabs stays instant, without keeping 5 reactive usage queries subscribed
+  // while the user is on unrelated Settings tabs.
+  const [cachedUsage, setCachedUsage] = useState<{
+    workspaceId: string | null;
+    timelineByRange: Partial<Record<SettingsUsageRange, SettingsUsageTimelineData>>;
+    calendar: SettingsUsageCalendarData | undefined;
+  }>({ workspaceId: null, timelineByRange: {}, calendar: undefined });
 
-  // Preload GitHub workspace state once at settings-root level.
-  const repositories = useGithubWorkspaceQuery(
-    cloudOperations.github.getWorkspaceRepositories,
-    workspaceId ? { workspaceId } : 'skip'
-  ) as SettingsWorkspaceRepository[] | undefined;
+  const rememberUsageTimeline = useCallback(
+    (range: SettingsUsageRange, data: SettingsUsageTimelineData) => {
+      setCachedUsage((prev) => {
+        const base =
+          prev.workspaceId === data.workspaceId
+            ? prev
+            : { workspaceId: data.workspaceId, timelineByRange: {}, calendar: undefined };
+        if (base.timelineByRange[range] === data) return prev;
+        return {
+          ...base,
+          timelineByRange: { ...base.timelineByRange, [range]: data },
+        };
+      });
+    },
+    []
+  );
+
+  const rememberUsageCalendar = useCallback((data: SettingsUsageCalendarData) => {
+    setCachedUsage((prev) => {
+      const base =
+        prev.workspaceId === data.workspaceId
+          ? prev
+          : { workspaceId: data.workspaceId, timelineByRange: {}, calendar: undefined };
+      if (base.calendar === data) return prev;
+      return { ...base, calendar: data };
+    });
+  }, []);
 
   // Reactive query for all repos with enabled status (used by settings integrations page).
   // Any workspace member can view; mutations (toggle) still require admin.
+  // `repositories` is derived from this single query rather than subscribing to
+  // `getWorkspaceRepositories` in parallel.
   const workspaceReposWithStatus = useGithubWorkspaceQuery(
     cloudOperations.github.listWorkspaceReposWithStatus,
     workspaceId ? { workspaceId } : 'skip'
@@ -226,18 +247,8 @@ export function SettingsDataCacheProvider({ children }: { children: ReactNode })
           description: null,
         })),
       });
-      return;
     }
-    if (repositories) {
-      setWorkspaceReposCache({
-        workspaceId,
-        repositories: repositories.map((repo) => ({
-          fullName: repo.fullName,
-          description: null,
-        })),
-      });
-    }
-  }, [githubStatus, repositories, setWorkspaceReposCache, workspaceId, workspaceReposWithStatus]);
+  }, [githubStatus, setWorkspaceReposCache, workspaceId, workspaceReposWithStatus]);
 
   const workspaceReposWithStatusOrCache = useMemo(() => {
     if (workspaceReposWithStatus) return workspaceReposWithStatus;
@@ -254,15 +265,24 @@ export function SettingsDataCacheProvider({ children }: { children: ReactNode })
     });
   }, [cachedRepositories, workspaceReposWithStatus]);
 
+  const repositories = useMemo<SettingsWorkspaceRepository[] | undefined>(() => {
+    if (!workspaceReposWithStatusOrCache) return undefined;
+    return workspaceReposWithStatusOrCache
+      .filter((repo) => repo.enabled)
+      .map((repo) => ({
+        id: repo.repositoryId,
+        fullName: repo.repoFullName,
+        name: repo.name,
+        private: repo.private,
+      }));
+  }, [workspaceReposWithStatusOrCache]);
+
   const usageTimelineByRange = useMemo(
-    () => ({
-      day: dayUsage,
-      week: weekUsage,
-      month: monthUsage,
-      total: totalUsage,
-    }),
-    [dayUsage, monthUsage, totalUsage, weekUsage]
+    () => (cachedUsage.workspaceId === workspaceId ? cachedUsage.timelineByRange : {}),
+    [cachedUsage.timelineByRange, cachedUsage.workspaceId, workspaceId]
   );
+
+  const usageCalendar = cachedUsage.workspaceId === workspaceId ? cachedUsage.calendar : undefined;
 
   const value = useMemo<SettingsDataCacheContextValue>(
     () => ({
@@ -271,6 +291,8 @@ export function SettingsDataCacheProvider({ children }: { children: ReactNode })
       canManageGithub,
       usageTimelineByRange,
       usageCalendar,
+      rememberUsageTimeline,
+      rememberUsageCalendar,
       repositories,
       workspaceReposWithStatus: workspaceReposWithStatusOrCache,
       workspaceReposLoading:
@@ -279,7 +301,8 @@ export function SettingsDataCacheProvider({ children }: { children: ReactNode })
     [
       canManageGithub,
       currentWorkspaceId,
-      githubStatus,
+      rememberUsageCalendar,
+      rememberUsageTimeline,
       repositories,
       usageTimelineByRange,
       usageCalendar,
@@ -304,6 +327,61 @@ export function useSettingsDataCache() {
     throw new Error('useSettingsDataCache must be used within SettingsDataCacheProvider');
   }
   return context;
+}
+
+/**
+ * Subscribe to a single usage timeline range only while the consuming stats UI
+ * is mounted, and cache the latest snapshot in `SettingsDataCacheProvider` so
+ * range switching remains instant.
+ */
+export function useSettingsUsageTimeline(
+  range: SettingsUsageRange | null
+): SettingsUsageTimelineData | undefined {
+  const context = useOptionalSettingsDataCache();
+  const usageAvailable = usePlatformCapability('usageAnalytics');
+  const hasLiveCache = typeof context?.rememberUsageTimeline === 'function';
+  const workspaceId = usageAvailable && hasLiveCache ? (context?.workspaceId ?? null) : null;
+  const args =
+    workspaceId && range
+      ? range === 'day' || range === 'week'
+        ? { workspaceId, range, granularity: 'hour' as const }
+        : { workspaceId, range }
+      : ('skip' as const);
+  const live = useCloudQuery(cloudOperations.usage.getWorkspaceUsageTimeline, args) as
+    | SettingsUsageTimelineData
+    | undefined;
+
+  useEffect(() => {
+    if (live && range && context?.rememberUsageTimeline) {
+      context.rememberUsageTimeline(range, live);
+    }
+  }, [context, live, range]);
+
+  return live ?? (range ? context?.usageTimelineByRange[range] : undefined);
+}
+
+/**
+ * Subscribe to the 53-week workspace usage calendar only while the stats view
+ * is mounted, avoiding 371-day reactive scans on unrelated Settings tabs.
+ */
+export function useSettingsUsageCalendar(enabled = true): SettingsUsageCalendarData | undefined {
+  const context = useOptionalSettingsDataCache();
+  const usageAvailable = usePlatformCapability('usageAnalytics');
+  const hasLiveCache = typeof context?.rememberUsageCalendar === 'function';
+  const workspaceId =
+    usageAvailable && enabled && hasLiveCache ? (context?.workspaceId ?? null) : null;
+  const live = useCloudQuery(
+    cloudOperations.usage.getWorkspaceUsageCalendar,
+    workspaceId ? { workspaceId } : 'skip'
+  ) as SettingsUsageCalendarData | undefined;
+
+  useEffect(() => {
+    if (live && context?.rememberUsageCalendar) {
+      context.rememberUsageCalendar(live);
+    }
+  }, [context, live]);
+
+  return live ?? context?.usageCalendar;
 }
 
 /**

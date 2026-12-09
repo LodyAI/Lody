@@ -1,66 +1,78 @@
-# Layout and text tags
+# Layout and Typography Components
+
+All UI and typography tags use `PascalCase` and map to `@lody/ui` design-token primitives. Raw HTML elements (`<div>`, `<span>`, `<strong>`, `<em>`, `<br>`) are not part of the catalog.
 
 ## `Card`
 
-Grouping container — one card per coherent unit. Don't wrap plain prose in a
-card; use it only when content benefits from a boundary (a control group, a
-result panel).
+Bounded surface container grouping a coherent interactive tool or structured status summary. Do not wrap ordinary narrative prose in a `<Card>`.
 
 ```genui
 <Card>
-  <Heading level={3}>Title</Heading>
-  <Text>Body</Text>
+  <Column gap={6}>
+    <Heading level={4}>Migration Summary</Heading>
+    <Text muted>3 tables backfilled · 0 lock timeouts</Text>
+  </Column>
 </Card>
 ```
 
-## `Row` / `Column`
+## `Row` & `Column`
 
-Flex containers. `gap` is a number in px (default small). `Row` wraps and
-centers items vertically. Use `<Spacer />` inside a row to push trailing items
-to the end.
+Flexbox layout containers:
 
-```genui
-<Row gap={12}>
-  <Icon name="info" />
-  <Text>Status detail</Text>
-  <Spacer />
-  <Badge tone="success">Done</Badge>
-</Row>
-```
-
-## `Divider`
-
-Horizontal rule between sections. Self-closing, no props.
-
-## `Spacer`
-
-Expands to fill remaining space in a `Row`/`Column`. `size` sets a minimum in px.
-
-## `Text`
-
-Body copy. `muted` dims to secondary color. Literal text chunks are trimmed
-around each `{expr}` hole. Put the whole sentence in one template literal to
-preserve spaces and punctuation around dynamic values.
+- `Row` aligns items horizontally (`align-items: center`, `flex-wrap: wrap`).
+- `Column` stacks children vertically.
+- Both accept `gap` as a number in pixels (defaults to `8px` theme token scale).
 
 ```genui
-<Text>{`Current value: ${value}%`}</Text>
-<Text muted>Secondary explanation</Text>
+<Card>
+  <Row gap={10}>
+    <Icon name="database" color="accent" />
+    <Text>Primary replica</Text>
+    <Spacer />
+    <Badge tone="success">healthy</Badge>
+  </Row>
+</Card>
 ```
 
-## `Heading`
+## `Divider` & `Spacer`
 
-`level` (1–6, default 3, clamped). Use sparingly — one heading per card section.
+- `<Divider />` renders a horizontal hairline separator between vertical sections inside a `Column` or `Card`.
+- `<Spacer />` expands (`flex: 1`) along a `Row` or `Column` to push trailing controls or badges to the far edge; optional `size` sets a minimum pixel span.
+
+## `Text` & `Heading`
+
+- `<Text>` renders body copy (`white-space: pre-wrap`). Props: `muted` (boolean secondary label ink), `size` (optional pixel font size). Standard JSX inline whitespace is preserved around `{expr}` interpolations, and multiline lines collapse cleanly with single spaces.
+- `<Heading>` renders a section title (`level={1}` through `level={6}`, default `3`). Prefer `level={4}` inside compact cards.
+
+```genui
+{@state const [zones, setZones] = useState(3)}
+<Column gap={4}>
+  <Heading level={4}>Edge Gateway</Heading>
+  <Text>Sustained rate: {zones * 480} req/s across {zones} zones</Text>
+  <Slider value={zones} min={1} max={6} onChange={(n) => setZones(n)} />
+  <Text muted>99th percentile latency remains below 18 ms.</Text>
+</Column>
+```
 
 ## `Badge`
 
-Status pill. `tone`: `neutral` (default), `success`, `warning`, `danger`,
-`running`. Badges mark real state, not decoration — don't use as a title accent.
+Semantic status pill marking genuine state (one badge per distinct status, never decorative emphasis).
+
+- `tone`: `'neutral'` (default) | `'success'` | `'warning'` | `'danger'` | `'running'`.
+- Also permitted inline in ordinary Markdown prose and table cells with literal attributes (`<Badge tone="success">passing</Badge>`).
 
 ```genui
-<Badge tone={enabled ? 'running' : 'neutral'}>{enabled ? 'Live' : 'Idle'}</Badge>
+{@state const [live, setLive] = useState(true)}
+<Row gap={8}>
+  <Switch checked={live} onCheckedChange={(v) => setLive(v)} />
+  <Badge tone={live ? 'running' : 'neutral'}>{live ? 'Streaming' : 'Paused'}</Badge>
+</Row>
 ```
 
 ## `Icon`
 
-Lucide icon by kebab-case `name` (`check-circle`, `x-circle`, `info`, `sun`,
-`map-pin`, …). `size` in px (default 14). Unknown names render nothing.
+Renders a Lucide vector icon by kebab-case `name` (`circle-check`, `circle-x`, `triangle-alert`, `info`, `terminal`, `git-branch`, …).
+
+- `size`: pixel dimension (default `14`).
+- `color`: `'danger'` | `'success'` | `'warning'` | `'accent'` (defaults to secondary label ink).
+- Unknown icon names render nothing cleanly. Also permitted inline in ordinary Markdown with literal attributes (`<Icon name="circle-check" color="success" />`).

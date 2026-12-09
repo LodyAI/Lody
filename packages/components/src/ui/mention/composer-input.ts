@@ -30,6 +30,8 @@ export interface ComposerController {
   getCaretRect(offset: number): DOMRect;
   /** Client rects covering `start..end`, one per line box. */
   getRangeRects(start: number, end: number): DOMRect[];
+  /** UTF-16 composer offset nearest viewport point `(clientX, clientY)`. */
+  getOffsetFromPoint?(clientX: number, clientY: number): number | null;
 }
 
 const controllers = new WeakMap<Element, ComposerController>();
@@ -96,4 +98,13 @@ export function getComposerCaretRect(element: Element, offset: number): DOMRect 
 /** Geometry of a text range, for hit-testing hovers over committed mentions. */
 export function getComposerRangeRects(element: Element, start: number, end: number): DOMRect[] {
   return getComposerController(element)?.getRangeRects(start, end) ?? [];
+}
+
+/** Resolve a pointer drop coordinate inside the editor to a UTF-16 offset. */
+export function getComposerOffsetFromPoint(
+  element: Element | null | undefined,
+  clientX: number,
+  clientY: number
+): number | null {
+  return getComposerController(element)?.getOffsetFromPoint?.(clientX, clientY) ?? null;
 }

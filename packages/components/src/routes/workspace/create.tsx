@@ -12,6 +12,8 @@ import { useCloudAction, usePlatform, usePlatformSession } from '@lody/platform/
 import { useAtomValue } from 'jotai';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 import {
   createPreparedE2eeWorkspace,
   e2eeCreateRefusalReasonKey,
@@ -543,15 +545,17 @@ function CreateWorkspaceAuthed({
           ? typeof code === 'string' && code in REFERRAL_ERROR_KEYS
             ? t(REFERRAL_ERROR_KEYS[code])
             : t('organization.createFailed')
-          : isE2eeCreationNotEnabled(err)
-            ? t('e2ee.create.notEnabled')
-            : isE2eeActionTimeoutError(err)
-              ? t('e2ee.create.timeout')
-              : isLocalStorageFailure(err)
-                ? t(localStorageFailureKey('create'))
-                : refusalReason
-                  ? t('e2ee.create.requestRemoved', { code: refusalReason })
-                  : t('e2ee.create.failed')
+          : isWasmUnavailableError(err)
+            ? t('e2ee.failure.wasmUnavailable.body')
+            : isE2eeCreationNotEnabled(err)
+              ? t('e2ee.create.notEnabled')
+              : isE2eeActionTimeoutError(err)
+                ? t('e2ee.create.timeout')
+                : isLocalStorageFailure(err)
+                  ? t(localStorageFailureKey('create'))
+                  : refusalReason
+                    ? t('e2ee.create.requestRemoved', { code: refusalReason })
+                    : t('e2ee.create.failed')
       );
       captureCreateFailed('create_rejected', startMs);
     } finally {
@@ -578,7 +582,11 @@ function CreateWorkspaceAuthed({
       creating={creating}
       creatingLabel={useEncryption ? t('e2ee.create.creating') : undefined}
       submitDisabled={
-        !accountId || (useEncryption && (!platform.e2eeWorkspaces?.prepareCreation || paidRequired))
+        !accountId ||
+        (useEncryption &&
+          (!platform.e2eeWorkspaces?.prepareCreation ||
+            paidRequired ||
+            (!isElectronRenderer() && !isWebAssemblyCryptoAvailable())))
       }
       hasExistingWorkspaces={hasExistingWorkspaces}
       paidRequired={paidRequired && !useEncryption}

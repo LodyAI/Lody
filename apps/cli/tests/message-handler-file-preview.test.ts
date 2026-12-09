@@ -205,15 +205,37 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         () => false
       );
       expect({ admitted, disk: diskSnapshot() }).toEqual({
-        // Preparing a scoped history frame is allowed; the receiver still needs
-        // the separate session grant.
-        admitted: method === 'session/history-read',
+        admitted: false,
         disk: before,
       });
     } finally {
       processRun.mockRestore();
       f.close();
     }
+  });
+
+  it('refuses a local file handoff in an encrypted workspace and copies nothing in plaintext', async () => {
+    const source = path.join(dataDir, 'notes.txt');
+    fs.writeFileSync(source, 'plaintext notes');
+    const send = async () => {
+      const replies: { success: boolean; error?: string; files?: unknown[] }[] = [];
+      await (
+        handler as unknown as {
+          handleSessionFileSendLocal(
+            message: { type: 'session/file-send-local'; machineId: string; sessionId: string; paths: string[] },
+            context: { send(reply: unknown): void }
+          ): Promise<void>;
+        }
+      ).handleSessionFileSendLocal(
+        { type: 'session/file-send-local', machineId, sessionId, paths: [source] },
+        { send: (reply) => replies.push(reply as (typeof replies)[number]) }
+      );
+      return replies[0]!;
+    };
+    const blobs = path.join(dataDir, 'session-files');
+    await encryptedHandler();
+    expect(await send()).toMatchObject({ success: false, error: 'encrypted_transfer_required' });
+    expect(fs.existsSync(blobs)).toBe(false);
   });
 
   it('refuses Guest Pi discovery without installing its real synthetic archive or launching its scanner', async () => {

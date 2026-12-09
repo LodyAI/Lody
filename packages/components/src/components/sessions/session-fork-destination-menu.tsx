@@ -102,6 +102,7 @@ export function SessionForkOptionTooltip({
 }
 
 function DestinationRow({
+  testId,
   icon,
   label,
   description,
@@ -109,6 +110,7 @@ function DestinationRow({
   disabled,
   onSelect,
 }: {
+  testId?: string;
   icon: ComponentProps<typeof Menu.Item>['icon'];
   label: string;
   description: string;
@@ -118,6 +120,7 @@ function DestinationRow({
 }) {
   const row = (
     <Menu.Item
+      data-testid={testId}
       icon={icon}
       disabled={disabled}
       endContent={
@@ -154,6 +157,7 @@ export function SessionForkDestinationList({
         options.map((option) => (
           <DestinationRow
             key={option.id}
+            testId={`fork-destination-${option.id}`}
             icon={option.id === 'new-worktree' ? WorktreeIcon : Folder}
             label={option.label}
             description={option.description}
@@ -166,6 +170,7 @@ export function SessionForkDestinationList({
         <>
           {nativeForkAvailable && <Menu.Separator />}
           <DestinationRow
+            testId="fork-copy-context"
             icon={Copy}
             label={t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
             description={t(

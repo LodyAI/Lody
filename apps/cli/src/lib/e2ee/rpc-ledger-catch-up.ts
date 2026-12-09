@@ -3,8 +3,10 @@ import { InstalledKeyError } from '@lody/e2ee-core';
 import {
   Bytes,
   ContentError,
+  historicalDeviceSigningKey,
   inspectContentFrame,
   verifyContentSignature,
+  type DeviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 
@@ -58,38 +60,43 @@ export function makeLedgerCatchUp(options: LedgerCatchUpOptions) {
       /* Diagnostics never change the open result. */
     }
   };
-  const authenticated = (view: LedgerView, machineId: string, frame: Uint8Array) => {
-    const metadata = inspectContentFrame(frame, 'rpc-request');
-    if (Result.isFailure(metadata)) return false;
-    const state = view.inspectState();
-    const device = state.devices.get(metadata.success.device);
-    if (
-      !device ||
-      device.kind === 'recovery' ||
-      !state.members.has(hex(device.membershipId.toBytes()))
-    )
-      return false;
-    const signer = Bytes.signingPublicKey(Buffer.from(metadata.success.device, 'hex'));
-    if (Result.isFailure(signer)) return false;
-    let resource: string;
-    try {
-      resource = options.resource(machineId);
-    } catch {
-      return false;
-    }
-    return Result.isSuccess(
-      verifyContentSignature(
-        frame,
-        {
-          genesis: options.genesis,
-          resource,
-          epoch: metadata.success.epoch,
-          purpose: 'rpc-request',
-        },
-        signer.success
+  const authenticated = (view: LedgerView, machineId: string, frame: Uint8Array) =>
+    Effect.gen(function* () {
+      const metadata = inspectContentFrame(frame, 'rpc-request');
+      if (Result.isFailure(metadata)) return false;
+      const state = view.inspectState();
+      const device = state.devices.get(metadata.success.signerDeviceId as DeviceIdHex);
+      if (
+        !device ||
+        device.kind === 'recovery' ||
+        !state.members.has(hex(device.membershipId.toBytes()))
       )
-    );
-  };
+        return false;
+      const signingPublicKey = historicalDeviceSigningKey(view, device.deviceId);
+      if (Result.isFailure(signingPublicKey)) return false;
+      let resource: string;
+      try {
+        resource = options.resource(machineId);
+      } catch {
+        return false;
+      }
+      const verified = yield* Effect.result(
+        verifyContentSignature(
+          frame,
+          {
+            genesis: options.genesis,
+            resource,
+            epoch: metadata.success.epoch,
+            purpose: 'rpc-request',
+          },
+          {
+            deviceId: metadata.success.signerDeviceId,
+            signingPublicKey: signingPublicKey.success,
+          }
+        )
+      );
+      return Result.isSuccess(verified);
+    });
   const join = Effect.fnUntraced(function* (state: string) {
     if (flight?.state === state) {
       yield* Deferred.await(flight.done);
@@ -141,7 +148,7 @@ export function makeLedgerCatchUp(options: LedgerCatchUpOptions) {
               report('not-newer');
               return yield* Effect.fail(error);
             }
-            if (!authenticated(view.success, machineId, frame)) {
+            if (!(yield* authenticated(view.success, machineId, frame))) {
               report('unauthenticated');
               return yield* Effect.fail(error);
             }

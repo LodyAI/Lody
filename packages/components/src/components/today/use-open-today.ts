@@ -3,6 +3,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { useCallback } from 'react';
 import { todayPinnedAtom, todayPinnedTargetAtom } from '@/atoms/sidebar-state';
 import { useIsCompactDesktop, useIsMobile } from '@/hooks/use-mobile';
+import type { TodayFocus } from '@lody/shared';
 import { todayRouteOutcome } from './today-stream';
 
 /**
@@ -17,6 +18,7 @@ export function useOpenToday(): (input: {
   sameWorkspace: boolean;
   member?: string;
   date?: string;
+  focus?: TodayFocus;
 }) => void {
   const navigate = useNavigate();
   const pinned = useAtomValue(todayPinnedAtom);
@@ -24,8 +26,12 @@ export function useOpenToday(): (input: {
   const isMobile = useIsMobile();
   const setPinnedTarget = useSetAtom(todayPinnedTargetAtom);
   return useCallback(
-    ({ workspaceSlug, sameWorkspace, member, date }) => {
-      const target = { ...(member ? { member } : {}), ...(date ? { date } : {}) };
+    ({ workspaceSlug, sameWorkspace, member, date, focus }) => {
+      const target = {
+        ...(member ? { member } : {}),
+        ...(date ? { date } : {}),
+        ...(focus ? { focus } : {}),
+      };
       if (
         sameWorkspace &&
         todayRouteOutcome({ pinned, compact: compact || isMobile }) === 'to-column'

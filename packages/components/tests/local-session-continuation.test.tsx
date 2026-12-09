@@ -194,7 +194,9 @@ describe('local Session continuation', () => {
     await act(async () => root.render(<View sessionId="session" />));
     expect(container.textContent).toBe('false:false:true');
     settingsFail = true;
-    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
     expect(container.textContent).toBe('false:true:true');
     await act(async () => root.render(<View sessionId="other" />));
     expect(container.textContent).toBe('false:true:null');

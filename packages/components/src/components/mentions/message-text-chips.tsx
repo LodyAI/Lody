@@ -4,21 +4,38 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 
 import {
+  parseInlineAttachmentSpanIndex,
   readMessageQuote,
   sanitizeMessageTextSpans,
   type MessageTextSpan,
   type SessionId,
 } from '@lody/shared';
+import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { cn } from '@/lib/utils';
 import { useSessionLinkNavigator } from '@/components/ai-gui/session-link-context';
 import { SessionReadonlyContext } from '@/components/ai-gui/session-readonly-context';
+import {
+  resolveAttachmentChipTrailingLabel,
+  truncateMiddleFileName,
+} from '@/components/mentions/mention-attachment-source';
 import {
   getMentionKindIcon,
   MENTION_CHIP_CLASS_NAME,
   MENTION_ICON_CLASS_NAME,
   MENTION_NEUTRAL_CHIP_CLASS_NAME,
 } from '@/components/mentions/mention-chips';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { text as textScale } from '@lody/ui/tokens/scales.stylex';
+
+export type MessageInlineAttachmentChipItem = {
+  kind: 'image' | 'file';
+  name: string;
+  sizeLabel?: string;
+  ordinal: number;
+  icon?: React.ReactNode;
+  onActivate?: () => void;
+};
 
 /**
  * Mention chips inside a sent message.
@@ -90,6 +107,13 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignSelf: 'center',
   },
+  attachmentTrailing: {
+    marginLeft: 'calc(var(--spacing) * 1)',
+    fontSize: textScale.captionSize,
+    fontWeight: 400,
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
+  },
   snapshot: { whiteSpace: 'pre-wrap' },
 });
 
@@ -122,6 +146,9 @@ const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'graphem
 const CHIP_UNBREAKABLE_HEAD_CHARS = 4;
 
 function formatChipDisplayLabel(kind: MessageTextSpan['kind'], label: string): string {
+  if (kind === 'attachment') {
+    return truncateMiddleFileName(label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1'));
+  }
   if (kind !== 'pasted_text' && kind !== 'message_quote') return label;
   return label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1');
 }
@@ -145,15 +172,19 @@ function navigableSessionId(target: string | undefined): SessionId | undefined {
 function MessageTextChip({
   span,
   label,
+  customIcon,
+  trailing,
   onToggle,
   onActivate,
 }: {
   span: MessageTextSpan;
   /** Resolved by the parent so a chip costs no i18n subscription of its own. */
   label: string;
+  customIcon?: React.ReactNode;
+  trailing?: React.ReactNode;
   /** Pasted text and quotes expand in place. */
   onToggle?: () => void;
-  /** Session mentions navigate to the conversation they name. */
+  /** Session mentions navigate; inline attachments open their preview. */
   onActivate?: () => void;
 }) {
   const isBoxed = Boolean(onToggle);
@@ -170,9 +201,13 @@ function MessageTextChip({
     span.kind === 'message_quote' && stylex.props(styles.quoteButton).className,
     (onToggle || onActivate) && stylex.props(styles.interactive).className
   );
-  // A frozen mark (an Agent Role's emoji) stands in for the kind's icon, so the
-  // bubble shows the same thing the composer did.
-  const icon = span.mark ? (
+  // A frozen mark (an Agent Role's emoji) or resolved attachment thumbnail stands
+  // in for the kind's icon, so the bubble shows the same thing the composer did.
+  const icon = customIcon ? (
+    <span aria-hidden="true" className={stylex.props(!isBoxed && styles.inlineIcon).className}>
+      {customIcon}
+    </span>
+  ) : span.mark ? (
     <span
       aria-hidden="true"
       className={stylex.props(styles.mark, !isBoxed && styles.inlineIcon).className}
@@ -181,7 +216,7 @@ function MessageTextChip({
     </span>
   ) : (
     getMentionKindIcon(span.kind, {
-      path: span.target,
+      path: span.kind === 'attachment' ? label : span.target,
       className: cn(MENTION_ICON_CLASS_NAME, stylex.props(!isBoxed && styles.inlineIcon).className),
     })
   );
@@ -197,6 +232,7 @@ function MessageTextChip({
     <>
       <span {...stylex.props(styles.pasteIcon)}>{icon}</span>
       <span {...stylex.props(styles.label)}>{displayLabel}</span>
+      {trailing}
     </>
   ) : (
     <>
@@ -205,6 +241,7 @@ function MessageTextChip({
         {head}
       </span>
       {tail}
+      {trailing}
     </>
   );
 
@@ -223,7 +260,8 @@ function MessageTextChip({
       <span
         role="link"
         tabIndex={0}
-        data-session-link={span.target}
+        data-session-link={span.kind === 'session' ? span.target : undefined}
+        data-inline-attachment-index={span.kind === 'attachment' ? span.target : undefined}
         className={className}
         onClick={onActivate}
         onKeyDown={(event) => {
@@ -237,7 +275,14 @@ function MessageTextChip({
       </span>
     );
   }
-  return <span className={className}>{content}</span>;
+  return (
+    <span
+      data-inline-attachment-index={span.kind === 'attachment' ? span.target : undefined}
+      className={className}
+    >
+      {content}
+    </span>
+  );
 }
 
 /**
@@ -251,9 +296,13 @@ function MessageTextChip({
 export function MessageTextWithChips({
   text,
   spans,
+  inlineAttachments,
+  inlineAttachmentChipDetail = 'smart',
 }: {
   text: string;
   spans: readonly MessageTextSpan[] | undefined;
+  inlineAttachments?: readonly MessageInlineAttachmentChipItem[];
+  inlineAttachmentChipDetail?: ComposerInlineAttachmentChipDetail;
 }) {
   const { t } = useTranslation();
   // Session mention chips navigate through the same deep-link dispatch as
@@ -263,6 +312,18 @@ export function MessageTextWithChips({
   const readonly = React.useContext(SessionReadonlyContext);
   const resolved = React.useMemo(() => sanitizeMessageTextSpans(text, spans), [spans, text]);
   const [expanded, setExpanded] = React.useState<ReadonlySet<number>>(() => new Set());
+  const attachmentCandidateSummary = React.useMemo(
+    () =>
+      inlineAttachments?.map((item, idx) => ({
+        id: String(idx),
+        kind: item.kind,
+        name: item.name,
+        sizeLabel: item.sizeLabel,
+        ordinal: item.ordinal,
+        attachmentIndex: idx,
+      })),
+    [inlineAttachments]
+  );
 
   if (!resolved) return <>{text}</>;
 
@@ -283,19 +344,45 @@ export function MessageTextWithChips({
       !readonly && navigateSession && span.kind === 'session'
         ? navigableSessionId(span.target)
         : undefined;
+    const attachmentIdx =
+      span.kind === 'attachment' ? parseInlineAttachmentSpanIndex(span.target) : null;
+    const attachmentItem =
+      attachmentIdx !== null && inlineAttachments ? inlineAttachments[attachmentIdx] : undefined;
+    const attachmentSummaryItem =
+      attachmentIdx !== null && attachmentCandidateSummary
+        ? attachmentCandidateSummary[attachmentIdx]
+        : undefined;
+    const attachmentTrailingText =
+      span.kind === 'attachment' && attachmentSummaryItem && attachmentCandidateSummary
+        ? resolveAttachmentChipTrailingLabel(
+            attachmentSummaryItem,
+            attachmentCandidateSummary,
+            inlineAttachmentChipDetail
+          )
+        : undefined;
     nodes.push(
       <React.Fragment key={`s-${start}`}>
         <MessageTextChip
           span={span}
+          customIcon={attachmentItem?.icon}
+          trailing={
+            attachmentTrailingText ? (
+              <span {...stylex.props(styles.attachmentTrailing)}>{attachmentTrailingText}</span>
+            ) : undefined
+          }
           onActivate={
-            sessionId && navigateSession ? () => navigateSession({ sessionId }) : undefined
+            sessionId && navigateSession
+              ? () => navigateSession({ sessionId })
+              : !readonly && attachmentItem?.onActivate
+                ? attachmentItem.onActivate
+                : undefined
           }
           label={
             isExpanded
               ? span.kind === 'message_quote'
                 ? t('composer.collapseMessageQuote', 'Collapse quote')
                 : t('sessions.messageChip.collapsePastedText', 'Collapse pasted text')
-              : span.label
+              : (attachmentItem?.name ?? span.label)
           }
           onToggle={
             expandable

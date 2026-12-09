@@ -16,6 +16,12 @@ whitepaper, Specs, decisions and this package's docs. Contract:
   and imports no service or adapter. Workflows depend only on protocol code and
   `services/` tags; never on an adapter, Node API or SQLite. Adapters never decide
   authority. `./host` stays platform-neutral.
+- `package.json` declares `"sideEffects": ["./src/cloudflare/index.ts"]` so
+  bundlers preserve Cloudflare's bundle-time WASM registration while tree-shaking
+  all other modules. Keep synchronous `./protocol` and `./host` helpers in
+  internal modules separate from top-level `Effect` runtime and `Schema`
+  builders so per-request V8 isolate hosts evaluate them without pulling in
+  Effect's top-level `Error.stack` probes.
 - Every remote system, platform capability and local store is a port. Do not
   add a workflow input that bypasses one (callbacks, paths, SDK objects).
 - Workflows capture ports once with `own()`, declare complete failure unions,

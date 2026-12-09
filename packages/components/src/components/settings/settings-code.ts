@@ -36,7 +36,9 @@ export const loadMachineAgentSettings = settingsCodeLoader(() =>
   import('./machine-agent-settings').then((module) => ({ default: module.MachineAgentSettings }))
 );
 export const loadHarness = settingsCodeLoader(() =>
-  import('@/components/harness').then((module) => ({ default: module.Harness }))
+  import('@/components/harness/workspace-harness').then((module) => ({
+    default: module.WorkspaceHarness,
+  }))
 );
 export const loadIntegrationsSettingsComponent = settingsCodeLoader(() =>
   import('./integrations-setting').then((module) => ({
@@ -47,6 +49,9 @@ export const loadKeyboardShortcutsSetting = settingsCodeLoader(() =>
   import('./keyboard-shortcuts-setting').then((module) => ({
     default: module.KeyboardShortcutsSetting,
   }))
+);
+export const loadPluginsSettings = settingsCodeLoader(() =>
+  import('./plugin-inspector').then((module) => ({ default: module.PluginsSettings }))
 );
 export const loadAboutSettingsComponent = settingsCodeLoader(() =>
   import('./about-setting').then((module) => ({ default: module.AboutSettingsComponent }))
@@ -92,6 +97,7 @@ const panels = {
   github: loadIntegrationsSettingsComponent,
   'keyboard-shortcuts': loadKeyboardShortcutsSetting,
   data: loadWorkspaceDataSetting,
+  plugins: loadPluginsSettings,
   about: loadAboutSettingsComponent,
 } satisfies Record<SettingsTabId, () => Promise<unknown>>;
 export const loadSettingsModal = settingsCodeLoader(() =>

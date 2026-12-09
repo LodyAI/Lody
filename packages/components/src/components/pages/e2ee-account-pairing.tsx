@@ -158,7 +158,7 @@ function usePoll(
     };
   }, [active, ms, subscribe, immediate]);
 }
-function CopyCodeButton({ value }: { value: string }) {
+export function CopyCodeButton({ value }: { value: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -277,7 +277,12 @@ export function E2eeAccountPairingRequest(props: {
       try {
         const retained = (await runtime.accountPairingRequest?.()) ?? null;
         if (cancelled) return;
-        if (retained?.status === 'waiting' || !props.autoStart) accept(retained);
+        if (
+          retained?.status === 'waiting' ||
+          retained?.status === 'upgrade-required' ||
+          !props.autoStart
+        )
+          accept(retained);
         else await start();
       } catch (failure) {
         if (cancelled) return;
@@ -328,9 +333,7 @@ export function E2eeAccountPairingRequest(props: {
   const { video, state: cameraState } = useQrCamera(camera, (scanned) => {
     setCamera(false);
     const value = scanned.trim();
-    const wrong = /^lody:\/\/auto-pair\?/i.test(value)
-      ? 'e2ee.instantQr.wrongRole'
-      : localCodeError(value);
+    const wrong = localCodeError(value);
     if (wrong) return setError(wrong);
     setEntering(false);
     setInput('');
@@ -460,7 +463,13 @@ export function E2eeAccountPairingRequest(props: {
         </p>
       )}
 
-      {terminal && <p role="status">{t(`e2ee.accountPair.request.${state.status}`)}</p>}
+      {terminal && (
+        <p role="status">
+          {state.status === 'upgrade-required'
+            ? t('e2ee.team.joinUpgrade')
+            : t(`e2ee.accountPair.request.${state.status}`)}
+        </p>
+      )}
       {entering && (
         <>
           {canScan &&
@@ -489,7 +498,7 @@ export function E2eeAccountPairingRequest(props: {
             <p {...stylex.props(styles.muted)}>
               {t(
                 cameraState === 'denied'
-                  ? 'e2ee.verify.cameraDenied'
+                  ? 'e2ee.pairing.cameraDenied'
                   : 'e2ee.verify.cameraUnavailable'
               )}
             </p>
@@ -666,7 +675,7 @@ export function E2eeAccountPairingApprove(props: {
             <p {...stylex.props(styles.muted)}>
               {t(
                 cameraState === 'denied'
-                  ? 'e2ee.verify.cameraDenied'
+                  ? 'e2ee.pairing.cameraDenied'
                   : 'e2ee.verify.cameraUnavailable'
               )}
             </p>

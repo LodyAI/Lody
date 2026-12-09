@@ -60,6 +60,9 @@ function fakeNodeProcess(spawn: (...args: never[]) => unknown): NodeProcessApi {
   return {
     platform: 'linux',
     spawn: spawn as NodeProcessApi['spawn'],
+    spawnIpcChild: () => {
+      throw new Error('unexpected IPC child');
+    },
     spawnSync: () => {
       throw new Error('authentication never runs a synchronous spawn');
     },
@@ -978,7 +981,7 @@ describe('AcpAuthenticationManager', () => {
           mode: 'url',
           requestId,
           elicitationId: 'oauth-url',
-          message: 'Open the provider login page',
+          message: 'Open the provider login page. Verification code: ABCD-1234',
           url: 'https://provider.example.test/oauth',
         });
         elicitationReply.resolve(reply);
@@ -1023,6 +1026,7 @@ describe('AcpAuthenticationManager', () => {
       expect.objectContaining({
         status: 'authorization',
         authorizationUrl: 'https://provider.example.test/oauth',
+        userCode: 'ABCD-1234',
         requiresAuthorizationConsent: true,
       })
     );
@@ -1574,4 +1578,234 @@ it('waits for fresh custom endpoint discovery before completing authentication',
   discovered.resolve();
   expect(await pending).toMatchObject({ success: true, disposition: 'authenticated' });
   expect(progress).toContain('authenticated');
+});
+
+describe('MiniMax Code bridged ACP authentication', () => {
+  type MiniMaxProxyModule = {
+    MiniMaxCodeAcpProxy: new (options: {
+      authBridge: unknown;
+      onAsyncOutput: (output: { toClient: unknown[]; toRuntime: unknown[] }) => void;
+    }) => {
+      handleClient: (message: unknown) => { toClient: unknown[]; toRuntime: unknown[] };
+      handleRuntime: (message: unknown) => { toClient: unknown[]; toRuntime: unknown[] };
+    };
+  };
+
+  type MiniMaxAuthModule = {
+    MiniMaxAuthBridge: new (options: {
+      runtime: { command: string; prefixArgs: readonly string[]; source: 'env' };
+      env?: NodeJS.ProcessEnv;
+      platform: NodeJS.Platform;
+      spawnImpl: (...args: never[]) => ChildProcess;
+    }) => unknown;
+  };
+
+  async function wireMiniMaxBridgedAdapter(
+    spawnImpl: (...args: never[]) => ChildProcess
+  ): Promise<{ child: ChildProcess; upstreamAuthMethods: string[] }> {
+    const proxyUrl = new URL(
+      '../../../../packages/acp-extension-minimax-code/dist/proxy.js',
+      import.meta.url
+    ).href;
+    const authUrl = new URL(
+      '../../../../packages/acp-extension-minimax-code/dist/auth.js',
+      import.meta.url
+    ).href;
+    const [{ MiniMaxCodeAcpProxy }, { MiniMaxAuthBridge }] = (await Promise.all([
+      import(/* @vite-ignore */ proxyUrl),
+      import(/* @vite-ignore */ authUrl),
+    ])) as [MiniMaxProxyModule, MiniMaxAuthModule];
+
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+
+    const upstreamAuthMethods: string[] = [];
+    const dispatch = (output: { toClient: unknown[]; toRuntime: unknown[] }) => {
+      for (const message of output.toClient) {
+        stdout.write(`${JSON.stringify(message)}\n`);
+      }
+      for (const message of output.toRuntime) {
+        const msg = message as { id?: string | number; method?: string; params?: unknown };
+        if (msg.method === 'initialize' && msg.id !== undefined) {
+          dispatch(
+            proxy.handleRuntime({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+            })
+          );
+        } else if (msg.method === 'authenticate' && msg.id !== undefined) {
+          const methodId = (msg.params as { methodId?: string } | undefined)?.methodId;
+          if (methodId) upstreamAuthMethods.push(methodId);
+          dispatch(proxy.handleRuntime({ jsonrpc: '2.0', id: msg.id, result: {} }));
+        }
+      }
+    };
+
+    const authBridge = new MiniMaxAuthBridge({
+      runtime: { command: '/test/mcode', prefixArgs: [], source: 'env' },
+      env: { PATH: '/usr/bin' },
+      platform: 'linux',
+      spawnImpl,
+    });
+    const proxy = new MiniMaxCodeAcpProxy({ authBridge, onAsyncOutput: dispatch });
+
+    let buffer = '';
+    stdin.setEncoding('utf8');
+    stdin.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex >= 0) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        if (line) {
+          dispatch(proxy.handleClient(JSON.parse(line)));
+        }
+        newlineIndex = buffer.indexOf('\n');
+      }
+    });
+
+    return { child, upstreamAuthMethods };
+  }
+
+  it('completes MiniMax Code OAuth device login through ACP SDK elicitation validation', async () => {
+    const loginChild = createFakeChild();
+    loginChild.stdout = new PassThrough();
+    loginChild.stderr = new PassThrough();
+
+    const { child, upstreamAuthMethods } = await wireMiniMaxBridgedAdapter((() => {
+      queueMicrotask(() => {
+        loginChild.stderr?.write(
+          '\x1b[1mOpen:\x1b[0m \x1b[36mhttps://account.minimax.cn/oauth2/device\x1b[0m\n\x1b[1mCode:\x1b[0m ABCD-5678\nWaiting for authorization...\n'
+        );
+      });
+      return loginChild;
+    }) as (...args: never[]) => ChildProcess);
+
+    const authorizationReceived = createDeferred<{
+      interactionId: string;
+      authorizationUrl?: string;
+      userCode?: string;
+    }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-minimax-oauth',
+      cliType: 'custom',
+      agentType: 'minimax',
+      customAcp: { command: '/test/minimax-acp', args: [] },
+      methodId: 'minimax-code-login',
+      onProgress: (event) => {
+        if (event.status === 'authorization' && event.interactionId) {
+          authorizationReceived.resolve({
+            interactionId: event.interactionId,
+            authorizationUrl: event.authorizationUrl,
+            userCode: event.userCode,
+          });
+        }
+      },
+    });
+
+    const authEvent = await authorizationReceived.promise;
+    expect(authEvent.authorizationUrl).toBe('https://account.minimax.cn/oauth2/device');
+    expect(authEvent.userCode).toBe('ABCD-5678');
+
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-minimax-oauth',
+        authEvent.interactionId,
+        JSON.stringify({ action: 'accept' })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+    loginChild.emit('close', 0, null);
+
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
+  });
+
+  it('completes MiniMax Code API-key sign-in through ACP SDK elicitation validation', async () => {
+    const helperChild = createFakeChild();
+    const helperStdin = new PassThrough();
+    const helperStdout = new PassThrough();
+    helperChild.stdin = helperStdin;
+    helperChild.stdout = helperStdout;
+    helperChild.stderr = new PassThrough();
+    helperStdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const msg = JSON.parse(line) as { id?: number };
+        if (msg.id === 1) {
+          helperStdout.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } })}\n`
+          );
+        } else if (msg.id === 2) {
+          helperStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
+        }
+      }
+    });
+
+    let capturedHelperEnv: NodeJS.ProcessEnv | undefined;
+    const { child, upstreamAuthMethods } = await wireMiniMaxBridgedAdapter(((
+      _command: string,
+      _args: readonly string[],
+      options?: { env?: NodeJS.ProcessEnv }
+    ) => {
+      capturedHelperEnv = options?.env;
+      return helperChild;
+    }) as (...args: never[]) => ChildProcess);
+
+    const formReceived = createDeferred<{
+      interactionId: string;
+      fields: ReadonlyArray<{ id: string; type: string; required?: boolean }>;
+    }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-minimax-api-key',
+      cliType: 'custom',
+      agentType: 'minimax',
+      customAcp: { command: '/test/minimax-acp', args: [] },
+      methodId: 'minimax-code-api-key',
+      onProgress: (event) => {
+        if (event.status === 'input-required' && event.interactionId && event.form) {
+          formReceived.resolve({
+            interactionId: event.interactionId,
+            fields: event.form.fields,
+          });
+        }
+      },
+    });
+
+    const formEvent = await formReceived.promise;
+    expect(formEvent.fields).toEqual([
+      expect.objectContaining({ id: 'apiKey', type: 'secret', required: true }),
+    ]);
+
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-minimax-api-key',
+        formEvent.interactionId,
+        JSON.stringify({ action: 'accept', content: { apiKey: 'sk-minimax-secret' } })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(capturedHelperEnv?.MCODE_PROVIDER_API_KEY).toBe('sk-minimax-secret');
+    expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
+  });
 });

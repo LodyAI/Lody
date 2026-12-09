@@ -278,6 +278,13 @@ export function validateSchedulePrompt(prompt: string): void {
   }
 }
 
+export function isWorkspaceServicePrincipalForWorkspace(
+  userId: string,
+  workspaceId: string
+): boolean {
+  return workspaceId.length > 0 && userId === `svc_ws_${workspaceId}`;
+}
+
 export function scheduleUsesElevatedPermissions(
   agent: z.infer<typeof ScheduleAgentSchema>
 ): boolean {

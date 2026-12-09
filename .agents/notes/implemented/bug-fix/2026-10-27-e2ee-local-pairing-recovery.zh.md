@@ -12,7 +12,7 @@ PR: [#1945](https://github.com/LodyAI/Lody/pull/1945)
 
 ## 决策与责任
 
-Core 保留现有 KEK、认证保护格式和用途域/genesis/公钥绑定。新凭证独占发布到 `device-credential-${genesis}-${signingKey}.sealed`，精确重试读取获胜原件。新位置损坏时按损坏失败。旧的仅含 genesis 的位置只在 2026-10-26 到 #1945 之间的未发布构建中写入，当时加密工作区尚未上线，因此不再读取。
+Core 保留现有 KEK、认证保护格式和用途域/genesis/公钥绑定。新凭证独占发布到 `device-credential-${genesis}-${deviceId}.sealed`（formats-v1 §3.2 deviceId 的小写十六进制；后量子密钥组之前是 Ed25519 签名公钥），精确重试读取获胜原件。新位置损坏时按损坏失败。旧的仅含 genesis 的位置只在 2026-10-26 到 #1945 之间的未发布构建中写入，当时加密工作区尚未上线，因此不再读取。
 
 CLI 仅允许新的显式会话替换 device 原件丢失的已发布身份。旧 material、admission、runtime 目录保留。运行日志和已安装密钥存储的路径仍包含签名公钥，替代身份不会重开旧身份的 epoch 密钥密文。已发布凭证路径与未完成 generation 分开判断，保管或 device 创建前的临时失败仍可重试，无需回退所有权。旧 genesis 位置只有在没有同 key 新路径遮挡读取，且 AAD 与凭证 hash 完整验证后，才可被识别为已发布证据。未发布 creating generation 只要还有自己的原件凭证，就不能替换缺失的 device；同范围接管和 superseded fencing 保持。KEK/selector 缺失、不安全权限、device 非 ENOENT 错误仍失败。
 

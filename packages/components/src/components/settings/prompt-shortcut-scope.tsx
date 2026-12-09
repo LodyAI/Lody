@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { PromptShortcutScope } from '@lody/shared/prompt-shortcuts';
 import { Badge } from '@lody/ui/badge';
+import { Button } from '@lody/ui/button';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
 import type { ShortcutScopeOptions } from './prompt-shortcut-form';
@@ -30,6 +31,12 @@ const styles = stylex.create({
 export const SHORTCUT_SCOPE_NONE = '__none__';
 
 export type ShortcutScopeAxis = 'project' | 'machine' | 'agent';
+
+export type ShortcutScopeOpenHandlers = {
+  project?: (project: NonNullable<PromptShortcutScope['project']>) => void;
+  machine?: (machineId: NonNullable<PromptShortcutScope['machineId']>) => void;
+  agent?: (providerKey: NonNullable<PromptShortcutScope['providerKey']>) => void;
+};
 
 const AXIS_ICONS = { project: FolderGit2, machine: Monitor, agent: Bot } as const;
 
@@ -96,11 +103,13 @@ export function ScopePills({
   scope,
   options,
   showUnscoped = false,
+  onOpen,
   className,
 }: {
   scope: PromptShortcutScope;
   options?: ShortcutScopeOptions;
   showUnscoped?: boolean;
+  onOpen?: ShortcutScopeOpenHandlers;
   className?: string;
 }) {
   const { t } = useTranslation();
@@ -116,15 +125,37 @@ export function ScopePills({
           {t('settings.promptShortcuts.workspaceScope', 'Anywhere in this workspace')}
         </Badge>
       ) : (
-        pills.map((pill) => (
-          <Badge
-            key={`${pill.axis}:${pill.label}`}
-            className={stylex.props(styles.pill).className}
-            icon={<ScopeAxisIcon axis={pill.axis} />}
-          >
-            {pill.label}
-          </Badge>
-        ))
+        pills.map((pill) => {
+          const open =
+            pill.axis === 'project' && scope.project && onOpen?.project
+              ? () => onOpen.project?.(scope.project!)
+              : pill.axis === 'machine' && scope.machineId && onOpen?.machine
+                ? () => onOpen.machine?.(scope.machineId!)
+                : pill.axis === 'agent' && scope.providerKey && onOpen?.agent
+                  ? () => onOpen.agent?.(scope.providerKey!)
+                  : undefined;
+          const icon = <ScopeAxisIcon axis={pill.axis} />;
+          return open ? (
+            <Button
+              key={`${pill.axis}:${pill.label}`}
+              type="button"
+              variant="secondary"
+              size="mini"
+              onClick={open}
+            >
+              {icon}
+              {pill.label}
+            </Button>
+          ) : (
+            <Badge
+              key={`${pill.axis}:${pill.label}`}
+              className={stylex.props(styles.pill).className}
+              icon={icon}
+            >
+              {pill.label}
+            </Badge>
+          );
+        })
       )}
     </span>
   );

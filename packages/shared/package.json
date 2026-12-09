@@ -8,6 +8,8 @@
     "./src/visual-annotation-inspector-global.ts"
   ],
   "exports": {
+    "./commands/host-commands": "./src/commands/host-commands.ts",
+    "./plugins/*": "./src/plugins/*.ts",
     "./automations": {
       "types": "./src/automations/index.ts",
       "import": "./src/automations/index.ts"
@@ -222,6 +224,26 @@
       "types": "./src/layout.ts",
       "import": "./src/layout.ts"
     },
+    "./session-visibility": {
+      "types": "./src/session-visibility.ts",
+      "import": "./src/session-visibility.ts"
+    },
+    "./native-flock-bundle": {
+      "types": "./src/native-flock-bundle.ts",
+      "import": "./src/native-flock-bundle.ts"
+    },
+    "./native-legacy-backlog": {
+      "types": "./src/native-legacy-backlog.ts",
+      "import": "./src/native-legacy-backlog.ts"
+    },
+    "./session-visibility": {
+      "types": "./src/session-visibility.ts",
+      "import": "./src/session-visibility.ts"
+    },
+    "./native-workspace-meta-ipc": {
+      "types": "./src/native-workspace-meta-ipc.ts",
+      "import": "./src/native-workspace-meta-ipc.ts"
+    },
     "./node/*": {
       "types": "./src/node/*.ts",
       "import": "./src/node/*.ts",
@@ -235,9 +257,11 @@
       "types": "./src/local-loro-writer/legacy.ts",
       "import": "./src/local-loro-writer/legacy.ts"
     },
-    "./e2ee-pair-link": "./src/e2ee-pair-link.ts",
     "./e2ee-remote-pairing": "./src/e2ee-remote-pairing.ts",
+    "./e2ee-device-signature": "./src/e2ee-device-signature.ts",
     "./e2ee-rpc": "./src/e2ee-rpc.ts",
+    "./ios-simulator": "./src/ios-simulator.ts",
+    "./android-emulator": "./src/android-emulator.ts",
     "./e2ee-execution-intent": "./src/e2ee-execution-intent.ts",
     "./session-mirror": {
       "types": "./src/session-mirror.ts",
@@ -274,17 +298,19 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@types/semver": "^7.8.0",
+    "semver": "^7.7.4",
     "mdast-util-from-markdown": "^2.0.2",
     "immer": "^10.2.0",
     "fzstd": "0.1.1",
-    "@bokuweb/zstd-wasm": "^0.0.27",
     "@loro-dev/streams-crdt": "catalog:",
     "acp-extension-dsh": "workspace:*",
     "better-auth": "catalog:",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.1",
     "dockerode": "^4.0.9",
     "effect": "catalog:",
     "loro-mirror": "catalog:",
+    "@loro-dev/loro-repo-client": "catalog:",
     "@agentclientprotocol/sdk": "catalog:",
     "acp-extension-core": "workspace:*",
     "zod": "catalog:",
@@ -296,13 +322,16 @@
     "loro-repo": "catalog:"
   },
   "devDependencies": {
+    "@loro-dev/sqlite-riverrun": "0.5.0",
     "@effect/vitest": "catalog:",
     "esbuild": "0.27.0",
     "@types/cross-spawn": "^6.0.6",
     "@types/dockerode": "^3.3.47",
     "@types/node": "catalog:",
     "loro-repo": "catalog:",
+    "@loro-dev/loro-repo-engine": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "@loro-dev/flock-wasm": "catalog:"
   }
 }

@@ -60,7 +60,7 @@ Agent 发起的 turn 结束后不发送用户完成通知。收尾读取本轮�
 合并 base `0b46cc2d8e33c6feafd08c00f51089456ab1e732`，不改写 PR 历史。冲突解决同时保留主分支可复用 Effect 函数转换及 lint 安装／检查脚本，以及 Inbox 准入与不重发、准确输入通知归属、sandbox 恢复 roots。解决后执行、sandbox、Coordinator 与 Inbox 六个 suite 共 391 项通过。全仓类型、lint（含 Effect lint）、format、quick 边界及文档检查通过；完整 CLI 测试 4137 通过、4 跳过，仍有合并前已观察到的同一 Git transport 失败，全仓检查未完整通过。
 
 [可用性决定](../bug-fix/2026-10-29-inbox-no-durable-block.zh.md) 取代启动 PID 证明、持久阻塞与离线人工恢复。
-旧理由保留在[归档记录](../../archived/bug-fix/2026-10-21-manual-inbox-recovery.zh.md)。未知提交仍不重放，排队输入和结果保留。
+旧理由保留在归档记录。未知提交仍不重放，排队输入和结果保留。
 
 准入锁同时计数等待者与持有者，仅在引用为零时移除；投影缓存跟随 SQLite 保留的回执清理。reconcile 使用具名 tracing，删除五处非空断言，明确 50 成员预览上限，release 重试使用自己的回执，不修改调用方事件。Scope 失败恢复保持原行为；注释明确底层延迟成功不会替换首次失败回执，没有证据支持重复 Scope.close 或改变 coordinator dispose。
 

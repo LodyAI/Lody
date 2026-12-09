@@ -1,6 +1,7 @@
 import type { LoroRepo, RepoFlockDocLease } from 'loro-repo';
 import { z } from 'zod';
 import {
+  getLocalShortcutLedgerId,
   getLocalShortcutWorkingDocId,
   getShortcutBodyStreamId,
   getWorkspaceShortcutBodyStreamId,
@@ -56,7 +57,7 @@ export class LocalShortcutStore {
   static async open(options: { repo: LoroRepo; workspaceId: string; userId: string }) {
     if (options.repo.hasTransport())
       throw new Error('Shortcut storage must not use workspace transports');
-    const id = `shortcut-local:${encodeURIComponent(options.workspaceId)}:${encodeURIComponent(options.userId)}`;
+    const id = getLocalShortcutLedgerId(options.workspaceId, options.userId);
     const store = new LocalShortcutStore(
       options.repo,
       options.workspaceId,

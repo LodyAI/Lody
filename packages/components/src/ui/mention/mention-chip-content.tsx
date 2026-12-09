@@ -21,6 +21,7 @@ const styles = stylex.create({
     transform: 'translateY(0.12em)',
   },
   label: { minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' },
+  trailing: { flexShrink: 0, whiteSpace: 'nowrap' },
   fallback: { backgroundColor: `color-mix(in srgb, ${colors.accent} 15%, transparent)` },
   pastedFallback: { backgroundColor: `color-mix(in srgb, ${colors.label} 10%, transparent)` },
   selected: {
@@ -41,8 +42,13 @@ function MentionChipContent({ chip, text }: { chip: MentionChip; text: string })
         </span>
       ) : null}
       <span data-mention-label="" {...stylex.props(styles.label)}>
-        {text.slice(prefix, text.length - suffix)}
+        {chip.label ?? text.slice(prefix, text.length - suffix)}
       </span>
+      {chip.trailing ? (
+        <span aria-hidden="true" {...stylex.props(styles.trailing)}>
+          {chip.trailing}
+        </span>
+      ) : null}
     </>
   );
 }

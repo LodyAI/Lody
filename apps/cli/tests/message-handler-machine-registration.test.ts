@@ -1,7 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { TonboHoldManager } from '../src/lib/tonbo-hold';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type LocalProjectId,
   type MachineLegacyMetaFields,
@@ -34,6 +36,9 @@ const createSilentLogger = (): Logger => ({
 describe('MessageHandler machine registration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('preserves synced name without rewriting legacy bulky machine metadata on registration', async () => {
@@ -206,7 +211,7 @@ describe('MessageHandler machine registration', () => {
         )
       ).rejects.toThrow('e2ee_feature_unavailable');
       expect(registeredMeta.protocolCapabilities?.e2eeAcpInteraction).toBe(
-        encryptedWorkspace ? 1 : undefined
+        encryptedWorkspace ? 2 : undefined
       );
       // Exhaustive on purpose: registration is where a capability key and its
       // version reach every client, so adding one must be acknowledged here.
@@ -220,9 +225,11 @@ describe('MessageHandler machine registration', () => {
         projectRepositoryMembers: 1,
         projectFolderSelection: 1,
         operationInbox: 2,
+        sessionCancelPolicy: 1,
         providerRateLimitsRefresh: 1,
         codeCollabAllChangesScope: 1,
         codeCollabDiffBlobs: 1,
+        codeCollabOnDemandQueries: 1,
         magpieImport: 1,
         magpieCodexSkills: 1,
         dshProviderIsolation: 1,
@@ -246,14 +253,14 @@ describe('MessageHandler machine registration', () => {
         acpAuthenticationMethodSelection: 1,
         ...(encryptedWorkspace
           ? {
-              e2eeAcpInteraction: 1,
+              e2eeAcpInteraction: 2,
               e2eeSessionFork: 1,
               e2eeSessionEditAndResend: 1,
               e2eeRemoteControl: 1,
-              e2eeRoostHistory: 1,
+              e2eeRoostStreams: 1,
             }
           : {}),
-        previewControl: 1,
+        previewControl: 2,
         previewStopProcess: 1,
         androidEmulator: 1,
         androidEmulatorQuality: 1,
@@ -277,17 +284,21 @@ describe('MessageHandler machine registration', () => {
         subagentCancellation: 1,
         subagentEvents: 1,
         schedules: 4,
+        managedCloudSchedules: 1,
         sessionAutomations: 1,
         preparedSessionInput: 1,
         messageQuotes: 1,
+        inlineAttachments: 1,
         sessionInputAttachments: 1,
         sessionCollaborationControl: 1,
         sessionDirectoryListing: 1,
         bugReportClientLog: 1,
         sessionLiveActivity: 1,
         sessionTitleRegeneration: 1,
+        sessionAgentSwitch: 1,
         localProjectFileSearch: 1,
         localProjectSkillsFingerprint: 1,
+        rpcSecretV2: 1,
       });
 
       await handler.cleanup();
@@ -346,6 +357,140 @@ describe('MessageHandler machine registration', () => {
     expect(registerMachineAccess).toHaveBeenCalledTimes(1);
 
     await handler.cleanup();
+  });
+
+  it('publishes hostType from LODY_MACHINE_HOST_TYPE on registerMachine and ensureMachineRegistered', async () => {
+    const logger = createSilentLogger();
+    const machineId = 'machine-cloud' as MachineId;
+    let storedMeta: MachineMeta | undefined;
+    const workspaceDocument = {
+      sessions: new Map<SessionId, unknown>(),
+      restoreMachineDocument: vi.fn(async () => {}),
+      watchMachineDocumentExistence: vi.fn(() => {}),
+      registerMachine: vi.fn(async (_id: MachineId, meta: MachineMeta) => {
+        storedMeta = structuredClone(meta);
+      }),
+      repo: {
+        watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+        getDocMeta: vi.fn(async () => (storedMeta ? { meta: storedMeta } : undefined)),
+      },
+    };
+    const sessionManager = {
+      on: vi.fn(),
+      setRequestPermissionHandler: vi.fn(),
+      getSession: vi.fn(),
+      finishSession: vi.fn(),
+      cleanUp: vi.fn(async () => {}),
+      setSessionError: vi.fn(),
+      terminateSession: vi.fn(),
+      hasSession: vi.fn(),
+      initialize: vi.fn(),
+      createSession: vi.fn(),
+      releaseGitHubRepoOwner: vi.fn(),
+    };
+    const handler = new MessageHandler(
+      sessionManager as unknown as SessionManager,
+      workspaceDocument as unknown as LoroDocumentManager,
+      logger,
+      {
+        token: 'token',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        userId: 'user-1',
+        machineId,
+        machineName: 'cloud-box',
+        cliVersion: '1.2.3',
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    vi.stubEnv('LODY_MACHINE_HOST_TYPE', 'cloud');
+    await handler.registerMachine();
+    expect(storedMeta?.hostType).toBe('cloud');
+
+    storedMeta = undefined;
+    await handler.ensureMachineRegistered();
+    expect(storedMeta?.hostType).toBe('cloud');
+
+    vi.stubEnv('LODY_MACHINE_HOST_TYPE', 'other-host');
+    storedMeta = undefined;
+    await handler.ensureMachineRegistered();
+    expect(storedMeta?.hostType).toBe('user');
+
+    await handler.cleanup();
+  });
+
+  it('acquires and releases TonboHoldManager across MessageHandler RPC calls and shutdown', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'lody-mh-tonbo-hold-'));
+    const socketPath = path.join(dir, 'hold.sock');
+    const methods: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      methods.push(req.method ?? '');
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const logger = createSilentLogger();
+    const tonboHold = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath },
+      logger,
+    });
+
+    const workspaceDocument = {
+      sessions: new Map<SessionId, unknown>(),
+      repo: {
+        watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+        getDocMeta: vi.fn(async () => undefined),
+      },
+    };
+    const sessionManager = {
+      on: vi.fn(),
+      setRequestPermissionHandler: vi.fn(),
+      getSession: vi.fn(),
+      finishSession: vi.fn(),
+      cleanUp: vi.fn(async () => {}),
+      setSessionError: vi.fn(),
+      terminateSession: vi.fn(),
+      hasSession: vi.fn(),
+      initialize: vi.fn(),
+      createSession: vi.fn(),
+      releaseGitHubRepoOwner: vi.fn(),
+    };
+    const handler = new MessageHandler(
+      sessionManager as unknown as SessionManager,
+      workspaceDocument as unknown as LoroDocumentManager,
+      logger,
+      {
+        token: 'token',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        userId: 'user-1',
+        machineId: 'machine-tonbo' as MachineId,
+        machineName: 'tonbo-box',
+        cliVersion: '1.2.3',
+        tonboHold,
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    try {
+      await handler.handleLocalMachineRpc({
+        method: 'machine/status',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-tonbo' as MachineId,
+        params: {},
+      });
+      await tonboHold.flush();
+      expect(methods).toEqual(['PUT']);
+
+      await handler.cleanup();
+      await tonboHold.stop();
+      expect(methods).toEqual(['PUT', 'DELETE']);
+    } finally {
+      await tonboHold.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

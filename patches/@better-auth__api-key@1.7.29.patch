@@ -1,0 +1,64 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -849,7 +849,6 @@ function createApiKey({ defaultKeyGenerator, configurations, schema, deleteAllEx
+ 			if (name.length < opts.minimumNameLength) throw APIError.from("BAD_REQUEST", API_KEY_ERROR_CODES.INVALID_NAME_LENGTH);
+ 			if (name.length > opts.maximumNameLength) throw APIError.from("BAD_REQUEST", API_KEY_ERROR_CODES.INVALID_NAME_LENGTH);
+ 		} else if (opts.requireName) throw APIError.from("BAD_REQUEST", API_KEY_ERROR_CODES.NAME_REQUIRED);
+-		deleteAllExpiredApiKeys(ctx.context);
+ 		const key = await keyGenerator({
+ 			length: opts.defaultKeyLength,
+ 			prefix: prefix || opts.defaultPrefix
+@@ -992,7 +991,6 @@ function deleteApiKey({ configurations, schema, deleteAllExpiredApiKeys }) {
+ 		} catch (error) {
+ 			throw APIError.fromStatus("INTERNAL_SERVER_ERROR", { message: error?.message });
+ 		}
+-		deleteAllExpiredApiKeys(ctx.context);
+ 		return ctx.json({ success: true });
+ 	});
+ }
+@@ -1137,7 +1135,6 @@ function getApiKey({ configurations, schema, deleteAllExpiredApiKeys }) {
+ 		const opts = resolveConfiguration(ctx.context, configurations, apiKey.configId);
+ 		if ((opts.references ?? "user") === "organization") await checkOrgApiKeyPermission(ctx, session.user.id, apiKey.referenceId, "read");
+ 		else if (apiKey.referenceId !== session.user.id) throw APIError.from("NOT_FOUND", API_KEY_ERROR_CODES.KEY_NOT_FOUND);
+-		deleteAllExpiredApiKeys(ctx.context);
+ 		const metadata = await migrateDoubleStringifiedMetadata(ctx, apiKey, opts);
+ 		const { key: _key, ...returningApiKey } = apiKey;
+ 		return ctx.json({
+@@ -1360,7 +1357,6 @@ function listApiKeys({ configurations, schema, deleteAllExpiredApiKeys }) {
+ 		let paginatedApiKeys = filteredApiKeys;
+ 		if (offset !== void 0) paginatedApiKeys = paginatedApiKeys.slice(offset);
+ 		if (limit !== void 0) paginatedApiKeys = paginatedApiKeys.slice(0, limit);
+-		deleteAllExpiredApiKeys(ctx.context);
+ 		const returningApiKeys = paginatedApiKeys.map((apiKey) => {
+ 			const { key: _key, ...rest } = apiKey;
+ 			return {
+@@ -1607,7 +1603,6 @@ function updateApiKey({ configurations, schema, deleteAllExpiredApiKeys }) {
+ 		} catch (error) {
+ 			throw APIError.fromStatus("INTERNAL_SERVER_ERROR", { message: error?.message });
+ 		}
+-		deleteAllExpiredApiKeys(ctx.context);
+ 		const migratedMetadata = await migrateDoubleStringifiedMetadata(ctx, newApiKey, opts);
+ 		const { key: _key, ...returningApiKey } = newApiKey;
+ 		return ctx.json({
+@@ -2026,9 +2021,6 @@ function verifyApiKey({ configurations, schema, deleteAllExpiredApiKeys }) {
+ 			});
+ 			apiKey = result.apiKey;
+ 			opts = result.opts;
+-			if (opts.deferUpdates) ctx.context.runInBackground(deleteAllExpiredApiKeys(ctx.context).catch((err) => {
+-				ctx.context.logger.error("Failed to delete expired API keys:", err);
+-			}));
+ 		} catch (error) {
+ 			ctx.context.logger.error("Failed to validate API key:", error);
+ 			if (isAPIError(error)) return ctx.json({
+@@ -2451,10 +2443,6 @@ function apiKey(_configurations, _options) {
+ 					schema,
+ 					expectedConfigId: config.configId
+ 				});
+-				const cleanupTask = deleteAllExpiredApiKeys(ctx.context).catch((err) => {
+-					ctx.context.logger.error("Failed to delete expired API keys:", err);
+-				});
+-				if (config.deferUpdates) ctx.context.runInBackground(cleanupTask);
+ 				if ((config.references ?? "user") !== "user") {
+ 					const msg = API_KEY_ERROR_CODES.INVALID_REFERENCE_ID_FROM_API_KEY;
+ 					throw APIError$1.from("UNAUTHORIZED", msg);

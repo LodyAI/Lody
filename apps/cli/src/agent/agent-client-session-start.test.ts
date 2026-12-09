@@ -30,6 +30,7 @@ const connectionMocks = vi.hoisted(() => ({
   newSession: vi.fn(),
   loadSession: vi.fn(),
   resumeSession: vi.fn(),
+  setSessionMode: vi.fn(),
   setSessionConfigOption: vi.fn(),
   forkSession: vi.fn(),
   closeSession: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
     newSession: (params: unknown) => connectionMocks.newSession(params),
     loadSession: (params: unknown) => connectionMocks.loadSession(params),
     resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
+    setSessionMode: (params: unknown) => connectionMocks.setSessionMode(params),
     setSessionConfigOption: (params: unknown) => connectionMocks.setSessionConfigOption(params),
     forkSession: (params: unknown) => connectionMocks.forkSession(params),
     closeSession: (params: unknown) => connectionMocks.closeSession(params),
@@ -220,7 +222,9 @@ describe('AgentClient session startup', () => {
       const presence = bindTestPresenceApplication(logger);
       const directory = await mkdtemp(join(tmpdir(), 'lody-cold-mcp-start-'));
       const originalDataDir = process.env.LODY_DATA_DIR;
+      const originalNativeMeta = process.env.LODY_NATIVE_WORKSPACE_META;
       process.env.LODY_DATA_DIR = directory;
+      delete process.env.LODY_NATIVE_WORKSPACE_META;
       const workspaceId = 'persisted-cold-workspace' as WorkspaceId;
       const docId = getWorkspaceFlockDocId(workspaceId);
       const selectedId = 'persisted-selected-mcp' as McpServerId;
@@ -364,6 +368,8 @@ describe('AgentClient session startup', () => {
         await presence.closeLegacy();
         if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
         else process.env.LODY_DATA_DIR = originalDataDir;
+        if (originalNativeMeta === undefined) delete process.env.LODY_NATIVE_WORKSPACE_META;
+        else process.env.LODY_NATIVE_WORKSPACE_META = originalNativeMeta;
         await rm(directory, { recursive: true, force: true });
       }
     }
@@ -1207,5 +1213,88 @@ describe('AgentClient advisory prompt suggestions', () => {
     expect(delivered).toEqual([]);
     await client.extNotification?.('_lody/session/prompt_suggestion', suggestion);
     expect(delivered).toEqual([suggestion]);
+  });
+
+  it('keeps configOptions synchronized across legacy setSessionMode and current_mode_update so switch-backs are never skipped', async () => {
+    connectionMocks.initialize.mockResolvedValue({ agentCapabilities: {} });
+    connectionMocks.newSession.mockResolvedValue({
+      sessionId: 'legacy-mode-session',
+      configOptions: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'default',
+          options: [
+            { value: 'default', name: 'Default' },
+            { value: 'plan', name: 'Plan' },
+          ],
+        },
+      ],
+    });
+    connectionMocks.setSessionConfigOption.mockRejectedValue(
+      RequestError.methodNotFound('session/set_config_option')
+    );
+    connectionMocks.setSessionMode.mockResolvedValue({});
+
+    const client = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'lody-legacy-mode' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    await client.startSession({} as never, '/tmp');
+
+    // 1. Switching default -> plan falls back to v1 setSessionMode and updates configOptions.
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'lody-legacy-mode' as SessionId,
+        acpSessionId: 'legacy-mode-session' as never,
+        agentClient: client,
+      },
+      config: { cliType: 'builtin', agentType: 'claude', modeId: 'plan' },
+      logger: createLogger(),
+    });
+    expect(connectionMocks.setSessionMode).toHaveBeenCalledWith({
+      sessionId: 'legacy-mode-session',
+      modeId: 'plan',
+    });
+
+    // 2. Switching back plan -> default must NOT be skipped against stale 'default' state.
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'lody-legacy-mode' as SessionId,
+        acpSessionId: 'legacy-mode-session' as never,
+        agentClient: client,
+      },
+      config: { cliType: 'builtin', agentType: 'claude', modeId: 'default' },
+      logger: createLogger(),
+    });
+    expect(connectionMocks.setSessionMode).toHaveBeenCalledWith({
+      sessionId: 'legacy-mode-session',
+      modeId: 'default',
+    });
+
+    // 3. An autonomous `current_mode_update` without `config_option_update` updates live state too.
+    await client.sessionUpdate({
+      sessionId: 'legacy-mode-session',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+    });
+    connectionMocks.setSessionMode.mockClear();
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'lody-legacy-mode' as SessionId,
+        acpSessionId: 'legacy-mode-session' as never,
+        agentClient: client,
+      },
+      config: { cliType: 'builtin', agentType: 'claude', modeId: 'default' },
+      logger: createLogger(),
+    });
+    expect(connectionMocks.setSessionMode).toHaveBeenCalledWith({
+      sessionId: 'legacy-mode-session',
+      modeId: 'default',
+    });
   });
 });

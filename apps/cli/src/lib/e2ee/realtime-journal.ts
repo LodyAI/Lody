@@ -43,6 +43,82 @@ const responseRowSchema = z.object({
   frame: z.instanceof(Uint8Array),
   digest: z.string().regex(/^[0-9a-f]{64}$/),
 });
+const hex64 = z.string().regex(/^[0-9a-f]{64}$/);
+const forkConflictKeySchema = z.object({
+  workspaceId: z.string().min(1),
+  genesis: hex64,
+  conflictSignerDeviceId: hex64,
+  conflictPosition: z.number().int().nonnegative().safe(),
+  localHead: hex64,
+  claimedHead: hex64,
+});
+const forkConflictInputSchema = forkConflictKeySchema.extend({
+  ownerMembership: z.boolean(),
+  evidence: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
+});
+const forkConflictResolveSchema = forkConflictKeySchema.extend({
+  resolution: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
+});
+const forkConflictRowSchema = z.object({
+  workspace_id: z.string().min(1),
+  genesis: hex64,
+  conflict_signer_device_id: hex64,
+  conflict_position: z.number().int().nonnegative().safe(),
+  local_head: hex64,
+  claimed_head: hex64,
+  owner_membership: z.union([z.literal(0), z.literal(1)]),
+  status: z.enum(['pending', 'resolved']),
+  evidence: z.instanceof(Uint8Array),
+  resolution: z.instanceof(Uint8Array).nullable(),
+  recorded_at: timestamp,
+  resolved_at: timestamp.nullable(),
+});
+
+export type ForkConflictKey = z.infer<typeof forkConflictKeySchema>;
+export type ForkConflictInput = z.infer<typeof forkConflictInputSchema>;
+export type ForkConflictRecord = ForkConflictKey & {
+  readonly ownerMembership: boolean;
+  readonly status: 'pending' | 'resolved';
+  readonly evidence: Uint8Array;
+  readonly resolution: Uint8Array | null;
+  readonly recordedAt: number;
+  readonly resolvedAt: number | null;
+};
+
+const pendingLedgerClaimKeySchema = z.object({
+  workspaceId: z.string().min(1),
+  genesis: hex64,
+  signerDeviceId: hex64,
+  ledgerPosition: z.number().int().nonnegative().safe(),
+  claimedHead: hex64,
+  localProjectId: z.string().min(1).optional(),
+});
+const pendingLedgerClaimInputSchema = pendingLedgerClaimKeySchema.extend({
+  reason: z.enum(['behind', 'before-anchor', 'pending-verification']),
+  verifiedLocalHead: hex64.optional(),
+  evidence: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
+});
+const pendingLedgerClaimRowSchema = z.object({
+  workspace_id: z.string().min(1),
+  genesis: hex64,
+  signer_device_id: hex64,
+  ledger_position: z.number().int().nonnegative().safe(),
+  claimed_head: hex64,
+  reason: z.enum(['behind', 'before-anchor', 'pending-verification']),
+  local_project_id: z.string().nullable(),
+  verified_local_head: hex64.nullable(),
+  evidence: z.instanceof(Uint8Array),
+  recorded_at: timestamp,
+});
+export type PendingLedgerClaimKey = z.infer<typeof pendingLedgerClaimKeySchema>;
+export type PendingLedgerClaimInput = z.infer<typeof pendingLedgerClaimInputSchema>;
+export type PendingLedgerClaimRecord = PendingLedgerClaimKey & {
+  readonly reason: 'behind' | 'before-anchor' | 'pending-verification';
+  readonly localProjectId: string | undefined;
+  readonly verifiedLocalHead: string | undefined;
+  readonly evidence: Uint8Array;
+  readonly recordedAt: number;
+};
 
 export type RealtimeRequestKey = z.infer<typeof keySchema>;
 /** Internal host input only. The caller must independently verify and authorize the frame. */
@@ -198,7 +274,7 @@ export class RealtimeJournal {
       } catch (cause) {
         if (!isExists(cause)) throw cause;
       }
-      control = new Database(lockPath, { timeout: 0, fileMustExist: true });
+      control = new Database(lockPath, { timeout: 5000, fileMustExist: true });
       const database = control;
       database.pragma('synchronous = FULL');
       database.exec(exclusive ? 'BEGIN EXCLUSIVE' : 'BEGIN DEFERRED');
@@ -208,15 +284,101 @@ export class RealtimeJournal {
           CREATE TABLE pending_reset (id INTEGER PRIMARY KEY CHECK(id = 1),
             archive_path TEXT NOT NULL, replacement_id TEXT NOT NULL, reason TEXT NOT NULL);
           PRAGMA user_version = 1;`);
-      } else if (version !== 1 && version !== 2)
+      } else if (
+        version !== 1 &&
+        version !== 2 &&
+        version !== 3 &&
+        version !== 4 &&
+        version !== 5 &&
+        version !== 6 &&
+        version !== 7
+      )
         throw new Error('Unsupported realtime journal control store');
       if (version === 0 || version === 1) {
-        database.exec(`CREATE TABLE derived_claims (
+        database.exec(`CREATE TABLE IF NOT EXISTS derived_claims (
           genesis TEXT NOT NULL, workspace_id TEXT NOT NULL,
           origin_session_id TEXT NOT NULL, origin_turn_id TEXT NOT NULL,
           request_identity TEXT NOT NULL,
           PRIMARY KEY (genesis, workspace_id, origin_session_id, origin_turn_id, request_identity)
         ) WITHOUT ROWID; PRAGMA user_version = 2;`);
+      }
+      if (version === 0 || version === 1 || version === 2) {
+        database.exec(`CREATE TABLE IF NOT EXISTS fork_conflicts (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          conflict_signer_device_id TEXT NOT NULL,
+          conflict_position INTEGER NOT NULL CHECK(typeof(conflict_position) = 'integer' AND conflict_position >= 0),
+          local_head TEXT NOT NULL,
+          claimed_head TEXT NOT NULL,
+          owner_membership INTEGER NOT NULL CHECK(owner_membership IN (0, 1)),
+          status TEXT NOT NULL CHECK(status IN ('pending', 'resolved')),
+          evidence BLOB NOT NULL,
+          resolution BLOB,
+          recorded_at INTEGER NOT NULL,
+          resolved_at INTEGER,
+          PRIMARY KEY (workspace_id, genesis, conflict_signer_device_id, conflict_position, local_head, claimed_head),
+          CHECK ((status = 'pending' AND resolution IS NULL AND resolved_at IS NULL)
+            OR (status = 'resolved' AND resolution IS NOT NULL AND resolved_at IS NOT NULL))
+        ) WITHOUT ROWID; PRAGMA user_version = 3;`);
+      }
+      if (version === 0 || version === 1 || version === 2 || version === 3) {
+        database.exec(`CREATE TABLE IF NOT EXISTS pending_ledger_claims (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          signer_device_id TEXT NOT NULL,
+          ledger_position INTEGER NOT NULL CHECK(typeof(ledger_position) = 'integer' AND ledger_position >= 0),
+          claimed_head TEXT NOT NULL,
+          reason TEXT NOT NULL CHECK(reason IN ('behind', 'before-anchor', 'pending-verification')),
+          local_project_id TEXT,
+          evidence BLOB NOT NULL,
+          recorded_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, genesis, signer_device_id, ledger_position, claimed_head)
+        ) WITHOUT ROWID; PRAGMA user_version = 4;`);
+      }
+      if (version === 0 || version === 1 || version === 2 || version === 3 || version === 4) {
+        database.exec(`CREATE TABLE IF NOT EXISTS fork_backfill_progress (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          target_position INTEGER NOT NULL CHECK(typeof(target_position) = 'integer' AND target_position >= 0),
+          next_index INTEGER NOT NULL CHECK(typeof(next_index) = 'integer' AND next_index >= 0),
+          cursor TEXT,
+          verified_hashes_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, genesis, target_position)
+        ) WITHOUT ROWID; PRAGMA user_version = 5;`);
+      }
+      if (version < 6) {
+        const columns = database
+          .prepare('PRAGMA table_info(pending_ledger_claims)')
+          .all() as Array<{ name?: string }>;
+        if (!columns.some((col) => col.name === 'verified_local_head')) {
+          database.exec('ALTER TABLE pending_ledger_claims ADD COLUMN verified_local_head TEXT;');
+        }
+        database.exec('PRAGMA user_version = 6;');
+      }
+      if (version < 7) {
+        database.exec(`CREATE TABLE pending_ledger_claims_v7 (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          signer_device_id TEXT NOT NULL,
+          ledger_position INTEGER NOT NULL CHECK(typeof(ledger_position) = 'integer' AND ledger_position >= 0),
+          claimed_head TEXT NOT NULL,
+          local_project_id TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL CHECK(reason IN ('behind', 'before-anchor', 'pending-verification')),
+          verified_local_head TEXT,
+          evidence BLOB NOT NULL,
+          recorded_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, genesis, signer_device_id, ledger_position, claimed_head, local_project_id)
+        ) WITHOUT ROWID;
+        INSERT INTO pending_ledger_claims_v7 (
+          workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
+          local_project_id, reason, verified_local_head, evidence, recorded_at
+        ) SELECT workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
+          COALESCE(local_project_id, ''), reason, verified_local_head, evidence, recorded_at
+        FROM pending_ledger_claims;
+        DROP TABLE pending_ledger_claims;
+        ALTER TABLE pending_ledger_claims_v7 RENAME TO pending_ledger_claims;
+        PRAGMA user_version = 7;`);
       }
       const result = body(database);
       // A confirmed main commit stays successful even if its handle cannot close.
@@ -237,7 +399,7 @@ export class RealtimeJournal {
 
   /** Rename/provision steps require confirmed close; retain original operation failures. */
   private withClosedDatabase<A>(body: (db: Database.Database) => A): A {
-    const db = new Database(this.filename, { fileMustExist: true, timeout: 0 });
+    const db = new Database(this.filename, { fileMustExist: true, timeout: 5000 });
     let result: A;
     try {
       result = body(db);
@@ -359,7 +521,7 @@ export class RealtimeJournal {
           throw new RealtimeJournalError('reset_required', undefined, pending.archive_path);
         let db: Database.Database | undefined;
         try {
-          db = new Database(this.filename, { timeout: 0, fileMustExist: true });
+          db = new Database(this.filename, { timeout: 5000, fileMustExist: true });
           this.initializeEmpty(db);
           this.ensureSchema(db);
           const id = z
@@ -566,6 +728,315 @@ export class RealtimeJournal {
     });
   }
 
+  private toForkConflict(raw: unknown): ForkConflictRecord {
+    const row = forkConflictRowSchema.parse(raw);
+    return {
+      workspaceId: row.workspace_id,
+      genesis: row.genesis,
+      conflictSignerDeviceId: row.conflict_signer_device_id,
+      conflictPosition: row.conflict_position,
+      localHead: row.local_head,
+      claimedHead: row.claimed_head,
+      ownerMembership: row.owner_membership === 1,
+      status: row.status,
+      evidence: Uint8Array.from(row.evidence),
+      resolution: row.resolution ? Uint8Array.from(row.resolution) : null,
+      recordedAt: row.recorded_at,
+      resolvedAt: row.resolved_at,
+    };
+  }
+
+  recordForkConflict(input: ForkConflictInput): ForkConflictRecord {
+    const parsed = forkConflictInputSchema.parse(input);
+    const key = [
+      parsed.workspaceId,
+      parsed.genesis,
+      parsed.conflictSignerDeviceId,
+      parsed.conflictPosition,
+      parsed.localHead,
+      parsed.claimedHead,
+    ] as const;
+    const where =
+      'workspace_id = ? AND genesis = ? AND conflict_signer_device_id = ? AND conflict_position = ? AND local_head = ? AND claimed_head = ?';
+    return this.withControl((db) => {
+      const existing = db.prepare(`SELECT * FROM fork_conflicts WHERE ${where}`).get(...key);
+      if (existing !== undefined) {
+        const record = this.toForkConflict(existing);
+        if (record.status === 'pending' && parsed.ownerMembership && !record.ownerMembership) {
+          db.prepare(`UPDATE fork_conflicts SET owner_membership = 1 WHERE ${where}`).run(...key);
+          return this.toForkConflict(
+            db.prepare(`SELECT * FROM fork_conflicts WHERE ${where}`).get(...key)
+          );
+        }
+        return record;
+      }
+      const recordedAt = timestamp.parse(this.now());
+      db.prepare(
+        `INSERT INTO fork_conflicts (
+          workspace_id, genesis, conflict_signer_device_id, conflict_position,
+          local_head, claimed_head, owner_membership, status, evidence,
+          resolution, recorded_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, NULL)`
+      ).run(...key, parsed.ownerMembership ? 1 : 0, Buffer.from(parsed.evidence), recordedAt);
+      return this.toForkConflict(
+        db.prepare(`SELECT * FROM fork_conflicts WHERE ${where}`).get(...key)
+      );
+    });
+  }
+
+  hasPendingOwnerForkConflict(scope: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+  }): boolean {
+    const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
+    return this.withControl(
+      (db) =>
+        db
+          .prepare(
+            `SELECT 1 FROM fork_conflicts
+             WHERE workspace_id = ? AND genesis = ? AND owner_membership = 1 AND status = 'pending'
+             LIMIT 1`
+          )
+          .get(parsed.workspaceId, parsed.genesis) !== undefined,
+      false
+    );
+  }
+
+  listForkConflicts(
+    scope: { readonly workspaceId: string; readonly genesis: string },
+    filter?: { readonly status?: 'pending' | 'resolved'; readonly ownerOnly?: boolean }
+  ): ForkConflictRecord[] {
+    const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
+    return this.withControl((db) => {
+      const clauses = ['workspace_id = ?', 'genesis = ?'];
+      const params: Array<string | number> = [parsed.workspaceId, parsed.genesis];
+      if (filter?.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter?.ownerOnly) clauses.push('owner_membership = 1');
+      const rows = db
+        .prepare(
+          `SELECT * FROM fork_conflicts WHERE ${clauses.join(' AND ')}
+           ORDER BY conflict_position ASC, conflict_signer_device_id ASC, claimed_head ASC`
+        )
+        .all(...params);
+      return rows.map((row) => this.toForkConflict(row));
+    }, false);
+  }
+
+  resolveForkConflict(input: ForkConflictKey & { readonly resolution: Uint8Array }): {
+    readonly outcome: 'resolved' | 'already-resolved' | 'not-found';
+    readonly pendingOwnerConflicts: number;
+  } {
+    const parsed = forkConflictResolveSchema.parse(input);
+    const key = [
+      parsed.workspaceId,
+      parsed.genesis,
+      parsed.conflictSignerDeviceId,
+      parsed.conflictPosition,
+      parsed.localHead,
+      parsed.claimedHead,
+    ] as const;
+    const where =
+      'workspace_id = ? AND genesis = ? AND conflict_signer_device_id = ? AND conflict_position = ? AND local_head = ? AND claimed_head = ?';
+    return this.withControl((db) => {
+      const countPending = () =>
+        z.object({ count: z.number().int().nonnegative().safe() }).parse(
+          db
+            .prepare(
+              `SELECT COUNT(*) AS count FROM fork_conflicts
+                 WHERE workspace_id = ? AND genesis = ? AND owner_membership = 1 AND status = 'pending'`
+            )
+            .get(parsed.workspaceId, parsed.genesis)
+        ).count;
+      const existing = db
+        .prepare(`SELECT * FROM fork_conflicts WHERE ${where} AND owner_membership = 1`)
+        .get(...key);
+      if (existing === undefined) {
+        return { outcome: 'not-found' as const, pendingOwnerConflicts: countPending() };
+      }
+      const record = this.toForkConflict(existing);
+      if (record.status === 'resolved') {
+        return { outcome: 'already-resolved' as const, pendingOwnerConflicts: countPending() };
+      }
+      const resolvedAt = timestamp.parse(this.now());
+      db.prepare(
+        `UPDATE fork_conflicts SET status = 'resolved', resolution = ?, resolved_at = ?
+         WHERE ${where} AND owner_membership = 1 AND status = 'pending'`
+      ).run(Buffer.from(parsed.resolution), resolvedAt, ...key);
+      return { outcome: 'resolved' as const, pendingOwnerConflicts: countPending() };
+    });
+  }
+
+  findForkConflict(input: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly conflictSignerDeviceId: string;
+    readonly conflictPosition: number;
+    readonly claimedHead: string;
+  }): ForkConflictRecord | null {
+    const parsed = z
+      .object({
+        workspaceId: z.string().min(1),
+        genesis: hex64,
+        conflictSignerDeviceId: hex64,
+        conflictPosition: z.number().int().nonnegative().safe(),
+        claimedHead: hex64,
+      })
+      .parse(input);
+    return this.withControl((db) => {
+      const row = db
+        .prepare(
+          `SELECT * FROM fork_conflicts
+           WHERE workspace_id = ? AND genesis = ? AND conflict_signer_device_id = ?
+             AND conflict_position = ? AND claimed_head = ?
+           ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(
+          parsed.workspaceId,
+          parsed.genesis,
+          parsed.conflictSignerDeviceId,
+          parsed.conflictPosition,
+          parsed.claimedHead
+        );
+      return row === undefined ? null : this.toForkConflict(row);
+    }, false);
+  }
+
+  private toPendingLedgerClaim(raw: unknown): PendingLedgerClaimRecord {
+    const row = pendingLedgerClaimRowSchema.parse(raw);
+    return {
+      workspaceId: row.workspace_id,
+      genesis: row.genesis,
+      signerDeviceId: row.signer_device_id,
+      ledgerPosition: row.ledger_position,
+      claimedHead: row.claimed_head,
+      reason: row.reason,
+      localProjectId: row.local_project_id || undefined,
+      verifiedLocalHead: row.verified_local_head ?? undefined,
+      evidence: Uint8Array.from(row.evidence),
+      recordedAt: row.recorded_at,
+    };
+  }
+
+  findPendingLedgerClaim(input: PendingLedgerClaimKey): PendingLedgerClaimRecord | null {
+    const parsed = pendingLedgerClaimKeySchema.parse(input);
+    return this.withControl((db) => {
+      const raw = db
+        .prepare(
+          `SELECT * FROM pending_ledger_claims
+           WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
+             AND ledger_position = ? AND claimed_head = ? AND local_project_id = ?`
+        )
+        .get(
+          parsed.workspaceId,
+          parsed.genesis,
+          parsed.signerDeviceId,
+          parsed.ledgerPosition,
+          parsed.claimedHead,
+          parsed.localProjectId ?? ''
+        );
+      return raw ? this.toPendingLedgerClaim(raw) : null;
+    }, false);
+  }
+
+  findVerifiedPendingLocalHead(
+    input: Omit<PendingLedgerClaimKey, 'localProjectId'>
+  ): string | null {
+    const parsed = pendingLedgerClaimKeySchema.omit({ localProjectId: true }).parse(input);
+    return this.withControl((db) => {
+      const raw = db
+        .prepare(
+          `SELECT verified_local_head FROM pending_ledger_claims
+           WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
+             AND ledger_position = ? AND claimed_head = ? AND verified_local_head IS NOT NULL
+           LIMIT 1`
+        )
+        .get(
+          parsed.workspaceId,
+          parsed.genesis,
+          parsed.signerDeviceId,
+          parsed.ledgerPosition,
+          parsed.claimedHead
+        ) as { verified_local_head?: string | null } | undefined;
+      return raw?.verified_local_head ?? null;
+    }, false);
+  }
+
+  recordPendingLedgerClaim(input: PendingLedgerClaimInput): PendingLedgerClaimRecord {
+    const parsed = pendingLedgerClaimInputSchema.parse(input);
+    const key = [
+      parsed.workspaceId,
+      parsed.genesis,
+      parsed.signerDeviceId,
+      parsed.ledgerPosition,
+      parsed.claimedHead,
+      parsed.localProjectId ?? '',
+    ] as const;
+    const where =
+      'workspace_id = ? AND genesis = ? AND signer_device_id = ? AND ledger_position = ? AND claimed_head = ? AND local_project_id = ?';
+    return this.withControl((db) => {
+      const recordedAt = timestamp.parse(this.now());
+      db.prepare(
+        `INSERT INTO pending_ledger_claims (
+          workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
+          local_project_id, reason, verified_local_head, evidence, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, genesis, signer_device_id, ledger_position, claimed_head, local_project_id)
+        DO UPDATE SET reason = excluded.reason,
+          verified_local_head = COALESCE(excluded.verified_local_head, pending_ledger_claims.verified_local_head)`
+      ).run(
+        ...key,
+        parsed.reason,
+        parsed.verifiedLocalHead ?? null,
+        Buffer.from(parsed.evidence),
+        recordedAt
+      );
+      return this.toPendingLedgerClaim(
+        db.prepare(`SELECT * FROM pending_ledger_claims WHERE ${where}`).get(...key)
+      );
+    });
+  }
+
+  listPendingLedgerClaims(scope: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+  }): PendingLedgerClaimRecord[] {
+    const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
+    return this.withControl(
+      (db) =>
+        db
+          .prepare(
+            `SELECT * FROM pending_ledger_claims
+           WHERE workspace_id = ? AND genesis = ?
+           ORDER BY ledger_position ASC, signer_device_id ASC, claimed_head ASC, local_project_id ASC`
+          )
+          .all(parsed.workspaceId, parsed.genesis)
+          .map((row) => this.toPendingLedgerClaim(row)),
+      false
+    );
+  }
+
+  deletePendingLedgerClaim(input: PendingLedgerClaimKey): void {
+    const parsed = pendingLedgerClaimKeySchema.parse(input);
+    this.withControl((db) => {
+      db.prepare(
+        `DELETE FROM pending_ledger_claims
+         WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
+           AND ledger_position = ? AND claimed_head = ? AND local_project_id = ?`
+      ).run(
+        parsed.workspaceId,
+        parsed.genesis,
+        parsed.signerDeviceId,
+        parsed.ledgerPosition,
+        parsed.claimedHead,
+        parsed.localProjectId ?? ''
+      );
+    });
+  }
+
   /** Caller must recheck verified permissions immediately before this local claim. */
   claim(
     input: RealtimeJournalRequest
@@ -732,6 +1203,16 @@ export class RealtimeJournal {
           const retained = this.response(db, owned.request, index);
           if (retained === null || !sameBytes(retained, frame))
             throw new Error('Realtime response was not retained');
+          const hasPending = db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'"
+            )
+            .get();
+          if (hasPending && index === 0) {
+            db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+              ...keyValues(owned.request)
+            );
+          }
           return retained;
         })
         .immediate()
@@ -745,6 +1226,92 @@ export class RealtimeJournal {
     const owned = this.permits.get(permit);
     if (!owned?.pendingResponse) throw new RealtimeJournalError('permit');
     return this.retainResponse(permit, owned.pendingResponse);
+  }
+
+  retainPendingAck(permit: RealtimeStartPermit, ackJson: string): void {
+    const owned = this.permits.get(permit);
+    if (!owned) throw new RealtimeJournalError('permit');
+    this.withDatabase((db) =>
+      db
+        .transaction(() => {
+          const request = this.matching(db, owned.request);
+          if (request.claim !== owned.claim || request.state === 'received')
+            throw new RealtimeJournalError('permit');
+          db.exec(
+            'CREATE TABLE IF NOT EXISTS realtime_pending_acks (genesis TEXT NOT NULL, workspace_id TEXT NOT NULL, target_machine_id TEXT NOT NULL, request_id TEXT NOT NULL, ack_json TEXT NOT NULL, PRIMARY KEY (genesis, workspace_id, target_machine_id, request_id)) WITHOUT ROWID'
+          );
+          db.prepare(
+            `INSERT OR REPLACE INTO realtime_pending_acks (genesis, workspace_id, target_machine_id, request_id, ack_json) VALUES (?, ?, ?, ?, ?)`
+          ).run(...keyValues(owned.request), ackJson);
+        })
+        .immediate()
+    );
+  }
+
+  readPendingAck(input: RealtimeJournalRequest): string | null {
+    const request = copyRequest(input);
+    return this.withDatabase((db) => {
+      this.matching(db, request);
+      const hasTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'")
+        .get();
+      if (!hasTable) return null;
+      const row = db
+        .prepare(`SELECT ack_json FROM realtime_pending_acks WHERE ${whereKey}`)
+        .get(...keyValues(request)) as { ack_json?: unknown } | undefined;
+      return typeof row?.ack_json === 'string' ? row.ack_json : null;
+    });
+  }
+
+  retainResponseForPendingAck(input: RealtimeJournalRequest, frameBytes: Uint8Array): Uint8Array {
+    const request = copyRequest(input);
+    const frame = Uint8Array.from(z.instanceof(Uint8Array).parse(frameBytes));
+    return this.withDatabase((db) =>
+      db
+        .transaction(() => {
+          const row = this.matching(db, request);
+          if (row.state === 'received') throw new RealtimeJournalError('permit');
+          const existing = this.response(db, request, 0);
+          const hasTable = db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'"
+            )
+            .get();
+          if (existing) {
+            if (!sameBytes(existing, frame)) throw new RealtimeJournalError('response_conflict');
+            if (hasTable) {
+              db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+                ...keyValues(request)
+              );
+            }
+            return existing;
+          }
+          const pending = hasTable
+            ? db
+                .prepare(`SELECT ack_json FROM realtime_pending_acks WHERE ${whereKey}`)
+                .get(...keyValues(request))
+            : undefined;
+          if (!pending) throw new RealtimeJournalError('permit');
+          db.prepare(`INSERT INTO realtime_responses
+          (genesis, workspace_id, target_machine_id, request_id, position, frame, digest)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+            ...keyValues(request),
+            0,
+            Buffer.from(frame),
+            digest(frame)
+          );
+          if (hasTable) {
+            db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+              ...keyValues(request)
+            );
+          }
+          const retained = this.response(db, request, 0);
+          if (retained === null || !sameBytes(retained, frame))
+            throw new Error('Realtime response was not retained');
+          return retained;
+        })
+        .immediate()
+    );
   }
 
   /** Match the full original request before reading an owned response copy.

@@ -6,6 +6,7 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   getMachineRoomId,
   serializeMachineFlockKey,
+  type AcpCapabilityCacheEntry,
   type MachineId,
   type WorkspaceId,
   type AgentConfigId,
@@ -29,15 +30,22 @@ const authenticationMethods = [
     id: 'sorbet:anthropic:oauth',
     providerId: 'anthropic',
     providerName: 'Anthropic',
-    type: 'oauth',
+    type: 'oauth' as const,
     name: 'Claude subscription',
     isCustom: false,
   },
+  {
+    id: 'sorbet:openai:oauth',
+    providerId: 'openai',
+    providerName: 'OpenAI',
+    type: 'oauth' as const,
+    name: 'ChatGPT Plus / Pro',
+    isCustom: false,
+  },
   ...[
-    ['xiaomi', 'Xiaomi MiMo'],
-    ['xiaomi-token-plan-cn', 'Xiaomi Token Plan (China)'],
+    ['deepseek', 'DeepSeek'],
     ['zai', 'Z.AI'],
-    ['new-provider', 'New Runtime Provider'],
+    ['xiaomi', 'Xiaomi MiMo'],
   ].map(([providerId, providerName]) => ({
     id: `sorbet:${providerId}:api_key`,
     providerId,
@@ -49,27 +57,39 @@ const authenticationMethods = [
 ];
 
 const machineId = 'bootstrap-preview-machine' as MachineId;
+const secondMachineId = 'studio-linux-machine' as MachineId;
 const workspaceId = 'bootstrap-preview-workspace' as WorkspaceId;
-const styles = stylex.create({ frame: { maxWidth: 880, margin: '32px auto', padding: 24 } });
+const agentConfigId = 'bootstrap-preview-agent' as AgentConfigId;
+
+const styles = stylex.create({
+  frame: {
+    maxWidth: 880,
+    margin: '0 auto',
+    padding: '28px 32px 48px',
+  },
+});
+
 type Phase =
   | 'no-config'
   | 'awaiting-auth'
   | 'preparing-runtime'
   | 'failed'
   | 'review'
-  | 'custom-endpoint';
+  | 'custom-endpoint'
+  | 'configured'
+  | 'remote-loading'
+  | 'remote-error';
 
 function HeaderHarness() {
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   return (
     <>
-      {' '}
       <header
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          marginBottom: 24,
+          marginBottom: 20,
         }}
       >
         <h1 {...stylex.props(settingsSurface.pageTitle)}>Lody Agent</h1>
@@ -86,6 +106,9 @@ function Preview({ phase }: { phase: Phase }) {
   const [store] = useState(() => {
     harness.reset();
     if (phase === 'review') harness.step(4);
+    const isSettingsPhase =
+      phase === 'configured' || phase === 'remote-loading' || phase === 'remote-error';
+    if (isSettingsPhase) harness.finish();
     const store = createStore();
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, 'bootstrap-preview');
@@ -100,21 +123,22 @@ function Preview({ phase }: { phase: Phase }) {
       workspaceSlug: 'bootstrap-preview',
       descriptor: { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 },
     });
-    const machine = {
+    const primaryMachine = {
       id: machineId,
-      name: 'Preview Mac',
+      name: 'MyMac',
       ownerUserId: 'settings-story-user',
       os: 'darwin',
-      cliVersion: '0.76.0',
+      cliVersion: '0.113.1',
       sessions: [],
       raceLimits: {},
       protocolCapabilities: {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
+        sorbetHostSettings: 2,
       },
       acpCapabilities: {
-        'bootstrap-preview-agent': {
+        [agentConfigId]: {
           cacheVersion: 12,
           cliType: 'builtin',
           agentType: 'sorbet',
@@ -138,25 +162,57 @@ function Preview({ phase }: { phase: Phase }) {
         },
       },
     } as MachineMeta;
-    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: machine });
+
+    const secondaryMachine = {
+      id: secondMachineId,
+      name: 'Studio Server',
+      ownerUserId: 'settings-story-user',
+      os: 'linux',
+      cliVersion: '0.113.1',
+      sessions: [],
+      raceLimits: {},
+      protocolCapabilities: {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 2,
+      },
+    } as MachineMeta;
+
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: primaryMachine,
+      ...(isSettingsPhase ? { [getMachineRoomId(secondMachineId)]: secondaryMachine } : {}),
+    });
     store.set(localProbeResultAtom, { ok: true, machineId });
+
+    const agentConfig = {
+      id: agentConfigId,
+      machineId,
+      name: 'Lody Agent',
+      description: undefined,
+      cliType: 'builtin' as const,
+      agentType: 'sorbet' as const,
+      env: {},
+      sessionDefaults: {
+        configOptionValues: {
+          model: 'anthropic/claude-opus-4-6',
+          permission_mode: 'auto',
+        },
+        modelConfigOptionValues: {
+          'anthropic/claude-opus-4-6': { thought_level: 'high' },
+        },
+      },
+    };
+
     const setup: ProviderSetupTask = {
       v: 1,
-      id: 'bootstrap-preview-agent' as AgentConfigId,
+      id: agentConfigId,
       machineId,
-      config: {
-        id: 'bootstrap-preview-agent' as AgentConfigId,
-        machineId,
-        name: 'Lody Agent',
-        description: undefined,
-        cliType: 'builtin',
-        agentType: 'sorbet',
-        env: {},
-      },
+      config: agentConfig,
       status:
         phase === 'custom-endpoint'
           ? 'awaiting-auth'
-          : phase === 'no-config' || phase === 'review'
+          : phase === 'no-config' || phase === 'review' || isSettingsPhase
             ? 'queued'
             : phase,
       attempt: 1,
@@ -166,9 +222,9 @@ function Preview({ phase }: { phase: Phase }) {
     };
     const custom = {
       id: 'first-gateway',
-      name: 'First Gateway',
-      protocol: 'openai-completions',
-      baseUrl: 'https://gateway.example.test/v1',
+      name: 'Team AI Gateway',
+      protocol: 'openai-responses' as const,
+      baseUrl: 'https://ai-gateway.internal.acme.dev/v1',
       models: [],
     };
     const customMethod = {
@@ -176,22 +232,88 @@ function Preview({ phase }: { phase: Phase }) {
       providerId: custom.id,
       providerName: custom.name,
       type: 'api_key' as const,
-      name: 'Gateway key',
+      name: 'API key',
       isCustom: true,
     };
-    // No live transports: persisted synthetic rows drive the real product surface.
+
+    const neverSettles = () => new Promise<never>(() => {});
+
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug: 'bootstrap-preview',
-      requestLocalSorbetCredentials: async () => ({
-        type: 'sorbet/credentials-list',
-        credentials: [],
-        authenticationMethods: phase === 'custom-endpoint' ? [customMethod] : authenticationMethods,
-      }),
-      requestLocalSorbetProviders: async (_machineId: string, request: { method: string }) =>
-        request.method === 'sorbet/providers-list'
-          ? { type: request.method, providers: phase === 'custom-endpoint' ? [custom] : [] }
-          : { type: 'sorbet/models-list', models: [] },
+      requestLocalSorbetCredentials: async () => {
+        if (phase === 'remote-loading') return neverSettles();
+        if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
+        return {
+          type: 'sorbet/credentials-list',
+          credentials:
+            phase === 'configured'
+              ? [
+                  { providerId: 'anthropic', type: 'oauth' },
+                  { providerId: custom.id, type: 'api-key' },
+                ]
+              : [],
+          authenticationMethods:
+            phase === 'custom-endpoint'
+              ? [customMethod]
+              : phase === 'configured'
+                ? [...authenticationMethods, customMethod]
+                : authenticationMethods,
+        };
+      },
+      requestLocalSorbetProviders: async (_machineId: string, request: { method: string }) => {
+        if (phase === 'remote-loading') return neverSettles();
+        if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
+        return request.method === 'sorbet/providers-list'
+          ? {
+              type: request.method,
+              providers: phase === 'custom-endpoint' || phase === 'configured' ? [custom] : [],
+            }
+          : {
+              type: 'sorbet/models-list',
+              models:
+                phase === 'configured'
+                  ? [
+                      {
+                        selector: 'anthropic/claude-opus-4-6',
+                        providerId: 'anthropic',
+                        modelId: 'claude-opus-4-6',
+                        displayName: 'Claude Opus 4.6',
+                      },
+                      {
+                        selector: 'anthropic/claude-sonnet-4-6',
+                        providerId: 'anthropic',
+                        modelId: 'claude-sonnet-4-6',
+                        displayName: 'Claude Sonnet 4.6',
+                      },
+                      {
+                        selector: 'first-gateway/qwen-3-coder',
+                        providerId: custom.id,
+                        modelId: 'qwen-3-coder',
+                        displayName: 'Qwen 3 Coder Plus',
+                      },
+                      {
+                        selector: 'first-gateway/deepseek-r1',
+                        providerId: custom.id,
+                        modelId: 'deepseek-r1',
+                        displayName: 'DeepSeek R1 671B',
+                      },
+                    ]
+                  : [],
+            };
+      },
+      requestLocalSorbetHostSettings: async () => {
+        if (phase === 'remote-loading') return neverSettles();
+        if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
+        return {
+          type: 'sorbet/host-settings-get',
+          settings: {
+            sandboxMode: 'workspace-write',
+            network: { mode: 'allowlist', allowLocalBinding: true },
+            harnessFeedback: { enabled: true },
+          },
+        };
+      },
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
       subscribeMachineAcpAuthenticationProgress: () => () => {},
@@ -203,7 +325,56 @@ function Preview({ phase }: { phase: Phase }) {
         },
       },
     } as unknown as WorkspaceRuntime);
-    if (phase !== 'no-config' && phase !== 'review')
+
+    if (isSettingsPhase) {
+      const capabilityEntry: AcpCapabilityCacheEntry = {
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        modes: [],
+        models: [],
+        fetchedAt: Date.now(),
+        configOptions: [
+          {
+            id: 'thought_level',
+            name: 'Reasoning effort',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: 'high',
+            options: [
+              { value: 'low', name: '低' },
+              { value: 'medium', name: '中' },
+              { value: 'high', name: '高' },
+              { value: 'xhigh', name: '极高' },
+            ],
+          },
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            type: 'select',
+            currentValue: 'auto',
+            options: [
+              { value: 'ask', name: 'Ask first' },
+              { value: 'auto', name: 'Automatic review' },
+              { value: 'full-access', name: 'Full access' },
+            ],
+          },
+        ],
+      };
+      store.set(machineFlockRowsByWorkspaceAtom, {
+        [workspaceId]: {
+          [machineId]: {
+            [serializeMachineFlockKey(['agentConfig', agentConfig.id])]: {
+              key: ['agentConfig', agentConfig.id],
+              value: agentConfig,
+            },
+            [serializeMachineFlockKey(['acpCapability', agentConfig.id])]: {
+              key: ['acpCapability', agentConfig.id],
+              value: capabilityEntry,
+            },
+          },
+        },
+      });
+    } else if (phase !== 'no-config' && phase !== 'review') {
       store.set(machineFlockRowsByWorkspaceAtom, {
         [workspaceId]: {
           [machineId]: {
@@ -214,6 +385,7 @@ function Preview({ phase }: { phase: Phase }) {
           },
         },
       });
+    }
     return store;
   });
   return (
@@ -228,6 +400,7 @@ function Preview({ phase }: { phase: Phase }) {
     </Provider>
   );
 }
+
 const meta = {
   title: 'Settings/Harness Onboarding',
   component: Preview,
@@ -240,7 +413,8 @@ export const NoConfig: Story = {};
 export const AwaitingAuthentication: Story = { args: { phase: 'awaiting-auth' } };
 export const PreparingRuntime: Story = { args: { phase: 'preparing-runtime' } };
 export const Failed: Story = { args: { phase: 'failed' } };
-
 export const Review: Story = { args: { phase: 'review' } };
-
 export const CustomEndpoint: Story = { args: { phase: 'custom-endpoint' } };
+export const ConfiguredSettings: Story = { args: { phase: 'configured' } };
+export const RemoteLoading: Story = { args: { phase: 'remote-loading' } };
+export const RemoteError: Story = { args: { phase: 'remote-error' } };

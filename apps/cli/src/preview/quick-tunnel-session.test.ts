@@ -17,29 +17,19 @@ function fixture(overrides: Partial<ConstructorParameters<typeof QuickTunnelSess
     runtimeBaseUrl: 'https://runtime.example.test',
     now: () => now,
     download: async () => '/synthetic/cloudflared',
-    start: async (options) => {
-      proxyOrigin = options.proxyOrigin;
+    start: async (o) => {
+      proxyOrigin = o.proxyOrigin;
       return {
         origin: 'https://synthetic-preview.trycloudflare.com',
         registered: Promise.resolve(),
         closed: exited.promise,
-        diagnostic: () => undefined,
-        stop: async () => {
-          exited.resolve(null);
-        },
+        stop: async () => exited.resolve(null),
       };
     },
     verify: async () => undefined,
     ...overrides,
   });
-  return {
-    session,
-    exited,
-    advance: (ms: number) => {
-      now += ms;
-    },
-    proxyOrigin: () => proxyOrigin,
-  };
+  return { session, exited, advance: (ms: number) => (now += ms), proxyOrigin: () => proxyOrigin };
 }
 
 describe('QuickTunnelSession ownership and idle expiry', () => {
@@ -66,11 +56,10 @@ describe('QuickTunnelSession ownership and idle expiry', () => {
   it('renews real activity but never revives an expired endpoint after a delayed timer', async () => {
     const { session, advance } = fixture();
     await session.ready;
-    const firstDeadline = session.expiresAt;
+    const first = session.expiresAt ?? 0;
     advance(30 * 60_000);
     expect(session.activity(true)).toBe(true);
-    expect(session.expiresAt).toBe((firstDeadline ?? 0) + 30 * 60_000);
-    // Simulate sleep: wall time advanced, but the event-loop timer has not fired.
+    expect(session.expiresAt).toBe(first + 30 * 60_000);
     advance(DEFAULT_PREVIEW_IDLE_TIMEOUT_MS);
     expect(session.activity(true)).toBe(false);
     expect(await session.closed).toEqual({ reason: 'idle_timeout' });
@@ -88,7 +77,7 @@ describe('QuickTunnelSession ownership and idle expiry', () => {
     expect(session.active).toBe(false);
   });
 
-  it('closes an active endpoint on child exit and retains the actual error', async () => {
+  it('closes active endpoint on child exit and retains actual error', async () => {
     const { session, exited, proxyOrigin } = fixture();
     await session.ready;
     const error = new CloudflaredError('connection', 'synthetic process exit');
@@ -98,78 +87,43 @@ describe('QuickTunnelSession ownership and idle expiry', () => {
     await expect(fetch(proxyOrigin())).rejects.toThrow();
   });
 
-  it('does not turn failed process cleanup into successful closure', async () => {
-    const { session } = fixture({
+  it('surfaces cleanup failures as AggregateError and tears down on verify failure', async () => {
+    const failingStop = fixture({
       start: async () => ({
         origin: 'https://synthetic-preview.trycloudflare.com',
         registered: Promise.resolve(),
         closed: new Promise(() => undefined),
-        diagnostic: () => undefined,
         stop: async () => {
           throw new Error('synthetic cleanup failure');
         },
       }),
-    });
-    await session.ready;
-    await expect(session.close('revoked')).rejects.toThrow('cleanup failed');
-    const result = await session.closed;
-    expect(result.error).toBeInstanceOf(AggregateError);
-    expect(result.cleanupFailed).toBe(true);
-    expect(session.active).toBe(false);
-  });
+    }).session;
+    await failingStop.ready;
+    await expect(failingStop.close('revoked')).rejects.toThrow('cleanup failed');
+    const res = await failingStop.closed;
+    expect(res.error).toBeInstanceOf(AggregateError);
+    expect(res.cleanupFailed).toBe(true);
+    expect(failingStop.active).toBe(false);
 
-  it('shares concurrent health observations without renewing or recreating the endpoint', async () => {
-    const entered = Promise.withResolvers<void>();
-    const checked = Promise.withResolvers<void>();
-    let healthRequests = 0;
-    const { session, advance } = fixture({
-      verify: async ({ mode }) => {
-        if (mode !== 'health') return;
-        if (++healthRequests > 1) throw new Error('Duplicate concurrent health request');
-        entered.resolve();
-        await checked.promise;
-      },
-    });
-    await session.ready;
-    const deadline = session.expiresAt;
-    advance(30 * 60_000);
-    const first = session.checkHealth();
-    await entered.promise;
-    const second = session.checkHealth();
-    checked.resolve();
-    await Promise.all([first, second]);
-    expect(session.active).toBe(true);
-    expect(session.expiresAt).toBe(deadline);
-    await session.close('revoked');
-  });
-
-  it('retains the public failure cause and last sanitized connector diagnostic', async () => {
     const original = new Error('Public route timed out');
-    let proxyOrigin = '';
-    const { session } = fixture({
+    let origin = '';
+    const badVerify = fixture({
       verify: async () => {
         throw original;
       },
-      start: async (options) => {
-        proxyOrigin = options.proxyOrigin;
+      start: async (o) => {
+        origin = o.proxyOrigin;
         return {
           origin: 'https://synthetic-preview.trycloudflare.com',
           registered: Promise.resolve(),
           closed: new Promise(() => undefined),
-          diagnostic: () => 'Failed to dial edge: connection timeout',
-          stop: async () => {
-            // Actual listener release is checked below; no arbitrary process exists.
-            expect(options.signal.aborted).toBe(true);
-          },
+          stop: async () => expect(o.signal.aborted).toBe(true),
         };
       },
-    });
-    await expect(session.ready).rejects.toThrow(
-      'cloudflared: Failed to dial edge: connection timeout'
-    );
-    const outcome = await session.closed;
-    expect(outcome.error?.cause).toBe(original);
-    expect(session.active).toBe(false);
-    await expect(fetch(proxyOrigin)).rejects.toThrow();
+    }).session;
+    await expect(badVerify.ready).rejects.toBe(original);
+    expect((await badVerify.closed).error).toBe(original);
+    expect(badVerify.active).toBe(false);
+    await expect(fetch(origin)).rejects.toThrow();
   });
 });

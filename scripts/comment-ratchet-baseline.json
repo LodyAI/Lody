@@ -1,7 +1,7 @@
 {
   "version": 1,
   "scopes": {
-    "apps/cli": 7380,
+    "apps/cli": 7379,
     "apps/electron": 1551,
     "apps/mobile": 7,
     "apps/mobile-capacitor": 296,

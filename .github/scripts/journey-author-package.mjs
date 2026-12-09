@@ -12,14 +12,9 @@ import {
 const MAX_FILES = 24;
 const MAX_FILE_BYTES = 300_000;
 const MAX_TOTAL_BYTES = 1_500_000;
-const INDEX_FILES = new Set([
-  'e2e/src/features/README.md',
-  'e2e/src/steps/README.md',
-  'e2e/src/support/README.md',
-]);
+const INDEX_FILES = new Set(['e2e/src/specs/README.md', 'e2e/src/support/README.md']);
 const ALLOWED_PATTERNS = [
-  /^e2e\/src\/features\/.+\.feature$/u,
-  /^e2e\/src\/steps\/.+\.steps\.ts$/u,
+  /^e2e\/src\/specs\/.+\.spec\.ts$/u,
   /^e2e\/src\/support\/pages\/.+\.ts$/u,
   /^e2e\/src\/support\/fixtures\/.+\.(?:ts|mjs|json|txt)$/u,
 ];
@@ -241,8 +236,8 @@ export async function packageCandidate({ root, task, finalMessage = '' }) {
     );
   }
 
-  const addedFeatureLines = [];
-  for (const path of uniquePaths.filter((candidatePath) => candidatePath.endsWith('.feature'))) {
+  const addedSpecLines = [];
+  for (const path of uniquePaths.filter((candidatePath) => candidatePath.endsWith('.spec.ts'))) {
     let tracked = true;
     try {
       execFileSync('git', ['ls-files', '--error-unmatch', '--', path], {
@@ -258,18 +253,16 @@ export async function packageCandidate({ root, task, finalMessage = '' }) {
         encoding: 'utf8',
         maxBuffer: 1_000_000,
       });
-      addedFeatureLines.push(
+      addedSpecLines.push(
         ...diff.split('\n').filter((line) => line.startsWith('+') && !line.startsWith('+++'))
       );
     } else {
       const content = await readFile(resolve(root, path), 'utf8');
-      addedFeatureLines.push(...content.split('\n').map((line) => `+${line}`));
+      addedSpecLines.push(...content.split('\n').map((line) => `+${line}`));
     }
   }
-  const addedScenarioLines = addedFeatureLines.filter((line) =>
-    /^\+\s*(?:Scenario|场景):/u.test(line)
-  );
-  const addedIdLines = addedFeatureLines.filter((line) => line.includes(`@${task.candidate.id}`));
+  const addedScenarioLines = addedSpecLines.filter((line) => /^\+\s*test\s*\(/u.test(line));
+  const addedIdLines = addedSpecLines.filter((line) => line.includes(`@${task.candidate.id}`));
   if (addedScenarioLines.length !== 1 || addedIdLines.length !== 1) {
     return blockedCandidate(
       task,
@@ -320,12 +313,12 @@ export async function packageCandidate({ root, task, finalMessage = '' }) {
 
   const ablationFile = files.find((file) => file.path === authorResult.ablation.path);
   if (
-    !/^e2e\/src\/(?:steps\/.+\.steps\.ts|support\/pages\/.+\.ts)$/u.test(authorResult.ablation.path)
+    !/^e2e\/src\/(?:specs\/.+\.spec\.ts|support\/pages\/.+\.ts)$/u.test(authorResult.ablation.path)
   ) {
     return blockedCandidate(
       task,
       'test-capability',
-      'The counterfactual must target an assertion in a changed step or Page Object.'
+      'The counterfactual must target an assertion in a changed spec or Page Object.'
     );
   }
   if (files.some((file) => file.content.includes(authorResult.ablation.expectedFailure))) {
@@ -390,11 +383,11 @@ function withDigest(candidate, files) {
 export async function promoteCandidate({ root, task, candidate }) {
   validateTask(task);
   validateReadyCandidate(task, candidate);
-  const featureFiles = candidate.files.filter(
-    (file) => file.path.endsWith('.feature') && file.content.includes(`@${task.candidate.id}`)
+  const specFiles = candidate.files.filter(
+    (file) => file.path.endsWith('.spec.ts') && file.content.includes(`@${task.candidate.id}`)
   );
-  if (featureFiles.length !== 1) {
-    throw new Error(`Expected exactly one feature file for ${task.candidate.id}`);
+  if (specFiles.length !== 1) {
+    throw new Error(`Expected exactly one spec file for ${task.candidate.id}`);
   }
   const registryPath = resolve(root, 'e2e/journeys/registry.json');
   const registry = JSON.parse(await readFile(registryPath, 'utf8'));
@@ -407,7 +400,7 @@ export async function promoteCandidate({ root, task, candidate }) {
     throw new Error(`Registry row ${task.candidate.id} no longer matches the claimed backlog`);
   }
   row.state = 'active';
-  row.feature = featureFiles[0].path.slice('e2e/'.length);
+  row.feature = specFiles[0].path.slice('e2e/'.length);
   row.blockedReason = null;
   const failures = validateRegistry(registry);
   if (failures.length > 0) {

@@ -8,7 +8,15 @@ import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
 import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
-import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
+import {
+  ACPSessionId,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type AgentType,
+  getServerNow,
+  MachineId,
+  SessionId,
+} from '@lody/shared';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -347,16 +355,19 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     await this.sandbox.applyLimits(limits);
   }
 
-  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
-    let accounting: SessionMonitorRuntimeInfo['accounting'];
+  async readResourceAccounting(): Promise<SessionMonitorRuntimeInfo['accounting']> {
     try {
-      accounting = await this.sandbox.readResourceAccounting();
+      return await this.sandbox.readResourceAccounting();
     } catch (error) {
-      accounting = {
+      return {
         kind: 'unavailable',
         reason: formatErrorMessage(error),
       };
     }
+  }
+
+  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
+    const accounting = await this.readResourceAccounting();
     return {
       sessionId: this.sessionId,
       parentSessionId: this.config.parentSessionId ?? null,
@@ -467,6 +478,18 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         codexAuth: config.codexAuth,
         magpieGatewayUrl: config.magpieGatewayUrl,
       }),
+    };
+  }
+
+  getAgentIdentity(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  } {
+    return {
+      ...(this.config.agentConfigId ? { agentConfigId: this.config.agentConfigId } : {}),
+      cliType: this.config.agentCliType,
+      agentType: this.config.agentType,
     };
   }
 
@@ -690,11 +713,27 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           env: startupEnv,
           workdir: this.getWorkdir(),
         });
-        agentProcessHandle = await this.sandbox.spawn(executable.command, executable.args, {
-          cwd: this.getWorkdir(),
-          env: resolveElectronRunAsNodeEnv(executable.command, startupEnv),
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const spawn = () =>
+          this.sandbox.spawn(executable.command, executable.args, {
+            cwd: this.getWorkdir(),
+            env: resolveElectronRunAsNodeEnv(
+              executable.command,
+              callbacks.withManagedProvider
+                ? {
+                    ...callbacks.env,
+                    ...Object.fromEntries(
+                      Object.entries(startupEnv).filter(([key]) =>
+                        ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].includes(key)
+                      )
+                    ),
+                  }
+                : startupEnv
+            ),
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        agentProcessHandle = await (callbacks.withManagedProvider
+          ? callbacks.withManagedProvider(spawn)
+          : spawn());
         agentProcessHandle.onExit(() => {
           void releaseResources().catch(() => {});
         });
@@ -732,7 +771,29 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             this.status !== 'terminated' &&
             this.agentClient?.handleUnexpectedProcessExit
           ) {
-            this.agentClient.handleUnexpectedProcessExit(code, signal);
+            const client = this.agentClient;
+            const notifyExit = () => {
+              if (this.status === 'stopping' || this.status === 'terminated') return;
+              client.handleUnexpectedProcessExit(code, signal);
+            };
+            const stdout = agentProcess.stdout;
+            if (stdout && !stdout.readableEnded && !stdout.destroyed) {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallbackTimer);
+                stdout.off('end', finish);
+                stdout.off('close', finish);
+                setImmediate(notifyExit);
+              };
+              const fallbackTimer = setTimeout(finish, 100);
+              fallbackTimer.unref?.();
+              stdout.once('end', finish);
+              stdout.once('close', finish);
+            } else {
+              setImmediate(notifyExit);
+            }
           }
           void this.cleanupExternalMcpServers(releaseMcp).catch(() => {
             this.logger.error(`[${this.sessionId}] MCP connection cleanup failed.`);
@@ -762,7 +823,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       let stderrTail = '';
       agentProcess.stderr?.setEncoding('utf8');
       agentProcess.stderr?.on('data', (chunk: string) => {
-        if (chunk) {
+        if (chunk && !callbacks.withManagedProvider) {
           stderrTail = appendStderrTail(stderrTail, chunk);
           lastStderrTail = stderrTail;
           const preview = truncateLogText(chunk, {

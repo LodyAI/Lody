@@ -18,6 +18,7 @@ import {
 
 import { ACP_AUTHENTICATION_FORM_MAX_BYTES } from '../src/acp-authentication-limits';
 import { parseSessionImageThumbnailOptions } from '../src/session-image';
+import { LodyOperationItemSchema } from '../src/session-orchestration';
 
 describe('message-schemas machine ACP capabilities refresh', () => {
   it('accepts only a persisted config reference for capability probing', () => {
@@ -835,5 +836,33 @@ describe('operation_progress message schema', () => {
       ],
     });
     expect(parsed.success).toBe(false);
+  });
+
+  it('enforces standalone vs tracked-turn XOR on LodyOperationItemSchema and retains _lodyStandaloneCreate', () => {
+    const target = { sessionId: 'session-1', userTurnId: 'turn-1' };
+    expect(
+      LodyOperationItemSchema.safeParse({ status: 'succeeded', target, standalone: true }).success
+    ).toBe(true);
+    expect(
+      LodyOperationItemSchema.safeParse({ status: 'succeeded', target, assistantTurnId: 'a-1' })
+        .success
+    ).toBe(true);
+    expect(LodyOperationItemSchema.safeParse({ status: 'succeeded', target }).success).toBe(false);
+    expect(
+      LodyOperationItemSchema.safeParse({
+        status: 'succeeded',
+        target,
+        standalone: true,
+        assistantTurnId: 'a-1',
+      }).success
+    ).toBe(false);
+
+    expect(
+      SessionHistoryInputConfigSchema.parse({ _lodyStandaloneCreate: true })._lodyStandaloneCreate
+    ).toBe(true);
+    expect(
+      normalizeSessionTurnInputConfig({ _lodyStandaloneCreate: true })?._lodyStandaloneCreate
+    ).toBe(true);
+    expect(normalizeSessionTurnInputConfig({ _lodyStandaloneCreate: false })).toBeUndefined();
   });
 });

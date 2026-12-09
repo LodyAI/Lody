@@ -88,3 +88,18 @@ the untagged `e2ee_not_open`, which the boundary publishes only as the sanitized
 `e2ee_host_operation_failed`. After recording a loss, main sends reader windows the
 reason-free `e2ee.accessLost` hint; the renderer's own refresh learns the exact code.
 [Rationale](../../../../../.agents/notes/implemented/architecture/2026-10-30-e2ee-desktop-device-revocation.md#live-reader-cut).
+
+## Native Workspace Meta in encrypted workspaces
+
+Behind `LODY_NATIVE_E2EE=1`, native IPC admits a request only while the sending
+window holds that workspace's E2EE reader lease for the signed-in account; the
+first admitted request attaches the namespace. Every Session document request is
+checked with the shared `@lody/shared/session-visibility` rules, whose inputs come
+from native Meta and the host's verified ledger and sharing view; never copy the rules
+here. Reads need a visible Session and writes an editable one; a Preview comment
+document follows its Session. Machine ownership is the verified owner membership,
+never a Meta field. Renderers commit raw Loro updates only to replica documents
+(Schedule, Preview comment, Prompt Shortcut); a Session is written only through checked patches.
+Every request runs under the workspace's access fence: a view is registered only if
+access survived its establishment, and replies started before a loss are discarded.
+Design: [encrypted workspaces](../../../../../.agents/docs/native-workspace-meta.md#encrypted-workspaces).

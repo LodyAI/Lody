@@ -45,6 +45,22 @@ shared-directory path.
 
 Fork is available only when the active Agent reports native support for it.
 
+## Switch Agent in a Session
+
+On supported machines, you can switch to a different Agent directly from the composer's run-config menu inside an existing session—for example, when one provider's quota runs out—without creating a new session.
+
+Selecting another Agent stages the switch in the composer and takes effect at handover when you send the next message. Changing back to the active Agent or clicking **Revert** in the composer banner before sending leaves the running session untouched.
+
+<Callout type="warn">
+Switching Agents inside a session starts a fresh native session on the target Agent and introduces important trade-offs:
+
+- **Prompt cache reset**: The new Agent cannot reuse the previous provider's prompt cache, so the first turn after switching may be slower or cost more tokens.
+- **Bounded history replay**: Lody replays prior conversation context up to a bounded budget (long threads may omit earlier turns, and extended thinking blocks are omitted).
+- **Fresh runtime state**: Model selection, session slash commands, and runtime permissions reset to the new Agent's defaults.
+
+To keep history coherent across a switch, editing/resending or native forking from turns prior to an agent switch is disabled.
+</Callout>
+
 ## Right Sidebar: Browser and Side Chat
 
 The right sidebar can keep tools beside the main conversation. Open **Browser** from the session

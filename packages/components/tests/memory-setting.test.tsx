@@ -10,6 +10,7 @@ import type {
   MemoryAssociation,
 } from '@lody/shared';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
+import { settingsSelectedMachineIdAtom } from '../src/atoms';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
@@ -169,9 +170,10 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function renderSetting() {
+async function renderSetting(configureStore?: (store: ReturnType<typeof createStore>) => void) {
   const store = createStore();
   store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  configureStore?.(store);
   await act(async () =>
     root.render(
       <Provider store={store}>

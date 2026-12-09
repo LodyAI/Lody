@@ -43,6 +43,8 @@ type ActiveRun = {
   generation: number;
   handle: LaunchHandle;
   settled: Promise<CliRunResult>;
+  startedAtMs: number;
+  hasObservedRuntime: boolean;
 };
 
 function isChildProcessRunning(child: ChildProcess | null): boolean {
@@ -74,7 +76,9 @@ export class CliSupervisor {
   private readonly terminationGraceMs: number;
   private readonly forceKillWaitMs: number;
   private readonly fetchRuntimeState: SupervisorOptions['fetchRuntimeState'];
+  private readonly isWorkerAlive?: SupervisorOptions['isWorkerAlive'];
   private readonly probeIntervalMs: number;
+  private readonly startupProbeIntervalMs: number;
   private readonly probeTimeoutMs: number;
   private readonly probeFailureThreshold: number;
   private readonly minRetryMs: number;
@@ -101,7 +105,8 @@ export class CliSupervisor {
   private latestRuntimeState: CliRuntimeState | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private healthyRunTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollingActive = false;
   private pollQueued = false;
   private probeFailureCount = 0;
   private probeUnavailable = false;
@@ -129,7 +134,12 @@ export class CliSupervisor {
     this.terminationGraceMs = options.terminationGraceMs ?? DEFAULT_TERMINATION_GRACE_MS;
     this.forceKillWaitMs = options.forceKillWaitMs ?? DEFAULT_FORCE_KILL_WAIT_MS;
     this.fetchRuntimeState = options.fetchRuntimeState;
+    this.isWorkerAlive = options.isWorkerAlive;
     this.probeIntervalMs = options.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
+    this.startupProbeIntervalMs = Math.min(
+      this.probeIntervalMs,
+      Math.max(10, options.startupProbeIntervalMs ?? this.probeIntervalMs)
+    );
     this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.probeFailureThreshold = options.probeFailureThreshold ?? DEFAULT_PROBE_FAILURE_THRESHOLD;
     this.minRetryMs = options.minRetryMs ?? DEFAULT_MIN_RETRY_MS;
@@ -279,6 +289,16 @@ export class CliSupervisor {
     if (!this.isCurrent(generation) || this.activeRun || this.externalRuntimeState) return;
     if (this.fatalReason) return;
 
+    if (this.unreleasedRun) {
+      try {
+        await this.terminateActiveRun('Previous CLI process tree did not finish exiting', 0);
+      } catch (error) {
+        this.markFatal(this.formatError(error));
+        return;
+      }
+      if (!this.isCurrent(generation)) return;
+    }
+
     if (this.ownership && !this.ownershipHeld) {
       const ownershipAbortController = new AbortController();
       this.prepareAbortController = ownershipAbortController;
@@ -359,6 +379,13 @@ export class CliSupervisor {
       return;
     }
 
+    if (this.isWorkerAlive && (await this.isWorkerAlive({ timeoutMs: this.probeTimeoutMs }))) {
+      if (!this.isCurrent(generation)) return;
+      this.scheduleRetry(generation, 'Waiting for existing CLI worker to finish exiting', false);
+      return;
+    }
+    if (!this.isCurrent(generation)) return;
+
     const abortController = new AbortController();
     this.prepareAbortController = abortController;
     this.lastStateMessage = 'Preparing CLI process';
@@ -401,7 +428,13 @@ export class CliSupervisor {
       await this.waitForChildExit(handle.child);
       return result;
     });
-    const run = { generation, handle, settled } satisfies ActiveRun;
+    const run = {
+      generation,
+      handle,
+      settled,
+      startedAtMs: Date.now(),
+      hasObservedRuntime: false,
+    } satisfies ActiveRun;
     this.activeRun = run;
     this.latestRuntimeState = null;
     this.externalRuntimeState = null;
@@ -409,6 +442,13 @@ export class CliSupervisor {
     this.probeUnavailable = false;
     this.lastStateMessage = `CLI process spawned${handle.child.pid ? ` (PID ${handle.child.pid})` : ''}`;
     this.startHealthyRunTimer(run);
+    if (this.pollingActive && this.startupProbeIntervalMs < this.probeIntervalMs) {
+      if (this.pollTimer) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+      }
+      this.scheduleNextPoll();
+    }
     this.publishState();
 
     void settled.then((result) => {
@@ -663,9 +703,7 @@ export class CliSupervisor {
       try {
         await requestShutdown();
         return true;
-      } catch {
-        // Fall through to the OS signal fallback.
-      }
+      } catch {}
     }
     return await this.signalTerminate(run);
   }
@@ -775,16 +813,51 @@ export class CliSupervisor {
     });
   }
 
-  private startPolling(): void {
-    if (this.pollTimer) return;
-    const timer = setInterval(() => this.queuePoll(), this.probeIntervalMs);
+  private isWithinStartupProbeGrace(): boolean {
+    if (
+      this.startupProbeIntervalMs >= this.probeIntervalMs ||
+      this.desiredState !== 'running' ||
+      this.latestRuntimeState !== null ||
+      this.externalRuntimeState !== null ||
+      this.activeRun === null ||
+      this.activeRun.hasObservedRuntime ||
+      this.probeUnavailable
+    ) {
+      return false;
+    }
+    const startupGraceMs = this.probeIntervalMs * this.probeFailureThreshold;
+    return Date.now() - this.activeRun.startedAtMs < startupGraceMs;
+  }
+
+  private currentProbeIntervalMs(): number {
+    if (this.isWithinStartupProbeGrace()) {
+      return this.startupProbeIntervalMs;
+    }
+    return this.probeIntervalMs;
+  }
+
+  private scheduleNextPoll(): void {
+    if (!this.pollingActive || this.pollTimer) return;
+    const timer = setTimeout(() => {
+      this.pollTimer = null;
+      if (!this.pollingActive) return;
+      this.queuePoll();
+      this.scheduleNextPoll();
+    }, this.currentProbeIntervalMs());
     timer.unref?.();
     this.pollTimer = timer;
   }
 
+  private startPolling(): void {
+    if (this.pollingActive) return;
+    this.pollingActive = true;
+    this.scheduleNextPoll();
+  }
+
   private stopPolling(): void {
+    this.pollingActive = false;
     if (!this.pollTimer) return;
-    clearInterval(this.pollTimer);
+    clearTimeout(this.pollTimer);
     this.pollTimer = null;
     this.pollQueued = false;
   }
@@ -876,6 +949,7 @@ export class CliSupervisor {
       this.probeFailureCount = 0;
       this.probeUnavailable = false;
       if (activePid !== undefined && runtime.pid === activePid) {
+        if (this.activeRun) this.activeRun.hasObservedRuntime = true;
         this.latestRuntimeState = runtime;
         this.externalRuntimeState = null;
         this.lastStateMessage = undefined;
@@ -901,7 +975,9 @@ export class CliSupervisor {
     }
 
     this.probeFailureCount += 1;
-    if (this.probeFailureCount < this.probeFailureThreshold) return;
+    if (this.probeFailureCount < this.probeFailureThreshold || this.isWithinStartupProbeGrace()) {
+      return;
+    }
 
     this.latestRuntimeState = null;
     this.probeUnavailable = true;

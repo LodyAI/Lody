@@ -1,12 +1,16 @@
 import { forwardRef, memo, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useAtomValue } from 'jotai';
 import {
   isHumanOrLegacyMessageAuthor,
+  isSessionHistoryStatusAwaitingStart,
+  resolveSessionHistoryStatus,
   type SessionFilePayload,
   type SessionHistoryParsed,
   type SessionId,
   type SessionInputBlock,
   type WorkspaceId,
 } from '@lody/shared';
+import { conversationSearchJumpTargetAtom } from '@/atoms';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { getSavedAnchorTurnId } from '@/lib/conversation-scroll/saved-state';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
@@ -20,13 +24,14 @@ import {
   type MessageFileDiffEntriesByTurn,
   type SessionChatStreamHandle,
   type SessionChatStreamViewProps,
+  type UnreadEntryAnchor,
   type UserMessageEditMentionContext,
   type UserMessageEditSubmission,
 } from './view';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
 import { useConversationVersion } from '@/hooks/use-conversation-view';
-import { findLastIndex, type ConversationView } from '@/lib/conversation-view';
+import { findLastIndex, loadedStart, type ConversationView } from '@/lib/conversation-view';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import type {
   SessionForkDestination,
@@ -45,6 +50,7 @@ export type {
   SessionChatStreamViewProps,
   SessionChatUser,
   SessionMessageItem,
+  UnreadEntryAnchor,
   UserMessageEditMentionContext,
   UserMessageEditSubmission,
   VisibleTurnRange,
@@ -61,6 +67,7 @@ export interface SessionChatStreamProps {
   view: ConversationView | null;
   /** The stream is on screen; false for a mounted surface under `display: none`. */
   isVisible?: boolean;
+  unreadEntry?: UnreadEntryAnchor | null;
   sessionCreatedAt?: string;
   dividerLabel?: string;
   className?: string;
@@ -79,6 +86,7 @@ export interface SessionChatStreamProps {
   /** Presence-derived activity; gates the running turn's timing and liveness. */
   liveTurnActivity?: LiveTurnActivity | null;
   historyLive?: HistoryLiveWindow;
+  presenceLastOutputAt?: number | null;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
   onFilePathClick?: (filePath: string) => void;
   /** Routes HTML attachment clicks to a live file or Browser surface. */
@@ -186,6 +194,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       agentActivityShimmer,
       liveTurnActivity = null,
       historyLive,
+      presenceLastOutputAt = null,
       onFileDiffClick,
       onFilePathClick,
       onOpenHtmlFile,
@@ -208,13 +217,45 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       outlineOverlayRoot,
       editMentionContext,
       isVisible = true,
+      unreadEntry = null,
     },
     ref
   ) => {
     const version = useConversationVersion(view);
     // Read once per mount: the scroll engine restores this session's reading
     // position into this turn, so load it before the first viewport report.
-    const [initialFocusTurnId] = useState(() => getSavedAnchorTurnId(sessionId));
+    const [savedFocusTurnId] = useState(() => getSavedAnchorTurnId(sessionId));
+    const lastUnreadAnchorTurnId = useMemo(() => {
+      if (!unreadEntry?.active || !view) return null;
+      let hasUnfinishedAssistant = false;
+      let candidate: string | null = null;
+      const start = loadedStart(view);
+      for (let i = start; i < view.turnCount; i += 1) {
+        const row = view.index(i);
+        if (!row) continue;
+        if (row.role === 'assistant') {
+          hasUnfinishedAssistant = row.finished !== true && typeof row.endedAt !== 'number';
+          continue;
+        }
+        if (row.role !== 'user') continue;
+        const isSteer = view.turn(i)?.inputConfig?._lodyDeliveryKind === 'steer';
+        if (
+          hasUnfinishedAssistant &&
+          !isSteer &&
+          isSessionHistoryStatusAwaitingStart(resolveSessionHistoryStatus(row))
+        ) {
+          continue;
+        }
+        candidate = row.id;
+      }
+      return candidate;
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [unreadEntry?.active, view, version]);
+    const searchJumpTarget = useAtomValue(conversationSearchJumpTargetAtom);
+    const searchJumpTurnId =
+      searchJumpTarget?.sessionId === sessionId ? searchJumpTarget.messageId : null;
+    const initialFocusTurnId =
+      searchJumpTurnId ?? (unreadEntry?.active ? lastUnreadAnchorTurnId : savedFocusTurnId);
     const {
       initialWindowReady,
       items,
@@ -296,6 +337,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       <SessionChatStreamView
         initialWindowReady={initialWindowReady}
         isVisible={isVisible}
+        unreadEntry={unreadEntry}
         ref={ref}
         items={items}
         sessionId={sessionId}
@@ -327,6 +369,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         agentActivityShimmer={agentActivityShimmer}
         liveTurnActivity={liveTurnActivity}
         {...(historyLive ? { historyLive } : {})}
+        presenceLastOutputAt={presenceLastOutputAt}
         conversationFontSize={conversationFontSize}
         suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
         outlineOverlayRoot={outlineOverlayRoot}

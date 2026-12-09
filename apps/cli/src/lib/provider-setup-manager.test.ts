@@ -255,33 +255,36 @@ describe('ProviderSetupManager', () => {
     }
   });
 
-  it.each(['bub', 'dimcode'])('verifies %s without managed downloads', async (agentType) => {
-    const harness = createHarness({
-      getMachineAcpBinaryStatus: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime preparation');
-      },
-      installMachineAcpBinary: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime installation');
-      },
-      refreshMachineAcpCapabilities: vi.fn(async () => ({
-        type: 'machine/acp-capabilities-refresh_response' as const,
-        machineId,
-        configId: setupId,
-        cliType: 'builtin' as const,
-        agentType,
-        success: true,
-        modes: [],
-        models: [],
-      })),
-    });
-    seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
+  it.each(['bub', 'dimcode', 'minimax'])(
+    'verifies %s without managed downloads',
+    async (agentType) => {
+      const harness = createHarness({
+        getMachineAcpBinaryStatus: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime preparation');
+        },
+        installMachineAcpBinary: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime installation');
+        },
+        refreshMachineAcpCapabilities: vi.fn(async () => ({
+          type: 'machine/acp-capabilities-refresh_response' as const,
+          machineId,
+          configId: setupId,
+          cliType: 'builtin' as const,
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        })),
+      });
+      seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
 
-    await harness.manager.kick();
+      await harness.manager.kick();
 
-    expect(readState(harness.flock).config?.agentType).toBe(agentType);
-    expect(readState(harness.flock).setup).toBeUndefined();
-    harness.manager.stop();
-  });
+      expect(readState(harness.flock).config?.agentType).toBe(agentType);
+      expect(readState(harness.flock).setup).toBeUndefined();
+      harness.manager.stop();
+    }
+  );
 
   it.each([
     ['bub', 'spawn bub ENOENT', 'runtime-unavailable'],
@@ -304,6 +307,13 @@ describe('ProviderSetupManager', () => {
       'Authentication required: Provider credentials are required',
       'verification-failed',
     ],
+    [
+      'minimax',
+      'MiniMax Code CLI (`mcode`) was not found. Install it from https://github.com/MiniMax-AI/minimax-code or set MINIMAX_CODE_PATH.',
+      'runtime-unavailable',
+    ],
+    ['minimax', 'spawn mcode ENOENT', 'runtime-unavailable'],
+    ['minimax', 'ACP handshake timed out', 'verification-failed'],
   ] as const)('keeps failed %s probes unpublished: %s', async (agentType, error, failureCode) => {
     const harness = createHarness({
       refreshMachineAcpCapabilities: vi.fn(async () => ({

@@ -152,7 +152,6 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontFamily: 'inherit',
   },
   terminalCursor: {
     flexShrink: 0,
@@ -497,7 +496,7 @@ export function AppearanceSettingsView({
               <span {...stylex.props(styles.terminalPrompt)} aria-hidden="true">
                 $
               </span>
-              <code {...stylex.props(styles.terminalCommand)}>npx lody daemon start</code>
+              <span {...stylex.props(styles.terminalCommand)}>npx lody daemon start</span>
               <span {...stylex.props(styles.terminalCursor)} aria-hidden="true" />
             </div>
           </div>

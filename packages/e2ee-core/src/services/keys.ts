@@ -176,3 +176,19 @@ export class CandidateProtector extends Context.Service<
     return Layer.succeed(CandidateProtector, KeyProtector.fromPromises(native));
   }
 }
+
+/**
+ * Optional host port that marks local cryptographic work: sealing and signing a
+ * rotation's envelopes and authenticating its complete group. A host that bounds a
+ * round by a remote deadline uses it to stop that clock while such work runs; absent,
+ * the work runs unchanged. It grants nothing and must run `work` exactly once.
+ *
+ * @category Platform ports
+ */
+export class LocalCryptoWork extends Context.Service<
+  LocalCryptoWork,
+  {
+    /** Runs `work` once, excluding its duration from the host's remote deadline. */
+    run<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R>;
+  }
+>()('@lody/e2ee-core/LocalCryptoWork') {}

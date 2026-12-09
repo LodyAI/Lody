@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import minimaxPackageJson from '../../../../packages/acp-extension-minimax-code/package.json';
 
 import {
   type AgentConfigCliType,
@@ -49,6 +50,7 @@ import {
 } from '@/agent/managed-agent-runtime';
 import { getManagedRuntimeUpdateCoordinator } from '@/agent/managed-runtime-update-coordinator';
 import { getGhShimSessionBinRoot } from '@/lib/gh-shim-script';
+import { getLogger } from '@/utils/logger';
 import {
   DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION,
   resolveDeepSeekHarnessProcessLaunch,
@@ -181,9 +183,11 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 
 // User-managed version; refresh capabilities explicitly after upgrading.
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
+export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
+const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
-const SORBET_ACP_VERSION = '0.1.0-alpha.34';
+const SORBET_ACP_VERSION = '0.1.0-alpha.41';
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
@@ -278,6 +282,12 @@ registryAgentsById.dimcode = {
   version: '0.5.12',
   distribution: { npx: { package: 'dimcode@0.5.12', args: ['acp'] } },
 };
+registryAgentsById['minimax-code'] = {
+  id: 'minimax-code',
+  name: 'MiniMax Code',
+  version: '0.7.9',
+  distribution: { npx: { package: '@minimax-ai/code-acp@0.7.9', args: ['acp'] } },
+};
 registryAgentsById.devin = {
   id: 'devin',
   name: 'Devin',
@@ -328,7 +338,7 @@ function resolveSorbetStdioEntry(): string {
     // Report the installation failure below; never download a substitute runtime.
   }
   throw new Error(
-    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.34.'
+    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.41.'
   );
 }
 
@@ -401,6 +411,9 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'dimcode') {
         return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'minimax') {
+        return BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -486,7 +499,7 @@ export async function resolveExpectedAcpCapabilitySourceVersion(
     // Mirror resolveManagedRuntimeForLaunch: discovering a newer runtime is the
     // launch path's job today, and answering from the cache must not be the
     // reason a managed runtime stops updating on an otherwise idle machine.
-    getManagedRuntimeUpdateCoordinator().enqueue(runtime.runtimeName);
+    scheduleManagedRuntimeUpdate(runtime.runtimeName);
   }
   return getAcpCapabilitySourceVersion(input, status.version);
 }
@@ -654,6 +667,18 @@ function trimRuntimeOverride(value: string | undefined): string | undefined {
   return trimmed ? resolve(expandHomePath(trimmed)) : undefined;
 }
 
+function scheduleManagedRuntimeUpdate(name: ManagedRuntimeName): void {
+  try {
+    getManagedRuntimeUpdateCoordinator().enqueue(name);
+  } catch (error) {
+    try {
+      getLogger('managed-runtime').warn(
+        `Skipping background update schedule for ${name}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } catch {}
+  }
+}
+
 async function resolveManagedRuntimeForLaunch(
   name: ManagedRuntimeName,
   input: Pick<ResolveACPProcessLaunchInput, 'onManagedRuntimeProgress' | 'signal'>
@@ -663,13 +688,13 @@ async function resolveManagedRuntimeForLaunch(
     signal: input.signal,
   });
   if (launch.updateAvailable) {
-    getManagedRuntimeUpdateCoordinator().enqueue(name);
+    scheduleManagedRuntimeUpdate(name);
   }
   return launch;
 }
 
 export function resolveCliAdapterEntry(
-  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp'
+  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp' | 'minimax-acp'
 ): [string] {
   const argvEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
   const candidates: string[] = [];
@@ -730,6 +755,14 @@ async function resolveBuiltinACPProcessLaunch(
       args: ['acp', ...(input.extraArgs ?? [])],
       // Version changes belong to the user, including standalone installations.
       env: { DIMCODE_DISABLE_AUTOUPDATE: '1', DIMCODE_AUTOUPDATE: '0' },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
+  if (input.agentType === 'minimax') {
+    const [adapterPath] = resolveCliAdapterEntry('minimax-acp');
+    return {
+      command: getCliNodeExecutable(),
+      args: [adapterPath, ...(input.extraArgs ?? [])],
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }

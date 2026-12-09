@@ -107,6 +107,7 @@ export function createSessionAgentWrites(writer: HistoryWriter): SessionAgentWri
             ...(input.createId ? { createId: input.createId } : {}),
             ...(input.now ? { now: input.now } : {}),
             ...(targetId ? { targetAssistantEntryId: targetId } : {}),
+            stampToolTimings: true,
           });
         }
         if (contents.length > 0) {
@@ -115,6 +116,7 @@ export function createSessionAgentWrites(writer: HistoryWriter): SessionAgentWri
             ...(input.now ? { now: input.now } : {}),
             ...(targetId ? { targetAssistantEntryId: targetId } : {}),
             ...(input.model ? { model: input.model } : {}),
+            stampToolTimings: true,
           });
         }
         return next;

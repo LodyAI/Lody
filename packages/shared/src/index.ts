@@ -63,7 +63,7 @@ export * from './project';
 export * from './time-sync';
 export * from './time-sync-maintenance';
 export * from './session-status-machine';
-export * from './session-archive-targets';
+export * from './session-relations';
 export * from './session-operation-targets';
 export * from './session-orchestration';
 export * from './session-failure';
@@ -86,7 +86,20 @@ export * from './acp/ask-user-question';
 export * from './acp/lody-rate-limit-migration';
 export * from './acp/skills';
 export * from './replay-prompt-builder';
+export {
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
+  areConcreteAgentIdentitiesEqual,
+  buildAgentSwitchedHistoryEntry,
+  findAgentSwitchedNoticeMeta,
+  formatAgentSwitchedTurnId,
+  isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
+  resolvePendingAgentSwitchHandover,
+  type PartialSessionAgentIdentity,
+  type SessionAgentIdentity,
+} from './session-agent-switch';
 export * from './conversation-markdown';
+export * from './token-estimate';
 export * from './reliable-message';
 export * from './worktree-paths';
 export * from './loro-streams-auth';
@@ -110,6 +123,7 @@ export type * from './preview-comment-schema';
 export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
+export * from './today-outline-ops';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';
@@ -241,3 +255,4 @@ export {
   getWorkspaceShortcutBodyStreamId,
   getWorkspaceShortcutIndexStreamId,
 } from './prompt-shortcuts/access';
+export * from './plugins/project-config';

@@ -3,6 +3,9 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Check, Cloud, Lock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isElectronRenderer } from '@/lib/electron';
+import { E2eeWasmUnavailableCard } from '../e2ee/e2ee-wasm-unavailable-card';
 
 const styles = stylex.create({
   section: {
@@ -90,11 +93,14 @@ export function E2eeWorkspaceCreationOption(props: {
   supported: boolean;
   disabled: boolean;
   paidRequired: boolean;
+  wasmUnavailable?: boolean;
   onChange: (selected: boolean) => void;
   /** Automation id of the encrypted choice; a host keeps its established id. */
   encryptedChoiceTestId?: string;
 }) {
   const { t } = useTranslation();
+  const wasmUnavailable =
+    props.wasmUnavailable ?? (!isElectronRenderer() && !isWebAssemblyCryptoAvailable());
   return (
     <section {...stylex.props(styles.section)}>
       <div role="radiogroup" aria-label={t('e2ee.create.label')} {...stylex.props(styles.choices)}>
@@ -152,7 +158,12 @@ export function E2eeWorkspaceCreationOption(props: {
           <p {...stylex.props(styles.choiceSubtitle)}>{t('e2ee.create.encryptedPoint1')}</p>
         </button>
       </div>
-      {props.selected && (
+      {props.selected && wasmUnavailable && (
+        <div {...stylex.props(styles.help)}>
+          <E2eeWasmUnavailableCard />
+        </div>
+      )}
+      {props.selected && !wasmUnavailable && (
         <p role="note" {...stylex.props(styles.help)}>
           {t('e2ee.create.lossWarning')}
         </p>

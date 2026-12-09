@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   MANAGED_BROWSER_DOCUMENT_UNLOAD_MESSAGE_TYPE,
+  MANAGED_BROWSER_EXIT_FOCUS_MESSAGE_TYPE,
+  MANAGED_BROWSER_FOCUS_MESSAGE_TYPE,
   MANAGED_BROWSER_NAVIGATION_REQUEST_MESSAGE_TYPE,
   MANAGED_BROWSER_READY_MESSAGE_TYPE,
   SET_ANNOTATION_MODE_MESSAGE_TYPE,
@@ -452,5 +454,85 @@ describe('visual annotation injected script', () => {
       expect.objectContaining({ type: VISUAL_ANNOTATION_TARGET_MESSAGE_TYPE }),
       '*'
     );
+  });
+
+  it('reports in-frame interaction focus and only captures Escape when docked captureEscape is armed', () => {
+    const input = document.createElement('input');
+    document.body.append(input);
+    const postMessage = vi.spyOn(window.parent, 'postMessage').mockImplementation(() => {});
+
+    installInjectedScript();
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: false, captureEscape: false },
+        origin: 'https://app.example.test',
+        source: window,
+      })
+    );
+    postMessage.mockClear();
+
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: MANAGED_BROWSER_FOCUS_MESSAGE_TYPE },
+      'https://app.example.test'
+    );
+
+    const passthroughEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(window.dispatchEvent(passthroughEsc)).toBe(true);
+    expect(postMessage).not.toHaveBeenCalledWith(
+      { type: MANAGED_BROWSER_EXIT_FOCUS_MESSAGE_TYPE },
+      'https://app.example.test'
+    );
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: false, captureEscape: true },
+        origin: 'https://app.example.test',
+        source: window,
+      })
+    );
+    const exitEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(window.dispatchEvent(exitEsc)).toBe(false);
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: MANAGED_BROWSER_EXIT_FOCUS_MESSAGE_TYPE },
+      'https://app.example.test'
+    );
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: true, captureEscape: true },
+        origin: 'https://app.example.test',
+        source: window,
+      })
+    );
+    postMessage.mockClear();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    ).toBe(true);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: false, captureEscape: true },
+        origin: 'https://app.example.test',
+        source: window,
+      })
+    );
+    window.__lodyVisualCommentInspector?.destroy();
+    postMessage.mockClear();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    ).toBe(true);
+    expect(postMessage).not.toHaveBeenCalled();
   });
 });

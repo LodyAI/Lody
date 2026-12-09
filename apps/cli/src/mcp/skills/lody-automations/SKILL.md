@@ -56,6 +56,9 @@ The program is a function expression, without imports or exports. Return `false`
 to keep waiting, or `{resumeText, payload?}` to finish. `true`, an absent return,
 and empty resume text are invalid. Await every read. Each check starts with fresh
 local variables; do not write a polling loop or rely on a previous check's variables.
+`ctx.exec` takes exactly one object — `ctx.exec({ command: 'gh', args: ['pr', 'view', '12'] })` —
+never positional arguments and never a shell command string; a wrong shape fails
+the wait. For shell syntax, pass it to a shell: `ctx.exec({ command: 'sh', args: ['-c', '...'] })`.
 
 Every registration belongs to a slot: its `key`, or the shared default when
 omitted. Registering into a slot supersedes that slot's unfinished wait and
@@ -69,6 +72,9 @@ Matching active registrations in one slot deduplicate; check `list` after an
 uncertain registration response before changing the request.
 Once registered, finish the current turn when its other work is done. Do not poll
 the automation from the Agent: the daemon owns subsequent checks and delivery.
+If the wait fails terminally — repeated check errors, or a program input that
+violates the frozen `ctx` signature — the daemon wakes this Session with the
+frozen error, so the program can be corrected or the wait dropped.
 
 Each wait completes once. A condition already satisfied at registration can
 match immediately. Busy Sessions queue continuation; automation does not clear

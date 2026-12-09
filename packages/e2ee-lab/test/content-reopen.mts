@@ -46,7 +46,12 @@ await Effect.runPromise(
         resource,
         model,
         writeEpoch: 0,
-        signer: { publicKey, sign: () => Effect.die('reopened reader has no signer') },
+        signer: {
+          deviceId: new Uint8Array(32),
+          keyBundle: undefined as never,
+          signControl: () => Effect.die('reopened reader has no signer'),
+          signDevice: () => Effect.die('reopened reader has no signer'),
+        },
         ledger: () => Effect.succeed(view),
         readEpochKey: keys.read,
       });

@@ -11,6 +11,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { ChevronDown } from 'lucide-react';
 import { CompactSection, CompactRow } from '../compact-layout';
+import { settingsSurface as surface } from '../surface';
 
 export type SharingProject = { id: string; name: string; rootPath?: string };
 export type SharingIssue =
@@ -57,6 +58,19 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
   },
   quiet: { color: colors.secondaryLabel, margin: 0, fontSize: text.footnoteSize },
+  projectButton: {
+    flexGrow: 1,
+    minWidth: 0,
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+  },
 });
 
 /** Pure settings surface. All authority and originals remain with the native host. */
@@ -72,6 +86,7 @@ export function MachineSharingPanel({
   onResign,
   onRefresh,
   onRetry,
+  onOpenProject,
 }: {
   view?: E2eeMachineSharingView;
   projects: readonly SharingProject[];
@@ -84,6 +99,7 @@ export function MachineSharingPanel({
   onResign: () => void;
   onRefresh: () => void;
   onRetry: () => void;
+  onOpenProject?: (localProjectId: string) => void;
 }) {
   const { t } = useTranslation();
   const unavailable =
@@ -107,6 +123,7 @@ export function MachineSharingPanel({
     (!!issue && issue !== 'generation');
   const pendingChangeShown = pendingChange ?? view?.pendingRequest?.change;
   const shownIssue = issue ?? (view?.removed ? 'removed' : undefined);
+  const knownProjectIds = new Set(projects.map((project) => project.id));
   const rows = [...projects];
   for (const id of view?.projects ?? [])
     if (!rows.some((row) => row.id === id)) rows.push({ id, name: id });
@@ -141,29 +158,49 @@ export function MachineSharingPanel({
         </CompactRow>
         {rows.map((project) => {
           const stored = view?.projects.includes(project.id) ?? false;
-          return (
-            <CompactRow key={project.id} label={project.name} helper={project.rootPath}>
-              {view?.canManage ? (
-                <Switch
-                  checked={stored}
-                  disabled={!!disabled}
-                  aria-label={t('e2ee.machineSharing.projectToggle', { name: project.name })}
-                  onCheckedChange={(checked) =>
-                    onChange({
-                      kind: 'project',
-                      localProjectId: project.id,
-                      sharedWithTeam: checked,
-                    })
-                  }
-                />
-              ) : (
-                <Badge>
-                  {t(
-                    `e2ee.machineSharing.state.${unavailable ? 'unavailable' : effective && stored ? 'shared' : 'private'}`
-                  )}
-                </Badge>
+          const control = view?.canManage ? (
+            <Switch
+              checked={stored}
+              disabled={!!disabled}
+              aria-label={t('e2ee.machineSharing.projectToggle', { name: project.name })}
+              onCheckedChange={(checked) =>
+                onChange({
+                  kind: 'project',
+                  localProjectId: project.id,
+                  sharedWithTeam: checked,
+                })
+              }
+            />
+          ) : (
+            <Badge>
+              {t(
+                `e2ee.machineSharing.state.${unavailable ? 'unavailable' : effective && stored ? 'shared' : 'private'}`
               )}
-            </CompactRow>
+            </Badge>
+          );
+          const text = (
+            <>
+              <p {...stylex.props(surface.rowLabel)}>{project.name}</p>
+              {project.rootPath ? (
+                <p {...stylex.props(surface.rowHelper)}>{project.rootPath}</p>
+              ) : null}
+            </>
+          );
+          return (
+            <div key={project.id} {...stylex.props(surface.row)}>
+              {knownProjectIds.has(project.id) && onOpenProject ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenProject(project.id)}
+                  {...stylex.props(styles.projectButton)}
+                >
+                  <span {...stylex.props(surface.rowText)}>{text}</span>
+                </button>
+              ) : (
+                <div {...stylex.props(surface.rowText)}>{text}</div>
+              )}
+              <div {...stylex.props(surface.rowControl)}>{control}</div>
+            </div>
           );
         })}
         <div {...stylex.props(styles.notice)}>

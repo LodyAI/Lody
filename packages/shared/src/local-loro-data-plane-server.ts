@@ -412,6 +412,14 @@ export class LocalLoroDataPlaneServerLegacy {
         case 'detach':
           this.detachPeer(message.peerId);
           return;
+        case 'subscribe':
+          if (this.options.presenceSource) {
+            this.enqueuePresence(connection);
+          }
+          if (this.options.promptSuggestionSource) {
+            this.offer(connection, { kind: 'prompt-suggestions' });
+          }
+          return;
         case 'machine-monitor':
           this.registerMachineMonitorReceiver(connection);
           this.options.machineMonitorSource?.apply(base64ToBytes(message.dataBase64));
