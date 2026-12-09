@@ -3160,16 +3160,17 @@ export const SessionChatInterface = memo(
       preferenceRevision: sessionConversationConfigRevision,
       preferences: agentSwitch.preferences,
       runtimePreferences: agentSwitch.runtimePreferences,
-      preserveUnsentUserEdits: true,
-      draftScope:
-        runtime?.accountId && runtime.workspaceId
-          ? {
-              accountId: runtime.accountId,
-              workspaceId: runtime.workspaceId,
-              sessionId: session.id,
-              targetKey: sessionRunConfigTargetKey,
-            }
-          : undefined,
+      storage: {
+        kind: 'session-draft',
+        scope:
+          runtime?.accountId && runtime.workspaceId
+            ? {
+                accountId: runtime.accountId,
+                workspaceId: runtime.workspaceId,
+                sessionId: session.id,
+              }
+            : undefined,
+      },
     });
     const {
       availableCommands,
@@ -3247,8 +3248,7 @@ export const SessionChatInterface = memo(
       preferenceRevision: `queue-edit:${queuedEdit?.cid ?? ''}`,
       preferences: queuedEditPreferences,
       runtimePreferences: null,
-      preserveUnsentUserEdits: true,
-      draftScope: queuedEditDraftScope,
+      storage: { kind: 'session-draft', scope: queuedEditDraftScope },
     });
     const queuedEditSelector = useSessionAcpSelectorContext({
       machineId: queuedEdit ? session.machineId : null,
@@ -6639,7 +6639,11 @@ export const SessionChatInterface = memo(
             awaitPrStatus(['merged']);
             return;
           }
-          notifyPrAutoMergeOutcome(result, Boolean(activePrData?.pullRequest.mergeQueue?.enabled), t);
+          notifyPrAutoMergeOutcome(
+            result,
+            Boolean(activePrData?.pullRequest.mergeQueue?.enabled),
+            t
+          );
         } catch (error) {
           if (isGitHubOperationTokenConnectionLostError(error)) return;
           toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
