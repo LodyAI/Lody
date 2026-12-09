@@ -24,6 +24,8 @@ export type AcpCapabilitiesResult = {
   sessionFork: boolean;
   acknowledgedSteer: boolean;
   sessionTitle?: boolean;
+  /** Explicit ACP `promptCapabilities.image: false`; absence keeps legacy behavior. */
+  imagePrompts?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   goalActions?: SessionGoalAction[];
   modelReasoningEfforts?: Record<string, string[]>;
@@ -246,6 +248,7 @@ export function normalizeAcpSessionCapabilities(
     sessionFork?: boolean;
     acknowledgedSteer?: boolean;
     sessionTitle?: boolean;
+    imagePrompts?: boolean;
     rateLimits?: LodyRateLimitsCapability;
     goalActions?: SessionGoalAction[];
     /** The agent that answered; selects provider compatibility and legacy model effort ids. */
@@ -313,6 +316,9 @@ export function normalizeAcpSessionCapabilities(
     sessionFork: lifecycleCapabilities.sessionFork === true,
     acknowledgedSteer: lifecycleCapabilities.acknowledgedSteer === true,
     sessionTitle: lifecycleCapabilities.sessionTitle === true,
+    ...(lifecycleCapabilities.imagePrompts === undefined
+      ? {}
+      : { imagePrompts: lifecycleCapabilities.imagePrompts }),
     rateLimits:
       lifecycleCapabilities.rateLimits ??
       getAntigravityQuotaCapability(lifecycleCapabilities.agent),

@@ -783,6 +783,11 @@ export interface ChatComposerProps {
   onScheduleSend?: () => void;
   scheduleDisabledReason?: string;
   imageDropDisabled?: boolean;
+  /**
+   * Why this runtime refuses image prompts. Rendered beside the attachment
+   * entry so the limitation is visible before a paste or drop is refused.
+   */
+  imageUnsupportedReason?: string;
   onImageDrop?: (files: File[]) => void;
   /**
    * Folders in the same drop. They are never attachments: the owner turns
@@ -911,6 +916,7 @@ export function ChatComposer({
   onScheduleSend,
   scheduleDisabledReason,
   imageDropDisabled = attachmentAddDisabled,
+  imageUnsupportedReason,
   onImageDrop,
   onDirectoryDrop,
   onImageRemove,
@@ -2153,6 +2159,7 @@ export function ChatComposer({
                       disabled={promptDisabled}
                       onAddAttachment={onAttachmentAddClick}
                       attachmentDisabled={attachmentAddDisabled}
+                      imageUnsupportedReason={imageUnsupportedReason}
                       mcp={mcp}
                       onScheduleSend={onScheduleSend}
                       scheduleDisabledReason={scheduleDisabledReason}
@@ -2181,6 +2188,7 @@ export function ChatComposer({
                     disabled={promptDisabled}
                     onAddAttachment={onAttachmentAddClick}
                     attachmentDisabled={attachmentAddDisabled}
+                    imageUnsupportedReason={imageUnsupportedReason}
                     mcp={mcp}
                     onScheduleSend={onScheduleSend}
                     scheduleDisabledReason={scheduleDisabledReason}

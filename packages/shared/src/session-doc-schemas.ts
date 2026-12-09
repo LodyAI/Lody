@@ -457,6 +457,7 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
     modeId: schema.String({ required: false }),
     modelId: schema.String({ required: false }),
     configOptionValues: schema.Any({ required: false }),
+    imagePrompts: schema.Boolean({ required: false }),
     availableCommands: schema.LoroList(
       schema.LoroMap({
         name: schema.String(),

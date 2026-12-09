@@ -59,7 +59,7 @@ vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
   }),
 }));
 
-import { AgentClient } from './agent-client';
+import { AgentClient, readAcpImagePromptSupport } from './agent-client';
 import { Effect } from 'effect';
 import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
 import { makeMcpAuthenticationIO } from '@/mcp/authentication/io';
@@ -400,6 +400,32 @@ describe('AgentClient session startup', () => {
     }
   });
 
+  it('records an explicit image prompt refusal from initialize', async () => {
+    connectionMocks.initialize.mockResolvedValue({
+      agentCapabilities: { promptCapabilities: { image: false } },
+    });
+    const refused = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'image-refused' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    await refused.startSession({} as never, '/workdir');
+    expect(refused.supportsImagePrompts()).toBe(false);
+
+    connectionMocks.initialize.mockResolvedValue({ agentCapabilities: {} });
+    const legacy = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'image-undeclared' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    await legacy.startSession({} as never, '/workdir');
+    expect(legacy.supportsImagePrompts()).toBe(true);
+  });
+
   it('keeps unrelated MCP loader failures best effort without a readiness retry', async () => {
     const warnings: string[] = [];
     const failure = new Error('Synthetic configuration failure');
@@ -717,6 +743,7 @@ describe('AgentClient session startup', () => {
     expect(result.runtimeConfigPatch).toEqual({
       acpSessionId: 'acp-session-1',
       configOptionValues: { effort: 'high' },
+      imagePrompts: true,
     });
 
     connectionMocks.newSession.mockResolvedValueOnce({ sessionId: 'acp-session-2' });
@@ -1296,5 +1323,22 @@ describe('AgentClient advisory prompt suggestions', () => {
       sessionId: 'legacy-mode-session',
       modeId: 'default',
     });
+  });
+});
+
+describe('readAcpImagePromptSupport', () => {
+  it('disables image prompts only on an explicit false', () => {
+    expect(
+      readAcpImagePromptSupport({ agentCapabilities: { promptCapabilities: { image: false } } })
+    ).toBe(false);
+    expect(
+      readAcpImagePromptSupport({ agentCapabilities: { promptCapabilities: { image: true } } })
+    ).toBe(true);
+  });
+
+  it('keeps adapters that predate the field image-capable', () => {
+    expect(readAcpImagePromptSupport({ agentCapabilities: {} })).toBe(true);
+    expect(readAcpImagePromptSupport({ agentCapabilities: { promptCapabilities: {} } })).toBe(true);
+    expect(readAcpImagePromptSupport({})).toBe(true);
   });
 });

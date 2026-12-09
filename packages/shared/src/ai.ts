@@ -489,6 +489,12 @@ export type AcpCapabilityCacheEntry = {
   authMethods?: AcpAuthMethodSummary[];
   /** True only when the runtime initialize response advertised `sessionCapabilities.fork`. */
   sessionFork?: boolean;
+  /**
+   * Explicit ACP `promptCapabilities.image: false` from the runtime initialize
+   * response. Absent keeps the previous behavior for adapters that did not
+   * declare the field, so image input stays available there.
+   */
+  imagePrompts?: boolean;
   /** Runtime advertised Core sessionTitle v1 (automatic, tagged title updates). */
   sessionTitle?: boolean;
   rateLimits?: LodyRateLimitsCapability;

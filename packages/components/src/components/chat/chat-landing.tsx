@@ -26,6 +26,7 @@ import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
+import { sessionImageInputUnsupported } from '@/lib/session-image-input-capability';
 import {
   Suspense,
   lazy,
@@ -512,6 +513,7 @@ import {
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   type ChatLandingSurface,
+  type PendingAttachmentSource,
 } from '@/atoms/chat-landing-draft';
 import { useChatLandingImageDraft } from '@/hooks/use-chat-landing-image-draft';
 import { useChatLandingFileDraft } from '@/hooks/use-chat-landing-file-draft';
@@ -2324,6 +2326,17 @@ function WorkspaceChatLanding({
     })
       ? selectedMachine?.raceLimits
       : undefined;
+  const imageUnsupportedReason =
+    selectedConfig &&
+    sessionImageInputUnsupported(
+      selectedMachine?.acpCapabilities?.[selectedConfig.id],
+      selectedConfig.runtimeOverrides
+    )
+      ? t('sessions.imageInputUnsupported', 'This Agent or model does not support image input.')
+      : undefined;
+  const imageUnsupportedReasonRef = useLatestRef(imageUnsupportedReason);
+  const attachmentAddDisabled =
+    submitting || ((!canAddMoreImages || !!imageUnsupportedReason) && !canAddMoreFiles);
   // The landing knows the picked provider's full config, so eligibility is
   // decided here rather than from `cliType`/`agentType` further down.
   const showCodexResetForecast =
@@ -3594,17 +3607,23 @@ function WorkspaceChatLanding({
     void handleSubmit();
   };
 
-  const attachPastedFiles = useCallback(
-    (files: File[]) => {
+  const attachFilesToDraft = useCallback(
+    (files: File[], source?: PendingAttachmentSource) => {
       const { images, attachments } = splitImageAndFileAttachments(files);
       if (images.length > 0) {
-        addFiles(images, 'paste');
+        const reason = imageUnsupportedReasonRef.current;
+        if (reason) toast.error(reason);
+        else addFiles(images, source);
       }
       if (attachments.length > 0) {
-        addFileAttachments(attachments, 'paste');
+        addFileAttachments(attachments, source);
       }
     },
-    [addFileAttachments, addFiles]
+    [addFileAttachments, addFiles, imageUnsupportedReasonRef]
+  );
+  const handleImageDrop = useCallback(
+    (files: File[]) => attachFilesToDraft(files, 'drop'),
+    [attachFilesToDraft]
   );
   const handlePromptPaste = useCallback(
     (event: ClipboardEvent<ComposerInputElement>) => {
@@ -3635,53 +3654,43 @@ function WorkspaceChatLanding({
         toast(t('composer.pastedRichTextAsText', 'Pasted as text'), {
           // One id, so pasting repeatedly replaces the hint instead of stacking it.
           id: 'composer-pasted-rich-text-as-text',
-          action: {
-            label: t('composer.pastedRichTextAttachImage', 'Attach image'),
-            onClick: () => attachPastedFiles(renderedImages),
-          },
+          action: imageUnsupportedReason
+            ? undefined
+            : {
+                label: t('composer.pastedRichTextAttachImage', 'Attach image'),
+                onClick: () => attachFilesToDraft(renderedImages, 'paste'),
+              },
         });
       }
 
       const filesToAttach = pastedTextFile ? [pastedTextFile, ...pastedFiles] : pastedFiles;
       if (filesToAttach.length > 0) {
         event.preventDefault();
-        attachPastedFiles(filesToAttach);
+        attachFilesToDraft(filesToAttach, 'paste');
         return;
       }
 
-      if (pastedTextFile) return;
+      if (pastedTextFile || imageUnsupportedReason) return;
 
       handleImagePromptPaste(event);
     },
-    [attachPastedFiles, handleImagePromptPaste, insertLargePastedTextAtSelection, t]
-  );
-  const handleImageDrop = useCallback(
-    (files: File[]) => {
-      const { images, attachments } = splitImageAndFileAttachments(files);
-      if (images.length > 0) {
-        addFiles(images, 'drop');
-      }
-      if (attachments.length > 0) {
-        addFileAttachments(attachments, 'drop');
-      }
-    },
-    [addFileAttachments, addFiles]
+    [
+      attachFilesToDraft,
+      handleImagePromptPaste,
+      imageUnsupportedReason,
+      insertLargePastedTextAtSelection,
+      t,
+    ]
   );
   const handleAttachmentInputChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(event.target.files ?? []);
       if (files.length > 0) {
-        const { images, attachments } = splitImageAndFileAttachments(files);
-        if (images.length > 0) {
-          addFiles(images, 'picker');
-        }
-        if (attachments.length > 0) {
-          addFileAttachments(attachments, 'picker');
-        }
+        attachFilesToDraft(files, 'picker');
       }
       event.target.value = '';
     },
-    [addFileAttachments, addFiles]
+    [attachFilesToDraft]
   );
   const handleOpenAttachmentPicker = useCallback(() => {
     attachmentInputRef.current?.click();
@@ -3755,6 +3764,10 @@ function WorkspaceChatLanding({
   const handleSubmit = async (withoutMcp = false) => {
     if (submitting || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
+    if (imageUnsupportedReason && imageItems.length > 0) {
+      setComposerError(imageUnsupportedReason);
+      return;
+    }
     if (hasBlockingImages || hasBlockingFiles) {
       captureSessionInputBlocked('image_upload_in_progress');
       return;
@@ -7723,6 +7736,7 @@ function WorkspaceChatLanding({
                   onPromptPaste={handlePromptPaste}
                   onImageDrop={submitting ? undefined : handleImageDrop}
                   imageDropDisabled={submitting}
+                  imageUnsupportedReason={imageUnsupportedReason}
                   promptPlaceholder={promptPlaceholder}
                   compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
                   promptDisabled={submitting}
@@ -7736,7 +7750,7 @@ function WorkspaceChatLanding({
                   onMentionRangesChange={handleMentionRangesChange}
                   persistedMentions={persistedMentionRanges}
                   imageItems={submitting ? [] : imageItems}
-                  attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
+                  attachmentAddDisabled={attachmentAddDisabled}
                   onAttachmentAddClick={handleOpenAttachmentPicker}
                   onImageRemove={submitting ? undefined : handleRemoveImage}
                   onImageRetry={submitting ? undefined : handleRetryImage}
@@ -8366,7 +8380,8 @@ function WorkspaceChatLanding({
             onMentionRangesChange={handleMentionRangesChange}
             persistedMentions={persistedMentionRanges}
             imageItems={imageItems}
-            attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
+            attachmentAddDisabled={attachmentAddDisabled}
+            imageUnsupportedReason={imageUnsupportedReason}
             onAttachmentAddClick={handleOpenAttachmentPicker}
             onImageRemove={handleRemoveImage}
             onImageRetry={handleRetryImage}

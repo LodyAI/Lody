@@ -71,6 +71,41 @@ describe('AttachmentAddMenu', () => {
     expect(onAddAttachment).toHaveBeenCalledOnce();
   });
 
+  it('explains an unavailable image input beside the attachment picker', async () => {
+    const onAddAttachment = vi.fn();
+    await act(async () => {
+      root.render(
+        <AttachmentAddMenu
+          isMobile={false}
+          onAddAttachment={onAddAttachment}
+          imageUnsupportedReason="This Agent or model does not support image input."
+        />
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Add attachment"]'
+    );
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.dispatchEvent(
+        new TestPointerEvent('mousedown', {
+          bubbles: true,
+          button: 0,
+          pointerType: 'mouse',
+        })
+      );
+      await vi.advanceTimersByTimeAsync(40);
+    });
+
+    const items = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items).toHaveLength(2);
+    expect(items[0]?.textContent).toContain('Add attachment');
+    expect(items[1]?.textContent).toContain('does not support image input');
+    await act(async () => items[0]!.click());
+    expect(onAddAttachment).toHaveBeenCalledOnce();
+  });
+
   // iOS dismisses the file picker the moment focus returns to the prompt (the
   // keyboard comes back instead), so choosing the picker must not refocus it.
   it('leaves composer focus alone when the file picker is opened', async () => {

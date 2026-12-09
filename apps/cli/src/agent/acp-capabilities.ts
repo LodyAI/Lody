@@ -434,6 +434,7 @@ export async function fetchAcpCapabilities(
         availableCommands,
         capabilitySourceVersion,
         authMethods: client.getAuthMethods(),
+        imagePrompts: client.supportsImagePrompts(),
         ...(modelConfigOptions ? { modelConfigOptions } : {}),
       };
     } finally {

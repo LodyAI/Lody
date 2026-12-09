@@ -329,6 +329,8 @@ type ActiveTransportBase = {
   readonly supportsDelete: boolean;
   readonly supportsFork: boolean;
   readonly supportsForkAtTurn: boolean;
+  /** Explicit `false` from initialize; omission keeps image input available. */
+  readonly imagePrompts: boolean;
   readonly supportsAdditionalDirectories: boolean;
   readonly closeListener: () => void;
 };
@@ -594,6 +596,19 @@ export type AcpWriteTextFileEvidence = {
   readonly oldText: string | null;
   readonly newText: string;
 };
+
+/**
+ * Image prompt support from an ACP `initialize` response. Only an explicit
+ * `false` disables input: adapters that predate the field keep their existing
+ * image handling instead of being turned off by omission.
+ */
+export function readAcpImagePromptSupport(response: {
+  agentCapabilities?: {
+    promptCapabilities?: { image?: boolean | null } | null;
+  } | null;
+}): boolean {
+  return response.agentCapabilities?.promptCapabilities?.image !== false;
+}
 
 export class AgentClient {
   private transport: ActiveTransport = { kind: 'disconnected' };
@@ -2300,6 +2315,7 @@ export class AgentClient {
         supportsDelete: sessionCaps?.delete != null,
         supportsFork: sessionCaps?.fork != null,
         supportsForkAtTurn: sessionCaps?.fork != null || lodyCapabilities.forkAtTurn?.version === 1,
+        imagePrompts: capabilities.promptContent.image,
         supportsAdditionalDirectories: sessionCaps?.additionalDirectories != null,
         acknowledgedSteer: {
           transport: 'prompt',
@@ -2344,6 +2360,7 @@ export class AgentClient {
         supportsDelete: Boolean(initResponse.agentCapabilities?.sessionCapabilities?.delete),
         supportsFork: Boolean(initResponse.agentCapabilities?.sessionCapabilities?.fork),
         supportsForkAtTurn: lodyCapabilities.forkAtTurn?.version === 1,
+        imagePrompts: readAcpImagePromptSupport(initResponse),
         supportsAdditionalDirectories:
           initResponse.agentCapabilities?.sessionCapabilities?.additionalDirectories != null,
         acknowledgedSteer,
@@ -2780,6 +2797,10 @@ export class AgentClient {
 
   supportsSessionFork(): boolean {
     return this.transport.kind !== 'disconnected' && this.transport.supportsFork;
+  }
+
+  supportsImagePrompts(): boolean {
+    return this.transport.kind === 'disconnected' || this.transport.imagePrompts !== false;
   }
 
   supportsActiveTurnFork(): boolean {

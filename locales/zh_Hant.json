@@ -3140,6 +3140,7 @@
   "sessions.history": "歷史紀錄",
   "sessions.historyLoadFailed": "無法載入 {{provider}} 對話",
   "sessions.imageCountLimit": "最多只能新增 {{count}} 張圖片",
+  "sessions.imageInputUnsupported": "此 Agent 或模型不支援圖片輸入。",
   "sessions.imageLoadFailed": "圖片載入失敗",
   "sessions.imageLoadUnavailable": "無法載入圖片",
   "sessions.imagePreview": "圖片預覽",

@@ -331,6 +331,8 @@ export async function applyAcpSessionRunConfig(args: {
     acpSessionId,
     agentClient.getConfigOptions()
   );
+  const imagePrompts = agentClient.supportsImagePrompts?.();
+  if (imagePrompts !== undefined) runtimeConfigPatch.imagePrompts = imagePrompts;
   const availableCommands = agentClient.getAvailableCommands();
   if (availableCommands !== undefined) runtimeConfigPatch.availableCommands = availableCommands;
   if (confirmedLegacyModeId) {

@@ -5255,6 +5255,7 @@ const acpRuntimeConfigEqual = (
   left.basedOnUserTurnId === right.basedOnUserTurnId &&
   left.modeId === right.modeId &&
   left.modelId === right.modelId &&
+  left.imagePrompts === right.imagePrompts &&
   JSON.stringify(
     left.availableCommands?.map(({ name, description }) => ({ name, description }))
   ) ===
@@ -6166,6 +6167,10 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
         current.basedOnUserTurnId === basedOnUserTurnId;
       const nextWithoutRevision: Omit<SessionAcpRuntimeConfigSnapshot, 'revision'> = {
         ...(current?.acpSessionId === durablePatch.acpSessionId &&
+        current.imagePrompts !== undefined
+          ? { imagePrompts: current.imagePrompts }
+          : {}),
+        ...(current?.acpSessionId === durablePatch.acpSessionId &&
         current.availableCommands !== undefined
           ? { availableCommands: current.availableCommands }
           : {}),
@@ -7049,6 +7054,12 @@ export type AcpCapabilityWriteOptions = {
    */
   modelConfigOptions?: Record<string, AcpConfigOptionSummary[]>;
   /**
+   * ACP `promptCapabilities.image` from the initialize response. `false` is an
+   * explicit refusal; absence keeps the stored value for the same runtime so a
+   * session-created update cannot erase a probe's declaration.
+   */
+  imagePrompts?: boolean;
+  /**
    * Sign-in methods the probe read from the agent's `initialize` response.
    * Absent means this probe did not ask (a built-in provider with its own
    * login command); an empty array records that the agent advertises none, so
@@ -7071,6 +7082,7 @@ const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry):
     availableCommands: entry.availableCommands,
     authMethods: entry.authMethods,
     sessionFork: entry.sessionFork,
+    imagePrompts: entry.imagePrompts,
     acknowledgedSteer: entry.acknowledgedSteer,
     goalActions: entry.goalActions,
     sessionTitle: entry.sessionTitle,
@@ -7236,6 +7248,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       availableCommands,
       authMethods: options.authMethods,
       sessionFork,
+      imagePrompts: options.imagePrompts,
       acknowledgedSteer,
       goalActions: goalActions?.length ? goalActions : undefined,
       sessionTitle: options.sessionTitle,
@@ -7263,6 +7276,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       existing.sourceVersion === entry.sourceVersion
     ) {
       entry.authMethods = existing.authMethods;
+    }
+    if (
+      options.imagePrompts === undefined &&
+      existing?.imagePrompts !== undefined &&
+      existing.sourceVersion === entry.sourceVersion
+    ) {
+      entry.imagePrompts = existing.imagePrompts;
     }
     // Only probes replace the preview. Omission preserves the latest same-runtime
     // probe, read beside the write so concurrent session starts cannot roll it back.
