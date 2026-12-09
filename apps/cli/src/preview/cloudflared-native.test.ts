@@ -160,6 +160,31 @@ describe('cloudflared native process ownership', () => {
     expect(c2.signals).toEqual(['SIGTERM']);
   });
 
+  it('preserves trailing plain-text stderr errors (including 429 rate limits) and clears stale pre-JSON diagnostics', async () => {
+    const r1 = launch();
+    const rej1 = r1.result.catch((e: unknown) => e as Error);
+    const c1 = await r1.spawned;
+    c1.log('Requesting new quick Tunnel on trycloudflare.com...');
+    c1.stderr.write(
+      'quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed https://api.trycloudflare.com/?secret=1'
+    );
+    c1.exit(1, null);
+    const err1 = await rej1;
+    expect(err1.message).toContain(
+      'cloudflared exited (1): quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed [url]'
+    );
+    expect(err1.message).toContain('Cloudflare Quick Tunnel rate-limited');
+    expect(err1.message).not.toContain('secret=1');
+
+    const r2 = launch();
+    const c2 = await r2.spawned;
+    c2.stderr.write('benign startup warning\n');
+    c2.log('| https://fixture-quick.trycloudflare.com |');
+    const h2 = await r2.result;
+    c2.exit(1, null);
+    expect((await h2.closed)?.message).toBe('cloudflared exited (1)');
+  });
+
   it('bounds startup and waits for confirmed exit after TERM->KILL escalation', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const run = launch();

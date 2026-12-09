@@ -395,6 +395,9 @@ export class PreviewService {
           err = new AggregateError([error, ce], 'Preview cleanup failed', { cause: error });
       });
       const msg = `Preview tunnel failed: ${formatErrorMessage(err)}`;
+      logger.warn(
+        `[${sid}] ${msg} (source=${src} target=${target.protocol}://${target.host}:${target.port})`
+      );
       return failC(fail('tunnel_creation_failed', msg, true));
     }
   }
@@ -414,6 +417,7 @@ export class PreviewService {
             `Preview disconnected: ${res.error.message}`,
             true
           );
+          this.deps.logger.warn(`[${sid}] Preview disconnected: ${res.error.message}`);
           await this.setConn(sid, failConn('connect', f, this.now(), c));
         })
       )
