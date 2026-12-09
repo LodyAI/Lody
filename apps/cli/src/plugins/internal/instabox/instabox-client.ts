@@ -317,6 +317,7 @@ export class InstaboxClient {
     }
   }
 
+  /** A 204 has no operation body; a 202 still carries the one the caller waits on. */
   private async requestOptional<T>(
     method: 'POST' | 'DELETE',
     path: string,
@@ -328,8 +329,6 @@ export class InstaboxClient {
     }
   ): Promise<T | null> {
     const response = await this.send(method, path, options);
-    // 204 means the server finished without an operation body; a 202 still carries
-    // the operation the caller has to wait on, so it is parsed like a 200.
     if (response.status === 204) return null;
     const text = await response.text();
     if (!text.trim()) return null;

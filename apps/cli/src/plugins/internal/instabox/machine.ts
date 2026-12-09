@@ -26,6 +26,14 @@ import { InstaboxApiError, InstaboxClient, type InstaboxMachine } from './instab
  * The extension never owns the sandbox's Lody state: the daemon inside the sandbox
  * registers itself into the workspace like any other remote machine, and this side
  * only drives InstaBox's lifecycle API.
+ *
+ * Two decisions here are load-bearing. A wake on a running sandbox only records
+ * activity, so `ensureAwake` answers that case with a read: the client calls it on
+ * every send, and waking would reset InstaBox's idle timer so the sandbox could
+ * never suspend. And the sandbox name is the hostname the daemon registers under,
+ * which is how the client maps this sandbox to its Lody machine without guessing.
+ * A `deleteAfterSeconds` bounds the sandbox lifetime so it cannot outlive the
+ * desktop that created it.
  */
 
 const SANDBOX_STORAGE_KEY = 'sandbox';
@@ -192,7 +200,6 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
     if (!config.apiKey || !sandboxId) return { configured: Boolean(config.apiKey), sandbox: null };
     const client = clientFor(ctx);
     const found = await client.getMachine(sandboxId).catch((error: unknown) => {
-      // A deleted sandbox is a state the UI may show, not a failed query.
       if (isNotFound(error)) return null;
       throw error;
     });
@@ -215,15 +222,10 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
         ...((input.templateId ?? config.templateId)
           ? { templateId: input.templateId ?? config.templateId }
           : {}),
-        // The sandbox name becomes its hostname, and the Lody daemon registers
-        // under its hostname: that string is how the client finds this sandbox's
-        // Lody machine without guessing.
         name: input.name ?? defaultSandboxName(),
         ...((input.autoSuspendSeconds ?? config.autoSuspendSeconds)
           ? { autoSuspendAfterSeconds: input.autoSuspendSeconds ?? config.autoSuspendSeconds }
           : {}),
-        // InstaBox deletes the sandbox by itself once this passes, so it cannot
-        // outlive the desktop that owns it.
         deleteAfterSeconds: Math.min(86_400, Math.max(60, Math.round(deleteAfterHours * 3600))),
         desiredState: 'running',
       });
@@ -254,9 +256,6 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
       const before = await client.getMachine(sandboxId);
       let daemonRestarted = false;
       if (before.state === 'running') {
-        // `wake` on a running sandbox only records activity. The client calls this
-        // on every send, so doing that would reset InstaBox's idle timer forever and
-        // the sandbox would never suspend. Answer the cheap question instead.
         return { sandbox: toSandbox(before), daemonRestarted: false };
       }
       if (before.state === 'deleted') throw new Error('This InstaBox sandbox was deleted.');
@@ -288,8 +287,6 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
         sandboxId = await findSandboxIdByName(client, input.name);
       }
       if (!sandboxId) throw new Error('Name a sandbox id or a sandbox name to adopt.');
-      // Reading it back proves the key can reach this sandbox before anything
-      // claims it; a wrong id must not become the stored sandbox.
       const found = await client.getMachine(sandboxId);
       await ctx.storage.set(SANDBOX_STORAGE_KEY, { sandboxId: found.id });
       return { configured: true, sandbox: toSandbox(found) };

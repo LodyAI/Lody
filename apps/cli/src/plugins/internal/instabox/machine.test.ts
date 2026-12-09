@@ -125,8 +125,6 @@ describe('instabox machine plugin', () => {
         {}
       )) as { daemonRestarted: boolean };
       expect(result.daemonRestarted).toBe(false);
-      // `wake` on a running sandbox only records activity; calling it per send would
-      // keep the sandbox awake forever.
       expect(calls).toHaveLength(1);
       expect(calls[0]).toBe('GET https://api.instabox.sh/v1/machines/sbx_1');
     } finally {

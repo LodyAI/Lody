@@ -126,13 +126,9 @@ function cancelDraftSettle(): void {
 function wakeIfAsleep(lody: ClientPluginRegistry, targetMachineId?: string): void {
   const snapshot = managerSnapshot;
   if (!snapshot || SETTLED_AWAKE.has(snapshot.state)) return;
-  // A message for a Session on the manager itself does not need the sandbox.
   if (targetMachineId === snapshot.machine.machineId) return;
-  // Once the sandbox machine is known, only its own Sessions are worth waking.
   if (sandboxMachineId && targetMachineId && targetMachineId !== sandboxMachineId) return;
   void lody.mutate(snapshot.machine, ensureAwakeDescriptor, {}).catch((error: unknown) => {
-    // A wake that fails must not swallow the user's send: the daemon catches up
-    // from the durable turn once it is online.
     console.warn('[instabox] sandbox wake failed', error);
   });
 }
@@ -267,7 +263,6 @@ function InstaboxSettingsPage({ machine }: MachineSettingsProps) {
                 disabled={busy || adoptTarget.trim().length === 0}
                 onClick={() => {
                   const target = adoptTarget.trim();
-                  // An id starts with `sbx_`; anything else is the sandbox name.
                   run(() =>
                     adopt.mutate(
                       target.startsWith('sbx_') ? { sandboxId: target } : { name: target }
@@ -360,14 +355,10 @@ function InstaboxStatusBarItem({ workspace }: SidebarItemProps) {
 }
 
 export default defineClientPlugin((lody) => {
-  // Wake before the turn needs the sandbox: a sleeping sandbox is otherwise only
-  // noticed after the send lands on the durable turn and nothing picks it up.
   lody.events.on('ui.message.submitted', ({ session }) => {
     cancelDraftSettle();
     wakeIfAsleep(lody, session.machineId);
   });
-  // Opening a Session must not start a sandbox. A draft that stays non-empty does
-  // mean someone is writing to it, so wait out a short pause before waking.
   lody.events.on('ui.composer.draft', ({ session, hasText }) => {
     if (!hasText) {
       cancelDraftSettle();

@@ -1268,9 +1268,6 @@ export const SessionChatInputArea = memo(
     const [userInput, setUserInputState] = useState(
       () => sessionDraftsCache.get(session.id) ?? initialInputText ?? ''
     );
-    // A draft that stays non-empty means someone is writing to this Session's machine,
-    // which lets an extension prepare it (an InstaBox sandbox wakes here) without
-    // publishing keystrokes.
     useEffect(() => {
       if (!workspaceId) return;
       composerDraftChanged(workspaceId, session, userInput.trim().length > 0);
