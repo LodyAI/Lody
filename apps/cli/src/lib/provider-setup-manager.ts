@@ -91,6 +91,26 @@ const isMissingMiniMaxRuntimeError = (error: string | undefined): boolean => {
 };
 
 /**
+ * System tools an agent may spawn while starting (sandbox/runtime deps).
+ * Missing from PATH deterministically, so retrying on the same machine
+ * cannot succeed: classify as runtime-unavailable, not verification-failed.
+ */
+// Bare 'rg' is excluded: it appears inside unrelated words ('target'); the spawn-ENOENT check above still catches `spawn rg ENOENT`.
+const SYSTEM_RUNTIME_DEPENDENCIES = ['bubblewrap', 'bwrap', 'socat', 'ripgrep'] as const;
+const isMissingSystemDependencyError = (error: string | undefined): boolean => {
+  const normalized = error?.toLowerCase() ?? '';
+  if (!normalized) return false;
+  if (/spawn [^\s]+ enoent/.test(normalized)) return true;
+  return SYSTEM_RUNTIME_DEPENDENCIES.some(
+    (tool) =>
+      normalized.includes(tool) &&
+      (normalized.includes('command not found') ||
+        normalized.includes('no such file or directory') ||
+        normalized.includes('not recognized as an internal') ||
+        normalized.includes('not found'))
+  );
+};
+/**
  * Owns the non-interactive half of built-in provider creation on the target
  * machine. Flock rows are the durable queue: syncing a row or restarting the
  * CLI calls {@link kick}, while auth/failure states stay dormant until the UI
@@ -282,7 +302,9 @@ export class ProviderSetupManager {
         (verifying.config.agentType === 'bub' && isMissingBubRuntimeError(response.error)) ||
           (verifying.config.agentType === 'dimcode' &&
             isMissingDimcodeRuntimeError(response.error)) ||
-          (verifying.config.agentType === 'minimax' && isMissingMiniMaxRuntimeError(response.error))
+          (verifying.config.agentType === 'minimax' &&
+            isMissingMiniMaxRuntimeError(response.error)) ||
+          isMissingSystemDependencyError(response.error)
           ? 'runtime-unavailable'
           : 'verification-failed'
       );
