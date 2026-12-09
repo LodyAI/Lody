@@ -334,12 +334,17 @@ const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions
         });
       }
       if (capability.models && capability.models.length > 0) {
+        const selectedModelId =
+          target?.selectedModelId &&
+          capability.models.some((model) => model.modelId === target.selectedModelId)
+            ? target.selectedModelId
+            : (capability.models[0]?.modelId ?? '');
         synthesized.push({
           id: 'model',
           name: 'Model',
           category: 'model',
           type: 'select',
-          currentValue: capability.models[0]?.modelId ?? '',
+          currentValue: selectedModelId,
           options: capability.models.map((m) => ({
             value: m.modelId,
             name: m.name ?? m.modelId,

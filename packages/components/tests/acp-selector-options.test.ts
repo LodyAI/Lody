@@ -63,6 +63,27 @@ const codexModelAndReasoningOptions = (
   },
 ];
 
+const legacyModelMachine = (cliType: 'custom' | 'registry') =>
+  machineWithCapabilities({
+    [agentConfigId]: {
+      cliType,
+      agentType: 'synthetic-agent',
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime',
+      modes: [],
+      models: [
+        { modelId: 'model-a', name: 'Model A' },
+        { modelId: 'model-b', name: 'Model B' },
+      ],
+      configOptions: [],
+      modelReasoningEfforts: {
+        'model-a': ['low', 'high'],
+        'model-b': ['low', 'medium', 'high'],
+      },
+      fetchedAt: 1,
+    },
+  });
+
 /**
  * A runtime-probed builtin Grok cache entry: the model option and flat
  * thought-level list measured at probe time, plus the per-model ladder map
@@ -307,6 +328,45 @@ describe('buildAcpSelectorOptions', () => {
       'grok-code-fast-1',
     ]);
   });
+
+  it.each(['custom', 'registry'] as const)(
+    'uses the confirmed selected model for synthesized legacy %s model selectors',
+    (cliType) => {
+      const options = buildAcpSelectorOptions({
+        configId: agentConfigId,
+        cliType,
+        agentType: 'synthetic-agent',
+        selectedModelId: 'model-b',
+        machine: legacyModelMachine(cliType),
+      });
+
+      const modelSelector = options.configOptionSelectors.find(
+        (selector) => selector.category === 'model'
+      );
+      expect(modelSelector?.currentValue).toBe('model-b');
+      expect(options.defaultModelId).toBe('model-b');
+    }
+  );
+
+  it.each(['custom', 'registry'] as const)(
+    'falls back to the first legacy model only when the selected %s model is missing or unavailable',
+    (cliType) => {
+      for (const selectedModelId of [undefined, 'model-c']) {
+        const options = buildAcpSelectorOptions({
+          configId: agentConfigId,
+          cliType,
+          agentType: 'synthetic-agent',
+          selectedModelId,
+          machine: legacyModelMachine(cliType),
+        });
+        const modelSelector = options.configOptionSelectors.find(
+          (selector) => selector.category === 'model'
+        );
+        expect(modelSelector?.currentValue).toBe('model-a');
+        expect(options.defaultModelId).toBe('model-a');
+      }
+    }
+  );
 
   it('does not inject Lody-owned registry mode config selectors', () => {
     const options = buildAcpSelectorOptions({
