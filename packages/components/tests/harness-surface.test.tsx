@@ -123,6 +123,13 @@ vi.mock('../src/atoms/agents', async () => {
       );
       return Promise.resolve();
     }),
+    deleteProviderSetupAtom: atom(null, (get, set, id: AgentConfigId) => {
+      set(
+        setups,
+        get(setups).filter((setup) => setup.id !== id)
+      );
+      return Promise.resolve();
+    }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
     cmdUpdateAgentConfigAtom: atom(null, (get, set, config: AgentConfigMeta) => {
       set(
