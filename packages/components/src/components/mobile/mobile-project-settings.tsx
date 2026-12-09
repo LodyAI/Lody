@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, Folder, FolderOpen, FolderPlus, Folders, Github, Users } from 'lucide-react';
-import { Badge } from '@lody/ui/badge';
+import { ChevronRight, Folder, FolderOpen, FolderPlus, Folders, Github } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import type { MachineId } from '@lody/shared';
@@ -23,6 +22,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import {
+  CloudMachineSharedBadge,
   getHistoryProviderLabel,
   ProjectHistoryImportPanel,
   type MultiRepoProjectRow,
@@ -186,7 +186,6 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[2],
   },
-  shareStatusIcon: { width: '100%', height: '100%' },
   /** The chevron at the end of a row. */
   chevron: {
     width: themeSpace[4],
@@ -646,25 +645,21 @@ function MobileProjectRow({
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
-  const shareControl = !legacyQueriesEnabled ? null : row.isSharedWorkspaceMachine ? (
+  const { sharing } = row;
+  const shareControl = !legacyQueriesEnabled ? null : sharing.kind === 'workspace_cloud_shared' ? (
     <div {...stylex.props(styles.shareControl)}>
-      <Badge
-        tone="success"
-        icon={<Users {...stylex.props(styles.shareStatusIcon)} aria-hidden="true" />}
-      >
-        {t('workspace.projects.shareState.shared', 'Shared')}
-      </Badge>
+      <CloudMachineSharedBadge />
     </div>
   ) : (
     <div {...stylex.props(styles.shareControl)}>
-      {row.isUpdating ? (
+      {sharing.kind === 'toggleable' && sharing.isUpdating ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" {...stylex.props(styles.spinnerMuted)} />
       ) : null}
       <Switch
-        checked={row.sharedWithTeam}
-        disabled={row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange}
+        checked={sharing.sharedWithTeam}
+        disabled={sharing.kind !== 'toggleable' || sharing.isUpdating || !onSharedWithTeamChange}
         title={
-          row.canUpdateSharing
+          sharing.kind === 'toggleable'
             ? undefined
             : t(
                 'workspace.projects.sharePreparing',

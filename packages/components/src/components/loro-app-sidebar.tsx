@@ -412,7 +412,8 @@ import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
 import { lodyConnectionUiStateAtom } from '@/atoms/control-connection';
 import { lastKnownLocalMachineIdAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { compareSidebarMachineOrder } from './sidebar-machine-order';
-import { isSharedWorkspaceCloudMachine } from '@/lib/cloud-machines';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
+import { resolveMachineAccess } from '@/lib/machine-access';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { selectAndWriteLocalProject } from '@/lib/local-project-import';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
@@ -2102,6 +2103,7 @@ export function LoroAppSidebar({
   const sessionsListLoading = Boolean(workspaceSlug) && !workspaceDataReady;
   const {
     machines: machineMetaMap,
+    accessByMachineId: machineAccessByMachineId,
     sessionAccessViews,
     projects: visibleLocalProjectMap,
     showSessionSharing,
@@ -2116,6 +2118,7 @@ export function LoroAppSidebar({
     workspaceId: scopedWorkspaceId,
     enabled: workspaceDataReady,
   });
+  const workspaceSecurity = useWorkspaceSecurityContext(scopedWorkspaceId ?? workspaceId);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
@@ -2952,18 +2955,18 @@ export function LoroAppSidebar({
     // The user's own machines and shared workspace cloud machines come first;
     // a teammate's personal machine follows, folded by default, so the first
     // screen shows the user's own projects.
-    const activeWorkspaceId =
-      runtime?.contentMode === 'e2ee' ? null : (scopedWorkspaceId ?? workspaceId);
-    const isSharedCloudMachine = (machine: { ownerUserId?: string | null }) =>
-      isSharedWorkspaceCloudMachine({
-        ownerUserId: machine.ownerUserId,
-        workspaceId: activeWorkspaceId,
+    const resolveSidebarMachineAccess = (machine: { id: MachineId; ownerUserId?: string | null }) =>
+      resolveMachineAccess({
+        machineId: machine.id,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId: userId,
+        localMachineId,
+        security: workspaceSecurity,
+        shareEvidence: {
+          kind: 'visibility_row',
+          access: machineAccessByMachineId.get(machine.id),
+        },
       });
-    const isTeammateMachine = (machine: { ownerUserId?: string | null }) =>
-      Boolean(userId) &&
-      Boolean(machine.ownerUserId) &&
-      machine.ownerUserId !== userId &&
-      !isSharedCloudMachine(machine);
     const remoteSections = Array.from(remoteProjectsByMachineId.entries())
       .sort((left, right) => {
         const leftMachine = left[1][0]!.machine;
@@ -2975,12 +2978,12 @@ export function LoroAppSidebar({
           rightMachine,
           lastKnownLocalMachineId,
           userId,
-          activeWorkspaceId
+          { security: workspaceSecurity, accessByMachineId: machineAccessByMachineId }
         );
       })
       .map(([machineId, entries]) => {
         const machine = entries[0]!.machine;
-        const isOwnMachine = Boolean(userId) && machine.ownerUserId === userId;
+        const access = resolveSidebarMachineAccess(machine);
         return {
           kind: 'remote' as const,
           sectionKey: machineId,
@@ -2995,9 +2998,8 @@ export function LoroAppSidebar({
           // The machine owner or any workspace member on a shared workspace cloud
           // machine can remove a project; the request is queued on its machine Flock doc.
           canRemoveProject:
-            (isOwnMachine || isSharedCloudMachine(machine)) &&
-            machineSupportsLocalProjectRemovalProtocol(machine),
-          defaultCollapsed: isTeammateMachine(machine),
+            access.canManageResources && machineSupportsLocalProjectRemovalProtocol(machine),
+          defaultCollapsed: access.isTeammateForGrouping,
           projects: entries.map((entry) => entry.project),
         };
       });
@@ -3028,15 +3030,14 @@ export function LoroAppSidebar({
     lastKnownLocalMachineId,
     localMachineId,
     localProjectOrder,
+    machineAccessByMachineId,
     machineMetaMap,
     pendingLocalProjectRemovals,
-    runtime?.contentMode,
-    scopedWorkspaceId,
     sessionsListLoading,
     t,
     userId,
     visibleLocalProjectMap,
-    workspaceId,
+    workspaceSecurity,
   ]);
 
   // Register newly visible projects without deleting saved entries. A project

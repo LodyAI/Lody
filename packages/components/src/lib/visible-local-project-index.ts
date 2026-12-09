@@ -1,5 +1,5 @@
 import type { LocalProjectId, LocalProjectMeta, MachineId, MachineViewMeta } from '@lody/shared';
-import { isSharedWorkspaceCloudMachine } from './cloud-machines';
+import { resolveMachineAccess, type WorkspaceSecurityContext } from './machine-access';
 import type { MachineVisibilityAccess } from './visible-machine-index';
 import { getLocalProjectVisibilityKey } from '@lody/shared/session-visibility';
 
@@ -29,7 +29,7 @@ type BuildArgs = {
   machineAccessByMachineId: ReadonlyMap<MachineId, MachineVisibilityAccess>;
   convexAccessRows: ReadonlyArray<LocalProjectVisibilityAccess>;
   currentUserId: string | null;
-  workspaceId?: string | null;
+  security?: WorkspaceSecurityContext;
   isLoading: boolean;
 };
 
@@ -56,7 +56,7 @@ export function buildVisibleLocalProjectIndex({
   machineAccessByMachineId,
   convexAccessRows,
   currentUserId,
-  workspaceId,
+  security = { mode: 'unverified' },
   isLoading,
   includeMemberOnly = false,
 }: BuildArgs): VisibleLocalProjectIndex {
@@ -70,18 +70,19 @@ export function buildVisibleLocalProjectIndex({
   if (currentUserId) {
     for (const [machineId, machine] of rawMachines) {
       const machineAccess = machineAccessByMachineId.get(machineId);
-      const resolvedOwnerUserId = machineAccess?.ownerUserId ?? machine.ownerUserId;
-      const isOwnMachine = resolvedOwnerUserId === currentUserId;
-      const isSharedCloudMachine = Boolean(
-        machineAccess &&
-        machineAccess.sharedWithTeam === true &&
-        machineAccess.updatedAt > 0 &&
-        isSharedWorkspaceCloudMachine({
-          ownerUserId: machineAccess.ownerUserId,
-          workspaceId,
-          sharedWithTeam: machineAccess.sharedWithTeam,
-        })
-      );
+      const resolvedAccess = resolveMachineAccess({
+        machineId,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId,
+        security,
+        shareEvidence: {
+          kind: 'visibility_row',
+          access: machineAccess,
+          requireRegistered: true,
+        },
+      });
+      const isOwnMachine = resolvedAccess.kind === 'own_personal';
+      const isSharedCloudMachine = resolvedAccess.kind === 'workspace_cloud_shared';
       if (!isOwnMachine && !isSharedCloudMachine) continue;
       const localProjects = machine.localProjects;
       if (!localProjects) continue;

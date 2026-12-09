@@ -47,7 +47,8 @@ function makeRow(
   machineName: string,
   name: string,
   rootPath: string,
-  sharedWithTeam: boolean
+  sharedWithTeam: boolean,
+  machineSharedWithTeam = true
 ): ProjectSettingsRow {
   return {
     key,
@@ -60,10 +61,13 @@ function makeRow(
       rootPath,
       createdAtMs: 1,
     },
-    sharedWithTeam,
+    sharing: {
+      kind: 'toggleable',
+      sharedWithTeam,
+      machineSharedWithTeam,
+      isUpdating: false,
+    },
     conversationCount: sharedWithTeam ? 12 : 3,
-    isUpdating: false,
-    canUpdateSharing: true,
     worktreeSetup: emptySetup,
     isWorktreeSetupLoading: false,
     isWorktreeSetupSaving: false,
@@ -214,7 +218,18 @@ function StoryWrapper({
                     ...section,
                     sharedWithTeam: sharedWithTeam ? true : section.sharedWithTeam,
                     rows: section.rows.map((current) =>
-                      current.key === row.key ? { ...current, sharedWithTeam } : current
+                      current.key === row.key && current.sharing.kind === 'toggleable'
+                        ? {
+                            ...current,
+                            sharing: {
+                              ...current.sharing,
+                              sharedWithTeam,
+                              machineSharedWithTeam: sharedWithTeam
+                                ? true
+                                : current.sharing.machineSharedWithTeam,
+                            },
+                          }
+                        : current
                     ),
                   }
             )

@@ -14,8 +14,8 @@ import type { ClientHostBindings, LodyClient } from '@lody/plugin-sdk/client';
 import type { SessionId } from '@lody/shared';
 import { useSessionActions } from '../hooks/use-session-actions';
 import { useEnsureCloudMachineAwake } from '../hooks/use-ensure-cloud-machine-awake';
+import { canManagePlaintextPluginMachine } from '../hooks/use-machine-access';
 import { useCloudMachineScheduleAlarms } from '../hooks/use-cloud-machine-schedule-alarms';
-import { canUserManageMachineResources } from '../lib/cloud-machines';
 
 export function usePluginCommandBindings(
   workspaceId: string,
@@ -72,10 +72,11 @@ export function usePluginCommandBindings(
         const canManageProject =
           runtime?.contentMode === 'e2ee'
             ? ownerUserId === actor
-            : canUserManageMachineResources({
-                ownerUserId,
+            : canManagePlaintextPluginMachine({
+                store,
+                runtime,
+                machineId: machine,
                 currentUserId: actor,
-                workspaceId: runtime?.workspaceId,
               });
         if (
           !runtime ||

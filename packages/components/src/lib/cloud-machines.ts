@@ -353,34 +353,6 @@ export function isWorkspaceServicePrincipalForWorkspace(
   return ownerUserId === `svc_ws_${workspaceId}`;
 }
 
-export function isSharedWorkspaceCloudMachine(args: {
-  ownerUserId: string | null | undefined;
-  workspaceId: string | null | undefined;
-  sharedWithTeam?: boolean | null;
-}): boolean {
-  return (
-    isWorkspaceServicePrincipalForWorkspace(args.ownerUserId, args.workspaceId) &&
-    args.sharedWithTeam !== false
-  );
-}
-
-export function canUserManageMachineResources(args: {
-  ownerUserId: string | null | undefined;
-  currentUserId: string | null | undefined;
-  workspaceId: string | null | undefined;
-  sharedWithTeam?: boolean | null;
-}): boolean {
-  if (!args.currentUserId) return false;
-  return (
-    args.ownerUserId === args.currentUserId ||
-    isSharedWorkspaceCloudMachine({
-      ownerUserId: args.ownerUserId,
-      workspaceId: args.workspaceId,
-      sharedWithTeam: args.sharedWithTeam,
-    })
-  );
-}
-
 export function isHostedCloudMachineTarget(args: {
   machine: { id: string; ownerUserId?: string | null } | null | undefined;
   workspaceId?: string | null;

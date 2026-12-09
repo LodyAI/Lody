@@ -192,7 +192,12 @@ describe('project default MCP writes', () => {
     project: { kind: 'local' as const, localProjectId: 'project-1' as LocalProjectId },
     machineId: 'machine-1',
   };
-  const owner = { kind: 'local' as const, currentUserId: 'user-1', machineOwnerUserId: 'user-1' };
+  const owner = {
+    kind: 'local' as const,
+    currentUserId: 'user-1',
+    machineOwnerUserId: 'user-1',
+    workspaceMode: 'plaintext' as const,
+  };
   const ids = ['server-1', 'server-2'] as McpServerId[];
 
   it('records an explicit empty list, and ignores the branch and worktree', async () => {
@@ -229,40 +234,6 @@ describe('project default MCP writes', () => {
       code: 'forbidden',
     });
     expect(deps.writer.flockRowPut).not.toHaveBeenCalled();
-  });
-
-  it('allows signed-in workspace members to manage project default MCP on a workspace cloud machine', async () => {
-    const { deps } = createDeps();
-    const cloudAccess = {
-      kind: 'local' as const,
-      currentUserId: 'member-2',
-      machineOwnerUserId: `svc_ws_${workspaceId}`,
-      workspaceId,
-    };
-    expect(resolveProjectMcpDefaultManagement(localTarget, cloudAccess)).toEqual({
-      kind: 'manage',
-      projectKey: getProjectMcpKey(localTarget.project, localTarget.machineId),
-    });
-
-    await putProjectMcpDefault(deps, localTarget, cloudAccess, ids);
-    expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
-
-    await expect(
-      putProjectMcpDefault(deps, localTarget, { ...cloudAccess, currentUserId: null }, ids)
-    ).rejects.toMatchObject({ code: 'forbidden' });
-
-    await expect(
-      putProjectMcpDefault(
-        deps,
-        localTarget,
-        { ...cloudAccess, machineOwnerUserId: 'svc_ws_other' },
-        ids
-      )
-    ).rejects.toMatchObject({ code: 'forbidden' });
-
-    await expect(
-      putProjectMcpDefault(deps, localTarget, { ...cloudAccess, workspaceId: 'workspace-2' }, ids)
-    ).rejects.toMatchObject({ code: 'workspace_mismatch' });
   });
 
   it('refuses a repository that is not connected to the workspace', async () => {
@@ -346,7 +317,11 @@ describe('project default MCP writes', () => {
 describe('machine default MCP writes', () => {
   const machineId = 'machine-1' as MachineId;
   const target = { workspaceId, machineId };
-  const owner = { currentUserId: 'user-1', machineOwnerUserId: 'user-1' };
+  const owner = {
+    currentUserId: 'user-1',
+    machineOwnerUserId: 'user-1',
+    workspaceMode: 'plaintext' as const,
+  };
   const ids = ['server-1'] as McpServerId[];
 
   it('resolves on local durability while best-effort upload is still in flight and preserves explicit empty lists', async () => {
@@ -367,23 +342,47 @@ describe('machine default MCP writes', () => {
     await putMachineMcpDefault(
       deps,
       target,
-      { currentUserId: null, machineOwnerUserId: null, isLocalMachine: true },
+      {
+        currentUserId: null,
+        machineOwnerUserId: null,
+        workspaceMode: 'plaintext',
+        isLocalMachine: true,
+      },
       ids
     );
     expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
 
     const refused = [
-      { currentUserId: 'user-2', machineOwnerUserId: 'user-1' },
-      { currentUserId: null, machineOwnerUserId: 'user-1', isLocalMachine: true },
-      { currentUserId: 'user-1', machineOwnerUserId: null, isLocalMachine: false },
-      { currentUserId: null, machineOwnerUserId: null, isLocalMachine: false },
+      {
+        currentUserId: 'user-2',
+        machineOwnerUserId: 'user-1',
+        workspaceMode: 'plaintext' as const,
+      },
+      {
+        currentUserId: null,
+        machineOwnerUserId: 'user-1',
+        workspaceMode: 'plaintext' as const,
+        isLocalMachine: true,
+      },
+      {
+        currentUserId: 'user-1',
+        machineOwnerUserId: null,
+        workspaceMode: 'plaintext' as const,
+        isLocalMachine: false,
+      },
+      {
+        currentUserId: null,
+        machineOwnerUserId: null,
+        workspaceMode: 'plaintext' as const,
+        isLocalMachine: false,
+      },
     ];
     for (const access of refused) {
       await expect(putMachineMcpDefault(deps, target, access, ids)).rejects.toMatchObject({
         code: 'forbidden',
       });
     }
-    expect(resolveMachineMcpDefaultManagement({ machineId: '   ' }, owner)).toEqual({
+    expect(resolveMachineMcpDefaultManagement({ workspaceId, machineId: '   ' }, owner)).toEqual({
       kind: 'read_only',
       reason: 'no_machine',
     });
@@ -401,40 +400,63 @@ describe('machine default MCP writes', () => {
     expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
   });
 
-  it('allows signed-in workspace members to manage machine default MCP on a workspace cloud machine', async () => {
-    const { deps } = createDeps();
-    const cloudAccess = {
-      currentUserId: 'member-2',
-      machineOwnerUserId: `svc_ws_${workspaceId}`,
-      workspaceId,
-    };
-    expect(resolveMachineMcpDefaultManagement({ machineId }, cloudAccess)).toEqual({
-      kind: 'manage',
-      machineId,
-    });
+  it.each(['project', 'machine'] as const)(
+    'allows signed-in workspace members to manage %s default MCP on a plaintext Cloud Machine while failing closed in E2EE/unverified',
+    async (scope) => {
+      const { deps } = createDeps();
+      const baseAccess = {
+        currentUserId: 'member-2',
+        machineOwnerUserId: `svc_ws_${workspaceId}`,
+        workspaceMode: 'plaintext' as const,
+      };
+      if (scope === 'project') {
+        const localTarget = {
+          workspaceId,
+          project: { kind: 'local' as const, localProjectId: 'project-1' as LocalProjectId },
+          machineId,
+        };
+        const cloudAccess = { kind: 'local' as const, ...baseAccess };
+        expect(resolveProjectMcpDefaultManagement(localTarget, cloudAccess)).toEqual({
+          kind: 'manage',
+          projectKey: getProjectMcpKey(localTarget.project, localTarget.machineId),
+        });
+        await putProjectMcpDefault(deps, localTarget, cloudAccess, ids);
+        expect(deps.writer.flockRowPut).toHaveBeenCalledTimes(1);
 
-    await putMachineMcpDefault(deps, target, cloudAccess, ids);
-    expect(deps.writer.flockRowPut).toHaveBeenCalledWith(
-      getMachineFlockDocId(workspaceId, machineId),
-      machineFlockKeys.mcpDefault(),
-      { ids }
-    );
+        for (const denied of [
+          { ...cloudAccess, currentUserId: null },
+          { ...cloudAccess, machineOwnerUserId: 'svc_ws_other' },
+          { ...cloudAccess, workspaceMode: 'e2ee' as const },
+          { ...cloudAccess, workspaceMode: 'unverified' as const },
+        ]) {
+          await expect(putProjectMcpDefault(deps, localTarget, denied, ids)).rejects.toMatchObject({
+            code: 'forbidden',
+          });
+        }
+        return;
+      }
 
-    await expect(
-      putMachineMcpDefault(deps, target, { ...cloudAccess, currentUserId: null }, ids)
-    ).rejects.toMatchObject({ code: 'forbidden' });
+      expect(resolveMachineMcpDefaultManagement(target, baseAccess)).toEqual({
+        kind: 'manage',
+        machineId,
+      });
+      await putMachineMcpDefault(deps, target, baseAccess, ids);
+      expect(deps.writer.flockRowPut).toHaveBeenCalledWith(
+        getMachineFlockDocId(workspaceId, machineId),
+        machineFlockKeys.mcpDefault(),
+        { ids }
+      );
 
-    await expect(
-      putMachineMcpDefault(
-        deps,
-        target,
-        { ...cloudAccess, machineOwnerUserId: 'svc_ws_other' },
-        ids
-      )
-    ).rejects.toMatchObject({ code: 'forbidden' });
-
-    await expect(
-      putMachineMcpDefault(deps, target, { ...cloudAccess, workspaceId: 'workspace-2' }, ids)
-    ).rejects.toMatchObject({ code: 'workspace_mismatch' });
-  });
+      for (const denied of [
+        { ...baseAccess, currentUserId: null },
+        { ...baseAccess, machineOwnerUserId: 'svc_ws_other' },
+        { ...baseAccess, workspaceMode: 'e2ee' as const },
+        { ...baseAccess, workspaceMode: 'unverified' as const },
+      ]) {
+        await expect(putMachineMcpDefault(deps, target, denied, ids)).rejects.toMatchObject({
+          code: 'forbidden',
+        });
+      }
+    }
+  );
 });

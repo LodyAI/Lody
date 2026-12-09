@@ -1,6 +1,6 @@
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {
   SettingsPageActions,
@@ -32,6 +32,7 @@ import {
   groupWorkspaceMcpServersByOfficialTemplate,
   officialMcpDescription,
   type MachineId,
+  type MachineMeta,
   type OfficialMcpTemplate,
   type McpServerId,
   type WorkspaceMcpServerMeta,
@@ -66,7 +67,7 @@ import { OfficialMcpIcon } from './mcp-official-icons';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
-import { canUserManageMachineResources } from '@/lib/cloud-machines';
+import { resolveMachineAccess, workspaceSecurityContextFromRuntime } from '@/lib/machine-access';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
 import { useRequestedMachineSelection } from './machine-selection-request';
 import { MachineSettingsLink } from './machine-settings-link';
@@ -177,44 +178,36 @@ export function McpSetting() {
   }, [servers]);
 
   const machines = useAtomValue(getMachineMetaMapAtom);
-  const manageableWorkspaceId =
-    runtime?.contentMode === 'e2ee' ? null : (runtime?.workspaceId ?? null);
+  const security = workspaceSecurityContextFromRuntime(runtime);
+  const canManageMachine = useCallback(
+    (machine: Pick<MachineMeta, 'id' | 'ownerUserId'>) =>
+      resolveMachineAccess({
+        machineId: machine.id,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId: user?.id,
+        localMachineId,
+        security,
+        shareEvidence: { kind: 'meta_only' },
+      }).canManageResources,
+    [localMachineId, security, user?.id]
+  );
   const ownMachines = useMemo(
     () =>
       [...machines.values()]
-        .filter((machine) =>
-          canUserManageMachineResources({
-            ownerUserId: machine.ownerUserId,
-            currentUserId: user?.id,
-            workspaceId: manageableWorkspaceId,
-          })
-        )
+        .filter((machine) => canManageMachine(machine))
         .sort((left, right) => left.name.localeCompare(right.name)),
-    [machines, manageableWorkspaceId, user?.id]
+    [canManageMachine, machines]
   );
   const sortedMachines = useMemo(
     () =>
       [...machines.values()].sort(
         (left, right) =>
           Number(right.id === localMachineId) - Number(left.id === localMachineId) ||
-          Number(
-            canUserManageMachineResources({
-              ownerUserId: right.ownerUserId,
-              currentUserId: user?.id,
-              workspaceId: manageableWorkspaceId,
-            })
-          ) -
-            Number(
-              canUserManageMachineResources({
-                ownerUserId: left.ownerUserId,
-                currentUserId: user?.id,
-                workspaceId: manageableWorkspaceId,
-              })
-            ) ||
+          Number(canManageMachine(right)) - Number(canManageMachine(left)) ||
           Number(onlineIds.has(right.id)) - Number(onlineIds.has(left.id)) ||
           (left.name || left.id).localeCompare(right.name || right.id)
       ),
-    [localMachineId, machines, manageableWorkspaceId, onlineIds, user?.id]
+    [canManageMachine, localMachineId, machines, onlineIds]
   );
   const [selectedMachineIdState, setSelectedMachineIdState] = useRequestedMachineSelection({
     available: (machineId) => machines.has(machineId),

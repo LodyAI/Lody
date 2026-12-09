@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { LocalProjectId, MachineId, MachineViewMeta } from '@lody/shared';
+import type { LocalProjectId, MachineId, MachineViewMeta, WorkspaceId } from '@lody/shared';
 import { buildProjectRepositoryCopyIndex } from '../src/lib/project-group-launch';
 import type { MachineVisibilityAccess } from '../src/lib/visible-machine-index';
 import {
@@ -195,13 +195,13 @@ describe('visible local project index', () => {
     expect(result.projects.get(key)?.machine.ownerUserId).toBe('new-owner');
   });
 
-  it('exposes registered shared cloud machine projects without Convex local-project rows and keeps unshared or cross-workspace machines hidden', () => {
+  it('exposes registered shared cloud machine projects, upgrades stale unshared rows, and keeps unshared, cross-workspace, or protected modes hidden', () => {
     const cloudId = 'cloud-1' as MachineId;
     const otherWsId = 'cloud-other' as MachineId;
     const unsharedId = 'cloud-unshared' as MachineId;
     const syntheticId = 'cloud-synthetic' as MachineId;
 
-    const result = buildVisibleLocalProjectIndex({
+    const baseArgs = {
       rawMachines: new Map([
         [cloudId, machineMeta({ id: cloudId, ownerUserId: 'svc_ws_ws-1', hostType: 'cloud' })],
         [otherWsId, machineMeta({ id: otherWsId, ownerUserId: 'svc_ws_ws-2', hostType: 'cloud' })],
@@ -252,10 +252,22 @@ describe('visible local project index', () => {
           }),
         ],
       ]),
-      convexAccessRows: [],
+      convexAccessRows: [
+        {
+          machineId: cloudId,
+          localProjectId: projectId,
+          ownerUserId: 'svc_ws_ws-1',
+          sharedWithTeam: false,
+          updatedAt: 5,
+        },
+      ],
       currentUserId: 'member-1',
-      workspaceId: 'ws-1',
       isLoading: false,
+    };
+
+    const result = buildVisibleLocalProjectIndex({
+      ...baseArgs,
+      security: { mode: 'plaintext', workspaceId: 'ws-1' as WorkspaceId },
     });
 
     const cloudKey = getLocalProjectVisibilityKey(cloudId, projectId);
@@ -270,5 +282,14 @@ describe('visible local project index', () => {
     expect(result.projects.has(getLocalProjectVisibilityKey(otherWsId, projectId))).toBe(false);
     expect(result.projects.has(getLocalProjectVisibilityKey(unsharedId, projectId))).toBe(false);
     expect(result.projects.has(getLocalProjectVisibilityKey(syntheticId, projectId))).toBe(false);
+
+    for (const security of [{ mode: 'e2ee' } as const, { mode: 'unverified' } as const]) {
+      const closed = buildVisibleLocalProjectIndex({
+        ...baseArgs,
+        convexAccessRows: [],
+        security,
+      });
+      expect(closed.projects.has(cloudKey)).toBe(false);
+    }
   });
 });

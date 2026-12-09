@@ -11,7 +11,8 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { canUserManageMachineResources } from '@/lib/cloud-machines';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
+import { resolveMachineAccess } from '@/lib/machine-access';
 import { usePromptShortcuts } from '../../providers/prompt-shortcut-provider';
 import { machineSupportsSchedulesProtocol, type MachineId } from '@lody/shared';
 import { parseRecipe, recipeZip, type Recipe } from '@/lib/workflow-sharing/portable';
@@ -131,7 +132,7 @@ export function WorkflowSharingSetting() {
   const shortcuts = usePromptShortcuts();
   const configs = useAtomValue(getAllAgentConfigAtom);
   const { machines, accessByMachineId } = useVisibleMachineMetas();
-  const workspaceId = runtime?.contentMode === 'e2ee' ? null : (runtime?.workspaceId ?? null);
+  const security = useWorkspaceSecurityContext(runtime?.workspaceId);
   const currentScope = useRef({ runtime, userId });
   currentScope.current = { runtime, userId };
   useEffect(
@@ -177,13 +178,16 @@ export function WorkflowSharingSetting() {
   const selected = configs.find((entry) => entry.id === selection);
   const machine = selected ? machines.get(selected.machineId as MachineId) : undefined;
   const canManageMachine = (machineId: MachineId) =>
-    canUserManageMachineResources({
-      ownerUserId:
-        accessByMachineId.get(machineId)?.ownerUserId ?? machines.get(machineId)?.ownerUserId,
+    resolveMachineAccess({
+      machineId,
+      machineOwnerUserId: machines.get(machineId)?.ownerUserId,
       currentUserId: userId,
-      workspaceId,
-      sharedWithTeam: accessByMachineId.get(machineId)?.sharedWithTeam,
-    });
+      security,
+      shareEvidence: {
+        kind: 'visibility_row',
+        access: accessByMachineId.get(machineId),
+      },
+    }).canManageResources;
   const ownedConfigs = configs.filter((entry) => canManageMachine(entry.machineId as MachineId));
   async function act(run: () => Promise<void>) {
     setBusy(true);

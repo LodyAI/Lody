@@ -1,5 +1,6 @@
 import { useLegacyWorkspaceQuery } from '@/hooks/use-legacy-workspace-query';
 import { useLegacyWorkspaceQueryStatus } from './use-workspace-feature';
+import { workspaceSecurityContextFromLegacyStatus } from '@/lib/machine-access';
 import { useMemo } from 'react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import type { WorkspaceId } from '@lody/shared';
@@ -117,7 +118,9 @@ export function useVisibleLocalProjectsFromMachineIndex(
         machineAccessByMachineId: accessByMachineId,
         convexAccessRows: rawAccessRows,
         currentUserId: enabled ? currentUserId : null,
-        workspaceId: enabled && legacyQueriesEnabled ? workspaceId : null,
+        security: enabled
+          ? workspaceSecurityContextFromLegacyStatus(workspaceId, legacyQueryStatus)
+          : { mode: 'unverified' },
         isLoading,
         includeMemberOnly: options.includeMemberOnly,
       }),
@@ -126,7 +129,7 @@ export function useVisibleLocalProjectsFromMachineIndex(
       currentUserId,
       enabled,
       isLoading,
-      legacyQueriesEnabled,
+      legacyQueryStatus,
       rawAccessRows,
       visibleMachines,
       workspaceId,
