@@ -26,8 +26,8 @@ tuning shortcut are in [`README.md`](README.md).
 - The landing, pricing, download, changelog and legal pages share one warm-neutral
   system: warm-alabaster light and deep-slate dark `--landing-*` channels
   (`app/global.css`), soft hairlines, subtle semantic micro-accents reserved for
-  tactile product UI slices, and pointer-tracked hover glow from a pre-baked radial
-  gradient (`app/site-theme.css`). History: [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
+  tactile product UI slices, and clean border-color hover feedback without
+  pointer-tracked radial glow (`app/site-theme.css`). History: [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
 - Marketing pages must not use WebGL, `backdrop-filter` or `filter: blur`. The
   only animated canvas is the hero's Canvas2D ASCII mark, which runs only while
   on screen in a visible tab and draws one still frame under reduced motion.

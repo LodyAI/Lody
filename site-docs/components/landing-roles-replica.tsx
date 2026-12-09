@@ -405,7 +405,7 @@ export function LandingRolesReplica({ locale }: { locale: ShowcaseLocale }) {
   const isDirty = appendedTurns.length > 0 || draftText.trim().length > 0 || draftRoleId !== null;
 
   return (
-    <figure className="home-panel roles-chat" data-glow="" data-inview="">
+    <figure className="home-panel roles-chat" data-inview="">
       {/* Minimal Lody chrome bar */}
       <div className="roles-chat__bar">
         <div className="roles-chat__bar-left">

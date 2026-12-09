@@ -46,7 +46,7 @@ function BuiltinHarnessInspector({ locale }: { locale: ShowcaseLocale }) {
   const activePanelId = `${baseId}-panel-${active.id}`;
 
   return (
-    <figure className="home-panel" data-glow="" data-inview="">
+    <figure className="home-panel" data-inview="">
       <div className="home-panel__bar">
         <span className="ui-traffic" aria-hidden="true" />
         <span className="home-panel__title">{data.chromeTitle}</span>

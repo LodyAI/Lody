@@ -14,8 +14,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
   `--mkt-*` and reference no `fd-` token, which is what keeps the reading override off
   them — check that before moving a component between marketing and reading surfaces.
-- `site-theme.css` owns the shared marketing primitives (fonts, dot grid, `[data-glow]`
-  hover glow, footer, promo strip); `home.css` owns the landing; `marketing-shell.css`
+- `site-theme.css` owns the shared marketing primitives (fonts, dot grid, footer,
+  promo strip); `home.css` owns the landing; `marketing-shell.css`
   the pricing / download / changelog shell; `pricing.css` the pricing page. The
   marketing palette channels live in `global.css`.
 - `landing-first-paint.css` is the inlined first-screen sheet (`finalize-prerender-html.mjs`).

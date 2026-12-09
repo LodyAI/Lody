@@ -897,7 +897,7 @@ export function LandingTodayReplica({ locale }: { locale: ShowcaseLocale }) {
   );
 
   return (
-    <figure ref={rootRef} className="home-panel today-rep" data-glow="" data-inview="">
+    <figure ref={rootRef} className="home-panel today-rep" data-inview="">
       <div className="home-panel__bar today-rep__bar">
         <span className="ui-traffic" aria-hidden="true" />
 

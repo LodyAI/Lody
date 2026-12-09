@@ -103,18 +103,13 @@ function CommunityCard({ post, duplicate }: { post: CommunityPost; duplicate: bo
         target="_blank"
         rel="noopener noreferrer"
         tabIndex={duplicate ? -1 : undefined}
-        data-glow=""
       >
         {inner}
       </a>
     );
   }
 
-  return (
-    <article className="home-card home-community__card" data-glow="">
-      {inner}
-    </article>
-  );
+  return <article className="home-card home-community__card">{inner}</article>;
 }
 
 export function LandingCommunitySection({

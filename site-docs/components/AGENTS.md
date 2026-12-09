@@ -64,10 +64,10 @@ and the product replica's recorded shape are in
   logo's colours. Keep the canvas
   within the visual-system budget in `site-docs/AGENTS.md`: glow is baked into the
   glyph atlas once, never drawn with per-frame shadows or filters.
-- Hover glow is opt-in with `data-glow`; `home-experience.tsx` owns the single
-  delegated pointer listener. Elements whose CSS motion (SVG stroke/pulse/orbit
-  keyframes and terminal cursors) should run only on screen carry `data-inview`
-  and must be present when the experience mounts.
+- Elements whose CSS motion (SVG stroke/pulse/orbit keyframes and terminal
+  cursors) should run only on screen carry `data-inview` and must be present
+  when the experience mounts. Do not add pointer-tracked radial hover glow on
+  marketing cards or panels; rely on crisp border/surface hover states.
 - Provider marks and the ACP matrix come from `landing-agents.generated.ts`
   (`node site-docs/scripts/generate-landing-agents.mjs`).
 

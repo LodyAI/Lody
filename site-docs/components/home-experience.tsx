@@ -5,7 +5,7 @@
  * capability sections → closing CTA.
  *
  * Ordinary document flow with free scroll. Visual effects are CSS (dot grids,
- * pre-baked radial glows, in-view CSS-animated SVGs) plus one small Canvas2D
+ * seamless radial washes, in-view CSS-animated SVGs) plus one small Canvas2D
  * ASCII mark in the hero; there is no WebGL, no backdrop blur and no scripted
  * demo. Only the opening product stage uses a localized Storybook screenshot.
  */
@@ -39,39 +39,6 @@ import { OptionalEnhancement } from './optional-enhancement';
 const SHOWCASE_SIZES = '(min-width: 1305px) 1200px, 92vw';
 
 export type HeroCopy = LandingCopy['hero'];
-
-/**
- * One delegated, rAF-throttled pointer listener feeds `--glow-x/--glow-y` to the
- * `[data-glow]` element under the pointer. CSS paints a pre-baked radial
- * gradient there, so hover glow never runs a blur.
- */
-function useHoverGlow(rootRef: React.RefObject<HTMLElement | null>) {
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root || !window.matchMedia('(hover: hover)').matches) return undefined;
-    let frame = 0;
-    let pending: { el: HTMLElement; x: number; y: number } | null = null;
-    const flush = () => {
-      frame = 0;
-      if (!pending) return;
-      const { el, x, y } = pending;
-      const rect = el.getBoundingClientRect();
-      el.style.setProperty('--glow-x', `${x - rect.left}px`);
-      el.style.setProperty('--glow-y', `${y - rect.top}px`);
-    };
-    const onMove = (event: PointerEvent) => {
-      const el = (event.target as Element | null)?.closest<HTMLElement>('[data-glow]');
-      if (!el) return;
-      pending = { el, x: event.clientX, y: event.clientY };
-      if (!frame) frame = requestAnimationFrame(flush);
-    };
-    root.addEventListener('pointermove', onMove, { passive: true });
-    return () => {
-      root.removeEventListener('pointermove', onMove);
-      if (frame) cancelAnimationFrame(frame);
-    };
-  }, [rootRef]);
-}
 
 /** Marks `[data-inview]` elements while on screen so CSS motion runs only there. */
 function useInViewMarks(rootRef: React.RefObject<HTMLElement | null>) {
@@ -174,7 +141,6 @@ export function HomeExperience({
   cta: LandingCtaCopy;
 }) {
   const mainRef = useRef<HTMLElement | null>(null);
-  useHoverGlow(mainRef);
   useInViewMarks(mainRef);
 
   return (

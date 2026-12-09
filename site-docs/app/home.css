@@ -1,9 +1,8 @@
 /* Landing (`/`, `/<locale>/`). Warm-alabaster light & deep-slate dark tactile
-   system: crisp hairlines, generous breathing room, pre-baked hover glow,
-   tactile product UI slices, and a single Canvas2D ASCII mark in the hero.
-   No WebGL, backdrop-filter, or filter: blur.
-   The first screen (nav + hero + showcase theme toggle) is duplicated in
-   landing-first-paint.css — keep the two identical. */
+   system: crisp hairlines, generous breathing room, tactile product UI slices,
+   and a single Canvas2D ASCII mark in the hero. No WebGL, backdrop-filter, or
+   filter: blur. The first screen (nav + hero + showcase theme toggle) is
+   duplicated in landing-first-paint.css — keep the two identical. */
 
 .home {
   position: relative;

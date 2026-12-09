@@ -129,7 +129,7 @@ export function LandingSecuritySection({ copy }: { copy: SecuritySectionCopy }) 
             </ul>
           </div>
 
-          <figure className="home-panel" data-glow="" data-inview="">
+          <figure className="home-panel" data-inview="">
             <div className="home-panel__bar" aria-hidden="true">
               <span className="ui-traffic" />
               <span className="home-panel__title">{copy.diagramTitle}</span>

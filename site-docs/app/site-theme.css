@@ -1,7 +1,6 @@
 /* Public-site marketing system shared by the landing, pricing, download,
-   changelog and legal pages: neutral gray layers, hairlines, a static dot grid,
-   and pointer-tracked hover glow painted from a pre-baked radial gradient.
-   Nothing here uses backdrop-filter, filter: blur, or a canvas.
+   changelog and legal pages: neutral gray layers, crisp hairlines, and a static
+   dot grid. Nothing here uses backdrop-filter, filter: blur, or a canvas.
    Palette channels (`--landing-*`) live in global.css. */
 
 :root {
@@ -32,35 +31,6 @@ html.dark:has(.home, .marketing-shell, .legal-page-root) body {
     transparent 1.25px
   );
   background-size: 18px 18px;
-}
-
-/* Hover glow: `[data-glow]` hosts get `--glow-x/--glow-y` from one delegated
-   pointer listener; the ::after gradient only fades in on hover. */
-[data-glow] {
-  position: relative;
-  isolation: isolate;
-}
-
-[data-glow]::after {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  pointer-events: none;
-  content: '';
-  opacity: 0;
-  background: radial-gradient(
-    260px circle at var(--glow-x, 50%) var(--glow-y, 50%),
-    hsl(var(--landing-glow) / var(--landing-glow-strength)),
-    transparent 70%
-  );
-  transition: opacity 0.35s ease;
-}
-
-@media (hover: hover) {
-  [data-glow]:hover::after {
-    opacity: 1;
-  }
 }
 
 /* ---- Footer (every public page) ---------------------------------------------- */

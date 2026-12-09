@@ -97,7 +97,7 @@ function MobileQrDock({
   const isIos = platform === 'ios';
 
   return (
-    <div className="home-mobile__qr" data-glow="">
+    <div className="home-mobile__qr">
       <div className="home-mobile__qr-plate">
         <img
           key={platform}
@@ -236,7 +236,6 @@ function MobileShowcaseBanner({
     <div className="home-mobile__media">
       <div
         className="home-showcase-surface home-mobile__banner"
-        data-glow=""
         data-inview=""
         data-mode={isMarquee ? 'marquee' : 'focus'}
         role="region"

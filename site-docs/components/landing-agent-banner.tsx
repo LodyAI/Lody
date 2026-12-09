@@ -22,7 +22,7 @@ export function LandingAgentBanner({
   return (
     <ul className="home-agents" aria-label={label}>
       {agents.map((agent) => (
-        <li className="home-agents__tile" key={agent.id} data-glow="">
+        <li className="home-agents__tile" key={agent.id}>
           <span
             className="home-agents__glyph"
             aria-hidden="true"

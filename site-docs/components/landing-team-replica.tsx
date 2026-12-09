@@ -218,7 +218,7 @@ export function LandingTeamReplica({
   const tabs: readonly TeamCollabTabId[] = ['chat', 'resources', 'members'];
 
   return (
-    <figure className="home-panel team-rep" data-glow="" data-inview="">
+    <figure className="home-panel team-rep" data-inview="">
       {/* Window chrome bar */}
       <div className="team-rep__bar">
         <div className="team-rep__bar-left">
