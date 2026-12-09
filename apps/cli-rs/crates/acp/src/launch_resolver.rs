@@ -293,6 +293,24 @@ pub(crate) fn resolve_acp_launch(
                 agent_identity_key: identity,
             })
         }
+        "minimax" | "minimax-code" => {
+            let Some(adapter_entry) = find_js_adapter_entry("minimax-acp.js") else {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Bundled ACP adapter 'minimax-acp.js' not found alongside lody binary or apps/cli/dist",
+                ));
+            };
+            if let Some(p) = trim_override(overrides, "minimaxPath") {
+                env.insert("MINIMAX_CODE_PATH".to_string(), p);
+            }
+            Ok(ResolvedAcpLaunch {
+                command: PathBuf::from("node"),
+                args: vec![adapter_entry.to_string_lossy().into_owned()],
+                env,
+                source_version: "builtin-minimax:bundled".to_string(),
+                agent_identity_key: identity,
+            })
+        }
         "codex" | "claude" | "grok" | "devin" => {
             let (adapter_file, override_key, exe_env_key) = match config.agent_type.as_str() {
                 "codex" => ("codex-acp.js", "codexPath", "CODEX_PATH"),

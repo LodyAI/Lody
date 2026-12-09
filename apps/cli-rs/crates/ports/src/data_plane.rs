@@ -629,6 +629,7 @@ pub struct LoroPendingUserTurn {
 pub struct LoroSessionControlSnapshot {
     pub cancel_request_id: Option<String>,
     pub cancel_turn_id: Option<String>,
+    pub cancel_pause_inbox: Option<bool>,
     pub resolved_permissions: std::collections::BTreeMap<String, Value>,
     pub queued_count: usize,
 }
@@ -665,6 +666,11 @@ pub enum LoroSessionDocMutation {
         raw_output: Option<Value>,
         content: Option<Value>,
         permission_request: Option<Value>,
+        now_ms: u64,
+    },
+    UpsertAssistantPlan {
+        assistant_id: String,
+        entries: Vec<Value>,
     },
     FinishAssistantTurn {
         assistant_id: String,
@@ -806,6 +812,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
         &self,
         _workspace_id: &WorkspaceId,
         _session_id: &str,
+        _is_roost: bool,
         _mutation: &LoroSessionDocMutation,
     ) -> PortResult<Option<String>> {
         Ok(None)

@@ -334,6 +334,27 @@ fn extract_auth_url_from_line(line: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn extract_user_code_from_url_or_message(url: &str, message: Option<&str>) -> Option<String> {
+    if let Some((_, query)) = url.split_once('?') {
+        let query_only = query.split('#').next().unwrap_or(query);
+        for pair in query_only.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "user_code"
+            {
+                let decoded = percent_encoding::percent_decode_str(v).decode_utf8_lossy();
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 128 {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if let Some(msg) = message {
+        return extract_user_code_from_line(msg);
+    }
+    None
+}
+
 fn extract_user_code_from_line(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
     if !(lower.contains("code") || lower.contains("enter")) {
@@ -931,13 +952,15 @@ fn run_protocol_auth(
                 return;
             }
             handle.begin_interaction(&int_id);
-            let mut ev = base_progress(request_id, &config.agent_type, "authorization");
-            ev.authorization_url = Some(url.to_string());
-            ev.interaction_id = Some(int_id.clone());
-            ev.message = params
+            let message = params
                 .get("message")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let mut ev = base_progress(request_id, &config.agent_type, "authorization");
+            ev.authorization_url = Some(url.to_string());
+            ev.user_code = extract_user_code_from_url_or_message(url, message.as_deref());
+            ev.interaction_id = Some(int_id.clone());
+            ev.message = message;
             on_progress(ev);
             let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock)
             {

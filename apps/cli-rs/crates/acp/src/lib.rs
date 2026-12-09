@@ -589,14 +589,187 @@ struct HttpMcpBridgeTarget {
     headers: Vec<McpHttpHeader>,
 }
 
+struct AntigravityPlanTracker {
+    tracked: std::collections::VecDeque<(String, String)>,
+}
+
+impl AntigravityPlanTracker {
+    fn new() -> Self {
+        Self {
+            tracked: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get_fingerprint(&self, tool_call_id: &str) -> Option<&str> {
+        self.tracked
+            .iter()
+            .find(|(id, _)| id == tool_call_id)
+            .map(|(_, fp)| fp.as_str())
+    }
+
+    fn remove(&mut self, tool_call_id: &str) {
+        self.tracked.retain(|(id, _)| id != tool_call_id);
+    }
+
+    fn record(&mut self, tool_call_id: String, fingerprint: String) {
+        self.remove(&tool_call_id);
+        if self.tracked.len() >= 128 {
+            self.tracked.pop_front();
+        }
+        self.tracked.push_back((tool_call_id, fingerprint));
+    }
+}
+
+enum PlanTranslation {
+    Pass,
+    Drop,
+    Plan(Vec<Value>),
+}
+
+fn extract_antigravity_steps(update: &Value) -> Option<Vec<Value>> {
+    let raw = update
+        .get("rawInput")
+        .and_then(|v| v.get("steps"))
+        .or_else(|| update.get("input").and_then(|v| v.get("steps")))
+        .or_else(|| update.get("steps"))?;
+    let arr = raw.as_array()?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object()?;
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let raw_status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        let (content, priority, status) = match raw_status {
+            "in_progress" | "running" => (title.to_string(), "high", "in_progress"),
+            "done" | "completed" => (title.to_string(), "medium", "completed"),
+            "failed" => (
+                if title.starts_with("[failed] ") {
+                    title.to_string()
+                } else {
+                    format!("[failed] {title}")
+                },
+                "high",
+                "pending",
+            ),
+            "skipped" => (
+                if title.starts_with("[skipped] ") {
+                    title.to_string()
+                } else {
+                    format!("[skipped] {title}")
+                },
+                "low",
+                "completed",
+            ),
+            _ => (title.to_string(), "medium", "pending"),
+        };
+        entries.push(json!({
+            "content": content,
+            "priority": priority,
+            "status": status,
+        }));
+    }
+    Some(entries)
+}
+
+fn is_antigravity_update_steps_call(update: &Value) -> bool {
+    let tool_name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| update.pointer("/_meta/lody/toolName").and_then(Value::as_str));
+    if tool_name == Some("update_steps") {
+        return true;
+    }
+    tool_name.is_none()
+        && update.get("title").and_then(Value::as_str) == Some("Update Steps")
+        && update
+            .get("rawInput")
+            .and_then(|v| v.get("steps"))
+            .is_some()
+}
+
+fn translate_antigravity_plan_update(
+    kind: &str,
+    update: &Value,
+    tracker: &mut AntigravityPlanTracker,
+) -> PlanTranslation {
+    let tool_call_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let is_terminal = matches!(
+        update.get("status").and_then(Value::as_str),
+        Some("completed" | "failed")
+    );
+    if kind == "tool_call" {
+        if !is_antigravity_update_steps_call(update) {
+            if let Some(id) = tool_call_id {
+                tracker.remove(id);
+            }
+            return PlanTranslation::Pass;
+        }
+        let Some(entries) = extract_antigravity_steps(update) else {
+            if let Some(id) = tool_call_id {
+                tracker.remove(id);
+            }
+            return PlanTranslation::Pass;
+        };
+        let fingerprint = serde_json::to_string(&entries).unwrap_or_default();
+        let prev = tool_call_id.and_then(|id| tracker.get_fingerprint(id).map(ToOwned::to_owned));
+        if is_terminal {
+            if let Some(id) = tool_call_id {
+                tracker.remove(id);
+            }
+        } else if let Some(id) = tool_call_id {
+            tracker.record(id.to_string(), fingerprint.clone());
+        }
+        if prev.as_deref() == Some(fingerprint.as_str()) {
+            return PlanTranslation::Drop;
+        }
+        return PlanTranslation::Plan(entries);
+    }
+    if kind == "tool_call_update" {
+        let Some(id) = tool_call_id else {
+            return PlanTranslation::Pass;
+        };
+        let Some(prev) = tracker.get_fingerprint(id).map(ToOwned::to_owned) else {
+            return PlanTranslation::Pass;
+        };
+        let mut replacement = None;
+        if let Some(entries) = extract_antigravity_steps(update) {
+            let fingerprint = serde_json::to_string(&entries).unwrap_or_default();
+            if fingerprint != prev {
+                tracker.record(id.to_string(), fingerprint);
+                replacement = Some(entries);
+            }
+        }
+        if is_terminal {
+            tracker.remove(id);
+        }
+        return match replacement {
+            Some(entries) => PlanTranslation::Plan(entries),
+            None => PlanTranslation::Drop,
+        };
+    }
+    PlanTranslation::Pass
+}
+
 struct SharedProcessState {
     pid: u32,
+    is_antigravity: bool,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
     pending_rpc: Mutex<HashMap<u64, mpsc::Sender<Result<Value, Value>>>>,
     steer_waiters: Mutex<HashMap<String, SteerWaiter>>,
     pending_permissions: Mutex<HashMap<String, Value>>,
     mcp_http_bridges: Mutex<HashMap<String, HttpMcpBridgeTarget>>,
+    plan_tracker: Mutex<AntigravityPlanTracker>,
     init_rpc_id: AtomicU64,
     session_new_rpc_id: AtomicU64,
     advertises_session_activity: AtomicBool,
@@ -782,14 +955,17 @@ fn spawn_acp_process(
         }
     }
 
+    let is_antigravity = spec.adapter_id.to_ascii_lowercase().contains("antigravity");
     let shared = Arc::new(SharedProcessState {
         pid,
+        is_antigravity,
         stdin: Mutex::new(Some(stdin)),
         child: Mutex::new(child),
         pending_rpc: Mutex::new(HashMap::new()),
         steer_waiters: Mutex::new(HashMap::new()),
         pending_permissions: Mutex::new(HashMap::new()),
         mcp_http_bridges: Mutex::new(mcp_http_bridges),
+        plan_tracker: Mutex::new(AntigravityPlanTracker::new()),
         init_rpc_id: AtomicU64::new(0),
         session_new_rpc_id: AtomicU64::new(0),
         advertises_session_activity: AtomicBool::new(false),
@@ -1182,7 +1358,7 @@ impl AcpSessionPort for StdioAcpSession {
             }
             let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
             let idempotency_key = format!("v2-steer-{}-{req_id}", self.shared.pid);
-            let res = self.shared.call_blocking(
+            let mut res = self.shared.call_blocking(
                 "session/prompt",
                 json!({
                     "sessionId": self.acp_session_id,
@@ -1192,6 +1368,20 @@ impl AcpSessionPort for StdioAcpSession {
                 }),
                 STEER_WAIT_TIMEOUT,
             );
+            if let Err(ref err) = res
+                && err.message.contains("-32602")
+                && err.message.contains("Keyed prompts are not supported")
+            {
+                res = self.shared.call_blocking(
+                    "session/prompt",
+                    json!({
+                        "sessionId": self.acp_session_id,
+                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "steer": true,
+                    }),
+                    STEER_WAIT_TIMEOUT,
+                );
+            }
             return match res {
                 Ok(_) => Ok(SteerVerdict::Applied),
                 Err(err) if err.kind == PortErrorKind::Timeout => Ok(SteerVerdict::Unknown),
@@ -1875,7 +2065,26 @@ fn dispatch_session_update(
                 }
             }
         }
+        "plan" => {
+            if let Some(entries) = update.get("entries").and_then(Value::as_array) {
+                sink.on_acp_event(AcpInboundEvent::PlanUpdated {
+                    entries: entries.clone(),
+                });
+            }
+        }
         "tool_call" | "tool_call_update" => {
+            if shared.is_antigravity {
+                let mut tracker = shared.plan_tracker.lock();
+                match translate_antigravity_plan_update(kind, update, &mut tracker) {
+                    PlanTranslation::Plan(entries) => {
+                        drop(tracker);
+                        sink.on_acp_event(AcpInboundEvent::PlanUpdated { entries });
+                        return;
+                    }
+                    PlanTranslation::Drop => return,
+                    PlanTranslation::Pass => {}
+                }
+            }
             let tool_call_id = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -1914,5 +2123,85 @@ fn dispatch_session_update(
             });
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod plan_and_handshake_tests {
+    use super::*;
+
+    #[test]
+    fn v2_initialize_params_carries_v1_client_info_for_steering_peers() {
+        let params = protocol::v2_initialize_params(true);
+        assert_eq!(params["protocolVersion"], 2);
+        assert_eq!(params["info"]["name"], "lody");
+        assert_eq!(params["clientInfo"]["name"], "lody");
+        assert_eq!(params["clientInfo"]["version"], "1");
+        assert!(params["clientCapabilities"].is_object());
+    }
+
+    #[test]
+    fn antigravity_update_steps_translates_and_deduplicates_plan_updates() {
+        let mut tracker = AntigravityPlanTracker::new();
+        let first = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "name": "update_steps",
+            "status": "in_progress",
+            "rawInput": {
+                "steps": [
+                    { "title": "Merge main", "status": "done" },
+                    { "title": "Sync Rust", "status": "in_progress" },
+                    { "title": "Broken step", "status": "failed" }
+                ]
+            }
+        });
+        match translate_antigravity_plan_update("tool_call", &first, &mut tracker) {
+            PlanTranslation::Plan(entries) => {
+                assert_eq!(entries.len(), 3);
+                assert_eq!(entries[0]["status"], "completed");
+                assert_eq!(entries[1]["status"], "in_progress");
+                assert_eq!(entries[2]["content"], "[failed] Broken step");
+                assert_eq!(entries[2]["status"], "pending");
+            }
+            _ => panic!("expected plan replacement"),
+        }
+
+        let dup = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "status": "completed",
+            "rawInput": {
+                "steps": [
+                    { "title": "Merge main", "status": "done" },
+                    { "title": "Sync Rust", "status": "in_progress" },
+                    { "title": "Broken step", "status": "failed" }
+                ]
+            }
+        });
+        assert!(matches!(
+            translate_antigravity_plan_update("tool_call_update", &dup, &mut tracker),
+            PlanTranslation::Drop
+        ));
+    }
+
+    #[test]
+    fn url_elicitation_extracts_user_code_from_query_or_message() {
+        assert_eq!(
+            authentication::extract_user_code_from_url_or_message(
+                "https://provider.example/oauth?user_code=ABCD-1234",
+                None,
+            )
+            .as_deref(),
+            Some("ABCD-1234")
+        );
+        assert_eq!(
+            authentication::extract_user_code_from_url_or_message(
+                "https://provider.example/oauth",
+                Some("Open page. Verification code: WXYZ-9876"),
+            )
+            .as_deref(),
+            Some("WXYZ-9876")
+        );
     }
 }

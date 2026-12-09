@@ -335,31 +335,39 @@ pub(crate) fn list_machine_sessions_needing_dispatch(
     let meta_room = RoomKey::meta();
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let existence_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["e"])?;
-    let mut active_session_rooms = Vec::new();
+    let mut active_rooms: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (key, val) in existence_rows {
         if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
-            active_session_rooms.push(key[1].clone());
+            active_rooms.insert(key[1].clone());
+        }
+    }
+    if active_rooms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let meta_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m"])?;
+    let mut grouped: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    for (key, val) in meta_rows {
+        if key.len() < 2 || !active_rooms.contains(&key[1]) {
+            continue;
+        }
+        let fields = grouped.entry(key[1].clone()).or_default();
+        if key.len() == 2
+            && let Some(obj) = val.as_object()
+        {
+            for (k, v) in obj {
+                fields.insert(k.clone(), v.clone());
+            }
+        } else if key.len() >= 3 {
+            fields.insert(key[2].clone(), val);
         }
     }
 
     let mut out = Vec::new();
-    for room_id in active_session_rooms {
+    for (room_id, fields) in grouped {
         let Some(session_id) = room_id.strip_prefix("session-") else {
             continue;
         };
-        let rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", &room_id])?;
-        let mut fields = serde_json::Map::new();
-        for (key, val) in rows {
-            if key.len() == 2
-                && let Some(obj) = val.as_object()
-            {
-                for (k, v) in obj {
-                    fields.insert(k.clone(), v.clone());
-                }
-            } else if key.len() >= 3 {
-                fields.insert(key[2].clone(), val);
-            }
-        }
         let info = parse_meta_session_info(session_id, &fields);
         if info.machine_id != machine_id {
             continue;
@@ -715,6 +723,9 @@ pub(crate) fn read_loro_session_control(
         .pointer("/cancelRequest/turnId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let cancel_pause_inbox = root
+        .pointer("/cancelRequest/pauseInbox")
+        .and_then(Value::as_bool);
     let mut resolved_permissions = BTreeMap::new();
     if let Some(history) = root.get("history").and_then(Value::as_array) {
         for entry in history {
@@ -746,6 +757,7 @@ pub(crate) fn read_loro_session_control(
     Ok(LoroSessionControlSnapshot {
         cancel_request_id,
         cancel_turn_id,
+        cancel_pause_inbox,
         resolved_permissions,
         queued_count,
     })
@@ -896,6 +908,7 @@ fn mutate_roost_session_entries(
             raw_output,
             content,
             permission_request,
+            now_ms,
         } => {
             let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
             if let Some(mut found) = entries
@@ -922,6 +935,7 @@ fn mutate_roost_session_entries(
                                 items.push(json!({
                                     "type": "tool_call",
                                     "toolCallId": tool_call_id,
+                                    "startedAtMs": now_ms,
                                 }));
                                 let last_idx = items.len().saturating_sub(1);
                                 &mut items[last_idx]
@@ -929,6 +943,11 @@ fn mutate_roost_session_entries(
                         };
                         if let Some(item_obj) = item_val.as_object_mut() {
                             item_obj.insert("status".to_string(), json!(status));
+                            if matches!(status.as_str(), "completed" | "failed") {
+                                item_obj
+                                    .entry("endedAtMs".to_string())
+                                    .or_insert_with(|| json!(now_ms));
+                            }
                             if let Some(t) = title
                                 && !t.is_empty()
                             {
@@ -951,6 +970,42 @@ fn mutate_roost_session_entries(
                             if let Some(pr) = permission_request {
                                 item_obj.insert("permissionRequest".to_string(), pr.clone());
                             }
+                        }
+                    }
+                }
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::UpsertAssistantPlan {
+            assistant_id,
+            entries: plan_entries,
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if let Some(mut found) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
+            {
+                if let Some(obj) = found.as_object_mut() {
+                    let items_val = obj
+                        .entry("items".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !items_val.is_array() {
+                        *items_val = Value::Array(Vec::new());
+                    }
+                    if let Some(items) = items_val.as_array_mut() {
+                        let plan_item = json!({
+                            "type": "plan",
+                            "entries": plan_entries,
+                        });
+                        if let Some(idx) = items
+                            .iter()
+                            .rposition(|it| it.get("type").and_then(Value::as_str) == Some("plan"))
+                        {
+                            items[idx] = plan_item;
+                        } else {
+                            items.push(plan_item);
                         }
                     }
                 }
@@ -1038,9 +1093,10 @@ pub(crate) fn mutate_loro_session_doc(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
+    is_roost: bool,
     mutation: &LoroSessionDocMutation,
 ) -> PortResult<Option<String>> {
-    if session_uses_roost(hub, workspace_id, session_id) {
+    if is_roost {
         return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
     }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
@@ -1116,6 +1172,7 @@ pub(crate) fn mutate_loro_session_doc(
             raw_output,
             content,
             permission_request,
+            now_ms,
         } => {
             if let Some(map) = find_history_entry_map(&history, assistant_id) {
                 let items = get_or_create_items_list(&map)?;
@@ -1146,11 +1203,21 @@ pub(crate) fn mutate_loro_session_doc(
                             .insert("toolCallId", tool_call_id.as_str())
                             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                         created
+                            .insert("startedAtMs", *now_ms as i64)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        created
                     }
                 };
                 item_map
                     .insert("status", status.as_str())
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                if matches!(status.as_str(), "completed" | "failed")
+                    && item_map.get("endedAtMs").is_none()
+                {
+                    item_map
+                        .insert("endedAtMs", *now_ms as i64)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
                 if let Some(t) = title
                     && !t.is_empty()
                 {
@@ -1185,6 +1252,40 @@ pub(crate) fn mutate_loro_session_doc(
                         .insert("permissionRequest", json_to_loro_value(pr))
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
+            }
+        }
+        LoroSessionDocMutation::UpsertAssistantPlan {
+            assistant_id,
+            entries: plan_entries,
+        } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                let items = get_or_create_items_list(&map)?;
+                let mut target_map = None;
+                for idx in (0..items.len()).rev() {
+                    if let Some(ValueOrContainer::Container(c)) = items.get(idx)
+                        && let Ok(im) = c.into_map()
+                        && let Some(ValueOrContainer::Value(LoroValue::String(t))) = im.get("type")
+                        && t.as_str() == "plan"
+                    {
+                        target_map = Some(im);
+                        break;
+                    }
+                }
+                let plan_map = match target_map {
+                    Some(existing) => existing,
+                    None => {
+                        let created = items
+                            .push_container(LoroMap::new())
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        created
+                            .insert("type", "plan")
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        created
+                    }
+                };
+                plan_map
+                    .insert("entries", json_to_loro_value(&Value::Array(plan_entries.clone())))
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
         LoroSessionDocMutation::FinishAssistantTurn {

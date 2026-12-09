@@ -58,6 +58,7 @@ struct WarmLoroAgent {
 struct SessionSlot {
     fsm: LoroRunnerMachine,
     warm: Option<WarmLoroAgent>,
+    interrupt_cancel: bool,
 }
 
 impl SessionSlot {
@@ -65,6 +66,7 @@ impl SessionSlot {
         Self {
             fsm: LoroRunnerMachine::new(session_id),
             warm: None,
+            interrupt_cancel: false,
         }
     }
 }
@@ -520,6 +522,7 @@ impl LoroSessionRunner {
                             &workspace_id,
                             &info.session_id,
                             cancel_marker,
+                            true,
                         );
                     }
                     let needs_check = (info.latest_user_msg_id.is_some()
@@ -545,7 +548,13 @@ impl LoroSessionRunner {
                 .await
                 {
                     if let Some(cancel_id) = ctrl.cancel_request_id {
-                        self.maybe_apply_cancel_marker(&workspace_id, &session_id, &cancel_id);
+                        let pause_inbox = ctrl.cancel_pause_inbox.unwrap_or(true);
+                        self.maybe_apply_cancel_marker(
+                            &workspace_id,
+                            &session_id,
+                            &cancel_id,
+                            pause_inbox,
+                        );
                     }
                     for (req_id, outcome) in ctrl.resolved_permissions {
                         let pending = {
@@ -582,6 +591,7 @@ impl LoroSessionRunner {
         workspace_id: &WorkspaceId,
         session_id: &str,
         marker: &str,
+        pause_inbox: bool,
     ) {
         if marker.trim().is_empty() {
             return;
@@ -603,6 +613,7 @@ impl LoroSessionRunner {
                 .iter()
                 .any(|e| matches!(e, LoroRunnerEffect::SendAcpCancel))
             {
+                guard.interrupt_cancel = !pause_inbox;
                 guard.warm.as_ref().map(|w| Arc::clone(&w.port))
             } else {
                 None
@@ -678,18 +689,32 @@ impl LoroSessionRunner {
                 )
             };
 
+            let is_roost = meta.history_backend.as_deref() == Some("roost");
             if let Some(turn) = next_turn {
                 self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
                     .await;
-                let was_cancelled = slot.lock().fsm.last_turn_was_cancelled();
-                skip_auto_promote = was_cancelled;
-                if !was_cancelled && self.promote_first_queued(&workspace_id, &session_id).await {
+                let (was_cancelled, was_interrupt) = {
+                    let mut guard = slot.lock();
+                    let cancelled = guard.fsm.last_turn_was_cancelled();
+                    let interrupt = std::mem::take(&mut guard.interrupt_cancel);
+                    (cancelled, interrupt)
+                };
+                skip_auto_promote = was_cancelled && !was_interrupt;
+                if !skip_auto_promote
+                    && self
+                        .promote_first_queued(&workspace_id, &session_id, is_roost)
+                        .await
+                {
                     continue;
                 }
                 continue;
             }
 
-            if !skip_auto_promote && self.promote_first_queued(&workspace_id, &session_id).await {
+            if !skip_auto_promote
+                && self
+                    .promote_first_queued(&workspace_id, &session_id, is_roost)
+                    .await
+            {
                 continue;
             }
 
@@ -718,7 +743,12 @@ impl LoroSessionRunner {
             .log_debug_if_err("loro_runner.drain_exit_fsm");
     }
 
-    async fn promote_first_queued(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+    async fn promote_first_queued(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+    ) -> bool {
         let dp_q = Arc::clone(&self.data_plane);
         let ws_q = workspace_id.clone();
         let sid_q = session_id.to_string();
@@ -728,6 +758,7 @@ impl LoroSessionRunner {
             dp_q.mutate_loro_session_doc(
                 &ws_q,
                 &sid_q,
+                is_roost,
                 &LoroSessionDocMutation::PromoteFirstQueuedMessage {
                     new_turn_id,
                     timestamp: ts,
@@ -739,6 +770,11 @@ impl LoroSessionRunner {
         .and_then(Result::ok)
         .flatten();
         if let Some(promoted_id) = promoted {
+            if is_roost
+                && let Some(cb) = self.roost_mutated.read().clone()
+            {
+                cb(workspace_id, session_id);
+            }
             let mut fields = BTreeMap::new();
             fields.insert("latestUserMsgId".to_string(), json!(promoted_id));
             self.data_plane
@@ -765,11 +801,12 @@ impl LoroSessionRunner {
         let ws = workspace_id.clone();
         let mid = self.deps.machine_id.0.clone();
         let target = session_id.to_string();
-        tokio::task::spawn_blocking(move || dp.list_machine_sessions_needing_dispatch(&ws, &mid))
+        tokio::task::spawn_blocking(move || dp.read_session_meta_entry(&ws, &target))
             .await
             .ok()
             .and_then(Result::ok)
-            .and_then(|list| list.into_iter().find(|s| s.session_id == target))
+            .flatten()
+            .filter(|info| info.machine_id == mid)
     }
 
     fn build_mcp_mounts(
@@ -898,6 +935,7 @@ impl LoroSessionRunner {
         turn: LoroPendingUserTurn,
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
+        let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
         let assistant_id = format!("assistant-{turn_id}");
         let doc_room = DataPlaneRoom::Doc {
@@ -937,6 +975,7 @@ impl LoroSessionRunner {
             self.mutate_doc(
                 workspace_id,
                 session_id,
+                is_roost,
                 LoroSessionDocMutation::SetUserTurnStatus {
                     turn_id: turn_id.clone(),
                     status: "processing".to_string(),
@@ -965,6 +1004,7 @@ impl LoroSessionRunner {
             self.mutate_doc(
                 workspace_id,
                 session_id,
+                is_roost,
                 LoroSessionDocMutation::EnsureAssistantTurn {
                     assistant_id: assistant_id.clone(),
                     user_turn_id: turn_id.clone(),
@@ -998,6 +1038,7 @@ impl LoroSessionRunner {
                 self.finish_turn_with_outcome(
                     workspace_id,
                     session_id,
+                    is_roost,
                     &turn_id,
                     &assistant_id,
                     "failed",
@@ -1080,6 +1121,7 @@ impl LoroSessionRunner {
             self.finish_turn_with_outcome(
                 workspace_id,
                 session_id,
+                is_roost,
                 &turn_id,
                 &assistant_id,
                 "failed",
@@ -1099,7 +1141,7 @@ impl LoroSessionRunner {
             tokio::select! {
                 _ = flush_ticker.tick() => {
                     if !thought_buf.is_empty() || !text_buf.is_empty() {
-                        self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                        self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
                     }
                 }
                 maybe_ev = ev_rx.recv() => {
@@ -1110,7 +1152,7 @@ impl LoroSessionRunner {
                     match ev {
                         AcpInboundEvent::MessageChunk { text } => {
                             if !thought_buf.is_empty() {
-                                self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
                             let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                             slot.lock()
@@ -1121,7 +1163,7 @@ impl LoroSessionRunner {
                         }
                         AcpInboundEvent::ThoughtChunk { text } => {
                             if !text_buf.is_empty() {
-                                self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
                             let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                             slot.lock()
@@ -1139,11 +1181,13 @@ impl LoroSessionRunner {
                             raw_output,
                             content,
                         } => {
-                            self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                             drop(
                                 self.mutate_doc(
                                     workspace_id,
                                     session_id,
+                                    is_roost,
                                     LoroSessionDocMutation::UpsertAssistantToolCall {
                                         assistant_id: assistant_id.clone(),
                                         tool_call_id,
@@ -1154,6 +1198,23 @@ impl LoroSessionRunner {
                                         raw_output,
                                         content,
                                         permission_request: None,
+                                        now_ms,
+                                    },
+                                )
+                                .await,
+                            );
+                            self.notify_room(&workspace_id.0, doc_room.clone());
+                        }
+                        AcpInboundEvent::PlanUpdated { entries } => {
+                            self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            drop(
+                                self.mutate_doc(
+                                    workspace_id,
+                                    session_id,
+                                    is_roost,
+                                    LoroSessionDocMutation::UpsertAssistantPlan {
+                                        assistant_id: assistant_id.clone(),
+                                        entries,
                                     },
                                 )
                                 .await,
@@ -1171,9 +1232,9 @@ impl LoroSessionRunner {
                                 session_id: session_id.to_string(),
                                 request_id: request_id.clone(),
                             });
-                            self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                             {
-                                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                                 slot.lock()
                                     .fsm
                                     .step(
@@ -1193,6 +1254,7 @@ impl LoroSessionRunner {
                                 self.mutate_doc(
                                     workspace_id,
                                     session_id,
+                                    is_roost,
                                     LoroSessionDocMutation::UpsertAssistantToolCall {
                                         assistant_id: assistant_id.clone(),
                                         tool_call_id,
@@ -1203,6 +1265,7 @@ impl LoroSessionRunner {
                                         raw_output: None,
                                         content: None,
                                         permission_request: Some(pr),
+                                        now_ms,
                                     },
                                 )
                                 .await,
@@ -1216,7 +1279,7 @@ impl LoroSessionRunner {
                             self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
                         }
                         AcpInboundEvent::PromptFinished { stop_reason } => {
-                            self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             let cancelled = stop_reason == "cancelled"
                                 || slot.lock().fsm.is_cancelling();
                             if cancelled {
@@ -1225,14 +1288,14 @@ impl LoroSessionRunner {
                             break ("handled", None);
                         }
                         AcpInboundEvent::PromptFailed { message } => {
-                            self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             break ("failed", Some(message));
                         }
                         AcpInboundEvent::ProcessExited {
                             exit_code,
                             prompt_was_in_flight,
                         } => {
-                            self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            self.flush_buffers(workspace_id, session_id, is_roost, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             self.drop_warm_agent(slot);
                             if slot.lock().fsm.is_cancelling() {
                                 break ("canceled", None);
@@ -1260,6 +1323,7 @@ impl LoroSessionRunner {
         self.finish_turn_with_outcome(
             workspace_id,
             session_id,
+            is_roost,
             &turn_id,
             &assistant_id,
             final_status,
@@ -1353,6 +1417,7 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
+        is_roost: bool,
         assistant_id: &str,
         thought_buf: &mut String,
         text_buf: &mut String,
@@ -1364,6 +1429,7 @@ impl LoroSessionRunner {
                 self.mutate_doc(
                     workspace_id,
                     session_id,
+                    is_roost,
                     LoroSessionDocMutation::AppendAssistantThought {
                         assistant_id: assistant_id.to_string(),
                         text: chunk,
@@ -1379,6 +1445,7 @@ impl LoroSessionRunner {
                 self.mutate_doc(
                     workspace_id,
                     session_id,
+                    is_roost,
                     LoroSessionDocMutation::AppendAssistantText {
                         assistant_id: assistant_id.to_string(),
                         text: chunk,
@@ -1403,6 +1470,7 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
+        is_roost: bool,
         turn_id: &str,
         assistant_id: &str,
         user_status: &str,
@@ -1414,6 +1482,7 @@ impl LoroSessionRunner {
             self.mutate_doc(
                 workspace_id,
                 session_id,
+                is_roost,
                 LoroSessionDocMutation::FinishAssistantTurn {
                     assistant_id: assistant_id.to_string(),
                     ended_at: ended_ms,
@@ -1426,6 +1495,7 @@ impl LoroSessionRunner {
             self.mutate_doc(
                 workspace_id,
                 session_id,
+                is_roost,
                 LoroSessionDocMutation::SetUserTurnStatus {
                     turn_id: turn_id.to_string(),
                     status: user_status.to_string(),
@@ -1474,25 +1544,17 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
+        is_roost: bool,
         mutation: LoroSessionDocMutation,
     ) -> Option<String> {
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
-        let res = tokio::task::spawn_blocking(move || {
-            let is_roost = dp
-                .read_session_meta_entry(&ws, &sid)
-                .ok()
-                .flatten()
-                .and_then(|m| m.history_backend)
-                .as_deref()
-                == Some("roost");
-            let out = dp.mutate_loro_session_doc(&ws, &sid, &mutation);
-            (is_roost, out)
+        let out = tokio::task::spawn_blocking(move || {
+            dp.mutate_loro_session_doc(&ws, &sid, is_roost, &mutation)
         })
         .await
-        .ok();
-        let (is_roost, out) = res?;
+        .ok()?;
         if is_roost
             && out.is_ok()
             && let Some(cb) = self.roost_mutated.read().clone()

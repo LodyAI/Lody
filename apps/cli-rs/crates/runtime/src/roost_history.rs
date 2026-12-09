@@ -49,14 +49,10 @@ impl RoostHistoryService {
     }
 
     pub(crate) fn notify_external_change(&self, workspace_id: &WorkspaceId, session_id: &SessionId) {
-        let count = self
-            .data_plane
-            .read()
-            .as_ref()
-            .and_then(|dp| dp.roost_read_raw_entries(workspace_id, &session_id.0).ok())
-            .map(|entries| entries.len())
-            .unwrap_or(0);
-        let revision = self.bump_revision(workspace_id, session_id, count);
+        let revision = self.bump_revision(workspace_id, session_id, 0);
+        if self.subscriptions.lock().is_empty() {
+            return;
+        }
         self.publish_revision(workspace_id, session_id, revision);
     }
 

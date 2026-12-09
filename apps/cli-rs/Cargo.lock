@@ -1982,6 +1982,7 @@ dependencies = [
  "lody-ports",
  "lody-telemetry",
  "parking_lot",
+ "percent-encoding",
  "portable-pty",
  "reqwest 0.13.5",
  "serde",

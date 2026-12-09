@@ -118,6 +118,17 @@ pub fn v2_initialize_params(include_auth_elicitation: bool) -> Value {
         "mcpTransports".to_string(),
         json!({ "acp": true, "http": true, "stdio": true }),
     );
+    let mut v1_caps = serde_json::Map::new();
+    if include_auth_elicitation {
+        v1_caps.insert(
+            "auth".to_string(),
+            json!({
+                "terminal": false,
+                "_meta": { "lody": { "credentialForm": { "version": 1 } } },
+            }),
+        );
+        v1_caps.insert("elicitation".to_string(), json!({ "form": {}, "url": {} }));
+    }
     json!({
         "protocolVersion": 2,
         "info": {
@@ -126,6 +137,12 @@ pub fn v2_initialize_params(include_auth_elicitation: bool) -> Value {
             "version": "2.0.0",
         },
         "capabilities": Value::Object(caps),
+        "clientCapabilities": Value::Object(v1_caps),
+        "clientInfo": {
+            "name": "lody",
+            "title": "Lody",
+            "version": "1",
+        },
     })
 }
 

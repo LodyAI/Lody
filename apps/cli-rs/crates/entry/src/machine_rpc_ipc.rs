@@ -249,11 +249,15 @@ pub(crate) async fn handle_machine_rpc(
                     "missing params.sessionId",
                 ));
             }
+            let pause_inbox = params
+                .get("pauseInbox")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let service = Arc::clone(&st.service);
             let cmd = AppCommand::CancelSession {
                 workspace_id,
                 session_id: SessionId(sid_str.clone()),
-                pause_inbox: false,
+                pause_inbox,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {

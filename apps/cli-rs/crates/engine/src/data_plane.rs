@@ -30,11 +30,15 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionInputDispatch": 1,
         "sessionHistory": 5,
         "sessionHistoryIncremental": 2,
+        "sessionHistorySubscription": 1,
+        "sessionCancelPolicy": 1,
         "projectFolderSelection": 1,
         "projectFileRoots": 1,
         "localProjectBranchListing": 1,
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
+        "localProjectFileSearch": 1,
+        "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
         "sessionDirectoryListing": 1,
         "schedules": 4,
@@ -593,9 +597,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
+        is_roost: bool,
         mutation: &lody_ports::LoroSessionDocMutation,
     ) -> PortResult<Option<String>> {
-        crate::session_loro::mutate_loro_session_doc(self, workspace_id, session_id, mutation)
+        crate::session_loro::mutate_loro_session_doc(
+            self,
+            workspace_id,
+            session_id,
+            is_roost,
+            mutation,
+        )
     }
 
     fn drain_machine_flock_session_commands(

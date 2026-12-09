@@ -276,6 +276,7 @@ impl AcpEventSink for ActorAcpSink {
             }),
             AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
+            | AcpInboundEvent::PlanUpdated { .. }
             | AcpInboundEvent::PermissionOptions { .. } => None,
             AcpInboundEvent::PromptFailed { message } => Some(KernelEvent::AgentCrashed {
                 generation,

@@ -423,6 +423,9 @@ pub enum AcpInboundEvent {
         raw_output: Option<Value>,
         content: Option<Value>,
     },
+    PlanUpdated {
+        entries: Vec<Value>,
+    },
     PermissionRequest {
         request_id: String,
         tool_call_id: String,
