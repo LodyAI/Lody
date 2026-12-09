@@ -11,8 +11,8 @@ pub mod redact;
 pub use config::TelemetryConfig;
 pub use daily_log::{
     ClockFn, DEFAULT_MAX_FILE_BYTES, DEFAULT_RETENTION_DAYS, DEFAULT_RETENTION_MS, DailyLogWriter,
-    DailyTextLogLayer, MAX_LOG_MESSAGE_CHARS, cleanup_expired_logs, daily_log_file_name,
-    format_daily_log_line, format_iso_utc_timestamp, format_local_log_date,
+    DailyTextLogLayer, MAX_LOG_MESSAGE_CHARS, append_daily_log_sync, cleanup_expired_logs,
+    daily_log_file_name, format_daily_log_line, format_iso_utc_timestamp, format_local_log_date,
     is_managed_log_file_name, parse_daily_log_name, pick_daily_log_append_name,
 };
 pub use fields::{
@@ -159,6 +159,7 @@ mod tests {
                 target: "lody_backend::cloud_bridge",
                 "reconnecting with Authorization: Bearer secret_token_123456"
             );
+            Err::<(), &str>("synthetic debug observe failure").log_debug_if_err("test.observe_dbg");
             emit_parity_event(&ParityTraceEvent::TurnAdmitted {
                 workspace_id: "ws-alpha".to_string(),
                 session_id: "sess-42".to_string(),
@@ -185,7 +186,20 @@ mod tests {
 
         assert!(combined_day1.contains("[INFO] [W:ws-alpha] [S-sess-42] [lody_daemon::lifecycle] daemon started"));
         assert!(combined_day1.contains("[DEBUG] [W:ws-alpha] [S-sess-42] [lody_backend::cloud_bridge] reconnecting with Authorization: Bearer [REDACTED]"));
+        assert!(combined_day1.contains("op=test.observe_dbg"));
+        assert!(combined_day1.contains("synthetic debug observe failure"));
         assert!(combined_day1.contains("[DEBUG] [W:ws-alpha] [S-sess-42] [lody_daemon::turn] turn admitted"));
+
+        assert!(append_daily_log_sync(
+            &log_dir,
+            day2_ms,
+            &tracing::Level::ERROR,
+            "lody_daemon::panic",
+            "[process-fatal] bearer=Bearer sync_secret_999",
+        ));
+        let day2_text_after_sync = fs::read_to_string(&day2_file).expect("read day2 sync");
+        assert!(day2_text_after_sync.contains("[ERROR] [lody_daemon::panic] [process-fatal]"));
+        assert!(!day2_text_after_sync.contains("sync_secret_999"));
         assert!(!combined_day1.contains("secret_token_123456"));
         assert!(!combined_day1.contains("third-party noisy debug"));
         assert!(!combined_day1.contains("presence published"));

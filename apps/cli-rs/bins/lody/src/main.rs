@@ -292,19 +292,53 @@ fn main() -> ExitCode {
         plan,
         DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner
     );
+    let process_scope = match plan {
+        DispatchPlan::RunDaemonRunner => "lody_daemon::runner",
+        _ => "lody_daemon::process",
+    };
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+    let started_at_ms = clock.now_epoch_ms().as_i64();
+    let daemon_log_dir = is_foreground_daemon.then(|| effective_data_dir.join("logs"));
     let telemetry_clock = Arc::clone(&clock);
     let _telemetry_guard = lody_telemetry::init_telemetry(lody_telemetry::TelemetryConfig {
         level: host_env.log_level.clone(),
         trace_enabled: host_env.log_trace,
-        log_dir: is_foreground_daemon.then(|| effective_data_dir.join("logs")),
+        log_dir: daemon_log_dir.clone(),
         stderr_enabled: is_foreground_daemon
             && (host_env.log_level.is_some() || host_env.log_trace),
         trace_events_path: host_env.trace_events_path.clone(),
         now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
         ..lody_telemetry::TelemetryConfig::default()
     });
+    let record_daemon_exit = |code: i32, reason: Option<&str>| {
+        if let Some(log_dir) = &daemon_log_dir {
+            let now_ms = clock.now_epoch_ms().as_i64();
+            let uptime_ms = now_ms.saturating_sub(started_at_ms);
+            let level = if code == 0 {
+                lody_telemetry::tracing::Level::INFO
+            } else {
+                lody_telemetry::tracing::Level::ERROR
+            };
+            let msg = match reason {
+                Some(r) => format!(
+                    "[process-exit] exiting with code={code} pid={} uptimeMs={uptime_ms} reason={r}",
+                    std::process::id()
+                ),
+                None => format!(
+                    "[process-exit] exiting with code={code} pid={} uptimeMs={uptime_ms}",
+                    std::process::id()
+                ),
+            };
+            lody_telemetry::append_daily_log_sync(
+                log_dir,
+                now_ms,
+                &level,
+                process_scope,
+                &msg,
+            );
+        }
+    };
 
     match plan {
         DispatchPlan::PrintVersion => ExitCode::SUCCESS,
@@ -330,7 +364,9 @@ fn main() -> ExitCode {
             let current_exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("resolve current_exe: {err}");
+                    let msg = format!("resolve current_exe: {err}");
+                    record_daemon_exit(1, Some(&msg));
+                    eprintln!("{msg}");
                     return ExitCode::FAILURE;
                 }
             };
@@ -340,8 +376,12 @@ fn main() -> ExitCode {
                 env!("CARGO_PKG_VERSION"),
                 clock.as_ref(),
             ) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => {
+                    record_daemon_exit(0, None);
+                    ExitCode::SUCCESS
+                }
                 Err(err) => {
+                    record_daemon_exit(1, Some(&err.to_string()));
                     eprintln!("{err}");
                     ExitCode::FAILURE
                 }
@@ -444,7 +484,9 @@ fn main() -> ExitCode {
         }
         DispatchPlan::RunDaemonForeground => {
             if probe_live_daemon(&effective_data_dir).is_some() {
-                eprintln!("a live lody daemon already owns {:?}", effective_data_dir);
+                let msg = format!("a live lody daemon already owns {:?}", effective_data_dir);
+                record_daemon_exit(1, Some(&msg));
+                eprintln!("{msg}");
                 return ExitCode::FAILURE;
             }
             let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
@@ -453,11 +495,12 @@ fn main() -> ExitCode {
             {
                 Ok(rt) => rt,
                 Err(err) => {
+                    record_daemon_exit(1, Some(&err.to_string()));
                     eprintln!("{err}");
                     return ExitCode::FAILURE;
                 }
             };
-            tokio_rt.block_on(async move {
+            let exit_res = tokio_rt.block_on(async {
                 let (runtime, data_plane) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
@@ -467,10 +510,7 @@ fn main() -> ExitCode {
                     Arc::clone(&ids),
                 ) {
                     Ok((rt, dp)) => (Arc::new(rt), dp),
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::FAILURE;
-                    }
+                    Err(err) => return Err(err.to_string()),
                 };
                 let home_dir = host_env
                     .home_dir
@@ -478,7 +518,7 @@ fn main() -> ExitCode {
                     .unwrap_or_else(|| effective_data_dir.clone());
                 let remote_sync = build_remote_sync_bridge(&host_env, &effective_data_dir);
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
-                let res = serve_local_daemon_with_remote_sync(
+                serve_local_daemon_with_remote_sync(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
@@ -488,15 +528,20 @@ fn main() -> ExitCode {
                     Some(data_plane),
                     remote_sync,
                 )
-                .await;
-                match res {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(err) => {
-                        eprintln!("{err}");
-                        ExitCode::FAILURE
-                    }
+                .await
+                .map_err(|err| err.to_string())
+            });
+            match exit_res {
+                Ok(()) => {
+                    record_daemon_exit(0, None);
+                    ExitCode::SUCCESS
                 }
-            })
+                Err(err) => {
+                    record_daemon_exit(1, Some(&err));
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         DispatchPlan::OneShot(OneShotAction::MachineRestoreId { machine_id, json }) => {
             let active_host_pid = probe_live_daemon(&effective_data_dir).map(|m| m.pid);

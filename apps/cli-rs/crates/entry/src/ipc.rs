@@ -315,6 +315,7 @@ async fn handle_daemon_shutdown(
     headers: HeaderMap,
 ) -> Result<Json<lody_wire::DaemonShutdownResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
+    lody_telemetry::tracing::info!("received /daemon-shutdown request; shutting down daemon");
     st.shutdown.notify_waiters();
     Ok(Json(lody_wire::DaemonShutdownResponse { ok: true }))
 }
@@ -1727,6 +1728,7 @@ pub async fn serve_local_daemon_with_remote_sync(
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                lody_telemetry::tracing::info!("received SIGINT; shutting down daemon");
                 signal_shutdown.notify_waiters();
             }
             _ = async {
@@ -1736,6 +1738,7 @@ pub async fn serve_local_daemon_with_remote_sync(
                     std::future::pending::<()>().await;
                 }
             } => {
+                lody_telemetry::tracing::info!("received SIGTERM; shutting down daemon");
                 signal_shutdown.notify_waiters();
             }
         }

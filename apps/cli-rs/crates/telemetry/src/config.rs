@@ -17,6 +17,7 @@ const LODY_TARGETS: &[&str] = &[
     "lody_worktree",
     "lody_sandbox",
     "lody_wire",
+    "lody_telemetry",
 ];
 
 #[derive(Clone)]

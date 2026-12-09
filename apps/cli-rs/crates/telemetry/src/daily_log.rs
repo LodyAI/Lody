@@ -503,6 +503,37 @@ pub fn format_daily_log_line(
     line
 }
 
+pub fn append_daily_log_sync(
+    log_dir: &Path,
+    now_epoch_ms: i64,
+    level: &Level,
+    scope: &str,
+    message: &str,
+) -> bool {
+    if fs::create_dir_all(log_dir).is_err() {
+        return false;
+    }
+    let date = format_local_log_date(now_epoch_ms);
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(log_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    let (file_name, _) = pick_daily_log_append_name(&names, &date);
+    let path = log_dir.join(file_name);
+    let line = format_daily_log_line(now_epoch_ms, level, None, None, scope, message);
+    let Ok(mut file) = open_append_file(&path) else {
+        return false;
+    };
+    if file.write_all(line.as_bytes()).is_err() {
+        return false;
+    }
+    file.flush().is_ok()
+}
+
 pub struct DailyTextLogLayer<W> {
     writer: Mutex<W>,
     clock: ClockFn,

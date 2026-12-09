@@ -247,6 +247,12 @@ pub fn execute_managed_upgrade_step(
     clock: &dyn ClockPort,
 ) -> PortResult<UpgradeOutcomeRecord> {
     if let Err(err) = verify_release_binary(&op.candidate) {
+        lody_telemetry::tracing::warn!(
+            operation_id = %op.operation_id,
+            candidate_version = %op.candidate.version,
+            error = %err.message,
+            "daemon upgrade candidate verification failed"
+        );
         let outcome = UpgradeOutcomeRecord {
             operation_id: op.operation_id,
             outcome: UpgradeOutcomeKind::PreparationFailed,
@@ -271,6 +277,11 @@ pub fn execute_managed_upgrade_step(
     if let Some(child) = active_child.as_mut()
         && !request_graceful_stop_and_confirm(&cfg.data_dir, child, cfg.drain_timeout, clock)
     {
+        lody_telemetry::tracing::warn!(
+            operation_id = %op.operation_id,
+            running_version = %state.current_release.version,
+            "daemon upgrade drain failed: previous daemon termination unconfirmed"
+        );
         let outcome = UpgradeOutcomeRecord {
             operation_id: op.operation_id,
             outcome: UpgradeOutcomeKind::DrainFailed,
@@ -315,6 +326,11 @@ pub fn execute_managed_upgrade_step(
     }
 
     if candidate_healthy {
+        lody_telemetry::tracing::info!(
+            operation_id = %op.operation_id,
+            version = %op.candidate.version,
+            "daemon upgrade applied"
+        );
         state.current_release = op.candidate.clone();
         state.last_healthy_release = Some(op.candidate.clone());
         state.pending_upgrade = None;
@@ -342,6 +358,12 @@ pub fn execute_managed_upgrade_step(
                 *active_child = Some(rollback_child);
                 state.current_release = previous_healthy.clone();
                 state.pending_upgrade = None;
+                lody_telemetry::tracing::warn!(
+                    operation_id = %op.operation_id,
+                    rolled_back_to = %previous_healthy.version,
+                    reason = %candidate_failure_reason,
+                    "daemon upgrade rolled back to previous healthy release"
+                );
                 let outcome = UpgradeOutcomeRecord {
                     operation_id: op.operation_id,
                     outcome: UpgradeOutcomeKind::RolledBack,
@@ -359,6 +381,11 @@ pub fn execute_managed_upgrade_step(
                     Duration::from_secs(2),
                     clock,
                 );
+                lody_telemetry::tracing::error!(
+                    operation_id = %op.operation_id,
+                    reason = %candidate_failure_reason,
+                    "daemon upgrade rollback failed health check"
+                );
                 state.pending_upgrade = None;
                 let outcome = UpgradeOutcomeRecord {
                     operation_id: op.operation_id,
@@ -375,6 +402,12 @@ pub fn execute_managed_upgrade_step(
             }
         }
         Err(err) => {
+            lody_telemetry::tracing::error!(
+                operation_id = %op.operation_id,
+                reason = %candidate_failure_reason,
+                rollback_error = %err.message,
+                "daemon upgrade rollback spawn failed"
+            );
             state.pending_upgrade = None;
             let outcome = UpgradeOutcomeRecord {
                 operation_id: op.operation_id,
@@ -421,6 +454,11 @@ pub fn run_daemon_runner_foreground(
         health_timeout: Duration::from_secs(10),
     };
 
+    lody_telemetry::tracing::info!(
+        version = %state.current_release.version,
+        pid = std::process::id(),
+        "daemon runner watchdog started"
+    );
     let mut active_child = Some(spawn_release_child(&state.current_release, &cfg)?);
     loop {
         if let Ok(Some(disk_state)) = load_runner_state(data_dir)
@@ -442,8 +480,13 @@ pub fn run_daemon_runner_foreground(
             && let Ok(Some(status)) = child.try_wait()
         {
             if status.success() {
+                lody_telemetry::tracing::info!("supervised daemon exited cleanly");
                 return Ok(());
             }
+            lody_telemetry::tracing::error!(
+                status = %status,
+                "supervised daemon exited unexpectedly"
+            );
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 format!("supervised daemon exited with status {status}"),

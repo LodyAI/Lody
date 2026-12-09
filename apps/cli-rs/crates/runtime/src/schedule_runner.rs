@@ -659,6 +659,13 @@ pub async fn tick_workspace_schedules(
 
         match dispatch_res {
             Ok(()) => {
+                lody_telemetry::tracing::info!(
+                    workspace_id = %workspace_id.0,
+                    schedule_id = %run.schedule_id,
+                    run_key = %run.run_key,
+                    session_id = %target_session_id.0,
+                    "dispatched scheduled run"
+                );
                 mark_run_state(
                     runtime,
                     &run.run_key,
@@ -673,6 +680,14 @@ pub async fn tick_workspace_schedules(
                 ));
             }
             Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    schedule_id = %run.schedule_id,
+                    run_key = %run.run_key,
+                    session_id = %target_session_id.0,
+                    error = %err.message,
+                    "scheduled run dispatch failed"
+                );
                 if err.message.contains("E2EE_MACHINE_SIGNING_UNAVAILABLE") {
                     let retry_at = now_ms.saturating_add(AUTH_RETRY_DELAY_MS);
                     if let Some(obj) = payload.as_object_mut() {

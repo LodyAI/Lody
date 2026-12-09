@@ -1292,6 +1292,12 @@ pub(crate) fn install_acp_binary_deduped(
         }
     };
 
+    lody_telemetry::tracing::info!(
+        agent_type = agent_type,
+        version = %archive.version,
+        platform_arch = %archive.platform_arch,
+        "starting managed acp binary install"
+    );
     let outcome = match run_install_uncached(
         source,
         install_root,
@@ -1302,31 +1308,44 @@ pub(crate) fn install_acp_binary_deduped(
         registry.ids.as_ref(),
         &emit,
     ) {
-            Ok(ok) => ok,
-            Err(err) => {
-                emit(AcpBinaryProgress {
-                    agent_type: agent_type.to_string(),
-                    status: "error".to_string(),
-                    downloaded_bytes: None,
-                    total_bytes: Some(archive.size),
-                    percent: None,
-                    platform_arch: Some(archive.platform_arch.clone()),
-                    version: Some(archive.version.clone()),
-                    current: None,
-                    required: None,
-                    command: None,
-                    error: Some(err.message.clone()),
-                });
-                AcpBinaryInstallOutcome {
-                    agent_type: agent_type.to_string(),
-                    success: false,
-                    command: None,
-                    install_path: None,
-                    version: None,
-                    error: Some(err.message),
-                }
+        Ok(ok) => {
+            lody_telemetry::tracing::info!(
+                agent_type = agent_type,
+                version = %archive.version,
+                "managed acp binary installed"
+            );
+            ok
+        }
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                agent_type = agent_type,
+                version = %archive.version,
+                error = %err.message,
+                "managed acp binary install failed"
+            );
+            emit(AcpBinaryProgress {
+                agent_type: agent_type.to_string(),
+                status: "error".to_string(),
+                downloaded_bytes: None,
+                total_bytes: Some(archive.size),
+                percent: None,
+                platform_arch: Some(archive.platform_arch.clone()),
+                version: Some(archive.version.clone()),
+                current: None,
+                required: None,
+                command: None,
+                error: Some(err.message.clone()),
+            });
+            AcpBinaryInstallOutcome {
+                agent_type: agent_type.to_string(),
+                success: false,
+                command: None,
+                install_path: None,
+                version: None,
+                error: Some(err.message),
             }
-        };
+        }
+    };
 
     {
         let mut st = slot.0.lock().expect("slot lock");

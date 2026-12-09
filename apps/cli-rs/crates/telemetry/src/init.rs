@@ -1,14 +1,55 @@
 use crate::config::TelemetryConfig;
-use crate::daily_log::{ClockFn, DailyLogWriter, DailyTextLogLayer};
+use crate::daily_log::{ClockFn, DailyLogWriter, DailyTextLogLayer, append_daily_log_sync};
 use crate::parity_trace::ParityTraceLayer;
 use std::fs;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Once};
+use tracing::Level;
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::Layer;
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::Layer;
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_panic_hook(log_dir: PathBuf, clock: ClockFn) {
+    PANIC_HOOK_ONCE.call_once(move || {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("unnamed");
+            let bt = std::backtrace::Backtrace::capture();
+            let msg = format!(
+                "[process-fatal] panic pid={} thread={} location={} payload={} backtrace={}",
+                std::process::id(),
+                thread_name,
+                location,
+                payload,
+                bt
+            );
+            append_daily_log_sync(
+                &log_dir,
+                (clock)(),
+                &Level::ERROR,
+                "lody_daemon::panic",
+                &msg,
+            );
+            prev(info);
+        }));
+    });
+}
 
 pub struct TelemetryGuard {
     _file_guard: Option<WorkerGuard>,
@@ -26,6 +67,7 @@ pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
 
     let (file_layer, file_guard) = match config.log_dir.as_deref() {
         Some(dir) if fs::create_dir_all(dir).is_ok() => {
+            install_panic_hook(dir.to_path_buf(), Arc::clone(&clock));
             let writer = DailyLogWriter::new(
                 dir.to_path_buf(),
                 Arc::clone(&clock),
@@ -33,8 +75,8 @@ pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
                 config.retention_ms,
             );
             let (non_blocking, guard) = tracing_appender::non_blocking(writer);
-            let layer = DailyTextLogLayer::new(non_blocking, Arc::clone(&clock))
-                .with_filter(file_filter);
+            let layer =
+                DailyTextLogLayer::new(non_blocking, Arc::clone(&clock)).with_filter(file_filter);
             (Some(layer), Some(guard))
         }
         _ => (None, None),

@@ -27,11 +27,11 @@ pub use pty::PortablePtyManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use parking_lot::Mutex;
 use std::sync::{Arc, mpsc};
@@ -760,11 +760,41 @@ fn translate_antigravity_plan_update(
     PlanTranslation::Pass
 }
 
+const MAX_ACP_STDERR_TAIL_LINES: usize = 16;
+const MAX_ACP_STDERR_LINE_CHARS: usize = 512;
+
+fn is_acp_stderr_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || lower.contains("exception")
+        || lower.contains("traceback")
+        || lower.contains("unauthorized")
+        || lower.contains("econnrefused")
+        || lower.contains("enoent")
+        || lower.contains("status 401")
+        || lower.contains("status 403")
+        || lower.contains("status 500")
+}
+
+fn truncate_stderr_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= MAX_ACP_STDERR_LINE_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(MAX_ACP_STDERR_LINE_CHARS).collect();
+    out.push_str("...");
+    out
+}
+
 struct SharedProcessState {
     pid: u32,
+    adapter_id: String,
     is_antigravity: bool,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
+    stderr_tail: Mutex<VecDeque<String>>,
     pending_rpc: Mutex<HashMap<u64, mpsc::Sender<Result<Value, Value>>>>,
     steer_waiters: Mutex<HashMap<String, SteerWaiter>>,
     pending_permissions: Mutex<HashMap<String, Value>>,
@@ -784,6 +814,22 @@ struct SharedProcessState {
 }
 
 impl SharedProcessState {
+    fn record_stderr_line(&self, line: String) {
+        let mut tail = self.stderr_tail.lock();
+        if tail.len() >= MAX_ACP_STDERR_TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
+
+    fn stderr_summary(&self) -> String {
+        let tail = self.stderr_tail.lock();
+        if tail.is_empty() {
+            return String::new();
+        }
+        tail.iter().cloned().collect::<Vec<_>>().join(" | ")
+    }
+
     fn write_json(&self, payload: &Value) -> PortResult<()> {
         let mut guard = self.stdin.lock();
         let Some(stdin) = guard.as_mut() else {
@@ -889,6 +935,35 @@ impl SharedProcessState {
     }
 }
 
+fn run_stderr_reader(stderr: ChildStderr, shared: Arc<SharedProcessState>) {
+    let reader = BufReader::new(stderr);
+    for line_res in reader.lines() {
+        let Ok(raw_line) = line_res else {
+            break;
+        };
+        let line = truncate_stderr_line(&raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        shared.record_stderr_line(line.clone());
+        if is_acp_stderr_error_line(&line) {
+            lody_telemetry::tracing::warn!(
+                adapter_id = %shared.adapter_id,
+                pid = shared.pid,
+                stderr = %line,
+                "acp process stderr error"
+            );
+        } else {
+            lody_telemetry::tracing::debug!(
+                adapter_id = %shared.adapter_id,
+                pid = shared.pid,
+                stderr = %line,
+                "acp process stderr"
+            );
+        }
+    }
+}
+
 fn spawn_acp_process(
     spec: &AcpSpawnSpec,
     sink: Arc<dyn AcpEventSink>,
@@ -900,7 +975,7 @@ fn spawn_acp_process(
         .envs(&spec.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -909,6 +984,13 @@ fn spawn_acp_process(
     }
 
     let mut child = cmd.spawn().map_err(|e| {
+        lody_telemetry::tracing::warn!(
+            adapter_id = %spec.adapter_id,
+            command = %spec.command.display(),
+            cwd = %spec.cwd.display(),
+            error = %e,
+            "failed spawning acp process"
+        );
         PortError::new(
             PortErrorKind::Unavailable,
             format!("failed spawning acp {:?}: {e}", spec.command),
@@ -916,6 +998,14 @@ fn spawn_acp_process(
     })?;
 
     let pid = child.id();
+    lody_telemetry::tracing::debug!(
+        adapter_id = %spec.adapter_id,
+        command = %spec.command.display(),
+        pid = pid,
+        cwd = %spec.cwd.display(),
+        "spawned acp process"
+    );
+    let stderr = child.stderr.take();
     let stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
@@ -958,9 +1048,11 @@ fn spawn_acp_process(
     let is_antigravity = spec.adapter_id.to_ascii_lowercase().contains("antigravity");
     let shared = Arc::new(SharedProcessState {
         pid,
+        adapter_id: spec.adapter_id.clone(),
         is_antigravity,
         stdin: Mutex::new(Some(stdin)),
         child: Mutex::new(child),
+        stderr_tail: Mutex::new(VecDeque::with_capacity(MAX_ACP_STDERR_TAIL_LINES)),
         pending_rpc: Mutex::new(HashMap::new()),
         steer_waiters: Mutex::new(HashMap::new()),
         pending_permissions: Mutex::new(HashMap::new()),
@@ -979,6 +1071,10 @@ fn spawn_acp_process(
         next_rpc_id: AtomicU64::new(1),
     });
 
+    if let Some(stderr_pipe) = stderr {
+        let stderr_shared = Arc::clone(&shared);
+        thread::spawn(move || run_stderr_reader(stderr_pipe, stderr_shared));
+    }
     let reader_shared = Arc::clone(&shared);
     thread::spawn(move || run_stdout_reader(stdout, reader_shared, sink));
     Ok(shared)
@@ -1030,6 +1126,13 @@ impl StdioAcpSession {
                         data: rpc_err.get("data").cloned(),
                     };
                     if protocol::is_v2_downgrade_error(&err_obj) {
+                        lody_telemetry::tracing::warn!(
+                            adapter_id = %shared.adapter_id,
+                            pid = shared.pid,
+                            code = err_obj.code,
+                            message = %err_obj.message,
+                            "acp v2 initialize downgraded to v1"
+                        );
                         let v1_res = shared.call_blocking_tracked(
                             "initialize",
                             protocol::v1_initialize_params(false),
@@ -1156,7 +1259,16 @@ impl StdioAcpSession {
                             .unwrap_or(&existing_sid)
                             .to_string(),
                     ),
-                    Err(_) => None,
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            adapter_id = %shared.adapter_id,
+                            pid = shared.pid,
+                            resume_session_id = %existing_sid,
+                            error = %err,
+                            "acp session/resume failed; falling back to session/new"
+                        );
+                        None
+                    }
                 },
                 protocol_fsm::AcpSessionOpenMethod::New => None,
             };
@@ -1199,14 +1311,31 @@ impl StdioAcpSession {
                 protocol_version,
                 advertises_session_activity,
                 steer_capability,
-            )) => Ok(Self {
-                acp_session_id,
-                protocol_version,
-                advertises_session_activity,
-                steer_capability,
-                shared,
-            }),
+            )) => {
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %shared.adapter_id,
+                    pid = shared.pid,
+                    acp_session_id = %acp_session_id,
+                    protocol_version = ?protocol_version,
+                    "acp session handshake ready"
+                );
+                Ok(Self {
+                    acp_session_id,
+                    protocol_version,
+                    advertises_session_activity,
+                    steer_capability,
+                    shared,
+                })
+            }
             Err(err) => {
+                let stderr_tail = shared.stderr_summary();
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %shared.adapter_id,
+                    pid = shared.pid,
+                    error = %err,
+                    stderr_tail = %stderr_tail,
+                    "acp session handshake failed"
+                );
                 shared.terminate_child();
                 Err(err)
             }
@@ -1768,6 +1897,14 @@ fn run_stdout_reader(
                             .and_then(Value::as_str)
                             .unwrap_or("ACP prompt failed")
                             .to_string();
+                        let stderr_tail = shared.stderr_summary();
+                        lody_telemetry::tracing::warn!(
+                            adapter_id = %shared.adapter_id,
+                            pid = shared.pid,
+                            error = %message,
+                            stderr_tail = %stderr_tail,
+                            "acp prompt returned rpc error"
+                        );
                         sink.on_acp_event(AcpInboundEvent::PromptFailed { message });
                     } else {
                         let explicit_stop_reason = msg
@@ -1953,6 +2090,15 @@ fn run_stdout_reader(
         .wait()
         .ok()
         .and_then(|s| s.code());
+    let stderr_tail = shared.stderr_summary();
+    lody_telemetry::tracing::warn!(
+        adapter_id = %shared.adapter_id,
+        pid = shared.pid,
+        exit_code = ?exit_code,
+        prompt_was_in_flight = was_in_flight,
+        stderr_tail = %stderr_tail,
+        "acp process exited unexpectedly"
+    );
     sink.on_acp_event(AcpInboundEvent::ProcessExited {
         exit_code,
         prompt_was_in_flight: was_in_flight,

@@ -624,6 +624,13 @@ impl LoroSessionRunner {
                 .iter()
                 .any(|e| matches!(e, LoroRunnerEffect::SendAcpCancel))
             {
+                lody_telemetry::tracing::info!(
+                    workspace_id = %workspace_id.0,
+                    session_id = session_id,
+                    marker = marker,
+                    pause_inbox = pause_inbox,
+                    "canceling active turn"
+                );
                 guard.interrupt_cancel = !pause_inbox;
                 guard.warm.as_ref().map(|w| Arc::clone(&w.port))
             } else {
@@ -765,7 +772,7 @@ impl LoroSessionRunner {
         let sid_q = session_id.to_string();
         let new_turn_id = format!("queued-{}", self.deps.clock.now_epoch_ms().as_u64());
         let ts = self.deps.clock.now_iso_utc();
-        let promoted = tokio::task::spawn_blocking(move || {
+        let promoted = match tokio::task::spawn_blocking(move || {
             dp_q.mutate_loro_session_doc(
                 &ws_q,
                 &sid_q,
@@ -777,10 +784,34 @@ impl LoroSessionRunner {
             )
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
+        {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(err)) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    session_id = session_id,
+                    error = %err,
+                    "failed promoting queued inbox message"
+                );
+                None
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    session_id = session_id,
+                    error = %err,
+                    "promote queued inbox task join failed"
+                );
+                None
+            }
+        };
         if let Some(promoted_id) = promoted {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id = session_id,
+                promoted_id = %promoted_id,
+                "promoted queued inbox message"
+            );
             {
                 let slot = self.slot_for(&workspace_id.0, session_id);
                 let mut guard = slot.lock();
@@ -1051,6 +1082,14 @@ impl LoroSessionRunner {
         {
             Ok(pair) => pair,
             Err(err_msg) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    session_id = session_id,
+                    turn_id = %turn_id,
+                    adapter_id = %cfg.agent_type,
+                    error = %err_msg,
+                    "failed to start acp agent for turn"
+                );
                 self.finish_turn_with_outcome(
                     workspace_id,
                     session_id,
@@ -1494,6 +1533,15 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
         let ended_ms = self.deps.clock.now_epoch_ms().as_u64();
+        if user_status == "failed" {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                session_id = session_id,
+                turn_id = turn_id,
+                error = ?error_text,
+                "turn finished with failure"
+            );
+        }
         drop(
             self.mutate_doc(
                 workspace_id,

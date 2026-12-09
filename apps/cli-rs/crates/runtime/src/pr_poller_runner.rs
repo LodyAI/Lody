@@ -156,6 +156,15 @@ pub async fn poll_github_targets(
         let pr_snap = match pr_res {
             Ok(snap) => snap,
             Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %spec.workspace_id.0,
+                    session_id = %spec.session_id.0,
+                    repository = %repo,
+                    pr_number = *pr_number,
+                    error_kind = %err.kind,
+                    retry_after_ms = ?err.retry_after_ms,
+                    "github pr poll failed"
+                );
                 let prior_cd = runtime
                     .deps
                     .pr_poller_store

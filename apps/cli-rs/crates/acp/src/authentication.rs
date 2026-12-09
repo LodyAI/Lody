@@ -521,6 +521,12 @@ impl AcpAuthCoordinator {
                     .expect("auth map lock")
                     .insert(request.request_id.clone(), Arc::clone(&handle));
 
+                lody_telemetry::tracing::info!(
+                    agent_type = %cfg.agent_type,
+                    request_id = %request.request_id,
+                    method_id = ?method_id,
+                    "starting acp authentication"
+                );
                 let result = self.run_start(
                     registry,
                     version_cache,
@@ -533,6 +539,33 @@ impl AcpAuthCoordinator {
                     &handle,
                     on_progress,
                 );
+                match &result {
+                    Ok(outcome) if outcome.success => {
+                        lody_telemetry::tracing::info!(
+                            agent_type = %cfg.agent_type,
+                            request_id = %request.request_id,
+                            disposition = %outcome.disposition,
+                            "acp authentication finished"
+                        );
+                    }
+                    Ok(outcome) => {
+                        lody_telemetry::tracing::warn!(
+                            agent_type = %cfg.agent_type,
+                            request_id = %request.request_id,
+                            disposition = %outcome.disposition,
+                            error = ?outcome.error,
+                            "acp authentication did not succeed"
+                        );
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            agent_type = %cfg.agent_type,
+                            request_id = %request.request_id,
+                            error = %err,
+                            "acp authentication failed"
+                        );
+                    }
+                }
 
                 self.active
                     .lock()

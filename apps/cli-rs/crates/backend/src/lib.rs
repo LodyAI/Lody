@@ -120,6 +120,15 @@ pub(crate) fn classify_http_status_error(
         let bounded: String = body.trim().chars().take(240).collect();
         format!("{context} HTTP {status}: {bounded}")
     };
+    if !matches!(status.as_u16(), 404 | 409) {
+        lody_telemetry::tracing::warn!(
+            context = context,
+            status = status.as_u16(),
+            retry_after_ms = ?retry_after_ms,
+            detail = %detail,
+            "backend http request failed"
+        );
+    }
     match status.as_u16() {
         400 | 422 => lody_ports::PortError::with_code(lody_ports::ErrorCode::InvalidInput, detail),
         401 => lody_ports::PortError::auth_revoked(detail),
@@ -138,6 +147,13 @@ pub(crate) fn classify_http_status_error(
 
 pub(crate) fn classify_transport_error(context: &str, err: reqwest::Error) -> PortError {
     let detail = format!("{context}: {err}");
+    lody_telemetry::tracing::warn!(
+        context = context,
+        is_timeout = err.is_timeout(),
+        is_connect = err.is_connect(),
+        error = %detail,
+        "backend transport request failed"
+    );
     if err.is_timeout() {
         lody_ports::PortError::with_code(lody_ports::ErrorCode::Timeout, detail)
             .with_disposition(lody_ports::ErrorDisposition::Retryable {

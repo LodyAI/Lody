@@ -263,12 +263,18 @@ pub(crate) fn probe_acp_capabilities(
         .current_dir(probe_workdir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
 
     let mut child = cmd.spawn().map_err(|e| {
+        lody_telemetry::tracing::warn!(
+            adapter_id = %launch.agent_identity_key,
+            command = %launch.command.display(),
+            error = %e,
+            "acp capabilities probe spawn failed"
+        );
         PortError::new(
             PortErrorKind::Unavailable,
             format!(
@@ -277,6 +283,20 @@ pub(crate) fn probe_acp_capabilities(
             ),
         )
     })?;
+    let probe_stderr = child.stderr.take();
+    let stderr_handle = probe_stderr.map(|err_pipe| {
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut collected = Vec::new();
+            for line in BufReader::new(err_pipe).lines().take(12).flatten() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    collected.push(trimmed.chars().take(256).collect::<String>());
+                }
+            }
+            collected.join(" | ")
+        })
+    });
 
     let mut stdin = child
         .stdin
@@ -303,6 +323,15 @@ pub(crate) fn probe_acp_capabilities(
         Ok(n) => n,
         Err(err) => {
             graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+            let stderr_tail = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            lody_telemetry::tracing::warn!(
+                adapter_id = %launch.agent_identity_key,
+                error = %err,
+                stderr_tail = %stderr_tail,
+                "acp capabilities probe initialize failed"
+            );
             return Err(err);
         }
     };
@@ -332,6 +361,15 @@ pub(crate) fn probe_acp_capabilities(
 
     if let Err(err) = write_jsonrpc_line(&mut stdin, &probe_req) {
         graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+        let stderr_tail = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        lody_telemetry::tracing::warn!(
+            adapter_id = %launch.agent_identity_key,
+            error = %err,
+            stderr_tail = %stderr_tail,
+            "acp capabilities probe write failed"
+        );
         return Err(err);
     }
 
@@ -379,6 +417,16 @@ pub(crate) fn probe_acp_capabilities(
         }
         Err(Ok(rpc_err)) => {
             graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+            let stderr_tail = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            lody_telemetry::tracing::warn!(
+                adapter_id = %launch.agent_identity_key,
+                code = rpc_err.code,
+                message = %rpc_err.message,
+                stderr_tail = %stderr_tail,
+                "acp capabilities probe rpc failed"
+            );
             return Ok(AcpCapabilityRefreshOutcome {
                 config_id: config.id.clone(),
                 cli_type: config.cli_type.clone(),
@@ -404,6 +452,15 @@ pub(crate) fn probe_acp_capabilities(
         }
         Err(Err(err)) => {
             graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+            let stderr_tail = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            lody_telemetry::tracing::warn!(
+                adapter_id = %launch.agent_identity_key,
+                error = %err,
+                stderr_tail = %stderr_tail,
+                "acp capabilities probe failed"
+            );
             return Err(err);
         }
     };

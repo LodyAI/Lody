@@ -168,6 +168,13 @@ impl ManagedRunRegistry {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %scope.workspace_id.0,
+                        wait_id = %wait_id,
+                        command = %spec.command,
+                        error = %err,
+                        "automation managed run spawn failed"
+                    );
                     registry
                         .active
                         .lock()
@@ -1394,6 +1401,13 @@ async fn evaluate_claimed_managed_run(
             )?;
         }
         Err(err) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %scope.workspace_id.0,
+                wait_id = %claimed.id,
+                command = %run.command,
+                error = %err.message,
+                "automation managed run preparation failed"
+            );
             let failed_exit = AutomationRunExit {
                 ended_at: now_ms,
                 outcome: AutomationRunOutcome::SpawnFailed,

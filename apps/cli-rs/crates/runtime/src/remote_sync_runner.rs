@@ -180,6 +180,13 @@ pub async fn tick_workspace_remote_sync(
                 guard.token_expires_at_ms = Some(exp);
             }
             Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    remote_id = %remote_id,
+                    kind = ?err.kind,
+                    error = %err.message,
+                    "workspace remote sync token mint failed"
+                );
                 let health = if err.kind == PortErrorKind::Unauthorized {
                     Some(WorkspaceRemoteSyncHealth::AuthRequired)
                 } else {
@@ -197,6 +204,11 @@ pub async fn tick_workspace_remote_sync(
     };
 
     if needs_reactive_refresh && !refreshed_in_tick {
+        lody_telemetry::tracing::info!(
+            workspace_id = %workspace_id.0,
+            remote_id = %remote_id,
+            "refreshing workspace remote sync token after auth error"
+        );
         match mint_and_configure_remote(runtime, workspace_id, &remote_id).await {
             Ok((url, exp)) => {
                 expires_at_ms = Some(exp);
@@ -208,6 +220,12 @@ pub async fn tick_workspace_remote_sync(
                 outcome_res = run_sync_pass(runtime, workspace_id, &remote_id).await;
             }
             Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    remote_id = %remote_id,
+                    error = %err.message,
+                    "reactive workspace remote sync token refresh failed"
+                );
                 return Some(record_failure(
                     sync_state,
                     now_ms,
@@ -229,6 +247,13 @@ pub async fn tick_workspace_remote_sync(
                 let msg = outcome
                     .last_error
                     .unwrap_or_else(|| format!("remote sync health {:?}", outcome.health));
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    remote_id = %remote_id,
+                    health = ?outcome.health,
+                    error = %msg,
+                    "workspace remote sync degraded"
+                );
                 return Some(record_failure(
                     sync_state,
                     now_ms,
@@ -251,6 +276,13 @@ pub async fn tick_workspace_remote_sync(
             Some(next_wake)
         }
         Err(err) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                remote_id = %remote_id,
+                kind = ?err.kind,
+                error = %err.message,
+                "workspace remote sync pass failed"
+            );
             let health = if err.kind == PortErrorKind::Unauthorized {
                 Some(WorkspaceRemoteSyncHealth::AuthRequired)
             } else {
