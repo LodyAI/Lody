@@ -7446,6 +7446,7 @@
   "chat.runConfig.permissionDefaultCleared": "新しい会話では前回選んだ権限を使います",
   "chat.runConfig.permissionDefaultSaved": "新しい会話はこの権限で始まります",
   "chat.runConfig.permissionDefaultFailed": "デフォルトの権限を保存できませんでした",
+  "chat.runConfig.skipPermissionsNotice": "このプロバイダーは権限確認をスキップし、ツール呼び出しを自動承認します。Plan モードでは引き続き編集とコマンドが制限されます。",
   "settings.agent.dialog.section.defaultPermission": "デフォルトの権限",
   "settings.agent.dialog.defaultPermissionLastUsed": "前回選んだもの",
   "e2ee.access.waitingKey.checkFailed": "現在キーを確認できません。接続を確認してもう一度お試しください。",

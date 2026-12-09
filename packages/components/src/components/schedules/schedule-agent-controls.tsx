@@ -1,5 +1,9 @@
 import { useTranslation } from 'react-i18next';
-import { getAcpCapabilityCacheKey, normalizeLegacyScheduleAgent } from '@lody/shared';
+import {
+  getAcpCapabilityCacheKey,
+  hasAntigravitySkipPermissions,
+  normalizeLegacyScheduleAgent,
+} from '@lody/shared';
 import type {
   AcpConfigOptionValue,
   AgentConfigMeta,
@@ -78,6 +82,7 @@ export function ScheduleAgentControls({
     onChange(isModelOption ? reconcileScheduleAgentRunRef(next, selected, machine) : next);
   };
   const editable = !disabledReason;
+  const skipPermissionsActive = hasAntigravitySkipPermissions(selected);
 
   return (
     <>
@@ -115,6 +120,7 @@ export function ScheduleAgentControls({
         onConfigOptionChange={editable ? patchOption : undefined}
         modeOptions={options.modeOptions}
         selectedModeId={value?.modeId ?? null}
+        skipPermissionsActive={skipPermissionsActive}
       />
       {selected ? (
         <DesktopPermissionModeButton
@@ -124,6 +130,7 @@ export function ScheduleAgentControls({
           configOptionSelectors={options.configOptionSelectors}
           configOptionValues={optionValues}
           onConfigOptionChange={editable ? patchOption : undefined}
+          skipPermissionsActive={skipPermissionsActive}
         />
       ) : null}
     </>

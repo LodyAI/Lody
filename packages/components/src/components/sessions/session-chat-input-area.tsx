@@ -57,6 +57,7 @@ import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
 import {
+  hasAntigravitySkipPermissions,
   snapshotAgentRole,
   machineSupportsInlineAttachments,
   machineSupportsMessageQuotes,
@@ -2996,11 +2997,12 @@ export const SessionChatInputArea = memo(
         )
       : undefined;
     const machineAgentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(session.machineId));
+    const activeAgentConfig =
+      resolvedComposerAgent.target.agentConfig ??
+      machineAgentConfigs.find((config) => config.id === activeAgentConfigId);
+    const skipPermissionsActive = hasAntigravitySkipPermissions(activeAgentConfig);
     const compactPlaceholderName =
-      selectedAgentRoleItem?.role.name ??
-      resolvedComposerAgent.target.agentConfig?.name ??
-      machineAgentConfigs.find((config) => config.id === activeAgentConfigId)?.name ??
-      null;
+      selectedAgentRoleItem?.role.name ?? activeAgentConfig?.name ?? null;
     const selectedAgentRoleItemId = selectedAgentRoleItem?.role.id;
     const selectedAgentRoleItemRevision = selectedAgentRoleItem?.role.revision;
     const agentRoleTurnSelection = useMemo<SessionTurnAgentRoleSelection>(
@@ -3107,6 +3109,7 @@ export const SessionChatInputArea = memo(
         onConfigOptionChange={onConfigOptionChange}
         fallbackAgent={{ cliType: activeCliType, agentType: activeAgentType }}
         agentRoles={agentRolesProp}
+        skipPermissionsActive={skipPermissionsActive}
       />
     ) : null;
     /* Desktop mirrors the mobile consolidation with TWO buttons: one
@@ -3137,6 +3140,7 @@ export const SessionChatInputArea = memo(
           modeOptions={modeOptions}
           selectedModeId={selectedModeId}
           agentRoles={agentRolesProp}
+          skipPermissionsActive={skipPermissionsActive}
         />
         {selectedAgentRolePinsPermissionMode ? null : (
           <DesktopPermissionModeButton
@@ -3148,6 +3152,7 @@ export const SessionChatInputArea = memo(
             configOptionValues={configOptionValues}
             onConfigOptionChange={onConfigOptionChange}
             permissionDefault={permissionDefault}
+            skipPermissionsActive={skipPermissionsActive}
           />
         )}
       </>

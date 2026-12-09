@@ -38,6 +38,7 @@ import { Switch } from '@lody/ui/switch';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
+  ACP_PLAN_PERMISSION_MODE_ID,
   classifyPermissionModeFace,
   getAgentRoleEmoji,
   type AgentRoleId,
@@ -124,6 +125,30 @@ const styles = stylex.create({
   emoji: { flexShrink: 0, fontSize: text.headlineSize, lineHeight: 1 },
   /** The mark a picker's value carries: an icon at rest, so a little quieter. */
   valueMark: { opacity: 0.8 },
+  skipPermissionsNotice: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: `color-mix(in oklab, ${colors.warning} 10%, transparent)`,
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+  },
+  skipPermissionsNoticeGlyph: { marginTop: '2px' },
+  skipPermissionsNoticeText: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+  },
+  skipPermissionsNoticeTitle: {
+    color: colors.warning,
+    fontWeight: 600,
+  },
 });
 
 /**
@@ -181,6 +206,7 @@ export type MobileRunConfigSheetProps = {
     /** Opens the Role editor seeded with what the composer is set to right now. */
     onCreate?: () => void;
   };
+  skipPermissionsActive?: boolean;
 };
 
 export function MobileRunConfigSheet({
@@ -225,11 +251,12 @@ export function MobileRunConfigSheet({
    access) get the amber `ShieldAlert` used by the button face
    (`PermissionModeFaceIndicator`), so the collapsed button and the expanded
    picker agree; every other mode keeps its neutral per-mode icon. */
-function permissionModeIcon(modeId: string | null): ReactNode {
+function permissionModeIcon(modeId: string | null, forceWarning = false): ReactNode {
   const face = classifyPermissionModeFace(modeId);
-  if (face.kind !== 'hidden' && face.tone === 'warning') {
+  if (forceWarning || (face.kind !== 'hidden' && face.tone === 'warning')) {
     return (
       <ShieldAlert
+        data-permission-warning-icon="true"
         {...stylex.props(composerSurface.glyph14, composerSurface.faceWarning)}
         aria-hidden="true"
       />
@@ -263,6 +290,7 @@ function MobileRunConfigSheetRows({
   configOptionValues,
   onConfigOptionChange,
   agentRoles,
+  skipPermissionsActive = false,
 }: MobileRunConfigSheetRowsProps) {
   const { t } = useTranslation();
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
@@ -759,7 +787,10 @@ function MobileRunConfigSheetRows({
             triggerContent={
               <>
                 <span {...stylex.props(composerSurface.glyph, styles.valueMark)}>
-                  {permissionModeIcon(permissionValue ?? null)}
+                  {permissionModeIcon(
+                    permissionValue ?? null,
+                    skipPermissionsActive && permissionValue !== ACP_PLAN_PERMISSION_MODE_ID
+                  )}
                 </span>
                 <span {...stylex.props(composerSurface.truncate)}>
                   {permissionLabel ?? permissionRowLabel}
@@ -768,6 +799,37 @@ function MobileRunConfigSheetRows({
             }
           />
         </RunConfigRow>
+      ) : null}
+
+      {skipPermissionsActive ? (
+        <div
+          role="note"
+          data-testid="skip-permissions-notice"
+          {...stylex.props(styles.skipPermissionsNotice)}
+        >
+          <ShieldAlert
+            {...stylex.props(
+              composerSurface.glyph14,
+              composerSurface.faceWarning,
+              styles.skipPermissionsNoticeGlyph
+            )}
+            aria-hidden="true"
+          />
+          <div {...stylex.props(styles.skipPermissionsNoticeText)}>
+            <span {...stylex.props(styles.skipPermissionsNoticeTitle)}>
+              {t(
+                'settings.agent.dialog.antigravitySkipPermissions.label',
+                'Skip permission requests'
+              )}
+            </span>
+            <span>
+              {t(
+                'chat.runConfig.skipPermissionsNotice',
+                'Provider skips permission prompts. Plan mode still restricts edits and commands.'
+              )}
+            </span>
+          </div>
+        </div>
       ) : null}
 
       {planSelector ? (

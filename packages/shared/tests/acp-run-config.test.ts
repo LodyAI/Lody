@@ -14,6 +14,7 @@ import {
   getBuiltinDefaultModeId,
   getManagedBuiltinRuntimeByAgentType,
   getManagedBuiltinRuntimeByRuntimeName,
+  hasAntigravitySkipPermissions,
   hasBuiltinRuntimeOverrideValues,
   isBuiltinAgentType,
   isManagedBuiltinAgentType,
@@ -656,6 +657,45 @@ describe('builtin agent static contracts', () => {
     expect(
       getStaticBuiltinAcpCapabilities('builtin', 'kimi', { kimiPath: '/opt/kimi' })
     ).toBeUndefined();
+  });
+
+  it('detects Antigravity skip-permissions only on builtin antigravity providers', () => {
+    expect(
+      hasAntigravitySkipPermissions({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        runtimeOverrides: { antigravitySkipPermissions: true },
+      })
+    ).toBe(true);
+    expect(
+      hasAntigravitySkipPermissions({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        runtimeOverrides: { antigravitySkipPermissions: false },
+      })
+    ).toBe(false);
+    expect(
+      hasAntigravitySkipPermissions({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+      })
+    ).toBe(false);
+    expect(
+      hasAntigravitySkipPermissions({
+        cliType: 'registry',
+        agentType: 'antigravity-acp',
+        runtimeOverrides: { antigravitySkipPermissions: true },
+      })
+    ).toBe(false);
+    expect(
+      hasAntigravitySkipPermissions({
+        cliType: 'builtin',
+        agentType: 'claude',
+        runtimeOverrides: { antigravitySkipPermissions: true },
+      })
+    ).toBe(false);
+    expect(hasAntigravitySkipPermissions(null)).toBe(false);
+    expect(hasAntigravitySkipPermissions(undefined)).toBe(false);
   });
 });
 
