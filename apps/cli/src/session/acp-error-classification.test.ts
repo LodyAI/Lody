@@ -94,6 +94,92 @@ describe('ACP error classification', () => {
     expect(shouldTerminateOnACPError(parsed, 'acp_upstream_api_error')).toBe(false);
   });
 
+  it.each([
+    {
+      name: 'API Error prefix in message',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'API Error: 502 Bad Gateway',
+      },
+    },
+    {
+      name: 'Internal error prefix before API Error in data.details',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: '  Internal error: API Error: 503 Service Unavailable' },
+      },
+    },
+    {
+      name: 'API Error prefix in string data',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: 'API Error: 529 {"type":"error"}',
+      },
+    },
+    {
+      name: 'API Error prefix in data.message',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { message: 'API Error: 500 {"error":{"message":"overloaded"}}' },
+      },
+    },
+  ])('classifies prefixed upstream errors as acp_upstream_api_error: $name', ({ error }) => {
+    const parsed = parseACPError(error);
+    if (!parsed) {
+      throw new Error('expected ACP error to parse');
+    }
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_upstream_api_error');
+    expect(shouldTerminateOnACPError(parsed, 'acp_upstream_api_error')).toBe(false);
+  });
+
+  it.each([
+    {
+      name: 'mid-sentence API Error: 502 in data.details',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: 'Previous log mentioned API Error: 502 during retry' },
+      },
+    },
+    {
+      name: 'multi-line reply quoting API Error: 502 on a later line',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: 'Summary:\nAPI Error: 502 was seen earlier' },
+      },
+    },
+    {
+      name: 'non-transient 400 API error',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: 'API Error: 400 prompt too long' },
+      },
+    },
+    {
+      name: '5000 status code prefix',
+      error: {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: 'API Error: 5000 custom code' },
+      },
+    },
+  ])(
+    'does not misclassify non-upstream internal errors as acp_upstream_api_error: $name',
+    ({ error }) => {
+      const parsed = parseACPError(error);
+      if (!parsed) {
+        throw new Error('expected ACP error to parse');
+      }
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_internal_error');
+      expect(shouldTerminateOnACPError(parsed, 'acp_internal_error')).toBe(true);
+    }
+  );
+
   it('maps Codex model capacity to a resumable provider overload', () => {
     const parsed = parseACPError({
       code: ACP_ERROR_CODES.INTERNAL_ERROR,

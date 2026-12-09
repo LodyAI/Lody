@@ -80,8 +80,12 @@ export const getACPErrorUserMessage = (error: ParsedACPError): string => {
   return firstDataMessage ?? error.message;
 };
 
+const UPSTREAM_API_ERROR_PREFIX = /^(?:Internal error:\s*)?API Error:\s*(?:500|502|503|529)\b/;
+
 export const isUpstreamApiACPError = (error: ParsedACPError): boolean =>
-  /API Error:\s*(?:500|502|503|529)\b/.test(getACPDiagnosticText(error, error));
+  [error.message, ...readStructuredErrorDataMessages(error.data)].some((candidate) =>
+    UPSTREAM_API_ERROR_PREFIX.test(candidate.trimStart())
+  );
 
 /**
  * Codex app-server exposes model-capacity failures as the stable
