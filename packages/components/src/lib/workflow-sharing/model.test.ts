@@ -3,9 +3,11 @@ import {
   classify,
   migrateReceipt,
   originKey,
+  resolveRow,
   roleContent,
   scheduleContent,
   triggerContent,
+  type PlanRow,
 } from './model';
 import type { AgentRole, ScheduleDefinition } from '@lody/shared';
 
@@ -27,7 +29,6 @@ const role = (overrides: Partial<AgentRole>): AgentRole =>
   }) as AgentRole;
 
 it('compares only the content a workflow authored', () => {
-  // Revisions and timestamps are ours; they change on every write.
   expect(roleContent(role({ revision: 2, updatedAt: 99 }))).toEqual(
     roleContent(role({ revision: 9, updatedAt: 1234 }))
   );
@@ -80,7 +81,6 @@ it('decides a row from what each side still looks like', () => {
   expect(classify({ exists: true, baseline: 'b', local: 'b', remote })).toBe('update');
   expect(classify({ exists: true, baseline: 'b', local: 'edited', remote: 'b' })).toBe('keep');
   expect(classify({ exists: true, baseline: 'b', local: 'edited', remote })).toBe('conflict');
-  // A receipt from before content hashes cannot say what it wrote.
   expect(classify({ exists: true, local: 'anything', remote })).toBe('keep');
   expect(classify({ exists: true, baseline: 'b', local: 'r', remote })).toBe('unchanged');
 });
@@ -133,4 +133,28 @@ it('separates a declared upstream URL from the folder a person picked', async ()
       authors: ['Example'],
     })
   ).toBe(folder);
+});
+
+it('promises the same row outcome the service will execute', () => {
+  const row = (action: PlanRow['action']): PlanRow => ({
+    path: 'prompt.yaml',
+    kind: 'prompt',
+    name: 'Review',
+    action,
+    remote: 'r',
+  });
+
+  expect(resolveRow(row('conflict'))).toMatchObject({ writes: false });
+  expect(resolveRow(row('conflict'), { takeUpstream: true })).toMatchObject({ writes: true });
+  expect(resolveRow(row('slug-taken'))).toMatchObject({ writes: false });
+  expect(resolveRow(row('slug-taken'), {}, 'Not A Slug')).toMatchObject({ writes: false });
+  expect(resolveRow(row('slug-taken'), {}, 'review-mine')).toMatchObject({
+    writes: true,
+    slug: 'review-mine',
+  });
+  expect(resolveRow(row('name-taken'))).toMatchObject({ writes: false });
+  expect(resolveRow(row('name-taken'), { createNew: true })).toMatchObject({ writes: true });
+  expect(resolveRow(row('adopt'))).toMatchObject({ writes: false, adopt: true });
+  expect(resolveRow(row('upstream-removed'))).toMatchObject({ removes: false });
+  expect(resolveRow(row('upstream-removed'), { remove: true })).toMatchObject({ removes: true });
 });

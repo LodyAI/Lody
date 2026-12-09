@@ -2,10 +2,7 @@ import { z } from 'zod';
 import type { AgentRole, ScheduleDefinition, ScheduleTrigger } from '@lody/shared';
 import type { PromptShortcut } from '@lody/shared/prompt-shortcuts';
 
-/**
- * Deterministic JSON: object keys are sorted at every depth so two equal
- * values produce the same text, and therefore the same hash.
- */
+/** Deterministic JSON: keys sorted at every depth, so equal values hash equal. */
 export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
     if (item && typeof item === 'object' && !Array.isArray(item))
@@ -20,16 +17,13 @@ export async function digest(value: unknown): Promise<string> {
 }
 
 /**
- * What identifies a shared workflow across revisions. The sharing format v1
- * carries no entry id or version, so Lody uses the only stable things a recipe
- * has: the upstream URL it declares, or the author list and title. A folder
- * name changes whenever the person unpacks the download somewhere else, so it
- * is a display hint, never an identity.
+ * What makes a folder "the same shared workflow" across revisions. v1 carries
+ * no entry id or version, so this is the declared upstream URL, else the picked
+ * folder with the entry's title and authors.
  */
 export type RecipeOrigin =
   | { kind: 'declared-source'; url: string }
   | { kind: 'folder-entry'; folder: string; title: string; authors: string[] }
-  /** A receipt written before origins were recorded; matched once, then upgraded. */
   | { kind: 'legacy'; title: string; source: string };
 
 export function originKey(origin: RecipeOrigin): Promise<string> {
@@ -37,13 +31,8 @@ export function originKey(origin: RecipeOrigin): Promise<string> {
 }
 
 /**
- * The part of an installed resource that comes from the shared workflow.
- *
- * Local objects also carry ids, owners, revisions and timestamps. Those are
- * ours, change on every write, and must never make an unchanged resource look
- * edited. Everything here is authored by the recipe (or by the bindings the
- * person chose), so a hash of it answers both questions an update needs: "did
- * the person edit this?" and "did upstream change this?".
+ * Only what the workflow authored. Ids, owners, revisions and timestamps change
+ * on every write, and hashing them would make an untouched resource look edited.
  */
 export function roleContent(
   role: Pick<
@@ -62,6 +51,7 @@ export function roleContent(
   };
 }
 
+/** A recipe cannot carry mention objects, so their presence is the person's own edit. */
 export function promptContent(
   value: Pick<PromptShortcut, 'name' | 'description' | 'slug' | 'prompt' | 'mentions'>
 ): unknown {
@@ -71,18 +61,11 @@ export function promptContent(
     description: value.description ?? '',
     slug: value.slug,
     prompt: value.prompt,
-    // Mention objects are local references, but a recipe cannot carry them:
-    // their presence is the person's own addition and stays content.
     mentions: value.mentions,
   };
 }
 
-/**
- * An imported Schedule's anchor and its enabled state are local decisions: the
- * recipe says how often, the person says from when and whether it runs. Keeping
- * them out of the content hash means an update does not look like a change
- * merely because it was imported at a different time.
- */
+/** The anchor and enabled state are local decisions, so they are not content. */
 export function triggerContent(trigger: ScheduleTrigger): unknown {
   if (trigger.kind === 'cron')
     return { kind: 'cron', expression: trigger.expression, timeZone: trigger.timeZone };
@@ -125,11 +108,7 @@ export function rowContent(kind: RowKind, value: unknown): unknown {
   return scheduleContent(value as { definition: ScheduleDefinition; prompt: string });
 }
 
-/**
- * `created` wrote the object from this workflow; `adopted` recognized an
- * identical object that was already here; the rest record why a row is not
- * simply its installed self.
- */
+/** `created` wrote it; `adopted` recognized an identical object already here. */
 export const rowStateSchema = z.enum([
   'pending',
   'created',
@@ -144,15 +123,9 @@ export const rowSchema = z.object({
   path: z.string(),
   id: z.string(),
   kind: z.enum(['role', 'prompt', 'schedule']),
-  /**
-   * Content hash of what this workflow last wrote, or of what it adopted. Used
-   * to tell "the person edited this" from "upstream changed this".
-   */
+  /** Content hash this workflow last wrote or adopted. */
   baseline: z.string().optional(),
-  /**
-   * Content this row was authorized to replace when a write started. A retry
-   * may overwrite only that exact content, never a later edit.
-   */
+  /** Content a started write may still replace; a later edit is not. */
   pendingFrom: z.string().optional(),
   /** Prompt slug this row installed under, when a local clash changed it. */
   slug: z.string().optional(),
@@ -216,12 +189,9 @@ export const legacyReceiptSchema = z.object({
 });
 
 /**
- * Read an older receipt without inventing anything it did not record.
- *
- * Its baselines hashed the whole local object, so they can never match a
- * content hash. Dropping them marks every row as unknown: the first update
- * reports the difference instead of overwriting on a guess, and the next
- * successful write records a comparable baseline.
+ * An older receipt hashed the whole local object, so its baselines can never
+ * match a content hash. Dropping them makes the first update report differences
+ * instead of overwriting on a guess.
  */
 export function migrateReceipt(value: unknown): Receipt {
   const parsed = receiptSchema.safeParse(value);
@@ -247,34 +217,20 @@ export function migrateReceipt(value: unknown): Receipt {
 }
 
 export type RowAction =
-  /** Nothing here yet; installing writes it. */
   | 'add'
-  /** An identical local object exists; record it instead of writing a duplicate. */
   | 'adopt'
-  /** The person did not touch it and upstream changed it. */
   | 'update'
-  /** The person edited it and upstream did not change it. */
   | 'keep'
-  /** Both changed: the person decides. */
   | 'conflict'
-  /** Same content as the installed revision. */
   | 'unchanged'
-  /** This workflow installed it, but the object is gone now. */
   | 'restore'
-  /** Upstream no longer includes it. */
   | 'upstream-removed'
-  /** A Prompt Shortcut already uses this slug with different content. */
   | 'slug-taken'
-  /** A Role or Schedule with this name exists with different content. */
   | 'name-taken';
 
 export type ThreeWay = { exists: boolean; baseline?: string; local?: string; remote: string };
 
-/**
- * The comparison behind every row decision. Equality of hashes is enough: no
- * prompt prose is merged, so the only questions are whether each side still
- * looks like the installed revision.
- */
+/** Hash equality is enough: no prose is merged, only "did each side change?". */
 export function classify(input: ThreeWay): RowAction {
   if (input.local !== undefined && input.local === input.remote) return 'unchanged';
   if (!input.exists) return 'add';
@@ -298,3 +254,95 @@ export type RowDecision = {
   slug?: string;
 };
 export type Decisions = Readonly<Record<string, RowDecision>>;
+
+/** One line of the review the person reads before confirming. */
+export type PlanRow = {
+  path: string;
+  kind: RowKind;
+  name: string;
+  action: RowAction;
+  id?: string;
+  slug?: string;
+  /** Content hash this row would write; becomes the new baseline. */
+  remote: string;
+};
+
+export type InstallPlan = {
+  mode: 'install' | 'update' | 'current';
+  title: string;
+  originKey: string;
+  receiptId?: string;
+  rows: PlanRow[];
+  /** Installed workflows this folder may be a new revision of. */
+  candidates: Receipt[];
+};
+
+export type InspectedRow = {
+  path: string;
+  kind: RowKind;
+  name: string;
+  state: 'unchanged' | 'edited' | 'missing';
+};
+
+/** Prompt Shortcut slugs the sharing format accepts. */
+export const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+export type ResolvedRow = {
+  row: PlanRow;
+  writes: boolean;
+  /** Recognized, not created: nothing is written. */
+  adopt: boolean;
+  removes: boolean;
+  slug?: string;
+};
+
+/**
+ * What one row will do once the person's choices apply. The dialog counts from
+ * it and the service executes it, so the review cannot promise a different
+ * default than the write. A clashing shortcut name stays skipped until the
+ * person supplies a free one; a name clash replaces or adds only on request.
+ */
+export function resolveRow(
+  row: PlanRow,
+  decision: RowDecision = {},
+  slugDraft?: string
+): ResolvedRow {
+  const slug = slugDraft?.trim();
+  switch (row.action) {
+    case 'add':
+    case 'restore':
+      return { row, writes: decision.install !== false, adopt: false, removes: false, slug };
+    case 'adopt':
+      return {
+        row,
+        writes: false,
+        adopt: decision.install !== false,
+        removes: false,
+      };
+    case 'update':
+      return { row, writes: true, adopt: false, removes: false };
+    case 'conflict':
+      return { row, writes: Boolean(decision.takeUpstream), adopt: false, removes: false };
+    case 'slug-taken': {
+      const usable = Boolean(slug && SLUG_PATTERN.test(slug));
+      return {
+        row,
+        writes: usable,
+        adopt: false,
+        removes: false,
+        ...(usable ? { slug } : {}),
+      };
+    }
+    case 'name-taken':
+      return {
+        row,
+        writes: Boolean(decision.takeUpstream || decision.createNew),
+        adopt: false,
+        removes: false,
+      };
+    case 'upstream-removed':
+      return { row, writes: false, adopt: false, removes: Boolean(decision.remove) };
+    default:
+      return { row, writes: false, adopt: false, removes: false };
+  }
+}

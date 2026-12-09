@@ -116,7 +116,6 @@ it('imports into the real Prompt runtime, exports current edits, and preserves e
     const cleanRecipe = await parseRecipe(cleanFiles, 'clean');
     const foreignBinding = { ...binding, machineId: 'other' };
     const foreign = await service.apply(cleanRecipe, foreignBinding);
-    // The same Prompt installed for another machine is recognized, not copied.
     const adopted = await service.preview(cleanRecipe, binding);
     expect(adopted.rows[0]?.action).toBe('adopt');
     const adoptedReceipt = await service.apply(cleanRecipe, binding);
@@ -436,7 +435,6 @@ it('updates the same workflow in place, keeps edits, and never forks duplicate r
     await service.apply(next, binding, { decisions: { 'beta.yaml': { takeUpstream: true } } });
     expect(await read('beta')).toBe('beta two');
 
-    // Changing how it is installed updates the installation, not a new one.
     const same = await service.apply(next, { ...binding, timeZone: 'Europe/Berlin' });
     expect(service.list()).toHaveLength(1);
     expect(same.id).toBe(first.id);

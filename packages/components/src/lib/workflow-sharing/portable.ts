@@ -149,7 +149,6 @@ export async function parseRecipe(
   try {
     meta = metaSchema.parse(yaml(frontmatter[1] ?? ''));
   } catch (error) {
-    // A field-by-field reason, not a serialized Zod issue tree.
     const issue = error instanceof z.ZodError ? error.issues[0] : undefined;
     throw Error(
       issue
@@ -194,9 +193,6 @@ export async function parseRecipe(
   const origin: RecipeOrigin = meta.source
     ? { kind: 'declared-source', url: normalizeSourceUrl(meta.source) }
     : {
-        // A folder holds exactly one entry, so the person's own folder name is
-        // the part they can recognize; the title and authors separate two
-        // workflows that happen to sit in same-named folders.
         kind: 'folder-entry',
         folder: source,
         title: meta.title,

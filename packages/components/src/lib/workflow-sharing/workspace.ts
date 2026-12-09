@@ -34,6 +34,9 @@ import {
   rowContent,
   scheduleContent,
   type Decisions,
+  type InspectedRow,
+  type InstallPlan,
+  type PlanRow,
   type Receipt,
   type ReceiptRow,
   type RowAction,
@@ -41,45 +44,14 @@ import {
 } from './model';
 import type { Recipe, Resource } from './portable';
 
-export type { Receipt, ReceiptRow } from './model';
+export type { InspectedRow, InstallPlan, PlanRow, Receipt, ReceiptRow, ResolvedRow } from './model';
 
+/** Where a workflow is installed; the time zone and recommendation switch are settings. */
 export type Bindings = {
   machineId: string;
   agentConfigId: string;
   timeZone: string;
   applyRecommendations?: boolean;
-};
-
-/** One line of the import or update review the person reads before confirming. */
-export type PlanRow = {
-  path: string;
-  kind: RowKind;
-  /** Name from the recipe, so a skipped row still explains itself. */
-  name: string;
-  action: RowAction;
-  /** Local object this row writes to, when one is already known. */
-  id?: string;
-  /** Prompt slug this row installs under. */
-  slug?: string;
-  /** Content hash the plan would write; recorded as the new baseline. */
-  remote: string;
-};
-
-export type InstallPlan = {
-  mode: 'install' | 'update' | 'current';
-  title: string;
-  originKey: string;
-  receiptId?: string;
-  rows: PlanRow[];
-  /** Installed workflows this folder may be a new revision of. */
-  candidates: Receipt[];
-};
-
-export type InspectedRow = {
-  path: string;
-  kind: RowKind;
-  name: string;
-  state: 'unchanged' | 'edited' | 'missing';
 };
 
 type Projection =
@@ -94,6 +66,7 @@ type Projection =
       kind: 'schedule';
       content: unknown;
       draft: ScheduleDraft;
+      /** Deterministic per target, so a retried update replays instead of editing twice. */
       activityId: string;
       previous: { definition: ScheduleDefinition; prompt: string } | undefined;
     };
@@ -122,7 +95,6 @@ export class WorkflowSharing {
   }
 
   list(): Receipt[] {
-    // A record this build cannot read is not replaced: the caller reports it.
     const stored: unknown = JSON.parse(localStorage.getItem(this.key) ?? '[]');
     if (!Array.isArray(stored)) throw Error('Installation records are not readable');
     return stored.map((value) => migrateReceipt(value));
@@ -240,8 +212,6 @@ export class WorkflowSharing {
         : {
             kind: 'interval' as const,
             everyMs: definition.trigger.everyMs,
-            // The anchor is a local decision: keep the installed one, so an
-            // update neither reschedules the runs nor looks like a change.
             anchorAt:
               previous?.definition.trigger.kind === 'interval'
                 ? previous.definition.trigger.anchorAt
@@ -279,8 +249,6 @@ export class WorkflowSharing {
       kind: 'schedule',
       content,
       draft,
-      // Deterministic for a given target, so a retried update replays instead
-      // of becoming a second edit of the same Schedule.
       activityId: `${args.id}-${(await digest(content)).slice(0, 12)}`,
       previous,
     };
@@ -401,8 +369,6 @@ export class WorkflowSharing {
       const local = current === undefined ? undefined : await this.digestOf(row!.kind, current);
       const name = resource.definition.name;
 
-      // A row interrupted mid-write records the content it was authorized to
-      // replace. Until it lands, only that exact content may be overwritten.
       let action: RowAction;
       if (row && row.state === 'pending') {
         if (current === undefined) action = 'restore';
@@ -410,8 +376,6 @@ export class WorkflowSharing {
         else if (local === row.pendingFrom) action = 'update';
         else action = 'conflict';
       } else if (row?.state === 'removed') {
-        // Removed by the person: choosing the same folder again reinstalls it,
-        // a new revision does not silently bring it back.
         action = sameRevision ? 'restore' : 'unchanged';
       } else {
         action = classify({ exists: Boolean(row), baseline: row?.baseline, local, remote });
@@ -465,6 +429,24 @@ export class WorkflowSharing {
       });
     }
     return rows;
+  }
+
+  /**
+   * Installations this folder is, or might be, a new revision of. The sharing
+   * format carries no entry id, so a folder that was renamed or re-titled is
+   * offered to the person rather than guessed.
+   */
+  matching(recipe: Recipe): { installed: Receipt[]; candidates: Receipt[] } {
+    const receipts = this.list();
+    const title = recipe.title.trim().toLowerCase();
+    return {
+      installed: receipts.filter((entry) => entry.originKey === recipe.originKey),
+      candidates: receipts.filter(
+        (entry) =>
+          entry.originKey !== recipe.originKey &&
+          (entry.title.trim().toLowerCase() === title || entry.source === recipe.source)
+      ),
+    };
   }
 
   async preview(
@@ -654,8 +636,6 @@ export class WorkflowSharing {
           case 'restore':
             if (decision.install === false) break;
             {
-              // The old object is gone; a Prompt keeps its removal tombstone,
-              // so a reinstall takes a fresh id like any new resource.
               const target = row ?? {
                 path: planned.path,
                 id: crypto.randomUUID(),
@@ -739,8 +719,6 @@ export class WorkflowSharing {
               await writeWith(row, await this.readRow(row), 'update');
             break;
           case 'unchanged':
-            // The content already matches: finish an interrupted write's
-            // bookkeeping, or record a baseline this receipt never had.
             if (!row) break;
             if (row.state === 'pending') {
               await this.finishInterruptedWrite(row);
@@ -789,7 +767,6 @@ export class WorkflowSharing {
     if (!document) return;
     const value = document as import('@lody/shared').ScheduleDocument;
     const { definition } = value;
-    // Replay the original creation activity, whatever content hash named it.
     const created = value.timeline.find((entry) => entry.kind === 'created');
     if (!created) return;
     await this.runtime.withScheduleStore(
