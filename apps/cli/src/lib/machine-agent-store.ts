@@ -54,6 +54,8 @@ const StateSchema = z.object({
   /** Configurations found in the shared document; kept apart so that nothing can launch them. */
   pendingReview: z.array(StoredRowSchema),
   revisions: z.record(z.string(), z.number().int().positive()),
+  /** The revision a finished setup gave its Agent, until that Agent changes again. */
+  setupRevisions: z.record(z.string(), z.number().int().positive()).default({}),
   deleted: z.array(z.string()),
   operations: z.array(z.object({ id: z.string(), result: z.unknown() })),
 });
@@ -65,6 +67,7 @@ const EMPTY_STATE: State = {
   rows: [],
   pendingReview: [],
   revisions: {},
+  setupRevisions: {},
   deleted: [],
   operations: [],
 };
@@ -286,19 +289,25 @@ export class MachineAgentStore {
       if (operation.config.machineId !== this.options.machineId)
         return failure('invalid', 'This configuration belongs to another machine.');
       const current = this.configs()[id];
-      if (operation.expectedRevision === null ? this.isKnown(id) : !current)
-        return failure('conflict', 'This Agent was added or deleted on another device.');
+      const setup = this.setups()[id];
+      const isFree =
+        operation.expectedRevision === null
+          ? !this.needsReview(id) &&
+            !this.state.deleted.includes(id) &&
+            (!current || this.isCurrent(id, this.state.setupRevisions[id]))
+          : current !== undefined;
+      if (!isFree) return failure('conflict', 'This Agent was added or deleted on another device.');
       if (operation.expectedRevision !== null && !this.isCurrent(id, operation.expectedRevision))
         return failure('conflict', 'This Agent was changed on another device.');
       const config = applyAgentConfigDraft(operation.config, current);
       if (!config) return failure('invalid', 'The Agent configuration is not valid.');
-      if (!operation.setup) {
+      if (!operation.setup || current) {
         writeAgentConfigToFlock(this.staging, config, now);
+        if (setup) this.staging.delete(machineFlockKeys.providerSetup(id), now);
         const revision = this.nextRevision(id, current, config);
         return { ok: true, id, revision };
       }
       if (
-        current ||
         config.cliType !== 'builtin' ||
         !supportsBuiltinProviderSetup(config.agentType) ||
         hasBuiltinRuntimeOverrideValues(config.runtimeOverrides)
@@ -312,8 +321,8 @@ export class MachineAgentStore {
           machineId: this.options.machineId,
           config,
           status: 'queued',
-          attempt: 1,
-          createdAt: now,
+          attempt: (setup?.attempt ?? 0) + 1,
+          createdAt: setup?.createdAt ?? now,
           updatedAt: now,
         },
       });
@@ -383,6 +392,7 @@ export class MachineAgentStore {
     }
     const rows = new Map(this.rows);
     const revisions = { ...(change.revisions ?? this.state.revisions) };
+    const setupRevisions = { ...this.state.setupRevisions };
     const deleted = new Set(this.state.deleted);
     let sequence = change.sequence ?? this.state.sequence;
     for (const [id, row] of this.staged) {
@@ -391,8 +401,13 @@ export class MachineAgentStore {
       else if (!rows.delete(id)) continue;
       if (typeof configId !== 'string') continue;
       if (family === 'agentConfig') {
-        if (row) revisions[configId] = ++sequence;
-        else {
+        delete setupRevisions[configId];
+        const setupKey = machineFlockKeys.providerSetup(configId as AgentConfigId);
+        if (row) {
+          revisions[configId] = ++sequence;
+          if (this.staged.get(JSON.stringify(setupKey)) === null)
+            setupRevisions[configId] = sequence;
+        } else {
           delete revisions[configId];
           deleted.add(configId);
         }
@@ -413,6 +428,7 @@ export class MachineAgentStore {
       ...change,
       sequence,
       revisions,
+      setupRevisions,
       pendingReview,
       deleted: [...deleted],
       rows: [...rows.values()],
@@ -458,17 +474,8 @@ export class MachineAgentStore {
     });
   }
 
-  private isCurrent(id: string, revision: number): boolean {
+  private isCurrent(id: string, revision: number | undefined): boolean {
     return this.state.revisions[id] === revision;
-  }
-
-  private isKnown(id: AgentConfigId): boolean {
-    return (
-      id in this.configs() ||
-      id in this.setups() ||
-      this.needsReview(id) ||
-      this.state.deleted.includes(id)
-    );
   }
 
   private view(config: AgentConfigMeta) {

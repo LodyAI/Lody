@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,7 +18,7 @@ import {
   type MachineId,
   type SessionId,
 } from '@lody/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MachineAgentStore } from './machine-agent-store';
 
 const SECRET = 'synthetic-secret-value';
@@ -73,6 +74,47 @@ beforeEach(async () => {
 afterEach(() => rm(directory, { recursive: true, force: true }));
 
 describe('owner operations', () => {
+  it('stores a change on Windows although another process briefly holds the file', () => {
+    const store = open();
+    const os = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    const wait = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    });
+    try {
+      expect(store.control(save(draft('kept')))).toMatchObject({ ok: true });
+    } finally {
+      rename.mockRestore();
+      wait.mockRestore();
+      os.mockRestore();
+    }
+    expect(Object.keys(configs(open().flock))).toEqual(['kept']);
+  });
+
+  it.each(['win32', 'linux'] as const)(
+    'keeps every stored Agent when a write is interrupted on %s',
+    (platform) => {
+      const store = open();
+      store.control(save(draft('kept')));
+      const writeFile = fs.writeFileSync;
+      const os = vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+      const write = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data) => {
+        writeFile(target, String(data).slice(0, 20));
+        throw new Error('interrupted');
+      });
+      try {
+        expect(store.control(save(draft('second')))).toMatchObject({ ok: false });
+      } finally {
+        write.mockRestore();
+        os.mockRestore();
+      }
+      const reopened = open();
+      expect(reopened.damaged).toBe(false);
+      expect(Object.keys(configs(reopened.flock))).toEqual(['kept']);
+      expect(fs.readdirSync(directory)).toEqual(['agent-configs.json']);
+    }
+  );
+
   it('keeps a saved configuration across restarts in an owner-only file', async () => {
     expect(open().control(save(draft('a')))).toMatchObject({ ok: true, id: 'a', revision: 1 });
     expect(configs(open().flock)['a' as AgentConfigId]?.env).toEqual({ ANTHROPIC_API_KEY: SECRET });
@@ -115,6 +157,74 @@ describe('owner operations', () => {
       store.control({ action: 'delete', operationId: operationId(), id: 'a', expectedRevision: 1 })
     ).toMatchObject({ ok: false, code: 'conflict' });
     expect(configs(store.flock)['a' as AgentConfigId]?.name).toBe('first device');
+  });
+
+  describe('a draft saved again by the device that created it', () => {
+    const codex = (name: string) => draft('a', { agentType: 'codex', env: {}, name });
+    const setups = (store: MachineAgentStore) =>
+      getMachineFlockProviderSetups(readMachineFlockRowsFromFlock(store.flock));
+    const id = 'a' as AgentConfigId;
+    const prepared = () => {
+      const store = open();
+      store.control(save(codex('first'), null, { setup: true }));
+      return store;
+    };
+    const finish = (store: MachineAgentStore) => {
+      store.flock.set(machineFlockKeys.agentConfig(id), setups(store)[id]!.config);
+      store.flock.delete(machineFlockKeys.providerSetup(id));
+      store.flock.commit();
+    };
+
+    it('replaces the unfinished setup and starts a new attempt', () => {
+      const store = prepared();
+      expect(store.control(save(codex('second'), null, { setup: true }))).toMatchObject({
+        ok: true,
+      });
+      expect(setups(store)[id]).toMatchObject({
+        status: 'queued',
+        attempt: 2,
+        config: { name: 'second' },
+      });
+    });
+
+    it('replaces the unfinished setup with an Agent that needs none', () => {
+      const store = prepared();
+      expect(store.control(save(codex('second')))).toMatchObject({ ok: true });
+      expect(setups(store)).toEqual({});
+      expect(configs(store.flock)[id]?.name).toBe('second');
+    });
+
+    it('changes the finished Agent, also after a restart', () => {
+      finish(prepared());
+      const store = open();
+      const saved = store.control(save(codex('second'), null, { setup: true }));
+      expect(saved).toMatchObject({ ok: true, revision: expect.any(Number) });
+      expect(configs(store.flock)[id]?.name).toBe('second');
+      expect(setups(store)).toEqual({});
+    });
+
+    it('does not overwrite a change another device made to the finished Agent', () => {
+      const store = prepared();
+      finish(store);
+      const listed = store.control({ action: 'list' });
+      const revision = listed.ok ? listed.configs![0]!.revision : 0;
+      expect(store.control(save(codex('elsewhere'), revision))).toMatchObject({ ok: true });
+      expect(store.control(save(codex('second'), null, { setup: true }))).toMatchObject({
+        code: 'conflict',
+      });
+      expect(configs(store.flock)[id]?.name).toBe('elsewhere');
+    });
+
+    it('does not bring back an Agent deleted after its setup', () => {
+      const store = prepared();
+      finish(store);
+      const listed = store.control({ action: 'list' });
+      const expectedRevision = listed.ok ? listed.configs![0]!.revision : 0;
+      store.control({ action: 'delete', operationId: operationId(), id, expectedRevision });
+      expect(store.control(save(codex('second'), null, { setup: true }))).toMatchObject({
+        code: 'conflict',
+      });
+    });
   });
 
   it('queues a new builtin for setup and cancels it for good', () => {

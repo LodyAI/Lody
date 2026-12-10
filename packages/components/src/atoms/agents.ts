@@ -469,10 +469,6 @@ export const cmdSubmitAgentConfigAtom = atom(
     if (!isNew && !edit)
       throw new Error('An edit must start from the configuration on its machine');
     assertManagedAgentAccountProfileConfig(config);
-    // A draft whose setup has finished is an Agent by now, and the machine gave it a revision.
-    const published = isNew && get(getAllAgentConfigAtom).some((entry) => entry.id === config.id);
-    const expectedRevision =
-      edit?.revision ?? (published ? (await readMachineAgentView(runtime, config)).revision : null);
     const revision = await saveMachineAgent(runtime, {
       draft: {
         ...config,
@@ -481,10 +477,11 @@ export const cmdSubmitAgentConfigAtom = atom(
           ...config.env,
         },
       },
-      expectedRevision,
+      expectedRevision: edit?.revision ?? null,
       setup,
     });
-    if (setup)
+    // The machine answers with a revision when the draft's setup has already finished.
+    if (setup && revision === undefined)
       set(showMachineAgentRowAtom, {
         key: machineFlockKeys.providerSetup(config.id),
         value: queuedSetup(config),

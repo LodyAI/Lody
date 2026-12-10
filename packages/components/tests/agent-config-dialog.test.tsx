@@ -3,6 +3,9 @@
 import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 
 import { act, type ComponentProps } from 'react';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
@@ -24,6 +27,7 @@ import {
 import {
   cmdCreateProviderSetupAtom,
   cmdCreateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   getAllProviderSetupsAtom,
   getAllAgentConfigAtom,
 } from '../src/atoms/agents';
@@ -46,6 +50,7 @@ import { initI18n } from '../src/i18n';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
+import { MachineAgentStore } from '../../../apps/cli/src/lib/machine-agent-store';
 
 const machineId = 'machine-test' as MachineId;
 const claudeConfigId = 'claude-config' as AgentConfigId;
@@ -393,6 +398,83 @@ describe('AgentConfigDialog', () => {
         },
       };
     };
+
+    it.each(['unfinished', 'finished'] as const)(
+      'saves a correction made after testing a new builtin whose setup is %s',
+      async (progress) => {
+        const directory = mkdtempSync(join(tmpdir(), 'lody-dialog-store-'));
+        const agents = new MachineAgentStore({
+          file: join(directory, 'agents.json'),
+          machineId,
+          now: () => 1,
+        });
+        const workspaceId = 'workspace-owned' as WorkspaceId;
+        store.set(runtimeAtom, {
+          contentMode: 'e2ee',
+          workspaceId,
+          workspaceSlug: 'workspace-owned',
+          requestMachineAgentConfig: async (
+            _machineId: MachineId,
+            operation: Parameters<MachineAgentStore['control']>[0]
+          ) => agents.control(structuredClone(operation)),
+          getMachineAcpBinaryProgress: () => null,
+          subscribeMachineAcpBinaryProgress: () => () => {},
+        } as unknown as WorkspaceRuntime);
+        store.set(currentWorkspaceIdAtom, workspaceId);
+        store.set(currentWorkspaceSlugAtom, 'workspace-owned');
+        const closed: boolean[] = [];
+        try {
+          await renderDialog(
+            {
+              kind: 'create',
+              initialForm: { name: 'First name', cliType: 'builtin', agentType: 'codex' },
+            },
+            createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
+            ({ backgroundSetup, edit, ...config }) =>
+              store.set(cmdSubmitAgentConfigAtom, {
+                config: { ...config, machineId } as AgentConfigMeta,
+                isNew: true,
+                setup: backgroundSetup,
+                edit,
+              }),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            (open: boolean) => closed.push(open)
+          );
+          const rename = async (name: string) =>
+            act(async () => {
+              setNativeInputValue(
+                document.querySelector<HTMLInputElement>('#agent-config-name')!,
+                name
+              );
+            });
+          await act(async () => buttonNamed('Test agent capabilities')!.click());
+          const [prepared] = [...agents.flock.scan({ prefix: ['providerSetup'] })];
+          const setup = prepared!.value as { id: AgentConfigId; config: AgentConfigMeta };
+          expect(setup.config.name).toBe('First name');
+          if (progress === 'finished') {
+            agents.flock.set(machineFlockKeys.agentConfig(setup.id), setup.config);
+            agents.flock.delete(machineFlockKeys.providerSetup(setup.id));
+            agents.flock.commit();
+          }
+          await rename('Second name');
+          await rename('Corrected name');
+          await act(async () => getPrimaryAction('Create').click());
+          expect(closed).toEqual([false]);
+          const family = progress === 'finished' ? 'agentConfig' : 'providerSetup';
+          const rows = [...agents.flock.scan()].filter((row) => row.value !== undefined);
+          expect(rows.map((row) => row.key)).toEqual([[family, setup.id]]);
+          expect(JSON.stringify(rows[0]!.value)).toContain('Corrected name');
+          expect(store.get(getAllAgentConfigAtom).map((config) => config.name)).toEqual(
+            progress === 'finished' ? ['Corrected name'] : []
+          );
+        } finally {
+          rmSync(directory, { recursive: true, force: true });
+        }
+      }
+    );
 
     it('keeps stored values it cannot show until the owner removes them', async () => {
       const saved: AgentConfigSubmitPayload[] = [];

@@ -92,7 +92,6 @@ export function applyMachineAgentLaunch(
 ): void {
   const store = getMachineAgentStore(repo, machineId);
   if (!store) return;
-  // An extension Agent is resolved from its installed extension, which has no launch settings.
   const config: Partial<AgentConfigMeta> = request.agentConfigId?.startsWith('plugin:')
     ? {}
     : requireMachineAgent(store, request);

@@ -38,7 +38,9 @@ states.
 
 In an encrypted workspace the same rows live in the machine's `MachineAgentStore`, not in
 the Machine Flock. Only the machine's owner can queue, retry or cancel a setup, through
-`machine/agent-config`; the shared document shows its status and cannot start one. See
+`machine/agent-config`; the shared document shows its status and cannot start one. Saving the same draft again
+replaces an unfinished setup as a new attempt, or changes the Agent if its setup has
+finished and no other device changed it since. See
 [machine-owned Agent configuration](../../specs/machine-owned-agent-config.md).
 
 ## When the queue may start
