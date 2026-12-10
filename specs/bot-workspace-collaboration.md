@@ -7,143 +7,153 @@ Translation: current
 
 ## Scenario
 
-In [Project Coordinator Mode](project-coordinator-mode.md), a single coordinator conversation manages child task sessions for one user. In a multi-person workspace, team collaboration outgrows a single per-user coordinator in three ways:
+Today, each workspace member has at most one active standalone Bot session per workspace (`findWorkspaceBotSession` in [`project-board-model.ts`](../packages/components/src/components/project-mode/project-board-model.ts)). Multi-person teams need two extensions without turning Bot features into ad-hoc special cases:
 
-1. **Per-member personal assistants (`Primary Bot`)**: each workspace member wants one named, `@mention`-able personal Bot (for example, `@Zelda` or `@Neo`) that serves as their private inbox and external representative. Teammates can `@mention` another member's Primary Bot to send reminders, ask about implementation details of past shared work, or hand off role-specific deliverables (such as a product manager passing a PRD and decision context to an engineer's Bot, or a designer passing specs to a frontend engineer's Bot) while each participant interacts solely within their own private chat with their Primary Bot.
-2. **Delegated privileged execution across machines and owners**: in real teams, sensitive credentials, signing keys, deployment access, or restricted environments live only on specific members' machines or Bots. A teammate without those credentials needs a way to request an action from the authorized member's Bot, receive explicit owner approval, and have the owner's Bot execute the action locally on the owner's machine—returning results without ever exporting credentials.
-3. **Multiple dedicated functional assistants (`Specialist Bots`)**: beyond their Primary Bot, each member needs arbitrary dedicated Bots for distinct responsibilities—such as issue triage, sentiment monitoring, or release automation—each with isolated conversation context, connectors, skills, and MCP servers. A Primary Bot must be able to dispatch tasks to the owner's Specialist Bots and collect results, while an owner may optionally publish a Specialist Bot to the workspace directory so teammates can `@mention` it directly.
+1. **Multiple Bots per member (`1 Primary Bot + N Specialist Bots`)**: each member owns one named personal **Primary Bot** plus any number of dedicated **Specialist Bots** (issue triage, sentiment monitoring, release automation) with isolated context, connectors, skills, and MCP defaults. The Primary Bot dispatches tasks to the member's Specialist Bots, while the owner may optionally publish a Specialist Bot to the workspace directory so teammates can `@mention` it directly.
+2. **Cross-member collaboration inside each member's private chat**: teammates can `@mention` another member's Primary Bot (or a published Specialist Bot) to send reminders, ask about shared work, hand off role-specific deliverables (PRDs, design specs, PRs) together with full conversation context, or request privileged execution on a machine owned by another member—with each participant interacting within their own private Bot conversation rather than forcing shared group threads.
 
-## Scope and Boundaries With Existing Primitives
+## Scope and Boundaries With Existing Contracts
 
-- **`Agent Role` remains a stateless Worker role**: [Agent Roles](agent-role-mentions.md) define reusable execution presets (machine target, model/run config, prompt instructions) for concrete worker tasks. Both humans and Bots dispatch execution work to `Agent Role` workers. Bots do not replace or merge with `Agent Role`.
-- **Execution and Connectors are reused, not rebuilt**: each Bot anchors on one `homeSessionId` and reuses existing [Project Coordinator Mode](project-coordinator-mode.md) primitives (`WorkItem`, `Project Store`, `Operation`, child liveness watchdog, proactive approval cards) and [Coordinator Connector Triggers](coordinator-connector-triggers.md) (Connectors side-panel tab, schedules, GitHub, and subsequent plugins) once coordinator ownership generalizes from a single session per workspace to per-`botId`.
-- **Explicit non-goals in this Spec**:
-  - **Persistent Bot memory**: constructed separately via Markdown files backed by Drive9 and intentionally excluded from this Spec. Once available, memory attaches per `botId` and is read-gated by the Authority Gate below.
-  - **Proactive idle-branch / forgotten-work wakeups**: deferred until the multi-Bot identity, cross-Bot envelope, and authority boundaries below are in place.
+- **`Agent Role` stays a stateless Worker role**: [Agent Roles](agent-role-mentions.md) define reusable execution presets (machine target, model/run config, instructions). Humans and Bots both dispatch concrete work to `Agent Role` workers; Bots do not replace or merge with `Agent Role`.
+- **Same-owner `Primary Bot ↔ Specialist Bot` reuses existing orchestration**: because the authorization principal does not change within one owner's Bots, intra-owner delegation, completion receipts, and loop limits directly reuse [Session Orchestration](session-orchestration.md) (`lody_session_chat`, `Operation`, `Session Inbox`, 16-hop `chainDepth`, `REVERSE_CHAT_FORBIDDEN`) rather than introducing a parallel transport.
+- **Explicit non-goals**:
+  - **Persistent Bot memory**: constructed separately via Markdown files backed by Drive9 and intentionally omitted from this Spec.
+  - **Proactive forgotten-branch / idle-staleness wakeups**: deferred until multi-Bot discovery and cross-member delivery are in place.
 
-## Architecture: Three Atomic Primitives
+## Architecture: Two New Primitives Over Four Existing Mechanisms
 
-All single-owner multi-Bot orchestration and cross-member Bot collaboration compose from **three orthogonal atomic primitives** layered over Lody's existing session, attachment, connector, and `Agent Role` execution substrate:
+Only **two new primitives** are added—a discovery-only **Bot Directory** and a principal-crossing **Cross-Member Bot Inbox**. Every other capability reuses an existing Lody contract:
+
+| Capability | Owner / Reused Contract |
+| :--- | :--- |
+| Bot discovery, identity, and `@mention` lookup | **New**: Workspace **Bot Directory** (presentation/discovery only; never authority) |
+| Principal-crossing delivery & offline queuing | **New**: Per-recipient **Cross-Member Bot Inbox** (append-only receipts, immutable origin provenance) |
+| Same-owner `Primary ↔ Specialist` delegation & loop budget | Existing [Session Orchestration](session-orchestration.md) (`Operation` / `Session Inbox` / 16-hop `chainDepth`) |
+| Isolated read-only execution for untrusted inbound text | Existing [Coordinator Connector Triggers](coordinator-connector-triggers.md) §5 isolated baseline & exact-turn lease |
+| Data readability & full conversation context transfer | Existing [Access to one conversation](session-access.md) effective access & personal read grants |
+| Owner approval, atomic consumption, & standing narrow grants | Existing [Coordinator Connector Triggers](coordinator-connector-triggers.md) §5 `Proposal` & progressive trust grants |
 
 ```mermaid
 flowchart LR
-  subgraph Primitives["Three New Atomic Primitives"]
-    P1["1. Bot Entity & Directory\nbotId · owner · primary/specialist\nvisibility · homeSessionId · capability refs"]
-    P2["2. Bot Envelope\nfromBot -> toBot · expectReply\nbody + attachments · hopCount"]
-    P3["3. Authority Gate\nallow / require_owner_approval / deny\n(host-enforced, credentials stay local)"]
+  subgraph New["Two New Primitives"]
+    Dir["1. Bot Directory\n(Workspace Flock row family)\nDiscovery & display only"]
+    Inbox["2. Cross-Member Bot Inbox\n{workspaceId}:bot-inbox:{recipientUserId}\nSealed per-recipient queue + append-only receipts"]
   end
 
-  subgraph Reused["Existing Lody Substrate"]
-    R1["Agent Role (Worker)\nSkills · MCP · Connectors"]
-    R2["Session · Operation · WorkItem\nWatchdog · Approval Cards · Attachments"]
+  subgraph Host["Recipient Host Runtime (Authoritative)"]
+    Policy[("Owner-Local Policy Store\nSQLite (plaintext) / Signed v3 (E2EE)")]
+    Lanes["Action-Based Three-Lane Admission\n1. Deliver to human (no LLM)\n2. Isolated read-only session\n3. Owner approval / standing grant"]
   end
 
-  P1 -->|"resolves @mention & ownership"| P2
-  P2 -->|"evaluated on ingress"| P3
-  P1 -. "mounts by ID" .-> R1
-  P1 -. "anchors homeSessionId" .-> R2
-  P3 -->|"after allow / owner approval"| R2
+  subgraph Existing["Reused Lody Substrate"]
+    Orch["Operation / Session Inbox\n(Same-owner Bots & 16-hop chain)"]
+    Access["session-access\n(Effective read scope & handoff read grants)"]
+    Iso["Trigger Isolated Baseline\n& Atomic Proposal / Grant"]
+    Worker["Agent Role (Worker)\nSkills · MCP · Connectors"]
+  end
+
+  Dir -->|"resolves botId"| Inbox
+  Inbox -->|"syncs to recipient clients & host"| Lanes
+  Policy --> Lanes
+  Lanes -->|"Lane 2"| Iso
+  Lanes -->|"Lane 2 & handoff"| Access
+  Lanes -->|"Lane 3"| Iso
+  Lanes -->|"approved Worker run"| Worker
+  Orch -. "same-owner dispatch" .-> Worker
 ```
 
-### 1. `Bot` Entity and Workspace Directory
+### 1. `Bot Directory` (Discovery and Presentation Only)
 
-A `Bot` is elevated from a flag on one `SessionMeta` to a first-class workspace registry record (following the workspace Flock registry pattern used by `ScheduleRegistry`, storing zero secrets or local filesystem paths):
+The Bot Directory is a workspace Flock row family (same pattern as `agentRole`, containing zero secrets or local filesystem paths) used **strictly for discovery and UI display**:
 
-- **Identity**: `botId`, `ownerUserId`, `kind` (`'primary' | 'specialist'`), `name`, `handle` (the `@mention` slug), and `avatar`.
-- **Visibility**: `visibility` (`'private' | 'workspace'`).
-  - Every member has at most one active `primary` Bot per workspace, defaulting to `visibility: 'workspace'` so teammates can `@mention` it.
-  - A member may create any number of `specialist` Bots, defaulting to `visibility: 'private'` (reachable only by `ownerUserId` and the owner's own Bots) and optionally publishable to `visibility: 'workspace'` so teammates can `@mention` them directly.
-- **Execution anchor**: `homeSessionId` (the owner's dedicated private conversation with this Bot), `machineId`, and `agentConfigId`.
-- **Capability mounts (references only)**: `skillIds[]`, `mcpServerIds[]`, `defaultWorkerRoleIds[]` (preferred `Agent Role` workers when dispatching tasks), plus Connectors bound to `homeSessionId`.
-- **Authority policy**: `authorityPolicy` governing non-owner callers (defaulting to fail-closed privacy and owner-approved execution).
-- **Ownership guarantee**: only `ownerUserId` may edit a Bot's identity, visibility, mounted capabilities, or authority policy.
+- **Deterministic Primary Bot ID**: a member's Primary Bot `botId` is derived deterministically from `(workspaceId, ownerUserId)` (analogous to Schedule `own_session`) so concurrent offline creation in CRDT never produces duplicate primary Bots. Specialist Bots use generated UUIDs.
+- **Immutable `@mention` binding**: `@mention` tokens bind to `botId`, never `handle`. Handles are not required to be workspace-unique (offline concurrent creation cannot guarantee uniqueness); pickers disambiguate colliding names by owner, and renaming a handle can never hijack delivery.
+- **Fields**: `botId`, `ownerUserId`, `kind` (`'primary' | 'specialist'`), `name`, `handle`, `avatar`, `visibility` (`'private' | 'workspace'`), `homeSessionId`, `defaultMachineId`, `agentConfigId`, `skillIds[]`, `mcpServerIds[]`, `defaultWorkerRoleIds[]`.
+- **Non-authoritative directory rule**: because workspace Flock rows are CRDT-mutable by workspace members, **the receiving host never trusts directory fields (`ownerUserId`, `visibility`, policies) for authorization**. Authoritative visibility, standing grants, and ownership checks live in the owner's host-local SQLite store (plaintext) and owner-signed policies (E2EE, matching [Access to one conversation](session-access.md) v3 policies), verified against authenticated principal identity and machine ownership.
+- **`botId`-scoped state and multi-Bot ownership**:
+  - `WorkItem`s, Connector bindings, and Bot settings bind logically to `botId` (not a permanently fragile `homeSessionId`), so rotating `homeSessionId` when a conversation grows too long preserves all Bot state cleanly.
+  - **Multi-Bot project/PR deduplication**: when one user owns multiple Bots, a project or pull request wakes only the specific Bot(s) explicitly owning that `WorkItem` or subscribed via a Connector rule—never fanning out redundant wakes to every Bot.
+  - **MCP precedence**: Bot-level `mcpServerIds` insert cleanly into existing resolution order as `Turn override > Bot default > Project > Machine > Workspace`.
 
-### 2. `Bot Envelope` (Unified Cross-Bot Async Transport)
+### 2. `Cross-Member Bot Inbox` (Principal-Crossing Durable Transport)
 
-Every interaction between two Bots—whether **same-owner** (`Primary Bot ↔ Specialist Bot`) or **cross-member** (`Member A's Bot ↔ Member B's Bot`)—uses one durable, asynchronous request/reply envelope rather than per-feature protocols:
+Only **cross-member** interactions use the Cross-Member Bot Inbox. Same-owner `Primary Bot ↔ Specialist Bot` communication uses existing `Operation` / `Session Inbox` directly.
 
-- **Addressing and verified sender**: `envelopeId`, `correlationId`, `fromBotId`, `toBotId`, and host-verified `senderUserId` (derived from the authenticated principal/device, never trusted from model text).
-- **Interaction mode**:
-  - `expectReply: false`: one-way delivery (reminders, status updates).
-  - `expectReply: true`: asynchronous request-response (implementation Q&A, artifact handoff, intra-owner delegation, privileged execution request).
-- **Payload**: `intent` (`'notify' | 'ask' | 'handoff' | 'execute_request'`), `subject`, `body` (structured Markdown brief, constraints, and source pointers), `attachments[]` (reusing Lody attachment upload/reference mechanics so files, images, PRDs, and PR links transfer cleanly across machines and E2EE rooms without leaking raw host paths), and optional `requestedAction` (explicit declaration of the privileged action, target scope, and parameters).
-- **Loop prevention**: every forwarded or derived envelope increments `hopCount` and is rejected when `hopCount > maxHops` (default `3`). Terminal replies never emit conversational acknowledgements back to the sender.
-- **Lifecycle**: `sent → delivered → awaiting_owner_approval → running → replied | rejected | expired`.
-- **Private-chat interaction model**: incoming envelopes are handled inside `toBot.homeSessionId` (the receiving owner's private chat). When `expectReply` is `true`, the terminal reply (summary, produced artifact references, and audit outcome) routes back into `fromBot.homeSessionId` (the sender owner's private chat). Neither owner's private chat transcript is shared with the other.
+- **Per-recipient private stream (never workspace-wide readable)**: each recipient owns an inbox stream `{workspaceId}:bot-inbox:{recipientUserId}` complying with the mandatory `{workspaceId}:` prefix in [Loro Streams UserSpace](../.agents/docs/loro-streams-user-space.md). In E2EE workspaces, inbox entries are sealed to the recipient's devices (matching existing dispatch-frame sealing) so private cross-member exchanges are never exposed in workspace-wide shared documents.
+- **Offline availability and concurrency isolation**:
+  - Because the inbox syncs per recipient across devices, incoming reminders, handoff cards, and pending approval requests appear immediately on the recipient's phone or desktop **even when the recipient's host machine is offline**.
+  - When the recipient's host is online, it claims items requiring model or execution work and runs each request in an **ephemeral isolated handling session**—never serializing untrusted inbound turns into `toBot.homeSessionId` or polluting the owner's private chat context. `toBot.homeSessionId` receives only compact summary or approval cards.
+- **Append-only receipts (no cross-host mutable status enum)**:
+  - The sender writes one immutable `BotInboxRequest` keyed by `envelopeId` (at-least-once delivery with `envelopeId` deduplication).
+  - The recipient's host/clients append separate receipt records (`claimed`, `approval_decided`, `completed`, `rejected`, `expired`); UI state derives deterministically from the appended receipts.
+  - **Expiry (`expired`)**: applies **only** to unapproved execution or private-disclosure proposals (never to reminders or handoffs), and never introduces wall-clock checks into E2EE execution-intent verification ([`execution-intent-verification.ts`](../apps/cli/src/lib/e2ee/execution-intent-verification.ts)).
+- **Immutable origin provenance and lowest-trust propagation**:
+  - Every inbox request carries host- or server-authenticated `originPrincipalUserId`, `originTrustTier` (`'workspace_member' | 'external_connector'`), `originBotId`, `targetBotId`, `correlationId`, and the current `chainDepth` from [Session Orchestration](session-orchestration.md) (sharing the single 16-hop causal chain budget; no separate `hopCount`).
+  - Any downstream dispatch, forwarding, or internal `Primary ↔ Specialist` hop triggered by a cross-member request **must preserve `originPrincipalUserId` and propagate `min(currentTrustTier, parentTrustTier)`**. Re-forwarding through a Bot owned by the recipient can never upgrade a cross-member or external request into `self`.
+- **Full context and artifact transfer**:
+  - `body` carries a concise Markdown brief; `intent` (`'notify' | 'ask' | 'handoff' | 'execute_request'`) is a **display hint only** and never grants authority.
+  - **Full conversation context (`sessionRefs[]`)**: a sender handing off work (for example, a PM passing a PRD discussion to an engineer's Bot) may include source `sessionRefs[]` and atomically issue personal read grants under [Access to one conversation](session-access.md) (`{sessionId, userId: recipientUserId, level: 'read'}`), allowing the recipient and recipient's Bot to read and cite full source transcripts without copying raw histories.
+  - **Attachments (`attachments[]`)**: cross-member files and images transfer as **delivery-time snapshot copies**. In E2EE workspaces, the sealed inbox manifest carries per-file decryption keys; delivery is irrevocable once received, retention follows the recipient session, and relays issue attachment-scoped download grants only.
+
+### 3. Action-Based Three-Lane Host Admission and Principal Transition
+
+Authorization is determined exclusively by **(a) `originPrincipalUserId` & `originTrustTier`** and **(b) what the receiving side actually performs**—never by the sender's self-reported `intent`:
 
 ```mermaid
 sequenceDiagram
   participant UA as Member A (Private Chat)
   participant BA as A's Primary Bot
-  participant Gate as B's Host Authority Gate
-  participant BB as B's Primary Bot
-  participant UB as Member B (Private Chat)
+  participant Inbox as B's Per-Recipient Inbox
+  participant HostB as B's Host Runtime
+  participant UB as Member B (Any Client)
 
-  UA->>BA: "@B's Bot, deploy branch X to staging"
-  BA->>Gate: BotEnvelope (intent=execute_request, expectReply=true)
-  Gate->>BB: Pause envelope (awaiting_owner_approval)
-  BB->>UB: Approval card (requester, action, machine, scope)
-  UB->>BB: Approve once
-  BB->>Gate: Owner-authorized execution on B's machine (credentials stay local)
-  BB-->>BA: Reply envelope (status, output summary, artifact refs)
-  BA-->>UA: Report result in A's private chat
+  UA->>BA: "@B's Bot, deploy branch X on machine M"
+  BA->>Inbox: Immutable BotInboxRequest (origin=A, envelopeId, frozen brief)
+  Inbox-->>UB: Approval card visible immediately (even if Host B offline)
+  UB->>HostB: Atomic approve (proposalId, inputDigest, machine M, Role R)
+  HostB->>HostB: Principal transitions A -> B; execute Worker on machine M
+  HostB-->>UB: Optional review of output before reply
+  HostB->>Inbox: Append completed receipt + reply to A's inbox
+  Inbox-->>UA: Summary & artifact refs in A's private chat
 ```
 
-### 3. `Authority Gate` (Host-Enforced Privacy and Delegated Execution)
-
-Every incoming `Bot Envelope` is evaluated deterministically by the target Bot's host runtime **before** waking the target Bot or exposing data—never by prompt instructions alone:
-
-- **Caller classification**:
-  - `self`: `senderUserId === toBot.ownerUserId` (the owner or another Bot owned by the same user).
-  - `workspace_member`: an authenticated peer in the same workspace.
-  - `external`: untrusted connector ingress (subject to [Coordinator Connector Triggers](coordinator-connector-triggers.md) isolation rules).
-- **Admission decisions**:
-  1. **`auto` (allow)**:
-     - `self` intra-owner Bot dispatches (within the target Bot's own configured machine and tool permissions).
-     - `workspace_member` `notify` deliveries to a `visibility: 'workspace'` Bot.
-     - `workspace_member` read-only `ask` queries strictly bounded to the **`workspace_shared` data scope** (shared workspace sessions, shared repositories/code, attachments explicitly carried in the envelope, and any future team-readable memory).
-  2. **`require_owner_approval` (pause and confirm)**:
-     - Any cross-member `ask` that would read or disclose `owner_private` sessions or private context: the target Bot drafts or flags the request and asks the owner to approve disclosure before replying.
-     - Any cross-member `execute_request` that mutates state, runs privileged MCP tools, or executes on the owner's machine: the envelope pauses in `awaiting_owner_approval` and renders a host-verified approval card in `toBot.homeSessionId`.
-  3. **`deny` (reject)**:
-     - Non-owner callers targeting a `visibility: 'private'` Specialist Bot.
-     - Hop-limit violations, forged sender claims, expired envelopes, or explicit owner rejection.
-- **Credentials-never-leave-host guarantee**: when an owner approves a cross-member `execute_request`, the target Bot executes the task **on the owner's machine using the owner's local credentials and MCP servers** (compatible with owner-signed E2EE execution verification in [`execution-intent-verification.ts`](../apps/cli/src/lib/e2ee/execution-intent-verification.ts)). Only the execution result, produced artifacts, and an audit summary return in the reply envelope; secrets, host tokens, and raw machine access are never granted to the requester.
+1. **Lane 1 — Deliver to Human Only (Zero Model Wake)**:
+   - Reminders (`notify`) and incoming deliverable notifications (`handoff`) project directly as inbox / summary cards in the recipient's private UI without waking any LLM or spawning any Worker. On a `handoff` card, the recipient decides whether to start work (and with which Worker Role).
+2. **Lane 2 — Isolated Read-Only Answer**:
+   - Used only for read-only Q&A that touches **no owner-local MCP credentials, no write/terminal tools, and no `homeSession` history**.
+   - Runs in an ephemeral isolated session using the exact shared isolated baseline and exact-turn `TriggerTurnLease` defined in [Coordinator Connector Triggers](coordinator-connector-triggers.md) §5.
+   - Readable sessions and resources are restricted strictly to what `originPrincipalUserId` already holds effective read access to under [Access to one conversation](session-access.md).
+   - **Published Specialist Bots with owner MCP credentials**: invoking a published Specialist Bot that relies on the owner's local MCP credentials or host environment is delegated execution (**Lane 3**), never Lane 2 auto-read.
+3. **Lane 3 — Owner Decision or Standing Narrow Grant (Everything Else)**:
+   - **Private context disclosure**: if answering requires owner-private context not readable by `originPrincipalUserId` under `session-access`, the owner's Bot prepares a **reply draft** for the owner to inspect and approve before sending—never an abstract "allow private access" prompt.
+   - **Delegated / privileged execution (supporting owner-selected target machines)**:
+     - **Explicit reconciliation with [Message Author Identity](message-author-identity.md)**: intra-principal delegation keeps the driving human as authorization principal throughout. Cross-member delegated execution explicitly transitions the **execution principal** from `originPrincipalUserId` (Member A) to `approvingOwnerUserId` (Member B) **only** at the atomic owner-approval transaction (or matching standing grant), while preserving A as immutable `originPrincipalUserId` in provenance and audit records.
+     - **Frozen execution binding**: the owner does not approve free-form model improvisation; the owner approves a frozen `BotExecutionProposal` committing `(proposalId, envelopeId, inputDigest, targetMachineId, agentRoleId, workerModeCap, configRevision, grantRevision)`—explicitly allowing execution on a specified machine owned by B (unlike Triggers v1's same-machine-only constraint). Approval consumes `proposalId` atomically in a single SQLite `IMMEDIATE` transaction (reusing `TriggerActionProposal` in [Coordinator Connector Triggers](coordinator-connector-triggers.md) §5). In E2EE workspaces, approval commits `inputDigest` into `turnExecutionContent` / signed permission verification; in plaintext workspaces, into the host receipt. Runtime tool calls remain subject to B's normal permission mode.
+     - **Standing narrow grants (v1)**: to make published team Specialist Bots (such as a team Release Bot) practical without approving every invocation, an owner may commit a versioned narrow standing grant stored in owner-local SQLite (and owner-signed in E2EE) keyed by `(botId, requesterScope: userId | 'workspace', actionTemplate, targetMachineId, agentRoleId, workerModeCap, configRevision, grantRevision)`, upgraded atomically via the progressive-trust proposal pattern from [Coordinator Connector Triggers](coordinator-connector-triggers.md) §5. Untrusted `external_connector` origins can never match a standing cross-member execution grant.
+     - **Honest exfiltration boundary**: running on B's machine ensures B's credential channels, keys, and direct machine access are never exported to A. However, because prompt injection inside A's request could still instruct the executing model to echo secrets into its output, Lane 3 execution replies default to **owner review before returning output to A** unless the owner explicitly opts into auto-return on a narrow standing grant.
 
 ## Scenario Composition Matrix
 
-Every product workflow composes directly from the three primitives plus existing Lody modules without introducing per-scenario transport or permission frameworks:
-
 | Workflow | Composition |
 | :--- | :--- |
-| Member creates `1 Primary Bot + N Specialist Bots` (monitoring, issue triage, release) | `Bot Entity` (`kind`, `visibility`, `homeSessionId`) + existing `Skills`, `MCP`, `Connectors`, and `Agent Role` workers |
-| Primary Bot dispatches work to owner's Specialist Bot and collects results | `Bot Envelope` (`expectReply: true`) + `Authority Gate` (`self → auto`) |
-| `@mention` teammate's Primary Bot to send a reminder | `Bot Directory` lookup + `Bot Envelope` (`intent: 'notify'`, `expectReply: false`) + `Authority Gate` (`auto` into recipient's private chat) |
-| `@mention` teammate's Primary Bot to ask past implementation details | `Bot Envelope` (`intent: 'ask'`, `expectReply: true`) + `Authority Gate` (`workspace_shared` auto-read; `owner_private` requires owner confirmation) |
-| Cross-role artifact handoff (PM PRD → Dev Bot, Design → Frontend, Dev → Ops) | `Bot Envelope` (`intent: 'handoff'`, `body` + `attachments[]`) → recipient Bot dispatches `Agent Role` workers in its own execution plane and replies with deliverables |
-| Cross-member / cross-machine privileged execution request | `Bot Envelope` (`intent: 'execute_request'`) + `Authority Gate` (`require_owner_approval` card → local host execution → reply with output & audit record) |
-
-## Durability, Offline Delivery, and E2EE Guarantees
-
-- **Offline queueing and expiry**: envelopes are persisted durably before waking the target host. If the target Bot's host machine is offline, the envelope remains `sent` until the host reconnects or reaches its bounded TTL (`expired`), returning a deterministic expiry notice to the sender rather than hanging indefinitely.
-- **E2EE workspace compatibility**:
-  - `Bot Directory` records contain only non-secret metadata (never tokens, credentials, or raw host paths).
-  - `Bot Envelope` bodies and attached files stay inside encrypted workspace sync/attachment channels; sending a local or private file across members transfers an encrypted snapshot scoped to the envelope rather than exposing raw host paths.
-  - Delegated execution on an encrypted machine preserves the owner-authorization invariant (`actingUserId === machineOwnerUserId`): a teammate's envelope can stage a pending approval card, never self-authorize execution on another user's machine.
-- **External connector non-escalation**: an untrusted connector wake (`external`) on Bot A cannot automatically escalate into a cross-member `execute_request` on Bot B without explicit owner authorization.
+| Member creates `1 Primary Bot + N Specialist Bots` | `Bot Directory` (deterministic primary `botId`, UUID specialists) + `botId`-bound `WorkItem`s / `Connectors` / `Skills` / `MCP` + `Agent Role` workers |
+| Same-owner `Primary Bot ↔ Specialist Bot` dispatch & reporting | Existing [Session Orchestration](session-orchestration.md) (`lody_session_chat` / `Operation` / `Session Inbox`, no cross-member inbox) |
+| `@mention` teammate's Bot to send a reminder | `Bot Directory` (`botId`) → `Cross-Member Bot Inbox` → **Lane 1** (human-only card, works offline, zero LLM wake) |
+| `@mention` teammate's Bot to ask past implementation details | `Cross-Member Bot Inbox` → **Lane 2** (isolated read-only session bounded by `session-access`); if private context is needed → **Lane 3** (owner approves drafted reply) |
+| Cross-role artifact & context handoff (PM PRD → Dev, Design → Frontend, Dev → Ops) | `Cross-Member Bot Inbox` (`body` + `attachments[]` snapshots + `sessionRefs[]` with `session-access` read grants) → **Lane 1** handoff card; recipient chooses whether to launch `Agent Role` workers |
+| Cross-member / cross-machine privileged execution (or published Specialist Bot with owner MCP) | `Cross-Member Bot Inbox` → **Lane 3** (atomic frozen `BotExecutionProposal` or narrow standing grant → owner-machine execution → owner-reviewed reply) |
 
 ## Open Questions
 
-1. **Physical Loro stream ownership**: whether `Bot Directory` and `Bot Envelope` queues extend existing workspace Flock documents or introduce dedicated stream IDs under [Loro Streams UserSpace](../.agents/docs/loro-streams-user-space.md).
-2. **`@handle` namespace and disambiguation**: whether handles are unique across a workspace (`@zelda`) or scoped by owner on collision (`@alice/zelda`).
-3. **Cross-member E2EE attachment grant lifecycle**: exact key-wrapping and retention policy when an envelope transfers a file originated in a private session inside an encrypted workspace.
-4. **Standing delegation rules**: whether v2 should allow an owner to pre-authorize narrow, repeatable `execute_request` scopes for specific teammates (analogous to `TriggerActionProposal` progressive trust in [Coordinator Connector Triggers](coordinator-connector-triggers.md)), or keep every cross-member privileged execution one-time approved.
+1. **Plaintext sender authentication**: in E2EE workspaces, `originPrincipalUserId` is cryptographically verified from the sender's device signature against the membership ledger. Plaintext workspaces must define the server-authenticated write path for `{workspaceId}:bot-inbox:{recipientUserId}` so `originPrincipalUserId` cannot be forged by a malicious client.
+2. **Cross-machine owner approval routing**: when Member B approves an execution proposal from a phone or laptop targeting B's desktop/build machine M, define the exact signed-proposal delivery path to machine M (extending remote `session-control` / E2EE owner-signed intents).
+3. **`homeSessionId` compaction vs. rotation**: decide whether `homeSessionId` stays permanent with automatic context compaction or supports explicit session rotation while keeping `botId`-owned `WorkItem`s and Connectors attached.
 
 ## Evidence and Current Gap
 
-- **Intended architecture (not yet implemented)**: `Bot` workspace directory, de-singletonizing Coordinator ownership to per-`botId` (`1 Primary Bot + N Specialist Bots`), `Bot Envelope` async transport/routing, and the `Authority Gate` cross-member privacy & delegated-execution approval flow.
+- **Intended architecture (not yet implemented)**: `Bot Directory` Flock row family, `botId`-scoped multi-Bot ownership (`1 Primary Bot + N Specialist Bots`), per-recipient `{workspaceId}:bot-inbox:{recipientUserId}` stream with append-only receipts, lowest-trust `originPrincipalUserId` propagation, and Lane 1/2/3 cross-member admission with frozen `BotExecutionProposal` & standing narrow grants.
 - **Existing codebase anchors (implemented today and reused by this design)**:
-  - Coordinator `WorkItem`, `Project Store`, proactive cards, and child liveness watchdog: [`packages/shared/src/coordinator-work-items.ts`](../packages/shared/src/coordinator-work-items.ts), [`packages/shared/src/coordinator-actions.ts`](../packages/shared/src/coordinator-actions.ts), [`packages/shared/src/coordinator-watchdog.ts`](../packages/shared/src/coordinator-watchdog.ts), [`apps/cli/src/orchestration/operation-coordinator.ts`](../apps/cli/src/orchestration/operation-coordinator.ts), [`apps/cli/src/orchestration/coordinator-child-watchdog.ts`](../apps/cli/src/orchestration/coordinator-child-watchdog.ts).
-  - Connectors catalog and right-sidebar Connectors tab: [`packages/shared/src/coordinator-triggers.ts`](../packages/shared/src/coordinator-triggers.ts), [`packages/components/src/components/project-mode/coordinator-triggers-panel.tsx`](../packages/components/src/components/project-mode/coordinator-triggers-panel.tsx).
-  - Stateless `Agent Role` workers and workspace Flock registry pattern: [`packages/shared/src/agent-role.ts`](../packages/shared/src/agent-role.ts), [`packages/shared/src/schedule-types.ts`](../packages/shared/src/schedule-types.ts), [`apps/cli/src/lib/e2ee/execution-intent-verification.ts`](../apps/cli/src/lib/e2ee/execution-intent-verification.ts).
-- **Related Specs**: [Project Coordinator Mode](project-coordinator-mode.md), [Coordinator Connector Triggers](coordinator-connector-triggers.md), [Session Orchestration](session-orchestration.md), [Agent Role Mentions](agent-role-mentions.md).
+  - Per-user Bot lookup, `WorkItem`, proactive cards, and child liveness watchdog: [`packages/components/src/components/project-mode/project-board-model.ts`](../packages/components/src/components/project-mode/project-board-model.ts) (`findWorkspaceBotSession`), [`packages/shared/src/coordinator-work-items.ts`](../packages/shared/src/coordinator-work-items.ts), [`packages/shared/src/coordinator-actions.ts`](../packages/shared/src/coordinator-actions.ts), [`packages/shared/src/coordinator-watchdog.ts`](../packages/shared/src/coordinator-watchdog.ts), [`apps/cli/src/orchestration/coordinator-child-watchdog.ts`](../apps/cli/src/orchestration/coordinator-child-watchdog.ts).
+  - Connectors catalog, right-sidebar tab, isolated trigger baseline, and atomic proposal pattern: [`packages/shared/src/coordinator-triggers.ts`](../packages/shared/src/coordinator-triggers.ts), [`packages/components/src/components/project-mode/coordinator-triggers-panel.tsx`](../packages/components/src/components/project-mode/coordinator-triggers-panel.tsx), [`apps/cli/src/automations/connectors/service.ts`](../apps/cli/src/automations/connectors/service.ts).
+  - `Agent Role` workers, `session-access`, author identity, and E2EE intent verification: [`packages/shared/src/agent-role.ts`](../packages/shared/src/agent-role.ts), [`packages/platform/src/session-access.ts`](../packages/platform/src/session-access.ts), [`apps/cli/src/orchestration/operation-coordinator.ts`](../apps/cli/src/orchestration/operation-coordinator.ts), [`apps/cli/src/lib/e2ee/execution-intent-verification.ts`](../apps/cli/src/lib/e2ee/execution-intent-verification.ts).
+- **Related Specs**: [Project Coordinator Mode](project-coordinator-mode.md), [Coordinator Connector Triggers](coordinator-connector-triggers.md), [Session Orchestration](session-orchestration.md), [Access to one conversation](session-access.md), [Message Author Identity](message-author-identity.md), [Agent Role Mentions](agent-role-mentions.md).
