@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import React, { act } from 'react';
 import { ledgerVector } from './e2ee-ledger-vector';
 import { readFileSync } from 'node:fs';
@@ -1385,6 +1386,7 @@ describe('encrypted team joining', () => {
         requestId: 'r-budget',
         recoveryAnchor: { checkpointPosition: 129, checkpointHash: hash },
       });
+      expect(addPhonePromptOffered(localStorage, 'u1', emailOffer.workspaceId)).toBe(true);
     } finally {
       vi.useRealTimers();
     }

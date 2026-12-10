@@ -2,6 +2,7 @@
 vi.mock('@/lib/desktop-window', () => ({ desktopWindowId: () => '' }));
 // The security-code card links to public docs; the route never opens it here.
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => true }));
+import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -1210,6 +1211,7 @@ it('opens the workspace by itself once account pairing joins this device to it, 
   expect(fixture.navigation).toEqual([
     { to: '/$workspaceName/chat', params: { workspaceName: 'protected-home' } },
   ]);
+  expect(addPhonePromptOffered(localStorage, 'account', workspaceId)).toBe(true);
 });
 
 // The host records a join even when its best-effort key round failed, so joined
