@@ -6,6 +6,8 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   rechecks every action; the renderer never receives keys or arbitrary signing.
 - Rotation is manual only. Keep installation/ACK continuation visible after the
   ledger flag clears. Failures retain old sends and local data; never clear queues.
+  Every page that replaces the key uses `key-replacement.ts`, which keeps progress and
+  failure per account and workspace, so leaving a page never re-enables the action.
 - Encrypted workspaces are managed in ordinary Settings: the Encryption tab (devices,
   recovery, security code and change log, workspace key) and the Members tab (members,
   invitations, join requests). Each renders `E2eeWorkspaceConsole`, which owns one control

@@ -37,6 +37,7 @@ import { LedgerVerificationCard } from './e2ee-ledger-verification';
 import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { CompactSection } from '../settings/compact-layout';
+import { useKeyReplacement } from '../settings/e2ee/key-replacement';
 import { SettingsPageActions } from '../settings/settings-page-header';
 import { settingsSurface as surface } from '../settings/surface';
 
@@ -518,7 +519,7 @@ function MembersSection(props: {
   names: ReturnType<typeof useMemberNames>;
   management?: E2eeMemberManagement;
   description?: string;
-  onRotationSettled: (replaced: boolean) => void;
+  replaceKey: (rotate: () => Promise<void>) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const { names } = props;
@@ -570,7 +571,7 @@ function MembersSection(props: {
                   member={member}
                   name={name}
                   management={props.management}
-                  onRotationSettled={props.onRotationSettled}
+                  replaceKey={props.replaceKey}
                   onError={setActionError}
                 />
               )}
@@ -586,6 +587,7 @@ export type E2eeControlPresentation = 'page' | 'encryption' | 'members';
 
 export interface E2eeWorkspaceControlPageProps {
   memberManagement?: E2eeMemberManagement;
+  accountId?: string | null;
   workspaceId: string;
   /** Display name for the title; the ledger never carries one. */
   workspaceName?: string;
@@ -666,41 +668,26 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
     props.memberManagement !== undefined ||
     props.memberRole === 'owner' ||
     props.memberRole === 'admin';
-  // A key update that is running or failed. It lives here, not in the member's row:
-  // a removal reloads the list, which unmounts every row's actions and drops the
-  // removed member's row for good.
-  const [keyUpdate, setKeyUpdate] = useState<{
-    readonly workspaceId: string;
-    readonly message: string;
-    readonly running?: boolean;
-  } | null>(null);
-  const keyUpdateState = keyUpdate?.workspaceId === props.workspaceId ? keyUpdate : null;
-  const settleRotation = (replaced: boolean) =>
-    setKeyUpdate(
-      replaced ? null : { workspaceId: props.workspaceId, message: 'e2ee.members.rotateFailed' }
-    );
+  const rotationRequired = history?.view.inspectState().epoch.rotationRequired === true;
   const rotate = props.memberManagement?.rotate;
-  const runKeyUpdate = async (update: () => Promise<void>) => {
-    const workspaceId = props.workspaceId;
-    // The first attempt has no record yet, so starting always writes one. Only a result
-    // is dropped when another workspace's update has replaced the record since.
-    const settle = (next: typeof keyUpdate) =>
-      setKeyUpdate((current) => (current?.workspaceId === workspaceId ? next : current));
-    setKeyUpdate({ workspaceId, message: 'e2ee.members.rotateRetrying', running: true });
-    try {
-      await update();
-      settle(null);
-    } catch (error) {
-      const kind = managementFailureKind(error);
-      settle({
-        workspaceId,
-        message:
-          kind === 'generic'
-            ? 'e2ee.members.rotateRetryFailed'
-            : `e2ee.members.rotateError.${kind}`,
-      });
-    }
-  };
+  const replacement = useKeyReplacement(props.accountId, props.workspaceId, rotationRequired);
+  const replaceKeyAfterRemoval = (work: () => Promise<void>) =>
+    replacement.run(async () => {
+      try {
+        await work();
+      } catch (error) {
+        // The page was left before the replacement started; the ledger still asks for it.
+        if (!(error instanceof Error && error.message === 'e2ee_not_open')) throw error;
+      }
+    }, true);
+  const failureKind = replacement.failure && managementFailureKind(replacement.failure.error);
+  const keyUpdateMessage = replacement.running
+    ? 'e2ee.members.rotateRetrying'
+    : replacement.failure?.afterRemoval
+      ? 'e2ee.members.rotateFailed'
+      : failureKind === 'generic'
+        ? 'e2ee.members.rotateRetryFailed'
+        : failureKind && `e2ee.members.rotateError.${failureKind}`;
 
   const statusNotices = (
     <>
@@ -734,22 +721,22 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
           {t('e2ee.control.loading')}
         </p>
       )}
-      {presentation === 'members' && keyUpdateState && (
+      {presentation === 'members' && keyUpdateMessage && (
         <Alert.Root
-          tone={keyUpdateState.running ? 'neutral' : 'warning'}
+          tone={replacement.running ? 'neutral' : 'warning'}
           data-testid="e2ee-member-rotate-failed"
         >
-          <Alert.Description role="status">{t(keyUpdateState.message)}</Alert.Description>
+          <Alert.Description role="status">{t(keyUpdateMessage)}</Alert.Description>
           <Alert.Actions>
             <Button
               data-testid="e2ee-member-rotate-retry"
               size="small"
-              disabled={!rotate || keyUpdateState.running}
+              disabled={!rotate || replacement.running}
               onClick={() => {
-                if (rotate) void runKeyUpdate(rotate);
+                if (rotate) void replacement.run(rotate);
               }}
             >
-              {keyUpdateState.running ? (
+              {replacement.running ? (
                 <>
                   <Spinner size="small" />
                   {t('e2ee.security.complete')}
@@ -761,25 +748,23 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
           </Alert.Actions>
         </Alert.Root>
       )}
-      {presentation === 'members' &&
-        !keyUpdateState &&
-        history?.view.inspectState().epoch.rotationRequired && (
-          <Alert.Root tone="warning">
-            <Alert.Description>{t('e2ee.members.rotationHint')}</Alert.Description>
-            {rotate && (
-              <Alert.Actions>
-                <Button
-                  variant="primary"
-                  size="small"
-                  data-testid="e2ee-rotation-required-rotate"
-                  onClick={() => void runKeyUpdate(rotate)}
-                >
-                  {t('e2ee.security.complete')}
-                </Button>
-              </Alert.Actions>
-            )}
-          </Alert.Root>
-        )}
+      {presentation === 'members' && !keyUpdateMessage && rotationRequired && (
+        <Alert.Root tone="warning">
+          <Alert.Description>{t('e2ee.members.rotationHint')}</Alert.Description>
+          {rotate && (
+            <Alert.Actions>
+              <Button
+                variant="primary"
+                size="small"
+                data-testid="e2ee-rotation-required-rotate"
+                onClick={() => void replacement.run(rotate)}
+              >
+                {t('e2ee.security.complete')}
+              </Button>
+            </Alert.Actions>
+          )}
+        </Alert.Root>
+      )}
     </>
   );
 
@@ -918,7 +903,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
             overview={overview}
             names={names}
             management={props.memberManagement}
-            onRotationSettled={settleRotation}
+            replaceKey={replaceKeyAfterRemoval}
             {...(mayManage ? {} : { description: t('e2ee.console.adminRequired') })}
           />
         ) : (

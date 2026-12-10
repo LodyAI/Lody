@@ -1,7 +1,15 @@
 // @vitest-environment jsdom
 import { act, type ComponentProps, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Result } from 'effect';
+import {
+  Bytes,
+  exportVerifiedState,
+  hashRecordBytes,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
+import { appendVectorRecord, ledgerVector, vectorSigner } from './e2ee-ledger-vector';
 import { Provider, createStore } from 'jotai';
 import { PlatformContext } from '@lody/platform/react';
 import {
@@ -1539,6 +1547,200 @@ describe('encrypted workspace settings', () => {
     for (let tick = 0; tick < 15; tick++) await act(async () => {});
     expect(page()).toContain('e2ee.recovery.restore');
     expect(navigation.target).toBeNull();
+  });
+
+  // A host whose management state does not report a running command, as on Web and mobile.
+  it('keeps a running key replacement busy on every settings page after leaving and returning', async () => {
+    const attempts: PromiseWithResolvers<void>[] = [];
+    platform.e2eeWorkspaces!.runtime!.updateKeys = () => {
+      attempts.push(Promise.withResolvers<void>());
+      return attempts.at(-1)!.promise;
+    };
+    state = { ...state, rotationRequired: true };
+    const settle = async () => {
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+    };
+    const reopen = async (surface: 'workspace' | 'encryption') => {
+      await act(async () => root.render(null));
+      await render(surface);
+      await settle();
+    };
+    const button = (key: string) =>
+      [...document.body.querySelectorAll('button')].find((node) => node.textContent === key);
+    await reopen('encryption');
+    await click('e2ee.security.complete');
+    for (const surface of ['encryption', 'workspace'] as const) {
+      await reopen(surface);
+      expect(button('e2ee.security.updating')?.disabled).toBe(true);
+      expect(button('e2ee.security.complete')).toBeUndefined();
+    }
+    // It fails while no page shows it: the next visit says why and can start again.
+    await act(async () => root.render(null));
+    await act(async () => attempts[0]!.reject(new Error('e2ee_management_unauthorized')));
+    await reopen('encryption');
+    expect(document.querySelector('[data-security-error]')).not.toBeNull();
+    await click('e2ee.security.complete');
+    expect(attempts).toHaveLength(2);
+    // Another device replaced the key meanwhile: the old failure says nothing any more.
+    await act(async () => root.render(null));
+    await act(async () => attempts[1]!.reject(new Error('e2ee_management_unauthorized')));
+    state = { ...state, rotationRequired: false };
+    await reopen('encryption');
+    expect(document.querySelector('[data-security-error]')).toBeNull();
+  });
+
+  describe('Members page over the verified ledger', () => {
+    const guest = 'b3'.repeat(16);
+    let removed: typeof ledgerVector.records;
+    beforeAll(async () => {
+      removed = [
+        ...ledgerVector.records,
+        await appendVectorRecord(ledgerVector.records, await vectorSigner('owner'), {
+          _tag: 'RemoveMember',
+          membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0xb3))),
+        }),
+      ];
+      // Verifying signatures is slow; do it once per ledger, outside the timed cases.
+      for (const records of [ledgerVector.records, removed])
+        verified.set(records, verifyRecords(records));
+    });
+    const verifyRecords = (records: typeof ledgerVector.records) => {
+      const decode = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
+      const last = records.at(-1)!;
+      const view = Result.getOrThrow(
+        verifyLedger({
+          anchor: Result.getOrThrow(Bytes.genesisHash(decode(ledgerVector.anchor))),
+          records: records.map((record) => decode(record.hex)),
+          checkpoint: { head: hashRecordBytes(decode(last.hex)), length: records.length },
+        })
+      );
+      const saved = Result.getOrThrow(exportVerifiedState(view));
+      return { saved, epoch: view.inspectState().epoch };
+    };
+    const verified = new Map<typeof ledgerVector.records, ReturnType<typeof verifyRecords>>();
+    const ledgerOf = (workspaceId: string, records: typeof ledgerVector.records) => {
+      const last = records.at(-1)!;
+      const { saved, epoch } = verified.get(records)!;
+      return {
+        recordsHex: records.map((record) => record.hex),
+        stateHex: Buffer.from(saved.bytes).toString('hex'),
+        status: {
+          workspaceId,
+          genesisHash: ledgerVector.anchor,
+          headHash: last.hash,
+          length: records.length,
+          stateDigest: Buffer.from(saved.stateDigest.toBytes()).toString('hex'),
+          position: `p1:${workspaceId}:${records.length}:source:0`,
+          epoch: epoch.number,
+          rotationRequired: epoch.rotationRequired,
+          deviceKind: 'personal' as const,
+          hasDeviceCredential: true,
+          hasCurrentKey: true,
+          continuityPending: false,
+          memberRole: 'owner' as const,
+        },
+      };
+    };
+    const mountMembers = (initial: typeof ledgerVector.records) => {
+      localStorage.clear();
+      const ledgers = new Map<string, ReturnType<typeof ledgerOf>>();
+      const ledger = (id: string) => ledgers.get(id) ?? ledgerOf(id, initial);
+      const replacements: ({ workspaceId: string } & PromiseWithResolvers<void>)[] = [];
+      const reads: { gate?: Promise<void> } = {};
+      const members = {
+        ...platform,
+        e2eeWorkspaces: {
+          describe: async ({ workspaceId }: { workspaceId: string }) => ({
+            workspaceId,
+            contentMode: 'e2ee',
+            contentModeVersion: 1,
+            genesisHash: ledgerVector.anchor,
+            cryptoOrgId: ledgerVector.anchor,
+            activation: 'control-only',
+          }),
+          history: async ({ workspaceId }: { workspaceId: string }) => {
+            const { genesisHash, length, headHash, position } = ledger(workspaceId).status;
+            return {
+              workspaceId,
+              genesisHash,
+              checkpoint: { length, headHash },
+              startIndex: length,
+              recordsHex: [],
+              nextCursor: null,
+              position,
+            };
+          },
+          runtime: {
+            recordCreated: async () => {},
+            open: async (id: string) => ledger(id).status,
+            close: async () => {},
+            status: async (id: string) => ledger(id).status,
+            ingestLedgerRecords: async (id: string) => ledger(id).status,
+            ledgerView: async (id: string) => {
+              await reads.gate;
+              return ledger(id);
+            },
+            setMemberRole: async () => {},
+            removeMember: async (id: string) => {
+              ledgers.set(id, ledgerOf(id, removed));
+            },
+            updateKeys: (workspaceId: string) => {
+              const attempt = Promise.withResolvers<void>();
+              replacements.push({ workspaceId, ...attempt });
+              return attempt.promise;
+            },
+          },
+        },
+      } as unknown as PlatformProvider;
+      const show = async (workspaceId: string) => {
+        await act(async () =>
+          root.render(
+            <Provider store={store}>
+              <PlatformContext.Provider value={members}>
+                <E2eeWorkspaceConsole workspaceId={workspaceId} presentation="members" />
+              </PlatformContext.Provider>
+            </Provider>
+          )
+        );
+        for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      };
+      return { show, replacements, reads };
+    };
+    const byId = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+
+    it('still shows a key replacement running after switching to another workspace and back', async () => {
+      const { show, replacements } = mountMembers(removed);
+      await show('a');
+      await act(async () => byId('e2ee-rotation-required-rotate')!.click());
+      await show('b');
+      expect(byId('e2ee-rotation-required-rotate')).not.toBeNull();
+      await show('a');
+      expect(page()).toContain('e2ee.members.rotateRetrying');
+      expect(byId('e2ee-rotation-required-rotate')).toBeNull();
+      expect(byId('e2ee-member-rotate-retry')!.disabled).toBe(true);
+      expect(replacements.map((attempt) => attempt.workspaceId)).toEqual(['a']);
+    });
+
+    it('replaces the key chosen with a removal even when the ledger takes time to reload', async () => {
+      const { show, replacements, reads } = mountMembers(ledgerVector.records);
+      await show('a');
+      await act(async () =>
+        document
+          .querySelector<HTMLButtonElement>(
+            `[data-testid="e2ee-member-manage"][data-membership-id="${guest}"]`
+          )!
+          .click()
+      );
+      await act(async () => byId('e2ee-member-remove')!.click());
+      const reload = Promise.withResolvers<void>();
+      reads.gate = reload.promise;
+      await act(async () => byId('e2ee-member-remove-confirm')!.click());
+      await act(async () => reload.resolve());
+      for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      expect(document.querySelector(`[data-membership-id="${guest}"]`)).toBeNull();
+      expect(replacements).toHaveLength(1);
+      expect(page()).toContain('e2ee.members.rotateRetrying');
+    });
   });
 
   const renderSharing = () =>

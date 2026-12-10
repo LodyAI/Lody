@@ -11,6 +11,7 @@ import { E2eeLostAccess } from '../src/components/pages/e2ee-lost-access';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { Provider, createStore } from 'jotai';
 import { useState, type ComponentProps } from 'react';
 import { Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core/protocol';
@@ -446,38 +447,41 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
-  it('shows a first key replacement running and failing, with a retry, and drops a result for a workspace left behind', async () => {
+  it('shows a key replacement running and failing with a retry, each workspace keeping its own', async () => {
+    const store = createStore();
     const attempts: { workspaceId: string; fail: (code: string) => void; done: () => void }[] = [];
     const show = (workspaceId: string) =>
       act(() =>
         root!.render(
           withTestI18n(
-            <E2eeWorkspaceControlPage
-              workspaceId={workspaceId}
-              presentation="members"
-              history={appendLedgerHistory(null, page(removed), expected(vector.anchor))}
-              loading={false}
-              failure={null}
-              memberManagement={{
-                actorRole: 'owner',
-                remove: async () => {},
-                setRole: async () => {},
-                rotate: () =>
-                  new Promise<void>((resolve, reject) =>
-                    attempts.push({
-                      workspaceId,
-                      done: resolve,
-                      fail: (code) => reject(Object.assign(new Error('stopped'), { code })),
-                    })
-                  ),
-              }}
-              diagnostics={() => '{}'}
-              onRepairLocal={vi.fn()}
-              onResetProgress={vi.fn()}
-              onLoadMore={vi.fn()}
-              onRefresh={vi.fn()}
-              onBack={vi.fn()}
-            />,
+            <Provider store={store}>
+              <E2eeWorkspaceControlPage
+                workspaceId={workspaceId}
+                presentation="members"
+                history={appendLedgerHistory(null, page(removed), expected(vector.anchor))}
+                loading={false}
+                failure={null}
+                memberManagement={{
+                  actorRole: 'owner',
+                  remove: async () => {},
+                  setRole: async () => {},
+                  rotate: () =>
+                    new Promise<void>((resolve, reject) =>
+                      attempts.push({
+                        workspaceId,
+                        done: resolve,
+                        fail: (code) => reject(Object.assign(new Error('stopped'), { code })),
+                      })
+                    ),
+                }}
+                diagnostics={() => '{}'}
+                onRepairLocal={vi.fn()}
+                onResetProgress={vi.fn()}
+                onLoadMore={vi.fn()}
+                onRefresh={vi.fn()}
+                onBack={vi.fn()}
+              />
+            </Provider>,
             testI18n
           )
         )
@@ -509,6 +513,8 @@ describe('encrypted workspace control page reading', () => {
     expect(byId('e2ee-member-rotate-retry')!.disabled).toBe(true);
     await act(async () => attempts[2]!.done());
     expect(document.body.textContent).not.toContain('e2ee.members.rotateRetrying');
+    show('w');
+    expect(document.body.textContent).toContain('e2ee.members.rotateError.network');
   });
 
   it('keeps the IDs for support folded away beside the security code', () => {
@@ -558,7 +564,7 @@ it('requires confirmation, carries the member incarnation, and hides forbidden m
             member={{ ...member, role }}
             name="Jordan"
             management={{ actorRole, remove, setRole }}
-            onRotationSettled={() => {}}
+            replaceKey={async () => {}}
           />,
           testI18n
         )
@@ -628,7 +634,7 @@ it('lets only the owner transfer ownership, after a confirmation that states the
             member={member}
             name="Jordan"
             management={management(actorRole)}
-            onRotationSettled={() => {}}
+            replaceKey={async () => {}}
           />,
           testI18n
         )
@@ -748,7 +754,7 @@ describe.each([
                     : new Error('native management failed', { cause: failure });
                 },
               }}
-              onRotationSettled={() => {}}
+              replaceKey={async () => {}}
             />,
             i18n
           )

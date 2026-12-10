@@ -8,6 +8,7 @@ import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { E2eeDevicesPanel, E2eeEncryptionStatus, E2eeSecurityPanel } from './security-panel';
+import { useKeyReplacement } from './key-replacement';
 import { useMemberJoinAttention, useSecurityState } from './security-state';
 import { AccountSettingsComponent, type EncryptedMembersContext } from '../account-setting';
 import { E2eeWorkspaceConsole } from '@/components/pages/e2ee-workspace-console';
@@ -18,7 +19,7 @@ type SecurityScope = ReturnType<typeof useSecurityState>;
 /** Key and device actions over native state. A failure stays with the part of the page
  * whose action failed. */
 function useSecurityActions(scope: SecurityScope) {
-  const [busy, setBusy] = useState(false);
+  const [acting, setActing] = useState(false);
   const [failure, setFailure] = useState<{ at: 'key' | 'devices'; error: unknown }>();
   const joinRequests = useMemberJoinAttention(
     scope.native,
@@ -26,24 +27,34 @@ function useSecurityActions(scope: SecurityScope) {
     scope.accountId,
     !!scope.state.data?.mayRotate
   );
-  const perform = async (at: 'key' | 'devices', work: () => Promise<unknown>) => {
-    if (busy) return;
-    setBusy(true);
-    setFailure(undefined);
+  const replacement = useKeyReplacement(
+    scope.accountId,
+    scope.workspaceId,
+    !!(scope.state.data?.rotationRequired || scope.state.data?.updatePending)
+  );
+  const busy = acting || replacement.running;
+  const thenRefetch = async (work: () => Promise<unknown>) => {
     let succeeded = false;
     try {
       await work();
       succeeded = true;
+    } finally {
+      await scope.state.refetch();
+      if (succeeded && scope.accountId && scope.workspaceId)
+        notifyE2eeLedgerChanged(scope.accountId, scope.workspaceId);
+    }
+  };
+  const perform = async (at: 'key' | 'devices', work: () => Promise<unknown>) => {
+    if (busy) return;
+    setActing(true);
+    setFailure(undefined);
+    replacement.dismissFailure();
+    try {
+      await thenRefetch(work);
     } catch (cause) {
       setFailure({ at, error: cause ?? 'e2ee_management_retry' });
     } finally {
-      try {
-        await scope.state.refetch();
-        if (succeeded && scope.accountId && scope.workspaceId)
-          notifyE2eeLedgerChanged(scope.accountId, scope.workspaceId);
-      } finally {
-        setBusy(false);
-      }
+      setActing(false);
     }
   };
   const retry = (at: 'key' | 'devices') => () => {
@@ -54,17 +65,23 @@ function useSecurityActions(scope: SecurityScope) {
   return {
     joinRequests,
     perform,
+    trackReplacement: replacement.track,
     keyPanel: {
       state: scope.state.data,
       busy,
-      error: failure?.at === 'key' ? failure.error : scope.state.error,
+      error:
+        failure?.at === 'key' ? failure.error : (replacement.failure?.error ?? scope.state.error),
       joinRequests,
       onRetry: retry('key'),
       onUpdate: () => {
-        void perform('key', async () => {
-          if (!scope.native?.updateKeys) throw new Error('e2ee_management_unauthorized');
-          await scope.native.updateKeys(scope.workspaceId!);
-        });
+        if (busy) return;
+        setFailure(undefined);
+        void replacement.run(() =>
+          thenRefetch(async () => {
+            if (!scope.native?.updateKeys) throw new Error('e2ee_management_unauthorized');
+            await scope.native.updateKeys(scope.workspaceId!);
+          })
+        );
       },
     },
     devicesPanel: {
@@ -163,7 +180,7 @@ function EncryptionSettings({
   const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
   const workspaces = usePlatformWorkspaces();
-  const { keyPanel, devicesPanel, perform } = useSecurityActions(scope);
+  const { keyPanel, devicesPanel, perform, trackReplacement } = useSecurityActions(scope);
   const host = useConsoleHost(workspaceId);
   // Display names only; the verified ledger still decides which machine rows exist.
   const machines = useAtomValue(getMachineMetaMapAtom);
@@ -217,7 +234,9 @@ function EncryptionSettings({
               {...(native?.revokeDeviceAndRotate
                 ? {
                     onRevokeAndRotate: (key: string) =>
-                      perform('devices', () => native.revokeDeviceAndRotate!(workspaceId, key)),
+                      perform('devices', () =>
+                        trackReplacement(() => native.revokeDeviceAndRotate!(workspaceId, key))
+                      ),
                   }
                 : {})}
             />

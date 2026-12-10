@@ -1174,6 +1174,7 @@ export function E2eeWorkspaceConsole({
             }
           : undefined
       }
+      accountId={accountId}
       workspaceId={workspaceId}
       workspaceName={
         workspaces.status === 'ready'
