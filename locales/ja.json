@@ -7436,6 +7436,8 @@
   "e2ee.pairing.cameraDenied": "カメラの権限が拒否されました。ブラウザまたはシステム設定でカメラを許可するか、28 文字のペアリングコードを入力または貼り付けてください。",
   "e2ee.verify.cameraDenied": "カメラの権限が拒否されました。ブラウザまたはシステム設定でカメラを許可するか、セキュリティコードを目視で照合してください。",
   "e2ee.mode.verifyingAccess": "この端末の暗号化アクセスを確認しています…",
+  "e2ee.mode.offlineUnavailable": "この暗号化ワークスペースは、この端末ではオフラインで開けません",
+  "e2ee.mode.offlineUnavailableHelp": "この端末には確認済みのアクセス権がありません。インターネットに接続すると、Lody が再確認します。",
   "e2ee.auto.syncing.keepOpen": "もう一方の端末からワークスペースキーが送信されるのを待っています。その端末で Lody を開いたままにしてください…",
   "billing.yearlySaveBadge": "20% お得",
   "billing.promoOfferTitle": "期間限定割引",

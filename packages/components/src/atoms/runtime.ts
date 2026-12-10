@@ -883,6 +883,9 @@ export type WorkspaceRuntimeInitFailure = {
   modeAdmission?: { knownEncrypted: boolean; workspaceId?: string };
   /** Present for encrypted access loss, so the gate can route to re-pairing. */
   workspaceId?: string;
+  /** This device cannot open the encrypted workspace by itself and the login is still
+   * unconfirmed. Initialization retries once the same account is signed in. */
+  awaitingLogin?: true;
 };
 
 export const workspaceRuntimeInitFailureAtom = atom<WorkspaceRuntimeInitFailure | null>(null);

@@ -219,6 +219,16 @@ export function WorkspaceAdmissionGate({
         onRetry={backToWorkspaces}
       />
     );
+  if (failure?.workspaceSlug === workspaceName && failure.awaitingLogin)
+    return (
+      <RouteMessage
+        gate={null}
+        testId="workspace-offline-unavailable"
+        title={t('e2ee.mode.offlineUnavailable')}
+        description={t('e2ee.mode.offlineUnavailableHelp')}
+        onRetry={() => retryAdmission((value) => value + 1)}
+      />
+    );
   if (!platform.e2eeWorkspaces) return children;
   if (!mode || mode.workspaceSlug !== workspaceName || mode.accountId !== accountId) {
     if (failure?.workspaceSlug !== workspaceName) {

@@ -7668,6 +7668,8 @@
   "e2ee.pairing.cameraDenied": "未取得相機權限。請在瀏覽器或系統設定中允許相機權限，或直接輸入或貼上 28 位配對碼。",
   "e2ee.verify.cameraDenied": "未取得相機權限。請在瀏覽器或系統設定中允許相機權限，或手動核對安全碼。",
   "e2ee.mode.verifyingAccess": "正在驗證此裝置的加密存取權限…",
+  "e2ee.mode.offlineUnavailable": "此裝置無法離線開啟這個加密工作區",
+  "e2ee.mode.offlineUnavailableHelp": "此裝置尚無已確認的存取權限。連線至網際網路後，Lody 會重新檢查。",
   "e2ee.auto.syncing.keepOpen": "正在等待另一台裝置傳送工作區金鑰，請保持該裝置上的 Lody 處於開啟狀態…",
   "billing.yearlySaveBadge": "省 20%",
   "billing.promoOfferTitle": "限時折扣",
