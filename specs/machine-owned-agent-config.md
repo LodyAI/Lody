@@ -18,8 +18,8 @@ configuration in the shared machine document.
 The machine keeps each Agent's complete configuration in a file that only its operating
 system user can read: command, arguments, environment, base URL, keys, unfinished setups
 and the capability data read back at launch. The shared machine document holds a copy
-for display: ID, name, description, type, icon, prompt, session defaults, models and
-setup status.
+for display: ID, name, description, type, icon, kind of account (no details), prompt,
+session defaults, models and setup status.
 
 The machine writes that copy and never reads it back. If another writer changes or adds
 a row, the machine restores its own version. A session request names an Agent by ID;
