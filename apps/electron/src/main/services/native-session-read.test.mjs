@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Script } from 'node:vm'
+import { Effect } from 'effect'
 import {
   authorizeSessionPatch,
   isNativeFlockDocId,
@@ -19,13 +26,29 @@ import { createRequire } from 'node:module'
 const { LoroDoc, LoroMap } = createRequire(
   new URL('../../../../../packages/shared/package.json', import.meta.url)
 )('loro-crdt')
+const ts = createRequire(import.meta.url)('typescript')
 import {
+  assertNativeWriteAllowed,
   authorizeNativeSessionAccess,
   authorizeNativeShortcutRoom,
   filterReadableNativeSessionIds,
   listReadableNativeSessionIds
 } from './native-session-read.ts'
 import { createNativeViews } from './native-views.ts'
+import {
+  attachedNativeWorkspace,
+  beginNativeWorkspaceWipe,
+  detachNativeAccount,
+  detachNativeAccountsExcept,
+  detachNativeWorkspace,
+  isNativeWorkspaceHalted,
+  isNativeWorkspaceWiping,
+  nativeWorkspaceEpoch,
+  onNativeAccessLost,
+  rememberNativeWorkspace,
+  setNativeWorkspaceHalted,
+  takeNativeWorkspace
+} from './native-encrypted-workspaces.ts'
 
 /**
  * Synthetic encrypted workspace. The verified ledger says "me" (membership "mine")
@@ -579,4 +602,683 @@ void test('excludeRoost omits Roost sessions and filterReadableNativeSessionIds 
   assert.deepEqual([...verified].sort(), ['granted', 'mine', 'mine-2', 'side'])
   // Deduplicated to one lookup per unique machine ('a' and 'b'), not one per session hit.
   assert.deepEqual(machineCalls.sort(), ['a', 'b'])
+})
+
+function loadServiceModule(relative, deps, env = {}) {
+  const source = readFileSync(new URL(relative, import.meta.url), 'utf8').replaceAll(
+    'import.meta.env',
+    JSON.stringify(env)
+  )
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS
+    }
+  })
+  const exports = {}
+  const localRequire = createRequire(new URL(relative, import.meta.url))
+  new Script(outputText, { filename: relative }).runInNewContext({
+    exports,
+    require: (id) => (Object.hasOwn(deps, id) ? deps[id] : localRequire(id)),
+    console,
+    process,
+    Buffer,
+    URL,
+    AbortController,
+    AbortSignal,
+    Response,
+    Headers,
+    Request,
+    setTimeout,
+    clearTimeout,
+    setImmediate,
+    Date,
+    Promise,
+    Error,
+    TypeError,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet
+  })
+  return exports
+}
+
+void test('assertNativeWriteAllowed and shortcut/session guards always prioritize e2ee_upgrade_required over read-only denial', async () => {
+  const ws = 'ws-e2ee'
+  const upgradeAccess = {
+    accountId: 'me',
+    membershipId: 'mine',
+    mayWrite: false,
+    upgradeRequired: true,
+    readMachineSharing: async () => view('a')
+  }
+  const guestAccess = {
+    accountId: 'me',
+    membershipId: 'mine',
+    mayWrite: false,
+    upgradeRequired: false,
+    readMachineSharing: async () => view('a')
+  }
+
+  for (const allowReadOnlyLocalLedger of [false, true]) {
+    let thrown
+    try {
+      assertNativeWriteAllowed(upgradeAccess, { allowReadOnlyLocalLedger })
+    } catch (error) {
+      thrown = error
+    }
+    assert.equal(thrown?.message, 'e2ee_upgrade_required')
+    assert.equal(isPermanentReplayRefusal(thrown), false)
+  }
+
+  assert.throws(() => assertNativeWriteAllowed(guestAccess, { allowReadOnlyLocalLedger: false }), {
+    message: 'native_doc_write_denied'
+  })
+  assert.doesNotThrow(() =>
+    assertNativeWriteAllowed(guestAccess, { allowReadOnlyLocalLedger: true })
+  )
+  assert.doesNotThrow(() => assertNativeWriteAllowed(undefined))
+
+  await assert.rejects(
+    authorizeNativeSessionAccess(upgradeAccess, meta, ws, 'session-mine', 'write'),
+    { message: 'e2ee_upgrade_required' }
+  )
+
+  for (const room of [
+    { kind: 'flock', id: `${ws}:shortcut-index` },
+    { kind: 'flock', id: `shortcut-local:${ws}:me` },
+    { kind: 'loro_doc', id: `${ws}:shortcut:body-1` },
+    { kind: 'loro_doc', id: 'shortcut-working:s-1' }
+  ]) {
+    assert.throws(() => authorizeNativeShortcutRoom(upgradeAccess, 'me', ws, room, 'write'), {
+      message: 'e2ee_upgrade_required'
+    })
+  }
+
+  const laggingMeta = {
+    readDoc: async () => undefined,
+    readDocFresh: async (docId) =>
+      rows[docId] ? { docId, deleted: false, meta: { ...rows[docId] } } : undefined,
+    listDocs: async () => []
+  }
+  await assert.rejects(
+    authorizeNativeSessionAccess(access(granted), laggingMeta, ws, 'session-side', 'read'),
+    denied
+  )
+  const freshSide = await laggingMeta.readDocFresh('session-side')
+  await authorizeNativeSessionAccess(
+    access(granted),
+    laggingMeta,
+    ws,
+    'session-side',
+    'read',
+    freshSide
+  )
+})
+
+void test('detachNativeWorkspace, rememberNativeWorkspace, and takeNativeWorkspace enforce epochs, wipes, and immediate abort', async () => {
+  const lost = []
+  const closed = []
+  const off = onNativeAccessLost((workspaceId) => lost.push(workspaceId))
+  try {
+    rememberNativeWorkspace(
+      'ws-detach-a',
+      'acct-a',
+      Promise.resolve({ close: () => closed.push('ws-detach-a') })
+    )
+    rememberNativeWorkspace(
+      'ws-detach-b',
+      'acct-b',
+      Promise.resolve({ close: () => closed.push('ws-detach-b') })
+    )
+    detachNativeWorkspace('ws-detach-a')
+    await Promise.resolve()
+    assert.deepEqual(lost, ['ws-detach-a'])
+    assert.equal(attachedNativeWorkspace('ws-detach-a', 'acct-a'), undefined)
+    assert.ok(attachedNativeWorkspace('ws-detach-b', 'acct-b'))
+
+    detachNativeAccount('acct-b')
+    await Promise.resolve()
+    assert.deepEqual(lost, ['ws-detach-a', 'ws-detach-b'])
+    assert.equal(attachedNativeWorkspace('ws-detach-b', 'acct-b'), undefined)
+    assert.deepEqual(closed, ['ws-detach-a', 'ws-detach-b'])
+
+    rememberNativeWorkspace(
+      'ws-stay',
+      'acct-c',
+      Promise.resolve({ close: () => closed.push('ws-stay') })
+    )
+    rememberNativeWorkspace(
+      'ws-leave',
+      'acct-d',
+      Promise.resolve({ close: () => closed.push('ws-leave') })
+    )
+    detachNativeAccountsExcept('acct-c')
+    await Promise.resolve()
+    assert.ok(attachedNativeWorkspace('ws-stay', 'acct-c'))
+    assert.equal(attachedNativeWorkspace('ws-leave', 'acct-d'), undefined)
+    assert.deepEqual(closed, ['ws-detach-a', 'ws-detach-b', 'ws-leave'])
+
+    detachNativeAccountsExcept(null)
+    await Promise.resolve()
+    assert.equal(attachedNativeWorkspace('ws-stay', 'acct-c'), undefined)
+    assert.deepEqual(closed, ['ws-detach-a', 'ws-detach-b', 'ws-leave', 'ws-stay'])
+
+    const staleEpoch = nativeWorkspaceEpoch('ws-race')
+    detachNativeWorkspace('ws-race')
+    const staleClosed = []
+    assert.equal(
+      rememberNativeWorkspace(
+        'ws-race',
+        'acct-a',
+        Promise.resolve({ close: () => staleClosed.push('stale') }),
+        staleEpoch
+      ),
+      false
+    )
+    await Promise.resolve()
+    assert.deepEqual(staleClosed, ['stale'])
+    assert.equal(attachedNativeWorkspace('ws-race', 'acct-a'), undefined)
+
+    const finishWipe = beginNativeWorkspaceWipe('ws-wipe')
+    try {
+      assert.equal(isNativeWorkspaceWiping('ws-wipe'), true)
+      assert.equal(
+        rememberNativeWorkspace(
+          'ws-wipe',
+          'acct-a',
+          Promise.resolve({ close: () => staleClosed.push('wiping') })
+        ),
+        false
+      )
+    } finally {
+      finishWipe()
+    }
+    assert.equal(isNativeWorkspaceWiping('ws-wipe'), false)
+    await Promise.resolve()
+    assert.deepEqual(staleClosed, ['stale', 'wiping'])
+
+    const replacedClosed = []
+    const firstAbort = new AbortController()
+    rememberNativeWorkspace(
+      'ws-replace',
+      'acct-a',
+      Promise.resolve({ close: () => replacedClosed.push('first') }),
+      undefined,
+      firstAbort
+    )
+    rememberNativeWorkspace(
+      'ws-replace',
+      'acct-b',
+      Promise.resolve({ close: () => replacedClosed.push('second') })
+    )
+    assert.equal(firstAbort.signal.aborted, true)
+    await Promise.resolve()
+    assert.deepEqual(replacedClosed, ['first'])
+    detachNativeWorkspace('ws-replace')
+    await Promise.resolve()
+    assert.deepEqual(replacedClosed, ['first', 'second'])
+
+    const takeAbort = new AbortController()
+    let abortObservedBeforeResolve = false
+    const inFlightHandle = new Promise((resolve) => {
+      takeAbort.signal.addEventListener('abort', () => {
+        abortObservedBeforeResolve = true
+        resolve({ close: () => closed.push('taken') })
+      })
+    })
+    rememberNativeWorkspace('ws-take', 'acct-take', inFlightHandle, undefined, takeAbort)
+    const taken = await takeNativeWorkspace('ws-take')
+    assert.equal(takeAbort.signal.aborted, true)
+    assert.equal(abortObservedBeforeResolve, true)
+    assert.ok(taken)
+    assert.equal(attachedNativeWorkspace('ws-take', 'acct-take'), undefined)
+  } finally {
+    off()
+  }
+})
+
+void test('NativeViews reserves concurrent bucket slots atomically, isolates throwing release callbacks, and fences sender liveness', async () => {
+  const views = createNativeViews()
+  const winA = {}
+  const winB = {}
+  const at = views.generation('ws-burst')
+  const gates = []
+  let started = 0
+  const burst = Array.from({ length: 5 }, (_, index) =>
+    views.establish({
+      owner: winA,
+      workspaceId: 'ws-burst',
+      generation: at,
+      observationId: `burst-${index}`,
+      bucket: 'file-index',
+      limit: 2,
+      start: async () => {
+        started += 1
+        const deferred = Promise.withResolvers()
+        gates.push(deferred)
+        await deferred.promise
+        return { release: () => {}, value: index }
+      }
+    })
+  )
+  assert.equal(started, 2)
+  await assert.rejects(burst[2], { message: 'native_meta_view_denied' })
+  await assert.rejects(burst[3], { message: 'native_meta_view_denied' })
+  await assert.rejects(burst[4], { message: 'native_meta_view_denied' })
+  gates[0].reject(new Error('transient_start_fail'))
+  await assert.rejects(burst[0], { message: 'transient_start_fail' })
+  gates[1].resolve()
+  assert.equal(await burst[1], 1)
+  assert.equal(
+    await views.establish({
+      owner: winA,
+      workspaceId: 'ws-burst',
+      generation: at,
+      observationId: 'burst-slot-reused',
+      bucket: 'file-index',
+      limit: 2,
+      start: async () => ({ release: () => {}, value: 'reused' })
+    }),
+    'reused'
+  )
+
+  const reasons = []
+  let aliveA = true
+  let finishStart
+  const gate = new Promise((resolve) => (finishStart = resolve))
+  const inFlight = views.establish({
+    owner: winA,
+    workspaceId: 'ws-1',
+    generation: views.generation('ws-1'),
+    observationId: 'obs-dead-during-start',
+    bucket: 'doc',
+    limit: 4,
+    isOwnerAlive: () => aliveA,
+    start: async () => {
+      await gate
+      return {
+        release: (reason) => {
+          reasons.push(`dead:${reason}`)
+          throw new Error('destroyed frame during establish')
+        },
+        value: undefined
+      }
+    }
+  })
+  aliveA = false
+  finishStart()
+  await assert.rejects(inFlight, { message: 'native_meta_view_closed' })
+  assert.deepEqual(reasons, ['dead:owner-dropped'])
+
+  let fencedAliveA = true
+  const fencedGate = Promise.withResolvers()
+  const fencedA = views.fenced(
+    'ws-multi',
+    async (check) => {
+      await fencedGate.promise
+      check()
+      return 'should-not-resolve'
+    },
+    () => fencedAliveA
+  )
+  const fencedB = views.fenced(
+    'ws-multi',
+    async (check) => {
+      await fencedGate.promise
+      check()
+      return 'winB-ok'
+    },
+    () => true
+  )
+  fencedAliveA = false
+  fencedGate.resolve()
+  await assert.rejects(fencedA, { message: 'native_access_lost' })
+  assert.equal(await fencedB, 'winB-ok')
+
+  const isolated = []
+  await views.establish({
+    owner: winA,
+    workspaceId: 'ws-throw',
+    generation: views.generation('ws-throw'),
+    observationId: 'obs-t1',
+    bucket: 'doc',
+    limit: 4,
+    start: async () => ({
+      release: (reason) => {
+        isolated.push(`t1:${reason}`)
+        throw new Error('destroyed frame')
+      },
+      value: undefined
+    })
+  })
+  await views.establish({
+    owner: winB,
+    workspaceId: 'ws-throw',
+    generation: views.generation('ws-throw'),
+    observationId: 'obs-t2',
+    bucket: 'doc',
+    limit: 4,
+    start: async () => ({
+      release: (reason) => isolated.push(`t2:${reason}`),
+      value: undefined
+    })
+  })
+  views.dropWorkspace(winA, 'ws-throw')
+  assert.deepEqual(isolated, ['t1:invalidated'])
+  views.loseAccess('ws-throw')
+  assert.deepEqual(isolated, ['t1:invalidated', 't2:invalidated'])
+})
+
+void test('native-cloud-access fences visibility marker writes, rethrows auth denials, and rejects tokens after session loss', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'native-cloud-access-test-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const shared = await import('@lody/shared')
+  const sessionVisibility = await import('@lody/shared/session-visibility')
+  const identity = { userId: 'user-1', generation: 1 }
+  let identityListener = () => {}
+  let tokenResponseFactory = async () =>
+    new Response(
+      JSON.stringify({
+        token: 'tok-initial',
+        expiresIn: 3600,
+        gatewayBaseUrl: 'https://streams.example'
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  let convexQueryHandler = async () => []
+  const attachedOptions = []
+  const closedHandles = []
+  const lostEvents = []
+  const cloudMod = loadServiceModule(
+    './native-cloud-access.ts',
+    {
+      electron: {
+        app: { whenReady: () => Promise.resolve() },
+        net: { fetch: (input, init) => tokenResponseFactory(input, init) }
+      },
+      '@lody/shared': shared,
+      '@lody/shared/session-visibility': sessionVisibility,
+      '@lody/shared/node/native-cloud-workspace': {
+        attachNativeCloudWorkspace: (options) => {
+          attachedOptions.push(options)
+          return Promise.resolve({
+            close: () => {
+              closedHandles.push(options.workspaceId)
+            }
+          })
+        }
+      },
+      '@lody/shared/node/native-conversation-search': {
+        scheduleConversationSearchDrop: async () => {}
+      },
+      '../auth-fetch': {
+        createDesktopAuthFetch: ({ fetch }) => fetch
+      },
+      '../ipc/ipc-service-deps': {
+        getIpcServiceDeps: () => ({
+          authService: {
+            getCachedSessionIdentity: () => ({ ...identity }),
+            subscribeCachedSessionIdentity: (listener) => {
+              identityListener = listener
+              return () => {}
+            },
+            convexToken: async () => ({ token: 'convex-jwt' })
+          }
+        })
+      },
+      './e2ee-account-runtime': {
+        desktopE2eeHasWorkspaceIdentity: async () => false
+      },
+      './native-encrypted-workspaces': {
+        emitNativeAccessLost: (workspaceId) => lostEvents.push(workspaceId)
+      },
+      'convex/browser': {
+        ConvexHttpClient: class {
+          query(fn, args) {
+            return convexQueryHandler(fn, args)
+          }
+        }
+      },
+      '@lody/cloud-api': {
+        api: {
+          machines: {
+            listVisibleMachines: 'machines:listVisibleMachines',
+            listSessionAccess: 'machines:listSessionAccess'
+          },
+          localProjects: {
+            listVisibleLocalProjects: 'localProjects:listVisibleLocalProjects'
+          }
+        }
+      }
+    },
+    {
+      VITE_CONVEX_SITE_URL: 'https://convex.site.example',
+      VITE_CONVEX_DEPLOY_URL: 'https://convex.deploy.example',
+      VITE_LORO_STREAMS_BASE_URL: 'https://streams.example'
+    }
+  )
+
+  const markerPath = (accountId, workspaceId) =>
+    join(
+      dataDir,
+      'cloud-admitted',
+      createHash('sha256').update(accountId).digest('hex').slice(0, 32),
+      `${Buffer.from(workspaceId).toString('hex')}.json`
+    )
+
+  const access1 = await cloudMod.admitNativeCloudReader('ws-cloud-1', { client: {}, dataDir })
+  const markerBefore = JSON.parse(await readFile(markerPath('user-1', 'ws-cloud-1'), 'utf8'))
+  assert.equal(typeof markerBefore.admittedAt, 'number')
+
+  const visGate = Promise.withResolvers()
+  convexQueryHandler = async (fn) => {
+    await visGate.promise
+    if (fn === 'machines:listVisibleMachines') return [{ machineId: 'm1', ownerUserId: 'user-1' }]
+    return []
+  }
+  const inFlightVis = access1.readWorkspaceVisibility()
+  tokenResponseFactory = async () => new Response('forbidden', { status: 403 })
+  await assert.rejects(attachedOptions[0].streamsToken('tok-initial'), {
+    message: 'native_cloud_token_refused_403'
+  })
+  await assert.rejects(readFile(markerPath('user-1', 'ws-cloud-1'), 'utf8'), { code: 'ENOENT' })
+  visGate.resolve()
+  await assert.rejects(inFlightVis, { message: 'native_access_lost' })
+  await new Promise((resolve) => setImmediate(resolve))
+  await assert.rejects(readFile(markerPath('user-1', 'ws-cloud-1'), 'utf8'), { code: 'ENOENT' })
+
+  tokenResponseFactory = async () =>
+    new Response(
+      JSON.stringify({
+        token: 'tok-2',
+        expiresIn: 3600,
+        gatewayBaseUrl: 'https://streams.example'
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  convexQueryHandler = async (fn) => {
+    if (fn === 'machines:listVisibleMachines') return [{ machineId: 'm2', ownerUserId: 'user-1' }]
+    return []
+  }
+  const access2 = await cloudMod.admitNativeCloudReader('ws-cloud-2', { client: {}, dataDir })
+  const initialVis = await access2.readWorkspaceVisibility()
+  assert.deepEqual([...initialVis.ownedMachineIds], ['m2'])
+  await new Promise((resolve) => setImmediate(resolve))
+  const markerDir = join(
+    dataDir,
+    'cloud-admitted',
+    createHash('sha256').update('user-1').digest('hex').slice(0, 32)
+  )
+  assert.equal(
+    (await readdir(markerDir)).some((name) => name.endsWith('.tmp')),
+    false
+  )
+
+  const realNow = Date.now
+  try {
+    Date.now = () => realNow() + 60_000
+    for (const authError of [
+      Object.assign(new Error('denied'), { status: 401 }),
+      Object.assign(new Error('denied'), { status: 403 }),
+      new Error('[CONVEX Q(machines:listVisibleMachines)] Uncaught Error: Unauthenticated'),
+      new Error('Unauthorized workspace read'),
+      new Error('Forbidden'),
+      Object.assign(new Error('ConvexError'), { data: 'User is not a member of this workspace' }),
+      new Error('native_meta_scope_denied')
+    ]) {
+      convexQueryHandler = async () => {
+        throw authError
+      }
+      await assert.rejects(access2.readWorkspaceVisibility(), (err) => err === authError)
+    }
+
+    convexQueryHandler = async () => {
+      throw new TypeError('fetch failed')
+    }
+    const fallbackVis = await access2.readWorkspaceVisibility()
+    assert.deepEqual([...fallbackVis.ownedMachineIds], ['m2'])
+  } finally {
+    Date.now = realNow
+  }
+
+  const tokenGate = Promise.withResolvers()
+  tokenResponseFactory = async () => {
+    await tokenGate.promise
+    return new Response(
+      JSON.stringify({
+        token: 'tok-stale-should-never-return',
+        expiresIn: 3600,
+        gatewayBaseUrl: 'https://streams.example'
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  }
+  const lateToken = attachedOptions[1].streamsToken('tok-2')
+  identity.generation += 1
+  identityListener()
+  tokenGate.resolve()
+  await assert.rejects(lateToken, { message: 'native_access_lost' })
+})
+
+void test('native-encrypted-access fences contentToken after await and wraps removal in wipe with abort', async () => {
+  const shared = await import('@lody/shared')
+  const nativeWorkspaces = await import('./native-encrypted-workspaces.ts')
+  const identity = { userId: 'acct-enc', generation: 1 }
+  let readerCount = 1
+  let contentTokenDeferred = Promise.withResolvers()
+  const attachCalls = []
+  const removeCalls = []
+  let wipingDuringRemove = false
+  const encMod = loadServiceModule('./native-encrypted-access.ts', {
+    effect: { Effect },
+    '@lody/e2ee-core/services': { EngineKeyringSinkError: class extends Error {} },
+    '@lody/shared': shared,
+    '@lody/shared/node/native-encrypted-workspace': {
+      attachNativeEncryptedWorkspace: (options) => {
+        attachCalls.push(options)
+        return new Promise((resolve) => {
+          if (options.workspaceId === 'ws-enc-wipe') {
+            options.signal?.addEventListener('abort', () =>
+              resolve({ close: () => {}, refresh: () => {}, setHalted: () => {} })
+            )
+            return
+          }
+          resolve({ close: () => {}, refresh: () => {}, setHalted: () => {} })
+        })
+      },
+      nativeLocalIdentities: () => ({ list: async () => [] }),
+      nativePendingWipeMarker: () => ({}),
+      removeNativeLocalIdentity: async (input) => {
+        wipingDuringRemove = nativeWorkspaces.isNativeWorkspaceWiping(input.workspaceId)
+        removeCalls.push(input)
+      }
+    },
+    '../ipc/ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: {
+          getCachedSessionIdentity: () => ({ ...identity })
+        }
+      })
+    },
+    './e2ee-account-runtime': {
+      countDesktopE2eeReaders: (accountId) => (accountId === identity.userId ? readerCount : 0),
+      desktopE2eeCloudClient: async () => ({
+        accountId: identity.userId,
+        client: {
+          contentStreamsToken: () => Effect.promise(() => contentTokenDeferred.promise),
+          machineSharing: () => ({}),
+          history: () => Effect.void
+        }
+      }),
+      runDesktopE2eeOperation: (_accountId, work) => Effect.runPromise(work),
+      withDesktopE2eeAccount: (work, workspaceId) =>
+        Effect.runPromise(
+          work({
+            accountId: identity.userId,
+            readers: new Map([[workspaceId, new Map([[7, readerCount]])]]),
+            bootstrap: { deviceCredential: () => Effect.succeed('cred-1') },
+            host: {
+              status: () =>
+                Effect.succeed({
+                  genesisHash: 'a'.repeat(64),
+                  signingPublicKey: 'b'.repeat(64),
+                  membershipId: 'm-1',
+                  memberRole: 'admin',
+                  deviceKind: 'personal',
+                  upgradeRequiredAt: workspaceId === 'ws-enc-upgrade' ? 1234 : undefined
+                }),
+              syncEngineKeyring: () => Effect.void,
+              readMachineSessionAccess: () => Effect.succeed({})
+            }
+          })
+        )
+    },
+    './native-encrypted-workspaces': nativeWorkspaces
+  })
+
+  const upgradeAccess = await encMod.admitNativeEncryptedReader(7, 'ws-enc-upgrade', {
+    client: {},
+    dataDir: '/tmp/unused'
+  })
+  assert.equal(upgradeAccess.upgradeRequired, true)
+  assert.equal(upgradeAccess.mayWrite, false)
+  assert.equal(isNativeWorkspaceHalted('ws-enc-upgrade'), true)
+  detachNativeWorkspace('ws-enc-upgrade')
+
+  setNativeWorkspaceHalted('ws-enc-token', true)
+  const normalAccess = await encMod.admitNativeEncryptedReader(7, 'ws-enc-token', {
+    client: {},
+    dataDir: '/tmp/unused'
+  })
+  assert.equal(normalAccess.upgradeRequired, false)
+  assert.equal(isNativeWorkspaceHalted('ws-enc-token'), true)
+
+  const tokenCall = attachCalls.at(-1).contentToken()
+  await new Promise((resolve) => setImmediate(resolve))
+  detachNativeWorkspace('ws-enc-token')
+  contentTokenDeferred.resolve({ token: 'late-secret-token', expiresIn: 3600 })
+  await assert.rejects(tokenCall, { message: 'native_access_lost' })
+
+  const wipeAdmit = encMod.admitNativeEncryptedReader(7, 'ws-enc-wipe', {
+    client: {},
+    dataDir: '/tmp/unused'
+  })
+  while (!attachCalls.some((call) => call.workspaceId === 'ws-enc-wipe')) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  const wipeAttach = attachCalls.find((call) => call.workspaceId === 'ws-enc-wipe')
+  assert.equal(wipeAttach.signal.aborted, false)
+  await encMod.removeNativeEncryptedWorkspace('ws-enc-wipe', 'device_revoked', {
+    dataDir: '/tmp/unused',
+    connect: async () => ({ client: {}, dataDir: '/tmp/unused' }),
+    writer: `personal:${'b'.repeat(64)}`,
+    stillCurrent: async () => false
+  })
+  assert.equal(wipeAttach.signal.aborted, true)
+  assert.equal(wipingDuringRemove, true)
+  assert.equal(nativeWorkspaces.isNativeWorkspaceWiping('ws-enc-wipe'), false)
+  assert.equal(removeCalls.length, 1)
+  await assert.rejects(wipeAdmit, { message: 'native_access_lost' })
 })

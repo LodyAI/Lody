@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { app, net } from 'electron'
@@ -33,24 +33,113 @@ type RepoClient = NativeRepoConnection['client']
 const denied = () => new Error('native_meta_scope_denied')
 const VISIBILITY_CACHE_TTL_MS = 15_000
 
+const AUTH_DENIAL_PATTERN =
+  /\b(?:unauthenticated|unauthorized|not[\s_-]authorized|forbidden|not[\s_-]a[\s_-]member|access[\s_-]denied|permission[\s_-]denied|member[\s_-]removed|device[\s_-]revoked|native_meta_scope_denied|native_access_lost|native_cloud_token_refused_40[13])\b|(?:^|[\s:(])(?:http\s*|status\s*)?40[13](?:$|[\s:)])/i
+
 const ConvexTokenSchema = z.union([
   z.object({ data: z.object({ token: z.string().min(1) }) }),
   z.object({ token: z.string().min(1) })
 ])
 
-const attached = new Map<
+type AttachedCloudEntry = {
+  accountId: string
+  generation: number
+  handle: Promise<NativeCloudWorkspace>
+  abort: AbortController
+  dataDir: string
+  client: RepoClient
+}
+const attached = new Map<string, AttachedCloudEntry>()
+const inFlight = new Map<
   string,
-  {
-    accountId: string
-    handle: Promise<NativeCloudWorkspace>
-    dataDir: string
-    client: RepoClient
-  }
+  { accountId: string; generation: number; epoch: string; promise: Promise<AttachedCloudEntry> }
 >()
+const workspaceEpochs = new Map<string, number>()
+let accountEpoch = 0
 const visibilityCache = new Map<
   string,
-  { accountId: string; value: NativeCloudVisibility; expiresAt: number }
+  { accountId: string; generation: number; value: NativeCloudVisibility; expiresAt: number }
 >()
+
+function cloudWorkspaceEpoch(workspaceId: string): string {
+  return `${accountEpoch}:${workspaceEpochs.get(workspaceId) ?? 0}`
+}
+
+function assertCloudSessionCurrent(
+  workspaceId: string,
+  accountId: string,
+  expectedGeneration: number,
+  expectedEpoch: string,
+  signal?: AbortSignal
+): void {
+  if (signal?.aborted) throw new Error('native_access_lost')
+  const current = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  if (
+    current.userId !== accountId ||
+    current.generation !== expectedGeneration ||
+    cloudWorkspaceEpoch(workspaceId) !== expectedEpoch
+  ) {
+    throw new Error('native_access_lost')
+  }
+}
+
+function isCloudAuthOrMembershipDenial(error: unknown): boolean {
+  let node: unknown = error
+  for (let depth = 0; depth < 4 && node != null; depth++) {
+    if (typeof node === 'string') {
+      if (AUTH_DENIAL_PATTERN.test(node)) return true
+      break
+    }
+    if (typeof node !== 'object') break
+    const record = node as {
+      status?: unknown
+      statusCode?: unknown
+      code?: unknown
+      message?: unknown
+      error?: unknown
+      reason?: unknown
+      data?: unknown
+      cause?: unknown
+    }
+    if (
+      record.status === 401 ||
+      record.status === 403 ||
+      record.statusCode === 401 ||
+      record.statusCode === 403
+    ) {
+      return true
+    }
+    for (const field of [record.message, record.code, record.error, record.reason]) {
+      if (typeof field === 'string' && AUTH_DENIAL_PATTERN.test(field)) return true
+    }
+    if (record.data !== undefined && record.data !== null) {
+      if (typeof record.data === 'string' && AUTH_DENIAL_PATTERN.test(record.data)) return true
+      if (typeof record.data === 'object') {
+        const data = record.data as {
+          status?: unknown
+          statusCode?: unknown
+          code?: unknown
+          message?: unknown
+          error?: unknown
+          reason?: unknown
+        }
+        if (
+          data.status === 401 ||
+          data.status === 403 ||
+          data.statusCode === 401 ||
+          data.statusCode === 403
+        ) {
+          return true
+        }
+        for (const field of [data.message, data.code, data.error, data.reason]) {
+          if (typeof field === 'string' && AUTH_DENIAL_PATTERN.test(field)) return true
+        }
+      }
+    }
+    node = record.cause
+  }
+  return false
+}
 
 let observingIdentity = false
 function observeIdentity() {
@@ -58,27 +147,47 @@ function observeIdentity() {
   const auth = getIpcServiceDeps().authService
   if (typeof auth.subscribeCachedSessionIdentity !== 'function') return
   observingIdentity = true
+  let lastIdentity = auth.getCachedSessionIdentity()
   auth.subscribeCachedSessionIdentity(() => {
-    const current = auth.getCachedSessionIdentity().userId
+    const next = auth.getCachedSessionIdentity()
+    if (next.userId === lastIdentity.userId && next.generation === lastIdentity.generation) return
+    lastIdentity = next
+    accountEpoch += 1
+    const current = next.userId
+    for (const [workspaceId, pending] of [...inFlight.entries()]) {
+      if (pending.accountId !== current || pending.generation !== next.generation) {
+        inFlight.delete(workspaceId)
+      }
+    }
     for (const [workspaceId, entry] of [...attached.entries()]) {
-      if (entry.accountId === current) continue
+      if (entry.accountId === current && entry.generation === next.generation) continue
+      const switchedAccount = entry.accountId !== current
       detachCloudWorkspace(workspaceId)
-      void scheduleConversationSearchDrop(entry.dataDir, workspaceId, async () => ({
-        client: entry.client
-      })).catch(() => {})
+      if (switchedAccount) {
+        void scheduleConversationSearchDrop(entry.dataDir, workspaceId, async () => ({
+          client: entry.client
+        })).catch(() => {})
+      }
     }
     for (const [key, entry] of [...visibilityCache.entries()]) {
-      if (entry.accountId !== current) visibilityCache.delete(key)
+      if (entry.accountId !== current || entry.generation !== next.generation) {
+        visibilityCache.delete(key)
+      }
     }
   })
 }
 
 export function detachCloudWorkspace(workspaceId: string) {
+  workspaceEpochs.set(workspaceId, (workspaceEpochs.get(workspaceId) ?? 0) + 1)
   emitNativeAccessLost(workspaceId)
+  inFlight.delete(workspaceId)
   const entry = attached.get(workspaceId)
   attached.delete(workspaceId)
   visibilityCache.delete(workspaceId)
-  if (entry) void entry.handle.then((handle) => handle.close()).catch(() => {})
+  if (entry) {
+    entry.abort.abort()
+    void entry.handle.then((handle) => handle.close()).catch(() => {})
+  }
 }
 
 const accountHash = (accountId: string) =>
@@ -119,11 +228,14 @@ async function writeAdmittedPlaintextMarker(
   dataDir: string,
   accountId: string,
   workspaceId: string,
-  visibility?: NativeCloudVisibility
+  visibility?: NativeCloudVisibility,
+  assertCurrent?: () => void
 ): Promise<void> {
+  assertCurrent?.()
   const file = admittedMarkerPath(dataDir, accountId, workspaceId)
   await mkdir(dirname(file), { recursive: true, mode: 0o700 })
-  const temp = `${file}.${process.pid}.tmp`
+  assertCurrent?.()
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`
   const payload: PersistedPlaintextAdmission = {
     admittedAt: Date.now(),
     ...(visibility
@@ -137,8 +249,14 @@ async function writeAdmittedPlaintextMarker(
         }
       : {})
   }
-  await writeFile(temp, JSON.stringify(payload), { mode: 0o600 })
-  await rename(temp, file)
+  try {
+    await writeFile(temp, JSON.stringify(payload), { mode: 0o600 })
+    assertCurrent?.()
+    await rename(temp, file)
+  } catch (error) {
+    await unlink(temp).catch(() => {})
+    throw error
+  }
 }
 
 function hydrateVisibility(
@@ -161,15 +279,29 @@ async function clearAdmittedPlaintextMarker(
   await unlink(admittedMarkerPath(dataDir, accountId, workspaceId)).catch(() => {})
 }
 
-async function resolveConvexToken(expectedAccountId: string): Promise<string> {
+async function resolveConvexToken(
+  expectedAccountId: string,
+  expectedGeneration?: number
+): Promise<string> {
   const auth = getIpcServiceDeps().authService
   const identity = auth.getCachedSessionIdentity()
-  if (!identity.userId || identity.userId !== expectedAccountId) throw denied()
+  if (
+    !identity.userId ||
+    identity.userId !== expectedAccountId ||
+    (expectedGeneration !== undefined && identity.generation !== expectedGeneration)
+  ) {
+    throw expectedGeneration !== undefined ? new Error('native_access_lost') : denied()
+  }
   const raw = await auth.convexToken(undefined, AbortSignal.timeout(10_000))
   const parsed = ConvexTokenSchema.safeParse(raw)
   if (!parsed.success) throw new Error('native_cloud_convex_token_unavailable')
   const latest = auth.getCachedSessionIdentity()
-  if (latest.userId !== expectedAccountId) throw denied()
+  if (
+    latest.userId !== expectedAccountId ||
+    (expectedGeneration !== undefined && latest.generation !== expectedGeneration)
+  ) {
+    throw expectedGeneration !== undefined ? new Error('native_access_lost') : denied()
+  }
   return 'data' in parsed.data ? parsed.data.data.token : parsed.data.token
 }
 
@@ -184,24 +316,59 @@ async function requestPlaintextStreamsToken(
   accountId: string,
   workspaceId: string,
   client: RepoClient,
-  rejectedToken?: string
+  options: {
+    rejectedToken?: string
+    expectedGeneration: number
+    expectedEpoch: string
+    signal?: AbortSignal
+  }
 ): Promise<NativeCloudStreamsToken> {
+  const { rejectedToken, expectedGeneration, expectedEpoch, signal } = options
   const siteUrl = import.meta.env.VITE_CONVEX_SITE_URL?.trim()
   if (!siteUrl) throw new Error('native_cloud_site_url_missing')
-  const convexToken = await resolveConvexToken(accountId)
-  const response = await authFetch()(buildLoroStreamsTokenEndpoint(siteUrl), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${convexToken}`
-    },
-    body: JSON.stringify({
-      workspaceId,
-      ...(rejectedToken ? { rejectedToken } : {})
-    }),
-    signal: AbortSignal.timeout(10_000)
-  })
+  const assertCurrent = () => {
+    try {
+      assertCloudSessionCurrent(workspaceId, accountId, expectedGeneration, expectedEpoch, signal)
+    } catch (error) {
+      const currentEntry = attached.get(workspaceId)
+      if (
+        currentEntry?.accountId === accountId &&
+        currentEntry?.generation === expectedGeneration
+      ) {
+        detachCloudWorkspace(workspaceId)
+      }
+      throw error
+    }
+  }
+  assertCurrent()
+  const convexToken = await resolveConvexToken(accountId, expectedGeneration)
+  assertCurrent()
+  const timeoutSignal = AbortSignal.timeout(10_000)
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+  let response: Response
+  try {
+    response = await authFetch()(buildLoroStreamsTokenEndpoint(siteUrl), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${convexToken}`
+      },
+      body: JSON.stringify({
+        workspaceId,
+        ...(rejectedToken ? { rejectedToken } : {})
+      }),
+      signal: requestSignal
+    })
+  } catch (error) {
+    assertCurrent()
+    throw error
+  }
   if (response.status === 401 || response.status === 403) {
+    const current = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    if (current.userId !== accountId) {
+      await clearAdmittedPlaintextMarker(dataDir, accountId, workspaceId)
+    }
+    assertCloudSessionCurrent(workspaceId, accountId, expectedGeneration, expectedEpoch, signal)
     detachCloudWorkspace(workspaceId)
     await scheduleConversationSearchDrop(dataDir, workspaceId, async () => ({ client })).catch(
       () => {}
@@ -211,8 +378,12 @@ async function requestPlaintextStreamsToken(
       status: response.status
     })
   }
-  if (!response.ok) throw new Error(`native_cloud_token_http_${response.status}`)
+  if (!response.ok) {
+    assertCurrent()
+    throw new Error(`native_cloud_token_http_${response.status}`)
+  }
   const parsed = LoroStreamsTokenResponseSchema.parse(await response.json())
+  assertCurrent()
   return {
     token: parsed.token,
     expiresIn: parsed.expiresIn,
@@ -226,27 +397,43 @@ async function requestPlaintextStreamsToken(
 async function fetchWorkspaceVisibility(
   dataDir: string,
   accountId: string,
-  workspaceId: string
+  workspaceId: string,
+  expectedGeneration?: number,
+  expectedEpoch?: string
 ): Promise<NativeCloudVisibility> {
+  const initialIdentity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  const currentGen = expectedGeneration ?? initialIdentity.generation
+  const epoch = expectedEpoch ?? cloudWorkspaceEpoch(workspaceId)
+  const assertCurrent = () => assertCloudSessionCurrent(workspaceId, accountId, currentGen, epoch)
+  assertCurrent()
   const cached = visibilityCache.get(workspaceId)
-  if (cached && cached.accountId === accountId && Date.now() < cached.expiresAt) {
+  if (
+    cached &&
+    cached.accountId === accountId &&
+    cached.generation === currentGen &&
+    Date.now() < cached.expiresAt
+  ) {
     return cached.value
   }
   const deploymentUrl = import.meta.env.VITE_CONVEX_DEPLOY_URL?.trim()
   if (!deploymentUrl) {
-    if (cached && cached.accountId === accountId) return cached.value
+    if (cached && cached.accountId === accountId && cached.generation === currentGen) {
+      return cached.value
+    }
     const persisted = hydrateVisibility(
       (await readAdmittedPlaintextMarker(dataDir, accountId, workspaceId))?.visibility
     )
+    assertCurrent()
     if (persisted) return persisted
     throw new Error('native_cloud_deploy_url_missing')
   }
   try {
     const [token, { ConvexHttpClient }, { api }] = await Promise.all([
-      resolveConvexToken(accountId),
+      resolveConvexToken(accountId, currentGen),
       import('convex/browser'),
       import('@lody/cloud-api')
     ])
+    assertCurrent()
     const client = new ConvexHttpClient(deploymentUrl, {
       auth: token,
       logger: false,
@@ -297,18 +484,27 @@ async function fetchWorkspaceVisibility(
       visibleProjectKeys,
       readSharedSessions
     }
+    assertCurrent()
     visibilityCache.set(workspaceId, {
       accountId,
+      generation: currentGen,
       value,
       expiresAt: Date.now() + VISIBILITY_CACHE_TTL_MS
     })
-    void writeAdmittedPlaintextMarker(dataDir, accountId, workspaceId, value).catch(() => {})
+    void writeAdmittedPlaintextMarker(dataDir, accountId, workspaceId, value, assertCurrent).catch(
+      () => {}
+    )
     return value
   } catch (error) {
-    if (cached && cached.accountId === accountId) return cached.value
+    assertCurrent()
+    if (isCloudAuthOrMembershipDenial(error)) throw error
+    if (cached && cached.accountId === accountId && cached.generation === currentGen) {
+      return cached.value
+    }
     const persisted = hydrateVisibility(
       (await readAdmittedPlaintextMarker(dataDir, accountId, workspaceId))?.visibility
     )
+    assertCurrent()
     if (persisted) return persisted
     throw error
   }
@@ -326,86 +522,174 @@ export async function admitNativeCloudReader(
   connection: { client: RepoClient; dataDir: string }
 ): Promise<NativeCloudAccess> {
   observeIdentity()
-  const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  const auth = getIpcServiceDeps().authService
+  const identity = auth.getCachedSessionIdentity()
   if (!identity.userId) throw denied()
   const accountId = identity.userId
+  const identityGeneration = identity.generation
+  const epoch = cloudWorkspaceEpoch(workspaceId)
   if (await desktopE2eeHasWorkspaceIdentity(accountId, workspaceId)) throw denied()
+  assertCloudSessionCurrent(workspaceId, accountId, identityGeneration, epoch)
 
   let entry = attached.get(workspaceId)
-  if (entry && entry.accountId !== accountId) {
+  if (entry && (entry.accountId !== accountId || entry.generation !== identityGeneration)) {
     detachCloudWorkspace(workspaceId)
     entry = undefined
   }
+  const activeEpoch = cloudWorkspaceEpoch(workspaceId)
+  const assertAttachCurrent = (signal?: AbortSignal) =>
+    assertCloudSessionCurrent(workspaceId, accountId, identityGeneration, activeEpoch, signal)
   if (!entry) {
-    let initialGrant: NativeCloudStreamsToken | undefined
-    try {
-      initialGrant = await requestPlaintextStreamsToken(
-        connection.dataDir,
-        accountId,
-        workspaceId,
-        connection.client
-      )
-      const existing = await readAdmittedPlaintextMarker(connection.dataDir, accountId, workspaceId)
-      await writeAdmittedPlaintextMarker(
-        connection.dataDir,
-        accountId,
-        workspaceId,
-        hydrateVisibility(existing?.visibility)
-      ).catch(() => {})
-    } catch (error) {
-      const status = (error as { status?: number } | null)?.status
-      if (status === 401 || status === 403) throw denied()
-      const previouslyAdmitted = await readAdmittedPlaintextMarker(
-        connection.dataDir,
-        accountId,
-        workspaceId
-      )
-      if (!previouslyAdmitted) throw denied()
-    }
-    let configureFailures = 0
-    let firstToken = initialGrant
-    const handle = attachNativeCloudWorkspace({
-      client: connection.client,
-      workspaceId,
-      streamsToken: async (rejectedToken) => {
-        if (!rejectedToken && firstToken) {
-          const grant = firstToken
-          firstToken = undefined
-          return grant
+    const pending = inFlight.get(workspaceId)
+    if (
+      pending &&
+      pending.accountId === accountId &&
+      pending.generation === identityGeneration &&
+      pending.epoch === activeEpoch
+    ) {
+      entry = await pending.promise
+    } else {
+      const opening = (async (): Promise<AttachedCloudEntry> => {
+        let initialGrant: NativeCloudStreamsToken | undefined
+        try {
+          initialGrant = await requestPlaintextStreamsToken(
+            connection.dataDir,
+            accountId,
+            workspaceId,
+            connection.client,
+            {
+              expectedGeneration: identityGeneration,
+              expectedEpoch: activeEpoch
+            }
+          )
+          assertAttachCurrent()
+          const existing = await readAdmittedPlaintextMarker(
+            connection.dataDir,
+            accountId,
+            workspaceId
+          )
+          assertAttachCurrent()
+          await writeAdmittedPlaintextMarker(
+            connection.dataDir,
+            accountId,
+            workspaceId,
+            hydrateVisibility(existing?.visibility),
+            assertAttachCurrent
+          ).catch(() => {})
+        } catch (error) {
+          if ((error as Error | null)?.message === 'native_access_lost') throw error
+          if ((error as Error | null)?.message === 'native_meta_scope_denied') throw error
+          const status = (error as { status?: number } | null)?.status
+          if (status === 401 || status === 403) throw denied()
+          assertAttachCurrent()
+          const previouslyAdmitted = await readAdmittedPlaintextMarker(
+            connection.dataDir,
+            accountId,
+            workspaceId
+          )
+          assertAttachCurrent()
+          if (!previouslyAdmitted) throw denied()
         }
-        return requestPlaintextStreamsToken(
-          connection.dataDir,
-          accountId,
+        assertAttachCurrent()
+        const previous = attached.get(workspaceId)
+        if (previous) {
+          attached.delete(workspaceId)
+          previous.abort.abort()
+          void previous.handle.then((resolved) => resolved.close()).catch(() => {})
+        }
+        let configureFailures = 0
+        let firstToken = initialGrant
+        const abort = new AbortController()
+        const handle = attachNativeCloudWorkspace({
+          client: connection.client,
           workspaceId,
-          connection.client,
-          rejectedToken
-        )
-      },
-      onRemoteConfigureFailure: (error) => {
-        if (configureFailures++ % 10 === 0)
-          console.warn('[native-meta] cloud remote not configured yet; retrying', {
-            attempts: configureFailures,
-            code: String((error as Error | null)?.message ?? error)
-              .replace(/\?[^\s"']*/g, '?…')
-              .slice(0, 120)
-          })
-      },
-      webSocket: isNativeLoroStreamsWebSocketEnabled(
-        import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
-      )
-    })
-    entry = { accountId, handle, dataDir: connection.dataDir, client: connection.client }
-    attached.set(workspaceId, entry)
-    handle.catch(() => {
-      if (attached.get(workspaceId) === entry) attached.delete(workspaceId)
-    })
+          signal: abort.signal,
+          streamsToken: async (rejectedToken) => {
+            if (!rejectedToken && firstToken) {
+              assertAttachCurrent(abort.signal)
+              const grant = firstToken
+              firstToken = undefined
+              return grant
+            }
+            return requestPlaintextStreamsToken(
+              connection.dataDir,
+              accountId,
+              workspaceId,
+              connection.client,
+              {
+                ...(rejectedToken ? { rejectedToken } : {}),
+                expectedGeneration: identityGeneration,
+                expectedEpoch: activeEpoch,
+                signal: abort.signal
+              }
+            )
+          },
+          onRemoteConfigureFailure: (error) => {
+            if (configureFailures++ % 10 === 0)
+              console.warn('[native-meta] cloud remote not configured yet; retrying', {
+                attempts: configureFailures,
+                code: String((error as Error | null)?.message ?? error)
+                  .replace(/\?[^\s"']*/g, '?…')
+                  .slice(0, 120)
+              })
+          },
+          webSocket: isNativeLoroStreamsWebSocketEnabled(
+            import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
+          )
+        })
+        try {
+          assertAttachCurrent(abort.signal)
+        } catch (error) {
+          abort.abort()
+          void handle.then((resolved) => resolved.close()).catch(() => {})
+          throw error
+        }
+        const created: AttachedCloudEntry = {
+          accountId,
+          generation: identityGeneration,
+          handle,
+          abort,
+          dataDir: connection.dataDir,
+          client: connection.client
+        }
+        const displaced = attached.get(workspaceId)
+        if (displaced && displaced.handle !== handle) {
+          displaced.abort.abort()
+          void displaced.handle.then((resolved) => resolved.close()).catch(() => {})
+        }
+        attached.set(workspaceId, created)
+        handle.catch(() => {
+          if (attached.get(workspaceId) === created) attached.delete(workspaceId)
+        })
+        return created
+      })()
+      const flight = {
+        accountId,
+        generation: identityGeneration,
+        epoch: activeEpoch,
+        promise: opening
+      }
+      inFlight.set(workspaceId, flight)
+      try {
+        entry = await opening
+      } finally {
+        if (inFlight.get(workspaceId) === flight) inFlight.delete(workspaceId)
+      }
+    }
   }
   await entry.handle
+  assertAttachCurrent()
   return {
     kind: 'cloud',
     accountId,
     mayWrite: true,
     readWorkspaceVisibility: () =>
-      fetchWorkspaceVisibility(connection.dataDir, accountId, workspaceId)
+      fetchWorkspaceVisibility(
+        connection.dataDir,
+        accountId,
+        workspaceId,
+        identityGeneration,
+        activeEpoch
+      )
   }
 }

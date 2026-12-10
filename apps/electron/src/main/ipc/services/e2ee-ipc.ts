@@ -108,7 +108,13 @@ import { assertProductWindowSender } from '../assert-sender'
 import { observeClientLossOperation } from '../../services/e2ee-client-loss-probe'
 import { getIpcServiceDeps } from '../ipc-service-deps'
 import { nativeLocalIdentityCandidates, removeNativeWorkspace } from './native-workspace-meta-ipc'
-import { setNativeCatchUp } from '../../services/native-encrypted-workspaces'
+import {
+  beginNativeWorkspaceWipe,
+  detachNativeWorkspace,
+  emitNativeAccessLost,
+  emitNativeSenderWorkspaceClosed,
+  setNativeCatchUp
+} from '../../services/native-encrypted-workspaces'
 /** Same spacing as the JS content catch-up (RECEIVE_KEY_COOLDOWN_MS). */
 const NATIVE_CATCH_UP_SPACING_MS = 3_000
 import { PersonalPairingOfferSchema } from '../../services/e2ee-personal-pairing.mjs'
@@ -2317,6 +2323,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     /** The other local identities this device's verified ledger judged, and those still current. */
     const judged = new Set<string>()
     const stillCurrent = new Set<string>()
+    let finishWipe: (() => void) | undefined
     try {
       await withDesktopE2eeAccount(
         (owner) =>
@@ -2353,13 +2360,24 @@ export class E2eeIpc extends ProductWindowIpcService {
               if (reader > 0) hinted.add(reader)
             return undefined
           }).pipe(
-            Effect.onExit((exit) =>
-              Exit.isSuccess(exit) || !owner.readers.get(workspaceId)?.size
-                ? Effect.map(owner.host.beginCloseWorkspace(workspaceId), (drain) => {
+            Effect.onExit((exit) => {
+              if (Exit.isSuccess(exit)) {
+                finishWipe = beginNativeWorkspaceWipe(workspaceId)
+                emitNativeAccessLost(workspaceId)
+                return Effect.map(
+                  owner.host.beginCloseWorkspace(workspaceId, { detachNative: false }),
+                  (drain) => {
                     cleanup = drain
-                  })
-                : Effect.void
-            )
+                  }
+                )
+              }
+              if (!owner.readers.get(workspaceId)?.size) {
+                return Effect.map(owner.host.beginCloseWorkspace(workspaceId), (drain) => {
+                  cleanup = drain
+                })
+              }
+              return Effect.void
+            })
           ),
         workspaceId,
         false,
@@ -2382,6 +2400,15 @@ export class E2eeIpc extends ProductWindowIpcService {
         }
       }
     } finally {
+      if (finishWipe) {
+        const releaseWipe = finishWipe
+        finishWipe = undefined
+        try {
+          detachNativeWorkspace(workspaceId)
+        } finally {
+          releaseWipe()
+        }
+      }
       await Effect.runPromise(cleanup)
     }
     const deleted = await cleanupRemovedDesktopWorkspace({
@@ -3140,7 +3167,11 @@ export class E2eeIpc extends ProductWindowIpcService {
           if (typeof owner.readers.release === 'function') {
             const { removedSender, empty } = owner.readers.release(workspaceId, id)
             if (removedSender && readers && window) readerTokens.get(readers)?.delete(window)
-            if (empty) return yield* owner.host.beginCloseWorkspace(workspaceId)
+            if (empty) {
+              detachNativeWorkspace(workspaceId)
+              return yield* owner.host.beginCloseWorkspace(workspaceId)
+            }
+            if (removedSender) emitNativeSenderWorkspaceClosed(id, workspaceId)
             return Effect.void
           }
           const count = readers?.get(id) ?? 0
@@ -3150,10 +3181,12 @@ export class E2eeIpc extends ProductWindowIpcService {
             if (readers && window) readerTokens.get(readers)?.delete(window)
           }
           if (readers?.size === 0) {
+            detachNativeWorkspace(workspaceId)
             const drain = yield* owner.host.beginCloseWorkspace(workspaceId)
             owner.readers.delete(workspaceId)
             return drain
           }
+          if (count === 1) emitNativeSenderWorkspaceClosed(id, workspaceId)
           return Effect.void
         }),
       workspaceId,

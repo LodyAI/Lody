@@ -346,6 +346,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
     readonly onVerifiedChange?: (workspaceId: string) => void
     /** Ledger ingest recorded an upgrade-required halt: hold the native engine keyring. */
     readonly onUpgradeHalt?: (workspaceId: string) => void
+    readonly onBeginCloseWorkspace?: (workspaceId: string) => void
   }) {
     const serial = yield* Semaphore.make(1)
     const verifiedChange =
@@ -2459,9 +2460,13 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.suspend(() => (stopping ? Effect.fail(fail('closed')) : boundary(work)))
         )
       )
-    const beginCloseWorkspace = (workspaceId: string) =>
+    const beginCloseWorkspace = (
+      workspaceId: string,
+      closeOptions?: { readonly detachNative?: boolean }
+    ) =>
       run(
         Effect.sync(() => {
+          if (closeOptions?.detachNative !== false) options.onBeginCloseWorkspace?.(workspaceId)
           const entry = entries.get(workspaceId)
           if (!entry) return Effect.void
           entry.stop()

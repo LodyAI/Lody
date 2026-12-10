@@ -203,10 +203,18 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
           : id === './native-encrypted-workspaces' ||
               id === '../../services/native-encrypted-workspaces'
             ? {
+                beginNativeWorkspaceWipe: () => () => {},
+                detachNativeAccount() {},
+                detachNativeAccountsExcept() {},
                 detachNativeWorkspace() {},
+                emitNativeAccessLost() {},
+                emitNativeSenderWorkspaceClosed() {},
+                isNativeWorkspaceWiping: () => false,
+                onNativeSenderWorkspaceClosed: () => () => {},
                 refreshNativeWorkspace() {},
                 setNativeWorkspaceHalted() {},
-                setNativeCatchUp() {}
+                setNativeCatchUp() {},
+                ...dependencies[id]
               }
             : id === '@lody/shared/e2ee-ipc-error'
               ? e2eeIpcError
@@ -333,7 +341,10 @@ async function account(options = {}) {
         getIpcServiceDeps: () => ({
           authService: auth
         })
-      }
+      },
+      ...(options.nativeWorkspaces
+        ? { './native-encrypted-workspaces': options.nativeWorkspaces }
+        : {})
     },
     { warn: (...args) => warnings.push(args) }
   )
@@ -341,6 +352,9 @@ async function account(options = {}) {
     api,
     warnings,
     identity,
+    notifyIdentity: () => {
+      identityListener()
+    },
     publishIdentity: (userId) => {
       identity.userId = userId
       identity.generation += 1
@@ -707,7 +721,7 @@ async function personalJoinFixture(t) {
   return { open, rows, relay, db, workspaceId, append, admit, client, remote }
 }
 
-async function nativeAccountFixture(t, storage = identityStorage, clock) {
+async function nativeAccountFixture(t, storage = identityStorage, clock, nativeWorkspaces) {
   const directory = await mkdtemp(join(tmpdir(), 'desktop-identity-reset-'))
   let locked = false
   const wrapping = Buffer.alloc(32, 121)
@@ -733,6 +747,7 @@ async function nativeAccountFixture(t, storage = identityStorage, clock) {
     directory,
     clock,
     identityStorage: storage,
+    nativeWorkspaces,
     custody: (path) => makeDesktopE2eeCustody({ directory: path, platform: 'linux', safeStorage }),
     bootstrap: makeDesktopE2eeBootstrap,
     host: makeDesktopE2eeRuntimeHost,
