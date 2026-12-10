@@ -61,7 +61,8 @@ work: opening this device's stores, reading status, sealing and opening content.
 runtime still verifies the ledger, the installation and its keys, and refuses a device its
 ledger shows as lost. `ports` receives both answers: `localAccount` admits the stores, and
 `currentAccount` keeps waiting for the live login before any network call. That wait ends
-after 30 seconds as the retryable `unavailable`, never as access loss.
+after 30 seconds as the retryable `unavailable`, never as access loss. Direct machine
+calls (`irohReady`, `irohCall`) wait up to 15 seconds for the live login before they dial.
 
 Only a `ready` pin opens this way. A workspace that was never paired here, is still pending
 or lost access waits up to 15 seconds for the live login, then fails as `network` without

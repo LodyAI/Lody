@@ -62,6 +62,8 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
   against the current credential; only an unchanged-token second 401 is terminal. Token
   rotation/success fences old responses. Transport failure or a userless in-flight read never
   signs out a recoverable user; root invalidation respects the native-login fence.
+  A sign-out or another account's login in any tab withholds this tab's session from every
+  consumer, never the stored login; store the account snapshot before its token.
   `getAuthRecoverySupervisor`/`acquireAuthRecoverySupervisor` likewise own one room per
   session/restart owner for the per-session budget, deadlines, availability pause and
   automatic-command fence. `AuthenticatedConvexProvider` only bridges SDK auth state,

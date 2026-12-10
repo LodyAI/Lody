@@ -144,6 +144,7 @@ const offlineOwner = (name: string) => {
   const pins = personalEntryPins(name);
   const hosts: Parameters<Parameters<typeof personalEntry>[0]['ports']>[0][] = [];
   const closed: string[] = [];
+  const dialed: string[] = [];
   vi.mocked(makePersonalWorkspaceRuntime).mockImplementation((options) =>
     Effect.acquireRelease(
       Effect.succeed({
@@ -159,6 +160,8 @@ const offlineOwner = (name: string) => {
           };
         },
         openContent: async () => new Uint8Array([7]),
+        irohReady: async () => Boolean(dialed.push('ready')),
+        irohCall: async () => void dialed.push('call'),
         close: async () => {},
       } as unknown as Effect.Success<ReturnType<typeof makePersonalWorkspaceRuntime>>),
       () => Effect.sync(() => void closed.push(options.workspaceId))
@@ -172,8 +175,17 @@ const offlineOwner = (name: string) => {
       return Layer.effectContext(Effect.die('synthetic runtime owns the device'));
     },
     ledgerRecords: () => () => Effect.succeed([]),
+    iroh: true,
   });
-  return { session, pins, hosts, closed, owner, runtime: owner.createRuntime({ session })! };
+  return {
+    session,
+    pins,
+    hosts,
+    closed,
+    dialed,
+    owner,
+    runtime: owner.createRuntime({ session })!,
+  };
 };
 const sealedInput = {
   room: {},
@@ -204,6 +216,34 @@ it('opens a paired workspace from the retained account while every network call 
     await network;
     expect(observed).toEqual(['account-A']);
   } finally {
+    await owner.close();
+  }
+});
+
+it('dials a machine directly only under the live login, and gives up after a bounded wait', async () => {
+  const { session, pins, dialed, owner, runtime } = offlineOwner('offline-iroh-pins');
+  const offer = await offerFor('workspace-A', 10);
+  await Effect.runPromise(pins.prepare('account-A', offer));
+  await Effect.runPromise(pins.finish('account-A', offer, 'ready'));
+  const call = () => runtime.irohCall!(offer.workspaceId, 'machine', {} as never, 1_000);
+  try {
+    await runtime.open(offer.workspaceId, undefined, 'account-A', 'reader');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ready = runtime.irohReady!(offer.workspaceId, 'machine');
+    const refused = expect(call()).rejects.toMatchObject({ code: 'network' });
+    await vi.waitUntil(() => vi.getTimerCount() === 2);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await ready).toBe(false);
+    await refused;
+    expect(dialed).toEqual([]);
+
+    const resumed = call();
+    session.set(signedIn('account-A'));
+    await resumed;
+    expect(await runtime.irohReady!(offer.workspaceId, 'machine')).toBe(true);
+    expect(dialed).toEqual(['call', 'ready']);
+  } finally {
+    vi.useRealTimers();
     await owner.close();
   }
 });

@@ -187,6 +187,7 @@ function RootApp() {
     isPending,
     isRetrying,
     error,
+    loginReplaced,
   } = useStableSession();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isNativeApp = isNativeAppShell();
@@ -229,10 +230,10 @@ function RootApp() {
       writeAuthBootstrapSnapshot(currentUser);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setUser(null);
     }
-  }, [currentUser, hasLocalToken, setUser]);
+  }, [currentUser, hasLocalToken, loginReplaced, setUser]);
 
   useEffect(() => {
     const token = session?.session?.token ?? null;
@@ -241,10 +242,10 @@ function RootApp() {
       persistAuthToken(token);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setAuthToken(null);
     }
-  }, [hasLocalToken, session?.session?.token, setAuthToken]);
+  }, [hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
 
   return (
     <LodyPostHogProvider>
@@ -314,6 +315,7 @@ function RootLocationEffects() {
     isRetrying,
     error,
     confirmedUnauthenticated,
+    loginReplaced,
   } = useStableSession();
   const userEmail = session?.user?.email;
   const electronSignInInProgress = useAtomValue(electronDeepLinkSignInInProgressAtom);
@@ -322,6 +324,7 @@ function RootLocationEffects() {
   const setAuthToken = useSetAtom(authTokenAtom);
   const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
   const authInvalidationRef = useRef(false);
+  const loginReplacedRef = useRef(false);
 
   useEffect(() => {
     markStartupNavigationForEagerSync();
@@ -371,6 +374,24 @@ function RootLocationEffects() {
       authInvalidationRef.current = false;
     }
   }, [confirmedUnauthenticated, hasRawUser]);
+
+  // Another tab ended this login. Leave without signing out: the stored login may already
+  // be the next account's.
+  useEffect(() => {
+    if (!loginReplaced) {
+      loginReplacedRef.current = false;
+      return;
+    }
+    if (loginReplacedRef.current) return;
+    loginReplacedRef.current = true;
+    setWorkspaceContext({ slug: null, workspaceId: null });
+    if (location.pathname === '/login') return;
+    void navigate({
+      to: '/login',
+      search: { redirect: getAppCurrentPathWithSearch() },
+      replace: true,
+    });
+  }, [location.pathname, loginReplaced, navigate, setWorkspaceContext]);
 
   useEffect(() => {
     if (!confirmedUnauthenticated || authInvalidationRef.current) {

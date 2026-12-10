@@ -88,17 +88,18 @@ export function persistNativeAuthSessionResult(result: unknown): boolean {
     return false;
   }
 
-  const token = data.session?.token ?? data.token ?? null;
-  if (token !== null && token !== '') {
-    writeStoredAuthToken(token);
-  }
-
+  // The snapshot names the token's account, so it is stored first.
   if (data.user != null) {
     try {
       writeAuthBootstrapSnapshot(normalizeCurrentUserFromSessionUser(data.user));
     } catch {
       // Token persistence is the native-login critical path; user bootstrap is best-effort.
     }
+  }
+
+  const token = data.session?.token ?? data.token ?? null;
+  if (token !== null && token !== '') {
+    writeStoredAuthToken(token);
   }
 
   return token !== null && token !== '';

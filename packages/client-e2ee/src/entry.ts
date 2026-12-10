@@ -353,6 +353,13 @@ export function personalEntry(options: PersonalEntryOptions) {
           accountWaiters.delete(publish);
         });
       });
+    const liveAccount = (live?: () => boolean) =>
+      resolveAccount(live).pipe(
+        Effect.timeoutOrElse({
+          duration: LIVE_ACCOUNT_WAIT_MS,
+          orElse: () => Effect.fail(fail('network')),
+        })
+      );
     const account = async () => {
       observe();
       const id = await execute(resolveAccount(undefined, true));
@@ -447,14 +454,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       let saved = await execute(options.pins.read(accountId, workspaceId));
       check(accountId);
       if (local && saved?.phase !== 'ready' && session.get().status === 'loading') {
-        await execute(
-          resolveAccount(live).pipe(
-            Effect.timeoutOrElse({
-              duration: LIVE_ACCOUNT_WAIT_MS,
-              orElse: () => Effect.fail(fail('network')),
-            })
-          )
-        );
+        await execute(liveAccount(live));
         if (!live()) throw fail('closed');
         check(accountId);
         saved = await execute(options.pins.read(accountId, workspaceId));
@@ -1466,9 +1466,15 @@ export function personalEntry(options: PersonalEntryOptions) {
       // Route selection keys on these methods; a failure means "use Streams RPC".
       facade.irohPath = (id, target) =>
         call(id, 'irohPath', [id, target]).catch(() => 'none' as const);
-      facade.irohReady = (id, target) => call(id, 'irohReady', [id, target]).catch(() => false);
-      facade.irohCall = (id, target, envelope, timeoutMs) =>
-        call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      // These reach the network directly, so a retained login is not enough.
+      facade.irohReady = (id, target) =>
+        execute(liveAccount())
+          .then(() => call(id, 'irohReady', [id, target]))
+          .catch(() => false);
+      facade.irohCall = async (id, target, envelope, timeoutMs) => {
+        await execute(liveAccount());
+        return call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      };
     }
     const withTemporaryReader = async <A>(
       workspaceId: string,
