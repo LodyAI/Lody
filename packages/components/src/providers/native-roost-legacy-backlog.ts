@@ -1,4 +1,4 @@
-import { IndexedDbStorage, Store, StoreError } from '@loro-dev/roost';
+import { IndexedDbStorage, Store, StoreError, type Stream } from '@loro-dev/roost';
 import { toApplicationJson } from '@loro-dev/roost/lody-history';
 import {
   RoostCloudHistoryTransportError,
@@ -204,6 +204,14 @@ function wouldOverwriteResolvedProposalOutcome(remoteTurn: unknown, nextTurn: un
   return false;
 }
 
+type UnconfirmedRoostTurn = {
+  readonly itemKey: string;
+  readonly content: Record<string, unknown> | null;
+  readonly kind: string | undefined;
+  readonly businessId: string | undefined;
+  readonly segmentId: string | undefined;
+};
+
 export interface ReplayLegacyRoostBacklogInput {
   readonly workspaceId: WorkspaceId;
   readonly dbName: string;
@@ -219,6 +227,8 @@ export interface ReplayLegacyRoostBacklogInput {
   readonly onlySessions?: ReadonlySet<string>;
   readonly deferredMetaDocs?: ReadonlySet<string>;
   readonly databaseExists?: (name: string) => Promise<boolean | undefined>;
+  readonly signal?: AbortSignal;
+  readonly canSettleDone?: () => boolean;
 }
 
 /**
@@ -230,20 +240,46 @@ export async function replayLegacyRoostBacklog(
   input: ReplayLegacyRoostBacklogInput
 ): Promise<LegacyBacklogReplay> {
   const result: LegacyBacklogReplay = { written: 0, refused: [], deferred: [], unrecognized: [] };
-  if (input.progress.settled.has(LEGACY_ROOST_BACKLOG_DONE)) return result;
+  if (input.signal?.aborted || input.progress.settled.has(LEGACY_ROOST_BACKLOG_DONE)) return result;
+
+  const tryFinishDone = async (): Promise<void> => {
+    if (input.signal?.aborted || result.deferred.length > 0) return;
+    if (input.canSettleDone && !input.canSettleDone()) {
+      result.deferred.push('roost-restart');
+      return;
+    }
+    if (!input.onlySessions) {
+      await input.progress.settle(LEGACY_ROOST_BACKLOG_DONE, 'written');
+    }
+  };
+
+  const settleSession = async (
+    sessionKey: string,
+    outcome: 'written' | 'skipped'
+  ): Promise<void> => {
+    if (input.signal?.aborted || input.progress.settled.has(sessionKey)) return;
+    try {
+      await input.progress.settle(sessionKey, outcome);
+    } catch {
+      result.deferred.push(sessionKey);
+    }
+  };
 
   const exists = await (input.databaseExists ?? defaultDatabaseExists)(input.dbName);
+  if (input.signal?.aborted) return result;
   if (exists === false) {
-    await input.progress.settle(LEGACY_ROOST_BACKLOG_DONE, 'written');
+    await tryFinishDone();
     return result;
   }
 
   const storage = await IndexedDbStorage.open(input.dbName);
   let store: Store | undefined;
   try {
+    if (input.signal?.aborted) return result;
     const spaces = await storage.transact(false, function* (tx) {
       return yield* tx.spaceNames(ROOST_SPACE_PREFIX);
     });
+    if (input.signal?.aborted) return result;
     const sessionStreams = new Map<SessionId, string>();
     for (const space of spaces) {
       const streamId = parseRoostSpaceStreamId(space);
@@ -254,7 +290,65 @@ export async function replayLegacyRoostBacklog(
       sessionStreams.set(parsed.sessionId, streamId);
     }
     if (sessionStreams.size === 0) {
-      await input.progress.settle(LEGACY_ROOST_BACKLOG_DONE, 'written');
+      await tryFinishDone();
+      return result;
+    }
+
+    const sortedSessions = [...sessionStreams.entries()]
+      .filter(([sessionId]) => !input.progress.settled.has(`roost-session:${sessionId}`))
+      .sort(([left], [right]) => left.localeCompare(right));
+    if (sortedSessions.length === 0) {
+      await tryFinishDone();
+      return result;
+    }
+
+    store = new Store(storage, () => true, {
+      clock: () => BigInt(Date.now()),
+      randomBytes: () => new Uint8Array(16),
+    });
+
+    const sessionsWithLocalTurns: Array<{
+      readonly sessionId: SessionId;
+      readonly sessionKey: string;
+      readonly physicalStreamId: string;
+      readonly stream: Stream;
+      readonly localTurnOrder: readonly Uint8Array[];
+    }> = [];
+    for (const [sessionId, physicalStreamId] of sortedSessions) {
+      if (input.signal?.aborted) return result;
+      const sessionKey = `roost-session:${sessionId}`;
+      const stream = store.stream(physicalStreamId);
+      const localTurnOrder: Uint8Array[] = [];
+      const seenTurns = new Set<string>();
+      for (let cursor = 0n; ;) {
+        if (input.signal?.aborted) return result;
+        const events = await stream.eventsAfter(cursor, 256);
+        if (events.length === 0) break;
+        for (const record of events) {
+          cursor = record.cursor;
+          if (record.event.kind !== 'changed' || record.event.origin !== 'local') continue;
+          const turnHex = hex(record.event.update.turnId);
+          if (seenTurns.has(turnHex)) continue;
+          seenTurns.add(turnHex);
+          localTurnOrder.push(record.event.update.turnId.slice());
+        }
+        if (events.length < 256) break;
+      }
+      if (input.signal?.aborted) return result;
+      if (localTurnOrder.length === 0) {
+        await settleSession(sessionKey, 'skipped');
+        continue;
+      }
+      sessionsWithLocalTurns.push({
+        sessionId,
+        sessionKey,
+        physicalStreamId,
+        stream,
+        localTurnOrder,
+      });
+    }
+    if (sessionsWithLocalTurns.length === 0) {
+      await tryFinishDone();
       return result;
     }
 
@@ -264,26 +358,81 @@ export async function replayLegacyRoostBacklog(
       return result;
     }
 
-    const supported = await input.roostSupported().catch(() => false);
-    if (!supported) {
-      result.deferred.push(`roost-unsupported:${input.workspaceId}`);
+    const sessionsWithUnconfirmedTurns: Array<{
+      readonly sessionId: SessionId;
+      readonly sessionKey: string;
+      readonly unconfirmedTurns: readonly UnconfirmedRoostTurn[];
+    }> = [];
+    for (const entry of sessionsWithLocalTurns) {
+      if (input.signal?.aborted) return result;
+      const remoteId = await computeRemoteId(bucketId, entry.physicalStreamId);
+      if (input.signal?.aborted) return result;
+      const scopeBytes = buildLogicalCoverageScopeBytes(remoteId, entry.physicalStreamId);
+      const unconfirmedTurns: UnconfirmedRoostTurn[] = [];
+      for (const turnId of entry.localTurnOrder) {
+        if (input.signal?.aborted) return result;
+        const turnHex = hex(turnId);
+        const itemKey = `roost-turn:${entry.sessionId}:${turnHex}`;
+        if (input.progress.settled.has(itemKey)) continue;
+        const snap = await entry.stream.readTurn(turnId);
+        if (snap.kind !== 'found') continue;
+        if (await isTurnConfirmedInCoverage(storage, scopeBytes, turnId, snap.turn.nextSeq)) {
+          continue;
+        }
+        const envelope = asRecord(toApplicationJson(snap.turn.content));
+        const meta = asRecord(envelope?.lodyHistory);
+        unconfirmedTurns.push({
+          itemKey,
+          kind: typeof meta?.kind === 'string' ? meta.kind : undefined,
+          businessId: typeof meta?.businessId === 'string' ? meta.businessId : undefined,
+          segmentId: typeof meta?.segmentId === 'string' ? meta.segmentId : undefined,
+          content: asRecord(envelope?.content),
+        });
+      }
+      if (input.signal?.aborted) return result;
+      if (unconfirmedTurns.length === 0) {
+        await settleSession(entry.sessionKey, 'skipped');
+        continue;
+      }
+      sessionsWithUnconfirmedTurns.push({
+        sessionId: entry.sessionId,
+        sessionKey: entry.sessionKey,
+        unconfirmedTurns,
+      });
+    }
+    if (sessionsWithUnconfirmedTurns.length === 0) {
+      await tryFinishDone();
       return result;
     }
 
-    store = new Store(storage, () => true, {
-      clock: () => BigInt(Date.now()),
-      randomBytes: () => new Uint8Array(16),
-    });
+    if (input.signal?.aborted) return result;
+    let supported = false;
+    try {
+      supported = await input.roostSupported();
+    } catch {
+      if (input.signal?.aborted) return result;
+      result.deferred.push(`roost-unsupported:${input.workspaceId}`);
+      return result;
+    }
+    if (input.signal?.aborted) return result;
+    if (!supported) {
+      for (const { sessionKey } of sessionsWithUnconfirmedTurns) {
+        result.deferred.push(sessionKey);
+      }
+      return result;
+    }
 
     const settleItem = async (
       key: string,
       write: () => Promise<'written' | 'skipped' | 'defer'>,
       supersededKeys?: readonly string[]
     ): Promise<'written' | 'skipped' | 'refused' | 'deferred'> => {
+      if (input.signal?.aborted) return 'deferred';
       if (input.progress.settled.has(key)) return 'skipped';
       const settleSuperseded = async () => {
         if (!supersededKeys) return;
         for (const oldKey of supersededKeys) {
+          if (input.signal?.aborted) return;
           if (!input.progress.settled.has(oldKey)) {
             await input.progress.settle(oldKey, 'skipped');
           }
@@ -291,15 +440,18 @@ export async function replayLegacyRoostBacklog(
       };
       try {
         const outcome = await write();
+        if (input.signal?.aborted) return 'deferred';
         if (outcome === 'defer') {
           result.deferred.push(key);
           return 'deferred';
         }
         await settleSuperseded();
+        if (input.signal?.aborted) return 'deferred';
         await input.progress.settle(key, outcome);
         if (outcome === 'written') result.written += 1;
         return outcome;
       } catch (error) {
+        if (input.signal?.aborted) return 'deferred';
         if (!isPermanentRoostReplayRefusal(error)) {
           result.deferred.push(key);
           return 'deferred';
@@ -319,59 +471,9 @@ export async function replayLegacyRoostBacklog(
       }
     };
 
-    const sortedSessions = [...sessionStreams.entries()].sort(([left], [right]) =>
-      left.localeCompare(right)
-    );
-    for (const [sessionId, physicalStreamId] of sortedSessions) {
-      const sessionKey = `roost-session:${sessionId}`;
+    for (const { sessionId, sessionKey, unconfirmedTurns } of sessionsWithUnconfirmedTurns) {
+      if (input.signal?.aborted) return result;
       if (input.progress.settled.has(sessionKey)) continue;
-      const stream = store.stream(physicalStreamId);
-      const localTurnOrder: Uint8Array[] = [];
-      const seenTurns = new Set<string>();
-      for (let cursor = 0n; ;) {
-        const events = await stream.eventsAfter(cursor, 256);
-        if (events.length === 0) break;
-        for (const record of events) {
-          cursor = record.cursor;
-          if (record.event.kind !== 'changed' || record.event.origin !== 'local') continue;
-          const turnHex = hex(record.event.update.turnId);
-          if (seenTurns.has(turnHex)) continue;
-          seenTurns.add(turnHex);
-          localTurnOrder.push(record.event.update.turnId.slice());
-        }
-        if (events.length < 256) break;
-      }
-      if (localTurnOrder.length === 0) continue;
-
-      const remoteId = await computeRemoteId(bucketId, physicalStreamId);
-      const scopeBytes = buildLogicalCoverageScopeBytes(remoteId, physicalStreamId);
-      const unconfirmedTurns: Array<{
-        readonly itemKey: string;
-        readonly content: Record<string, unknown> | null;
-        readonly kind: string | undefined;
-        readonly businessId: string | undefined;
-        readonly segmentId: string | undefined;
-      }> = [];
-      for (const turnId of localTurnOrder) {
-        const turnHex = hex(turnId);
-        const itemKey = `roost-turn:${sessionId}:${turnHex}`;
-        if (input.progress.settled.has(itemKey)) continue;
-        const snap = await stream.readTurn(turnId);
-        if (snap.kind !== 'found') continue;
-        if (await isTurnConfirmedInCoverage(storage, scopeBytes, turnId, snap.turn.nextSeq)) {
-          continue;
-        }
-        const envelope = asRecord(toApplicationJson(snap.turn.content));
-        const meta = asRecord(envelope?.lodyHistory);
-        unconfirmedTurns.push({
-          itemKey,
-          kind: typeof meta?.kind === 'string' ? meta.kind : undefined,
-          businessId: typeof meta?.businessId === 'string' ? meta.businessId : undefined,
-          segmentId: typeof meta?.segmentId === 'string' ? meta.segmentId : undefined,
-          content: asRecord(envelope?.content),
-        });
-      }
-      if (unconfirmedTurns.length === 0) continue;
 
       const docId = `session-${sessionId}`;
       if (input.deferredMetaDocs?.has(docId)) {
@@ -388,6 +490,7 @@ export async function replayLegacyRoostBacklog(
       try {
         engine = await input.sessionVersion(docId);
       } catch {}
+      if (input.signal?.aborted) return result;
       if (engine?.pulled && engine.deleted) {
         try {
           await input.progress.settle(sessionKey, 'refused');
@@ -407,6 +510,7 @@ export async function replayLegacyRoostBacklog(
       try {
         pulledRoost = await port.sync({ pullOnly: true });
       } catch (error) {
+        if (input.signal?.aborted) return result;
         const message = String((error as Error | undefined)?.message ?? error);
         if (message.includes('native_roost_session_mismatch')) {
           try {
@@ -420,6 +524,7 @@ export async function replayLegacyRoostBacklog(
         result.deferred.push(sessionKey);
         continue;
       }
+      if (input.signal?.aborted) return result;
       if (!pulledRoost) {
         result.deferred.push(sessionKey);
         continue;
@@ -450,8 +555,11 @@ export async function replayLegacyRoostBacklog(
         }
       }
 
+      const deferredBeforeSession = result.deferred.length;
+      const writtenBeforeSession = result.written;
       const deferredBusinessIds = new Set<string>();
       for (let idx = 0; idx < unconfirmedTurns.length; idx += 1) {
+        if (input.signal?.aborted) return result;
         const { itemKey, kind, businessId, segmentId, content } = unconfirmedTurns[idx]!;
         if (
           kind === 'message' &&
@@ -515,10 +623,17 @@ export async function replayLegacyRoostBacklog(
 
         result.unrecognized.push(itemKey);
       }
+
+      if (input.signal?.aborted) return result;
+      if (result.deferred.length === deferredBeforeSession) {
+        await settleSession(
+          sessionKey,
+          result.written > writtenBeforeSession ? 'written' : 'skipped'
+        );
+      }
     }
-    if (result.deferred.length === 0) {
-      await input.progress.settle(LEGACY_ROOST_BACKLOG_DONE, 'written');
-    }
+
+    await tryFinishDone();
     return result;
   } finally {
     if (store) await store.close().catch(() => {});

@@ -299,7 +299,7 @@ export function deferredScope(deferred: readonly string[]): LegacyBacklogScope {
   let meta = false;
   let roostAll = false;
   for (const key of deferred) {
-    if (key === 'roost-lock') {
+    if (key === 'roost-lock' || key === 'roost-restart') {
       roostAll = true;
       continue;
     }
@@ -310,7 +310,12 @@ export function deferredScope(deferred: readonly string[]): LegacyBacklogScope {
     if (kind === 'meta' || kind === 'meta-flock') meta = true;
     else if (kind === 'flock') flocks.add(rest);
     else if (kind === 'doc' || kind === 'session') docs.add(rest);
-    else if (kind === 'roost-lock' || kind === 'roost-bucket' || kind === 'roost-unsupported')
+    else if (
+      kind === 'roost-lock' ||
+      kind === 'roost-restart' ||
+      kind === 'roost-bucket' ||
+      kind === 'roost-unsupported'
+    )
       roostAll = true;
     else if (kind === 'roost-session') roostSessions.add(rest);
     else if (kind === 'roost-turn')
@@ -358,17 +363,19 @@ export async function replayLegacyBacklog(input: {
   deferSessionDocIds?: ReadonlySet<string>;
   /** Defers every unconfirmed Session document in this pass. */
   deferAllSessions?: boolean;
+  /** Stops remaining work without settling `LEGACY_BACKLOG_DONE` once aborted. */
+  signal?: AbortSignal;
 }): Promise<LegacyBacklogReplay> {
-  const { storage, confirmed, ports, progress, scope } = input;
+  const { storage, confirmed, ports, progress, scope, signal } = input;
   const phase = input.phase ?? 'all';
   const runNonSession = phase === 'all' || phase === 'non-session';
   const runSessions = phase === 'all' || phase === 'sessions';
   const settleDone = input.settleDone ?? phase === 'all';
   const result: LegacyBacklogReplay = { written: 0, refused: [], deferred: [], unrecognized: [] };
-  if (progress.settled.has(LEGACY_BACKLOG_DONE)) return result;
+  if (signal?.aborted || progress.settled.has(LEGACY_BACKLOG_DONE)) return result;
   /** Runs one item unless settled; a transient failure defers it, any other refuses it. */
   const item = async (key: string, write: () => Promise<'written' | 'skipped'>) => {
-    if (progress.settled.has(key)) return;
+    if (signal?.aborted || progress.settled.has(key)) return;
     try {
       const outcome = await write();
       if (outcome === 'written') result.written += 1;
@@ -424,9 +431,12 @@ export async function replayLegacyBacklog(input: {
       });
   }
 
+  if (signal?.aborted) return result;
   const inventory = await storage.inventory?.();
+  if (signal?.aborted) return result;
   if (runNonSession) {
     for (const flockDocId of inventory?.flockDocIds ?? []) {
+      if (signal?.aborted) return result;
       if (!input.ownsFlock(flockDocId) || (scope && !scope.flocks.has(flockDocId))) continue;
       await item(`flock:${flockDocId}`, async () => {
         const replica = await confirmed.flock(flockDocId);
@@ -440,6 +450,7 @@ export async function replayLegacyBacklog(input: {
   }
 
   for (const docId of inventory?.docIds ?? []) {
+    if (signal?.aborted) return result;
     const session = input.isSessionDoc(docId);
     if (session && !runSessions) continue;
     if (!session && (!runNonSession || !input.isReplicaDoc(docId))) continue;
@@ -552,7 +563,8 @@ export async function replayLegacyBacklog(input: {
       });
     }
   }
-  if (settleDone && !result.deferred.length) await progress.settle(LEGACY_BACKLOG_DONE, 'written');
+  if (settleDone && !signal?.aborted && !result.deferred.length)
+    await progress.settle(LEGACY_BACKLOG_DONE, 'written');
   return result;
 }
 

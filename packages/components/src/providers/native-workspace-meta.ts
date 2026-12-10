@@ -778,10 +778,9 @@ export async function replayRendererLegacyBacklog(input: {
   const roostSource = input.roostDbName ? formatRendererRoostSource(input.roostDbName) : undefined;
   const legacyUse = readLegacyUse(input.replicaName);
   let restart = legacyUse !== null;
-  let roostRestartConsumedFor: string | null = null;
-  let capturedRoostLegacyUse: string | null = null;
 
   const once = async (scope?: LegacyBacklogScope): Promise<LegacyBacklogReplay | undefined> => {
+    if (signal.aborted) return undefined;
     const settled = await api.beginLegacyBacklog({
       workspaceId,
       source,
@@ -810,7 +809,13 @@ export async function replayRendererLegacyBacklog(input: {
     let roostSupportedPromise: Promise<boolean> | undefined;
     const checkRoostSupported = (): Promise<boolean> => {
       if (typeof api.roostSupported !== 'function') return Promise.resolve(false);
-      roostSupportedPromise ??= api.roostSupported({ workspaceId });
+      if (!roostSupportedPromise) {
+        const pending = api.roostSupported({ workspaceId }).catch((error) => {
+          if (roostSupportedPromise === pending) roostSupportedPromise = undefined;
+          throw error;
+        });
+        roostSupportedPromise = pending;
+      }
       return roostSupportedPromise;
     };
     const ports: LegacyBacklogPorts = {
@@ -872,6 +877,7 @@ export async function replayRendererLegacyBacklog(input: {
     };
 
     try {
+      if (signal.aborted) return undefined;
       const phase1 = await replayLegacyBacklog({
         storage,
         confirmed,
@@ -882,8 +888,10 @@ export async function replayRendererLegacyBacklog(input: {
         ...(scope ? { scope } : {}),
         phase: 'non-session',
         settleDone: false,
+        signal,
         ports,
       });
+      if (signal.aborted) return undefined;
 
       const deferredMetaDocs = new Set<string>();
       for (const key of phase1.deferred) {
@@ -905,8 +913,7 @@ export async function replayRendererLegacyBacklog(input: {
         if (isNativeSessionDocId(docId)) deferredSessionDocIds.add(docId);
       }
       const currentRoostUse = input.roostDbName ? readLegacyRoostUse(input.roostDbName) : null;
-      const shouldRestartRoost =
-        currentRoostUse !== null && currentRoostUse !== roostRestartConsumedFor;
+      const shouldRestartRoost = currentRoostUse !== null;
       const shouldRunRoost =
         Boolean(input.roostDbName && roostSource) &&
         (shouldRestartRoost ||
@@ -915,19 +922,20 @@ export async function replayRendererLegacyBacklog(input: {
           Boolean(scope.roostSessions?.size));
 
       if (shouldRunRoost && input.roostDbName && roostSource) {
+        const roostDbName = input.roostDbName;
         const roostSettledList = await api.beginLegacyBacklog({
           workspaceId,
           source: roostSource,
           ...(shouldRestartRoost ? { restart: true } : {}),
         });
         if (roostSettledList === null) {
+          if (signal.aborted) return undefined;
           roostLockDeferred = true;
           roostGloballyDeferred = true;
           phase2.deferred.push('roost-lock');
         } else {
-          if (shouldRestartRoost) {
-            roostRestartConsumedFor = currentRoostUse;
-            capturedRoostLegacyUse = currentRoostUse;
+          if (currentRoostUse !== null) {
+            clearLegacyRoostUse(roostDbName, currentRoostUse);
           }
           const roostSettled = new Set(roostSettledList);
           const roostProgress: LegacyBacklogProgress = {
@@ -938,31 +946,28 @@ export async function replayRendererLegacyBacklog(input: {
             },
           };
           try {
-            const roostOnlySessions =
-              !shouldRestartRoost && scope && !scope.roostAll && scope.roostSessions?.size
-                ? scope.roostSessions
-                : undefined;
+            if (signal.aborted) return undefined;
             phase2 = await replayLegacyRoostBacklog({
               workspaceId: workspaceId as WorkspaceId,
-              dbName: input.roostDbName,
+              dbName: roostDbName,
               bucketId: input.bucketId,
               progress: roostProgress,
-              roostSupported: () => checkRoostSupported().catch(() => false),
+              roostSupported: () => checkRoostSupported(),
               roostPort: (sessionId) => createRendererNativeRoostPort(workspaceId, sessionId),
               sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
-              ...(roostOnlySessions ? { onlySessions: roostOnlySessions } : {}),
               ...(deferredMetaDocs.size ? { deferredMetaDocs } : {}),
               ...(input.roostDatabaseExists ? { databaseExists: input.roostDatabaseExists } : {}),
+              signal,
+              canSettleDone: () => !signal.aborted && readLegacyRoostUse(roostDbName) === null,
             });
-            if (phase2.deferred.length === 0 && capturedRoostLegacyUse !== null) {
-              clearLegacyRoostUse(input.roostDbName, capturedRoostLegacyUse);
-            }
           } finally {
             await api.endLegacyBacklog({ workspaceId, source: roostSource }).catch(() => {});
           }
+          if (signal.aborted) return undefined;
           for (const key of phase2.deferred) {
             if (
               key === 'roost-lock' ||
+              key === 'roost-restart' ||
               key.startsWith('roost-bucket:') ||
               key.startsWith('roost-unsupported:')
             ) {
@@ -981,6 +986,7 @@ export async function replayRendererLegacyBacklog(input: {
         }
       }
 
+      if (signal.aborted) return undefined;
       const phase3 = await replayLegacyBacklog({
         storage,
         confirmed,
@@ -993,14 +999,17 @@ export async function replayRendererLegacyBacklog(input: {
         settleDone: false,
         ...(roostLockDeferred || roostGloballyDeferred ? { deferAllSessions: true } : {}),
         ...(deferredSessionDocIds.size ? { deferSessionDocIds: deferredSessionDocIds } : {}),
+        signal,
         ports,
       });
+      if (signal.aborted) return undefined;
 
       const loroDeferredCount = phase1.deferred.length + phase3.deferred.length;
       if (loroDeferredCount === 0 && !loroWasDone && !loroSettled.has(LEGACY_BACKLOG_DONE)) {
         await loroProgress.settle(LEGACY_BACKLOG_DONE, 'written');
       }
       if (
+        !signal.aborted &&
         loroDeferredCount === 0 &&
         !restart &&
         legacyUse !== null &&
