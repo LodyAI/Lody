@@ -68,6 +68,7 @@ export interface PersonalEntryOptions {
     offer: PersonalPairingOffer;
     drainOld: (binding: ClientCustodyBinding) => Effect.Effect<void, unknown>;
     currentAccount: () => Effect.Effect<string | null>;
+    localAccount: () => Effect.Effect<string | null>;
     mode: 'create-or-open' | 'open-existing';
     remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
   }) => Layer.Layer<PersonalHostPorts, unknown>;
@@ -162,6 +163,7 @@ type RecordEntry = {
   failure?: unknown;
   recovery?: Promise<void>;
 };
+const LIVE_ACCOUNT_WAIT_MS = 15_000;
 const key = (accountId: string, workspaceId: string) => JSON.stringify([accountId, workspaceId]);
 const sameOffer = samePersonalOffer;
 /** The exact public codes the shared providers recognise as terminal access loss. */
@@ -304,9 +306,11 @@ export function personalEntry(options: PersonalEntryOptions) {
       const state = session.get();
       return state.status === 'authenticated'
         ? state.user.id
-        : state.status === 'unauthenticated' && state.uncertain
-          ? lastAccount
-          : null;
+        : state.status === 'loading'
+          ? (state.localAccountId ?? null)
+          : state.uncertain
+            ? lastAccount
+            : null;
     };
     const check = (accountId: string) => {
       if (closed || identity() !== accountId) throw fail('scope-mismatch');
@@ -329,12 +333,14 @@ export function personalEntry(options: PersonalEntryOptions) {
     };
     // A refresh does not prove logout. Hold the account guard until a definite
     // session result; a retained in-page identity may continue local offline reads.
-    const resolveAccount = (live: () => boolean = () => true) =>
+    const awaitsLogin = (local: boolean) =>
+      session.get().status === 'loading' && !(local && identity());
+    const resolveAccount = (live: () => boolean = () => true, local = false) =>
       Effect.callback<string | null>((resume) => {
         let done = false,
           stop = () => {};
         const publish = () => {
-          if (done || (!closed && live() && session.get().status === 'loading')) return;
+          if (done || (!closed && live() && awaitsLogin(local))) return;
           done = true;
           stop();
           accountWaiters.delete(publish);
@@ -350,9 +356,16 @@ export function personalEntry(options: PersonalEntryOptions) {
           accountWaiters.delete(publish);
         });
       });
+    const liveAccount = (live?: () => boolean) =>
+      resolveAccount(live).pipe(
+        Effect.timeoutOrElse({
+          duration: LIVE_ACCOUNT_WAIT_MS,
+          orElse: () => Effect.fail(fail('network')),
+        })
+      );
     const account = async () => {
       observe();
-      const id = await execute(resolveAccount());
+      const id = await execute(resolveAccount(undefined, true));
       return id
         ? {
             userId: id,
@@ -427,10 +440,9 @@ export function personalEntry(options: PersonalEntryOptions) {
       if (source && typeof source !== 'function' && Result.isFailure(verifyPersonalOffer(source)))
         throw fail('invalid-input');
       observe();
+      const local = !source;
       const accountId =
-        live() && session.get().status !== 'loading'
-          ? identity()
-          : await execute(resolveAccount(live));
+        live() && !awaitsLogin(local) ? identity() : await execute(resolveAccount(live, local));
       if (!live()) throw fail('closed');
       if (!accountId) throw fail('scope-mismatch');
       const id = key(accountId, workspaceId);
@@ -442,8 +454,15 @@ export function personalEntry(options: PersonalEntryOptions) {
       // earlier synchronous read that an account switch may have overtaken.
       const supplied = typeof source === 'function' ? source(accountId) : source;
       if (supplied && Result.isFailure(verifyPersonalOffer(supplied))) throw fail('invalid-input');
-      const saved = await execute(options.pins.read(accountId, workspaceId));
+      let saved = await execute(options.pins.read(accountId, workspaceId));
       check(accountId);
+      if (local && saved?.phase !== 'ready' && session.get().status === 'loading') {
+        await execute(liveAccount(live));
+        if (!live()) throw fail('closed');
+        check(accountId);
+        saved = await execute(options.pins.read(accountId, workspaceId));
+        check(accountId);
+      }
       if (supplied) assertPersonalEntryOffer(saved, supplied);
       const offer = supplied ?? saved?.offer;
       if (!offer) throw fail('approval-required');
@@ -487,6 +506,10 @@ export function personalEntry(options: PersonalEntryOptions) {
             catch: (error) => error,
           });
         const run = <A>(program: Effect.Effect<A, unknown>) => execute(program);
+        const recordAccount = (local: boolean) =>
+          resolveAccount(() => !record.retired, local).pipe(
+            Effect.map((observedAccount) => (record.retired ? null : observedAccount))
+          );
         record.ready = executeExit(
           makePersonalWorkspaceRuntime({
             accountId,
@@ -500,10 +523,8 @@ export function personalEntry(options: PersonalEntryOptions) {
               accountId,
               offer: { ...offer },
               drainOld,
-              currentAccount: () =>
-                resolveAccount(() => !record.retired).pipe(
-                  Effect.map((observedAccount) => (record.retired ? null : observedAccount))
-                ),
+              currentAccount: () => recordAccount(false),
+              localAccount: () => recordAccount(true),
               mode: saved?.phase === 'ready' ? 'open-existing' : 'create-or-open',
             }),
             retainedOffer: () =>
@@ -511,9 +532,9 @@ export function personalEntry(options: PersonalEntryOptions) {
                 .read(accountId, workspaceId)
                 .pipe(Effect.map((pin) => pin?.offer ?? null)),
             account: () =>
-              resolveAccount(() => !record.retired).pipe(
+              recordAccount(true).pipe(
                 Effect.map((observedAccount) =>
-                  !record.retired && observedAccount === accountId
+                  observedAccount === accountId
                     ? {
                         userId: accountId,
                         source:
@@ -1448,9 +1469,14 @@ export function personalEntry(options: PersonalEntryOptions) {
       // Route selection keys on these methods; a failure means "use Streams RPC".
       facade.irohPath = (id, target) =>
         call(id, 'irohPath', [id, target]).catch(() => 'none' as const);
-      facade.irohReady = (id, target) => call(id, 'irohReady', [id, target]).catch(() => false);
-      facade.irohCall = (id, target, envelope, timeoutMs) =>
-        call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      facade.irohReady = (id, target) =>
+        execute(liveAccount())
+          .then(() => call(id, 'irohReady', [id, target]))
+          .catch(() => false);
+      facade.irohCall = async (id, target, envelope, timeoutMs) => {
+        await execute(liveAccount());
+        return call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      };
     }
     const withTemporaryReader = async <A>(
       workspaceId: string,

@@ -7667,6 +7667,8 @@
   "e2ee.pairing.cameraDenied": "Camera permission was denied. Allow camera access in your browser or system settings, or type or paste the 28-character pairing code instead.",
   "e2ee.verify.cameraDenied": "Camera permission was denied. Allow camera access in your browser or system settings, or compare the security code by hand instead.",
   "e2ee.mode.verifyingAccess": "Verifying encrypted access for this device…",
+  "e2ee.mode.offlineUnavailable": "This encrypted workspace can't open offline on this device",
+  "e2ee.mode.offlineUnavailableHelp": "This device has no confirmed access to it. Connect to the internet and Lody will check again.",
   "e2ee.auto.syncing.keepOpen": "Waiting for your other device to send the workspace key. Keep Lody open on that device…",
   "billing.yearlySaveBadge": "Save 20%",
   "billing.promoOfferTitle": "Promotional discount",

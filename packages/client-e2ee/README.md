@@ -53,6 +53,21 @@ and checks the captured account before and after recording the creation.
 An approved member can check for workspace keys using the saved join request.
 A failed read or key installation surfaces its error after releasing the reader.
 
+### Offline open
+
+While the server has neither confirmed nor refused a retained login, the platform session
+is `loading` and may carry `localAccountId`. The entry uses that account only for local
+work: opening this device's stores, reading status, sealing and opening content. The
+runtime still verifies the ledger, the installation and its keys, and refuses a device its
+ledger shows as lost. `ports` receives both answers: `localAccount` admits the stores, and
+`currentAccount` keeps waiting for the live login before any network call. That wait ends
+after 30 seconds as the retryable `unavailable`, never as access loss. Direct machine
+calls (`irohReady`, `irohCall`) wait up to 15 seconds for the live login before they dial.
+
+Only a `ready` pin opens this way. A workspace that was never paired here, is still pending
+or lost access waits up to 15 seconds for the live login, then fails as `network` without
+starting a host. Another account or a confirmed sign-out retires the entry as usual.
+
 `personalEntryPins(databaseName)` retains verified public desktop offers and routing
 progress. A ready phase never grants access; the public host rechecks approval and
 installation evidence. It rejects a conflicting ready/pending offer rather than

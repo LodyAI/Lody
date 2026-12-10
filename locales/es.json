@@ -7439,6 +7439,8 @@
   "e2ee.pairing.cameraDenied": "Se denegó el permiso de cámara. Permite el acceso en los ajustes del navegador o del sistema, o escribe o pega el código de emparejamiento de 28 caracteres.",
   "e2ee.verify.cameraDenied": "Se denegó el permiso de cámara. Permite el acceso en los ajustes del navegador o del sistema, o compara el código de seguridad a mano.",
   "e2ee.mode.verifyingAccess": "Verificando el acceso cifrado de este dispositivo…",
+  "e2ee.mode.offlineUnavailable": "Este espacio de trabajo cifrado no se puede abrir sin conexión en este dispositivo",
+  "e2ee.mode.offlineUnavailableHelp": "Este dispositivo no tiene acceso confirmado. Conéctate a internet y Lody volverá a comprobarlo.",
   "e2ee.auto.syncing.keepOpen": "Esperando a que el otro dispositivo envíe la clave del espacio de trabajo. Mantén Lody abierto en ese dispositivo…",
   "billing.yearlySaveBadge": "Ahorra 20%",
   "billing.promoOfferTitle": "Descuento promocional",

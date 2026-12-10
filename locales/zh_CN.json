@@ -7666,6 +7666,8 @@
   "e2ee.pairing.cameraDenied": "未获得相机权限。请在浏览器或系统设置中允许相机权限，或直接输入或粘贴 28 位配对码。",
   "e2ee.verify.cameraDenied": "未获得相机权限。请在浏览器或系统设置中允许相机权限，或手动核对安全码。",
   "e2ee.mode.verifyingAccess": "正在验证此设备的加密访问权限…",
+  "e2ee.mode.offlineUnavailable": "此设备无法离线打开这个加密工作区",
+  "e2ee.mode.offlineUnavailableHelp": "此设备还没有已确认的访问权限。连接网络后，Lody 会重新检查。",
   "e2ee.auto.syncing.keepOpen": "正在等待另一台设备发送工作区密钥，请保持该设备上的 Lody 处于打开状态…",
   "billing.yearlySaveBadge": "省 20%",
   "billing.promoOfferTitle": "限时折扣",

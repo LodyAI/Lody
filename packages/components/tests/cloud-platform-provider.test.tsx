@@ -892,6 +892,44 @@ describe('CloudPlatformProvider', () => {
     expect(acceptedBearers.length).toBe(beforeLogout);
   });
 
+  it.each(['pending', 'failed'] as const)(
+    'ends the local account when another tab replaced the login and its check is %s',
+    async (check) => {
+      const retained = {
+        data: { user: { id: 'user-a', email: 'a@example.com', name: 'A', image: null } },
+        isPending: false,
+        isRetrying: false,
+        isOptimistic: true,
+        error: null,
+        confirmedUnauthenticated: false,
+      };
+      fixture.session = retained;
+      function Session() {
+        return createElement('output', null, JSON.stringify(usePlatformSession()));
+      }
+      const render = () =>
+        act(async () =>
+          root.render(createElement(CloudPlatformProvider, null, createElement(Session)))
+        );
+      await render();
+      expect(JSON.parse(container.textContent!)).toEqual({
+        status: 'loading',
+        localAccountId: 'user-a',
+      });
+
+      fixture.session = {
+        ...retained,
+        data: undefined,
+        isOptimistic: false,
+        isPending: check === 'pending',
+        error: check === 'failed' ? new Error('synthetic network unavailable') : null,
+        loginReplaced: true,
+      };
+      await render();
+      expect(JSON.parse(container.textContent!)).toEqual({ status: 'unauthenticated' });
+    }
+  );
+
   it('admits plaintext attachments during optimistic mobile startup from retained proof or session refetch', async () => {
     const user = { id: 'user-a', email: 'a@example.com', name: 'A', image: null };
     fixture.organization = {
@@ -926,7 +964,10 @@ describe('CloudPlatformProvider', () => {
     await act(async () => {
       root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
     });
-    expect(seen.at(-1)!.identity.session.get()).toEqual({ status: 'loading' });
+    expect(seen.at(-1)!.identity.session.get()).toEqual({
+      status: 'loading',
+      localAccountId: 'user-a',
+    });
 
     retainWorkspaceModeProof(localStorage, user.id, 'a', {
       workspaceId: 'workspace-cached',

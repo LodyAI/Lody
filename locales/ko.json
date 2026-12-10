@@ -7438,6 +7438,8 @@
   "e2ee.pairing.cameraDenied": "카메라 권한이 거부되었습니다. 브라우저 또는 시스템 설정에서 카메라를 허용하거나 28자 페어링 코드를 입력하거나 붙여 넣으세요.",
   "e2ee.verify.cameraDenied": "카메라 권한이 거부되었습니다. 브라우저 또는 시스템 설정에서 카메라를 허용하거나 보안 코드를 직접 비교하세요.",
   "e2ee.mode.verifyingAccess": "이 기기의 암호화 액세스를 확인하는 중…",
+  "e2ee.mode.offlineUnavailable": "이 기기에서는 이 암호화된 워크스페이스를 오프라인으로 열 수 없습니다",
+  "e2ee.mode.offlineUnavailableHelp": "이 기기에는 확인된 액세스 권한이 없습니다. 인터넷에 연결하면 Lody가 다시 확인합니다.",
   "e2ee.auto.syncing.keepOpen": "다른 기기에서 워크스페이스 키를 보내기를 기다리는 중입니다. 해당 기기에서 Lody를 열어 두세요…",
   "billing.yearlySaveBadge": "20% 절약",
   "billing.promoOfferTitle": "기간 한정 할인",
