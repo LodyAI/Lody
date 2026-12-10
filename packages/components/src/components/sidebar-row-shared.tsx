@@ -54,7 +54,12 @@ import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { Skeleton } from '@lody/ui/skeleton';
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import {
+  getGitHostPresentation,
+  resolveGitHostPresentationFromUrl,
+  type GitHostIconComponent,
+} from '@/lib/git-host-presentation';
+import type { GitHostKind } from '@lody/shared';
 import { SidebarConfirmArchiveButton } from '@/components/sidebar-confirm-archive-button';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import { UserAvatar } from '@/components/user-avatar';
@@ -525,7 +530,7 @@ function MaskedPrCiIcon({
   verdict,
   className,
 }: {
-  BaseIcon: LucideIcon;
+  BaseIcon: GitHostIconComponent;
   VerdictIcon: LucideIcon | null;
   baseToneClassName: string;
   verdict: PrCiVerdict;
@@ -886,11 +891,15 @@ const SIDEBAR_PR_ICON_COMPACT_CLASS = stylex.props(rowParts.compactPr).className
 export function SessionPrIcon({
   prStatus,
   prCiState,
+  provider,
+  prUrl,
   compact = false,
   className,
 }: {
   prStatus: PrStatus;
   prCiState?: SessionPullRequestCiState | null;
+  provider?: GitHostKind | null;
+  prUrl?: string | null;
   /**
    * Sidebar rows: a 12px mark (14px with a CI verdict) at reduced saturation, so
    * the GitHub status hues stay readable without outshining the titles.
@@ -898,7 +907,10 @@ export function SessionPrIcon({
   compact?: boolean;
   className?: string;
 }) {
-  const meta = PR_STATUS_META[prStatus] ?? PR_STATUS_META.open;
+  const presentation = provider
+    ? getGitHostPresentation(provider)
+    : resolveGitHostPresentationFromUrl(prUrl);
+  const meta = presentation.getStatusVisual(prStatus);
   const BaseIcon = meta.icon;
   const toneClassName =
     stylex.props(

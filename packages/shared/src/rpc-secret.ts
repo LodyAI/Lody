@@ -31,16 +31,25 @@ export const RpcSecretPublicKeySchema = z
   .strict();
 export type RpcSecretPublicKey = z.infer<typeof RpcSecretPublicKeySchema>;
 
-export const RpcSecretEnvelopeSchema = z
-  .object({
-    type: z.literal(RPC_SECRET_ENVELOPE_TYPE),
-    algorithm: z.literal(RPC_SECRET_ALGORITHM),
-    keyId: Base64UrlSchema.max(128),
-    ephemeralPublicKey: RpcSecretEcPublicJwkSchema,
-    iv: Base64UrlSchema.max(64),
-    ciphertext: Base64UrlSchema,
-  })
-  .strict();
+export function createRpcSecretEnvelopeSchema(maxCiphertextChars: number) {
+  return z
+    .object({
+      type: z.literal(RPC_SECRET_ENVELOPE_TYPE),
+      algorithm: z.literal(RPC_SECRET_ALGORITHM),
+      keyId: Base64UrlSchema.max(128),
+      ephemeralPublicKey: RpcSecretEcPublicJwkSchema,
+      iv: Base64UrlSchema.max(64),
+      ciphertext: z
+        .string()
+        .trim()
+        .min(1)
+        .max(maxCiphertextChars)
+        .regex(/^[A-Za-z0-9_-]+$/),
+    })
+    .strict();
+}
+
+export const RpcSecretEnvelopeSchema = createRpcSecretEnvelopeSchema(16_384);
 export type RpcSecretEnvelope = z.infer<typeof RpcSecretEnvelopeSchema>;
 
 /**
@@ -114,6 +123,20 @@ export const AnyRpcSecretEnvelopeSchema = z.discriminatedUnion('type', [
   RpcSecretEnvelopeV2Schema,
 ]);
 export type AnyRpcSecretEnvelope = z.infer<typeof AnyRpcSecretEnvelopeSchema>;
+
+export function createAnyRpcSecretEnvelopeSchema(maxCiphertextChars: number) {
+  return z.discriminatedUnion('type', [
+    createRpcSecretEnvelopeSchema(maxCiphertextChars),
+    RpcSecretEnvelopeV2Schema.extend({
+      sealed: z
+        .string()
+        .trim()
+        .min(1579)
+        .max(maxCiphertextChars + (RPC_SECRET_V2_MAX_SEALED_CHARS - 16_384))
+        .regex(/^[A-Za-z0-9_-]+$/),
+    }),
+  ]);
+}
 
 /**
  * Whether the hosted backend accepts v2 in what it validates or signs: an

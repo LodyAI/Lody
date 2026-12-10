@@ -1,93 +1,79 @@
 'use client';
 
 import { createContext, useContext, useMemo } from 'react';
+import { parsePullRequestUrl } from '@lody/shared';
+import type { PrTarget } from '@/components/sessions/pr-tab-target';
 
-export interface PrLinkTarget {
-  repoFullName: string;
-  prNumber: number;
-}
+export type PrLinkTarget = PrTarget;
 
 export interface PrLinkContextValue {
-  /** Callback to invoke when the user clicks any valid GitHub pull request link. */
+  /** Callback to invoke when the user clicks a supported PR/MR link. */
   onOpenPrTab: (target: PrLinkTarget) => void;
+  /** Optional predicate to skip intercepting links whose provider isn't available in-app. */
+  canOpenPrTab?: (target: PrLinkTarget) => boolean;
 }
 
 const PrLinkContext = createContext<PrLinkContextValue | null>(null);
 
-const GITHUB_PR_SEGMENT_PATTERN = /^[\w.-]+$/;
-
 /**
- * Parse a GitHub pull request URL (`https://github.com/<owner>/<repo>/pull/<number>`,
- * optionally `http:`, `www.github.com`, sub-pages like `/files` or `/commits`,
- * query parameters, or fragments). Non-PR GitHub pages, other hosts, traversal
- * segments (`.` / `..`), and malformed numbers return `null`.
+ * Parse a GitHub pull request or GitLab merge request URL (including
+ * `http:`, `www.github.com`, self-hosted GitLab instances, and nested subgroups)
+ * into a discriminated `PrLinkTarget`.
  */
-export function parseGitHubPrLinkTarget(href: string | undefined): PrLinkTarget | null {
+export function parsePrLinkTarget(href: string | undefined): PrLinkTarget | null {
   if (!href) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(href.trim());
-  } catch {
-    return null;
+  const parsed = parsePullRequestUrl(href.trim(), [], { allowLooseGitHub: true });
+  if (!parsed) return null;
+  if (parsed.provider === 'gitlab') {
+    return {
+      provider: 'gitlab',
+      baseUrl: parsed.baseUrl,
+      repoFullName: parsed.repoFullName,
+      prNumber: parsed.number,
+    };
   }
-  const protocol = parsed.protocol.toLowerCase();
-  if (protocol !== 'https:' && protocol !== 'http:') return null;
-  const host = parsed.hostname.toLowerCase();
-  if (host !== 'github.com' && host !== 'www.github.com') return null;
-
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  if (segments.length < 4) return null;
-  const [owner, repo, section, rawNumber] = segments;
-  if (
-    !owner ||
-    !repo ||
-    owner === '.' ||
-    owner === '..' ||
-    repo === '.' ||
-    repo === '..' ||
-    !GITHUB_PR_SEGMENT_PATTERN.test(owner) ||
-    !GITHUB_PR_SEGMENT_PATTERN.test(repo)
-  ) {
-    return null;
-  }
-  if (section?.toLowerCase() !== 'pull') return null;
-  if (!rawNumber || !/^\d+$/.test(rawNumber)) return null;
-  const prNumber = Number(rawNumber);
-  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return null;
-
   return {
-    repoFullName: `${owner}/${repo}`,
-    prNumber,
+    provider: 'github',
+    repoFullName: parsed.repoFullName,
+    prNumber: parsed.number,
   };
 }
 
 export function PrLinkProvider({
   onOpenPrTab,
+  canOpenPrTab,
   children,
 }: {
   onOpenPrTab?: (target: PrLinkTarget) => void;
+  canOpenPrTab?: (target: PrLinkTarget) => boolean;
   children: React.ReactNode;
 }) {
   const value = useMemo<PrLinkContextValue | null>(() => {
     if (!onOpenPrTab) return null;
-    return { onOpenPrTab };
-  }, [onOpenPrTab]);
+    return { onOpenPrTab, canOpenPrTab };
+  }, [canOpenPrTab, onOpenPrTab]);
   return <PrLinkContext.Provider value={value}>{children}</PrLinkContext.Provider>;
 }
 
 /**
- * Returns a handler for the supplied href when it points at a valid GitHub
- * pull request URL and an enclosing `PrLinkProvider` can open the in-app PR
- * panel; otherwise returns `null`. Consumers call the handler from a primary
- * unmodified link click, preventing the default external navigation.
+ * Returns a handler for the supplied href when it points at a supported GitHub
+ * PR or GitLab MR URL and an enclosing `PrLinkProvider` can open the in-app
+ * panel; otherwise returns `null`.
  */
 export function usePrLinkInterceptor(href: string | undefined): (() => void) | null {
   const ctx = useContext(PrLinkContext);
-  const target = parseGitHubPrLinkTarget(href);
+  const target = parsePrLinkTarget(href);
+  const provider = target?.provider;
+  const baseUrl = target?.provider === 'gitlab' ? target.baseUrl : undefined;
   const repoFullName = target?.repoFullName;
   const prNumber = target?.prNumber;
   return useMemo(() => {
-    if (!ctx || !repoFullName || prNumber == null) return null;
-    return () => ctx.onOpenPrTab({ repoFullName, prNumber });
-  }, [ctx, prNumber, repoFullName]);
+    if (!ctx || !provider || !repoFullName || prNumber == null) return null;
+    const resolvedTarget: PrLinkTarget =
+      provider === 'gitlab'
+        ? { provider: 'gitlab', baseUrl: baseUrl!, repoFullName, prNumber }
+        : { provider: 'github', repoFullName, prNumber };
+    if (ctx.canOpenPrTab && !ctx.canOpenPrTab(resolvedTarget)) return null;
+    return () => ctx.onOpenPrTab(resolvedTarget);
+  }, [baseUrl, ctx, prNumber, provider, repoFullName]);
 }

@@ -220,7 +220,7 @@ describe('PrTabView refresh button', () => {
       foundationLink.dispatchEvent(primaryEvent);
     });
     expect(primaryEvent.defaultPrevented).toBe(true);
-    expect(opened).toEqual([{ repoFullName: 'loro-dev/lody', prNumber: 41 }]);
+    expect(opened).toEqual([{ provider: 'github', repoFullName: 'loro-dev/lody', prNumber: 41 }]);
   });
 
   it('keeps the top refresh button clickable while the initial load is spinning', () => {

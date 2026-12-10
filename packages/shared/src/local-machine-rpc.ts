@@ -21,6 +21,11 @@ import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-do
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
 import {
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+} from './git-host';
+import {
   IosSimulatorCommandSchema,
   IosSimulatorRequestSchema,
   IosSimulatorResponseSchema,
@@ -39,8 +44,7 @@ import {
 } from './message-schemas';
 import {
   AnyRpcSecretPublicKeySchema,
-  RPC_SECRET_V2_MAX_SEALED_CHARS,
-  RpcSecretEnvelopeSchema,
+  createAnyRpcSecretEnvelopeSchema,
   RpcSecretEnvelopeV2Schema,
   RpcSecretPublicKeyV2Schema,
 } from './rpc-secret';
@@ -422,51 +426,52 @@ export const SorbetRemoteControlResultSchema = z.union([
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
 
-export const SorbetRemoteResultEnvelopeSchema = z.discriminatedUnion('type', [
-  RpcSecretEnvelopeSchema.extend({
-    ciphertext: z
-      .string()
-      .trim()
-      .min(1)
-      .max(524_288)
-      .regex(/^[A-Za-z0-9_-]+$/),
-  }),
-  RpcSecretEnvelopeV2Schema.extend({
-    sealed: z
-      .string()
-      .trim()
-      .min(1579)
-      .max(524_288 + (RPC_SECRET_V2_MAX_SEALED_CHARS - 16_384))
-      .regex(/^[A-Za-z0-9_-]+$/),
-  }),
-]);
+export const SorbetRemoteResultEnvelopeSchema = createAnyRpcSecretEnvelopeSchema(524_288);
 
-export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', [
-  z
-    .object({
-      type: z.literal('machine/sorbet-control_response'),
-      machineId: MachineIdSchema,
-      success: z.literal(true),
-      action: z.literal('prepare'),
-      requestId: z.string().uuid(),
-      runtimeNonce: z.string().uuid(),
-      operationPublicKey: AnyRpcSecretPublicKeySchema,
-      expiresAt: z.number().int().nonnegative(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('machine/sorbet-control_response'),
-      machineId: MachineIdSchema,
-      success: z.literal(true),
-      action: z.literal('execute'),
-      requestId: z.string().uuid(),
-      runtimeNonce: z.string().uuid(),
-      resultEnvelope: SorbetRemoteResultEnvelopeSchema,
-    })
-    .strict(),
-]);
+function createSealedControlResponseSchema<
+  TType extends string,
+  TEnvelope extends z.ZodTypeAny,
+>(type: TType, resultEnvelope: TEnvelope) {
+  return z.discriminatedUnion('action', [
+    z
+      .object({
+        type: z.literal(type),
+        machineId: MachineIdSchema,
+        success: z.literal(true),
+        action: z.literal('prepare'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        operationPublicKey: AnyRpcSecretPublicKeySchema,
+        expiresAt: z.number().int().nonnegative(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal(type),
+        machineId: MachineIdSchema,
+        success: z.literal(true),
+        action: z.literal('execute'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        resultEnvelope,
+      })
+      .strict(),
+  ]);
+}
+
+export const SorbetRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/sorbet-control_response',
+  SorbetRemoteResultEnvelopeSchema
+);
 export type SorbetRemoteControlResponse = z.infer<typeof SorbetRemoteControlResponseSchema>;
+
+export const MachineGitHostRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/git-host-control_response',
+  MachineGitHostResultSecretEnvelopeSchema
+);
+export type MachineGitHostRemoteControlResponse = z.infer<
+  typeof MachineGitHostRemoteControlResponseSchema
+>;
 
 /**
  * Encrypted-workspace ACP interaction (`e2eeAcpInteraction` v2). Its secret keys and
@@ -976,6 +981,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MemoryProviderRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/git-host-control'),
+    params: MachineGitHostControlOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
     params: z
       .object({
@@ -1153,6 +1162,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,

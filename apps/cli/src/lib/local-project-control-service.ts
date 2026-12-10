@@ -33,6 +33,8 @@ import {
 } from '@lody/shared/node/local-project';
 import {
   deriveRepoIdFromGitHubRepo,
+  isGitLabRepoId,
+  isLocalRepoId,
   getWorktreeHostPathFromDotlodyPath,
 } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
@@ -77,7 +79,6 @@ const HARD_LOCAL_PROJECT_READ_MAX_BYTES = 5 * 1024 * 1024;
 const GIT_COMMAND_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const LOCAL_PROJECT_GIT_COMMAND_TIMEOUT_MS = 5_000;
 const LOCAL_PROJECT_WALK_YIELD_EVERY_ENTRIES = 1_000;
-const LOCAL_REPO_ID_RE = /^local---[0-9a-f]{12}$/;
 
 const yieldToEventLoop = (): Promise<void> =>
   new Promise((resolve) => {
@@ -1505,9 +1506,10 @@ function resolveSessionWorktreeRootPath(repoKey: string, sessionId: string): str
   }
 
   try {
-    const repoId = LOCAL_REPO_ID_RE.test(normalizedRepoKey)
-      ? (normalizedRepoKey as RepoId)
-      : deriveRepoIdFromGitHubRepo(normalizedRepoKey);
+    const repoId: RepoId =
+      isLocalRepoId(normalizedRepoKey) || isGitLabRepoId(normalizedRepoKey)
+        ? normalizedRepoKey
+        : deriveRepoIdFromGitHubRepo(normalizedRepoKey);
     return getWorktreeHostPathFromDotlodyPath(
       repoId,
       normalizedSessionId as SessionId,
@@ -1557,7 +1559,10 @@ export class LocalProjectControlService {
   }
 
   async getProjectGitState(rootPath: string): Promise<LocalProjectGitState> {
-    return await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+    const { getDefaultGitHostService } = await import('@/lib/git-hosts');
+    return await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+      gitHostInstances: getDefaultGitHostService().listDescriptors(),
+    });
   }
 
   async listProjectBranches(

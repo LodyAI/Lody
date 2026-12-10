@@ -28,6 +28,13 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+  requiredGitHostControlVersion,
+  type MachineGitHostControlOperation,
+  type MachineGitHostControlResult,
   type BugReportClientLog,
   type LocalProjectBranchListResult,
   type MemoryProviderRequest,
@@ -2639,14 +2646,51 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     );
   };
 
-  const requestSorbetRemoteRpc = async (machineId: MachineId, operation: unknown) => {
-    const parsedOperation = SorbetRemoteControlOperationSchema.parse(operation);
-    const client = await getMachineRpcClient(machineId);
+  const executeSealedMachineRpc = async <TResult>(args: {
+    machineId: MachineId;
+    method: 'machine/sorbet-control' | 'machine/git-host-control';
+    operation: unknown;
+    send: (
+      client: LoroStreamsMachineRpcClient,
+      params:
+        | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
+        | {
+            action: 'execute';
+            requestId: string;
+            runtimeNonce: string;
+            operationEnvelope: Awaited<ReturnType<typeof encryptRpcSecret>>;
+            responseKey: Awaited<ReturnType<typeof createRpcSecretRecipient>>['publicKey'];
+          }
+    ) => Promise<
+      | {
+          action: 'prepare';
+          machineId: string;
+          runtimeNonce: string;
+          operationPublicKey: Parameters<typeof encryptRpcSecret>[0];
+        }
+      | {
+          action: 'execute';
+          machineId: string;
+          requestId: string;
+          resultEnvelope: Parameters<
+            Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
+          >[0];
+        }
+      | null
+    >;
+    parseResult: (raw: unknown) => TResult;
+    label: string;
+    requestEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
+    responseEnvelopeSchema?: Parameters<
+      Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
+    >[2];
+  }): Promise<TResult> => {
+    const client = await getMachineRpcClient(args.machineId);
     const requestId = crypto.randomUUID();
     const secretVersion = await selectRpcSecretVersion(
-      await deps.getMachineProtocolCapabilities(machineId)
+      await deps.getMachineProtocolCapabilities(args.machineId)
     );
-    const prepared = await client.requestMachineSorbetControl({
+    const prepared = await args.send(client, {
       action: 'prepare',
       requestId,
       ...(secretVersion === 2 ? { rpcSecretVersion: 2 as const } : {}),
@@ -2654,25 +2698,27 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (
       !prepared ||
       prepared.action !== 'prepare' ||
-      prepared.machineId !== machineId ||
+      prepared.machineId !== args.machineId ||
       rpcSecretKeyVersion(prepared.operationPublicKey) !== secretVersion
-    )
-      throw new Error('Sorbet remote request could not be prepared.');
+    ) {
+      throw new Error(`${args.label} remote request could not be prepared.`);
+    }
     const responseRecipient = await createRpcSecretRecipient(secretVersion);
     try {
       const context = JSON.stringify([
-        'machine/sorbet-control',
+        args.method,
         workspaceId,
-        machineId,
+        args.machineId,
         requestId,
         prepared.runtimeNonce,
       ]);
       const operationEnvelope = await encryptRpcSecret(
         prepared.operationPublicKey,
-        JSON.stringify(parsedOperation),
-        context
+        JSON.stringify(args.operation),
+        context,
+        args.requestEnvelopeSchema
       );
-      const executed = await client.requestMachineSorbetControl({
+      const executed = await args.send(client, {
         action: 'execute',
         requestId,
         runtimeNonce: prepared.runtimeNonce,
@@ -2682,20 +2728,95 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       if (
         !executed ||
         executed.action !== 'execute' ||
-        executed.machineId !== machineId ||
+        executed.machineId !== args.machineId ||
         executed.requestId !== requestId
-      )
-        throw new Error('Sorbet remote operation returned an invalid response.');
+      ) {
+        throw new Error(`${args.label} remote operation returned an invalid response.`);
+      }
       const decoded = JSON.parse(
         await responseRecipient.decrypt(
           executed.resultEnvelope,
           context,
-          SorbetRemoteResultEnvelopeSchema
+          args.responseEnvelopeSchema
         )
       ) as { result?: unknown };
-      return SorbetRemoteControlResultSchema.parse(decoded.result);
+      return args.parseResult(decoded.result);
     } finally {
       responseRecipient.dispose();
+    }
+  };
+
+  const requestSorbetRemoteRpc = async (machineId: MachineId, operation: unknown) =>
+    executeSealedMachineRpc({
+      machineId,
+      method: 'machine/sorbet-control',
+      operation: SorbetRemoteControlOperationSchema.parse(operation),
+      send: (client, params) => client.requestMachineSorbetControl(params),
+      parseResult: (raw) => SorbetRemoteControlResultSchema.parse(raw),
+      label: 'Sorbet',
+      responseEnvelopeSchema: SorbetRemoteResultEnvelopeSchema,
+    });
+
+  const requestMachineGitHostControl = async (
+    machineId: MachineId,
+    operation: MachineGitHostControlOperation
+  ): Promise<MachineGitHostControlResult> => {
+    const fail = (error: string): MachineGitHostControlResult => ({
+      type: 'machine/git-host-control',
+      ok: false,
+      error,
+    });
+    try {
+      const parsedOperation = MachineGitHostControlOperationSchema.parse(operation);
+      await targetRouter.resolvePlaneForMachine(machineId, {
+        timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
+      });
+      const capabilities = await deps.getMachineProtocolCapabilities(machineId);
+      const requiredVersion = requiredGitHostControlVersion(parsedOperation.action);
+      if (
+        !machineSupportsProtocolCapability(
+          { protocolCapabilities: capabilities ?? undefined },
+          MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+          requiredVersion
+        )
+      ) {
+        return fail(
+          requiredVersion > 1
+            ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
+            : 'Update Lody on this machine to configure Git hosts.'
+        );
+      }
+      const plane = targetRouter.getPlaneForMachine(machineId);
+      if (plane === null) return fail('Machine RPC routing is not available.');
+      const directSender =
+        plane === 'local'
+          ? getLocalMachineRpcSender()
+          : (deps.requestEncryptedFeature ?? null);
+      if (plane === 'local' && !directSender) return fail('Local Machine RPC is not available.');
+      if (directSender) {
+        const response = await directSender({
+          machineId,
+          workspaceId,
+          method: 'machine/git-host-control',
+          params: parsedOperation,
+          timeoutMs: 35_000,
+        });
+        return response.ok
+          ? MachineGitHostControlResultSchema.parse(response.result)
+          : fail(response.error);
+      }
+      return await executeSealedMachineRpc({
+        machineId,
+        method: 'machine/git-host-control',
+        operation: parsedOperation,
+        send: (client, params) => client.requestMachineGitHostControl(params),
+        parseResult: (raw) => MachineGitHostControlResultSchema.parse(raw),
+        label: 'Git host',
+        requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
+        responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
+      });
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -2992,6 +3113,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalProjectControl,
     requestMachineBugReport,
     requestMemoryProvider,
+    requestMachineGitHostControl,
     requestMachinePiExtensions,
   };
 }

@@ -955,7 +955,10 @@ describe('SessionManager child session workdir resolution', () => {
       const createSpy = vi
         .spyOn(worktrees, 'createWorktree')
         .mockImplementation(async (...args) => {
-          if (args[4] !== auth) throw new Error('requester auth was lost at the creation boundary');
+          const gitAuth = args[4];
+          if (gitAuth?.kind !== 'github-broker' || gitAuth.broker !== auth) {
+            throw new Error('requester auth was lost at the creation boundary');
+          }
           return realCreate(...args);
         });
       try {

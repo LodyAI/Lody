@@ -861,7 +861,12 @@ export class SessionForkService {
   }): Promise<SessionForkResponse> {
     const { spec, source, sourceTitle, acpStrategy } = input;
     const { sourceSessionId, targetSessionId } = spec;
-    if (!source.project || (source.project.kind !== 'local' && source.project.kind !== 'github')) {
+    if (
+      !source.project ||
+      (source.project.kind !== 'local' &&
+        source.project.kind !== 'github' &&
+        source.project.kind !== 'gitlab')
+    ) {
       return sessionForkFailure(
         spec,
         'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
@@ -935,7 +940,9 @@ export class SessionForkService {
       source.repoFullName ??
       (targetProject.kind === 'github'
         ? targetProject.repoFullName
-        : targetProject.githubRepoFullName);
+        : targetProject.kind === 'local'
+          ? targetProject.githubRepoFullName
+          : undefined);
     const targetWorkdir =
       targetProject.kind === 'local'
         ? await this.deps.sessionManager.resolveLocalProjectRootPath(targetProject.localProjectId)

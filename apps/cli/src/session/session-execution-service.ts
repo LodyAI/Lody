@@ -1,5 +1,5 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -7624,64 +7624,7 @@ export class SessionExecutionService {
     meta: SessionMeta | undefined,
     preferredBranch?: string | null
   ): ProjectRef | undefined {
-    const rawProject = meta?.project as
-      | (
-          | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
-          | {
-              kind: 'local';
-              localProjectId?: unknown;
-              branch?: unknown;
-              githubRepoFullName?: unknown;
-              useWorktree?: unknown;
-            }
-        )
-      | undefined;
-
-    if (rawProject?.kind === 'github') {
-      const repoFullName =
-        typeof rawProject.repoFullName === 'string' ? rawProject.repoFullName.trim() : '';
-      if (!repoFullName) {
-        return undefined;
-      }
-      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : branch;
-      return { kind: 'github', repoFullName, branch: projectBranch };
-    }
-
-    if (rawProject?.kind === 'local') {
-      if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
-        return undefined;
-      }
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : typeof preferredBranch === 'string' && preferredBranch.trim()
-            ? preferredBranch.trim()
-            : undefined;
-      const githubRepoFullName =
-        typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
-          ? rawProject.githubRepoFullName.trim()
-          : (meta?.repoFullName?.trim() ?? undefined);
-      return {
-        kind: 'local',
-        localProjectId: rawProject.localProjectId as LocalProjectId,
-        ...(githubRepoFullName ? { githubRepoFullName } : {}),
-        ...(projectBranch ? { branch: projectBranch } : {}),
-        ...(typeof rawProject.useWorktree === 'boolean'
-          ? { useWorktree: rawProject.useWorktree }
-          : {}),
-      };
-    }
-
-    const repoFullName = meta?.repoFullName?.trim();
-    if (!repoFullName) {
-      return undefined;
-    }
-    const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-    return { kind: 'github', repoFullName, branch };
+    return resolveProjectFromSessionMeta(meta, preferredBranch, this.deps.preferredBaseBranch);
   }
 
   private trackInboxNotificationWork(
@@ -8023,9 +7966,11 @@ export class SessionExecutionService {
         `[${sessionId}] Session not found in memory; restoring (project=${
           project?.kind === 'github'
             ? project.repoFullName
-            : project?.kind === 'local'
-              ? `local:${project.localProjectId}`
-              : 'none'
+            : project?.kind === 'gitlab'
+              ? `gitlab:${project.remoteRepo.repoPath}`
+              : project?.kind === 'local'
+                ? `local:${project.localProjectId}`
+                : 'none'
         } plan=${restorePlan.kind} resumeSource=${restoreSource} targetId=${restoreTargetId})`
       );
 
@@ -9071,6 +9016,7 @@ export class SessionExecutionService {
     const githubRepoFullName = resolveProjectGitHubRepo(project);
     const shouldPrepareWorktree =
       (project?.kind === 'github' && !!githubRepoFullName) ||
+      project?.kind === 'gitlab' ||
       (project?.kind === 'local' && project.useWorktree === true);
     // Shared child workspaces and restored ACP sessions retain their branch identity.
     const newWorktree =
@@ -9383,6 +9329,7 @@ export class SessionExecutionService {
             // a worktree. Failure only omits the PR-link sentence.
             const gitRepository =
               project?.kind === 'github' ||
+              project?.kind === 'gitlab' ||
               (await stat(joinPath(session.getWorkdir(), '.git')).then(
                 () => true,
                 () => false

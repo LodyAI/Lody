@@ -75,6 +75,7 @@ import {
   createLodyPrPollerWorkspace,
   type PrPollerWorkspaceHandle,
 } from '@/lib/pr-poller/pr-poller-workspace';
+import { disposeDefaultGitHostService } from '@/lib/git-hosts';
 import { makePrStatusPoller, type PrStatusPollerShape } from '@/lib/pr-poller/pr-status-poller';
 import { RemoteBridge } from '@/lib/remote-bridge';
 import { makeTerminalPtyService, type TerminalPtyServiceApi } from '@/lib/terminal-pty-service';
@@ -1114,6 +1115,7 @@ export class LodyFleet {
     );
     await this.workspaceWatchCoordinator.dispose();
     await this.cloudPort.dispose();
+    await disposeDefaultGitHostService().catch(() => undefined);
 
     this.terminalPtyService.closeAll();
     await this.tonboHold.stop();

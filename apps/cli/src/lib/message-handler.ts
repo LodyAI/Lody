@@ -20,8 +20,10 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isContainedSession,
+  resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 
 export function resolveEffectiveAcpAgentConfigId(args: {
   override: AgentConfigId | null | undefined;
@@ -369,7 +371,11 @@ import {
 } from '@/lib/session-file-attachments';
 import { deriveRepoIdFromGitHubRepo } from '@/utils/github';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
+import {
+  deriveRepoIdFromLocalProjectPath,
+  deriveWorktreeRepoId,
+  getWorktreeHostPathFromDotlodyPath,
+} from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   LiveActivitySyncCoordinator,
@@ -1246,64 +1252,7 @@ export class MessageHandler {
     meta: SessionMeta | undefined,
     preferredBranch?: string | null
   ): ProjectRef | undefined {
-    const rawProject = meta?.project as
-      | (
-          | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
-          | {
-              kind: 'local';
-              localProjectId?: unknown;
-              branch?: unknown;
-              githubRepoFullName?: unknown;
-              useWorktree?: unknown;
-            }
-        )
-      | undefined;
-
-    if (rawProject?.kind === 'github') {
-      const repoFullName =
-        typeof rawProject.repoFullName === 'string' ? rawProject.repoFullName.trim() : '';
-      if (!repoFullName) {
-        return undefined;
-      }
-      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : branch;
-      return { kind: 'github', repoFullName, branch: projectBranch };
-    }
-
-    if (rawProject?.kind === 'local') {
-      if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
-        return undefined;
-      }
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : typeof preferredBranch === 'string' && preferredBranch.trim()
-            ? preferredBranch.trim()
-            : undefined;
-      const githubRepoFullName =
-        typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
-          ? rawProject.githubRepoFullName.trim()
-          : (meta?.repoFullName?.trim() ?? undefined);
-      return {
-        kind: 'local',
-        localProjectId: rawProject.localProjectId as LocalProjectId,
-        ...(githubRepoFullName ? { githubRepoFullName } : {}),
-        ...(projectBranch ? { branch: projectBranch } : {}),
-        ...(typeof rawProject.useWorktree === 'boolean'
-          ? { useWorktree: rawProject.useWorktree }
-          : {}),
-      };
-    }
-
-    const repoFullName = meta?.repoFullName?.trim();
-    if (!repoFullName) {
-      return undefined;
-    }
-    const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-    return { kind: 'github', repoFullName, branch };
+    return resolveProjectFromSessionMeta(meta, preferredBranch, this.preferredBaseBranch);
   }
 
   /**
@@ -3404,7 +3353,9 @@ export class MessageHandler {
     }
 
     try {
-      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+        gitHostInstances: getDefaultGitHostService().listDescriptors(),
+      });
       if (!this.encryptedQueryServer)
         void updateMachineLocalProjectGitSummaryFields(
           this.workspaceDocument.repo,
@@ -3417,6 +3368,7 @@ export class MessageHandler {
                 defaultBranch: state.defaultBranch,
                 currentBranch: state.currentBranch,
                 githubRepoFullName: state.githubRepoFullName,
+                remoteRepo: state.remoteRepo ?? null,
               }
             : { git: false },
           this.workspaceDocument
@@ -4680,6 +4632,12 @@ export class MessageHandler {
                   if (!response.ok) throw new Error('Sorbet remote operation failed.');
                   return response.result;
                 },
+          controlGitHost: this.encryptedAttachments
+            ? undefined
+            : async (operation) =>
+                await handleMachineGitHostControl(operation, undefined, {
+                  listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+                }),
           getMachineStatus: async (args) =>
             await this.readMachineStatus({
               type: 'machine/status',
@@ -8463,11 +8421,13 @@ export class MessageHandler {
       }
     }
 
-    const repoFullName = resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim();
-    if (repoFullName) {
-      const repoId = deriveRepoIdFromGitHubRepo(repoFullName);
+    const managedRemoteRepoId = deriveWorktreeRepoId({
+      project,
+      repoFullName: resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim(),
+    });
+    if (managedRemoteRepoId) {
       const worktreeManager = getWorktreeManager({
-        repoId,
+        repoId: managedRemoteRepoId,
         logger: this.logger,
       });
 
@@ -8475,13 +8435,16 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing:${ownerSessionId}`
+              : `github-worktree-existing:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
 
       this.logCodeCollabDebug(
-        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${repoFullName}`
+        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${managedRemoteRepoId}`
       );
       const waited = await waitForSessionWorkspaceRoot({
         targetSessionId: ownerSessionId,
@@ -8503,7 +8466,10 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing-after-wait:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing-after-wait:${ownerSessionId}`
+              : `github-worktree-existing-after-wait:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
@@ -8612,23 +8578,30 @@ export class MessageHandler {
           this.machineId,
           project.localProjectId
         );
-        if (root)
+        if (root) {
           workspaceRoot =
             owner.isWorktree || project.useWorktree
-              ? new WorktreeManager({
-                  repoId: deriveRepoIdFromLocalProjectPath(root),
-                  logger: this.logger,
-                }).getWorktreeHostPath(ownerSessionId)
+              ? getWorktreeHostPathFromDotlodyPath(
+                  deriveRepoIdFromLocalProjectPath(root),
+                  ownerSessionId,
+                  getLodyDataDir()
+                )
               : root;
+        }
       } else {
-        const repo = resolveProjectGitHubRepo(project) ?? owner.repoFullName?.trim();
-        if (repo)
-          workspaceRoot = new WorktreeManager({
-            repoId: deriveRepoIdFromGitHubRepo(repo),
-            logger: this.logger,
-          }).getWorktreeHostPath(ownerSessionId);
-        else if (!project && !owner.isWorktree)
+        const repoId = deriveWorktreeRepoId({
+          project,
+          repoFullName: owner.repoFullName?.trim(),
+        });
+        if (repoId) {
+          workspaceRoot = getWorktreeHostPathFromDotlodyPath(
+            repoId,
+            ownerSessionId,
+            getLodyDataDir()
+          );
+        } else if (!project && !owner.isWorktree) {
           workspaceRoot = getDefaultSessionWorkdir(ownerSessionId);
+        }
       }
     }
     if (!workspaceRoot || !fs.statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory())
@@ -10243,6 +10216,10 @@ export class MessageHandler {
         return await this.terminateAcpSession(request.params.sessionId as SessionId);
       case 'machine/memory':
         return await handleMemoryProviderRequest(request.params);
+      case 'machine/git-host-control':
+        return await handleMachineGitHostControl(request.params, undefined, {
+          listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+        });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined
@@ -14163,22 +14140,48 @@ export class MessageHandler {
     }
   }
 
-  private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
-    Record<LocalProjectId, string>
+  private async listRegisteredLocalProjectsWithRootPaths(): Promise<
+    Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }>
   > {
     const projects = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId
     );
-    const rootPaths: Record<string, string> = {};
+    const result: Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }> = [];
     for (const [localProjectId, project] of Object.entries(projects)) {
       // Legacy machine meta is not validated on read, so a row can omit rootPath.
       const rootPath = (project as { rootPath?: unknown } | undefined)?.rootPath;
-      if (typeof rootPath !== 'string') continue;
-      const trimmed = rootPath.trim();
-      if (!trimmed) continue;
-      rootPaths[localProjectId] = trimmed;
+      if (typeof rootPath !== 'string' || !rootPath.trim()) continue;
+      const rawName = (project as { name?: unknown } | undefined)?.name;
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : localProjectId;
+      result.push({
+        localProjectId: localProjectId as LocalProjectId,
+        name,
+        rootPath: rootPath.trim(),
+      });
+    }
+    return result;
+  }
+
+  private async listRegisteredLocalProjectsForGitHostDiscovery(): Promise<
+    Array<{ name: string; rootPath: string }>
+  > {
+    return (await this.listRegisteredLocalProjectsWithRootPaths()).map(({ name, rootPath }) => ({
+      name,
+      rootPath,
+    }));
+  }
+
+  private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
+    Record<LocalProjectId, string>
+  > {
+    const rootPaths: Record<string, string> = {};
+    for (const {
+      localProjectId,
+      rootPath,
+    } of await this.listRegisteredLocalProjectsWithRootPaths()) {
+      rootPaths[localProjectId] = rootPath;
     }
     return rootPaths as Record<LocalProjectId, string>;
   }

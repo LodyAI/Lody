@@ -9,9 +9,14 @@ To keep workflows smooth across desktop and mobile, Lody treats GitHub integrati
 of the product. After installing the Lody GitHub App for your repositories, Lody can clone your
 projects from any device, fetch Issue and PR context, and provide a more streamlined workflow.
 
+<Callout type="info" title="Using GitLab or self-hosted GitLab?">
+  See [GitLab & Self-Hosted Git](/docs/gitlab) for machine-scoped setup, automatic host discovery,
+  Merge Request tracking, and local-only credentials under **Settings → Git integrations → GitLab**.
+</Callout>
+
 ## Setup
 
-Open **Settings** -> **Projects** -> **GitHub connection** -> **Manage** to jump to the GitHub App installation page.
+Open **Settings** → **Git integrations** → **GitHub** → **Manage** to jump to the GitHub App installation page.
 Select the repositories you want Lody to access, then return to Lody. The selected repositories
 appear under **Repositories available to add to workspace**. Add the ones you need to the current
 workspace.
@@ -30,10 +35,10 @@ The simplest fix is to start the authorization over:
 1. Open [github.com/settings/installations](https://github.com/settings/installations) (for personal
    repos) or your organization's **Settings → GitHub Apps → Lody → Configure** page.
 2. Uninstall the **Lody** GitHub App.
-3. Back in Lody, open **Settings → Projects → GitHub connection → Manage** and reinstall the app, this time selecting
+3. Back in Lody, open **Settings → Git integrations → GitHub → Manage** and reinstall the app, this time selecting
    every repository you want Lody to access.
 
-After the reinstall completes, return to the GitHub connection page — the repositories appear in the list
+After the reinstall completes, return to the GitHub tab under Git integrations — the repositories appear in the list
 and can be added to the workspace.
 
 ## Personal GitHub Identity
@@ -41,9 +46,9 @@ and can be added to the workspace.
 The GitHub App installation gives Lody repository access. Personal identity is separate and
 optional: enable it only if you want PR comments, review actions, and merges to be performed as
 your own GitHub user. To use it, turn on **Act as you for PRs, comments, and merges** in
-**Settings** -> **Projects** -> **GitHub connection**, then authorize your GitHub account.
+**Settings** → **Git integrations** → **GitHub**, then authorize your GitHub account.
 
-After authorization, the GitHub connection page shows the connected GitHub account. This does not change
+After authorization, the GitHub tab shows the connected GitHub account. This does not change
 which repositories Lody can access; repository access still comes from the GitHub App installation.
 You can turn the option off later if you want Lody to use only the workspace GitHub App identity
 again.

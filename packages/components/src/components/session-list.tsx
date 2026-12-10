@@ -65,14 +65,15 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Tooltip } from '@lody/ui/tooltip';
 import { ContextMenu } from '@lody/ui/context-menu';
-import type {
-  LocalProjectHistoryProvider,
-  MachineId,
-  PrStatus,
-  SessionHistoryBackendKind,
-  SessionId,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type MachineId,
+  type PrStatus,
+  type SessionHistoryBackendKind,
+  type SessionId,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import {
   ONLY_CHATS_KEY,
@@ -848,18 +849,6 @@ function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
   return trimmed ? trimmed : null;
 }
 
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 function toDate(value: SessionListRow['latestMessageAt']): Date | null {
   const date = value instanceof Date ? value : new Date(value);
   return Number.isFinite(date.getTime()) ? date : null;
@@ -1272,7 +1261,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
     typeof session.prNumber === 'number' && Number.isFinite(session.prNumber)
       ? session.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
   const prStatus = session.prStatus ?? 'open';
   const hasPr = Boolean(prUrl);
@@ -1738,7 +1727,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
                   ) : null}
                   {showMergeablePill ? <SessionMergeablePill /> : null}
                   {hasPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={session.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={session.prCiState}
+                      prUrl={session.prUrl}
+                    />
                   ) : null}
                 </span>
               ) : undefined

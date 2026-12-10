@@ -238,6 +238,7 @@ export * from './project-path';
 export * from './session-pull-requests';
 export * from './session-pull-request-links';
 export * from './pull-request-url';
+export * from './git-host';
 
 export type * from './prompt-suggestions';
 

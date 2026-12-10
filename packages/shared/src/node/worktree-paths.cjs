@@ -132,14 +132,59 @@ function deriveRepoIdFromLocalProjectPath(absolutePath) {
   return `${LOCAL_REPO_ID_PREFIX}${hash}`;
 }
 
+const LOCAL_REPO_ID_RE = /^local---[0-9a-f]{12}$/;
+const GITLAB_REPO_ID_RE = /^gitlab---[a-z0-9](?:[a-z0-9-]{0,31})---[0-9a-f]{12}$/;
+
 function isLocalRepoId(repoId) {
-  return String(repoId).startsWith(LOCAL_REPO_ID_PREFIX);
+  return LOCAL_REPO_ID_RE.test(String(repoId));
+}
+
+const GITLAB_REPO_ID_PREFIX = 'gitlab---';
+
+function sanitizeGitLabHostSlug(baseUrl) {
+  try {
+    const parsed = new URL(baseUrl);
+    const slug = parsed.hostname
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    return slug || 'host';
+  } catch {
+    return 'host';
+  }
+}
+
+function deriveRepoIdFromGitLabRepo(ref) {
+  const normalizedBase = String(ref.baseUrl).trim().replace(/\/+$/g, '').toLowerCase();
+  const normalizedPath = String(ref.repoPath)
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '')
+    .toLowerCase();
+  if (!normalizedBase || !normalizedPath) {
+    throw new Error('Invalid GitLab repository reference: empty baseUrl or repoPath');
+  }
+  const slug = sanitizeGitLabHostSlug(normalizedBase);
+  const hash = createHash('sha256')
+    .update(`${normalizedBase}|${normalizedPath}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `${GITLAB_REPO_ID_PREFIX}${slug}---${hash}`;
+}
+
+function isGitLabRepoId(repoId) {
+  return GITLAB_REPO_ID_RE.test(String(repoId));
 }
 
 module.exports = {
+  LOCAL_REPO_ID_RE,
+  GITLAB_REPO_ID_RE,
   parseGitHubRepo,
   deriveRepoIdFromGitHubRepo,
+  deriveRepoIdFromGitLabRepo,
   deriveRepoIdFromLocalProjectPath,
+  isGitLabRepoId,
   isLocalRepoId,
   getWorktreeHostPath,
 };

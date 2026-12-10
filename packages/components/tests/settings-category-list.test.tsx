@@ -384,7 +384,7 @@ describe('SettingsCategoryList', () => {
     }));
     expect(groups).toEqual([
       { heading: null, items: ['preferences'] },
-      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects'] },
+      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
       { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
       { heading: null, items: ['about'] },

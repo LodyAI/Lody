@@ -386,12 +386,13 @@ import { useAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Tooltip } from '@lody/ui/tooltip';
 import { ContextMenu } from '@lody/ui/context-menu';
-import type {
-  LocalProjectHistoryProvider,
-  MachineId,
-  PrStatus,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type MachineId,
+  type PrStatus,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import { ONLY_CHATS_KEY, sidebarRevealedRowsAtom } from '@/atoms/focus-layer';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
@@ -538,18 +539,6 @@ function normalizeRepoFullName(value: TaskListTask['repoFullName']): string | nu
 function normalizePrUrl(value: TaskListTask['prUrl']): string | null {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed ? trimmed : null;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function toDate(value: TaskListTask['latestMessageAt']): Date | null {
@@ -974,7 +963,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
                 typeof task.prNumber === 'number' && Number.isFinite(task.prNumber)
                   ? task.prNumber
                   : prUrl
-                    ? parseGitHubPrNumber(prUrl)
+                    ? (parsePullRequestUrl(prUrl)?.number ?? null)
                     : null;
               const prStatus = task.prStatus ?? 'open';
               const hasPr = Boolean(prUrl);

@@ -1,17 +1,20 @@
 import {
   isPullRequestExplicitlyLinked,
   isPullRequestUnlinked,
-  parseGitHubPullRequestUrl,
+  parsePullRequestUrl,
   planPullRequestLifecycle,
   readPullRequestLifecycle,
+  remoteReposEqual,
   resolveSessionPullRequests,
-  type SessionPullRequestSource,
+  type GitHostInstanceDescriptor,
   type PrStatus,
+  type RemoteRepoRef,
   type SessionMeta,
   type SessionPullRequestMeta,
+  type SessionPullRequestSource,
   type SessionPullRequestStateMeta,
 } from '@lody/shared';
-import type { PrObservation } from './github-graphql-client';
+import type { PrObservation } from './pr-poll-provider';
 
 /**
  * Current-PR selection + write-back planning (spec
@@ -31,6 +34,28 @@ import type { PrObservation } from './github-graphql-client';
 
 const isTerminal = (status: PrStatus): boolean => status === 'merged' || status === 'closed';
 
+function matchesRepoScope(
+  url: string,
+  remoteRepo?: RemoteRepoRef,
+  repoFullName?: string,
+  knownInstances: readonly GitHostInstanceDescriptor[] = []
+): boolean {
+  if (!remoteRepo && !repoFullName) return true;
+  const parsed = parsePullRequestUrl(url, knownInstances);
+  if (!parsed) return false;
+  if (remoteRepo) {
+    return remoteReposEqual(
+      {
+        provider: parsed.provider,
+        baseUrl: parsed.baseUrl,
+        repoPath: parsed.repoFullName,
+      },
+      remoteRepo
+    );
+  }
+  return parsed.repoFullName.toLowerCase() === repoFullName!.toLowerCase();
+}
+
 /**
  * Deterministic current-PR selection over associated entries (fresh meta
  * order) and this round's observations. Stable ranking:
@@ -45,8 +70,9 @@ export function selectCurrentPullRequestUrl(args: {
   associated: readonly SessionPullRequestMeta[];
   observations: ReadonlyMap<string, PrObservation>;
   runtimeBranch: string | null;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
 }): string | null {
-  const { associated, observations, runtimeBranch } = args;
+  const { associated, observations, runtimeBranch, knownInstances = [] } = args;
   let best: { url: string; rank: [number, number, number, number, number] } | null = null;
   for (let index = 0; index < associated.length; index += 1) {
     const pr = associated[index];
@@ -59,7 +85,8 @@ export function selectCurrentPullRequestUrl(args: {
       observation && runtimeBranch && observation.headRefName === runtimeBranch ? 1 : 0;
     const open = isTerminal(status) ? 0 : 1;
     const updatedAtMs = observation ? Date.parse(observation.updatedAt) || 0 : -1;
-    const prNumber = observation?.number ?? parseGitHubPullRequestUrl(pr.url)?.prNumber ?? -1;
+    const prNumber =
+      observation?.number ?? parsePullRequestUrl(pr.url, knownInstances)?.number ?? -1;
     const rank: [number, number, number, number, number] = [
       branchMatch,
       open,
@@ -108,6 +135,8 @@ export type PrAssociationPlan = {
 export function planAssociation(args: {
   meta: SessionPullRequestSource | undefined;
   repoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
   /** All of this round's observations (associated and discovered). */
   observations: readonly PrObservation[];
   /** Exact-branch discovery candidates — the only PRs eligible for a NEW association. */
@@ -118,11 +147,8 @@ export function planAssociation(args: {
 }): PrAssociationPlan | null {
   const associatedUrls = new Set(resolveSessionPullRequests(args.meta).map((pr) => pr.url));
   const candidates: SessionPullRequestMeta[] = resolveSessionPullRequests(args.meta)
-    .filter(
-      (pr) =>
-        !args.repoFullName ||
-        parseGitHubPullRequestUrl(pr.url)?.repoFullName.toLowerCase() ===
-          args.repoFullName.toLowerCase()
+    .filter((pr) =>
+      matchesRepoScope(pr.url, args.remoteRepo, args.repoFullName, args.knownInstances)
     )
     .map((pr) => ({
       url: pr.url,
@@ -155,6 +181,7 @@ export function planAssociation(args: {
     associated: candidates,
     observations,
     runtimeBranch: args.runtimeBranch,
+    knownInstances: args.knownInstances,
   });
   const winner = currentUrl === null ? undefined : eligible.get(currentUrl);
   if (!winner) {
@@ -182,6 +209,8 @@ export type PrMetaWritePlan = {
 export function planPullRequestMetaWrite(args: {
   meta: (SessionPullRequestSource & Pick<SessionMeta, 'pullRequestState'>) | undefined;
   repoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
   /** This round's observations; applied only to already-associated URLs. */
   observations: readonly PrObservation[];
   /**
@@ -248,14 +277,9 @@ export function planPullRequestMetaWrite(args: {
   }
 
   // 3. Move the selected current PR to the last position (stable otherwise).
-  //    The current PR is the most recently associated one: a newly linked PR
-  //    becomes current, and an open linked current PR stays current until a
-  //    PR is newly associated (provider updates to another PR never move it).
-  //    Otherwise the ranking above applies, which lets a newer PR on the
-  //    runtime branch replace an older one and a terminal PR yield to an open one.
+  const hasScope = Boolean(args.remoteRepo || args.repoFullName);
   const inScope = (url: string) =>
-    !args.repoFullName ||
-    parseGitHubPullRequestUrl(url)?.repoFullName.toLowerCase() === args.repoFullName.toLowerCase();
+    matchesRepoScope(url, args.remoteRepo, args.repoFullName, args.knownInstances);
   const scopedPrs = nextPrs.filter((pr) => inScope(pr.url));
   const appendedInScope = appendedUrls.filter(inScope);
   const previousCurrent = scopedPrs.at(-1);
@@ -271,18 +295,12 @@ export function planPullRequestMetaWrite(args: {
           associated: scopedPrs,
           observations: observationByUrl,
           runtimeBranch: args.runtimeBranch,
+          knownInstances: args.knownInstances,
         }));
   if (currentUrl !== null) {
     const index = nextPrs.findIndex((pr) => pr.url === currentUrl);
-    const lastIndex = args.repoFullName
-      ? nextPrs.reduce(
-          (last, pr, position) =>
-            parseGitHubPullRequestUrl(pr.url)?.repoFullName.toLowerCase() ===
-            args.repoFullName!.toLowerCase()
-              ? position
-              : last,
-          -1
-        )
+    const lastIndex = hasScope
+      ? nextPrs.reduce((last, pr, position) => (inScope(pr.url) ? position : last), -1)
       : nextPrs.length - 1;
     if (index >= 0 && index !== lastIndex) {
       const [current] = nextPrs.splice(index, 1);

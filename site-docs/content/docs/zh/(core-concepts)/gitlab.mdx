@@ -1,0 +1,115 @@
+---
+title: GitLab 与自部署 Git 集成
+description: 按机器接入 gitlab.com 与自部署 GitLab 实例，支持自动探测内网主机、Merge Request 与流水线状态追踪，以及纯本地凭据隔离。
+---
+
+# GitLab 与自部署 Git 集成
+
+Lody 为 **gitlab.com** 与 **自部署 GitLab** 提供一等公民级别的按机器集成支持，完整兼容企业内网域名、自定义端口、相对子路径（如 `/gitlab`）、多级嵌套子组、SSH 主机别名以及企业私有 CA 证书。
+
+与依赖云端托管的 [GitHub App 集成](/zh/docs/github) 不同，GitLab 主机按机器配置，所有 API 请求均由该机器上的 Lody CLI daemon 直接发起。因此位于 VPN 或企业内网后的私有 GitLab 无需暴露公网即可直接使用，同时也完整支持纯本地开源构建。
+
+<Callout type="info" title="凭据仅保存在本机">
+  Personal Access Token 仅保存在对应机器的 `~/.lody/git-host-credentials.json`（权限 `0600`）。Token 不会写入工作区 Loro 文档、不会同步到云端，并且禁止在文件预览中读取。
+</Callout>
+
+## 在设置中配置
+
+<Steps>
+  <Step>
+    ### 打开 Git 集成设置
+
+    打开 **设置 → Git 集成**，切换到 **GitLab** 标签页。如果工作区连接了多台机器，在顶部选择需要配置的目标机器。
+  </Step>
+  <Step>
+    ### 自动探测自部署 GitLab 主机
+
+    Lody 会从以下四个本地来源自动探测目标机器上的 GitLab 候选主机：
+
+    - 已注册的[本地项目](/zh/docs/local-project)的 Git remote
+    - 本机 `glab` CLI 配置（`glab-cli/config.yml`）
+    - `~/.ssh/config` 中的 `Host` / `HostName` 别名映射
+    - `GITLAB_HOST` 环境变量
+
+    探测到的主机将显示在 **在本机探测到的 GitLab 主机** 列表中，并附带实时连通性探测状态（就绪、需要凭据、TLS 证书异常或不可达）。点击对应项右侧的 **添加** 即可一键接入；如果实例需要认证或企业 CA，也可同时补充 Token 与证书路径。
+  </Step>
+  <Step>
+    ### 手动添加或调整配置
+
+    点击 **添加主机**（或编辑已有实例）可精细配置以下字段：
+
+    - **服务地址（Base URL）**：如 `https://gitlab.com`、`https://git.corp.internal:8443` 或 `https://corp.example.com/gitlab`
+    - **SSH 主机 / 别名**：映射到同一 GitLab 实例的额外 SSH 主机名或 `~/.ssh/config` 别名
+    - **认证方式**：`auto`（默认）、`pat`、`env` 或 `cli`
+    - **自定义环境变量名**：使用 `env` 或 `auto` 时可指定优先读取的环境变量
+    - **TLS 选项**：企业根证书 / 中间证书 PEM 文件路径，或仅对该实例生效的跳过 TLS 校验开关
+
+    随时可点击 **测试** 验证连通性、当前账号、GitLab 服务端版本及使用的 API 模式。
+  </Step>
+</Steps>
+
+## 凭据解析顺序
+
+当认证方式为默认的 `auto` 时，本机按以下优先级解析凭据：
+
+1. 该主机在 `~/.lody/git-host-credentials.json` 中保存的 Personal Access Token
+2. 自定义环境变量，或标准环境变量 `GITLAB_TOKEN` / `GL_TOKEN`（当 `GITLAB_HOST` 匹配时）
+3. `glab` CLI 中对应主机的已有登录凭据
+
+使用 Personal Access Token 时：
+
+- `read_api` 权限即可满足自动 MR 追踪、流水线状态同步以及应用内只读查看 MR。
+- `api`（以及用于托管 worktree 推送的 `write_repository`）可解锁应用内评论、回复与解决讨论、批准 / 取消批准、标记就绪、合并 / Squash / Rebase、关闭 / 重开，以及免手动 clone 的 GitLab 托管 worktree。
+
+## 通过 CLI 配置
+
+你也可以在终端（包括 SSH 登录的无头服务器）直接完成探测、添加、测试与删除：
+
+```bash
+# 探测本机上的自部署 GitLab 候选主机
+lody git-host discover
+
+# 添加自部署实例（通过 stdin 安全传入 Token，不落命令行参数）
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "公司 GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+
+# 测试连通性与 API 模式
+lody git-host test https://git.corp.internal/gitlab
+
+# 查看已配置主机及实时状态
+lody git-host list --probe
+```
+
+完整参数说明见 [CLI 命令 → Git Host 命令](/zh/docs/cli#git-host-命令)。
+
+## 应用内 MR 评审与托管 Worktree
+
+在机器上配置好 GitLab 主机后，无论是 Git remote 匹配该主机的[本地项目](/zh/docs/local-project)，还是在新建对话时直接选择的 GitLab 仓库，都能获得与 GitHub 一致的完整体验：
+
+- **应用内 MR 详情与评审页签**：点击任意 MR 徽标（`!iid`）、关联 MR 或对话中的 GitLab MR 链接，即可在 Lody 内直接查看 **Summary**、**Commits**、**Changes / Diff**、实时 **CI Pipeline 作业状态**与代码行讨论（若机器离线则自动回退到浏览器打开）。
+- **评审与合并操作**：支持发表评论、回复并解决 / 取消解决讨论、**批准 / 取消批准（Approve）**、**标记就绪（Ready for review）**、**Merge / Squash / Rebase**、**关闭 / 重开**与删除源分支，同时会话底部 Info Bar 也提供实时 CI 与合并快捷操作。
+- **免手动 Clone 的托管 Worktree**：在新建对话的项目选择器中可直接搜索并选择目标机器上的 GitLab 仓库与基线分支。Lody 会在该机器上自动维护共享 bare 仓库并为每个会话创建独立 worktree，凭据与私有 CA 证书按次通过 `GIT_CONFIG_*` 环境变量作用域注入，绝不写入 `.git/config`。
+- **分支 MR 自动关联与徽标**：侧边栏、会话顶栏与项目列表均实时同步 GitLab 专属的 Open、Draft、Merged、Closed 徽标与流水线状态。
+- **旧版自部署兼容**：优先使用 GitLab GraphQL 批量查询，遇到旧版或受限实例时自动回退至 REST API v4。
+
+## 常见问题
+
+### Lody 云端服务器需要能访问我的内网自部署 GitLab 吗？
+
+不需要。所有 GitLab API 请求均由你本地机器上的 Lody CLI daemon 直接发起。位于 VPN 或公司内网中的私有 GitLab 实例无需暴露到公网即可正常使用。
+
+### 我的 GitLab Token 存在哪里？安全吗？
+
+Token 仅保存在配置该主机的机器本地，文件为 `~/.lody/git-host-credentials.json`（权限 `0600`），不会进入工作区 Loro 文档，也不会上传到 Lody 云端。当你从桌面端或移动端远程配置另一台机器的 GitLab 主机时，Token 经由加密封装的机器 RPC 通道传输，并在服务端日志中自动脱敏。
+
+### 我的 Git remote 使用了 `~/.ssh/config` 里的 SSH 别名，能自动匹配吗？
+
+可以。自动探测会读取 `~/.ssh/config` 的 `Host` / `HostName` 映射关系；你也可以在主机配置的 **SSH 主机** 字段（或 CLI 的 `--ssh-host` 参数）中填写任意别名，让 `git@corp-gitlab:platform/team/app.git` 这类地址准确匹配到对应的 GitLab 实例。
+
+### 自部署 GitLab 使用企业私有 CA 证书怎么办？
+
+在主机配置中填写 **CA 证书文件路径**（或在 `lody git-host add` 时传入 `--ca-file /path/to/ca.pem`）。该 PEM 证书包只会作用于对应 GitLab 实例的请求，无需全局关闭 TLS 证书校验。

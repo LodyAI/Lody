@@ -40,6 +40,7 @@ lody agent-config update --help
 | `daemon`                              | 后台启动、停止、查看 Lody daemon 和日志     | `lody daemon --help`       | [Daemon 模式](#daemon-模式)             |
 | `workspace`                           | 查询可访问的 workspace ID 与 slug           | `lody workspace --help`    | [Workspace 命令](#workspace-命令)       |
 | `github`                              | 列出某个 workspace 中已经链接的 GitHub 仓库 | `lody github --help`       | [GitHub 命令](#github-命令)             |
+| `git-host`                            | 探测与管理本机 GitLab 及自部署 Git 主机     | `lody git-host --help`     | [Git Host 命令](#git-host-命令)         |
 | `project`                             | 管理本地项目注册                            | `lody project --help`      | [Project 命令](#project-命令)           |
 | `app`                                 | 打开桌面端，或在其卡死时重置本地缓存        | `lody app --help`          | [桌面端命令](#桌面端命令)               |
 | `session`                             | 创建、继续、查看、归档、恢复、删除 session  | `lody session --help`      | [Session 命令](#session-命令)           |
@@ -167,7 +168,7 @@ lody workspace members --workspace my-team
 
 ## GitHub 命令
 
-GitHub 命令用于查看某个 workspace 当前已经从 设置 → 项目 → GitHub 连接 中链接进来的仓库。
+GitHub 命令用于查看某个 workspace 当前已经从 设置 → Git 集成 → GitHub 中链接进来的仓库。
 
 | 命令               | 作用                                | 帮助命令                  |
 | ------------------ | ----------------------------------- | ------------------------- |
@@ -194,6 +195,44 @@ lody github list --workspace my-team --json
 ```bash
 lody github list --help
 ```
+
+## Git Host 命令
+
+`git-host` 命令用于在本机探测与管理按机器配置的 GitLab 及自部署 GitLab 实例（参见[GitLab 与自部署 Git 集成](/zh/docs/gitlab)）。配置与凭据仅保存在当前机器本地（`~/.lody/git-hosts.json` 与 `0600` 权限的 `~/.lody/git-host-credentials.json`）。
+
+| 命令                                | 作用                                                            | 帮助命令                        |
+| ----------------------------------- | --------------------------------------------------------------- | ------------------------------- |
+| `lody git-host discover`            | 扫描本地项目 remote、`glab`、`~/.ssh/config` 与 `GITLAB_HOST`  | `lody git-host discover --help` |
+| `lody git-host list`                | 列出本机已配置与发现的 Git 主机实例                             | `lody git-host list --help`     |
+| `lody git-host add --url <url>`     | 添加或更新 GitLab 主机（支持子路径、SSH 别名、企业 CA、stdin）  | `lody git-host add --help`      |
+| `lody git-host test <target>`       | 测试连通性、当前账号、GitLab 版本与 API 模式                    | `lody git-host test --help`     |
+| `lody git-host remove <instanceId>` | 删除手动配置的主机及其本地保存的 Token                          | `lody git-host remove --help`   |
+
+常用示例：
+
+```bash
+lody git-host discover
+lody git-host discover --no-probe --json
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "公司 GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host list --probe
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+`lody git-host add` 常用参数：
+
+- `--url <url>`：基础地址，支持自定义端口与相对子路径（如 `https://corp.com/gitlab`）
+- `--ssh-host <host>`：额外的 SSH 主机名或 `~/.ssh/config` 别名（可重复传入）
+- `--auth-mode <auto|pat|env|cli>`：凭据解析策略（默认 `auto`）
+- `--env-var <name>`：自定义 Token 环境变量名
+- `--ca-file <path>` / `--insecure-skip-verify`：仅对该实例生效的企业 CA PEM 文件路径或跳过 TLS 校验
+- `--token-stdin` / `--clear-token`：从标准输入安全读取 Personal Access Token（不经命令行参数传递），或清除已保存的 Token
 
 ## Project 命令
 
