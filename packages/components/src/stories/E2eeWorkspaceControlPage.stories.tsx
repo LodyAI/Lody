@@ -8,7 +8,7 @@ import type { E2eeDeviceNote } from '@lody/shared/e2ee-device-notes';
 import { ledgerOverview } from '@/lib/e2ee-ledger-overview';
 import { appendLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 
-// Synthetic signed protocol fixture. No user history or private device key.
+// Synthetic ledger v2 vector signed by fixed test keys. No user history or private device key.
 const genesisHash = ledgerVector.genesis.recordHash;
 const page = {
   workspaceId: 'synthetic-workspace',
@@ -17,7 +17,7 @@ const page = {
   startIndex: 0,
   position: 'p1:synthetic-workspace:1:offset:0',
   nextCursor: null,
-  recordsHex: [ledgerVector.genesis.recordHex],
+  recordsHex: ledgerVector.records.slice(0, 1),
 };
 const meta = {
   title: 'Pages/EncryptedWorkspace',
@@ -180,6 +180,28 @@ export const RemovalKeyUpdateFailed: Story = {
       />
     );
   },
+};
+
+// The vector after a device revocation: the ledger asks for a new workspace key.
+const keyReplacement = (rotate: () => Promise<void>): Story['args'] => ({
+  ...TeamHistory.args,
+  workspaceName: 'Cipher Lab',
+  history: vectorHistory(10),
+  memberManagement: { actorRole: 'owner', remove: fn(), setRole: fn(), rotate },
+});
+const replaceKey: Story['play'] = async ({ canvasElement }) => {
+  await userEvent.click(await within(canvasElement).findByTestId('e2ee-rotation-required-rotate'));
+};
+export const KeyReplacementRequired: Story = { args: keyReplacement(fn()) };
+export const KeyReplacementRunning: Story = {
+  args: keyReplacement(() => new Promise(() => {})),
+  play: replaceKey,
+};
+export const KeyReplacementFailed: Story = {
+  args: keyReplacement(async () => {
+    throw Object.assign(new Error('Connection interrupted'), { code: 'network' });
+  }),
+  play: replaceKey,
 };
 
 export const CustodyLocked: Story = {

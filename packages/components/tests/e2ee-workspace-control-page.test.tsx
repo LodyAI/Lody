@@ -465,6 +465,89 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
+  it('shows a first key replacement running and failing, with a retry, and drops a result for a workspace left behind', async () => {
+    const attempts: { workspaceId: string; fail: (code: string) => void; done: () => void }[] = [];
+    const show = (workspaceId: string) =>
+      act(() =>
+        root!.render(
+          withTestI18n(
+            <E2eeWorkspaceControlPage
+              workspaceId={workspaceId}
+              history={appendLedgerHistory(null, page(removed), expected(vector.anchor))}
+              loading={false}
+              failure={null}
+              memberManagement={{
+                actorRole: 'owner',
+                remove: async () => {},
+                setRole: async () => {},
+                rotate: () =>
+                  new Promise<void>((resolve, reject) =>
+                    attempts.push({
+                      workspaceId,
+                      done: resolve,
+                      fail: (code) => reject(Object.assign(new Error('stopped'), { code })),
+                    })
+                  ),
+              }}
+              diagnostics={() => '{}'}
+              onRepairLocal={vi.fn()}
+              onResetProgress={vi.fn()}
+              onLoadMore={vi.fn()}
+              onRefresh={vi.fn()}
+              onBack={vi.fn()}
+            />,
+            testI18n
+          )
+        )
+      );
+    const byId = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    show('w');
+
+    act(() => byId('e2ee-rotation-required-rotate')!.click());
+    expect(document.body.textContent).toContain('e2ee.members.rotateRetrying');
+    expect(byId('e2ee-rotation-required-rotate')).toBeNull();
+    expect(byId('e2ee-member-rotate-retry')!.disabled).toBe(true);
+    act(() => byId('e2ee-member-rotate-retry')!.click());
+    expect(attempts).toHaveLength(1);
+
+    await act(async () => attempts[0]!.fail('network'));
+    expect(document.body.textContent).toContain('e2ee.members.rotateError.network');
+    act(() => byId('e2ee-member-rotate-retry')!.click());
+    expect(attempts).toHaveLength(2);
+
+    // Another workspace starts its own replacement; the first one's late failure is not its.
+    show('other');
+    expect(document.body.textContent).not.toContain('e2ee.members.rotateRetrying');
+    act(() => byId('e2ee-rotation-required-rotate')!.click());
+    await act(async () => attempts[1]!.fail('network'));
+    expect(document.body.textContent).not.toContain('e2ee.members.rotateError.network');
+    expect(byId('e2ee-member-rotate-retry')!.disabled).toBe(true);
+    await act(async () => attempts[2]!.done());
+    expect(document.body.textContent).not.toContain('e2ee.members.rotateRetrying');
+  });
+
+  it('explains the security code only on its own tab, with the support IDs folded away', () => {
+    render({ history: history(vector.anchor), genesisHash: vector.anchor });
+    const help = () =>
+      container!.querySelector<HTMLButtonElement>('[aria-label="e2ee.control.help"]');
+    const tab = (id: string) =>
+      act(() => container!.querySelector<HTMLButtonElement>(`[data-console-tab="${id}"]`)!.click());
+    expect(help()).toBeNull();
+    tab('security');
+    act(() => help()!.click());
+    expect(container!.textContent).toContain('e2ee.verify.hint');
+    const ids = [...container!.querySelectorAll('details')].find((item) =>
+      item.textContent?.includes(vector.anchor)
+    );
+    expect(ids?.open).toBe(false);
+    expect(ids?.textContent).toContain('workspace-1');
+    tab('overview');
+    expect(container!.textContent).not.toContain('e2ee.verify.hint');
+  });
+
   it('stops at an unverifiable capability and asks for an upgrade instead of offering more', () => {
     render({ history: full });
     expect(container!.querySelector('[role="alert"]')?.textContent).toContain(

@@ -29,6 +29,7 @@ function installIpc(plan: PlanAnswer): void {
         return undefined;
       if (channel === 'e2ee.recentAccountSecurityEvents') return [];
       if (channel === 'e2ee.recoveryPasskeyAvailable') return true;
+      if (channel === 'e2ee.recoveryPasskeyDefaultLabel') return 'MacBook Pro';
       throw new Error(`unexpected invoke ${channel}`);
     },
     on: () => () => {},
@@ -290,6 +291,26 @@ export const ReadySinglePassword: Story = {
       covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
       uncovered: [],
     },
+  },
+};
+
+export const ReadySinglePasskey: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+};
+export const AddAnotherPasskey: Story = {
+  args: ReadySinglePasskey.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByRole('button', { name: /^Add|^添加/ }));
+    await expect(await within(document.body).findByRole('alertdialog')).toBeVisible();
   },
 };
 

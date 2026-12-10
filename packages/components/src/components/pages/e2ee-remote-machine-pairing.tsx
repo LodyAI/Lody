@@ -4,7 +4,7 @@ import {
   isRequestUnavailable,
   requestFailureCode,
 } from '@/lib/e2ee-actionable-failure';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
@@ -51,27 +51,19 @@ const styles = stylex.create({
   actions: { display: 'flex', flexWrap: 'wrap', gap: space[2] },
   // One command line on dark ground, as it will look in the machine's terminal.
   command: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
+    maxHeight: '9em',
+    overflowY: 'auto',
+    overflowWrap: 'anywhere',
     paddingBlock: space[2],
-    paddingInlineStart: space[3],
-    paddingInlineEnd: space[1],
+    paddingInline: space[3],
     borderRadius: radius.medium,
     backgroundColor: '#1e1e1e',
     color: '#e8e8e8',
     fontFamily: MONO,
     fontSize: text.footnoteSize,
-  },
-  commandText: {
-    flexGrow: 1,
-    minWidth: 0,
-    maxHeight: '9em',
-    overflowY: 'auto',
-    overflowWrap: 'anywhere',
     userSelect: 'all',
   },
-  copy: { color: '#e8e8e8' },
+  countdown: { fontVariantNumeric: 'tabular-nums' },
   machine: { display: 'flex', alignItems: 'center', gap: space[2] },
   machineName: { fontWeight: 600 },
   code: {
@@ -95,10 +87,26 @@ function remotePairingFailureKey(cause: unknown) {
   if (isRequestUnavailable(cause)) return 'e2ee.accountPair.error.unavailable';
   return 'e2ee.remoteMachine.error';
 }
+const formatCountdown = (seconds: number) =>
+  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+/** Whole seconds until `deadline`, counted on this device's clock; null without one. */
+function useSecondsLeft(deadline: number | null): number | null {
+  const [, tick] = useReducer((count: number) => count + 1, 0);
+  const left = deadline === null ? null : Math.max(0, Math.ceil((deadline - Date.now()) / 1_000));
+  const running = left !== null && left > 0;
+  useEffect(() => {
+    if (!running) return undefined;
+    const timer = setInterval(tick, 1_000);
+    return () => clearInterval(timer);
+  }, [running]);
+  return left;
+}
 function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visible: boolean) {
-  const [session, setSession] = useState<{ pairingSessionId: string; command: string } | null>(
-    null
-  );
+  const [session, setSession] = useState<{
+    pairingSessionId: string;
+    command: string;
+    expiresAt: number;
+  } | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -150,6 +158,16 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     undefined,
     true
   );
+  // Only an unused or unapproved command runs out; a started admission still settles.
+  const status = preview?.status ?? 'pending';
+  const secondsLeft = useSecondsLeft(
+    visible && session !== null && (status === 'pending' || status === 'claimed')
+      ? (preview ?? session).expiresAt
+      : null
+  );
+  // This device set the deadline, so its clock may end an unused command before the relay
+  // answers. Once a machine has claimed it, only the relay decides.
+  const expired = status === 'expired' || (status === 'pending' && secondsLeft === 0);
   if (!hasE2eeRemoteMachinePairing(runtime)) return null;
   const begin = runtime.beginRemoteMachinePairing;
   const inspect = runtime.inspectRemoteMachinePairing;
@@ -191,15 +209,15 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
       () => undefined
     );
   };
-  const create = () =>
-    void run(async (currentGen) => {
-      const next = await begin(workspaceId);
-      if (generation.current === currentGen) {
-        setSession(next);
-        setPreview(null);
-        setCopied(false);
-      }
-    });
+  const start = async (currentGen: number) => {
+    const next = await begin(workspaceId);
+    if (generation.current === currentGen) {
+      setSession(next);
+      setPreview(null);
+      setCopied(false);
+    }
+  };
+  const create = () => void run(start);
   /** Checking only reads, so the next successful refresh clears its failure. */
   const check = () => void run(refresh, setRefreshError);
   const approveMachine = () => {
@@ -219,28 +237,36 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
       await refresh(currentGen);
     });
   };
-  const cancelPairing = () => {
+  const retire = async (currentGen: number) => {
     if (!session) return;
-    void run(async (currentGen) => {
-      await cancel(workspaceId, session.pairingSessionId);
-      if (generation.current === currentGen) {
-        setSession(null);
-        setPreview(null);
-        setCopied(false);
-      }
-    });
+    await cancel(workspaceId, session.pairingSessionId);
+    if (generation.current === currentGen) {
+      setSession(null);
+      setPreview(null);
+      setCopied(false);
+    }
   };
+  const cancelPairing = () => void run(retire);
+  /** The host returns an unretired command again, so the expired one is retired first. */
+  const renew = () =>
+    void run(async (currentGen) => {
+      await retire(currentGen);
+      if (generation.current === currentGen) await start(currentGen);
+    });
   return {
     session,
     preview,
     busy,
     copied,
+    secondsLeft,
+    expired,
     error: error ?? refreshError,
     copyCommand,
     create,
     check,
     approveMachine,
     cancelPairing,
+    renew,
   };
 }
 
@@ -253,41 +279,35 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
     preview,
     busy,
     copied,
+    secondsLeft,
+    expired,
     error,
     copyCommand,
     create,
     check,
     approveMachine,
     cancelPairing,
+    renew,
   } = controller;
   const terminal = preview && isTerminal(preview.status);
+  const commandUsable = session && !terminal && !expired;
   const location =
     [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
     t('e2ee.remoteMachine.unknown');
   return (
     <div {...stylex.props(styles.body)}>
       {error && <p role="alert">{t(error)}</p>}
-      {session && (
+      {commandUsable && (
         <>
-          <div {...stylex.props(styles.command)}>
-            <span
-              aria-label={t('e2ee.remoteMachine.command')}
-              {...stylex.props(styles.commandText)}
-            >
-              {session.command}
-            </span>
-            <Button
-              variant="ghost"
-              size="small"
-              icon
-              aria-label={t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
-              onClick={copyCommand}
-              {...stylex.props(styles.copy)}
-            >
-              {copied ? <Check size={14} /> : <Copy size={14} />}
-            </Button>
+          <div aria-label={t('e2ee.remoteMachine.command')} {...stylex.props(styles.command)}>
+            {session.command}
           </div>
-          <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.commandHelp')}</p>
+          {secondsLeft !== null && secondsLeft > 0 && (
+            <p role="timer" {...stylex.props(styles.message, styles.countdown)}>
+              {t('e2ee.remoteMachine.expiresIn', { time: formatCountdown(secondsLeft) })}
+            </p>
+          )}
+          <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.commandReuse')}</p>
         </>
       )}
       {session && (
@@ -295,9 +315,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
           {t(
             preview?.status === 'conflict' && preview.noAdmissionReserved
               ? 'e2ee.remoteMachine.status.claimedByAnotherMachine'
-              : preview?.status === 'expired' || preview?.status === 'conflict'
+              : preview?.status === 'conflict'
                 ? 'e2ee.remoteMachine.expiredOrConflict'
-                : `e2ee.remoteMachine.status.${preview?.status ?? 'pending'}`
+                : `e2ee.remoteMachine.status.${expired ? 'expired' : (preview?.status ?? 'pending')}`
           )}
         </p>
       )}
@@ -336,9 +356,24 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
             {t('e2ee.remoteMachine.create')}
           </Button>
         )}
-        {session && !terminal && (
-          <Button variant="secondary" disabled={busy} onClick={check}>
-            {t('e2ee.remoteMachine.check')}
+        {commandUsable && (
+          <>
+            <Button variant={preview?.summary ? 'secondary' : 'primary'} onClick={copyCommand}>
+              {copied ? (
+                <Check size={14} aria-hidden="true" />
+              ) : (
+                <Copy size={14} aria-hidden="true" />
+              )}
+              {t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
+            </Button>
+            <Button variant="secondary" disabled={busy} onClick={check}>
+              {t('e2ee.remoteMachine.check')}
+            </Button>
+          </>
+        )}
+        {session && expired && (
+          <Button disabled={busy} onClick={renew}>
+            {t('e2ee.remoteMachine.renew')}
           </Button>
         )}
         {session &&
@@ -353,11 +388,13 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
               )}
             </Button>
           )}
-        {session && (!preview || !['admitting', 'admitted'].includes(preview.status)) && (
-          <Button variant="secondary" disabled={busy} onClick={cancelPairing}>
-            {t(terminal ? 'e2ee.remoteMachine.newCommand' : 'common.cancel')}
-          </Button>
-        )}
+        {session &&
+          !expired &&
+          (!preview || !['admitting', 'admitted'].includes(preview.status)) && (
+            <Button variant="secondary" disabled={busy} onClick={cancelPairing}>
+              {t(terminal ? 'e2ee.remoteMachine.newCommand' : 'common.cancel')}
+            </Button>
+          )}
       </div>
     </div>
   );
