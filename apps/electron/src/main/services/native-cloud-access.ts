@@ -5,6 +5,7 @@ import { app, net } from 'electron'
 import {
   buildLoroStreamsTokenEndpoint,
   getLoroStreamsBaseUrl,
+  isConvexError,
   isNativeLoroStreamsWebSocketEnabled,
   LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenResponseSchema,
@@ -33,8 +34,44 @@ type RepoClient = NativeRepoConnection['client']
 const denied = () => new Error('native_meta_scope_denied')
 const VISIBILITY_CACHE_TTL_MS = 15_000
 
-const AUTH_DENIAL_PATTERN =
-  /\b(?:unauthenticated|unauthorized|not[\s_-]authorized|forbidden|not[\s_-]a[\s_-]member|access[\s_-]denied|permission[\s_-]denied|member[\s_-]removed|device[\s_-]revoked|native_meta_scope_denied|native_access_lost|native_cloud_token_refused_40[13])\b|(?:^|[\s:(])(?:http\s*|status\s*)?40[13](?:$|[\s:)])/i
+const TRANSIENT_OFFLINE_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'EHOSTDOWN',
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED',
+  'ERR_NETWORK',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_RESET',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_CONNECTION_CLOSED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_NETWORK_CHANGED',
+  'ERR_TIMED_OUT',
+  'ERR_PROXY_CONNECTION_FAILED',
+  'ERR_TUNNEL_CONNECTION_FAILED',
+  'FETCH_ERROR'
+])
+
+const TRANSIENT_OFFLINE_MESSAGE_PATTERN =
+  /\b(?:net::ERR_[A-Z0-9_]+|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNABORTED|EPIPE|ESOCKETTIMEDOUT|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_CONNECTION_TIMED_OUT|ERR_NETWORK_CHANGED|ERR_TIMED_OUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|fetch failed|failed to fetch|network ?error|network request failed|request timed out|socket hang up|the operation was aborted due to timeout)\b/i
+
+const FAIL_CLOSED_CLOUD_MESSAGE_PATTERN =
+  /\[CONVEX\b|workspace_access_denied|unauthenticated|not[\s_-]+authenticated|unauthorized|not[\s_-]+authorized|forbidden|authfailed|failed[\s_-]+to[\s_-]+authenticate|not[\s_-]+a[\s_-]+(?:workspace[\s_-]+)?member|access[\s_-]+denied|permission[\s_-]+denied|member[\s_-]+removed|device[\s_-]+revoked|native_meta_scope_denied|native_access_lost|native_cloud_token_refused|native_cloud_convex_token_unavailable/i
 
 const ConvexTokenSchema = z.union([
   z.object({ data: z.object({ token: z.string().min(1) }) }),
@@ -83,15 +120,36 @@ function assertCloudSessionCurrent(
   }
 }
 
-function isCloudAuthOrMembershipDenial(error: unknown): boolean {
+function readNumericStatus(record: { status?: unknown; statusCode?: unknown }): number | undefined {
+  if (typeof record.status === 'number') return record.status
+  if (typeof record.statusCode === 'number') return record.statusCode
+  return undefined
+}
+
+function readBetterAuthError(raw: unknown): { status?: number; cause: unknown } | null {
+  if (!raw || typeof raw !== 'object' || !('error' in raw)) return null
+  const error = (raw as { error?: unknown }).error
+  if (error == null) return null
+  if (typeof error === 'object') {
+    const status = readNumericStatus(error as { status?: unknown; statusCode?: unknown })
+    return { ...(status !== undefined ? { status } : {}), cause: error }
+  }
+  return { cause: error }
+}
+
+function isTransientCloudOfflineError(error: unknown): boolean {
+  let matchedTransient = false
   let node: unknown = error
-  for (let depth = 0; depth < 4 && node != null; depth++) {
+  for (let depth = 0; depth < 6 && node != null; depth++) {
     if (typeof node === 'string') {
-      if (AUTH_DENIAL_PATTERN.test(node)) return true
+      if (FAIL_CLOSED_CLOUD_MESSAGE_PATTERN.test(node)) return false
+      if (TRANSIENT_OFFLINE_MESSAGE_PATTERN.test(node)) matchedTransient = true
       break
     }
     if (typeof node !== 'object') break
+    if (isConvexError(node)) return false
     const record = node as {
+      name?: unknown
       status?: unknown
       statusCode?: unknown
       code?: unknown
@@ -101,19 +159,20 @@ function isCloudAuthOrMembershipDenial(error: unknown): boolean {
       data?: unknown
       cause?: unknown
     }
-    if (
-      record.status === 401 ||
-      record.status === 403 ||
-      record.statusCode === 401 ||
-      record.statusCode === 403
-    ) {
-      return true
+    if (record.name === 'ConvexError') return false
+    const status = readNumericStatus(record)
+    if (status !== undefined) {
+      if ((status >= 400 && status < 500) || status === 560) return false
+      if (status === 0 || (status >= 500 && status < 600)) matchedTransient = true
     }
+    if (record.name === 'TimeoutError') matchedTransient = true
     for (const field of [record.message, record.code, record.error, record.reason]) {
-      if (typeof field === 'string' && AUTH_DENIAL_PATTERN.test(field)) return true
+      if (typeof field === 'string' && FAIL_CLOSED_CLOUD_MESSAGE_PATTERN.test(field)) return false
     }
     if (record.data !== undefined && record.data !== null) {
-      if (typeof record.data === 'string' && AUTH_DENIAL_PATTERN.test(record.data)) return true
+      if (typeof record.data === 'string' && FAIL_CLOSED_CLOUD_MESSAGE_PATTERN.test(record.data)) {
+        return false
+      }
       if (typeof record.data === 'object') {
         const data = record.data as {
           status?: unknown
@@ -123,22 +182,32 @@ function isCloudAuthOrMembershipDenial(error: unknown): boolean {
           error?: unknown
           reason?: unknown
         }
+        const dataStatus = readNumericStatus(data)
         if (
-          data.status === 401 ||
-          data.status === 403 ||
-          data.statusCode === 401 ||
-          data.statusCode === 403
+          dataStatus !== undefined &&
+          ((dataStatus >= 400 && dataStatus < 500) || dataStatus === 560)
         ) {
-          return true
+          return false
         }
         for (const field of [data.message, data.code, data.error, data.reason]) {
-          if (typeof field === 'string' && AUTH_DENIAL_PATTERN.test(field)) return true
+          if (typeof field === 'string' && FAIL_CLOSED_CLOUD_MESSAGE_PATTERN.test(field)) {
+            return false
+          }
         }
       }
     }
+    if (typeof record.code === 'string' && TRANSIENT_OFFLINE_CODES.has(record.code)) {
+      matchedTransient = true
+    }
+    if (
+      typeof record.message === 'string' &&
+      TRANSIENT_OFFLINE_MESSAGE_PATTERN.test(record.message)
+    ) {
+      matchedTransient = true
+    }
     node = record.cause
   }
-  return false
+  return matchedTransient
 }
 
 let observingIdentity = false
@@ -299,7 +368,19 @@ async function resolveConvexToken(
   const raw = await auth.convexToken(undefined, tokenSignal)
   if (signal?.aborted) throw new Error('native_access_lost')
   const parsed = ConvexTokenSchema.safeParse(raw)
-  if (!parsed.success) throw new Error('native_cloud_convex_token_unavailable')
+  if (!parsed.success) {
+    const authError = readBetterAuthError(raw)
+    if (authError?.status !== undefined) {
+      throw Object.assign(new Error(`native_cloud_convex_token_http_${authError.status}`), {
+        status: authError.status,
+        cause: authError.cause
+      })
+    }
+    throw Object.assign(
+      new Error('native_cloud_convex_token_unavailable'),
+      authError ? { cause: authError.cause } : {}
+    )
+  }
   const latest = auth.getCachedSessionIdentity()
   if (
     latest.userId !== expectedAccountId ||
@@ -391,7 +472,9 @@ async function requestPlaintextStreamsToken(
   }
   if (!response.ok) {
     assertCurrent()
-    throw new Error(`native_cloud_token_http_${response.status}`)
+    throw Object.assign(new Error(`native_cloud_token_http_${response.status}`), {
+      status: response.status
+    })
   }
   const parsed = LoroStreamsTokenResponseSchema.parse(await response.json())
   assertCurrent()
@@ -445,10 +528,26 @@ async function fetchWorkspaceVisibility(
       import('@lody/cloud-api')
     ])
     assertCurrent()
+    const baseFetch = authFetch()
+    const visibilityFetch: typeof fetch = async (input, init) => {
+      const response = await baseFetch(input, init)
+      if (!response.ok && response.status !== 560) {
+        const body = await response.text().catch(() => '')
+        throw Object.assign(
+          new Error(
+            body
+              ? `native_cloud_convex_http_${response.status}: ${body}`
+              : `native_cloud_convex_http_${response.status}`
+          ),
+          { status: response.status }
+        )
+      }
+      return response
+    }
     const client = new ConvexHttpClient(deploymentUrl, {
       auth: token,
       logger: false,
-      fetch: authFetch()
+      fetch: visibilityFetch
     })
     const [machines, projects, sessionAccess] = await Promise.all([
       client.query(api.machines.listVisibleMachines as never, { workspaceId } as never) as Promise<
@@ -508,7 +607,7 @@ async function fetchWorkspaceVisibility(
     return value
   } catch (error) {
     assertCurrent()
-    if (isCloudAuthOrMembershipDenial(error)) throw error
+    if (!isTransientCloudOfflineError(error)) throw error
     if (cached && cached.accountId === accountId && cached.generation === currentGen) {
       return cached.value
     }
@@ -590,9 +689,8 @@ export async function admitNativeCloudReader(
         } catch (error) {
           if ((error as Error | null)?.message === 'native_access_lost') throw error
           if ((error as Error | null)?.message === 'native_meta_scope_denied') throw error
-          const status = (error as { status?: number } | null)?.status
-          if (status === 401 || status === 403) throw denied()
           assertAttachCurrent()
+          if (!isTransientCloudOfflineError(error)) throw denied()
           const previouslyAdmitted = await readAdmittedPlaintextMarker(
             connection.dataDir,
             accountId,

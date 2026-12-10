@@ -1443,6 +1443,109 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     assert.equal(freshVersion.pulled, true)
     assert.equal(freshVersion.deleted, false)
 
+    let normalPathMetaPulls = 0
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'loro_doc' && r.id === 'session-fresh')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-fresh'], value: false }
+        ])
+        return true
+      }
+      if (rooms.some((r) => r.kind === 'meta')) {
+        normalPathMetaPulls += 1
+        return false
+      }
+      return true
+    }
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+            workspaceId: ws,
+            docId: 'session-fresh'
+          })
+        )
+      ),
+      { pulled: false, version: {}, deleted: false }
+    )
+    assert.equal(normalPathMetaPulls, 1)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-normal-confirmed',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'Normal Confirmed' }
+      }
+    })
+    let normalConfirmedMetaPulls = 0
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'loro_doc' && r.id === 'session-normal-confirmed')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-normal-confirmed'], value: false }
+        ])
+        return true
+      }
+      if (rooms.some((r) => r.kind === 'meta')) {
+        normalConfirmedMetaPulls += 1
+        return true
+      }
+      return true
+    }
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+            workspaceId: ws,
+            docId: 'session-normal-confirmed'
+          })
+        )
+      ),
+      { pulled: true, version: {}, deleted: true }
+    )
+    assert.equal(normalConfirmedMetaPulls, 1)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-normal-restored',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'Normal Restored' }
+      }
+    })
+    let normalRestoredMetaPulls = 0
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'loro_doc' && r.id === 'session-normal-restored')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-normal-restored'], value: false }
+        ])
+        return true
+      }
+      if (rooms.some((r) => r.kind === 'meta')) {
+        normalRestoredMetaPulls += 1
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-normal-restored'], value: true }
+        ])
+        return true
+      }
+      return true
+    }
+    const normalRestoredRes = await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+      workspaceId: ws,
+      docId: 'session-normal-restored'
+    })
+    assert.equal(normalRestoredRes.deleted, false)
+    assert.equal(normalRestoredMetaPulls, 1)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-fresh',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'Restored Fresh' }
+      }
+    })
+
     const win1Updates = []
     const win2Updates = []
     win1.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => win1Updates.push(event))

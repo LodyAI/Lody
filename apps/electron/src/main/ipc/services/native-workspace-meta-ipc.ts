@@ -556,6 +556,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
       isOwnerAlive: isAlive,
       start: async () => {
         const meta = await workspaceMeta(workspaceId, check)
+        check()
         const opened = await meta.open((update) => {
           sendEvent(sender, NATIVE_META_CHANNEL, { observationId, update })
         })
@@ -868,7 +869,9 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
       limit: 64,
       isOwnerAlive: isAlive,
       start: async () => {
-        const observation = (await remoteDoc(workspaceId, docId, check)).observePaths((event) => {
+        const doc = await remoteDoc(workspaceId, docId, check)
+        check()
+        const observation = doc.observePaths((event) => {
           sendEvent(sender, NATIVE_DOC_PATHS_CHANNEL, { observationId, event })
         })
         return { release: () => observation.close(), ready: observation.ready, value: undefined }
@@ -943,12 +946,13 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         check()
         const meta = await workspaceMeta(workspaceId, check)
         const metaRoom = { kind: 'meta' as const, id: 'meta' }
+        let metaPulled = false
         if (access) {
           try {
             await authorizeNativeSessionAccess(access, meta, workspaceId, docId, 'read')
           } catch (error) {
             if ((error as Error | null)?.message !== 'native_doc_read_denied') throw error
-            const metaPulled = await pullNativeRooms(client, workspaceId, [metaRoom])
+            metaPulled = await pullNativeRooms(client, workspaceId, [metaRoom])
             check()
             if (!metaPulled) return { pulled: false, version: {}, deleted: false }
             const fresh = await meta.readDocFresh(docId)
@@ -964,11 +968,40 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         check()
         const pulled = await pullNativeRooms(client, workspaceId, [room])
         check()
-        const version = (await client.inspectDocCausal(workspaceId, room)).version
+        if (pulled && (await meta.readDocFresh(docId))?.deleted === true) {
+          check()
+          if (!metaPulled) {
+            metaPulled = await pullNativeRooms(client, workspaceId, [metaRoom])
+            check()
+          }
+          if (!metaPulled) return { pulled: false, version: {}, deleted: false }
+          if ((await meta.readDocFresh(docId))?.deleted === true) {
+            check()
+            return { pulled: true, version: {}, deleted: true }
+          }
+          check()
+        }
+        let version: Record<string, number>
+        try {
+          version = (await client.inspectDocCausal(workspaceId, room)).version
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code !== 'room_not_found') throw error
+          check()
+          if (!pulled) return { pulled: false, version: {}, deleted: false }
+          if (!metaPulled) {
+            metaPulled = await pullNativeRooms(client, workspaceId, [metaRoom])
+            check()
+          }
+          if (!metaPulled) return { pulled: false, version: {}, deleted: false }
+          if ((await meta.readDocFresh(docId))?.deleted === true) {
+            check()
+            return { pulled: true, version: {}, deleted: true }
+          }
+          check()
+          return { pulled: false, version: {}, deleted: false }
+        }
         check()
-        const deleted = pulled ? (await meta.readDocFresh(docId))?.deleted === true : false
-        check()
-        return { pulled, version, deleted }
+        return { pulled, version, deleted: false }
       },
       isAlive
     )

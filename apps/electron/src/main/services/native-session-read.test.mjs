@@ -976,8 +976,11 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   const shared = await import('@lody/shared')
   const sessionVisibility = await import('@lody/shared/session-visibility')
+  const convexBrowser = await import('convex/browser')
+  const cloudApi = await import('@lody/cloud-api')
   const identity = { userId: 'user-1', generation: 1 }
   let identityListener = () => {}
+  let convexTokenFactory = async () => ({ token: 'convex-jwt' })
   let tokenResponseFactory = async () =>
     new Response(
       JSON.stringify({
@@ -987,7 +990,17 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     )
-  let convexQueryHandler = async () => []
+  let convexFetchFactory = async (body) =>
+    new Response(
+      JSON.stringify({
+        status: 'success',
+        value: body.path === 'machines:listVisibleMachines' ? [] : []
+      }),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      }
+    )
   let searchDropMarkerExists = null
   const attachedOptions = []
   const closedHandles = []
@@ -997,7 +1010,16 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
     {
       electron: {
         app: { whenReady: () => Promise.resolve() },
-        net: { fetch: (input, init) => tokenResponseFactory(input, init) }
+        net: {
+          fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input.url
+            if (url.startsWith('https://convex.deploy.example/')) {
+              const parsed = init?.body ? JSON.parse(String(init.body)) : {}
+              return convexFetchFactory(parsed, input, init)
+            }
+            return tokenResponseFactory(input, init)
+          }
+        }
       },
       '@lody/shared': shared,
       '@lody/shared/session-visibility': sessionVisibility,
@@ -1030,7 +1052,7 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
               identityListener = listener
               return () => {}
             },
-            convexToken: async () => ({ token: 'convex-jwt' })
+            convexToken: (...args) => convexTokenFactory(...args)
           }
         })
       },
@@ -1040,24 +1062,8 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
       './native-encrypted-workspaces': {
         emitNativeAccessLost: (workspaceId) => lostEvents.push(workspaceId)
       },
-      'convex/browser': {
-        ConvexHttpClient: class {
-          query(fn, args) {
-            return convexQueryHandler(fn, args)
-          }
-        }
-      },
-      '@lody/cloud-api': {
-        api: {
-          machines: {
-            listVisibleMachines: 'machines:listVisibleMachines',
-            listSessionAccess: 'machines:listSessionAccess'
-          },
-          localProjects: {
-            listVisibleLocalProjects: 'localProjects:listVisibleLocalProjects'
-          }
-        }
-      }
+      'convex/browser': convexBrowser,
+      '@lody/cloud-api': cloudApi
     },
     {
       VITE_CONVEX_SITE_URL: 'https://convex.site.example',
@@ -1079,10 +1085,16 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   assert.equal(typeof markerBefore.admittedAt, 'number')
 
   const visGate = Promise.withResolvers()
-  convexQueryHandler = async (fn) => {
+  convexFetchFactory = async (body) => {
     await visGate.promise
-    if (fn === 'machines:listVisibleMachines') return [{ machineId: 'm1', ownerUserId: 'user-1' }]
-    return []
+    const value =
+      body.path === 'machines:listVisibleMachines'
+        ? [{ machineId: 'm1', ownerUserId: 'user-1' }]
+        : []
+    return new Response(JSON.stringify({ status: 'success', value }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    })
   }
   const inFlightVis = access1.readWorkspaceVisibility()
   tokenResponseFactory = async () => new Response('forbidden', { status: 403 })
@@ -1105,9 +1117,15 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     )
-  convexQueryHandler = async (fn) => {
-    if (fn === 'machines:listVisibleMachines') return [{ machineId: 'm2', ownerUserId: 'user-1' }]
-    return []
+  convexFetchFactory = async (body) => {
+    const value =
+      body.path === 'machines:listVisibleMachines'
+        ? [{ machineId: 'm2', ownerUserId: 'user-1' }]
+        : []
+    return new Response(JSON.stringify({ status: 'success', value }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    })
   }
   const access2 = await cloudMod.admitNativeCloudReader('ws-cloud-2', { client: {}, dataDir })
   const initialVis = await access2.readWorkspaceVisibility()
@@ -1126,29 +1144,123 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   const realNow = Date.now
   try {
     Date.now = () => realNow() + 60_000
-    for (const authError of [
-      Object.assign(new Error('denied'), { status: 401 }),
-      Object.assign(new Error('denied'), { status: 403 }),
-      new Error('[CONVEX Q(machines:listVisibleMachines)] Uncaught Error: Unauthenticated'),
-      new Error('Unauthorized workspace read'),
-      new Error('Forbidden'),
-      Object.assign(new Error('ConvexError'), { data: 'User is not a member of this workspace' }),
-      new Error('native_meta_scope_denied')
-    ]) {
-      convexQueryHandler = async () => {
-        throw authError
-      }
-      await assert.rejects(access2.readWorkspaceVisibility(), (err) => err === authError)
-    }
 
-    convexQueryHandler = async () => {
-      throw new TypeError('fetch failed')
+    convexFetchFactory = async () =>
+      new Response(
+        JSON.stringify({
+          status: 'error',
+          errorMessage: '[CONVEX Q(machines:listVisibleMachines)] Uncaught ConvexError',
+          errorData: { code: 'workspace_access_denied' }
+        }),
+        { status: 560, headers: { 'Content-Type': 'application/json' } }
+      )
+    await assert.rejects(access2.readWorkspaceVisibility(), (err) => {
+      assert.equal(shared.isConvexError(err), true)
+      assert.deepEqual(err.data, { code: 'workspace_access_denied' })
+      return true
+    })
+
+    convexFetchFactory = async () =>
+      new Response(JSON.stringify({ code: 'AuthFailed', message: 'Could not verify OIDC token' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    await assert.rejects(access2.readWorkspaceVisibility(), (err) => {
+      assert.equal(err.status, 401)
+      return true
+    })
+
+    convexFetchFactory = async () =>
+      new Response(JSON.stringify({ code: 'Forbidden', message: 'Denied' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    await assert.rejects(access2.readWorkspaceVisibility(), (err) => {
+      assert.equal(err.status, 403)
+      return true
+    })
+
+    convexFetchFactory = async () =>
+      new Response(
+        JSON.stringify({
+          status: 'error',
+          errorMessage: '[CONVEX Q(machines:listVisibleMachines)] Server Error'
+        }),
+        { status: 560, headers: { 'Content-Type': 'application/json' } }
+      )
+    await assert.rejects(access2.readWorkspaceVisibility(), /\[CONVEX Q/)
+
+    convexFetchFactory = async () => {
+      throw new Error('unexpected non-network decoder failure')
     }
-    const fallbackVis = await access2.readWorkspaceVisibility()
-    assert.deepEqual([...fallbackVis.ownedMachineIds], ['m2'])
+    await assert.rejects(access2.readWorkspaceVisibility(), {
+      message: 'unexpected non-network decoder failure'
+    })
+
+    convexTokenFactory = async () => ({
+      data: null,
+      error: { status: 401, message: 'Unauthorized' }
+    })
+    await assert.rejects(access2.readWorkspaceVisibility(), (err) => {
+      assert.equal(err.status, 401)
+      return true
+    })
+
+    convexTokenFactory = async () => ({ data: null })
+    await assert.rejects(access2.readWorkspaceVisibility(), {
+      message: 'native_cloud_convex_token_unavailable'
+    })
+
+    convexTokenFactory = async () => ({ token: 'convex-jwt' })
+    convexFetchFactory = async () => {
+      throw new Error('net::ERR_INTERNET_DISCONNECTED')
+    }
+    const offlineFallbackVis = await access2.readWorkspaceVisibility()
+    assert.deepEqual([...offlineFallbackVis.ownedMachineIds], ['m2'])
+
+    convexFetchFactory = async () => new Response('gateway unavailable', { status: 503 })
+    const gatewayFallbackVis = await access2.readWorkspaceVisibility()
+    assert.deepEqual([...gatewayFallbackVis.ownedMachineIds], ['m2'])
+
+    convexTokenFactory = async () => ({
+      data: null,
+      error: { status: 503, message: 'Service Unavailable' }
+    })
+    const auth503FallbackVis = await access2.readWorkspaceVisibility()
+    assert.deepEqual([...auth503FallbackVis.ownedMachineIds], ['m2'])
+
+    convexTokenFactory = async () => ({ token: 'convex-jwt' })
   } finally {
     Date.now = realNow
   }
+
+  cloudMod.detachCloudWorkspace('ws-cloud-2')
+  const markerStillPresent = JSON.parse(await readFile(markerPath('user-1', 'ws-cloud-2'), 'utf8'))
+  assert.equal(typeof markerStillPresent.admittedAt, 'number')
+
+  convexTokenFactory = async () => ({
+    data: null,
+    error: { status: 401, message: 'Unauthorized' }
+  })
+  await assert.rejects(cloudMod.admitNativeCloudReader('ws-cloud-2', { client: {}, dataDir }), {
+    message: 'native_meta_scope_denied'
+  })
+
+  convexTokenFactory = async () => ({ data: null })
+  await assert.rejects(cloudMod.admitNativeCloudReader('ws-cloud-2', { client: {}, dataDir }), {
+    message: 'native_meta_scope_denied'
+  })
+
+  convexTokenFactory = async () => ({
+    data: null,
+    error: { status: 0, message: 'Failed to fetch' }
+  })
+  const offlineAdmitted = await cloudMod.admitNativeCloudReader('ws-cloud-2', {
+    client: {},
+    dataDir
+  })
+  assert.equal(offlineAdmitted.accountId, 'user-1')
+  convexTokenFactory = async () => ({ token: 'convex-jwt' })
 
   const tokenGate = Promise.withResolvers()
   tokenResponseFactory = async () => {
@@ -1162,7 +1274,7 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     )
   }
-  const lateToken = attachedOptions[1].streamsToken('tok-2')
+  const lateToken = attachedOptions.at(-1).streamsToken('tok-2')
   identity.generation += 1
   identityListener()
   tokenGate.resolve()
