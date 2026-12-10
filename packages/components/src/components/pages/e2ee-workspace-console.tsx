@@ -1139,6 +1139,7 @@ export function E2eeWorkspaceConsole({
         lostAccess={lostAccess}
       />
     );
+  const machineRuntime = port?.runtime;
   if (awaitingApproval && !showDetails && port?.runtime && accountId)
     return (
       <E2eeDeviceApprovalGuide
@@ -1312,14 +1313,17 @@ export function E2eeWorkspaceConsole({
             )}
           </E2eeConsoleSection>
         ))}
-      {port?.runtime?.beginRemoteMachinePairing && current?.history?.locallyPinned && (
+      {machineRuntime?.beginRemoteMachinePairing && current?.history?.locallyPinned && (
         <E2eeConsoleSection tab="devices">
           <E2eeRemoteMachineDisclosure key={identity + ':remote-machine-disclosure'}>
-            <E2eeRemoteMachinePairing
-              key={identity + ':remote-machine'}
-              workspaceId={workspaceId}
-              runtime={port.runtime}
-            />
+            {(open) => (
+              <E2eeRemoteMachinePairing
+                key={identity + ':remote-machine'}
+                workspaceId={workspaceId}
+                runtime={machineRuntime}
+                visible={open}
+              />
+            )}
           </E2eeRemoteMachineDisclosure>
         </E2eeConsoleSection>
       )}
