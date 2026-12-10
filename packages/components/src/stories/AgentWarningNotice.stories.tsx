@@ -27,6 +27,10 @@ const storyLayout = stylex.create({
  * the glyph and label, and the body at the well's leading edge. The long and
  * multi-line cases are here because an agent warning is arbitrary runtime text —
  * it wraps rather than clipping, and it must not stretch the column.
+ *
+ * Local worktree base notices are the provenance exception: the conversation
+ * opens with them as a dashed line above its first turn, so they read as where
+ * the Session started rather than as a result of the turn.
  */
 const meta = {
   title: 'Sessions/AgentWarningNotice',
@@ -49,7 +53,11 @@ type Story = StoryObj<typeof meta>;
 
 const sessionId = 'agent-warning-session' as SessionId;
 
-const warningMessage = (message: string, source = 'acp'): SessionHistoryParsed => ({
+const warningMessage = (
+  message: string,
+  source = 'acp',
+  branch?: string
+): SessionHistoryParsed => ({
   id: `agent-warning-${message.length}`,
   role: 'system',
   timestamp: '2026-09-20T22:41:00.000Z',
@@ -58,7 +66,7 @@ const warningMessage = (message: string, source = 'acp'): SessionHistoryParsed =
     {
       type: 'system_notice',
       name: 'agent_warning',
-      meta: { message, source },
+      meta: { message, source, ...(branch ? { branch } : {}) },
     },
   ],
 });
@@ -190,12 +198,13 @@ export const DelegationChainDispatchRejected: Story = {
   },
 };
 
-/** A fresh local worktree started from the remote because the local branch was behind. */
+/** Worktree provenance opens the conversation as a quiet rule, not a warning box. */
 export const LocalWorktreeBaseFromRemote: Story = {
   args: {
     message: warningMessage(
       'Local release is 3 commits behind origin/release. The worktree starts from origin/release.',
-      LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead,
+      'refs/remotes/origin/release'
     ),
     sessionId,
   },
@@ -206,7 +215,8 @@ export const LocalWorktreeBaseLocalAhead: Story = {
   args: {
     message: warningMessage(
       'Local release is 2 commits ahead of origin/release. The worktree starts from local release.',
-      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localAhead
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localAhead,
+      'refs/heads/release'
     ),
     sessionId,
   },
@@ -217,7 +227,8 @@ export const LocalWorktreeBaseDiverged: Story = {
   args: {
     message: warningMessage(
       'Local release has 1 commit not on origin/release, which has 4 commits not on local. The worktree starts from local release.',
-      LOCAL_WORKTREE_BASE_WARNING_SOURCES.diverged
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.diverged,
+      'refs/heads/release'
     ),
     sessionId,
   },
@@ -228,7 +239,8 @@ export const LocalWorktreeBaseFetchFailed: Story = {
   args: {
     message: warningMessage(
       'Fetching origin/release timed out. The worktree starts from the branch state already on this machine.',
-      LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed,
+      'refs/heads/release'
     ),
     sessionId,
   },
@@ -239,7 +251,19 @@ export const LocalWorktreeBaseLocalUnused: Story = {
   args: {
     message: warningMessage(
       'Local release has 2 commits not on origin/release. The worktree starts from origin/release as selected, without them.',
-      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localUnused
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localUnused,
+      'refs/remotes/origin/release'
+    ),
+    sessionId,
+  },
+};
+
+/** Older history has no branch meta: the source label is the fallback line. */
+export const LocalWorktreeBaseWithoutBranch: Story = {
+  args: {
+    message: warningMessage(
+      'Fetching origin/release timed out. The worktree starts from the branch state already on this machine.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed
     ),
     sessionId,
   },

@@ -371,6 +371,8 @@ export type AcpStartupTimeoutOptions = {
 export type AgentSessionWarning = {
   message: string;
   source?: string;
+  /** For local-worktree base notices: the Git ref the worktree started from. */
+  branch?: string;
 };
 
 export type SteerApplicationLease = {

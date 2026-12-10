@@ -3888,6 +3888,7 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseDivergedGuidance": "本機分支和遠端分支各有對方沒有的提交。這個 worktree 從本機版本建立；如需遠端的變更，請自行 pull 或 rebase。",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed": "無法取得遠端最新版本",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailedGuidance": "Lody 無法從遠端擷取這個分支，所以這個 worktree 從本機已有的版本建立，可能不是最新。",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseOrigin": "此對話從 {{branch}} 檢出",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused": "已從你選擇的遠端分支建立",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "本機同名分支有這個遠端分支上沒有的提交，這些提交不在這個 worktree 裡。",
   "sessions.tabs.archivedTabs": "已封存分頁",

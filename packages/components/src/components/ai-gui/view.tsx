@@ -126,6 +126,7 @@ import {
   parseAskUserQuestionPermissionMeta,
   SESSION_FILE_MAX_COUNT,
   LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  formatGitRefLabel,
   type LocalWorktreeBaseWarningSource,
 } from '@lody/shared';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
@@ -323,10 +324,7 @@ import {
   MessageTextWithChips,
   type MessageInlineAttachmentChipItem,
 } from '@/components/mentions/message-text-chips';
-import {
-  getMentionKindIcon,
-  MENTION_ICON_CLASS_NAME,
-} from '@/components/mentions/mention-chips';
+import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { Popover, Tooltip } from '@/ui/armed-overlays';
 import { UserAvatar } from '../user-avatar';
@@ -341,7 +339,12 @@ import {
 } from '@/components/schedules/schedule-proposal-notice';
 import { SessionLimitContinueAction } from '@/components/schedules/quota-continue-action';
 import { isClaudeSessionLimitMessage } from '@/components/schedules/quota-continue';
-import { isOperationSurfaceItem, shouldRenderSystemRowItem } from './message-content-guards';
+import {
+  isOperationSurfaceItem,
+  readLocalWorktreeBaseWarningMeta,
+  shouldRenderSystemRowItem,
+  type LocalWorktreeBaseWarningMeta,
+} from './message-content-guards';
 import {
   getOperationCompletionItems,
   hasVisibleOperationContent,
@@ -862,6 +865,12 @@ const viewStyles = stylex.create({
       color: themeColors.foreground,
       textDecorationLine: 'underline',
     },
+  },
+  noticeOriginLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
 
   retryButton: {
@@ -5038,7 +5047,7 @@ const SystemNoticeView = ({
         />
       );
     case 'agent_warning':
-      return <AgentWarningNoticeView notice={notice} inTurn={inTurn} />;
+      return <AgentWarningNoticeView notice={notice} sessionId={sessionId} inTurn={inTurn} />;
     case 'agent_switched': {
       const switchMeta = notice.meta as AgentSwitchedMeta | undefined;
       const fromLabel = switchMeta?.fromAgentName || switchMeta?.fromAgentType;
@@ -5411,12 +5420,18 @@ const ChatFailedNoticeView = ({
 
 const AgentWarningNoticeView = ({
   notice,
+  sessionId,
   inTurn = false,
 }: {
   notice: Extract<MessageContent, { type: 'system_notice' }>;
+  sessionId: SessionId;
   inTurn?: boolean;
 }) => {
   const meta = notice.meta as { message?: string; source?: string } | undefined;
+  const worktreeBase = readLocalWorktreeBaseWarningMeta(meta);
+  if (worktreeBase) {
+    return <LocalWorktreeBaseNoticeView notice={worktreeBase} sessionId={sessionId} />;
+  }
   if (!meta?.message) {
     return null;
   }
@@ -5480,6 +5495,51 @@ const LOCAL_WORKTREE_BASE_COPY: Record<
     ),
   }),
 };
+
+/**
+ * A worktree base notice is conversation provenance, not a turn result: it opens
+ * the conversation as a quiet rule instead of a warning box above the composer.
+ */
+function LocalWorktreeBaseNoticeView({
+  notice,
+  sessionId,
+}: {
+  notice: LocalWorktreeBaseWarningMeta;
+  sessionId: SessionId;
+}) {
+  const { t } = useTranslation();
+  // Notices written before the payload carried a branch still know the session's
+  // base ref; prefer it over dropping the origin line back to a generic label.
+  const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
+  const copy = LOCAL_WORKTREE_BASE_COPY[notice.source](t);
+  const baseRef = notice.branch ?? sessionMeta?.baseBranch;
+  const branch = baseRef ? formatGitRefLabel(baseRef) : '';
+  const line = branch
+    ? t(
+        'sessions.systemNotices.agentWarning.localWorktreeBaseOrigin',
+        'This conversation was checked out from {{branch}}',
+        { branch }
+      )
+    : copy.label;
+  const detail = [copy.guidance, notice.message].filter(Boolean).join('\n\n');
+
+  return (
+    <div
+      data-local-worktree-base-notice=""
+      {...stylex.props(
+        activityTypography.footnote,
+        viewStyles.noticeRow,
+        viewStyles.mutedForeground75
+      )}
+    >
+      <DashedNoticeRule />
+      <span title={detail || undefined} {...stylex.props(viewStyles.noticeOriginLabel)}>
+        {line}
+      </span>
+      <DashedNoticeRule />
+    </div>
+  );
+}
 
 /** Label and optional guidance for an `agent_warning` notice, by its source. */
 function agentWarningCopy(
@@ -8304,9 +8364,7 @@ const InlineSessionImageThumb = ({
   const attachmentRuntime = useAtomValue(runtimeAtom);
   const useNativeIOSShareSafeImageUrl = isNativeIOSAppShell();
   const cachedUrl =
-    !readonly &&
-    workspaceId &&
-    (authToken || entry.transport === 'local' || entry.localImageId)
+    !readonly && workspaceId && (authToken || entry.transport === 'local' || entry.localImageId)
       ? peekSessionImageUrl(
           { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId },
           useNativeIOSShareSafeImageUrl

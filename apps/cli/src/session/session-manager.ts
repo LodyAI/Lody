@@ -1983,7 +1983,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   /** Records the conversation notice for a fresh local worktree whose base differs. */
   private reportLocalWorktreeBase(sessionId: SessionId, localBase: LocalProjectWorktreeBase): void {
-    const notice = describeLocalWorktreeBaseRefresh(localBase.refresh);
+    const notice = describeLocalWorktreeBaseRefresh(localBase);
     if (notice) this.emit('onAgentWarning', sessionId, notice);
   }
 
