@@ -4,7 +4,6 @@ import { resolveAgentManagementBlock } from '../src/lib/agent-management';
 
 const current = { machineAgentConfig: 1 } as MachineProtocolCapabilities;
 const ready = {
-  encrypted: true,
   isLocal: false,
   online: true,
   channelAvailable: true,
@@ -25,9 +24,10 @@ describe('who may manage the Agents of a machine from here', () => {
       'not-owner',
     ],
     ['an older machine', { machine: { ownerUserId: 'owner' } }, 'outdated'],
+    ['an older machine that names no owner', { machine: {} }, 'outdated'],
     ['an older machine on this computer', { isLocal: true, machine: {} }, 'outdated'],
     ['a machine that is off', { online: false }, 'offline'],
-    ['an app without the encrypted channel', { channelAvailable: false }, 'no-channel'],
+    ['an app without a channel to the machine', { channelAvailable: false }, 'no-channel'],
   ])('stops %s', (_name, change, block) => {
     expect(resolveAgentManagementBlock({ ...ready, ...change })).toBe(block);
   });
@@ -40,12 +40,6 @@ describe('who may manage the Agents of a machine from here', () => {
         online: false,
         channelAvailable: false,
       })
-    ).toBeUndefined();
-  });
-
-  it('leaves ordinary workspaces as they are', () => {
-    expect(
-      resolveAgentManagementBlock({ ...ready, encrypted: false, online: false, machine: {} })
     ).toBeUndefined();
   });
 });
