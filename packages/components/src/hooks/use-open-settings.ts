@@ -11,6 +11,7 @@ import {
   settingsDialogOpenAtom,
   nextSettingsActionIntent,
   settingsContextAtom,
+  type EncryptionSettingsSection,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
 import { useIsMobile } from './use-mobile';
@@ -21,6 +22,7 @@ type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   machineId?: MachineId;
   projectKey?: T extends 'projects' | 'github' ? string : never;
   machineOwnerUserId?: T extends 'machines' ? string : never;
+  encryptionSection?: T extends 'encryption' ? EncryptionSettingsSection : never;
   action?: Extract<SettingsLinkAction, { tab: T }>;
 };
 
@@ -58,6 +60,7 @@ export function useOpenSettings() {
         machineId: machineId ?? null,
         projectKey: options?.projectKey ?? null,
         machineOwnerUserId: options?.machineOwnerUserId ?? null,
+        encryptionSection: options?.encryptionSection ?? null,
       });
       if (options?.action) {
         setActionIntent(nextSettingsActionIntent(options.action));
@@ -84,6 +87,13 @@ export function useOpenSettings() {
           return;
         case 'people':
           void router.navigate({ to: '/$workspaceName/settings/people', params });
+          return;
+        case 'encryption':
+          void router.navigate({
+            to: '/$workspaceName/settings/encryption',
+            params,
+            search: { section: options?.encryptionSection },
+          });
           return;
         case 'ai-usage':
           void router.navigate({ to: '/$workspaceName/settings/ai-usage', params });

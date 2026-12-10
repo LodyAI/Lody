@@ -823,7 +823,7 @@ export function E2eeAutomaticPairingInbox({
           }
           // A visible window presents even without keyboard focus (another app or a
           // second screen); a hidden one leaves the request to the system notification.
-          // It opens over Settings or the encryption console, but never over another
+          // It opens over Settings, but never over another
           // pairing surface.
           if (
             !selectedRef.current &&

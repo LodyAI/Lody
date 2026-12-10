@@ -45,6 +45,7 @@ const isTerminal = (status: Preview['status']) =>
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const styles = stylex.create({
   disclosure: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  disclosureTrigger: { alignSelf: 'flex-start' },
   dialog: { overflowY: 'auto', overscrollBehavior: 'contain' },
   body: { display: 'flex', flexDirection: 'column', gap: space[3] },
   actions: { display: 'flex', flexWrap: 'wrap', gap: space[2] },
@@ -465,7 +466,14 @@ export function E2eeRemoteMachineDisclosure(props: { children: (open: boolean) =
     <Collapsible.Root open={open} onOpenChange={setOpen}>
       <div {...stylex.props(styles.disclosure)}>
         <Collapsible.Trigger
-          render={<Button variant="ghost" size="small" data-testid="e2ee-remote-machine-toggle" />}
+          render={
+            <Button
+              variant="ghost"
+              size="small"
+              xstyle={styles.disclosureTrigger}
+              data-testid="e2ee-remote-machine-toggle"
+            />
+          }
         >
           <Server size={14} aria-hidden="true" />
           {t('e2ee.remoteMachine.disclosure')}

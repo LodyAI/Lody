@@ -1850,10 +1850,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                     void router.navigate({
                       to: '/workspace/e2ee/$workspaceId',
                       params: { workspaceId: effectiveWorkspaceId },
+                      search: { blocked: true },
                     })
                   }
                 >
-                  {t('e2ee.security.openConsole')}
+                  {t('e2ee.content.otherWays')}
                 </Button>
               )}
               {router && (

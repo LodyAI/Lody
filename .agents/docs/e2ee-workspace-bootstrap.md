@@ -107,7 +107,7 @@ An account owner closed because the identity became unavailable, switched or cha
 
 ## Live ledger updates
 
-An open console can subscribe to the optional cloud ledger-head hint. It ignores
+An open Encryption or Members settings page can subscribe to the optional cloud ledger-head hint. It ignores
 unchanged heads, coalesces pending notifications and reads only suffixes from its
 current host position. The existing reader verifies and publishes those records;
 notification values never become trusted checkpoints. Successful admission also

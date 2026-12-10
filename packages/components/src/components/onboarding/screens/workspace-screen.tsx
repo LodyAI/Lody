@@ -999,8 +999,8 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
         if (mode?.contentMode === 'e2ee') {
           commitWorkspaceContext(null);
           void navigate({
-            to: '/workspace/e2ee/$workspaceId',
-            params: { workspaceId: mode.workspaceId },
+            to: '/$workspaceName/chat',
+            params: { workspaceName: target.slug },
           });
           return;
         }

@@ -1,10 +1,6 @@
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { seatBillingErrorKey } from './billing-errors';
-import {
-  hostLedgerHistory,
-  bytesToHex,
-  type VerifiedLedgerHistory,
-} from '@/lib/e2ee-ledger-history';
+import { hostLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 import { e2eeErrorCode } from '@/lib/e2ee-admission-refusals';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -259,12 +255,9 @@ function KeyDeliveryRetry({ retry }: { retry?: () => Promise<void> }) {
   );
 }
 
-type Member = { membershipId: string; role: string; name?: string };
 export function E2eeTeamSettings(props: {
   runtime: Runtime;
   workspaceId: string;
-  canPromote?: boolean;
-  members?: Member[];
   onOpenBilling?: () => void;
   onRefreshBilling?: () => Promise<unknown>;
   onMembersChanged?: () => Promise<void>;
@@ -274,16 +267,12 @@ export function E2eeTeamSettings(props: {
 function TeamSession({
   runtime,
   workspaceId,
-  canPromote,
-  members,
   onOpenBilling,
   onRefreshBilling,
   onMembersChanged,
 }: {
   runtime: Runtime;
   workspaceId: string;
-  canPromote?: boolean;
-  members?: Member[];
   onOpenBilling?: () => void;
   onRefreshBilling?: () => Promise<unknown>;
   onMembersChanged?: () => Promise<void>;
@@ -377,7 +366,9 @@ function TeamSession({
               : 'e2ee.team.error.actionNetwork';
       if (current()) {
         const billingKey =
-          error instanceof MemberLimitReached ? 'e2ee.team.memberLimit' : seatBillingErrorKey(error);
+          error instanceof MemberLimitReached
+            ? 'e2ee.team.memberLimit'
+            : seatBillingErrorKey(error);
         setMessage(
           t(
             billingKey ??
@@ -914,97 +905,68 @@ function TeamSession({
             ))}
           </div>
         )}
-        {canPromote &&
-          runtime.setMemberRole &&
-          members?.some((member) => member.role === 'member') && (
-            <div {...stylex.props(styles.section)}>
-              <h3 {...stylex.props(styles.sectionHeading)}>{t('e2ee.team.admins')}</h3>
-              {members
-                .filter((member) => member.role === 'member')
-                .map((member) => (
-                  <div key={member.membershipId} {...stylex.props(styles.listRow)}>
-                    <span {...stylex.props(styles.identity)}>
-                      {member.name ?? t('e2ee.team.member')}
-                    </span>
+        {!!data?.invitations.length && (
+          <div {...stylex.props(styles.section)}>
+            <h3 {...stylex.props(styles.sectionHeading)}>{t('e2ee.team.activeInvitations')}</h3>
+            {data.invitations.map((offer) => {
+              const storedSecret =
+                offer.mode === 'link'
+                  ? (readMemberInviteLinkSecret(workspaceId, offer.token) ?? undefined)
+                  : undefined;
+              const inviteUrl = memberInvitationUrl(offer, storedSecret);
+              return (
+                <div key={offer.token} {...stylex.props(styles.listRow)}>
+                  <span {...stylex.props(styles.identity, styles.label)}>
+                    {t(
+                      offer.mode === 'email'
+                        ? 'e2ee.team.emailInvitation'
+                        : 'e2ee.team.linkInvitation'
+                    )}{' '}
+                    · {formatExpiry(offer.expiresAt)}
+                    {offer.email && <> · {offer.email}</>}
+                    {offer.needsReissue && <> · {t('e2ee.team.invitationNeedsReissue')}</>}
+                  </span>
+                  <div {...stylex.props(styles.actionGroup)}>
                     <Button
-                      data-testid="e2ee-member-promote"
-                      data-membership-id={member.membershipId}
+                      data-testid="e2ee-invitation-copy"
                       variant="secondary"
+                      size="small"
+                      disabled={busy}
+                      onClick={() => void copyLink(offer.token, inviteUrl)}
+                    >
+                      {t(copiedKey === offer.token ? 'e2ee.team.copied' : 'e2ee.team.copyLink')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="small"
+                      disabled={busy}
+                      onClick={() => {
+                        setLink(inviteUrl);
+                      }}
+                    >
+                      {t('e2ee.team.showLink')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      tone="destructive"
                       size="small"
                       disabled={busy}
                       onClick={() =>
                         void perform(async () => {
-                          await runtime.setMemberRole!(workspaceId, member.membershipId, 'admin');
-                          if (current()) setMessage(t('e2ee.team.promoted'));
+                          await runtime.revokeMemberInvitation!(workspaceId, offer.token);
+                          deleteMemberInviteLinkSecret(workspaceId, offer.token);
+                          await refresh();
                         })
                       }
                     >
-                      {t('e2ee.team.promote')}
+                      {t('e2ee.team.revoke')}
                     </Button>
                   </div>
-                ))}
-            </div>
-          )}
-        <div {...stylex.props(styles.section)}>
-          <h3 {...stylex.props(styles.sectionHeading)}>{t('e2ee.team.activeInvitations')}</h3>
-          {data?.invitations.map((offer) => {
-            const storedSecret =
-              offer.mode === 'link'
-                ? (readMemberInviteLinkSecret(workspaceId, offer.token) ?? undefined)
-                : undefined;
-            const inviteUrl = memberInvitationUrl(offer, storedSecret);
-            return (
-              <div key={offer.token} {...stylex.props(styles.listRow)}>
-                <span {...stylex.props(styles.identity, styles.label)}>
-                  {t(
-                    offer.mode === 'email'
-                      ? 'e2ee.team.emailInvitation'
-                      : 'e2ee.team.linkInvitation'
-                  )}{' '}
-                  · {formatExpiry(offer.expiresAt)}
-                  {offer.email && <> · {offer.email}</>}
-                  {offer.needsReissue && <> · {t('e2ee.team.invitationNeedsReissue')}</>}
-                </span>
-                <div {...stylex.props(styles.actionGroup)}>
-                  <Button
-                    data-testid="e2ee-invitation-copy"
-                    variant="secondary"
-                    size="small"
-                    disabled={busy}
-                    onClick={() => void copyLink(offer.token, inviteUrl)}
-                  >
-                    {t(copiedKey === offer.token ? 'e2ee.team.copied' : 'e2ee.team.copyLink')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="small"
-                    disabled={busy}
-                    onClick={() => {
-                      setLink(inviteUrl);
-                    }}
-                  >
-                    {t('e2ee.team.showLink')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    tone="destructive"
-                    size="small"
-                    disabled={busy}
-                    onClick={() =>
-                      void perform(async () => {
-                        await runtime.revokeMemberInvitation!(workspaceId, offer.token);
-                        deleteMemberInviteLinkSecret(workspaceId, offer.token);
-                        await refresh();
-                      })
-                    }
-                  >
-                    {t('e2ee.team.revoke')}
-                  </Button>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </Card.Root>
   );
@@ -1017,8 +979,6 @@ export function E2eeTeamSettingsHost(props: {
   accountId: string;
   onOpenBilling?: () => void;
   onRefreshBilling?: () => Promise<unknown>;
-  labels?: ReadonlyMap<string, string>;
-  profiles?: ReadonlyMap<string, { name: string | null }>;
   onMembersChanged?: () => Promise<void>;
   /** Supplied by a live verified ledger owner; replaces this host's ledger polling. */
   ledgerVersion?: string;
@@ -1027,7 +987,7 @@ export function E2eeTeamSettingsHost(props: {
 }
 type HostState =
   | { kind: 'loading'; runtime: E2eeWorkspaceRuntime }
-  | { kind: 'ready'; runtime: E2eeWorkspaceRuntime; role: string; members: Member[] }
+  | { kind: 'ready'; runtime: E2eeWorkspaceRuntime }
   | { kind: 'desktop-required'; runtime: E2eeWorkspaceRuntime }
   | { kind: 'hidden'; runtime: E2eeWorkspaceRuntime }
   | { kind: 'error'; runtime: E2eeWorkspaceRuntime };
@@ -1035,8 +995,6 @@ type HostState =
 function TeamHostSession({
   runtime,
   workspaceId,
-  labels,
-  profiles,
   onOpenBilling,
   onRefreshBilling,
   onMembersChanged,
@@ -1044,8 +1002,6 @@ function TeamHostSession({
 }: {
   runtime?: E2eeWorkspaceRuntime;
   workspaceId: string;
-  labels?: ReadonlyMap<string, string>;
-  profiles?: ReadonlyMap<string, { name: string | null }>;
   onOpenBilling?: () => void;
   onRefreshBilling?: () => Promise<unknown>;
   onMembersChanged?: () => Promise<void>;
@@ -1079,23 +1035,9 @@ function TeamHostSession({
           setState({ kind: 'desktop-required', runtime });
           return;
         }
-        const history = hostLedgerHistory(view, latestHistory);
-        latestHistory = history;
-        setState({
-          kind: 'ready',
-          runtime,
-          role: status.memberRole!,
-          members: Array.from(history.view.inspectState().members.entries()).map(
-            ([membershipId, member], index) => ({
-              membershipId,
-              role: member.role,
-              name:
-                labels?.get(membershipId) ??
-                profiles?.get(bytesToHex(member.userId.toBytes()))?.name ??
-                t('e2ee.team.memberNumber', { number: index + 1 }),
-            })
-          ),
-        });
+        // Verify before offering management; the page's own reader shows the members.
+        latestHistory = hostLedgerHistory(view, latestHistory);
+        setState({ kind: 'ready', runtime });
       } catch {
         if (!stopped) setState({ kind: 'error', runtime });
       } finally {
@@ -1107,7 +1049,7 @@ function TeamHostSession({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [runtime, workspaceId, labels, profiles, t, revision, ledgerVersion]);
+  }, [runtime, workspaceId, revision, ledgerVersion]);
   if (!runtime) {
     return (
       <Card.Root data-testid="e2ee-team-host-desktop-required">
@@ -1166,8 +1108,6 @@ function TeamHostSession({
     <E2eeTeamSettings
       runtime={runtime}
       workspaceId={workspaceId}
-      canPromote={active.role === 'owner'}
-      members={active.members}
       onOpenBilling={onOpenBilling}
       onRefreshBilling={onRefreshBilling}
       onMembersChanged={async () => {

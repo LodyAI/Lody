@@ -43,6 +43,7 @@ import { Route as WorkspaceNameAuthSettingsIndexRouteImport } from './routes/$wo
 import { Route as WorkspaceNameAuthSettingsAgentConfigRouteImport } from './routes/$workspaceName/_auth/settings/agent-config';
 import { Route as WorkspaceNameAuthSettingsAgentsRouteImport } from './routes/$workspaceName/_auth/settings/agents';
 import { Route as WorkspaceNameAuthSettingsDevicesRouteImport } from './routes/$workspaceName/_auth/settings/devices';
+import { Route as WorkspaceNameAuthSettingsEncryptionRouteImport } from './routes/$workspaceName/_auth/settings/encryption';
 import { Route as WorkspaceNameAuthSettingsMachinesRouteImport } from './routes/$workspaceName/_auth/settings/machines';
 import { Route as WorkspaceNameAuthSettingsMyMachinesRouteImport } from './routes/$workspaceName/_auth/settings/my-machines';
 import { Route as WorkspaceNameAuthSettingsProjectsRouteImport } from './routes/$workspaceName/_auth/settings/projects';
@@ -351,6 +352,14 @@ const WorkspaceNameAuthSettingsDevicesRoute = WorkspaceNameAuthSettingsDevicesRo
   path: '/devices',
   getParentRoute: () => WorkspaceNameAuthSettingsRoute,
 } as any);
+const WorkspaceNameAuthSettingsEncryptionRoute =
+  WorkspaceNameAuthSettingsEncryptionRouteImport.update({
+    id: '/encryption',
+    path: '/encryption',
+    getParentRoute: () => WorkspaceNameAuthSettingsRoute,
+  } as any).lazy(() =>
+    import('./routes/$workspaceName/_auth/settings/encryption.lazy').then((d) => d.Route)
+  );
 const WorkspaceNameAuthSettingsGeneralLazyRoute =
   WorkspaceNameAuthSettingsGeneralLazyRouteImport.update({
     id: '/general',
@@ -530,6 +539,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/agent-config': typeof WorkspaceNameAuthSettingsAgentConfigRoute;
   '/$workspaceName/settings/agents': typeof WorkspaceNameAuthSettingsAgentsRoute;
   '/$workspaceName/settings/devices': typeof WorkspaceNameAuthSettingsDevicesRoute;
+  '/$workspaceName/settings/encryption': typeof WorkspaceNameAuthSettingsEncryptionRoute;
   '/$workspaceName/settings/machines': typeof WorkspaceNameAuthSettingsMachinesRoute;
   '/$workspaceName/settings/my-machines': typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   '/$workspaceName/settings/projects': typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -590,6 +600,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/agent-config': typeof WorkspaceNameAuthSettingsAgentConfigRoute;
   '/$workspaceName/settings/agents': typeof WorkspaceNameAuthSettingsAgentsRoute;
   '/$workspaceName/settings/devices': typeof WorkspaceNameAuthSettingsDevicesRoute;
+  '/$workspaceName/settings/encryption': typeof WorkspaceNameAuthSettingsEncryptionRoute;
   '/$workspaceName/settings/machines': typeof WorkspaceNameAuthSettingsMachinesRoute;
   '/$workspaceName/settings/my-machines': typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   '/$workspaceName/settings/projects': typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -655,6 +666,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/agent-config': typeof WorkspaceNameAuthSettingsAgentConfigRoute;
   '/$workspaceName/_auth/settings/agents': typeof WorkspaceNameAuthSettingsAgentsRoute;
   '/$workspaceName/_auth/settings/devices': typeof WorkspaceNameAuthSettingsDevicesRoute;
+  '/$workspaceName/_auth/settings/encryption': typeof WorkspaceNameAuthSettingsEncryptionRoute;
   '/$workspaceName/_auth/settings/machines': typeof WorkspaceNameAuthSettingsMachinesRoute;
   '/$workspaceName/_auth/settings/my-machines': typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   '/$workspaceName/_auth/settings/projects': typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -720,6 +732,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/agent-config'
     | '/$workspaceName/settings/agents'
     | '/$workspaceName/settings/devices'
+    | '/$workspaceName/settings/encryption'
     | '/$workspaceName/settings/machines'
     | '/$workspaceName/settings/my-machines'
     | '/$workspaceName/settings/projects'
@@ -780,6 +793,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/agent-config'
     | '/$workspaceName/settings/agents'
     | '/$workspaceName/settings/devices'
+    | '/$workspaceName/settings/encryption'
     | '/$workspaceName/settings/machines'
     | '/$workspaceName/settings/my-machines'
     | '/$workspaceName/settings/projects'
@@ -844,6 +858,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/agent-config'
     | '/$workspaceName/_auth/settings/agents'
     | '/$workspaceName/_auth/settings/devices'
+    | '/$workspaceName/_auth/settings/encryption'
     | '/$workspaceName/_auth/settings/machines'
     | '/$workspaceName/_auth/settings/my-machines'
     | '/$workspaceName/_auth/settings/projects'
@@ -1193,6 +1208,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceNameAuthSettingsDevicesRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
+    '/$workspaceName/_auth/settings/encryption': {
+      id: '/$workspaceName/_auth/settings/encryption';
+      path: '/encryption';
+      fullPath: '/$workspaceName/settings/encryption';
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsEncryptionRouteImport;
+      parentRoute: typeof WorkspaceNameAuthSettingsRoute;
+    };
     '/$workspaceName/_auth/settings/general': {
       id: '/$workspaceName/_auth/settings/general';
       path: '/general';
@@ -1352,6 +1374,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsAgentConfigRoute: typeof WorkspaceNameAuthSettingsAgentConfigRoute;
   WorkspaceNameAuthSettingsAgentsRoute: typeof WorkspaceNameAuthSettingsAgentsRoute;
   WorkspaceNameAuthSettingsDevicesRoute: typeof WorkspaceNameAuthSettingsDevicesRoute;
+  WorkspaceNameAuthSettingsEncryptionRoute: typeof WorkspaceNameAuthSettingsEncryptionRoute;
   WorkspaceNameAuthSettingsMachinesRoute: typeof WorkspaceNameAuthSettingsMachinesRoute;
   WorkspaceNameAuthSettingsMyMachinesRoute: typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   WorkspaceNameAuthSettingsProjectsRoute: typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -1383,6 +1406,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsAgentConfigRoute: WorkspaceNameAuthSettingsAgentConfigRoute,
   WorkspaceNameAuthSettingsAgentsRoute: WorkspaceNameAuthSettingsAgentsRoute,
   WorkspaceNameAuthSettingsDevicesRoute: WorkspaceNameAuthSettingsDevicesRoute,
+  WorkspaceNameAuthSettingsEncryptionRoute: WorkspaceNameAuthSettingsEncryptionRoute,
   WorkspaceNameAuthSettingsMachinesRoute: WorkspaceNameAuthSettingsMachinesRoute,
   WorkspaceNameAuthSettingsMyMachinesRoute: WorkspaceNameAuthSettingsMyMachinesRoute,
   WorkspaceNameAuthSettingsProjectsRoute: WorkspaceNameAuthSettingsProjectsRoute,
