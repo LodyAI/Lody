@@ -145,7 +145,7 @@ export const connectV2WireDriver = (
   target: V2ConnectTarget,
   callbacks: V2ClientHostCallbacks
 ): V2WireConnection => {
-  const enqueueUpdate = createSerialQueue();
+  const updates = createSerialQueue();
   let mcpOverAcpProvider: v2.McpOverAcpProvider | null = null;
   const getMcpProvider = (): v2.McpOverAcpProvider => {
     mcpOverAcpProvider ??= new v2.McpOverAcpProvider();
@@ -156,7 +156,7 @@ export const connectV2WireDriver = (
   let app = v2
     .client({ name: 'lody-cli' })
     .onNotification(v2.methods.client.session.update, ({ params }) =>
-      enqueueUpdate(() => callbacks.sessionUpdate(params))
+      updates.enqueue(() => callbacks.sessionUpdate(params))
     )
     .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
