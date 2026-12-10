@@ -665,14 +665,13 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
           `Unexpected Linux sandbox errors: ${JSON.stringify(sandboxErrors)}`
         )
       }
-      const sandboxFailProbe = spawnSync(
-        process.execPath,
-        [entry, '--standalone', '--no-session-title'],
-        {
+      const degradedProbe = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [entry, '--standalone', '--no-session-title'], {
           cwd: workDir,
           env: {
             PATH: process.env.PATH,
             HOME: root,
+            LANG: 'en_US.UTF-8',
             SORBET_DATA_DIR: dataDir,
             SORBET_OBSERVABILITY_RECORDING: 'false',
             SORBET_OBSERVABILITY_CONFIG: '',
@@ -681,18 +680,69 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
             NO_PROXY: 'localhost,127.0.0.1',
             NODE_PATH: ''
           },
-          input: '',
-          encoding: 'utf8',
-          timeout: 20000
-        }
-      )
-      assert.notEqual(sandboxFailProbe.status, 0)
+          stdio: ['pipe', 'pipe', 'pipe']
+        })
+        let buffer = ''
+        let stderr = ''
+        let settled = false
+        let initResponse = null
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          if (!settled) {
+            settled = true
+            reject(new Error(`Timed out waiting for degraded Sorbet ACP initialize: ${stderr}`))
+          }
+        }, 20000)
+        child.stdout.on('data', (chunk) => {
+          buffer += chunk.toString()
+          let newlineIndex
+          while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, newlineIndex).trim()
+            buffer = buffer.slice(newlineIndex + 1)
+            if (!line) continue
+            const msg = JSON.parse(line)
+            if (msg.id === 1) {
+              initResponse = msg
+              child.stdin.end()
+            }
+          }
+        })
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString()
+        })
+        child.on('error', (error) => {
+          clearTimeout(timer)
+          if (!settled) {
+            settled = true
+            reject(error)
+          }
+        })
+        child.on('close', (code) => {
+          clearTimeout(timer)
+          if (settled) return
+          settled = true
+          resolve({ code, stderr, initResponse })
+        })
+        child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: 1, clientCapabilities: {} }
+          })}\n`
+        )
+      })
+      assert.equal(degradedProbe.code, 0, degradedProbe.stderr)
+      assert.equal(degradedProbe.initResponse?.result?.agentInfo?.name, 'sorbet-acp')
+      assert.equal(degradedProbe.initResponse?.result?.agentInfo?.version, sorbetPkg.version)
       assert.equal(
-        sandboxFailProbe.stderr.includes('Required OS sandbox is unavailable'),
+        degradedProbe.stderr.includes(
+          'OS sandboxing is unavailable on this machine; sessions will run without sandboxing'
+        ),
         true,
-        sandboxFailProbe.stderr
+        degradedProbe.stderr
       )
-      assert.equal(/^\s*TypeError:/m.test(sandboxFailProbe.stderr), false, sandboxFailProbe.stderr)
+      assert.equal(/^\s*TypeError:/m.test(degradedProbe.stderr), false, degradedProbe.stderr)
     }
 
     for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js']) {
