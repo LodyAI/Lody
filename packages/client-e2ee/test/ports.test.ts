@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { ledgerSignerFor } from './ledger-signer';
+import { memoryLocks } from './memory-locks';
 import { Effect, Layer, Result } from 'effect';
 import { Bytes, signGenesisRecord } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -15,6 +16,7 @@ import {
 beforeEach(() => {
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+  vi.stubGlobal('navigator', { locks: memoryLocks() });
 });
 afterEach(() => {
   vi.unstubAllGlobals();
