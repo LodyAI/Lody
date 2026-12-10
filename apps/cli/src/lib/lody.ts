@@ -801,6 +801,7 @@ export class Lody {
 
   private async ensureBuiltinAgentConfigs(cliTypes: CliType[]): Promise<boolean> {
     const agentStore = this.documentManager.getMachineAgentStore();
+    if (agentStore?.migrated) await this.documentManager.removeImportedAgentRecords();
     if (agentStore?.damaged || (cliTypes.length === 0 && agentStore?.migrated !== false)) {
       return true;
     }
