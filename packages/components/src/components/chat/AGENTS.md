@@ -115,7 +115,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - The ACP provider cycle command uses the same single-machine scope as the visible
   provider menu. Never cycle all workspace configs while retaining the old machine id.
 - Home starts folded; Now/Week is local. Stage-fit Now priorities; keep Week
-  tiles hand-placed, empty-safe. Honor reduced motion; load Now-only Codex forecast.
+  tiles hand-placed, empty-safe. Honor reduced motion.
   [Contract](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md).
 - Mobile composer pickers rely on `MobileInlinePicker` plus
   `MobileInlinePickerRowSlot` so dropdown panels project to a full-row slot,

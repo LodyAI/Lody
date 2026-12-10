@@ -1,6 +1,7 @@
 # 区分 Provider 额度、预测与管理操作
 
 Status: implemented
+Archived: 2026-12-10
 Translation: current
 PR: https://github.com/LodyAI/Lody/pull/1407
 

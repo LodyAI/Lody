@@ -1,6 +1,7 @@
 # Codex 已安排重置兼容修复
 
 Status: implemented
+Archived: 2026-12-10
 Translation: current
 PR: https://github.com/LodyAI/Lody/pull/1209
 

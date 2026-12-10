@@ -23,10 +23,6 @@ import {
   type AcpModelOptionsRefreshProgress,
 } from '../src/hooks/use-refresh-machine-acp-capabilities';
 import { initI18n } from '../src/i18n';
-import {
-  createCodexResetForecastStore,
-  setCodexResetForecastStoreForTests,
-} from '../src/lib/codex-reset-forecast-store';
 
 const machineId = 'machine-test' as MachineId;
 const machine: MachineViewMeta = {
@@ -64,7 +60,6 @@ describe('ProviderRow reauthentication', () => {
     act(() => root.unmount());
     container.remove();
     vi.restoreAllMocks();
-    setCodexResetForecastStoreForTests(null);
   });
 
   const renderConfig = async (config: AgentConfigMeta) => {
@@ -166,33 +161,10 @@ describe('ProviderRow reauthentication', () => {
     }
   );
 
-  // Asserts on rendered text rather than a mocked panel: the row must not grow a
-  // sign-in affordance again, whichever component would provide it.
-  const hasSignInAction = () =>
-    Array.from(container.querySelectorAll('button')).some((button) =>
-      button.textContent?.includes('Sign in')
-    );
-
-  it('loads the forecast only after its direct action is selected', async () => {
-    const store = createCodexResetForecastStore({
-      fetchStatus: async () => ({
-        status: { watch: null, scheduledReset: null, latestReset: null },
-        etag: null,
-        maxAgeMs: 60_000,
-      }),
-    });
-    setCodexResetForecastStoreForTests(store);
+  it('does not render a reset forecast or quota details action for Codex providers', async () => {
     await renderConfig(makeConfig({ cliType: 'builtin', agentType: 'codex' }));
-    expect(store.getState().status).toBe('idle');
-    expect(container.textContent).toContain('Reset forecast');
+    expect(container.textContent).not.toContain('Reset forecast');
     expect(container.textContent).not.toContain('Quota details');
-    const forecast = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Reset forecast'
-    );
-    expect(forecast).toBeDefined();
-    await act(async () => forecast?.click());
-    expect(store.getState().status).toBe('ready');
-    expect(document.body.textContent).toContain('No reset forecast right now.');
   });
 });
 

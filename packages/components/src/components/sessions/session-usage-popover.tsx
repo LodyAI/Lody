@@ -18,10 +18,6 @@ import { getServerNow, type AgentConfigId, type SessionContextWindowUsage } from
 import { Spinner } from '@lody/ui/spinner';
 
 import { Button } from '@lody/ui/button';
-import {
-  CodexResetForecastDialogHost,
-  CodexResetForecastUsageRow,
-} from '@/components/codex-reset/codex-reset-forecast-entry';
 import { Popover } from '@lody/ui/popover';
 import { Progress } from '@lody/ui/progress';
 import { Separator } from '@lody/ui/separator';
@@ -48,13 +44,6 @@ export type SessionUsagePopoverProps = {
   modelLabel?: string | null;
   isContextCompacting?: boolean;
   showRateLimitWithoutContext?: boolean;
-  /**
-   * Eligibility for the third-party Codex reset forecast, decided by the caller
-   * from `canShowCodexResetForecast` with the provider's full config. False
-   * keeps the row unmounted, so a non-Codex composer makes no request and pays
-   * for no clock tick.
-   */
-  showCodexResetForecast?: boolean;
   className?: string;
   xstyle?: stylex.StyleXStyles;
 };
@@ -69,12 +58,10 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   modelLabel,
   isContextCompacting = false,
   showRateLimitWithoutContext = false,
-  showCodexResetForecast = false,
   className,
   xstyle,
 }: SessionUsagePopoverProps) {
   const { t, i18n } = useTranslation();
-  const [isForecastOpen, setIsForecastOpen] = useState(false);
   const [pendingRefresh, setPendingRefresh] = useState<{
     promise: Promise<boolean>;
     trigger: NonNullable<SessionUsagePopoverProps['onRefreshQuota']>;
@@ -145,166 +132,150 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       });
 
   return (
-    <>
-      <Popover.Root
-        onOpenChange={(open) => {
-          if (open && onRefreshQuota) {
-            setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
-          }
-        }}
-      >
-        <Popover.Trigger
-          render={
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              xstyle={[styles.trigger, xstyle]}
-              className={className}
-              aria-label={triggerLabel}
-              title={triggerLabel}
-            >
-              {isContextCompacting ? (
-                <>
-                  <Spinner diameter="calc(var(--spacing) * 3.5)" aria-hidden="true" />
-                  <span {...stylex.props(styles.tiny)}>
-                    {t('sessions.usage.compacting', 'Compacting')}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <UsageRing value={triggerValue ?? 0} />
-                  <span {...stylex.props(styles.mono, styles.tiny)}>{roundedTriggerValue}%</span>
-                </>
-              )}
-            </Button>
-          }
-        />
-        <Popover.Content
-          side="top"
-          align="start"
-          sideOffset={8}
-          aria-label={t('sessions.usage.title', 'Usage')}
-          xstyle={styles.content}
-        >
-          {isContextCompacting ? (
-            <div>
-              <div {...stylex.props(styles.sectionLabel, styles.stack2)}>
-                {t('sessions.usage.context', 'Context')}
-              </div>
-              <div {...stylex.props(styles.compacting)}>
-                <Spinner
-                  diameter="calc(var(--spacing) * 3.5)"
-                  {...stylex.props(styles.spinnerMuted)}
-                />
-                <span>{t('sessions.usage.compactingContext', 'Compacting context')}</span>
-              </div>
-            </div>
-          ) : context ? (
-            <UsageMeter
-              label={t('sessions.usage.context', 'Context')}
-              value={context.usedPercentage}
-              detail={`${formatCompactNumber(context.usedTokens, intlLocale)} / ${formatCompactNumber(
-                context.contextWindow,
-                intlLocale
-              )}`}
-            />
-          ) : null}
-
-          {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
-            <Separator {...stylex.props(styles.separator)} />
-          ) : null}
-
-          {hasRateLimitDetails ? (
-            <div>
-              <div {...stylex.props(styles.sectionLabel, styles.truncate, styles.stack25)}>
-                {resolvedModelLabel}
-              </div>
-              {hasRateLimit ? (
-                rateLimitWindows.map((window, index) => (
-                  <UsageMeter
-                    key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
-                    className={stylex.props(styles.stack25).className}
-                    label={formatAgentRateLimitWindowLabel(
-                      window,
-                      formatWindowLabel(window.windowDurationSeconds),
-                      t
-                    )}
-                    value={window.usedPercent}
-                    detail={
-                      window.resetsAtEpochSeconds ? (
-                        <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
-                      ) : null
-                    }
-                  />
-                ))
-              ) : (
-                <div {...stylex.props(styles.unavailable, styles.stack25)}>
-                  {t(
-                    'sessions.usage.unavailable',
-                    'The provider did not report usage for this plan'
-                  )}
-                </div>
-              )}
-              {wallet ? (
-                <div {...stylex.props(styles.wallet, styles.stack25)}>
-                  <div {...stylex.props(styles.walletRow, styles.stack1)}>
-                    <span {...stylex.props(styles.muted)}>
-                      {t('sessions.usage.extraBalance', 'Extra usage balance')}
-                    </span>
-                    <span {...stylex.props(styles.mono)}>
-                      {formatMoney(wallet.balanceCents, wallet.currency, intlLocale)}
-                    </span>
-                  </div>
-                  <div {...stylex.props(styles.walletRow, styles.stack1)}>
-                    <span {...stylex.props(styles.muted)}>
-                      {t('sessions.usage.monthlySpend', 'Monthly spend')}
-                    </span>
-                    <span {...stylex.props(styles.mono)}>
-                      {formatMoney(wallet.monthlyUsedCents, wallet.currency, intlLocale)}
-                      {wallet.monthlyChargeLimitEnabled
-                        ? ` / ${formatMoney(
-                            wallet.monthlyChargeLimitCents,
-                            wallet.currency,
-                            intlLocale
-                          )}`
-                        : ''}
-                    </span>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-          {showRefreshFeedback ? (
-            <div
-              role="status"
-              {...stylex.props(styles.refreshInline, hasRateLimitDetails && styles.refreshStatus)}
-            >
-              <Spinner
-                diameter="calc(var(--spacing) * 3)"
-                {...stylex.props(styles.spinnerMuted)}
-                aria-hidden="true"
-              />
-              <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
-            </div>
-          ) : null}
-
-          {/* Codex only, and only while a forecast is in force: why the limits
-            above may reset sooner than their own countdown suggests. */}
-          <CodexResetForecastUsageRow
-            enabled={showCodexResetForecast}
-            onOpen={() => setIsForecastOpen(true)}
-          />
-        </Popover.Content>
-      </Popover.Root>
-      {/* Hosted outside the popover on purpose: opening the dialog dismisses the
-          popover, which would unmount a dialog rendered inside its content. */}
-      <CodexResetForecastDialogHost
-        enabled={showCodexResetForecast}
-        open={isForecastOpen}
-        onOpenChange={setIsForecastOpen}
+    <Popover.Root
+      onOpenChange={(open) => {
+        if (open && onRefreshQuota) {
+          setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
+        }
+      }}
+    >
+      <Popover.Trigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="small"
+            xstyle={[styles.trigger, xstyle]}
+            className={className}
+            aria-label={triggerLabel}
+            title={triggerLabel}
+          >
+            {isContextCompacting ? (
+              <>
+                <Spinner diameter="calc(var(--spacing) * 3.5)" aria-hidden="true" />
+                <span {...stylex.props(styles.tiny)}>
+                  {t('sessions.usage.compacting', 'Compacting')}
+                </span>
+              </>
+            ) : (
+              <>
+                <UsageRing value={triggerValue ?? 0} />
+                <span {...stylex.props(styles.mono, styles.tiny)}>{roundedTriggerValue}%</span>
+              </>
+            )}
+          </Button>
+        }
       />
-    </>
+      <Popover.Content
+        side="top"
+        align="start"
+        sideOffset={8}
+        aria-label={t('sessions.usage.title', 'Usage')}
+        xstyle={styles.content}
+      >
+        {isContextCompacting ? (
+          <div>
+            <div {...stylex.props(styles.sectionLabel, styles.stack2)}>
+              {t('sessions.usage.context', 'Context')}
+            </div>
+            <div {...stylex.props(styles.compacting)}>
+              <Spinner
+                diameter="calc(var(--spacing) * 3.5)"
+                {...stylex.props(styles.spinnerMuted)}
+              />
+              <span>{t('sessions.usage.compactingContext', 'Compacting context')}</span>
+            </div>
+          </div>
+        ) : context ? (
+          <UsageMeter
+            label={t('sessions.usage.context', 'Context')}
+            value={context.usedPercentage}
+            detail={`${formatCompactNumber(context.usedTokens, intlLocale)} / ${formatCompactNumber(
+              context.contextWindow,
+              intlLocale
+            )}`}
+          />
+        ) : null}
+
+        {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
+          <Separator {...stylex.props(styles.separator)} />
+        ) : null}
+
+        {hasRateLimitDetails ? (
+          <div>
+            <div {...stylex.props(styles.sectionLabel, styles.truncate, styles.stack25)}>
+              {resolvedModelLabel}
+            </div>
+            {hasRateLimit ? (
+              rateLimitWindows.map((window, index) => (
+                <UsageMeter
+                  key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
+                  className={stylex.props(styles.stack25).className}
+                  label={formatAgentRateLimitWindowLabel(
+                    window,
+                    formatWindowLabel(window.windowDurationSeconds),
+                    t
+                  )}
+                  value={window.usedPercent}
+                  detail={
+                    window.resetsAtEpochSeconds ? (
+                      <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
+                    ) : null
+                  }
+                />
+              ))
+            ) : (
+              <div {...stylex.props(styles.unavailable, styles.stack25)}>
+                {t(
+                  'sessions.usage.unavailable',
+                  'The provider did not report usage for this plan'
+                )}
+              </div>
+            )}
+            {wallet ? (
+              <div {...stylex.props(styles.wallet, styles.stack25)}>
+                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+                  <span {...stylex.props(styles.muted)}>
+                    {t('sessions.usage.extraBalance', 'Extra usage balance')}
+                  </span>
+                  <span {...stylex.props(styles.mono)}>
+                    {formatMoney(wallet.balanceCents, wallet.currency, intlLocale)}
+                  </span>
+                </div>
+                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+                  <span {...stylex.props(styles.muted)}>
+                    {t('sessions.usage.monthlySpend', 'Monthly spend')}
+                  </span>
+                  <span {...stylex.props(styles.mono)}>
+                    {formatMoney(wallet.monthlyUsedCents, wallet.currency, intlLocale)}
+                    {wallet.monthlyChargeLimitEnabled
+                      ? ` / ${formatMoney(
+                          wallet.monthlyChargeLimitCents,
+                          wallet.currency,
+                          intlLocale
+                        )}`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {showRefreshFeedback ? (
+          <div
+            role="status"
+            {...stylex.props(styles.refreshInline, hasRateLimitDetails && styles.refreshStatus)}
+          >
+            <Spinner
+              diameter="calc(var(--spacing) * 3)"
+              {...stylex.props(styles.spinnerMuted)}
+              aria-hidden="true"
+            />
+            <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
+          </div>
+        ) : null}
+      </Popover.Content>
+    </Popover.Root>
   );
 });
 

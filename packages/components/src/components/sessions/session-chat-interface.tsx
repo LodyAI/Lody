@@ -1020,7 +1020,6 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
 import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
 type ActionId = 'copy-path';
@@ -3346,16 +3345,6 @@ export const SessionChatInterface = memo(
       [agentSwitch.resolveComposerAgent, queuedEdit]
     );
     const composerTarget = composerAgent.target;
-    // Same guard as the rate limits below: wait for the config to resolve, then
-    // judge on the full provider identity. `cliType`/`agentType` alone would let
-    // a Codex-compatible provider behind a custom key show OpenAI's forecast.
-    const showCodexResetForecast =
-      (!composerTarget.agentConfigId || !!composerTarget.agentConfig) &&
-      canShowCodexResetForecast({
-        cliType: composerTarget.cliType,
-        agentType: composerTarget.agentType,
-        config: composerTarget.agentConfig,
-      });
     const sessionRateLimits =
       (!composerTarget.agentConfigId || composerTarget.agentConfig) &&
       canShowSubscriptionRateLimits({
@@ -9125,7 +9114,6 @@ export const SessionChatInterface = memo(
                                 })}
                             rateLimits={sessionRateLimits}
                             quotaConfig={composerTarget.agentConfig}
-                            showCodexResetForecast={showCodexResetForecast}
                             isContextCompacting={isContextCompacting}
                             configOptionSelectors={
                               queuedEdit

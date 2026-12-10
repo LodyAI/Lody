@@ -13,16 +13,6 @@ import {
  */
 const HOME_WEEK_USAGE_WINDOWS = 2;
 
-/** A Codex reset the forecast knows about, already worded and timed for display. */
-export type HomeWeekForecast = {
-  /** "Reset forecast" or "Reset scheduled". */
-  title: string;
-  /** Whole percent; null for a scheduled reset, which has no probability. */
-  chancePercent: number | null;
-  /** When it is expected, in the viewer's time zone. */
-  when: string;
-};
-
 /** Whose plan: one provider configuration on the selected machine. */
 export type HomeWeekUsageSource = {
   /** The agent configuration's id. */
@@ -37,8 +27,6 @@ export type HomeWeekUsageSource = {
 export type HomeWeekUsageOption = {
   source: HomeWeekUsageSource;
   usage: HomeWeekUsage;
-  /** A first-party Codex provider, so the third-party reset forecast applies to it. */
-  codexForecast: boolean;
 };
 
 export type HomeWeekUsage = {

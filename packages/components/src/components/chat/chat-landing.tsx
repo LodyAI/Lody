@@ -550,7 +550,6 @@ import {
 import { getChatComposerPromptPlaceholderKey } from '@/lib/chat-composer-placeholder';
 import { selectPastedClipboardFiles, splitImageAndFileAttachments } from '@/lib/file-drop';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { buildHomeWeekUsage, type HomeWeekUsageOption } from '@/lib/home-week-usage';
 import { createMachinePairing } from '@/lib/cli-api-key';
 import type { SessionContextType } from './context-switch';
@@ -2317,15 +2316,6 @@ function WorkspaceChatLanding({
     })
       ? selectedMachine?.raceLimits
       : undefined;
-  // The landing knows the picked provider's full config, so eligibility is
-  // decided here rather than from `cliType`/`agentType` further down.
-  const showCodexResetForecast =
-    !!selectedConfig &&
-    canShowCodexResetForecast({
-      cliType: selectedConfig.cliType,
-      agentType: selectedConfig.agentType,
-      config: selectedConfig,
-    });
   // A row on the new-chat page's "now" board opens its session, as a sidebar row does.
   const handleOpenHomeSession = useCallback(
     (sessionId: string) => {
@@ -2369,11 +2359,6 @@ function WorkspaceChatLanding({
                 name: config.name,
               },
               usage,
-              codexForecast: canShowCodexResetForecast({
-                cliType: config.cliType,
-                agentType: config.agentType,
-                config,
-              }),
             },
           ]
         : [];
@@ -5160,7 +5145,6 @@ function WorkspaceChatLanding({
           agentConfigId={selectedConfig?.id}
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
-          showCodexResetForecast={showCodexResetForecast}
           showRateLimitWithoutContext
         />
       </div>
@@ -5398,7 +5382,6 @@ function WorkspaceChatLanding({
           agentConfigId={selectedConfig?.id}
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
-          showCodexResetForecast={showCodexResetForecast}
           showRateLimitWithoutContext
           xstyle={landingStyles.usageTrigger}
         />

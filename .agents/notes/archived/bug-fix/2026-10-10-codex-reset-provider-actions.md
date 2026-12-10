@@ -1,6 +1,7 @@
 # Separate Provider quota, forecasts, and management
 
 Status: implemented
+Archived: 2026-12-10
 Translation: current
 PR: https://github.com/LodyAI/Lody/pull/1407
 
