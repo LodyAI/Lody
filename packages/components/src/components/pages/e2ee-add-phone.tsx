@@ -63,6 +63,8 @@ type Session = {
 };
 
 const POLL_MS = 3000;
+/** A phone withdraws its own request just before the one under this code arrives. */
+const UNEXPECTED_MS = 30_000;
 
 /** Refusals after which this code is dead, worded for the computer that shows it. */
 function endedReason(error: unknown): string | null {
@@ -74,7 +76,17 @@ function endedReason(error: unknown): string | null {
   return null;
 }
 
-function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => void) {
+function useAddPhone({
+  runtime,
+  open,
+  onOpenChange,
+  onAdded,
+  expected = true,
+}: Parameters<typeof E2eeAddPhoneDialog>[0]) {
+  const unexpectedSince = useRef<number | null>(null);
+  useEffect(() => {
+    unexpectedSince.current = open && !expected ? Date.now() : null;
+  }, [open, expected]);
   const [phase, setPhase] = useState<Phase>({ kind: 'creating' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -165,7 +177,12 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
           return;
         }
         setError(null);
-        if (!preview) return;
+        if (!preview) {
+          // Decided on a successful read, so a request that arrived is never closed unseen.
+          const since = unexpectedSince.current;
+          if (since !== null && Date.now() - since >= UNEXPECTED_MS) onOpenChange(false);
+          return;
+        }
         session.preview = preview;
         setPhase({ kind: 'confirm', offer, preview });
       } catch (failure) {
@@ -262,6 +279,9 @@ export function E2eeAddPhoneDialog(props: {
   onAdded?: () => void;
   /** Other ways to continue, shown under the code until a phone scanned it. */
   alternatives?: ReactNode;
+  /** False once the phone this code was opened for stopped asking: unless its request
+   * arrives under the code shortly, the dialog closes. */
+  expected?: boolean;
 }) {
   return (
     <Dialog.Root open={props.open} onOpenChange={(open) => props.onOpenChange(open)}>
@@ -270,16 +290,11 @@ export function E2eeAddPhoneDialog(props: {
   );
 }
 
-function AddPhoneContent({
-  open,
-  onOpenChange,
-  runtime,
-  onAdded,
-  alternatives,
-}: Parameters<typeof E2eeAddPhoneDialog>[0]) {
+function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
+  const { onOpenChange, alternatives } = props;
   const { t } = useTranslation();
   const { phase, busy, error, excluded, refused, secondsLeft, begin, allow, refuse, toggle } =
-    useAddPhone(runtime, open, onAdded);
+    useAddPhone(props);
   const panel = useRef<HTMLDivElement>(null);
   const complete =
     phase.kind === 'done' && phase.result.workspaces.every((item) => item.outcome === 'admitted');

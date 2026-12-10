@@ -65,7 +65,6 @@ it('a code the approver shows is used up once the service holds it for anyone', 
   });
   const shown = await failure(relay.submit({ ...submission, direction: 'approver-shows' }));
   expect(accountPairingErrorCode(shown)).toBe('pairing-used');
-  // This device's own code stays retryable: its claim reports how the request ended.
   expect(accountPairingErrorCode(await failure(relay.submit(submission)))).toBeNull();
 });
 

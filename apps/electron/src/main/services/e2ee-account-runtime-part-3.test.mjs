@@ -1376,6 +1376,7 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
     }
   }
   const submitted = []
+  const declined = []
   const desktop = await nativeAccountFixture(t)
   const client = {
     history: ({ workspaceId }) => Effect.promise(() => ledgerPage(workspaceId)),
@@ -1412,6 +1413,14 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
           expiresAt: request.expiresAt
         }
       }),
+    pairingRead: ({ lookupId }) =>
+      Effect.sync(() => {
+        const index = submitted.findIndex((request) => request.lookupId === lookupId)
+        return index < 0
+          ? null
+          : { ...submitted[index], requestId: `request-${index + 1}`, status: 'pending' }
+      }),
+    pairingDecline: ({ requestId }) => Effect.sync(() => void declined.push(requestId)),
     pairingClaim: () => Effect.succeed({ status: 'pending', approvals: [] })
   }
   const sender = Object.assign(new EventEmitter(), {
@@ -1468,8 +1477,10 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
   )
   // Cancelling with a non-matching lookupId preserves codeOne; matching lookupId cancels it.
   await ipc.cancelAccountPairing({ expectedLookupId: codeTwo.lookupId })
+  assert.deepEqual(declined, [])
   assert.equal((await ipc.accountPairingRequest(hints))?.status, 'waiting')
   await ipc.cancelAccountPairing({ expectedLookupId: codeOne.lookupId })
+  assert.equal(declined.length, 1)
   assert.equal((await ipc.accountPairingRequest(hints))?.status, 'expired')
 
   // Automatic pairing passes workspaceId explicitly and scopes to that single workspace.

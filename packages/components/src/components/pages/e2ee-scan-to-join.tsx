@@ -251,11 +251,15 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
     POLL_MS,
     async () => {
       const current = opening.current;
+      const asked = latest.current;
+      // Reopening already forgot the request the last render still waits for.
+      if (!asked) return;
+      const relevant = () => current?.live && latest.current?.lookupId === asked.lookupId;
       try {
         const state = await runtime.accountPairingRequest!();
-        if (current?.live && state) accept(state);
+        if (relevant() && state) accept(state);
       } catch (failure) {
-        if (current?.live) setError(failureKey(failure));
+        if (relevant()) setError(failureKey(failure));
       }
     },
     subscribe,

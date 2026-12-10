@@ -301,7 +301,8 @@ function phoneHost() {
     accountPairingRequest: async () => host.state,
     cancelAccountPairing: async (input: unknown) => {
       host.cancelled.push(input);
-      host.state = null;
+      // The real host keeps a cancelled request and reports it as expired.
+      if (host.state) host.set({ status: 'expired' });
     },
     cancelAutomaticPairing: async (id: string) => {
       host.withdrawn.push(id);
@@ -438,6 +439,18 @@ describe('phone: scan to join', () => {
     expect(host.cancelled).toEqual([{ expectedLookupId: pairingLookupId(CODE) }]);
     await show(host);
     await tick(0);
+    expect(phase()).toBe('scan');
+  });
+
+  it('reopening after a cancel scans again instead of reporting the cancelled code', async () => {
+    const host = phoneHost();
+    await show(host);
+    await scan();
+    expect(phase()).toBe('waiting');
+    await show(host, false);
+    await tick(0);
+    await show(host);
+    await tick();
     expect(phase()).toBe('scan');
   });
 
@@ -602,6 +615,38 @@ describe("computer: a phone's own request arrives first", () => {
     expect(host.approved).toEqual([]);
     await click('e2ee-add-phone-allow');
     expect(host.approved).toEqual([['w1', 'w2']]);
+  });
+
+  it('closes once the phone stopped asking and nothing arrived under the code', async () => {
+    const host = inboxHost('Lody iOS');
+    await show(host);
+    await tick(60_000);
+    expect(dialog()!.dataset.phase).toBe('showing');
+    host.rows = [];
+    await tick();
+    await tick(20_000);
+    expect(dialog()!.dataset.phase).toBe('showing');
+    // An outage proves nothing about the phone.
+    host.failure = new TypeError('Failed to fetch');
+    await tick(20_000);
+    expect(dialog()!.dataset.phase).toBe('showing');
+    host.failure = null;
+    await tick();
+    await tick();
+    expect(dialog()).toBeNull();
+  });
+
+  it('keeps a request that arrives late in the gap open until it is answered', async () => {
+    const host = inboxHost('Lody iOS');
+    await show(host);
+    host.rows = [];
+    await tick();
+    await tick(25_000);
+    host.request = preview;
+    await tick();
+    await tick(120_000);
+    expect(dialog()!.dataset.phase).toBe('confirm');
+    expect(host.declined).toEqual([]);
   });
 
   it('keeps typing the phone’s code and refusing it one click away', async () => {

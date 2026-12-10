@@ -87,8 +87,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
   e2ee_account_pairing_disabled: 'pairing-unavailable',
   e2ee_account_pairing_rate_limited: 'pairing-rate-limited',
 };
-/** For a code the approver shows. Codes are unique across accounts: another account or
- * device already used this one, or its request ended. Only a new code can succeed. */
+/** An approver-shown code is unique across accounts: once used or ended, only a new one works. */
 const SHOWN_CODE_REFUSALS: Readonly<Record<string, string>> = {
   ...REFUSALS,
   e2ee_account_pairing_conflict: 'pairing-used',

@@ -1062,7 +1062,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
         (client) => client.mutation(api.e2eeAccountPairing.submit, original),
         pairingSummary
       ).pipe(
-        // Another account or device used the approver's code, or it ended: only a new one works.
         Effect.mapError((error) =>
           original.direction === 'approver-shows' &&
           error instanceof BackendError &&

@@ -1023,6 +1023,7 @@ export function E2eeAutomaticPairingInbox({
             if (!open) later();
           }}
           runtime={runtime}
+          expected={requests.some((row) => row.id === showing)}
           alternatives={
             current && (
               <div {...stylex.props(themeStyles.codeAlternatives)}>
