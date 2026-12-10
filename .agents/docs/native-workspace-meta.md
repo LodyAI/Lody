@@ -839,6 +839,46 @@ enforces the same `session-visibility.ts` rules on Session and Preview comment
 reads and writes, and refuses raw renderer imports so the renderer replays its
 unconfirmed IndexedDB backlog through `replayRendererLegacyBacklog`.
 
+## Desktop native Roost sessions
+
+When the connected native engine host advertises `roost_v04` and `roost_sync`
+(`nativeWorkspaceMeta.roostSupported`), desktop renderers read, write, and observe
+Roost-backed Sessions (`historyBackend === 'roost'`) through Main IPC
+([`native-workspace-meta-ipc.ts`](../../apps/electron/src/main/ipc/services/native-workspace-meta-ipc.ts))
+over the shared [`RepoRoostNativeClient`](../../packages/shared/src/node/native-roost-client.ts)
+and [`NativeRoostSessionHandle`](../../packages/shared/src/node/native-roost-session.ts),
+rather than maintaining a browser IndexedDB Roost replica.
+
+- **Admission and backend verification (`admitRoostSession`)**: validates the
+  `sessionId` against `RoostSessionId` (blocking `:`, `\0`, and `comment-*`),
+  admits the workspace (local, plaintext cloud, or encrypted), enforces
+  `assertNativeWriteAllowed` on all write IPCs (`upgradeRequired` throws
+  `e2ee_upgrade_required` before `!mayWrite` throws `native_doc_write_denied`),
+  and verifies Session visibility/editability via `authorizeNativeSessionAccess`.
+  When local Meta lacks the row, holds a local tombstone, or has an unset
+  `historyBackend`, main first checks authoritative SQLite state via
+  `readDocFresh`. In cloud and encrypted workspaces, if SQLite still cannot
+  confirm the backend, main pulls the `meta` room before deciding: a failed pull
+  throws the retryable `native_roost_meta_unpulled` rather than a permanent
+  mismatch, and only a completed pull whose `readDocFresh` row is missing,
+  deleted, or non-Roost throws `native_roost_session_mismatch`.
+- **Author identity and desktop seeds**: `roostAcceptUserTurn` derives
+  `expectedUserId` strictly in main from the admitted account or local snapshot.
+  Account-scoped 32-byte Ed25519 Roost author seeds stay in main (`0o600` files
+  under the native engine data directory) and are never exposed to renderers.
+- **Bounded caching, view buckets, and teardown**: main caches at most 128
+  `NativeRoostSessionHandle` entries in an LRU map keyed by
+  `(workspaceId, accountScope, sessionId)`, protecting entries with
+  `inFlight > 0` or `activeObserverCount() > 0` from eviction. Live
+  subscriptions (`roostObserve`) run under `NativeViews` bucket `roost` (limit
+  64 per window), isolate all `sender.send` pushes, and emit
+  `{ observationId, invalidated: true }` on `nativeWorkspaceMeta.roost` when
+  invalidated. Workspace access loss (`onNativeAccessLost`) closes all cached
+  Roost handles and `RepoRoostNativeClient` adapters for that workspace and
+  prunes unreferenced in-memory seed entries; single-window detach
+  (`onNativeSenderWorkspaceClosed`) fences and invalidates only that window's
+  views and in-flight calls.
+
 ## Slices and budgets
 
 | Slice    | Content                                                                                               | Product-line budget   |

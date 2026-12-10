@@ -160,6 +160,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const { join } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
   const nativeRepo = await import('@lody/shared/node/native-repo')
+  const nativeRoostClient = await import('@lody/shared/node/native-roost-client')
+  const nativeRoostSession = await import('@lody/shared/node/native-roost-session')
   const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
   const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
@@ -181,6 +183,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const hostScript = fileURLToPath(
     new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
   )
+  const localAccessLostListeners = new Set()
+  const localSenderClosedListeners = new Set()
   const meta = await load('./services/native-workspace-meta-ipc.ts', {
     'electron-ipc-decorator': decoratorExports,
     '../ipc-service-deps': {
@@ -210,6 +214,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       connectNativeRepo: (options) =>
         nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir })
     },
+    '@lody/shared/node/native-roost-client': nativeRoostClient,
+    '@lody/shared/node/native-roost-session': nativeRoostSession,
     '@lody/shared/node/native-workspace-meta': nativeMeta,
     '@lody/shared/node/native-conversation-search': nativeConversationSearch,
     '@lody/shared/node/native-flock-docs': nativeFlockDocs,
@@ -227,8 +233,14 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '../../services/native-views': await import('../services/native-views.ts'),
     '../../services/native-encrypted-workspaces': {
       isNativeWorkspaceWiping: () => false,
-      onNativeAccessLost: () => () => {},
-      onNativeSenderWorkspaceClosed: () => () => {}
+      onNativeAccessLost: (listener) => {
+        localAccessLostListeners.add(listener)
+        return () => localAccessLostListeners.delete(listener)
+      },
+      onNativeSenderWorkspaceClosed: (listener) => {
+        localSenderClosedListeners.add(listener)
+        return () => localSenderClosedListeners.delete(listener)
+      }
     }
   })
   const otherIpc = [
@@ -706,6 +718,263 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       ).enabled,
       true
     )
+    for (const listener of localAccessLostListeners) listener('lw_test')
+    assert.equal(await handlers.get('nativeWorkspaceMeta.roostSupported')(primary, scope), true)
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(primary, {
+        ...scope,
+        sessionId: 'missing-roost',
+        direction: 'latest',
+        limit: 10
+      }),
+      /native_roost_session_mismatch/
+    )
+    for (const badSessionId of ['bad:colon', 'comment-legacy', 'bad\0nul']) {
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.roostReadPage')(primary, {
+          ...scope,
+          sessionId: badSessionId,
+          direction: 'latest',
+          limit: 10
+        })
+      )
+    }
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"id":"x"}')
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        entry: protoPayload
+      })
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        entry: { id: 'oversized', pad: 'x'.repeat(4 * 1024 * 1024 + 64) }
+      })
+    )
+    const roostMetaReceipt = await handlers.get('nativeWorkspaceMeta.commit')(primary, {
+      ...scope,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-roost-1',
+        patch: { id: 'roost-1', historyBackend: 'roost', machineId: 'm-local' }
+      }
+    })
+    assert.equal(roostMetaReceipt.outcome, 'committed')
+    const roostEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_ROOST_CHANNEL, (event) => roostEvents.push(event))
+    const staleObsId = '00000000-0000-4000-8000-0000000000e1'
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(auxiliary, {
+      ...scope,
+      sessionId: 'roost-1',
+      observationId: staleObsId
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        entry: {
+          id: 'ru-forged',
+          role: 'user',
+          userId: 'local:other',
+          timestamp: '2026-12-09T00:00:00.000Z',
+          items: [{ type: 'text', text: 'forged' }]
+        }
+      }),
+      /native_roost_user_id_mismatch/
+    )
+    const roostUserTurn = {
+      id: 'ru-1',
+      role: 'user',
+      userId: 'local:me',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'hello native roost' }]
+    }
+    const accepted = await handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
+      ...scope,
+      sessionId: 'roost-1',
+      entry: roostUserTurn
+    })
+    assert.deepEqual(accepted, { turnId: 'ru-1', active: true })
+    while (roostEvents.length === 0) await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(roostEvents[0].observationId, staleObsId)
+    assert.equal(roostEvents[0].change.kind, 'structure')
+    const roostPage = await handlers.get('nativeWorkspaceMeta.roostReadPage')(auxiliary, {
+      ...scope,
+      sessionId: 'roost-1',
+      direction: 'latest',
+      limit: 10
+    })
+    assert.equal(roostPage.rows.length, 1)
+    assert.equal(roostPage.rows[0].turnId, 'ru-1')
+    const roostTurns = await handlers.get('nativeWorkspaceMeta.roostReadTurns')(auxiliary, {
+      ...scope,
+      sessionId: 'roost-1',
+      turnIds: ['ru-1', 'ru-missing']
+    })
+    assert.equal(roostTurns[0].state, 'ready')
+    assert.equal(roostTurns[1].state, 'missing')
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.roostReadSnapshot')(auxiliary, {
+          ...scope,
+          sessionId: 'roost-1'
+        })
+      ).length,
+      1
+    )
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.roostReadMetadata')(auxiliary, {
+          ...scope,
+          sessionId: 'roost-1'
+        })
+      ).length,
+      1
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostCount')(auxiliary, {
+        ...scope,
+        sessionId: 'roost-1'
+      }),
+      1
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostCompareTurnOrder')(auxiliary, {
+        ...scope,
+        sessionId: 'roost-1',
+        leftTurnId: 'ru-1',
+        rightTurnId: 'ru-1'
+      }),
+      0
+    )
+    const turnOutput = await handlers.get('nativeWorkspaceMeta.roostReadTurnOutput')(auxiliary, {
+      ...scope,
+      sessionId: 'roost-1',
+      userTurnId: 'ru-1'
+    })
+    assert.equal(turnOutput.length, 1)
+    assert.equal(turnOutput[0].id, 'ru-1')
+    assert.deepEqual(
+      await handlers.get('nativeWorkspaceMeta.roostLookupUserTurn')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        entry: roostUserTurn
+      }),
+      { status: 'accepted', turnId: 'ru-1', active: true }
+    )
+    await handlers.get('nativeWorkspaceMeta.roostReplaceTurn')(primary, {
+      ...scope,
+      sessionId: 'roost-1',
+      turnId: 'ru-1',
+      turn: { ...roostUserTurn, items: [{ type: 'text', text: 'edited native roost' }] }
+    })
+    const replacedRead = await handlers.get('nativeWorkspaceMeta.roostReadTurns')(auxiliary, {
+      ...scope,
+      sessionId: 'roost-1',
+      turnIds: ['ru-1']
+    })
+    assert.equal(replacedRead[0].state, 'ready')
+    assert.equal(replacedRead[0].turn.items[0].text, 'edited native roost')
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostRespondPermission')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        requestId: 'req-missing',
+        outcome: { outcome: 'cancelled' }
+      }),
+      false
+    )
+    assert.deepEqual(
+      await handlers.get('nativeWorkspaceMeta.roostSyncState')(auxiliary, {
+        ...scope,
+        sessionId: 'roost-1'
+      }),
+      { source: 'streams', phase: 'ready' }
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostSync')(auxiliary, {
+        ...scope,
+        sessionId: 'roost-1'
+      }),
+      true
+    )
+    const bucketWindow = window()
+    const bucketObsIds = []
+    for (let i = 0; i < 64; i += 1) {
+      const id = `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`
+      bucketObsIds.push(id)
+      await handlers.get('nativeWorkspaceMeta.roostObserve')(bucketWindow, {
+        ...scope,
+        sessionId: 'roost-1',
+        observationId: id
+      })
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostObserve')(bucketWindow, {
+        ...scope,
+        sessionId: 'roost-1',
+        observationId: '00000000-0000-4000-8000-000000009999'
+      }),
+      { message: 'native_meta_view_denied' }
+    )
+    for (const id of bucketObsIds) {
+      await handlers.get('nativeWorkspaceMeta.release')(bucketWindow, { observationId: id })
+    }
+    const throwingRoostWin = window()
+    throwingRoostWin.sender.send = () => {
+      throw new Error('roost sender disposed')
+    }
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(throwingRoostWin, {
+      ...scope,
+      sessionId: 'roost-1',
+      observationId: '00000000-0000-4000-8000-0000000000ef'
+    })
+    for (const listener of localAccessLostListeners) listener('lw_test')
+    const freshObsId = '00000000-0000-4000-8000-0000000000e2'
+    assert.ok(
+      roostEvents.some((event) => event.observationId === staleObsId && event.invalidated === true)
+    )
+    const staleCountBefore = roostEvents.filter(
+      (event) => event.observationId === staleObsId
+    ).length
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(auxiliary, {
+      ...scope,
+      sessionId: 'roost-1',
+      observationId: freshObsId
+    })
+    await handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
+      ...scope,
+      sessionId: 'roost-1',
+      entry: {
+        id: 'ru-2',
+        role: 'user',
+        userId: 'local:me',
+        timestamp: '2026-12-09T00:00:01.000Z',
+        items: [{ type: 'text', text: 'after access loss' }]
+      }
+    })
+    while (!roostEvents.some((event) => event.observationId === freshObsId)) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(
+      roostEvents.filter((event) => event.observationId === staleObsId).length,
+      staleCountBefore
+    )
+    for (const listener of localSenderClosedListeners) listener(auxiliary.sender.id, 'lw_test')
+    assert.ok(
+      roostEvents.some((event) => event.observationId === freshObsId && event.invalidated === true)
+    )
+    await handlers.get('nativeWorkspaceMeta.release')(auxiliary, { observationId: freshObsId })
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostCount')(primary, {
+        ...scope,
+        sessionId: 'roost-1'
+      }),
+      2
+    )
   } finally {
     const raw = await readText(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
       if (error.code !== 'ENOENT') throw error
@@ -911,10 +1180,21 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     assert.equal(exposed.ipc.nativeWorkspaceMeta, nativeEnabled)
     if (nativeEnabled) {
       assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')
-      assert.deepEqual(transmitted, ['cli.getState', 'nativeWorkspaceMeta.available'])
+      assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.roostSupported'), 'state')
+      const stopRoost = exposed.ipc.on('nativeWorkspaceMeta.roost', () => {})
+      assert.equal(typeof stopRoost, 'function')
+      assert.deepEqual(transmitted, [
+        'cli.getState',
+        'nativeWorkspaceMeta.available',
+        'nativeWorkspaceMeta.roostSupported'
+      ])
     } else {
       await assert.rejects(
         exposed.ipc.invoke('nativeWorkspaceMeta.available'),
+        /Blocked IPC invoke/
+      )
+      await assert.rejects(
+        exposed.ipc.invoke('nativeWorkspaceMeta.roostSupported'),
         /Blocked IPC invoke/
       )
       assert.deepEqual(transmitted, ['cli.getState'])
@@ -1008,6 +1288,8 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     new URL('../../../../../packages/shared/package.json', import.meta.url)
   )('loro-crdt')
   const nativeRepo = await import('@lody/shared/node/native-repo')
+  const nativeRoostClient = await import('@lody/shared/node/native-roost-client')
+  const nativeRoostSession = await import('@lody/shared/node/native-roost-session')
   const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
   const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
@@ -1072,6 +1354,7 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
   let hasWorkspaceIdentity = false
   let encryptedAdmitHandler = async () => currentAccess
   let cloudAdmitCalls = 0
+  let cloudMayWrite = true
   let pullRoomsHandler = async () => false
 
   const makeEncryptedAccess = (overrides = {}) => ({
@@ -1125,6 +1408,8 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
         nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir }),
       pullNativeRooms: (client, workspaceId, rooms) => pullRoomsHandler(client, workspaceId, rooms)
     },
+    '@lody/shared/node/native-roost-client': nativeRoostClient,
+    '@lody/shared/node/native-roost-session': nativeRoostSession,
     '@lody/shared/node/native-workspace-meta': nativeMeta,
     '@lody/shared/node/native-conversation-search': nativeConversationSearch,
     '@lody/shared/node/native-flock-docs': nativeFlockDocs,
@@ -1146,8 +1431,8 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
         cloudAdmitCalls += 1
         return {
           kind: 'cloud',
-          accountId: 'user-e2ee',
-          mayWrite: true,
+          accountId: 'user-cloud',
+          mayWrite: cloudMayWrite,
           readWorkspaceVisibility: async () => ({
             visibleMachineIds: new Set(['m-1']),
             ownedMachineIds: new Set(['m-1']),
@@ -1156,7 +1441,7 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
           })
         }
       },
-      cloudReaderAccount: async () => 'user-e2ee'
+      cloudReaderAccount: async () => 'user-cloud'
     },
     '../../services/native-session-read': await import('../services/native-session-read.ts'),
     '../../services/native-views': await import('../services/native-views.ts'),
@@ -1659,6 +1944,495 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
       command: { kind: 'upsert-doc', docId: 'session-fresh', patch: { title: 'Safe Send' } }
     })
     assert.equal(commitAfterThrowSend.outcome, 'committed')
+
+    currentAccess = makeEncryptedAccess()
+    encryptedAdmitHandler = async () => currentAccess
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-roost-enc',
+        patch: {
+          id: 'roost-enc',
+          historyBackend: 'roost',
+          machineId: 'm-1',
+          userId: 'user-e2ee'
+        }
+      }
+    })
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-roost-private',
+        patch: {
+          id: 'roost-private',
+          historyBackend: 'roost',
+          machineId: 'm-other',
+          userId: 'user-other'
+        }
+      }
+    })
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-loro-enc',
+        patch: {
+          id: 'loro-enc',
+          historyBackend: 'loro',
+          machineId: 'm-1',
+          userId: 'user-e2ee'
+        }
+      }
+    })
+
+    const encTurn = {
+      id: 'ru-enc-1',
+      role: 'user',
+      userId: 'user-e2ee',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text: 'encrypted roost' }]
+    }
+    currentAccess = makeEncryptedAccess({ mayWrite: false, upgradeRequired: true })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        entry: encTurn
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReplaceTurn')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        turnId: 'ru-enc-1',
+        turn: encTurn
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostRespondPermission')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        requestId: 'req-1',
+        outcome: { outcome: 'cancelled' }
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+
+    currentAccess = makeEncryptedAccess({ mayWrite: false, upgradeRequired: false })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        entry: encTurn
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReplaceTurn')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        turnId: 'ru-enc-1',
+        turn: encTurn
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostRespondPermission')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        requestId: 'req-1',
+        outcome: { outcome: 'cancelled' }
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostCount')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc'
+      }),
+      0
+    )
+
+    currentAccess = makeEncryptedAccess({
+      readMachineSharing: async (machineId) => ({
+        machineId,
+        ownerMembershipId: machineId === 'm-1' ? 'mem-1' : 'mem-other',
+        generation: 'g1',
+        head: null,
+        sharedWithTeam: false,
+        projects: [],
+        sessions: [],
+        canManage: machineId === 'm-1',
+        signer: null,
+        needsResign: false
+      })
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-private',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_doc_read_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostObserve')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-private',
+        observationId: '00000000-0000-4000-8000-000000000201'
+      }),
+      { message: 'native_doc_read_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-private',
+        entry: encTurn
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'loro-enc',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_roost_session_mismatch' }
+    )
+
+    pullRoomsHandler = async () => false
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-unpulled',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_roost_meta_unpulled' }
+    )
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: { kind: 'delete-doc', docId: 'session-roost-enc' }
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_roost_meta_unpulled' }
+    )
+
+    pullRoomsHandler = async () => true
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-enc',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_roost_session_mismatch' }
+    )
+
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'meta')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-roost-enc'], value: true }
+        ])
+      }
+      return true
+    }
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+          workspaceId: ws,
+          sessionId: 'roost-enc',
+          direction: 'latest',
+          limit: 10
+        })
+      ).rows.length,
+      0
+    )
+
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'meta')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-roost-pulled-fresh'], value: true },
+          { op: 'put', key: ['m', 'session-roost-pulled-fresh', 'historyBackend'], value: 'roost' },
+          { op: 'put', key: ['m', 'session-roost-pulled-fresh', 'machineId'], value: 'm-1' },
+          { op: 'put', key: ['m', 'session-roost-pulled-fresh', 'userId'], value: 'user-e2ee' }
+        ])
+      }
+      return true
+    }
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostCount')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-pulled-fresh'
+      }),
+      0
+    )
+
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'meta')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-roost-pulled-loro'], value: true },
+          { op: 'put', key: ['m', 'session-roost-pulled-loro', 'historyBackend'], value: 'loro' },
+          { op: 'put', key: ['m', 'session-roost-pulled-loro', 'machineId'], value: 'm-1' },
+          { op: 'put', key: ['m', 'session-roost-pulled-loro', 'userId'], value: 'user-e2ee' }
+        ])
+      }
+      return true
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-pulled-loro',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_roost_session_mismatch' }
+    )
+
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'meta')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-roost-pulled-private'], value: true },
+          {
+            op: 'put',
+            key: ['m', 'session-roost-pulled-private', 'historyBackend'],
+            value: 'roost'
+          },
+          { op: 'put', key: ['m', 'session-roost-pulled-private', 'machineId'], value: 'm-other' },
+          { op: 'put', key: ['m', 'session-roost-pulled-private', 'userId'], value: 'user-other' }
+        ])
+      }
+      return true
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-pulled-private',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_doc_read_denied' }
+    )
+
+    const encWin1Events = []
+    const encWin2Events = []
+    win1.sender.on(nativeIpc.NATIVE_ROOST_CHANNEL, (event) => encWin1Events.push(event))
+    win2.sender.on(nativeIpc.NATIVE_ROOST_CHANNEL, (event) => encWin2Events.push(event))
+    const encObs1 = '00000000-0000-4000-8000-000000000211'
+    const encObs2 = '00000000-0000-4000-8000-000000000212'
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(win1, {
+      workspaceId: ws,
+      sessionId: 'roost-enc',
+      observationId: encObs1
+    })
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(win2, {
+      workspaceId: ws,
+      sessionId: 'roost-enc',
+      observationId: encObs2
+    })
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(throwingWin, {
+      workspaceId: ws,
+      sessionId: 'roost-enc',
+      observationId: '00000000-0000-4000-8000-000000000213'
+    })
+    for (const listener of senderClosedListeners) listener(win1.sender.id, ws)
+    assert.ok(
+      encWin1Events.some((event) => event.observationId === encObs1 && event.invalidated === true)
+    )
+    assert.equal(
+      encWin2Events.some((event) => event.observationId === encObs2 && event.invalidated === true),
+      false
+    )
+    await handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win2, {
+      workspaceId: ws,
+      sessionId: 'roost-enc',
+      entry: encTurn
+    })
+    while (!encWin2Events.some((event) => event.observationId === encObs2 && !event.invalidated)) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    for (const listener of accessLostListeners) listener(ws)
+    assert.ok(
+      encWin2Events.some((event) => event.observationId === encObs2 && event.invalidated === true)
+    )
+
+    const roostAdmitGate = Promise.withResolvers()
+    encryptedAdmitHandler = async (senderId) => {
+      if (senderId === win1.sender.id) await roostAdmitGate.promise
+      return currentAccess
+    }
+    const inFlightRoostRead = handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+      workspaceId: ws,
+      sessionId: 'roost-enc',
+      direction: 'latest',
+      limit: 10
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    for (const listener of senderClosedListeners) listener(win1.sender.id, ws)
+    roostAdmitGate.resolve()
+    await assert.rejects(inFlightRoostRead, { message: 'native_access_lost' })
+    encryptedAdmitHandler = async () => currentAccess
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.roostReadPage')(win2, {
+          workspaceId: ws,
+          sessionId: 'roost-enc',
+          direction: 'latest',
+          limit: 10
+        })
+      ).rows.length,
+      1
+    )
+
+    encryptedAdmitHandler = async () => {
+      throw new Error('e2ee_missing-binding')
+    }
+    cloudMayWrite = true
+    const cloudWs = 'ws_plaintext_roost'
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: cloudWs,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-roost-cloud',
+        patch: {
+          id: 'roost-cloud',
+          historyBackend: 'roost',
+          machineId: 'm-1',
+          userId: 'user-cloud'
+        }
+      }
+    })
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: cloudWs,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-roost-cloud-private',
+        patch: {
+          id: 'roost-cloud-private',
+          historyBackend: 'roost',
+          machineId: 'm-unshared',
+          userId: 'user-other'
+        }
+      }
+    })
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.roostSupported')(win1, { workspaceId: cloudWs }),
+      true
+    )
+    const cloudObsId = '00000000-0000-4000-8000-000000000301'
+    const cloudEvents = []
+    win2.sender.on(nativeIpc.NATIVE_ROOST_CHANNEL, (event) => {
+      if (event.observationId === cloudObsId) cloudEvents.push(event)
+    })
+    await handlers.get('nativeWorkspaceMeta.roostObserve')(win2, {
+      workspaceId: cloudWs,
+      sessionId: 'roost-cloud',
+      observationId: cloudObsId
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud',
+        entry: {
+          id: 'ru-cloud-forged',
+          role: 'user',
+          userId: 'user-other',
+          timestamp: '2026-12-10T00:00:00.000Z',
+          items: [{ type: 'text', text: 'forged cloud user' }]
+        }
+      }),
+      /native_roost_user_id_mismatch/
+    )
+    const cloudTurn = {
+      id: 'ru-cloud-1',
+      role: 'user',
+      userId: 'user-cloud',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text: 'plaintext cloud roost' }]
+    }
+    assert.deepEqual(
+      await handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud',
+        entry: cloudTurn
+      }),
+      { turnId: 'ru-cloud-1', active: true }
+    )
+    while (!cloudEvents.some((event) => !event.invalidated)) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.roostReadPage')(win2, {
+          workspaceId: cloudWs,
+          sessionId: 'roost-cloud',
+          direction: 'latest',
+          limit: 10
+        })
+      ).rows[0].turnId,
+      'ru-cloud-1'
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud-private',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_doc_read_denied' }
+    )
+    pullRoomsHandler = async () => false
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud-unpulled',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'native_roost_meta_unpulled' }
+    )
+    cloudMayWrite = false
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud',
+        entry: cloudTurn
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReplaceTurn')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud',
+        turnId: 'ru-cloud-1',
+        turn: cloudTurn
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostRespondPermission')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud',
+        requestId: 'req-1',
+        outcome: { outcome: 'cancelled' }
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    for (const listener of accessLostListeners) listener(cloudWs)
+    assert.ok(cloudEvents.some((event) => event.invalidated === true))
   } finally {
     const raw = await readFile(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
       if (error.code !== 'ENOENT') throw error

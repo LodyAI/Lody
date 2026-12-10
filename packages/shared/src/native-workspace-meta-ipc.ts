@@ -6,10 +6,14 @@ import type {
 } from 'loro-repo';
 import type { FlockRegisterEntry } from '@loro-dev/loro-repo-client';
 import type { WorkspaceId } from './ids';
+import { hasUnsafePrototypeOrProtoKey } from './e2ee-execution-intent';
+import { SESSION_HISTORY_READ_MAX_PAGE } from './message-schemas';
+import type { SessionDataChange } from './session-data/types';
 import { getWorkspaceFlockDocId } from './workspace-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { MACHINE_FLOCK_DOC_STREAM_SEGMENT } from './machine-flock';
-import { parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
+import { getSessionRoomId, parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
+export { getSessionRoomId };
 import { parseTodayDocId } from './today-types';
 import {
   LOCAL_SHORTCUT_LEDGER_PREFIX,
@@ -439,6 +443,85 @@ export type NativeDocPathsEvent = {
       };
 };
 export const NATIVE_DOC_PATHS_CHANNEL = 'nativeWorkspaceMeta.docPaths' as const;
+
+const RoostSessionId = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(
+    (id) => !id.includes(':') && !id.includes('\0') && isNativeSessionDocId(`session-${id}`),
+    'invalid roost session id'
+  );
+const RoostSessionTarget = Workspace.extend({ sessionId: RoostSessionId }).strict();
+
+export const NativeRoostSupportedSchema = Workspace.strict();
+export const NativeRoostSessionSchema = RoostSessionTarget;
+export const NativeRoostObserveSchema = RoostSessionTarget.extend({
+  observationId: Observation,
+}).strict();
+export const NativeRoostReadPageSchema = RoostSessionTarget.extend({
+  direction: z.enum(['latest', 'older', 'oldest', 'newer']),
+  cursor: z.string().min(1).max(256).optional(),
+  limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
+}).strict();
+export const NativeRoostReadTurnsSchema = RoostSessionTarget.extend({
+  turnIds: z.array(z.string().min(1).max(256)).max(256),
+}).strict();
+export const NativeRoostCompareTurnOrderSchema = RoostSessionTarget.extend({
+  leftTurnId: z.string().min(1).max(256),
+  rightTurnId: z.string().min(1).max(256),
+}).strict();
+export const NativeRoostReadTurnOutputSchema = RoostSessionTarget.extend({
+  userTurnId: z.string().min(1).max(256),
+}).strict();
+const MAX_ROOST_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const BoundedRoostRecord = z
+  .unknown()
+  .refine(
+    (value): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value),
+    'roost payload must be an object'
+  )
+  .refine((value) => {
+    try {
+      return new TextEncoder().encode(JSON.stringify(value)).byteLength <= MAX_ROOST_PAYLOAD_BYTES;
+    } catch {
+      return false;
+    }
+  }, 'roost payload too large')
+  .refine((value) => !hasUnsafePrototypeOrProtoKey(value), 'unsafe roost payload');
+
+export const NativeRoostAcceptUserTurnSchema = RoostSessionTarget.extend({
+  entry: BoundedRoostRecord,
+}).strict();
+export const NativeRoostLookupUserTurnSchema = RoostSessionTarget.extend({
+  entry: BoundedRoostRecord,
+}).strict();
+export const NativeRoostReplaceTurnSchema = RoostSessionTarget.extend({
+  turnId: z.string().min(1).max(256),
+  turn: BoundedRoostRecord,
+}).strict();
+export const NativeRoostRespondPermissionSchema = RoostSessionTarget.extend({
+  requestId: z.string().min(1).max(256),
+  outcome: BoundedRoostRecord,
+  turnId: z.string().min(1).max(256).optional(),
+}).strict();
+export const NativeRoostSyncSchema = RoostSessionTarget.extend({
+  pullOnly: z.boolean().optional(),
+  timeoutMs: z.number().int().positive().max(60_000).optional(),
+}).strict();
+
+export type NativeRoostEvent =
+  | {
+      observationId: string;
+      change: SessionDataChange;
+      invalidated?: false;
+    }
+  | {
+      observationId: string;
+      invalidated: true;
+    };
+export const NATIVE_ROOST_CHANNEL = 'nativeWorkspaceMeta.roost' as const;
 
 /** Roots a renderer may write: user input history and the queue/receipt/stop roots. */
 const WRITABLE_ROOTS = new Set(['history', 'mq', 'humanInputReceipts', 'cancelRequest']);
