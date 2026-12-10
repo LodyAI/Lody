@@ -57,7 +57,6 @@ import {
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -704,17 +703,6 @@ export const DraftSessionChatInterface = memo(
               })
                 ? sessionMachine?.raceLimits
                 : undefined
-            }
-            /* Judged here, with the resolved config: a side chat can run a
-               Codex-compatible provider whose identity `cliType`/`agentType`
-               alone would not reveal. */
-            showCodexResetForecast={
-              (!draft.agentConfigId || !!sessionAgentConfig) &&
-              canShowCodexResetForecast({
-                cliType: draft.cliType,
-                agentType: draft.agentType,
-                config: sessionAgentConfig,
-              })
             }
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}

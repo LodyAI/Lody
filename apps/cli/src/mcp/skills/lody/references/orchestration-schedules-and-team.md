@@ -66,5 +66,5 @@ Automations run on the session's owning machine daemon. For exact condition cont
 ## Usage, quota, and workspace data
 
 - **AI Usage (`Settings -> AI Usage` / `AI 用量`)**: Token and estimated-cost charts (24h, 7d, 30d, all time; hourly bars use device timezone while calendar/day detail uses UTC), broken down by model and member, plus shareable usage summary cards.
-- **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) and reset forecasts under **Settings -> Agents**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
+- **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) under **Settings -> Agents**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
 - **Workspace export & import**: Owners/admins can export or merge complete workspace bundles in **Settings -> Data** (desktop) or via `lody workspace export --out <file>` / `lody workspace import <file>` (**warning**: export bundles are plaintext and include every conversation and attachment). Use `lody export [dir]` to write readable session files locally.

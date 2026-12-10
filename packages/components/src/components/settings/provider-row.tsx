@@ -32,7 +32,6 @@ import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
 import { ProviderUsageSummary } from './provider-usage-summary';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import {
   canShowSubscriptionRateLimits,
   getAgentRateLimitEntries,
@@ -194,9 +193,6 @@ export function ProviderRow({
     return [];
   }, [showRateLimits, machine?.raceLimits, agentType, config.id]);
 
-  // Codex-only: the third-party reset forecast for OpenAI's own usage limits.
-  const showResetForecast = canShowCodexResetForecast({ cliType, agentType, config });
-
   // What kind of provider this is, when it is not one Lody ships: a fact of the
   // meta line, in words, not a pill on every row.
   const kind =
@@ -268,7 +264,7 @@ export function ProviderRow({
   };
 
   const compact = variant === 'card';
-  const hasUsageSummary = rateLimitWindows.length > 0 || showResetForecast;
+  const hasUsageSummary = rateLimitWindows.length > 0;
   const facts = compact
     ? [
         kind,
@@ -329,11 +325,7 @@ export function ProviderRow({
         </button>
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
-            <ProviderUsageSummary
-              name={config.name}
-              windows={rateLimitWindows}
-              showResetForecast={showResetForecast}
-            />
+            <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
           </div>
         ) : null}
         <div {...stylex.props(styles.trailing)}>
