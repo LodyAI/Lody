@@ -13,6 +13,7 @@ import { Collapsible } from '@lody/ui/collapsible';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Check, ChevronDown, Copy, Server } from 'lucide-react';
+import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
@@ -36,6 +37,11 @@ export function hasE2eeRemoteMachinePairing(
     runtime.cancelRemoteMachinePairing
   );
 }
+const REFRESH_MS = 2_000;
+/** Consecutive failed refreshes before the view says so; a single one is routine. */
+const REFRESH_FAILURES_SHOWN = 3;
+const isTerminal = (status: Preview['status']) =>
+  ['cancelled', 'expired', 'conflict', 'ready'].includes(status);
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const styles = stylex.create({
   disclosure: { display: 'flex', flexDirection: 'column', gap: space[2] },
@@ -56,7 +62,14 @@ const styles = stylex.create({
     fontFamily: MONO,
     fontSize: text.footnoteSize,
   },
-  commandText: { flexGrow: 1, minWidth: 0, overflowWrap: 'anywhere', userSelect: 'all' },
+  commandText: {
+    flexGrow: 1,
+    minWidth: 0,
+    maxHeight: '9em',
+    overflowY: 'auto',
+    overflowWrap: 'anywhere',
+    userSelect: 'all',
+  },
   copy: { color: '#e8e8e8' },
   machine: { display: 'flex', alignItems: 'center', gap: space[2] },
   machineName: { fontWeight: 600 },
@@ -81,7 +94,7 @@ function remotePairingFailureKey(cause: unknown) {
   if (isRequestUnavailable(cause)) return 'e2ee.accountPair.error.unavailable';
   return 'e2ee.remoteMachine.error';
 }
-function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime) {
+function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visible: boolean) {
   const [session, setSession] = useState<{ pairingSessionId: string; command: string } | null>(
     null
   );
@@ -90,18 +103,52 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime) {
   const [copied, setCopied] = useState(false);
   // A revoked identity cannot be readmitted; the machine must create a new one.
   const [error, setError] = useState<ReturnType<typeof remotePairingFailureKey> | null>(null);
+  const [refreshError, setRefreshError] = useState<typeof error>(null);
   const generation = useRef(0);
+  const acting = useRef(false);
+  const actions = useRef(0);
+  const refreshFailures = useRef(0);
   useEffect(() => {
     generation.current += 1;
+    acting.current = false;
+    refreshFailures.current = 0;
     setSession(null);
     setPreview(null);
     setBusy(false);
     setCopied(false);
     setError(null);
+    setRefreshError(null);
     return () => {
       generation.current += 1;
     };
   }, [workspaceId]);
+  usePoll(
+    visible && session !== null && !(preview && isTerminal(preview.status)),
+    REFRESH_MS,
+    async () => {
+      const read = runtime.inspectRemoteMachinePairing;
+      if (!read || !session || acting.current) return;
+      const currentGen = generation.current;
+      const action = actions.current;
+      /** An answer from before the user's action must not undo what it showed. */
+      const superseded = () => generation.current !== currentGen || actions.current !== action;
+      try {
+        const next = await read(workspaceId, session.pairingSessionId);
+        if (superseded()) return;
+        refreshFailures.current = 0;
+        setRefreshError(null);
+        if (preview && next.status !== preview.status) setError(null);
+        setPreview(next);
+      } catch (cause) {
+        if (superseded()) return;
+        refreshFailures.current += 1;
+        if (refreshFailures.current >= REFRESH_FAILURES_SHOWN)
+          setRefreshError(remotePairingFailureKey(cause));
+      }
+    },
+    undefined,
+    true
+  );
   if (!hasE2eeRemoteMachinePairing(runtime)) return null;
   const begin = runtime.beginRemoteMachinePairing;
   const inspect = runtime.inspectRemoteMachinePairing;
@@ -110,14 +157,21 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime) {
   const run = async (work: (currentGen: number) => Promise<void>) => {
     if (busy) return;
     const currentGen = generation.current;
+    acting.current = true;
+    actions.current += 1;
+    refreshFailures.current = 0;
     setBusy(true);
     setError(null);
+    setRefreshError(null);
     try {
       await work(currentGen);
     } catch (cause) {
       if (generation.current === currentGen) setError(remotePairingFailureKey(cause));
     } finally {
-      if (generation.current === currentGen) setBusy(false);
+      if (generation.current === currentGen) {
+        acting.current = false;
+        setBusy(false);
+      }
     }
   };
   const refresh = async (currentGen: number) => {
@@ -177,7 +231,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime) {
     preview,
     busy,
     copied,
-    error,
+    error: error ?? refreshError,
     copyCommand,
     create,
     check,
@@ -202,8 +256,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
     approveMachine,
     cancelPairing,
   } = controller;
-  const terminal =
-    preview && ['cancelled', 'expired', 'conflict', 'ready'].includes(preview.status);
+  const terminal = preview && isTerminal(preview.status);
   const location =
     [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
     t('e2ee.remoteMachine.unknown');
@@ -233,14 +286,14 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
           <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.commandHelp')}</p>
         </>
       )}
-      {preview && (
+      {session && (
         <p role="status">
           {t(
-            preview.status === 'conflict' && preview.noAdmissionReserved
+            preview?.status === 'conflict' && preview.noAdmissionReserved
               ? 'e2ee.remoteMachine.status.claimedByAnotherMachine'
-              : preview.status === 'expired' || preview.status === 'conflict'
+              : preview?.status === 'expired' || preview?.status === 'conflict'
                 ? 'e2ee.remoteMachine.expiredOrConflict'
-                : `e2ee.remoteMachine.status.${preview.status}`
+                : `e2ee.remoteMachine.status.${preview?.status ?? 'pending'}`
           )}
         </p>
       )}
@@ -266,7 +319,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
                 : 'e2ee.remoteMachine.osProtection'
             )}
           </p>
-          <p>{t('e2ee.remoteMachine.compare')}</p>
+          {preview.status === 'claimed' && <p>{t('e2ee.remoteMachine.compare')}</p>}
           <p data-testid="e2ee-remote-machine-summary" {...stylex.props(styles.code)}>
             {preview.summary}
           </p>
@@ -310,12 +363,15 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
 export function E2eeRemoteMachinePairing({
   workspaceId,
   runtime,
+  visible = true,
 }: {
   workspaceId: string;
   runtime: Runtime;
+  /** False while a host keeps this mounted out of sight, such as a closed disclosure. */
+  visible?: boolean;
 }) {
   const { t } = useTranslation();
-  const controller = useE2eeRemoteMachinePairing(workspaceId, runtime);
+  const controller = useE2eeRemoteMachinePairing(workspaceId, runtime, visible);
   if (!controller) return null;
   return (
     <Card.Root>
@@ -341,7 +397,7 @@ export function E2eeRemoteMachinePairingDialog({
   runtime: Runtime;
 }) {
   const { t } = useTranslation();
-  const controller = useE2eeRemoteMachinePairing(workspaceId, runtime);
+  const controller = useE2eeRemoteMachinePairing(workspaceId, runtime, open);
   if (!controller) return null;
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -362,8 +418,9 @@ export function E2eeRemoteMachinePairingDialog({
 }
 
 /** Remote machines are a rarer task than adding a phone: closed until asked for. The
- * panel stays mounted, so a pairing in progress survives closing it. */
-export function E2eeRemoteMachineDisclosure(props: { children: ReactNode }) {
+ * panel stays mounted, so a pairing in progress survives closing it; `children` learns
+ * whether it is open. */
+export function E2eeRemoteMachineDisclosure(props: { children: (open: boolean) => ReactNode }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   return (
@@ -376,7 +433,7 @@ export function E2eeRemoteMachineDisclosure(props: { children: ReactNode }) {
           {t('e2ee.remoteMachine.disclosure')}
           <ChevronDown size={14} aria-hidden="true" />
         </Collapsible.Trigger>
-        <Collapsible.Panel keepMounted>{props.children}</Collapsible.Panel>
+        <Collapsible.Panel keepMounted>{props.children(open)}</Collapsible.Panel>
       </div>
     </Collapsible.Root>
   );

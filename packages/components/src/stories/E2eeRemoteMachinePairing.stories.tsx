@@ -7,7 +7,8 @@ const session = '11'.repeat(16);
 const summary = Array(8).fill('12345678').join(' ');
 function runtime(
   protection: 'file' | 'os-keystore',
-  location: RemoteMachineStatus['location']
+  location: RemoteMachineStatus['location'],
+  status: 'pending' | 'claimed' = 'claimed'
 ): Pick<
   E2eeWorkspaceRuntime,
   | 'beginRemoteMachinePairing'
@@ -15,40 +16,43 @@ function runtime(
   | 'approveRemoteMachinePairing'
   | 'cancelRemoteMachinePairing'
 > {
-  let status: RemoteMachineStatus['status'] = 'claimed';
-  const current = (): RemoteMachineStatus & { summary: string } => ({
+  let current: RemoteMachineStatus['status'] = status;
+  const view = (): RemoteMachineStatus & { summary: string | null } => ({
     pairingSessionId: session,
     expiresAt: 1793131200000,
-    status,
-    summary,
+    status: current,
+    summary: current === 'pending' ? null : summary,
     location,
-    material: {
-      ok: true,
-      version: 2,
-      type: 'prepare',
-      machineId: 'synthetic-build-server',
-      pairingSessionId: session,
-      deviceId: '11'.repeat(32),
-      possessionEvidenceHex: '44'.repeat(7200),
-      credentialHash: '55'.repeat(32),
-      bindingSignature: '66'.repeat(96),
-      protection,
-    },
+    material:
+      current === 'pending'
+        ? null
+        : {
+            ok: true,
+            version: 2,
+            type: 'prepare',
+            machineId: 'synthetic-build-server',
+            pairingSessionId: session,
+            deviceId: '11'.repeat(32),
+            possessionEvidenceHex: '44'.repeat(7200),
+            credentialHash: '55'.repeat(32),
+            bindingSignature: '66'.repeat(96),
+            protection,
+          },
   });
   return {
     beginRemoteMachinePairing: async () => ({
-      ...current(),
+      ...view(),
       command: 'lody machine pair --offer synthetic-example',
     }),
-    inspectRemoteMachinePairing: async () => current(),
+    inspectRemoteMachinePairing: async () => view(),
     approveRemoteMachinePairing: async (_workspace, requested, displayed) => {
       if (requested !== session || displayed !== summary) throw new Error('conflict');
-      status = 'admitted';
+      current = 'admitted';
       return { admitted: true, ready: false };
     },
     cancelRemoteMachinePairing: async () => {
-      status = 'cancelled';
-      return current();
+      current = 'cancelled';
+      return view();
     },
   };
 }
@@ -65,14 +69,12 @@ type Story = StoryObj<typeof meta>;
 const connect = async (canvasElement: HTMLElement) => {
   await userEvent.click(within(canvasElement).getByRole('button'));
 };
-export const ConnectionCommand: Story = {
+export const WaitingForMachine: Story = {
+  args: { runtime: runtime('file', null, 'pending') },
   play: async ({ canvasElement }) => connect(canvasElement),
 };
 export const CompareFileProtectedMachine: Story = {
-  play: async ({ canvasElement }) => {
-    await connect(canvasElement);
-    await userEvent.click(within(canvasElement).getAllByRole('button')[0]!);
-  },
+  play: async ({ canvasElement }) => connect(canvasElement),
 };
 export const UnknownLocation: Story = {
   args: { runtime: runtime('os-keystore', null) },

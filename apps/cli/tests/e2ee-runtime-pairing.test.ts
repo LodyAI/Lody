@@ -3270,6 +3270,7 @@ describe('remote machine command', () => {
     try {
       const { offer, encoded } = await admittedBeforeKey(directory);
       const delays: number[] = [];
+      const statuses: string[] = [];
       let clock = 0;
       let claimCalls = 0;
       const result = await pairRemoteMachineLegacy({
@@ -3302,7 +3303,7 @@ describe('remote machine command', () => {
             location: null,
           };
         },
-        show: () => {},
+        show: (value) => statuses.push(value.status),
         wait: async (_signal, delayMs) => {
           delays.push(delayMs);
           clock += delayMs;
@@ -3314,6 +3315,7 @@ describe('remote machine command', () => {
       expect(claimCalls).toBe(3);
       expect(activationCalls).toBe(3);
       expect(delays.slice(0, 2)).toEqual([1500, 3000]);
+      expect(statuses.slice(0, 4)).toEqual(['connecting', 'retrying', 'retrying', 'admitted']);
     } finally {
       activation.mockRestore();
       retained.mockRestore();

@@ -22,6 +22,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as type } from '@lody/ui/tokens/scales.stylex';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { usePoll } from '@/hooks/use-poll';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
 
@@ -101,62 +102,6 @@ export function failureKey(error: unknown) {
   return isRequestUnavailable(error)
     ? 'e2ee.accountPair.error.unavailable'
     : 'e2ee.accountPair.error.failed';
-}
-/** Runs `tick` every `ms` while `active`, never overlapping; the latest `tick` is used.
- * An optional `subscribe` hint runs it at once on a change; the poll stays the fallback,
- * and the hint is released whenever the poll stops. */
-function usePoll(
-  active: boolean,
-  ms: number,
-  tick: () => Promise<void>,
-  subscribe?: (changed: () => void) => () => void,
-  immediate = false
-) {
-  const latest = useRef(tick);
-  latest.current = tick;
-  useEffect(() => {
-    if (!active) return undefined;
-    let running = false;
-    let again = false;
-    let stopped = false;
-    const run = () => {
-      if (running) {
-        again = true;
-        return;
-      }
-      running = true;
-      void latest.current().finally(() => {
-        running = false;
-        if (again && !stopped) {
-          again = false;
-          run();
-        }
-      });
-    };
-    let unsubscribe: (() => void) | undefined;
-    try {
-      unsubscribe = subscribe?.(run);
-    } catch {
-      /* Live hints are optional; the poll still reads the same verified state. */
-    }
-    const timer = setInterval(
-      () => {
-        if (!running) run();
-      },
-      unsubscribe === undefined ? ms : Math.max(ms, 8_000)
-    );
-    const onOnline = () => {
-      if (!running) run();
-    };
-    window.addEventListener('online', onOnline);
-    if (immediate) run();
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-      window.removeEventListener('online', onOnline);
-      unsubscribe?.();
-    };
-  }, [active, ms, subscribe, immediate]);
 }
 export function CopyCodeButton({ value }: { value: string }) {
   const { t } = useTranslation();
