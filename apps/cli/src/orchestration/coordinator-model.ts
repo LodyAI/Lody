@@ -61,29 +61,58 @@ const assistantOutputAttachments = (
         mimeType: item.mimeType,
         ...(typeof item.sizeBytes === 'number' ? { sizeBytes: item.sizeBytes } : {}),
       });
+    } else if (item.type === 'coordinator_message') {
+      for (const image of item.images ?? []) {
+        push(toOutputImageAttachment(image));
+      }
+      for (const file of item.files ?? []) {
+        push({
+          kind: 'file',
+          ref: `file:${file.fileId}`,
+          ...(file.fileName ? { fileName: file.fileName } : {}),
+          mimeType: file.mimeType,
+          ...(typeof file.sizeBytes === 'number' ? { sizeBytes: file.sizeBytes } : {}),
+        });
+      }
     }
   }
   return attachments;
 };
 
 /**
- * The assistant output an Operation previews: every visible text item, joined. A
- * `lody_session_history` read by turnId pages this same text, so preview offsets apply.
+ * The assistant output an Operation previews: every visible text item (including
+ * coordinator bubbles), joined. A `lody_session_history` read by turnId pages
+ * this same text, so preview offsets apply.
  */
 export const assistantOutputText = (assistant: {
   readonly items?: readonly unknown[];
 }): string | undefined => {
-  const text = (assistant.items ?? [])
-    .filter(
-      (item): item is Extract<MessageContent, { type: 'text' }> =>
-        typeof item === 'object' &&
-        item !== null &&
-        (item as { type?: unknown }).type === 'text' &&
-        typeof (item as { text?: unknown }).text === 'string'
-    )
-    .map((item) => item.text)
-    .filter((item) => item.length > 0)
-    .join('\n\n');
+  const parts: string[] = [];
+  for (const item of assistant.items ?? []) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as {
+      type?: unknown;
+      text?: unknown;
+      body?: unknown;
+      card?: { title?: unknown; summary?: unknown };
+    };
+    if (record.type === 'text' && typeof record.text === 'string' && record.text.length > 0) {
+      parts.push(record.text);
+    } else if (record.type === 'coordinator_message') {
+      if (typeof record.body === 'string' && record.body.length > 0) {
+        parts.push(record.body);
+      } else if (record.card) {
+        const cardParts = [
+          typeof record.card.title === 'string' ? record.card.title.trim() : '',
+          typeof record.card.summary === 'string' ? record.card.summary.trim() : '',
+        ].filter(Boolean);
+        if (cardParts.length > 0) {
+          parts.push(cardParts.join('\n'));
+        }
+      }
+    }
+  }
+  const text = parts.join('\n\n');
   return text.length > 0 ? text : undefined;
 };
 

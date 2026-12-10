@@ -4507,4 +4507,172 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(ordinaryCreateRes.isError, JSON.stringify(ordinaryCreateRes.content)).not.toBe(true);
     expect(createdCalls[4]?.inputAttachments).toBeUndefined();
   });
+
+  it('lists only the requester’s Bots via lody_catalog(action="bots") with kind/query/archive filters', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'owner',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    daemon.readInvocation = (id) => ({
+      type: 'session/active-invocation-context',
+      active: true,
+      sessionId: id,
+      requesterUserId: ownerUserId,
+      sourceTurnId: 'turn-bots-catalog',
+      inputConfig: { cliType: 'builtin', agentType: 'claude' },
+    });
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
+    });
+
+    const primaryBotId = 'bot-primary-catalog-1' as SessionId;
+    const releaseBotId = 'bot-spec-release-1' as SessionId;
+    const triageBotId = 'bot-spec-triage-1' as SessionId;
+    const archivedBotId = 'bot-spec-archived-1' as SessionId;
+    const otherUserBotId = 'bot-other-user-1' as SessionId;
+    const ordinaryId = 'ordinary-session-catalog-1' as SessionId;
+
+    for (const meta of [
+      {
+        id: primaryBotId,
+        machineId,
+        userId: ownerUserId,
+        title: '小水母',
+        isArchived: false,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        coordinator: { version: 1, mode: 'bot', botKind: 'primary', name: '小水母' },
+      },
+      {
+        id: releaseBotId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Release Bot',
+        isArchived: false,
+        createdAt: '2026-12-02T00:00:00.000Z',
+        coordinator: {
+          version: 1,
+          mode: 'bot',
+          botId: 'bot:spec:owner:rel',
+          botKind: 'specialist',
+          name: 'Release Bot',
+          description: 'Own version releases and changelogs',
+          visibility: 'workspace',
+          skillNames: ['release-checklist'],
+          defaultWorkerRoleIds: ['role-release'],
+        },
+      },
+      {
+        id: triageBotId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Issue Triage',
+        isArchived: false,
+        createdAt: '2026-12-03T00:00:00.000Z',
+        coordinator: {
+          version: 1,
+          mode: 'bot',
+          botId: 'bot:spec:owner:triage',
+          botKind: 'specialist',
+          name: 'Issue Triage',
+          description: 'Monitor GitHub issues and bugs',
+          visibility: 'private',
+        },
+      },
+      {
+        id: archivedBotId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Retired Bot',
+        isArchived: true,
+        createdAt: '2026-12-04T00:00:00.000Z',
+        coordinator: {
+          version: 1,
+          mode: 'bot',
+          botId: 'bot:spec:owner:old',
+          botKind: 'specialist',
+          name: 'Retired Bot',
+        },
+      },
+      {
+        id: otherUserBotId,
+        machineId,
+        userId: 'other-member',
+        title: 'Teammate Bot',
+        isArchived: false,
+        createdAt: '2026-12-05T00:00:00.000Z',
+        coordinator: {
+          version: 1,
+          mode: 'bot',
+          botId: 'bot:spec:other:1',
+          botKind: 'specialist',
+          name: 'Teammate Bot',
+          visibility: 'workspace',
+        },
+      },
+      {
+        id: ordinaryId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Regular chat',
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+      },
+    ]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+
+    const callBots = (args: Record<string, unknown>) =>
+      runWithDaemonWorkspace(daemon, () =>
+        executeDaemonSessionTool({ ...context(), sessionId: primaryBotId }, 'lody_catalog', {
+          action: 'bots',
+          arguments: args,
+        })
+      );
+
+    const allRes = await callBots({});
+    expect(allRes.isError, JSON.stringify(allRes.content)).not.toBe(true);
+    const allParsed = JSON.parse(allRes.content[0]?.text ?? '{}');
+    expect(allParsed.total).toBe(3);
+    expect(allParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
+      primaryBotId,
+      releaseBotId,
+      triageBotId,
+    ]);
+    expect(allParsed.items[0]).toMatchObject({
+      botKind: 'primary',
+      isCurrent: true,
+    });
+    expect(allParsed.items[1]).toMatchObject({
+      botId: 'bot:spec:owner:rel',
+      botKind: 'specialist',
+      name: 'Release Bot',
+      description: 'Own version releases and changelogs',
+      visibility: 'workspace',
+      skillNames: ['release-checklist'],
+      defaultWorkerRoleIds: ['role-release'],
+      isCurrent: false,
+    });
+
+    const specQueryRes = await callBots({ kind: 'specialist', query: 'changelog' });
+    expect(specQueryRes.isError).not.toBe(true);
+    const specQueryParsed = JSON.parse(specQueryRes.content[0]?.text ?? '{}');
+    expect(specQueryParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
+      releaseBotId,
+    ]);
+
+    const withArchivedRes = await callBots({ kind: 'specialist', includeArchived: true });
+    expect(withArchivedRes.isError).not.toBe(true);
+    const withArchivedParsed = JSON.parse(withArchivedRes.content[0]?.text ?? '{}');
+    expect(withArchivedParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
+      releaseBotId,
+      triageBotId,
+      archivedBotId,
+    ]);
+  });
 });

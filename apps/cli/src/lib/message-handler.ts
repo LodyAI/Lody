@@ -22,9 +22,6 @@ import {
   type SessionHistorySubscriptionRequest,
   isContainedSession,
   isCoordinatorSession,
-  isPrimaryBotSession,
-  isSpecialistBotSession,
-  readSessionBotProfile,
   withAgentSessionDefaults,
 } from '@lody/shared';
 
@@ -3089,13 +3086,12 @@ export class MessageHandler {
         listAliveSessionMetas(this.workspaceDocument),
       ]);
       const docState = await sessionDoc.getDocState();
-      const allAliveMetas = aliveSessions.map((entry) => entry.meta);
-      const deltaBlock = await resolveCoordinatorProjectFactsDelta({
+      return await resolveCoordinatorProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: sessionId,
         coordinatorUserId: ownMeta.userId,
         userTurnId,
-        allSessionMetas: allAliveMetas,
+        allSessionMetas: aliveSessions.map((entry) => entry.meta),
         rawWorkItems: docState?.workItems,
         cursorStore,
         readChildTail: async (childSessionId, previousLatestUserMsgId) => {
@@ -3119,31 +3115,6 @@ export class MessageHandler {
           );
         },
       });
-      let specialistBotsBlock: string | undefined;
-      if (isPrimaryBotSession(ownMeta)) {
-        const specialists = allAliveMetas
-          .filter(
-            (meta) =>
-              !meta.isArchived &&
-              !meta.parentSessionId &&
-              meta.id !== sessionId &&
-              meta.userId === ownMeta.userId &&
-              isSpecialistBotSession(meta)
-          )
-          .sort((a, b) => Date.parse(a.createdAt ?? '') - Date.parse(b.createdAt ?? ''));
-        if (specialists.length > 0) {
-          const lines = specialists.map((meta) => {
-            const profile = readSessionBotProfile(meta);
-            const name = profile?.name ?? meta.title ?? meta.id;
-            const desc = profile?.description ? ` — ${profile.description}` : '';
-            const machinePart = meta.machineId ? ` [machine=${meta.machineId}]` : '';
-            return `- ${name} (sessionId=${meta.id}${machinePart})${desc}`;
-          });
-          specialistBotsBlock = `<specialist_bots>\nOwner's dedicated Specialist Bots (reachable via lody_session_chat with automatic completion receipts):\n${lines.join('\n')}\n</specialist_bots>`;
-        }
-      }
-      if (!deltaBlock && !specialistBotsBlock) return undefined;
-      return [deltaBlock, specialistBotsBlock].filter(Boolean).join('\n\n');
     } catch (error) {
       this.logger.warn(
         `[${sessionId}] Omitting project facts delta for ${userTurnId}: ${formatErrorMessage(error)}`

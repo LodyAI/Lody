@@ -21,12 +21,14 @@ import {
   CoordinatorActionIntentSchema,
   CoordinatorActionToneSchema,
   CoordinatorCardKindSchema,
+  derivePrimaryBotId,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   isContainedSession,
   isCoordinatorSession,
   normalizeCoordinatorActionSpecs,
   normalizeCoordinatorProactiveCard,
+  readSessionBotProfile,
   type CoordinatorActionSpec,
   type CoordinatorProactiveCardSpec,
   type ScheduleCommand,
@@ -7491,15 +7493,125 @@ export function buildSessionToolServer(
     // Schedule reads use the schedule command client from this process, as before.
     schedules: scheduleCatalogAction(scheduleDeps),
     members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
+    bots: defineToolAction({
+      summary:
+        'List Bots owned by the current user (primary and specialist Bots) with sessionId, responsibility, machine, and configured capabilities.',
+      description:
+        'List primary and specialist Bots owned by the current user in this workspace. Each item includes sessionId (pass to lody_session_chat to dispatch work), botId, botKind, name, description, visibility, machineId, default mcpServerIds, skillNames, and defaultWorkerRoleIds. Read-only.',
+      inputSchema: z
+        .object({
+          query: z
+            .string()
+            .trim()
+            .min(1)
+            .optional()
+            .describe('Optional case-insensitive filter over Bot name, description, or id.'),
+          kind: z
+            .enum(['all', 'primary', 'specialist'])
+            .optional()
+            .describe('Filter by Bot kind: all (default), primary, or specialist.'),
+          includeArchived: z
+            .boolean()
+            .optional()
+            .describe('Include archived Bots (defaults to false).'),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(100)
+            .optional()
+            .describe('Maximum Bots to return (default 50, max 100).'),
+        })
+        .strict(),
+      run: (args) =>
+        withMcpWorkspace('mcp-bots-catalog', async ({ ctx, source, workspace, manager }) => {
+          try {
+            const aliveSessions = await listAliveSessionMetas(manager);
+            const queryLower = args.query?.toLowerCase();
+            const kindFilter = args.kind ?? 'all';
+            const includeArchived = args.includeArchived ?? false;
+            const limit = args.limit ?? 50;
+
+            const matching = aliveSessions
+              .map((entry) => entry.meta)
+              .filter((meta) => {
+                if (!meta || meta.parentSessionId) return false;
+                if (!isCoordinatorSession(meta)) return false;
+                if (meta.userId !== source.userId) return false;
+                if (!includeArchived && meta.isArchived) return false;
+                const profile = readSessionBotProfile(meta);
+                const botKind = profile?.botKind ?? 'primary';
+                if (kindFilter !== 'all' && botKind !== kindFilter) return false;
+                if (queryLower) {
+                  const haystack = [
+                    profile?.name ?? meta.title ?? '',
+                    profile?.description ?? '',
+                    profile?.botId ?? '',
+                    meta.id,
+                  ]
+                    .join('\n')
+                    .toLowerCase();
+                  if (!haystack.includes(queryLower)) return false;
+                }
+                return true;
+              })
+              .sort((a, b) => {
+                const aKind = readSessionBotProfile(a)?.botKind ?? 'primary';
+                const bKind = readSessionBotProfile(b)?.botKind ?? 'primary';
+                if (aKind !== bKind) return aKind === 'primary' ? -1 : 1;
+                return Date.parse(a.createdAt ?? '') - Date.parse(b.createdAt ?? '');
+              });
+
+            const items = matching.slice(0, limit).map((meta) => {
+              const profile = readSessionBotProfile(meta);
+              const botKind = profile?.botKind ?? 'primary';
+              const botId =
+                profile?.botId ??
+                (botKind === 'primary'
+                  ? derivePrimaryBotId(workspace.id, source.userId)
+                  : undefined);
+              return {
+                ...(botId ? { botId } : {}),
+                botKind,
+                sessionId: meta.id,
+                name: profile?.name ?? meta.title ?? 'Lody',
+                ...(profile?.description ? { description: profile.description } : {}),
+                visibility:
+                  profile?.visibility ?? (botKind === 'primary' ? 'workspace' : 'private'),
+                ...(meta.machineId ? { machineId: meta.machineId } : {}),
+                ...(profile?.mcpServerIds ? { mcpServerIds: profile.mcpServerIds } : {}),
+                ...(profile?.skillNames?.length ? { skillNames: profile.skillNames } : {}),
+                ...(profile?.defaultWorkerRoleIds?.length
+                  ? { defaultWorkerRoleIds: profile.defaultWorkerRoleIds }
+                  : {}),
+                isCurrent: meta.id === ctx.sessionId,
+                isArchived: Boolean(meta.isArchived),
+                ...(meta.createdAt ? { createdAt: meta.createdAt } : {}),
+              };
+            });
+
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: JSON.stringify({ ok: true, total: matching.length, items }),
+                },
+              ],
+            };
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }),
+    }),
   };
   registerSessionTool(
     CATALOG_TOOL_NAME,
     {
       summary:
-        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.',
+        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules, members and Bots.',
       title: 'Read the Lody workspace catalog',
       description:
-        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles, schedules and members. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
+        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles, schedules, members and bots. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
       inputSchema: actionToolInputSchema(catalogActions, ['machines']),
       actions: catalogActions,
       annotations: { readOnlyHint: true },
