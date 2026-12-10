@@ -907,10 +907,12 @@ export function E2eeWorkspaceConsole({
   // before the pairing effect below, which clears a finished join and opens the chat.
   const entryDecided = useRef<string | null>(null);
   const settledRead = Boolean(current && current.scope === scope && !current.loading);
+  // The runtime opens a workspace with any retained key, so one still waiting for the
+  // newest key is managed in Settings too.
   const works = Boolean(
     authorizedPersonal &&
     current?.nativeStatus?.hasDeviceCredential &&
-    current.nativeStatus.hasCurrentKey
+    (current.nativeStatus.hasCurrentKey || current.nativeStatus.writeEpoch != null)
   );
   useEffect(() => {
     if (presentation !== 'page' || !settledRead || entryDecided.current === identity) return;

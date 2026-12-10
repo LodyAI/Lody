@@ -6749,7 +6749,7 @@
   "e2ee.recovery.created": "복구 파일이 저장되고 검증되었어요. 복구 백업이 준비되었어요.",
   "e2ee.recovery.opened": "복구 백업 잠금이 해제되었어요(워크스페이스 {{count}}개).",
   "e2ee.recovery.failed": "복구 작업을 완료하지 못했습니다. 네트워크 연결을 확인한 뒤 다시 시도하세요.",
-  "e2ee.recovery.planFailed": "이 기기에서 복구 상태를 읽을 수 없어요. 그래도 복구 파일을 확인하거나 복구 파일로 복원할 수 있어요.",
+  "e2ee.recovery.planFailed": "이 기기에서 복구 상태를 읽을 수 없어요. 그래도 백업에서 복원할 수 있어요.",
   "e2ee.recovery.wrongFile": "이 파일로는 이 계정의 Lody 복구 백업을 열 수 없어요.",
   "e2ee.recovery.disabled": "이 빌드에서는 복구 파일 기능이 꺼져 있어요.",
   "e2ee.recovery.loading": "복구 상태 읽는 중…",

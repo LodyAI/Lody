@@ -6750,7 +6750,7 @@
   "e2ee.recovery.created": "Archivo de recuperación guardado y verificado. Tu copia de recuperación está lista.",
   "e2ee.recovery.opened": "Copia de recuperación desbloqueada ({{count}} espacios de trabajo).",
   "e2ee.recovery.failed": "La recuperación no se completó. Comprueba tu conexión e inténtalo de nuevo.",
-  "e2ee.recovery.planFailed": "No se pudo leer el estado de recuperación en este dispositivo. Aún puedes verificar o restaurar desde un archivo de recuperación.",
+  "e2ee.recovery.planFailed": "No se pudo leer el estado de recuperación en este dispositivo. Aún puedes restaurar desde tu copia de seguridad.",
   "e2ee.recovery.wrongFile": "Este archivo no abre una copia de recuperación de Lody para esta cuenta.",
   "e2ee.recovery.disabled": "Los archivos de recuperación están desactivados en esta compilación.",
   "e2ee.recovery.loading": "Leyendo estado de recuperación…",

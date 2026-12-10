@@ -6977,7 +6977,7 @@
   "e2ee.recovery.opened": "Recovery backup unlocked ({{count}} workspaces).",
   "e2ee.recovery.failed": "Recovery did not finish. Check your connection and try again.",
   "e2ee.recovery.planFailedTitle": "Recovery status unavailable",
-  "e2ee.recovery.planFailed": "The recovery status could not be read on this device. You can still check or restore from a recovery file.",
+  "e2ee.recovery.planFailed": "The recovery status could not be read on this device. You can still restore from your backup.",
   "e2ee.recovery.wrongFile": "This file does not open a Lody recovery backup for this account.",
   "e2ee.recovery.wrongPasskey": "Passkey verification failed, or this passkey does not unlock your recovery backup.",
   "e2ee.recovery.disabled": "Recovery files are turned off in this build.",

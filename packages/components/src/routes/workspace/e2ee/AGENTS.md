@@ -9,8 +9,9 @@ open workspace: it keeps that workspace context and owns exactly one reader whil
 The route renders it as a full-screen page that clears the workspace context. This page
 exists only for a workspace that cannot be opened: the device is not approved, was
 revoked, or has no key. It offers what helps there, including restoring from a backup,
-and no management. When the first settled read shows a workspace that works, the page
-replaces itself with Settings, keeping the section an old `tab` link named. Callers that
+and no management: replacing the key needs the current key. When the first settled read
+shows a workspace that works (this device holds any retained key, the runtime's own
+opening rule), the page replaces itself with Settings, keeping the section an old `tab` link named. Callers that
 send a person here because admission failed pass the `blocked` search flag, which
 prevents that redirect and so a loop between the two. A pairing join in progress also
 holds it. Creating an encrypted workspace never leads here. The route

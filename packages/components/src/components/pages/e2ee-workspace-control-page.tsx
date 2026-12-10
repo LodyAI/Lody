@@ -307,6 +307,8 @@ function FailurePanel(props: {
   onRefresh: () => void;
   /** Undefined for a section this surface can neither show nor open. */
   navigate: (tab: E2eeConsoleTab) => (() => void) | undefined;
+  /** Pairs this device; the device list cannot. Undefined where nothing here can start it. */
+  onAuthorizeDevice?: () => void;
   /** Absent where the host cannot check for app updates; the card then has no update button. */
   onCheckForUpdates?: () => void;
 }) {
@@ -328,7 +330,7 @@ function FailurePanel(props: {
   };
   const handlers: Record<FailureAction, (() => void) | undefined> = {
     refresh: props.onRefresh,
-    devices: props.navigate('devices'),
+    devices: props.onAuthorizeDevice,
     recovery: props.navigate('recovery'),
     security: props.navigate('security'),
     repair: props.onRepairLocal,
@@ -704,6 +706,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
           onResetProgress={props.onResetProgress}
           onRefresh={props.onRefresh}
           navigate={navigate}
+          onAuthorizeDevice={props.openSection?.('devices')}
           {...(props.onCheckForUpdates ? { onCheckForUpdates: props.onCheckForUpdates } : {})}
         />
       )}

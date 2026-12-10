@@ -185,7 +185,11 @@ export function WorkspaceAdmissionGate({
         description={t('e2ee.devices.revoked')}
         actionLabel={t('e2ee.devices.pairAgain')}
         onRetry={() =>
-          void navigate({ to: '/workspace/e2ee/$workspaceId', params: { workspaceId } })
+          void navigate({
+            to: '/workspace/e2ee/$workspaceId',
+            params: { workspaceId },
+            search: { blocked: true },
+          })
         }
       />
     );

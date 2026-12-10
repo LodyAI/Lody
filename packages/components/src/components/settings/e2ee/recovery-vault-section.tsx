@@ -981,7 +981,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const restoreLeads =
     workspaceId === undefined &&
     canRestore &&
-    ((mode === 'replacing' && !replacement) || mode === 'ready');
+    (restoreOnly || (mode === 'replacing' && !replacement) || mode === 'ready');
 
   const restore = async (
     method: RecoveryUnlockMethod,
@@ -1085,10 +1085,11 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     /** It already opens the backup, so what is left to do with it is rare. */
     active: boolean;
   }) => {
-    if (restoreOnly && canRestore && !restoreAction) return null;
-    const ordered =
-      restoreLeads && restoreAction
-        ? [restoreAction, ...(restoreOnly ? [] : [...leadActions, ...secondaryActions])]
+    if (restoreOnly && !restoreAction) return null;
+    const ordered = restoreOnly
+      ? [restoreAction!]
+      : restoreLeads && restoreAction
+        ? [restoreAction, ...leadActions, ...secondaryActions]
         : [...leadActions, ...secondaryActions, ...(restoreAction ? [restoreAction] : [])];
     const quiet = mode === 'ready' && active && !(restoreLeads && restoreAction);
     const visibleAction = quiet ? undefined : ordered[0];
@@ -1651,6 +1652,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           <Alert.Description>{t('e2ee.recovery.planFailed')}</Alert.Description>
           <Alert.Actions>
             <Button
+              variant={restoreOnly ? 'secondary' : 'primary'}
               disabled={busy}
               onClick={() => {
                 setPlanFailed(false);
@@ -1708,7 +1710,10 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           </Alert.Actions>
         </Alert.Root>
       )}
-      {!(restoreOnly && mode === 'none') && (
+      {restoreOnly && mode !== 'none' && !canRestore && !restoreRows && (
+        <p>{t('e2ee.lostAll.result.none')}</p>
+      )}
+      {methodRows.length > 0 && (
         <CompactSection
           title={t('e2ee.recovery.ways.title')}
           description={t('e2ee.recovery.ways.help')}
@@ -1845,7 +1850,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </Alert.Description>
           </Alert.Root>
         )}
-      {plan?.replacing && replacement && (
+      {!restoreOnly && plan?.replacing && replacement && (
         <Alert.Root tone="warning">
           <Alert.Description aria-live="polite">
             {isShellReplacing ? t('e2ee.recovery.replacingShell') : t('e2ee.recovery.replacing')}
@@ -1902,7 +1907,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               }
             />
           ))}
-          {replacement && mode === 'ready' && (
+          {!restoreOnly && replacement && mode === 'ready' && (
             <CompactRow label={t('e2ee.recovery.eventNotMeHelp')}>
               <Button
                 size="small"

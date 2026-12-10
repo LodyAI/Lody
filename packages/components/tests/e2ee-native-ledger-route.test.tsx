@@ -2129,8 +2129,11 @@ it.each([
   { blocked: false, tab: 'members', target: 'people' },
   // The workspace itself sent the person here: going back would loop.
   { blocked: true, tab: undefined, target: null },
+  // Waiting for the newest key, it still opens with an older one; with none it does not.
+  { blocked: false, tab: undefined, target: 'encryption', keys: { writeEpoch: 0 } },
+  { blocked: false, tab: undefined, target: null, keys: { writeEpoch: null } },
 ] as const)(
-  'sends a workspace that opens from the full-screen page to its settings ($tab, blocked: $blocked)',
+  'sends a workspace that opens from the full-screen page to its settings ($tab, blocked: $blocked, $keys)',
   async ({ blocked, tab, target, ...rest }) => {
     fixture.workspaces = {
       status: 'ready',
@@ -2138,7 +2141,11 @@ it.each([
       workspaces: [{ id: workspaceId, slug: 'protected-home', name: 'Protected', role: 'member' }],
     };
     fixture.port = displayPort(async () => [] as never);
-    const status = { ...local.status, hasDeviceCredential: true };
+    const status = {
+      ...local.status,
+      hasDeviceCredential: true,
+      ...('keys' in rest ? { hasCurrentKey: false, ...rest.keys } : {}),
+    };
     fixture.port.runtime = {
       open: async () => status,
       status: async () => status,

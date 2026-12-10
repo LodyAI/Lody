@@ -652,6 +652,31 @@ describe('recovery vault settings actions', () => {
     } finally {
       none.done();
     }
+    for (const shown of [
+      async () => {
+        throw new Error('e2ee_recovery_storage');
+      },
+      { ...plan, replacing: true },
+    ]) {
+      const other = await mount(shown, {}, undefined, { restoreOnly: true });
+      try {
+        expect(
+          other.labels.filter(
+            (label) => label !== 'common.retry' && !label.startsWith('e2ee.recovery.restore')
+          )
+        ).toEqual([]);
+        expect(other.primary).toEqual(['e2ee.recovery.restore']);
+      } finally {
+        other.done();
+      }
+    }
+    const nothing = await mount({ ...plan, uncovered: [] }, {}, undefined, { restoreOnly: true });
+    try {
+      expect(nothing.text).toContain('e2ee.lostAll.result.none');
+      expect(nothing.labels).toEqual([]);
+    } finally {
+      nothing.done();
+    }
   });
 
   it('offers only continue and abandon while a replacement runs', async () => {
@@ -1415,6 +1440,27 @@ describe('encrypted workspace settings', () => {
       }
     }
   );
+
+  it('opens pairing, not the device list, when this device needs authorization', async () => {
+    store.set(settingsDialogOpenAtom, true);
+    const revoked = async () => {
+      throw new Error('e2ee_device_revoked');
+    };
+    Object.assign(platform.e2eeWorkspaces!, { describe: revoked, history: revoked });
+    Object.assign(platform.e2eeWorkspaces!.runtime!, { open: revoked, close: async () => {} });
+    await render('encryption');
+    for (let tick = 0; tick < 10; tick++) await act(async () => {});
+    const authorize = document.querySelector<HTMLButtonElement>(
+      '[data-failure-kind="approval-required"] [data-failure-action="devices"]'
+    );
+    await act(async () => authorize!.click());
+    expect(navigation.target).toEqual({
+      to: '/workspace/e2ee/$workspaceId',
+      params: { workspaceId: 'workspace' },
+      search: { blocked: true },
+    });
+    expect(store.get(settingsDialogOpenAtom)).toBe(false);
+  });
 
   it('tells a host without recovery controls where to set recovery up instead of an empty section', async () => {
     store.set(developerModeEnabledAtom, true);

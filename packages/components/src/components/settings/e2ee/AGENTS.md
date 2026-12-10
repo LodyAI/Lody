@@ -43,9 +43,11 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   Keep at most one primary action in the section, and exactly one whenever this host has
   a next step to offer. Give every failure card one next step that does something,
   with diagnostics secondary.
+  Authorizing this device always opens pairing, never the device list.
 - `RecoveryVaultSection` runs over `RecoveryPort` (`recovery-port.ts`) in Settings, on
   `/recovery` and on the page for a workspace that cannot be opened. The last one passes
-  `restoreOnly`: it offers getting back in, never backup setup or other workspaces' backups. Browser-shaped
+  `restoreOnly`: restoring leads in every state, including an unreadable plan, with no backup
+  setup, replacement or other workspaces' backups. Browser-shaped
   hosts supply a port via `E2eeRecoveryHostContext`; desktop wraps main in
   `recovery-desktop-port.ts`. Never call IPC directly. The port returns outcomes only:
   the host owns unlocks, file pickers, passkey ceremonies and Argon2id password derivation.

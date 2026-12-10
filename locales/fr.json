@@ -6750,7 +6750,7 @@
   "e2ee.recovery.created": "Fichier de récupération enregistré et vérifié. Votre sauvegarde de récupération est prête.",
   "e2ee.recovery.opened": "Sauvegarde de récupération déverrouillée ({{count}} espaces de travail).",
   "e2ee.recovery.failed": "La récupération n'a pas abouti. Vérifiez votre connexion et réessayez.",
-  "e2ee.recovery.planFailed": "Impossible de lire l’état de récupération sur cet appareil. Vous pouvez toujours vérifier ou restaurer à partir d’un fichier de récupération.",
+  "e2ee.recovery.planFailed": "Impossible de lire l’état de récupération sur cet appareil. Vous pouvez toujours restaurer à partir de votre sauvegarde.",
   "e2ee.recovery.wrongFile": "Ce fichier ne permet pas d’ouvrir une sauvegarde de récupération Lody pour ce compte.",
   "e2ee.recovery.disabled": "Les fichiers de récupération sont désactivés dans cette version.",
   "e2ee.recovery.loading": "Lecture de l’état de récupération…",

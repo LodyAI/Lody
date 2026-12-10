@@ -6976,7 +6976,7 @@
   "e2ee.recovery.opened": "恢复备份已解锁（包含 {{count}} 个工作区）。",
   "e2ee.recovery.failed": "恢复操作未完成，请检查网络连接后重试。",
   "e2ee.recovery.planFailedTitle": "无法读取恢复状态",
-  "e2ee.recovery.planFailed": "本机无法读取恢复状态。你仍可以检查恢复文件或从恢复文件恢复。",
+  "e2ee.recovery.planFailed": "本机无法读取恢复状态。你仍可以从备份恢复。",
   "e2ee.recovery.wrongFile": "此文件无法打开本账号的 Lody 恢复备份。",
   "e2ee.recovery.wrongPasskey": "Passkey 验证失败，或该 Passkey 无法解锁此账号的恢复备份。",
   "e2ee.recovery.disabled": "此版本已关闭恢复文件功能。",

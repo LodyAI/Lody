@@ -6978,7 +6978,7 @@
   "e2ee.recovery.created": "已儲存並驗證復原檔案。你的復原備份已就緒。",
   "e2ee.recovery.opened": "已解鎖復原備份（包含 {{count}} 個工作區）。",
   "e2ee.recovery.failed": "復原操作未完成，請檢查網路連線後重試。",
-  "e2ee.recovery.planFailed": "無法在此裝置上讀取復原狀態。你仍可檢查復原檔案，或從復原檔案進行還原。",
+  "e2ee.recovery.planFailed": "無法在此裝置上讀取復原狀態。你仍可從備份還原。",
   "e2ee.recovery.wrongFile": "此檔案無法開啟此帳號的 Lody 復原備份。",
   "e2ee.recovery.disabled": "此版本已停用復原檔案功能。",
   "e2ee.recovery.loading": "正在讀取復原狀態…",
