@@ -34,7 +34,10 @@ import {
 import { PLATFORM_CAPABILITIES, type CloudApi } from '@lody/platform';
 import { PlatformContext, usePlatform } from '@lody/platform/react';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import {
+  workspaceContentModeAtom,
+  type WorkspaceContentMode,
+} from '@/atoms/workspace-content-mode';
 import {
   lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
@@ -66,6 +69,20 @@ function OpenModalAt({
   encrypted?: boolean;
   children: ReactNode;
 }) {
+  const descriptor: NonNullable<WorkspaceContentMode['descriptor']> = encrypted
+    ? {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        genesisHash: 'ab'.repeat(32),
+        cryptoOrgId: 'ab'.repeat(32),
+        activation: 'control-only',
+      }
+    : {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      };
   useHydrateAtoms([
     [settingsDialogOpenAtom, true],
     [settingsActiveTabAtom, tab],
@@ -78,20 +95,7 @@ function OpenModalAt({
         accountId: 'settings-story-user',
         workspaceId: 'settings-story-workspace',
         workspaceSlug: 'lody',
-        descriptor: encrypted
-          ? {
-              workspaceId: 'settings-story-workspace',
-              contentMode: 'e2ee',
-              contentModeVersion: 1,
-              genesisHash: 'ab'.repeat(32),
-              cryptoOrgId: 'ab'.repeat(32),
-              activation: 'control-only',
-            }
-          : {
-              workspaceId: 'settings-story-workspace',
-              contentMode: 'plaintext',
-              contentModeVersion: 1,
-            },
+        descriptor,
       },
     ],
   ] as const);

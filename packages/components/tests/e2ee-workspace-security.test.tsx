@@ -19,7 +19,12 @@ import { RecoveryVaultSection } from '../src/components/settings/e2ee/recovery-v
 import { RecoveryAccountPage } from '../src/components/settings/e2ee/recovery-host';
 import { StableSessionContext, type StableSessionValue } from '../src/hooks/useStableSession';
 import { E2eeRecoveryHostContext } from '../src/components/settings/e2ee/recovery-host';
-import type { RecoveryPlan, RecoveryPort } from '../src/components/settings/e2ee/recovery-port';
+import {
+  RecoverySectionPlacementContext,
+  type RecoveryPlan,
+  type RecoveryPort,
+  type RecoverySectionPlacement,
+} from '../src/components/settings/e2ee/recovery-port';
 import {
   currentWorkspaceSlugAtom,
   settingsActiveTabAtom,
@@ -252,7 +257,7 @@ describe('recovery vault settings actions', () => {
     plan: unknown,
     handlers: Record<string, (...args: unknown[]) => unknown> = {},
     port?: RecoveryPort,
-    section: ComponentProps<typeof RecoveryVaultSection> = {}
+    placement: RecoverySectionPlacement = {}
   ) => {
     const answers: Record<string, unknown> = {
       'e2ee.recentAccountSecurityEvents': [],
@@ -280,7 +285,9 @@ describe('recovery vault settings actions', () => {
       root.render(
         <Provider store={store}>
           <E2eeRecoveryHostContext.Provider value={port ? { port } : null}>
-            <RecoveryVaultSection {...section} />
+            <RecoverySectionPlacementContext value={placement}>
+              <RecoveryVaultSection />
+            </RecoverySectionPlacementContext>
           </E2eeRecoveryHostContext.Provider>
         </Provider>
       );
@@ -1442,21 +1449,30 @@ describe('encrypted workspace settings', () => {
     expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
   });
 
-  it("renders the shared recovery section over a browser-shaped host's port", async () => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(e2eeRecoveryVaultEnabledAtom, true);
-    const port = fakeRecoveryPort({
-      hasVault: true,
-      replacing: false,
-      covered: [{ id: 'workspace', name: 'Host workspace', status: { kind: 'notSet' } }],
-      uncovered: [],
-    });
-    await render('encryption', { port });
-    for (let tick = 0; tick < 5; tick++) await act(async () => {});
-    expect(page()).toContain('e2ee.recovery.state.missing');
-    expect(document.querySelector('[data-testid="e2ee-recovery-backup-here"]')).not.toBeNull();
-    expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
-  });
+  // The hosted Web app asks for consent first, so it wraps the shared section in its own.
+  it.each(['port', 'wrapped section'] as const)(
+    "leads with this workspace's backup over a browser-shaped host's %s",
+    async (shape) => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(e2eeRecoveryVaultEnabledAtom, true);
+      const port = fakeRecoveryPort({
+        hasVault: true,
+        replacing: false,
+        covered: [{ id: 'workspace', name: 'Host workspace', status: { kind: 'notSet' } }],
+        uncovered: [],
+      });
+      const Section = ({ accountId }: { accountId?: string | null }) => (
+        <E2eeRecoveryHostContext.Provider value={{ port }}>
+          <RecoveryVaultSection accountId={accountId} />
+        </E2eeRecoveryHostContext.Provider>
+      );
+      await render('encryption', shape === 'port' ? { port } : { Section });
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+      expect(page()).toContain('e2ee.recovery.state.missing');
+      expect(document.querySelector('[data-testid="e2ee-recovery-backup-here"]')).not.toBeNull();
+      expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
+    }
+  );
 
   it('offers recovery on the full-screen page of a workspace that cannot be opened', async () => {
     const port = fakeRecoveryPort({

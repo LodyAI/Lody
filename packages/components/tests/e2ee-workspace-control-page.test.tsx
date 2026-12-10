@@ -340,7 +340,7 @@ describe('encrypted workspace control page reading', () => {
     )!;
     expect(target.role).not.toBe('owner');
     const workspace = { removed: [] as string[], keyReplaced: 0, keyFailures: 0 };
-    // Like the encryption console: a management result reloads the verified ledger, and
+    // Like the Members page: a management result reloads the verified ledger, and
     // no member controls are offered while it reloads.
     let failRetry!: (code: string) => void;
     const retryFailure = new Promise<string>((resolve) => {

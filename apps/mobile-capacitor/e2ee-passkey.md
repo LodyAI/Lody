@@ -50,7 +50,7 @@ Recovery enablement does not enable native passkey signing, a backend switch or 
   automatically prompting for a second assertion. File bytes are wiped after
   the separate read settles. Protocol-required deletion/readback and key cleanup
   remain part of the command, never downgraded to optional refresh.
-- The console Recovery tab can create a vault using an offline file, native passkey
+- The recovery section in Settings > Encryption can create a vault using an offline file, native passkey
   or Argon2id password through public core. Password and file paths work on iOS 16.4;
   unavailable passkeys do not block them. Existing per-workspace setup/restore borrows
   the application runtime and preserves verified admission and key-readback rules.

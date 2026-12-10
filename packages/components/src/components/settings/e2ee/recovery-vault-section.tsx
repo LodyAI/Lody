@@ -3,7 +3,7 @@ import { isElectronRenderer } from '@/lib/electron';
 import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
 import { E2eeWasmUnavailableCard } from '../../e2ee/e2ee-wasm-unavailable-card';
 import { useAtomValue } from 'jotai';
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ChevronDown,
@@ -44,6 +44,7 @@ import {
   type RecoveryRestoreResult,
   type RecoveryReplacementPort,
   type RecoveryReplacementStep,
+  RecoverySectionPlacementContext,
   type RecoverySecurityEvent,
   type RecoveryUnlockMethod,
   type RecoveryUnlockOptions,
@@ -444,26 +445,15 @@ const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
  * owns the unlock, file, passkey ceremony and Argon2id password derivation; this view
  * receives only outcomes, and offers only the actions the port supports.
  */
-export function RecoveryVaultSection({
-  accountId,
-  workspaceId,
-  onOpenOtherWorkspace,
-  restoreOnly = false,
-  onRestored,
-  onOpenWorkspace,
-  onBackToWorkspaces,
-}: {
-  accountId?: string | null;
-  /** The open workspace, which then leads the section with its own status and action. */
-  workspaceId?: string;
-  /** Opens another workspace that this device cannot back up from here. */
-  onOpenOtherWorkspace?: (workspaceId: string) => void;
-  /** For someone who cannot open a workspace: no backup lists or setup. */
-  restoreOnly?: boolean;
-  onRestored?: () => void;
-  onOpenWorkspace?: () => void;
-  onBackToWorkspaces?: () => void;
-} = {}) {
+export function RecoveryVaultSection({ accountId }: { accountId?: string | null } = {}) {
+  const {
+    workspaceId,
+    onOpenOtherWorkspace,
+    restoreOnly = false,
+    onRestored,
+    onOpenWorkspace,
+    onBackToWorkspaces,
+  } = useContext(RecoverySectionPlacementContext);
   const { t, i18n } = useTranslation();
   const [checkedAt, setCheckedAt] = useState(() => readChecked(accountId));
   const markChecked = (at: number | null) => {

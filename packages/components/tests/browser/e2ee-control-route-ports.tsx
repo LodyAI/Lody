@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react';
+import { createContext, createElement, type ReactNode } from 'react';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 
 /** Browser equivalent of the owning route suite's injected platform and display ports.
@@ -121,6 +121,6 @@ export const E2eeDeviceApprovalGuide = () =>
 export const E2eeLedgerAudit = () => null;
 export const RouteMessage = ({ testId }: { testId?: string }) =>
   createElement('output', { 'data-testid': testId });
-export const RecoveryVaultSection = () => null;
+export const RecoverySectionPlacementContext = createContext({});
 // Places content in a section; the stub page above ignores sections.
 export const E2eeConsoleSection = ({ children }: { children?: ReactNode }) => children;

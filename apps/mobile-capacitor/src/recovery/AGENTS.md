@@ -15,7 +15,7 @@ Parent mobile and repository rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   old list, preserve success, and retry only the read with a fresh unlock.
 - Security events retain only known kind/time pairs. The client owns navigation;
   never trust a server-provided route or expose unknown kinds as a known event.
-- The encryption console's Recovery tab is the shared section over
+- Recovery in Settings > Encryption is the shared section over
   `mobileRecoveryPort`, supplied by `MobileRecoveryHostProvider` under the same native iOS/Android
   admission and runtime setting, one port per login. Its engine loads on first use. It creates vaults with files, native passkeys or Argon2id passwords, can add an offline file to a passkey/password vault, and wires one-step/resumable whole-vault replacement through the shared engine. Account settings gate
   `RecoveryEntry` on an encrypted workspace so E2EE recovery controls never leak into non-E2EE workspaces.

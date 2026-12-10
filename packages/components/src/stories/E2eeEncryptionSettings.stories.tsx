@@ -17,6 +17,7 @@ import {
   E2eeRecoveryHostContext,
   type RecoveryPlan,
   type RecoveryPort,
+  RecoverySectionPlacementContext,
 } from '@/components/settings/e2ee/recovery-port';
 import { RecoveryVaultSection } from '@/components/settings/e2ee/recovery-vault-section';
 import { E2eeDevicesPanel, E2eeEncryptionStatus } from '@/components/settings/e2ee/security-panel';
@@ -214,11 +215,15 @@ function Harness(props: HarnessProps) {
         />
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="recovery">
-        <RecoveryVaultSection
-          {...(props.page === 'blocked'
-            ? { restoreOnly: true }
-            : { workspaceId, onOpenOtherWorkspace: fn() })}
-        />
+        <RecoverySectionPlacementContext
+          value={
+            props.page === 'blocked'
+              ? { restoreOnly: true }
+              : { workspaceId, onOpenOtherWorkspace: fn() }
+          }
+        >
+          <RecoveryVaultSection />
+        </RecoverySectionPlacementContext>
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="devices">
         <E2eeRemoteMachineDisclosure>{() => null}</E2eeRemoteMachineDisclosure>

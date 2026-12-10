@@ -68,7 +68,7 @@ type AddDeviceRuntime = Pick<
 >;
 
 /**
- * The console's Add device card. A new device signs in and opens an encrypted
+ * The Add device card in the encryption settings. A new device signs in and opens an encrypted
  * workspace; this device then asks for the pairing code it shows. A request that
  * did not reach this device can still be approved with that code, entered below.
  */

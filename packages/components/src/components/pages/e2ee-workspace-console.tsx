@@ -34,8 +34,10 @@ import { Alert } from '@lody/ui/alert';
 import { useSetAtom } from 'jotai';
 import { RouteMessage } from '@/components/route-message';
 import { useE2eeRecoverySection } from '@/components/settings/e2ee/recovery-host';
-import { useRecoveryPort } from '@/components/settings/e2ee/recovery-port';
-import { RecoveryVaultSection } from '@/components/settings/e2ee/recovery-vault-section';
+import {
+  RecoverySectionPlacementContext,
+  useRecoveryPort,
+} from '@/components/settings/e2ee/recovery-port';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
 import type { E2eeWorkspaceRemoval } from './e2ee-workspace-removal';
 import { useTranslation } from 'react-i18next';
@@ -1239,11 +1241,9 @@ export function E2eeWorkspaceConsole({
       {DefaultRecoverySection && (
         <E2eeConsoleSection tab="recovery">
           {/* Remount per account: no plan, failure, retry or dialog state crosses accounts. */}
-          {DefaultRecoverySection === RecoveryVaultSection ? (
-            <RecoveryVaultSection
-              key={accountId ?? ''}
-              accountId={accountId}
-              {...(presentation === 'page'
+          <RecoverySectionPlacementContext
+            value={
+              presentation === 'page'
                 ? {
                     restoreOnly: true,
                     onRestored: refresh,
@@ -1251,11 +1251,11 @@ export function E2eeWorkspaceConsole({
                       authorizedPersonal && workspaceSlug ? openCurrentWorkspace : undefined,
                     onBackToWorkspaces: backToWorkspaces,
                   }
-                : { workspaceId, onOpenOtherWorkspace })}
-            />
-          ) : (
+                : { workspaceId, onOpenOtherWorkspace }
+            }
+          >
             <DefaultRecoverySection key={accountId ?? ''} accountId={accountId} />
-          )}
+          </RecoverySectionPlacementContext>
         </E2eeConsoleSection>
       )}
       {machineRuntime?.beginRemoteMachinePairing && current?.history?.locallyPinned && (

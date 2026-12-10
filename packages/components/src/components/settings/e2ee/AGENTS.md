@@ -6,9 +6,14 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   rechecks every action; the renderer never receives keys or arbitrary signing.
 - Rotation is manual only. Keep installation/ACK continuation visible after the
   ledger flag clears. Failures retain old sends and local data; never clear queues.
-- Ordinary settings never open management ports. The encryption console dialog opens
-  only on an explicit click and owns its own control reader (route rules apply). Scope probes and late results by
-  account/workspace; notify only the corresponding provider after verified refresh.
+- Encrypted workspaces are managed in ordinary Settings: the Encryption tab (devices,
+  recovery, security code and change log, workspace key) and the Members tab (members,
+  invitations, join requests). Each renders `E2eeWorkspaceConsole`, which owns one control
+  reader while mounted (route rules apply). No other settings page opens management ports;
+  General and Account only link there, through `openSettings` and its `encryptionSection`.
+  Never add a second place to manage members or a dialog over Settings. Scope probes and
+  late results by account/workspace; notify only the corresponding provider after
+  verified refresh.
 - Pure panel stories use synthetic states; the hook/wrapper own the real entry.
   [Decision](../../../../../../.agents/notes/proposed/architecture/2026-10-27-e2ee-manual-key-management.md).
 - Machine sharing uses only the native read/update ports, scoped by account,
@@ -23,18 +28,22 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   host's verified personal-device role and credential; replacement runtimes must
   qualify again before showing retained management controls.
 
-- The recovery tab sets up every uncovered workspace through the port's
+- The recovery section sets up every uncovered workspace through the port's
   `setupWorkspaces` (desktop main's `setupRecoveryForWorkspaces`), which unlocks the
   vault once and reports each
   workspace separately; one failed workspace never stops or rolls back the others.
   Only a committed, verified setup counts as done: pending, conflicting, unverified
   or missing results stay unfinished, and a saved but unverified workspace keeps its
   continue action.
-  Keep at most one primary action on the tab, and exactly one whenever this host has
+  It shows this workspace first, then the ways to open the backup, marked as shared by
+  all of the person's encrypted workspaces, then a summary of the other workspaces that
+  expands to each name and status. Only a `verified` status reads as backed up.
+  Keep at most one primary action in the section, and exactly one whenever this host has
   a next step to offer. Give every failure card one next step that does something,
   with diagnostics secondary.
-- The console's Recovery tab renders `RecoveryVaultSection` over `RecoveryPort`
-  (`recovery-port.ts`), in both the modal and standalone page presentations. Browser-shaped
+- `RecoveryVaultSection` runs over `RecoveryPort` (`recovery-port.ts`) in Settings, on
+  `/recovery` and on the page for a workspace that cannot be opened. The last one passes
+  `restoreOnly`: it offers getting back in, never backup setup or other workspaces' backups. Browser-shaped
   hosts supply a port via `E2eeRecoveryHostContext`; desktop wraps main in
   `recovery-desktop-port.ts`. Never call IPC directly. The port returns outcomes only:
   the host owns unlocks, file pickers, passkey ceremonies and Argon2id password derivation.
@@ -43,12 +52,12 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 - A host that cannot create, check or replace a recovery file sets that operation to
   null, and the section hides the action rather than offering one that dead-ends. A
   replacement such a host cannot continue is shown as one to finish on the device that
-  started it, while restoring stays available and leads when it is the host's only next
-  step. A passkey removal that settled keeps its outcome even when the host cannot read
+  started it, while restoring stays available. Restoring leads when no workspace is open
+  and something can be restored. A passkey removal that settled keeps its outcome even when the host cannot read
   the list again; the section then drops the stale list instead of reporting a failure. A host-owned `Section` is accepted only
   while hosts move to the port. A host with neither, or with the renderer recovery switch
-  off, composes no section: the console says recovery is unavailable on this device,
-  never an empty tab, and offers no recovery shortcut. The section shows loading until
+  off, composes no section: the page says recovery is unavailable on this device,
+  never an empty section, and offers no recovery shortcut. The section shows loading until
   its first plan answers; a host's `e2ee_recovery_disabled` refusal shows recovery as
   off with no actions. The switch never enables main's vault.
 
@@ -59,6 +68,6 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 - The lost-access restore page offers deleting or leaving only when the backup does not
   cover this workspace; a `Pending`, `Unconfirmed` or failed row is checked or retried
   instead. A partial key restore of this workspace still opens it, marked partial.
-- Desktop Settings > Account exposes the `RecoveryAccountPage` (`recovery-host.tsx`)
-  entry inside `AccountSettingsPure` only in encrypted workspaces; `/recovery` itself
-  still works directly without an encrypted workspace.
+- Settings > Account shows its recovery row only in encrypted workspaces and opens the
+  recovery section of the Encryption tab. The desktop `/recovery` page (`RecoveryAccountPage`
+  in `recovery-host.tsx`) still works directly without an encrypted workspace.
