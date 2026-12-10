@@ -154,7 +154,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
   const inspect = runtime.inspectRemoteMachinePairing;
   const approve = runtime.approveRemoteMachinePairing;
   const cancel = runtime.cancelRemoteMachinePairing;
-  const run = async (work: (currentGen: number) => Promise<void>) => {
+  const run = async (work: (currentGen: number) => Promise<void>, fail = setError) => {
     if (busy) return;
     const currentGen = generation.current;
     acting.current = true;
@@ -166,7 +166,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     try {
       await work(currentGen);
     } catch (cause) {
-      if (generation.current === currentGen) setError(remotePairingFailureKey(cause));
+      if (generation.current === currentGen) fail(remotePairingFailureKey(cause));
     } finally {
       if (generation.current === currentGen) {
         acting.current = false;
@@ -199,7 +199,8 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
         setCopied(false);
       }
     });
-  const check = () => void run(refresh);
+  /** Checking only reads, so the next successful refresh clears its failure. */
+  const check = () => void run(refresh, setRefreshError);
   const approveMachine = () => {
     if (!session) return;
     const summary = preview?.summary ?? '';
