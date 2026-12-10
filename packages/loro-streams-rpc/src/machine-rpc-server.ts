@@ -1489,7 +1489,6 @@ export class LoroStreamsMachineRpcServer {
           const response = await this.agentConfigExchanges
             .handle(request.params, { requesterDevice: '', isCurrent: () => !this.stopped })
             .catch(() => {
-              // The cause may quote the opened operation, which can hold a key.
               throw new Error('Agent configuration request failed.');
             });
           await appendResultResponse(request.replyTo, request.id, request.method, response);

@@ -110,7 +110,11 @@ async function runExchange(args: SealedAgentConfigRequest): Promise<AgentConfigC
 const EXCHANGE_LIFETIME_MS = 60_000;
 const MAX_OPEN_EXCHANGES = 32;
 
-/** The machine's side of `requestSealedAgentConfig`. Callers authorize every request first. */
+/**
+ * The machine's side of `requestSealedAgentConfig`. Callers authorize every request first.
+ * `isCurrent` is asked last, with no await before the change, so a revocation received meanwhile
+ * wins. Errors may quote the opened operation, which can hold a key: never log or return them.
+ */
 export class AgentConfigExchanges {
   private readonly open = new Map<
     string,
@@ -176,7 +180,6 @@ export class AgentConfigExchanges {
     } finally {
       exchange.recipient.dispose();
     }
-    // No await between this check and the change: a revocation received meanwhile wins.
     if (this.closed || !request.isCurrent()) throw new Error('This device may no longer do this');
     const outcome = await this.options.control(operation);
     return {

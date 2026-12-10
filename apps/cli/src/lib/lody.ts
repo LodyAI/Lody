@@ -425,6 +425,13 @@ export class Lody {
     if (agentStore.damaged)
       options.logger.error('[agent-config] The Agent file is damaged; no Agent can run here');
     manager.attachMachineAgentStore(agentStore);
+    // Without a cloud the local document is already complete, and no later sync would start this.
+    if (options.cloudPort.kind === 'local')
+      await manager.migrateMachineAgents([]).catch((error: unknown) => {
+        options.logger.error(
+          `[agent-config] Could not move the Agents to their file: ${formatErrorMessage(error)}`
+        );
+      });
     const lody = new Lody(options, manager, encryptedExecution);
     if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);

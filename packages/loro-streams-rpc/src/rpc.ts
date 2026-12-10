@@ -3762,6 +3762,7 @@ export class LoroStreamsMachineRpcClient {
     })) as MachineGitHostRemoteControlResponse | null;
   }
 
+  /** This route names no requesting device, so both sides bind an empty one. */
   async requestMachineAgentConfig(
     operation: AgentConfigControlOperation
   ): Promise<AgentConfigControlResult> {
@@ -3776,7 +3777,6 @@ export class LoroStreamsMachineRpcClient {
           timeoutMs: 30_000,
         });
         if (!result) throw new Error('The machine did not answer.');
-        // This route names no device; the machine binds the same empty value.
         return {
           requesterDevice: '',
           response:
