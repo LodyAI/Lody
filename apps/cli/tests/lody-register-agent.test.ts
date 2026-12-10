@@ -155,6 +155,7 @@ describe('Lody.registerAgent', () => {
     const hasAgentConfig = vi.fn(async () => false);
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => false),
       onMetaRoomSynced: vi.fn(() => () => {}),
       onStreamsOnline: vi.fn(() => () => {}),
@@ -208,6 +209,7 @@ describe('Lody.registerAgent', () => {
   it('skips deferred builtin registration when initial meta sync never completes', async () => {
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => false),
       onMetaRoomSynced: vi.fn(() => () => {}),
       onStreamsOnline: vi.fn(() => () => {}),
@@ -257,6 +259,7 @@ describe('Lody.registerAgent', () => {
     const hasAgentConfig = vi.fn(async () => false);
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => true),
       waitForInitialMetaSync: vi.fn(async () => true),
       syncMachineFlockDoc,
@@ -325,6 +328,7 @@ describe('Lody.registerAgent', () => {
     const rows = new Set<string>();
     let fail = true;
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: () => true,
       syncMachineFlockDoc: async () => true,
       getBuiltinAgentOptOuts: async () => new Set(),
@@ -375,6 +379,7 @@ describe('Lody.registerAgent', () => {
       fetchedAt: 0,
     }));
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => true),
       waitForInitialMetaSync: vi.fn(async () => true),
       syncMachineFlockDoc: vi.fn(async () => true),
@@ -441,6 +446,7 @@ describe('Lody.registerAgent', () => {
       const existing = { id: 'existing', cliType, agentType, machineId, name: 'My provider' };
       const rows = [{ ...existing }];
       const documentManager = {
+        getMachineAgentStore: () => undefined,
         hasCompletedInitialMetaSync: () => true,
         syncMachineFlockDoc: async () => true,
         getBuiltinAgentOptOuts: async () => new Set(),
@@ -501,6 +507,7 @@ describe('Lody.registerAgent', () => {
     const hasAgentConfig = vi.fn(async () => false);
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => true),
       waitForInitialMetaSync: vi.fn(async () => true),
       syncMachineFlockDoc: vi.fn(async () => true),
@@ -547,6 +554,8 @@ describe('Lody workspace cloud-port composition', () => {
       pluginWorkflows: LoroDocumentManager.prototype.pluginWorkflows,
       workflowProviders: LoroDocumentManager.prototype.workflowProviders,
       ensureMachineFlockDocJoined: () => {},
+      attachMachineAgentStore: () => {},
+      getMachineAgentStore: () => undefined,
     } as unknown as LoroDocumentManager;
     const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue(manager);
     const repositoryDirectory = join(directory, 'blocked');
@@ -600,6 +609,8 @@ describe('Lody workspace cloud-port composition', () => {
     const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
       sessions: new Map(),
       ensureMachineFlockDocJoined: () => {},
+      attachMachineAgentStore: () => {},
+      getMachineAgentStore: () => undefined,
     } as unknown as LoroDocumentManager);
     let repositoryDirectory = join(directory, 'identity-a', 'genesis-a', 'device-a');
     const native = vi.spyOn(encryptedWorkspace, 'openCliE2eeWorkspaceLegacy').mockImplementation(
@@ -714,6 +725,7 @@ describe('Lody workspace cloud-port composition', () => {
       const documents = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
         sessions: new Map(),
         enableRoostCloudHistory: vi.fn(),
+        attachMachineAgentStore: () => {},
       } as unknown as LoroDocumentManager);
       try {
         const { Lody } = await import('../src/lib/lody');
