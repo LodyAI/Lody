@@ -103,7 +103,7 @@ export async function readMachineAgent(
   if (config) return config;
   throw new Error(
     pendingReview.some((entry) => entry.id === id)
-      ? 'This Agent waits for your review. Open Settings > Agents in the Lody app to keep or remove it.'
+      ? 'This Agent waits for your review. Open Settings > AI Providers in the Lody app to keep or remove it.'
       : 'This Agent no longer exists on its machine.'
   );
 }

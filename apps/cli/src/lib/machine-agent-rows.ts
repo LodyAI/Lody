@@ -63,7 +63,7 @@ function requireMachineAgent(
   const id = request.agentConfigId;
   if (id && store.needsReview(id))
     throw new MachineAgentUnavailableError(
-      "This Agent was set up before this version of Lody. The machine's owner must review it in Settings > Agents before it can run."
+      "This Agent was set up before this version of Lody. The machine's owner must review it in Settings > AI Providers before it can run."
     );
   if (!store.migrated)
     throw new MachineAgentUnavailableError(
