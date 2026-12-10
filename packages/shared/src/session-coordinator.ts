@@ -3,6 +3,7 @@ import type { McpServerId } from './ids';
 import { machineSupportsCoordinatorSessions } from './machine-protocol-capabilities';
 import type {
   AgentConfigMeta,
+  SessionBotConfigDoc,
   SessionBotKind,
   SessionBotVisibility,
   SessionCoordinatorMarker,
@@ -10,6 +11,9 @@ import type {
 } from './schema';
 
 export const DEFAULT_BOT_NAME = 'Lody';
+export const BOT_NAME_MAX_CHARS = 120;
+export const BOT_DESCRIPTION_MAX_CHARS = 280;
+export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
 
 export const SESSION_COORDINATOR_MARKER: SessionCoordinatorMarker = { version: 1 };
 
@@ -46,31 +50,39 @@ const normalizeStringList = (raw: unknown, maxCount = 64): string[] | undefined 
   return out.length > 0 ? out : undefined;
 };
 
+const normalizeBoundedText = (raw: unknown, maxChars: number): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars).trimEnd() : trimmed;
+};
+
+/**
+ * Builds the slim Workspace Meta marker (`SessionMeta.coordinator`).
+ * Intentionally excludes heavy/private runtime fields (`customPrompt`, `mcpServerIds`,
+ * `skillNames`), which live in `SessionDoc.botConfig`.
+ */
 export const createSessionCoordinatorMarker = (profile?: {
   botId?: string | null;
   botKind?: SessionBotKind | null;
   name?: string | null;
   description?: string | null;
-  customPrompt?: string | null;
   avatarUrl?: string | null;
   visibility?: SessionBotVisibility | null;
-  mcpServerIds?: readonly McpServerId[] | null;
-  skillNames?: readonly string[] | null;
 }): SessionCoordinatorMarker => {
   const botId = profile?.botId?.trim();
   const botKind: SessionBotKind = profile?.botKind === 'specialist' ? 'specialist' : 'primary';
-  const name = profile?.name?.trim() || DEFAULT_BOT_NAME;
-  const description = profile?.description?.trim();
-  const customPrompt = profile?.customPrompt?.trim();
-  const avatarUrl = profile?.avatarUrl?.trim();
+  const name = normalizeBoundedText(profile?.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
+  const description = normalizeBoundedText(profile?.description, BOT_DESCRIPTION_MAX_CHARS);
+  const rawAvatarUrl = profile?.avatarUrl?.trim();
+  const avatarUrl =
+    rawAvatarUrl && rawAvatarUrl.length <= BOT_AVATAR_URL_MAX_CHARS ? rawAvatarUrl : undefined;
   const visibility: SessionBotVisibility =
     profile?.visibility === 'workspace' || profile?.visibility === 'private'
       ? profile.visibility
       : botKind === 'specialist'
         ? 'private'
         : 'workspace';
-  const mcpServerIds = normalizeStringList(profile?.mcpServerIds) as McpServerId[] | undefined;
-  const skillNames = normalizeStringList(profile?.skillNames);
   return {
     version: 1,
     mode: 'bot',
@@ -78,12 +90,58 @@ export const createSessionCoordinatorMarker = (profile?: {
     ...(botKind === 'specialist' ? { botKind } : {}),
     name,
     ...(description ? { description } : {}),
-    ...(customPrompt ? { customPrompt } : {}),
     ...(avatarUrl ? { avatarUrl } : {}),
     ...(visibility !== (botKind === 'specialist' ? 'private' : 'workspace') ? { visibility } : {}),
+  };
+};
+
+/**
+ * Strips heavy fields (such as inline `avatarUrl` and any legacy runtime fields) from a
+ * Bot's `SessionMeta.coordinator` before archiving or resetting so Workspace Meta does not
+ * accumulate redundant Base64 payloads across archived shells.
+ */
+export const stripArchivedBotCoordinatorMarker = (
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined
+): SessionCoordinatorMarker | undefined => {
+  const profile = readSessionBotProfile(meta);
+  if (!profile) return undefined;
+  return createSessionCoordinatorMarker({
+    botId: profile.botId,
+    botKind: profile.botKind,
+    name: profile.name,
+    description: profile.description,
+    visibility: profile.visibility,
+  });
+};
+
+/** Builds the normalized per-Bot runtime config stored in `SessionDoc.botConfig`. */
+export const createSessionBotConfigDoc = (config?: {
+  customPrompt?: string | null;
+  mcpServerIds?: readonly McpServerId[] | null;
+  skillNames?: readonly string[] | null;
+}): SessionBotConfigDoc => {
+  const customPrompt = config?.customPrompt?.trim();
+  const mcpServerIds = normalizeStringList(config?.mcpServerIds) as McpServerId[] | undefined;
+  const skillNames = normalizeStringList(config?.skillNames);
+  return {
+    ...(customPrompt ? { customPrompt } : {}),
     ...(mcpServerIds ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
   };
+};
+
+export const readSessionBotConfigDoc = (raw: unknown): SessionBotConfigDoc | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as {
+    customPrompt?: unknown;
+    mcpServerIds?: unknown;
+    skillNames?: unknown;
+  };
+  return createSessionBotConfigDoc({
+    customPrompt: typeof record.customPrompt === 'string' ? record.customPrompt : undefined,
+    mcpServerIds: normalizeStringList(record.mcpServerIds) as McpServerId[] | undefined,
+    skillNames: normalizeStringList(record.skillNames),
+  });
 };
 
 /**
@@ -108,8 +166,18 @@ export const isSpecialistBotSession = (
   meta: Pick<SessionMeta, 'coordinator' | 'project' | 'repoFullName'> | null | undefined
 ): boolean => isStandaloneBotSession(meta) && readSessionBotProfile(meta)?.botKind === 'specialist';
 
+/**
+ * Reads a Bot's merged profile from slim Workspace Meta (`meta.coordinator`) overlaid
+ * with the authoritative per-Bot `SessionDoc.botConfig` when provided.
+ *
+ * When `botConfig` is omitted (e.g. sidebar listings or pre-decoupling sessions), any
+ * legacy runtime fields present on `meta.coordinator` remain readable as a fallback.
+ * When `botConfig` is present (even if `{}`), it is authoritative and never resurrects
+ * stale legacy fields from `meta.coordinator`.
+ */
 export const readSessionBotProfile = (
-  meta: Pick<SessionMeta, 'coordinator'> | null | undefined
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined,
+  botConfig?: unknown
 ): SessionBotProfile | null => {
   if (readSessionCoordinatorKind(meta) !== 'v1') return null;
   const marker = meta?.coordinator as
@@ -129,9 +197,8 @@ export const readSessionBotProfile = (
   const botId =
     typeof marker?.botId === 'string' && marker.botId.trim() ? marker.botId.trim() : undefined;
   const botKind: SessionBotKind = marker?.botKind === 'specialist' ? 'specialist' : 'primary';
-  const rawName = typeof marker?.name === 'string' ? marker.name.trim() : '';
-  const rawDescription = typeof marker?.description === 'string' ? marker.description.trim() : '';
-  const rawPrompt = typeof marker?.customPrompt === 'string' ? marker.customPrompt.trim() : '';
+  const rawName = normalizeBoundedText(marker?.name, BOT_NAME_MAX_CHARS);
+  const rawDescription = normalizeBoundedText(marker?.description, BOT_DESCRIPTION_MAX_CHARS);
   const rawAvatarUrl = typeof marker?.avatarUrl === 'string' ? marker.avatarUrl.trim() : '';
   const visibility: SessionBotVisibility =
     marker?.visibility === 'workspace' || marker?.visibility === 'private'
@@ -139,14 +206,27 @@ export const readSessionBotProfile = (
       : botKind === 'specialist'
         ? 'private'
         : 'workspace';
-  const mcpServerIds = normalizeStringList(marker?.mcpServerIds) as McpServerId[] | undefined;
-  const skillNames = normalizeStringList(marker?.skillNames);
+  const parsedDocConfig = readSessionBotConfigDoc(botConfig);
+  const customPrompt =
+    parsedDocConfig !== undefined
+      ? parsedDocConfig.customPrompt
+      : typeof marker?.customPrompt === 'string' && marker.customPrompt.trim()
+        ? marker.customPrompt.trim()
+        : undefined;
+  const mcpServerIds =
+    parsedDocConfig !== undefined
+      ? parsedDocConfig.mcpServerIds
+      : (normalizeStringList(marker?.mcpServerIds) as McpServerId[] | undefined);
+  const skillNames =
+    parsedDocConfig !== undefined
+      ? parsedDocConfig.skillNames
+      : normalizeStringList(marker?.skillNames);
   return {
     ...(botId ? { botId } : {}),
     botKind,
     name: rawName || DEFAULT_BOT_NAME,
     ...(rawDescription ? { description: rawDescription } : {}),
-    ...(rawPrompt ? { customPrompt: rawPrompt } : {}),
+    ...(customPrompt ? { customPrompt } : {}),
     ...(rawAvatarUrl ? { avatarUrl: rawAvatarUrl } : {}),
     visibility,
     ...(mcpServerIds ? { mcpServerIds } : {}),

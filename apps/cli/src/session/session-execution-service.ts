@@ -8052,10 +8052,15 @@ export class SessionExecutionService {
       // and for an existing session worktree: the user's current branch is
       // part of the workspace state being resumed.
       const restoreBranch = project?.branch?.trim() || meta?.baseBranch?.trim() || undefined;
+      const restoreBotConfig =
+        readSessionCoordinatorKind(meta) === 'v1'
+          ? (yield* self.tryPromise(() => sessionDoc.getDocState()))?.botConfig
+          : undefined;
+      const restoreBotProfile = readSessionBotProfile(meta, restoreBotConfig);
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
         coordinator: readSessionCoordinatorKind(meta),
-        coordinatorProfile: readSessionBotProfile(meta) ?? undefined,
+        coordinatorProfile: restoreBotProfile ?? undefined,
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
@@ -8069,9 +8074,7 @@ export class SessionExecutionService {
         memory: acpSessionConfig.memory,
         mcpServerIds:
           acpSessionConfig.mcpServerIds ??
-          (readSessionBotProfile(meta)?.mcpServerIds
-            ? [...readSessionBotProfile(meta)!.mcpServerIds!]
-            : []),
+          (restoreBotProfile?.mcpServerIds ? [...restoreBotProfile.mcpServerIds] : []),
         customAcp: restoreTarget.customAcp,
         runtimeOverrides: restoreTarget.runtimeOverrides,
         magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
@@ -9124,11 +9127,16 @@ export class SessionExecutionService {
       fromFeedbackPostId,
     };
     this.deps.logger.debug(`[${sessionId}] session/create summary`, configForLog);
+    const createBotConfig =
+      readSessionCoordinatorKind(existingMeta) === 'v1'
+        ? (await sessionDoc.getDocState())?.botConfig
+        : undefined;
+    const createBotProfile = readSessionBotProfile(existingMeta, createBotConfig);
     const sessionConfig: SessionConfig = {
       sessionId,
       workspaceId,
       coordinator: readSessionCoordinatorKind(existingMeta),
-      coordinatorProfile: readSessionBotProfile(existingMeta) ?? undefined,
+      coordinatorProfile: createBotProfile ?? undefined,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,
@@ -9136,9 +9144,7 @@ export class SessionExecutionService {
       memory: acpSessionConfig.memory,
       mcpServerIds:
         acpSessionConfig.mcpServerIds ??
-        (readSessionBotProfile(existingMeta)?.mcpServerIds
-          ? [...readSessionBotProfile(existingMeta)!.mcpServerIds!]
-          : []),
+        (createBotProfile?.mcpServerIds ? [...createBotProfile.mcpServerIds] : []),
       agentConfigId: acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId,
       customAcp: acpSessionConfig.customAcp,
       runtimeOverrides: acpSessionConfig.runtimeOverrides,

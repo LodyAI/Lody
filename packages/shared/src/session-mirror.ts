@@ -2,6 +2,7 @@ import { Immer, type Draft } from 'immer';
 import { Mirror } from 'loro-mirror';
 import type { LoroDoc } from 'loro-crdt';
 import {
+  type SessionBotConfigDoc,
   type SessionDocMeta,
   type SessionHistory,
   type SessionPreviewDocState,
@@ -18,7 +19,13 @@ import type { SessionForkOperation } from './message-schemas';
 const immer = new Immer({ autoFreeze: false, useStrictShallowCopy: true });
 export type SessionWriteState = Omit<
   SessionDocMeta,
-  'forkOperation' | 'preview' | 'externalHistoryCursor' | 'acpRuntimeConfig' | 'workItems' | 'triggers'
+  | 'forkOperation'
+  | 'preview'
+  | 'externalHistoryCursor'
+  | 'acpRuntimeConfig'
+  | 'workItems'
+  | 'triggers'
+  | 'botConfig'
 > & {
   forkOperation?: SessionForkOperation;
   preview?: SessionPreviewDocState;
@@ -26,6 +33,7 @@ export type SessionWriteState = Omit<
   acpRuntimeConfig?: SessionAcpRuntimeConfigSnapshot;
   workItems?: Record<string, CoordinatorWorkItemDoc>;
   triggers?: Record<string, CoordinatorTriggerDoc>;
+  botConfig?: SessionBotConfigDoc;
 };
 export type SessionWriteUpdater =
   | Partial<SessionWriteState>

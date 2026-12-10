@@ -1,10 +1,12 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
   derivePrimaryBotId,
   isLodyAgentConfig,
   readSessionBotProfile,
+  stripArchivedBotCoordinatorMarker,
   type AgentConfigMeta,
   type MachineId,
   type SessionId,
@@ -900,7 +902,14 @@ export function useResetBotConversation() {
   const userId = useWorkspaceLocalAccountId();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
-  const { createSession, addSessionHistory, archiveSession } = useSessionActions();
+  const {
+    createSession,
+    addSessionHistory,
+    archiveSession,
+    readSessionBotConfig,
+    updateSessionBotConfig,
+    updateSessionMetadata,
+  } = useSessionActions();
   const [creating, setCreating] = useState(false);
 
   const resetBotConversation = useCallback(
@@ -911,7 +920,10 @@ export function useResetBotConversation() {
       if (creating || !userId) return null;
       setCreating(true);
       try {
-        const profile = readSessionBotProfile(currentSession);
+        const existingBotConfig = await readSessionBotConfig(currentSession.id).catch(
+          () => undefined
+        );
+        const profile = readSessionBotProfile(currentSession, existingBotConfig);
         const name = profile?.name ?? DEFAULT_BOT_NAME;
         const matchedConfig =
           (currentSession.agentConfigId
@@ -929,11 +941,8 @@ export function useResetBotConversation() {
           botKind: profile?.botKind,
           name,
           description: profile?.description,
-          customPrompt: profile?.customPrompt,
           avatarUrl: profile?.avatarUrl,
           visibility: profile?.visibility,
-          mcpServerIds: profile?.mcpServerIds,
-          skillNames: profile?.skillNames,
         });
         const created = await createSession({
           userId,
@@ -950,11 +959,37 @@ export function useResetBotConversation() {
           coordinator,
         });
 
-        const welcomeBody = t(
-          'bot.welcomeMessage',
-          '你好呀，我是 {{name}}，是 Lody 中的你的私人助手，你有什么事情需要我帮你处理吗？',
-          { name }
-        );
+        const nextBotConfig = createSessionBotConfigDoc({
+          customPrompt: profile?.customPrompt,
+          mcpServerIds: profile?.mcpServerIds,
+          skillNames: profile?.skillNames,
+        });
+        if (
+          nextBotConfig.customPrompt ||
+          nextBotConfig.mcpServerIds?.length ||
+          nextBotConfig.skillNames?.length
+        ) {
+          await updateSessionBotConfig(created.sessionId, nextBotConfig);
+        }
+
+        const welcomeBody =
+          profile?.botKind === 'specialist'
+            ? profile.description
+              ? t(
+                  'bot.specialist.welcomeWithDesc',
+                  'Hi! I am {{name}}, your specialist Bot for: {{description}}. Tell me what to handle or mount connectors in the right panel.',
+                  { name, description: profile.description }
+                )
+              : t(
+                  'bot.specialist.welcomeMessage',
+                  'Hi! I am {{name}}, your dedicated specialist Bot. Tell me what to handle or mount connectors in the right panel.',
+                  { name }
+                )
+            : t(
+                'bot.welcomeMessage',
+                '你好呀，我是 {{name}}，是 Lody 中的你的私人助手，你有什么事情需要我帮你处理吗？',
+                { name }
+              );
         await addSessionHistory(
           created.sessionId,
           {
@@ -975,6 +1010,12 @@ export function useResetBotConversation() {
           { dispatch: false }
         );
 
+        const strippedPrevMarker = stripArchivedBotCoordinatorMarker(currentSession);
+        if (strippedPrevMarker) {
+          void updateSessionMetadata(currentSession.id, {
+            coordinator: strippedPrevMarker,
+          }).catch(() => {});
+        }
         void archiveSession(currentSession.id, { includeOpenedSessions: false }).catch(() => {});
 
         if (options?.onCreated) {
@@ -1004,8 +1045,12 @@ export function useResetBotConversation() {
       createSession,
       creating,
       navigate,
+      readSessionBotConfig,
       t,
+      updateSessionBotConfig,
+      updateSessionMetadata,
       userId,
+      workspaceId,
     ]
   );
 
@@ -1032,7 +1077,7 @@ export function BotOnboarding({
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
-  const { createSession, addSessionHistory } = useSessionActions();
+  const { createSession, addSessionHistory, updateSessionBotConfig } = useSessionActions();
   const [submitting, setSubmitting] = useState(false);
 
   const onlineIdSet = useMemo(() => new Set(onlineMachines.map((m) => m.id)), [onlineMachines]);
@@ -1072,7 +1117,6 @@ export function BotOnboarding({
         ...(workspaceId ? { botId: derivePrimaryBotId(workspaceId, userId) } : {}),
         botKind: 'primary',
         name,
-        customPrompt,
         avatarUrl,
       });
       const created = await createSession({
@@ -1087,6 +1131,11 @@ export function BotOnboarding({
         title: name,
         coordinator,
       });
+
+      const initialBotConfig = createSessionBotConfigDoc({ customPrompt });
+      if (initialBotConfig.customPrompt) {
+        await updateSessionBotConfig(created.sessionId, initialBotConfig);
+      }
 
       const welcomeBody = t(
         'bot.welcomeMessage',

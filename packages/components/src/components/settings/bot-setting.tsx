@@ -1,8 +1,10 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
   readSessionBotProfile,
+  type SessionId,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -17,6 +19,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceSlugAtom, getAllAgentConfigAtom, settingsDialogOpenAtom } from '@/atoms';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { toast } from '@/lib/toast';
@@ -457,7 +460,7 @@ export function BotSetting() {
   const { currentUserId } = useMySessionScope();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
-  const { updateSessionMetadata } = useSessionActions();
+  const { updateSessionMetadata, updateSessionBotConfig } = useSessionActions();
   const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
 
@@ -465,7 +468,14 @@ export function BotSetting() {
     () => findWorkspaceBotSession(allActiveSessions, currentUserId),
     [allActiveSessions, currentUserId]
   );
-  const profile = useMemo(() => readSessionBotProfile(botSession), [botSession]);
+  const { doc: botSessionDoc } = useSessionDoc(botSession?.id ?? ('' as SessionId), {
+    enabled: Boolean(botSession),
+    syncEnabled: false,
+  });
+  const profile = useMemo(
+    () => readSessionBotProfile(botSession, botSessionDoc.botConfig),
+    [botSession, botSessionDoc.botConfig]
+  );
 
   const machineName = botSession
     ? machines.get(botSession.machineId)?.name?.trim() || botSession.machineId
@@ -492,16 +502,23 @@ export function BotSetting() {
         botKind: profile?.botKind,
         name,
         description: profile?.description,
-        customPrompt,
         avatarUrl,
         visibility: profile?.visibility,
-        mcpServerIds: profile?.mcpServerIds,
-        skillNames: profile?.skillNames,
       });
-      await updateSessionMetadata(botSession.id, {
-        title: name,
-        coordinator: nextMarker,
-      });
+      await Promise.all([
+        updateSessionMetadata(botSession.id, {
+          title: name,
+          coordinator: nextMarker,
+        }),
+        updateSessionBotConfig(
+          botSession.id,
+          createSessionBotConfigDoc({
+            customPrompt,
+            mcpServerIds: profile?.mcpServerIds,
+            skillNames: profile?.skillNames,
+          })
+        ),
+      ]);
       toast.success(t('settings.bot.saved', 'Assistant settings saved'));
     } catch (error) {
       toast.error(

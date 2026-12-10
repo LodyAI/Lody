@@ -1,3 +1,4 @@
+import { BOT_AVATAR_URL_MAX_CHARS } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -10,11 +11,19 @@ import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
 import { loadCoordinatorAvatarMoodData } from './coordinator-bubble-avatar';
 import { mountCoordinatorLottieOnce } from './coordinator-lottie-player';
 
-const AVATAR_EXPORT_SIZE_PX = 160;
+const AVATAR_EXPORT_SIZE_PX = 96;
+const AVATAR_EXPORT_JPEG_QUALITY = 0.78;
+
+const assertBoundedAvatarDataUrl = (url: string): string => {
+  if (!url.startsWith('data:image/') || url.length > BOT_AVATAR_URL_MAX_CHARS) {
+    throw new Error('Avatar image is too large. Please choose a smaller image.');
+  }
+  return url;
+};
 
 /**
- * Reads a user-selected local image file into a compact square data URL so the
- * Bot's custom circular avatar persists across reloads without a cloud upload.
+ * Reads a user-selected local image file into a compact 96×96 square data URL
+ * strictly bounded to `BOT_AVATAR_URL_MAX_CHARS` so Workspace Meta stays lightweight.
  */
 export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
   const rawDataUrl = await new Promise<string>((resolve, reject) => {
@@ -28,7 +37,7 @@ export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
   });
 
   if (typeof document === 'undefined' || typeof Image === 'undefined') {
-    return rawDataUrl;
+    return assertBoundedAvatarDataUrl(rawDataUrl);
   }
 
   try {
@@ -36,7 +45,7 @@ export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
     canvas.width = AVATAR_EXPORT_SIZE_PX;
     canvas.height = AVATAR_EXPORT_SIZE_PX;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return rawDataUrl;
+    if (!ctx) return assertBoundedAvatarDataUrl(rawDataUrl);
 
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const element = new Image();
@@ -46,7 +55,7 @@ export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
     });
     const width = img.naturalWidth || img.width;
     const height = img.naturalHeight || img.height;
-    if (!width || !height) return rawDataUrl;
+    if (!width || !height) return assertBoundedAvatarDataUrl(rawDataUrl);
 
     const cropSize = Math.min(width, height);
     const sx = (width - cropSize) / 2;
@@ -62,10 +71,15 @@ export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
       AVATAR_EXPORT_SIZE_PX,
       AVATAR_EXPORT_SIZE_PX
     );
-    const encoded = canvas.toDataURL('image/jpeg', 0.85);
-    return encoded.startsWith('data:image/') ? encoded : rawDataUrl;
-  } catch {
-    return rawDataUrl;
+    const encoded = canvas.toDataURL('image/jpeg', AVATAR_EXPORT_JPEG_QUALITY);
+    return assertBoundedAvatarDataUrl(encoded);
+  } catch (error) {
+    if (rawDataUrl.length <= BOT_AVATAR_URL_MAX_CHARS && rawDataUrl.startsWith('data:image/')) {
+      return rawDataUrl;
+    }
+    throw error instanceof Error
+      ? error
+      : new Error('Avatar image is too large. Please choose a smaller image.');
   }
 }
 

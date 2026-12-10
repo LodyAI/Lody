@@ -571,7 +571,12 @@ export type SessionHistoryBackendKind = 'loro' | 'roost';
 export type SessionBotKind = 'primary' | 'specialist';
 export type SessionBotVisibility = 'private' | 'workspace';
 
-/** Versioned Bot contract marker carrying identity, kind, visibility, instructions, and default capability mounts. */
+/**
+ * Slim Bot identity & discovery marker stored in Workspace Meta (`SessionMeta.coordinator`).
+ * Heavy / private runtime configuration (`customPrompt`, `mcpServerIds`, `skillNames`)
+ * lives in the Bot's own Session Doc (`SessionDoc.botConfig`) so Workspace Meta stays small
+ * and private instructions are not broadcast to every workspace client.
+ */
 export type SessionCoordinatorMarker = {
   version: 1;
   mode?: 'bot';
@@ -579,9 +584,19 @@ export type SessionCoordinatorMarker = {
   botKind?: SessionBotKind;
   name?: string;
   description?: string;
-  customPrompt?: string;
   avatarUrl?: string;
   visibility?: SessionBotVisibility;
+  /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
+  customPrompt?: string;
+  /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
+  mcpServerIds?: McpServerId[];
+  /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
+  skillNames?: string[];
+};
+
+/** Per-Bot runtime configuration stored inside the Bot's own Session Doc (`SessionDoc.botConfig`). */
+export type SessionBotConfigDoc = {
+  customPrompt?: string;
   mcpServerIds?: McpServerId[];
   skillNames?: string[];
 };

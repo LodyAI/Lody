@@ -5899,6 +5899,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
       workItems: state.workItems as SessionDocMeta['workItems'],
       triggers: state.triggers as SessionDocMeta['triggers'],
+      botConfig: state.botConfig as SessionDocMeta['botConfig'],
     };
   }
 

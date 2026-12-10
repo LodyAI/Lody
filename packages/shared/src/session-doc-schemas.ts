@@ -19,6 +19,7 @@ import type {
   AgentConfigId,
   AgentRoleId,
   IssuePRMention,
+  McpServerId,
   MessageContent,
   Role,
   SessionId,
@@ -557,6 +558,16 @@ export const coordinatorTriggersDocSchema = schema
   .LoroMap({}, { required: false })
   .catchall(coordinatorTriggerDocSchema);
 
+/** Per-Bot runtime configuration stored inside the Bot's own Session Doc (absent on ordinary sessions). */
+export const sessionBotConfigDocSchema = schema.LoroMap(
+  {
+    customPrompt: schema.String({ required: false }),
+    mcpServerIds: schema.LoroList(schema.String<McpServerId>(), undefined, { required: false }),
+    skillNames: schema.LoroList(schema.String(), undefined, { required: false }),
+  },
+  { required: false }
+);
+
 /**
  * Root schema for a session doc.
  *
@@ -618,4 +629,6 @@ export const sessionDocSchema = schema({
   workItems: coordinatorWorkItemsDocSchema,
   /** Coordinator control-plane mounted triggers & schedule policy projection; absent on ordinary sessions. */
   triggers: coordinatorTriggersDocSchema,
+  /** Per-Bot runtime configuration (`customPrompt`, default `mcpServerIds`, `skillNames`); absent on ordinary sessions. */
+  botConfig: sessionBotConfigDocSchema,
 });

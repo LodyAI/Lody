@@ -4,12 +4,19 @@ import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
+  BOT_AVATAR_URL_MAX_CHARS,
+  BOT_DESCRIPTION_MAX_CHARS,
+  createSessionBotConfigDoc,
+  createSessionCoordinatorMarker,
   formatCoordinatorTriggerWakePrompt,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
   normalizeCoordinatorTriggersMap,
   parseCoordinatorTriggerWakePrompt,
+  readSessionBotProfile,
+  stripArchivedBotCoordinatorMarker,
+  type McpServerId,
   type WorkspaceId,
 } from '../src';
 import { sessionDocSchema } from '../src/session-doc-schemas';
@@ -470,5 +477,80 @@ describe('createSessionControlPlaneMirror', () => {
     expect(resolveEditableTail(postSwitchEditable, 'u-3')).toMatchObject({
       forkTurnId: 'acp-turn-2',
     });
+  });
+
+  it('decouples Bot runtime config into SessionDoc.botConfig while keeping Workspace Meta slim and legacy-compatible', () => {
+    const slimMarker = createSessionCoordinatorMarker({
+      botId: 'bot:specialist:u1:abc',
+      botKind: 'specialist',
+      name: 'Release Bot',
+      description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS + 50),
+      avatarUrl: `data:image/jpeg;base64,${'A'.repeat(BOT_AVATAR_URL_MAX_CHARS + 10)}`,
+      visibility: 'workspace',
+    });
+    expect(slimMarker.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
+    expect(slimMarker.avatarUrl).toBeUndefined();
+    expect('customPrompt' in slimMarker).toBe(false);
+    expect('mcpServerIds' in slimMarker).toBe(false);
+    expect('skillNames' in slimMarker).toBe(false);
+
+    const doc = new Loro();
+    const mirror = createSessionMirror(doc);
+    mirror.setState((draft) => {
+      draft.botConfig = createSessionBotConfigDoc({
+        customPrompt: 'Confirm tag versions before publishing.',
+        mcpServerIds: ['mcp-github' as McpServerId],
+        skillNames: ['release-checklist', 'changelog-sync'],
+      });
+    });
+
+    const reopened = new Loro();
+    reopened.import(doc.export({ mode: 'snapshot' }));
+    const readerMirror = createSessionMirror(reopened);
+    const persistedBotConfig = readerMirror.getState().botConfig;
+    expect(persistedBotConfig).toEqual({
+      customPrompt: 'Confirm tag versions before publishing.',
+      mcpServerIds: ['mcp-github'],
+      skillNames: ['release-checklist', 'changelog-sync'],
+    });
+
+    // Authoritative overlay: SessionDoc.botConfig wins over legacy SessionMeta fields, even when cleared to {}.
+    const legacyMeta = {
+      coordinator: {
+        ...slimMarker,
+        avatarUrl: 'data:image/jpeg;base64,tiny',
+        customPrompt: 'Legacy prompt in workspace meta',
+        mcpServerIds: ['mcp-old' as McpServerId],
+        skillNames: ['old-skill'],
+      },
+    };
+    expect(readSessionBotProfile(legacyMeta)).toMatchObject({
+      customPrompt: 'Legacy prompt in workspace meta',
+      mcpServerIds: ['mcp-old'],
+      skillNames: ['old-skill'],
+    });
+    expect(readSessionBotProfile(legacyMeta, persistedBotConfig)).toMatchObject({
+      customPrompt: 'Confirm tag versions before publishing.',
+      mcpServerIds: ['mcp-github'],
+      skillNames: ['release-checklist', 'changelog-sync'],
+    });
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('customPrompt');
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('mcpServerIds');
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('skillNames');
+
+    // Archiving strips inline avatarUrl and any legacy heavy fields from Workspace Meta.
+    const stripped = stripArchivedBotCoordinatorMarker(legacyMeta);
+    expect(stripped).toEqual({
+      version: 1,
+      mode: 'bot',
+      botId: 'bot:specialist:u1:abc',
+      botKind: 'specialist',
+      name: 'Release Bot',
+      description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS),
+      visibility: 'workspace',
+    });
+
+    readerMirror.dispose();
+    mirror.dispose();
   });
 });

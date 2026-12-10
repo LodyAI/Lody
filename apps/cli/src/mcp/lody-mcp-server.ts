@@ -7495,9 +7495,9 @@ export function buildSessionToolServer(
     members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
     bots: defineToolAction({
       summary:
-        'List Bots owned by the current user (primary and specialist Bots) with sessionId, responsibility, machine, and configured capabilities.',
+        'List Bots owned by the current user (primary and specialist Bots) with sessionId, responsibility, visibility, and machine.',
       description:
-        'List primary and specialist Bots owned by the current user in this workspace. Each item includes sessionId (pass to lody_session_chat to dispatch work), botId, botKind, name, description, visibility, machineId, default mcpServerIds, and skillNames. Read-only.',
+        'List primary and specialist Bots owned by the current user in this workspace. Each item includes sessionId (pass to lody_session_chat to dispatch work), botId, botKind, name, description, visibility, and machineId. Read-only.',
       inputSchema: z
         .object({
           query: z
@@ -7579,8 +7579,6 @@ export function buildSessionToolServer(
                 visibility:
                   profile?.visibility ?? (botKind === 'primary' ? 'workspace' : 'private'),
                 ...(meta.machineId ? { machineId: meta.machineId } : {}),
-                ...(profile?.mcpServerIds ? { mcpServerIds: profile.mcpServerIds } : {}),
-                ...(profile?.skillNames?.length ? { skillNames: profile.skillNames } : {}),
                 isCurrent: meta.id === ctx.sessionId,
                 isArchived: Boolean(meta.isArchived),
                 ...(meta.createdAt ? { createdAt: meta.createdAt } : {}),

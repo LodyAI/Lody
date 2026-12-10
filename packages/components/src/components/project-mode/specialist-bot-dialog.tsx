@@ -1,9 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   createSpecialistBotId,
   isLodyAgentConfig,
   readSessionBotProfile,
+  stripArchivedBotCoordinatorMarker,
   type AgentConfigMeta,
   type MachineId,
   type McpServerId,
@@ -39,6 +41,7 @@ import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useProjectSkills } from '@/hooks/use-project-skills';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -464,13 +467,28 @@ export function SpecialistBotDialog({
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
   const { servers: workspaceMcpServers } = useWorkspaceCatalog();
-  const { createSession, addSessionHistory, updateSessionMetadata, archiveSession } =
-    useSessionActions();
+  const {
+    createSession,
+    addSessionHistory,
+    updateSessionMetadata,
+    updateSessionBotConfig,
+    archiveSession,
+  } = useSessionActions();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { doc: editSessionDoc } = useSessionDoc(
+    open && mode === 'edit' && editSession ? editSession.id : ('' as SessionId),
+    {
+      enabled: open && mode === 'edit' && Boolean(editSession),
+      syncEnabled: false,
+    }
+  );
   const editProfile = useMemo(
-    () => (mode === 'edit' && editSession ? readSessionBotProfile(editSession) : null),
-    [editSession, mode]
+    () =>
+      mode === 'edit' && editSession
+        ? readSessionBotProfile(editSession, editSessionDoc.botConfig)
+        : null,
+    [editSession, editSessionDoc.botConfig, mode]
   );
 
   const lodyAgentConfigs = useMemo(
@@ -507,9 +525,20 @@ export function SpecialistBotDialog({
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
   const [saving, setSaving] = useState(false);
+  const initializedKeyRef = useRef<string | null>(null);
+  const hydratedBotConfigKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initializedKeyRef.current = null;
+      hydratedBotConfigKeyRef.current = null;
+      return;
+    }
+    const initKey = `${mode}:${editSession?.id ?? 'new'}`;
+    if (initializedKeyRef.current === initKey) return;
+    initializedKeyRef.current = initKey;
+    hydratedBotConfigKeyRef.current = null;
+
     setActiveTab('general');
     setCustomSkillInput('');
     if (mode === 'edit' && editSession && editProfile) {
@@ -521,6 +550,9 @@ export function SpecialistBotDialog({
       setSelectedMachineId(editSession.machineId ?? null);
       setMcpServerIds(editProfile.mcpServerIds ? [...editProfile.mcpServerIds] : []);
       setSkillNames(editProfile.skillNames ? [...editProfile.skillNames] : []);
+      if (editSessionDoc.botConfig !== undefined) {
+        hydratedBotConfigKeyRef.current = editSession.id;
+      }
     } else {
       setName('');
       setDescription('');
@@ -535,7 +567,27 @@ export function SpecialistBotDialog({
       setMcpServerIds([]);
       setSkillNames([]);
     }
-  }, [editProfile, editSession, machineCandidates, mode, open, preferredMachineId]);
+  }, [
+    editProfile,
+    editSession,
+    editSessionDoc.botConfig,
+    machineCandidates,
+    mode,
+    open,
+    preferredMachineId,
+  ]);
+
+  useEffect(() => {
+    if (!open || mode !== 'edit' || !editSession) return;
+    if (editSessionDoc.botConfig === undefined) return;
+    if (hydratedBotConfigKeyRef.current === editSession.id) return;
+    hydratedBotConfigKeyRef.current = editSession.id;
+    const merged = readSessionBotProfile(editSession, editSessionDoc.botConfig);
+    if (!merged) return;
+    setCustomPrompt(merged.customPrompt ?? '');
+    setMcpServerIds(merged.mcpServerIds ? [...merged.mcpServerIds] : []);
+    setSkillNames(merged.skillNames ? [...merged.skillNames] : []);
+  }, [editSession, editSessionDoc.botConfig, mode, open]);
 
   const skillsSource = useMemo(
     () =>
@@ -613,16 +665,23 @@ export function SpecialistBotDialog({
           botKind: 'specialist',
           name: cleanName,
           description,
-          customPrompt,
           avatarUrl,
           visibility,
-          mcpServerIds,
-          skillNames,
         });
-        await updateSessionMetadata(editSession.id, {
-          title: cleanName,
-          coordinator: nextMarker,
-        });
+        await Promise.all([
+          updateSessionMetadata(editSession.id, {
+            title: cleanName,
+            coordinator: nextMarker,
+          }),
+          updateSessionBotConfig(
+            editSession.id,
+            createSessionBotConfigDoc({
+              customPrompt,
+              mcpServerIds,
+              skillNames,
+            })
+          ),
+        ]);
         toast.success(
           t('bot.specialist.savedToast', 'Specialist Bot “{{name}}” updated', { name: cleanName })
         );
@@ -649,11 +708,8 @@ export function SpecialistBotDialog({
         botKind: 'specialist',
         name: cleanName,
         description,
-        customPrompt,
         avatarUrl,
         visibility,
-        mcpServerIds,
-        skillNames,
       });
       const created = await createSession({
         userId,
@@ -669,6 +725,19 @@ export function SpecialistBotDialog({
         title: cleanName,
         coordinator,
       });
+
+      const botConfigDoc = createSessionBotConfigDoc({
+        customPrompt,
+        mcpServerIds,
+        skillNames,
+      });
+      if (
+        botConfigDoc.customPrompt ||
+        botConfigDoc.mcpServerIds?.length ||
+        botConfigDoc.skillNames?.length
+      ) {
+        await updateSessionBotConfig(created.sessionId, botConfigDoc);
+      }
 
       const welcomeBody = description.trim()
         ? t(
@@ -716,6 +785,12 @@ export function SpecialistBotDialog({
     if (mode !== 'edit' || !editSession || saving) return;
     setSaving(true);
     try {
+      const strippedMarker = stripArchivedBotCoordinatorMarker(editSession);
+      if (strippedMarker) {
+        await updateSessionMetadata(editSession.id, { coordinator: strippedMarker }).catch(
+          () => {}
+        );
+      }
       await archiveSession(editSession.id);
       toast.success(
         t('bot.specialist.archivedToast', 'Specialist Bot “{{name}}” archived', {

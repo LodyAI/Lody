@@ -162,6 +162,7 @@ export function useSessionDoc(
       acpRuntimeConfig: undefined,
       workItems: {},
       triggers: {},
+      botConfig: undefined,
     }),
     [sessionId]
   );

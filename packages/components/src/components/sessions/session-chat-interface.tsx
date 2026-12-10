@@ -3910,8 +3910,9 @@ export const SessionChatInterface = memo(
     );
 
     const sessionBotProfile = useMemo(
-      () => (isCoordinatorSession(session) ? readSessionBotProfile(session) : null),
-      [session]
+      () =>
+        isCoordinatorSession(session) ? readSessionBotProfile(session, sessionDoc.botConfig) : null,
+      [session, sessionDoc.botConfig]
     );
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
       existingSession: true,

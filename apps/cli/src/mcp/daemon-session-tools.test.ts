@@ -4563,7 +4563,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           name: 'Release Bot',
           description: 'Own version releases and changelogs',
           visibility: 'workspace',
-          skillNames: ['release-checklist'],
         },
       },
       {
@@ -4653,7 +4652,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       name: 'Release Bot',
       description: 'Own version releases and changelogs',
       visibility: 'workspace',
-      skillNames: ['release-checklist'],
       isCurrent: false,
     });
 
