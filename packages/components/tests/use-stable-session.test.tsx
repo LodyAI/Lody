@@ -482,12 +482,12 @@ describe('useLeaveReplacedLogin', () => {
       );
     await render();
     expect(store.get(currentWorkspaceIdAtom)).toBeNull();
-    expect(router.history.location.pathname).toBe(destination);
+    expect(router.history.location.href).toBe(destination);
 
     if (signingIn) {
       signInInProgress = false;
       await render();
-      expect(router.history.location.pathname).toBe('/login');
+      expect(router.history.location.href).toBe('/login');
     }
     await act(async () => root.unmount());
     vi.restoreAllMocks();
