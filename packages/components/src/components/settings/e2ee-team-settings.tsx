@@ -1,10 +1,6 @@
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { seatBillingErrorKey } from './billing-errors';
-import {
-  hostLedgerHistory,
-  bytesToHex,
-  type VerifiedLedgerHistory,
-} from '@/lib/e2ee-ledger-history';
+import { hostLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 import { e2eeErrorCode } from '@/lib/e2ee-admission-refusals';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';

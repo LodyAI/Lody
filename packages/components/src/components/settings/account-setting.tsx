@@ -4,12 +4,11 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue } from 'jotai';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { settingsDialogOpenAtom } from '@/atoms';
 import { Button } from '@lody/ui/button';
-import { CompactLinkRow, CompactRow } from './compact-layout';
+import { CompactRow } from './compact-layout';
 import { useRouter } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -138,7 +137,6 @@ function CloudAccountSettings({
   const signOut = useAuthSignOut();
   const router = useRouter();
   const { openSettings } = useOpenSettings();
-  const closeSettings = useSetAtom(settingsDialogOpenAtom);
   const recoverySection = useE2eeRecoverySection();
   const {
     activeOrganization,

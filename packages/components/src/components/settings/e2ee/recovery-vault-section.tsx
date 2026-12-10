@@ -48,7 +48,6 @@ import {
   type RecoverySecurityEvent,
   type RecoveryUnlockMethod,
   type RecoveryUnlockOptions,
-  type RecoveryWorkspaceStatus,
 } from './recovery-port';
 import {
   RecoverySwitchAddDialog,
