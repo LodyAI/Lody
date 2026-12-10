@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
-import { act, useState, type ReactNode } from 'react';
+import { act, Profiler, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider } from 'jotai';
 import {
@@ -44,8 +44,14 @@ import {
 } from '../src/atoms/doc-meta';
 import { LoroRepo } from 'loro-repo';
 import {
+  getLodyDesktopForegroundPresenceKey,
+  getLodyMachinePresenceKey,
+  getLodySessionPresenceKey,
   getMachineRoomId,
   getAgentConfigRoomId,
+  getServerNow,
+  type LodyPresenceInstanceId,
+  type LodyPresenceStateMap,
   type AgentConfigId,
   getSessionRoomId,
   readSessionOperationTargets,
@@ -165,6 +171,11 @@ import { TodayMobileContext } from '../src/components/today/outline.stylex';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
 import { chatScopeAtom, archiveScopeAtom } from '../src/atoms/sidebar-state';
+import {
+  sessionLiveStatusesAtom,
+  setLodyPresenceNowMsAtom,
+  setLodyPresenceStatesAtom,
+} from '../src/atoms/presence';
 
 const previousScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo');
 let root: Root;
@@ -185,6 +196,7 @@ afterEach(async () => {
   else Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo');
 });
 
+let sidebarCommits = 0;
 function SidebarReadAccessProbe() {
   const access = useVisibleSessionMetas();
   return <output data-read-only-ids>{JSON.stringify([...access.historyOnlySessionIds])}</output>;
@@ -294,7 +306,9 @@ async function renderLanding(
           surface === 'sidebar' ? (
             <>
               <SidebarReadAccessProbe />
-              <LoroAppSidebar />
+              <Profiler id="sidebar" onRender={() => sidebarCommits++}>
+                <LoroAppSidebar />
+              </Profiler>
             </>
           ) : surface === 'archive' ? (
             <ArchiveView />
@@ -519,6 +533,61 @@ it('desktop sidebar renders an expanded local-project section without initializa
   expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
 });
 
+it('desktop sidebar does not re-render for presence heartbeats, only for a session status change', async () => {
+  const { store } = await renderLanding((store) => {
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(TOUR_MACHINE_ID)]: {
+        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+        ownerUserId: TOUR_USER_ID,
+      },
+    });
+  }, 'sidebar');
+  const instanceId = 'sidebar-presence-instance' as LodyPresenceInstanceId;
+  const sessionId = 'sidebar-presence-session' as SessionId;
+  const snapshot = (
+    updatedAt: number,
+    status: { type: 'running' } | { type: 'requestPermission' }
+  ): LodyPresenceStateMap => ({
+    [getLodyMachinePresenceKey(TOUR_MACHINE_ID, instanceId)]: {
+      kind: 'machine',
+      machineId: TOUR_MACHINE_ID,
+      instanceId,
+      updatedAt,
+    },
+    [getLodySessionPresenceKey(sessionId, instanceId)]: {
+      kind: 'session',
+      sessionId,
+      machineId: TOUR_MACHINE_ID,
+      instanceId,
+      status,
+      updatedAt,
+    },
+    [getLodyDesktopForegroundPresenceKey(TOUR_USER_ID, instanceId)]: {
+      kind: 'desktop-foreground',
+      userId: TOUR_USER_ID,
+      instanceId,
+      updatedAt,
+    },
+  });
+  const now = getServerNow();
+  await act(async () => store.set(setLodyPresenceStatesAtom, snapshot(now, { type: 'running' })));
+  sidebarCommits = 0;
+
+  await act(async () =>
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 1_000, { type: 'running' }))
+  );
+  await act(async () => store.set(setLodyPresenceNowMsAtom, now + 2_000));
+  expect(sidebarCommits).toBe(0);
+
+  await act(async () =>
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 3_000, { type: 'requestPermission' }))
+  );
+  expect(store.get(sessionLiveStatusesAtom).get(sessionId)).toEqual({
+    type: 'requestPermission',
+  });
+  expect(sidebarCommits).toBeGreaterThan(0);
+});
+
 const PAGE_DRAFT_KEY = buildChatLandingDraftKey(TOUR_USER_ID, TOUR_WORKSPACE_SLUG);
 function RemountableComposer() {
   const [key, setKey] = useState(0);
@@ -606,47 +675,44 @@ it.each(['', 'Existing question'])(
 it('a setup-target draft in the local context selects a project on the configured machine', async () => {
   const agentId = 'configured-sorbet' as AgentConfigId;
   const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
-  const { store } = await renderLanding(
-    (store) => {
-      store.set(localProbeResultAtom, {
-        ok: true,
+  const { store } = await renderLanding((store) => {
+    store.set(localProbeResultAtom, {
+      ok: true,
+      machineId,
+      workspaceId: TOUR_WORKSPACE_ID,
+    });
+    const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+    store.set(agentConfigMetaCacheAtom, {
+      ...store.get(agentConfigMetaCacheAtom),
+      [getAgentConfigRoomId(agentId)]: {
+        ...original,
         machineId,
-        workspaceId: TOUR_WORKSPACE_ID,
-      });
-      const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
-      store.set(agentConfigMetaCacheAtom, {
-        ...store.get(agentConfigMetaCacheAtom),
-        [getAgentConfigRoomId(agentId)]: {
-          ...original,
-          machineId,
-          id: agentId,
-          name: 'Configured Lody Agent',
-          agentType: 'sorbet',
-        },
-      });
-      const withoutProjects = (id: string) => ({
-        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
-        id,
-        ownerUserId: TOUR_USER_ID,
-        localProjects: {},
-      });
-      store.set(machineMetaCacheAtom, {
-        [getMachineRoomId(machineId)]: withoutProjects(machineId),
-        [getMachineRoomId(TOUR_MACHINE_ID)]: withoutProjects(TOUR_MACHINE_ID),
-      });
-      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
-        contextType: 'local',
-        machineId: TOUR_MACHINE_ID,
-        agentId: TOUR_AGENT_CONFIG_ID,
-      });
-      store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
-        prompt: '',
-        pastedTextDrafts: [],
-        mentionRanges: [],
-      });
-    },
-    'chat'
-  );
+        id: agentId,
+        name: 'Configured Lody Agent',
+        agentType: 'sorbet',
+      },
+    });
+    const withoutProjects = (id: string) => ({
+      ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+      id,
+      ownerUserId: TOUR_USER_ID,
+      localProjects: {},
+    });
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: withoutProjects(machineId),
+      [getMachineRoomId(TOUR_MACHINE_ID)]: withoutProjects(TOUR_MACHINE_ID),
+    });
+    writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+      contextType: 'local',
+      machineId: TOUR_MACHINE_ID,
+      agentId: TOUR_AGENT_CONFIG_ID,
+    });
+    store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+      prompt: '',
+      pastedTextDrafts: [],
+      mentionRanges: [],
+    });
+  }, 'chat');
   await act(async () =>
     store.set(firstChatIntentAtom, {
       workspaceId: TOUR_WORKSPACE_ID,
