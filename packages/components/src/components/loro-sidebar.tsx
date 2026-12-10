@@ -700,6 +700,8 @@ export interface LoroSidebarProps {
   botName?: string | null;
   /** Optional custom circular avatar URL/data URL for the user's Bot. */
   botAvatarUrl?: string | null;
+  /** Collapsible specialist Bots section rendered at the top of the scrolling list. */
+  specialistBotsSlot?: ReactNode;
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
@@ -1348,6 +1350,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   hasBot = false,
   botName,
   botAvatarUrl,
+  specialistBotsSlot,
   desktopFilterAction,
   desktopFilterBar,
   onFilterShortcut,
@@ -2199,6 +2202,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
+            {specialistBotsSlot}
             <PluginSidebar
               workspaceId={currentWorkspaceId}
               activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}

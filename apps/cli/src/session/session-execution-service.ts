@@ -8067,7 +8067,11 @@ export class SessionExecutionService {
         modelId: acpSessionConfig.modelId,
         configOptionValues: acpSessionConfig.configOptionValues,
         memory: acpSessionConfig.memory,
-        mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
+        mcpServerIds:
+          acpSessionConfig.mcpServerIds ??
+          (readSessionBotProfile(meta)?.mcpServerIds
+            ? [...readSessionBotProfile(meta)!.mcpServerIds!]
+            : []),
         customAcp: restoreTarget.customAcp,
         runtimeOverrides: restoreTarget.runtimeOverrides,
         magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
@@ -9130,7 +9134,11 @@ export class SessionExecutionService {
       modelId: acpSessionConfig.modelId,
       configOptionValues: acpSessionConfig.configOptionValues,
       memory: acpSessionConfig.memory,
-      mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
+      mcpServerIds:
+        acpSessionConfig.mcpServerIds ??
+        (readSessionBotProfile(existingMeta)?.mcpServerIds
+          ? [...readSessionBotProfile(existingMeta)!.mcpServerIds!]
+          : []),
       agentConfigId: acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId,
       customAcp: acpSessionConfig.customAcp,
       runtimeOverrides: acpSessionConfig.runtimeOverrides,

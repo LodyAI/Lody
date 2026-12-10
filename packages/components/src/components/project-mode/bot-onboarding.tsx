@@ -2,6 +2,7 @@ import * as stylex from '@stylexjs/stylex';
 import {
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
+  derivePrimaryBotId,
   isLodyAgentConfig,
   readSessionBotProfile,
   type AgentConfigMeta,
@@ -28,7 +29,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getAllAgentConfigAtom } from '@/atoms';
+import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -897,6 +898,7 @@ export function useResetBotConversation() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const userId = useWorkspaceLocalAccountId();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { createSession, addSessionHistory, archiveSession } = useSessionActions();
   const [creating, setCreating] = useState(false);
@@ -919,9 +921,20 @@ export function useResetBotConversation() {
             (cfg) => cfg.machineId === currentSession.machineId && isLodyAgentConfig(cfg)
           );
         const coordinator = createSessionCoordinatorMarker({
+          botId:
+            profile?.botId ??
+            (profile?.botKind !== 'specialist' && workspaceId
+              ? derivePrimaryBotId(workspaceId, userId)
+              : undefined),
+          botKind: profile?.botKind,
           name,
+          description: profile?.description,
           customPrompt: profile?.customPrompt,
           avatarUrl: profile?.avatarUrl,
+          visibility: profile?.visibility,
+          mcpServerIds: profile?.mcpServerIds,
+          skillNames: profile?.skillNames,
+          defaultWorkerRoleIds: profile?.defaultWorkerRoleIds,
         });
         const created = await createSession({
           userId,
@@ -1016,6 +1029,7 @@ export function BotOnboarding({
   const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
   const userId = useWorkspaceLocalAccountId();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
@@ -1055,7 +1069,13 @@ export function BotOnboarding({
     if (submitting || !userId) return;
     setSubmitting(true);
     try {
-      const coordinator = createSessionCoordinatorMarker({ name, customPrompt, avatarUrl });
+      const coordinator = createSessionCoordinatorMarker({
+        ...(workspaceId ? { botId: derivePrimaryBotId(workspaceId, userId) } : {}),
+        botKind: 'primary',
+        name,
+        customPrompt,
+        avatarUrl,
+      });
       const created = await createSession({
         userId,
         machineId,

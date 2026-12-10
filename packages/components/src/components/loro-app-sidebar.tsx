@@ -44,7 +44,7 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   findFreshSessionPresenceState,
-  isStandaloneBotSession,
+  isPrimaryBotSession,
   machineSupportsLocalProjectRemovalProtocol,
   readSessionBotProfile,
   resolveProjectGitHubRepo,
@@ -410,10 +410,16 @@ import {
 } from '@/atoms';
 import { docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import {
+  SidebarSpecialistBotsSection,
+  type SidebarSpecialistBotItem,
+} from '@/components/project-mode/sidebar-specialist-bots-section';
+import { SpecialistBotDialog } from '@/components/project-mode/specialist-bot-dialog';
+import {
   advanceBotUnreadTracker,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
   findWorkspaceBotSession,
+  listWorkspaceSpecialistBotSessions,
   resolveBotSidebarBadgeCount,
   type BotUnreadTrackerState,
 } from '@/components/project-mode/project-board-model';
@@ -2204,7 +2210,7 @@ export function LoroAppSidebar({
       : undefined;
     const search = location.search as Record<string, unknown>;
     const isBotRoute =
-      (selectedSession && isStandaloneBotSession(selectedSession)) ||
+      (selectedSession && isPrimaryBotSession(selectedSession)) ||
       (isHomeRoute(location.pathname, workspaceSlug) &&
         (search.coordinator === true || search.coordinator === 'true'));
     if (isBotRoute) return 'bot';
@@ -3921,6 +3927,53 @@ export function LoroAppSidebar({
     () => (botModeEnabled ? findWorkspaceBotSession(allActiveSessions, myAccountId) : null),
     [allActiveSessions, botModeEnabled, myAccountId]
   );
+  const specialistBotSessions = useMemo(
+    () =>
+      botModeEnabled ? listWorkspaceSpecialistBotSessions(allActiveSessions, myAccountId) : [],
+    [allActiveSessions, botModeEnabled, myAccountId]
+  );
+  const [specialistBotDialog, setSpecialistBotDialog] = useState<
+    | { open: false }
+    | { open: true; mode: 'create' }
+    | { open: true; mode: 'edit'; sessionId: string }
+  >({ open: false });
+  const editingSpecialistBotSession = useMemo(
+    () =>
+      specialistBotDialog.open && specialistBotDialog.mode === 'edit'
+        ? (specialistBotSessions.find((s) => s.id === specialistBotDialog.sessionId) ?? null)
+        : null,
+    [specialistBotDialog, specialistBotSessions]
+  );
+  const specialistBotItems = useMemo<SidebarSpecialistBotItem[]>(
+    () =>
+      specialistBotSessions.map((session) => {
+        const profile = readSessionBotProfile(session);
+        const needsYou = countBotNeedsYouTasks({
+          sessions: allActiveSessions,
+          childSessionsByParent,
+          botSessionId: session.id,
+          currentUserId: myAccountId,
+          liveSessionStatuses,
+          sendStates,
+        });
+        return {
+          id: session.id,
+          name: profile?.name ?? session.title ?? 'Bot',
+          description: profile?.description,
+          avatarUrl: profile?.avatarUrl ?? null,
+          isPublic: profile?.visibility === 'workspace',
+          badgeCount: needsYou > 0 ? needsYou : undefined,
+        };
+      }),
+    [
+      allActiveSessions,
+      childSessionsByParent,
+      liveSessionStatuses,
+      myAccountId,
+      sendStates,
+      specialistBotSessions,
+    ]
+  );
   const workspaceBotProfile = useMemo(
     () => (workspaceBotSession ? readSessionBotProfile(workspaceBotSession) : null),
     [workspaceBotSession]
@@ -5098,6 +5151,26 @@ export function LoroAppSidebar({
         botName={workspaceBotProfile?.name ?? null}
         botAvatarUrl={workspaceBotProfile?.avatarUrl ?? null}
         hasBot={Boolean(workspaceBotSession)}
+        specialistBotsSlot={
+          botModeEnabled ? (
+            <SidebarSpecialistBotsSection
+              items={specialistBotItems}
+              selectedSessionId={selectedSessionId}
+              onSelectBot={(botSessionId) => {
+                if (!workspaceSlug) return;
+                closeMobileDrawer();
+                void router.navigate({
+                  to: '/$workspaceName/sessions/$sessionId',
+                  params: { workspaceName: workspaceSlug, sessionId: botSessionId },
+                });
+              }}
+              onCreateBot={() => setSpecialistBotDialog({ open: true, mode: 'create' })}
+              onEditBot={(botSessionId) =>
+                setSpecialistBotDialog({ open: true, mode: 'edit', sessionId: botSessionId })
+              }
+            />
+          ) : undefined
+        }
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
@@ -5208,6 +5281,34 @@ export function LoroAppSidebar({
           void handleConfirmSessionShare();
         }}
       />
+
+      {botModeEnabled ? (
+        <SpecialistBotDialog
+          open={specialistBotDialog.open}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setSpecialistBotDialog({ open: false });
+          }}
+          mode={specialistBotDialog.open ? specialistBotDialog.mode : 'create'}
+          editSession={editingSpecialistBotSession}
+          preferredMachineId={workspaceBotSession?.machineId ?? null}
+          onCreated={(newSessionId) => {
+            if (!workspaceSlug) return;
+            closeMobileDrawer();
+            void router.navigate({
+              to: '/$workspaceName/sessions/$sessionId',
+              params: { workspaceName: workspaceSlug, sessionId: newSessionId },
+            });
+          }}
+          onArchived={(archivedSessionId) => {
+            if (selectedSessionId === archivedSessionId && workspaceSlug) {
+              void router.navigate({
+                to: '/$workspaceName/chat',
+                params: { workspaceName: workspaceSlug },
+              });
+            }
+          }}
+        />
+      ) : null}
 
       {updateBanner ? (
         <UpdateChangelogDialog

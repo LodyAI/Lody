@@ -3909,11 +3909,16 @@ export const SessionChatInterface = memo(
       })
     );
 
+    const sessionBotProfile = useMemo(
+      () => (isCoordinatorSession(session) ? readSessionBotProfile(session) : null),
+      [session]
+    );
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
       existingSession: true,
       disabled: isArchivedSession,
       scopeKey: session.id,
       defaultsTarget: { project: session.project, machineId: session.machineId },
+      botDefaultMcpIds: sessionBotProfile?.mcpServerIds,
     });
     const {
       send: sendWithMcpSelection,
@@ -6793,7 +6798,11 @@ export const SessionChatInterface = memo(
             awaitPrStatus(['merged']);
             return;
           }
-          notifyPrAutoMergeOutcome(result, Boolean(activePrData?.pullRequest.mergeQueue?.enabled), t);
+          notifyPrAutoMergeOutcome(
+            result,
+            Boolean(activePrData?.pullRequest.mergeQueue?.enabled),
+            t
+          );
         } catch (error) {
           if (isGitHubOperationTokenConnectionLostError(error)) return;
           toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {

@@ -1008,12 +1008,31 @@ describe('AgentClient session startup', () => {
     const systemPrompt = resolveSessionSystemPrompt('v1');
     expect(systemPrompt).toBe(COORDINATOR_SYSTEM_PROMPT);
     const customizedPrompt = resolveSessionSystemPrompt('v1', {
+      botKind: 'primary',
+      visibility: 'workspace',
       name: 'Momo',
       customPrompt: 'Always respond with concise bullet points.',
     });
     expect(customizedPrompt).toContain(COORDINATOR_SYSTEM_PROMPT);
     expect(customizedPrompt).toContain('Your name is "Momo"');
     expect(customizedPrompt).toContain('Always respond with concise bullet points.');
+
+    const specialistPrompt = resolveSessionSystemPrompt('v1', {
+      botId: 'bot:spec:user-1:abc',
+      botKind: 'specialist',
+      visibility: 'private',
+      name: 'Release Bot',
+      description: 'Own release branches and publish checklists.',
+      skillNames: ['release-checklist', 'changelog-sync'],
+      defaultWorkerRoleIds: ['role-release-engineer'],
+      customPrompt: 'Confirm tag versions before dispatching.',
+    });
+    expect(specialistPrompt).toContain('Your name is "Release Bot"');
+    expect(specialistPrompt).toContain('dedicated Specialist Bot owned by the user');
+    expect(specialistPrompt).toContain('Own release branches and publish checklists.');
+    expect(specialistPrompt).toContain('release-checklist, changelog-sync');
+    expect(specialistPrompt).toContain('role-release-engineer');
+    expect(specialistPrompt).toContain('Confirm tag versions before dispatching.');
     const expected = {
       mode: 'append',
       content: [{ type: 'text', text: COORDINATOR_SYSTEM_PROMPT }],

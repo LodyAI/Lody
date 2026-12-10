@@ -455,6 +455,7 @@ import { SessionChangesSidebar } from './session-changes-sidebar';
 import { botModeFeatureEnabledAtom } from '@/atoms/settings';
 import { useResetBotConversation } from '@/components/project-mode/bot-onboarding';
 import { BotSessionTopBar } from '@/components/project-mode/lody-bot-icon';
+import { SpecialistBotDialog } from '@/components/project-mode/specialist-bot-dialog';
 import {
   parseBrowserAddress,
   resolveSessionPrimaryPullRequest,
@@ -655,7 +656,9 @@ const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
       title={headerTitle}
       windowTitle={windowTitle}
       subtitle={headerSubtitle}
-      icon={<SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />}
+      icon={
+        <SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />
+      }
       dirty={dirty}
       saving={saving}
       conflict={conflict}
@@ -1464,6 +1467,7 @@ const SessionDetail = ({
   const hidesBillingUi = isMobile || isNativeAppShell();
   const { openSettings } = useOpenSettings();
   const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
+  const [specialistSettingsOpen, setSpecialistSettingsOpen] = useState(false);
   const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -1574,9 +1578,7 @@ const SessionDetail = ({
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
     () => getInitialTabState().activeViewerTabId
   );
-  const activeSidebarTabKind = activeSidebarTab
-    ? parseSidePanelKindFromId(activeSidebarTab)
-    : null;
+  const activeSidebarTabKind = activeSidebarTab ? parseSidePanelKindFromId(activeSidebarTab) : null;
   const detachedCloseHandlerRef = useRef<(tabId: string, kind: SidePanelKind) => void>(() => {});
   const detachedPanels = useDetachedPanelWindows({
     resetKey: sessionId,
@@ -4708,7 +4710,13 @@ const SessionDetail = ({
         change_file_count: filePaths.length,
       });
     }
-  }, [activateSidebarTab, captureSessionDetailEvent, changeFilePaths, isMobile, nextFocusRequestSeq]);
+  }, [
+    activateSidebarTab,
+    captureSessionDetailEvent,
+    changeFilePaths,
+    isMobile,
+    nextFocusRequestSeq,
+  ]);
 
   const handleOpenPrTab = useCallback(
     (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => {
@@ -5509,9 +5517,7 @@ const SessionDetail = ({
       const dynamicLabel = dynamicSidePanelLabels[instance.id];
       const baseLabel =
         dynamicLabel ??
-        ((countByKind.get(instance.kind) ?? 0) > 1
-          ? `${option.label} ${nextIndex}`
-          : option.label);
+        ((countByKind.get(instance.kind) ?? 0) > 1 ? `${option.label} ${nextIndex}` : option.label);
       return [
         {
           id: instance.id,
@@ -8843,8 +8849,18 @@ const SessionDetail = ({
       botName={botProfile?.name ?? DEFAULT_BOT_NAME}
       avatarUrl={botProfile?.avatarUrl ?? null}
       machineName={sessionMachine?.name ?? null}
-      onIdentityClick={() => openSettings('bot')}
-      identityTitle={t('settings.tabs.bot', 'Assistant')}
+      onIdentityClick={() => {
+        if (botProfile?.botKind === 'specialist') {
+          setSpecialistSettingsOpen(true);
+          return;
+        }
+        openSettings('bot');
+      }}
+      identityTitle={
+        botProfile?.botKind === 'specialist'
+          ? t('bot.specialist.editTitle', 'Specialist Bot Settings')
+          : t('settings.tabs.bot', 'Assistant')
+      }
       onNewConversation={() => {
         void resetBotConversation(activeSession, { workspaceSlug });
       }}
@@ -9747,6 +9763,22 @@ const SessionDetail = ({
           messages={shareImageTarget?.messages ?? []}
           agentName={shareImageTarget?.agentName}
         />
+        {botProfile?.botKind === 'specialist' ? (
+          <SpecialistBotDialog
+            open={specialistSettingsOpen}
+            onOpenChange={setSpecialistSettingsOpen}
+            mode="edit"
+            editSession={activeSession}
+            onArchived={() => {
+              if (workspaceSlug) {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            }}
+          />
+        ) : null}
       </div>
     </PrLinkProvider>
   );

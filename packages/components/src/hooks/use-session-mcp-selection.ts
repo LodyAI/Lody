@@ -88,9 +88,11 @@ export function useSessionMcpSelection(
     /** The draft/session the composer edits; a different one starts clean. */
     scopeKey?: string;
     defaultsTarget?: SessionMcpDefaultsTarget;
+    /** Bot-level default MCP servers; ignored if the target project explicitly disables MCP (`[]`). */
+    botDefaultMcpIds?: readonly McpServerId[];
   } = {}
 ): SessionMcpSelection {
-  const { existingSession, disabled, scopeKey, defaultsTarget } = options;
+  const { existingSession, disabled, scopeKey, defaultsTarget, botDefaultMcpIds } = options;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { openSettings } = useOpenSettings();
   const recoveryGeneration = useRef(0);
@@ -116,12 +118,14 @@ export function useSessionMcpSelection(
   const machinePreference =
     machineDefault.status === 'ready' ? machineDefault.preference : undefined;
   const persistedKey = persistedIds ? `ids:${persistedIds.join('\0')}` : 'none';
+  const botDefaultKey = botDefaultMcpIds?.length ? `bot:${botDefaultMcpIds.join('\0')}` : 'none';
   const scope = [
     runtime?.workspaceId ?? '',
     scopeKey ?? '',
     projectKey ?? '',
     targetMachineId ?? '',
     persistedKey,
+    botDefaultKey,
   ].join('\u0001');
   const [override, setOverride] = useState<{ scope: string; ids: McpServerId[] }>();
   const scopedOverride = override?.scope === scope ? override.ids : undefined;
@@ -132,13 +136,22 @@ export function useSessionMcpSelection(
   // Memoized so a caller with no persisted ids (a fresh draft/landing composer)
   // gets an identity-stable selection; a fresh array here would invalidate
   // every send-payload/menu memo built on `selectedIds` each render.
-  const defaultSelectedIds = useMemo(
-    () =>
-      inheritDefaults
-        ? getEffectiveDefaultMcpIds(servers, { project: preference, machine: machinePreference })
-        : NO_IDS,
-    [inheritDefaults, machinePreference, preference, servers]
-  );
+  const projectExplicitlyDisabledMcp = preference !== undefined && preference.ids.length === 0;
+  const defaultSelectedIds = useMemo(() => {
+    if (botDefaultMcpIds && botDefaultMcpIds.length > 0 && !projectExplicitlyDisabledMcp) {
+      return [...botDefaultMcpIds];
+    }
+    return inheritDefaults
+      ? getEffectiveDefaultMcpIds(servers, { project: preference, machine: machinePreference })
+      : NO_IDS;
+  }, [
+    botDefaultMcpIds,
+    inheritDefaults,
+    machinePreference,
+    preference,
+    projectExplicitlyDisabledMcp,
+    servers,
+  ]);
   const baseline = resumeDefaults ? undefined : persistedIds;
   const baseSelection = scopedOverride ?? baseline ?? defaultSelectedIds;
   const selectedIds = useMemo(() => {

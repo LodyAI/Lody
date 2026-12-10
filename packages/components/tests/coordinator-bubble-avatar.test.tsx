@@ -38,6 +38,7 @@ import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { CoordinatorObservabilityHeaderButton } from '../src/components/project-mode/coordinator-observability-panel';
 import { CoordinatorConnectorsPanel } from '../src/components/project-mode/coordinator-triggers-panel';
 import { ProjectBoardView } from '../src/components/project-mode/project-board';
+import { SidebarSpecialistBotsSection } from '../src/components/project-mode/sidebar-specialist-bots-section';
 import { initI18n } from '../src/i18n';
 import {
   mountCoordinatorLottieOnce,
@@ -1342,5 +1343,91 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
 
     expect(toggledBtn?.getAttribute('data-coordinator-bubble-toggle-read')).toBe('unread');
     expect(toggledBtn?.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('renders the collapsible Bots sidebar group with empty CTA, specialist rows, and edit actions', async () => {
+    await initI18n('zh_CN');
+    localStorage.removeItem('lody-sidebar-specialist-bots-collapsed');
+
+    let createClicks = 0;
+    const selected: string[] = [];
+    const edited: string[] = [];
+
+    await act(async () => {
+      root!.render(
+        React.createElement(SidebarSpecialistBotsSection, {
+          items: [],
+          selectedSessionId: null,
+          onSelectBot: (id) => selected.push(id),
+          onCreateBot: () => {
+            createClicks += 1;
+          },
+          onEditBot: (id) => edited.push(id),
+        })
+      );
+    });
+
+    const emptyBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-sidebar-specialist-bots-empty]'
+    );
+    expect(emptyBtn).not.toBeNull();
+    await act(async () => {
+      emptyBtn!.click();
+    });
+    expect(createClicks).toBe(1);
+
+    await act(async () => {
+      root!.render(
+        React.createElement(SidebarSpecialistBotsSection, {
+          items: [
+            {
+              id: 'spec-1',
+              name: '发布助手',
+              description: '负责版本发布',
+              isPublic: true,
+              badgeCount: 2,
+            },
+            {
+              id: 'spec-2',
+              name: '舆情监控',
+              isPublic: false,
+            },
+          ],
+          selectedSessionId: 'spec-1',
+          onSelectBot: (id) => selected.push(id),
+          onCreateBot: () => {
+            createClicks += 1;
+          },
+          onEditBot: (id) => edited.push(id),
+        })
+      );
+    });
+
+    const row1 = container!.querySelector('[data-sidebar-specialist-bot-row="spec-1"]');
+    expect(row1).not.toBeNull();
+    expect(row1?.textContent).toContain('发布助手');
+    expect(row1?.textContent).toContain('2');
+
+    const row1MainBtn = row1!.querySelector<HTMLButtonElement>('button');
+    const row1EditBtn = row1!.querySelector<HTMLButtonElement>(
+      '[data-sidebar-edit-specialist-bot="spec-1"]'
+    );
+    await act(async () => {
+      row1MainBtn!.click();
+      row1EditBtn!.click();
+    });
+    expect(selected).toEqual(['spec-1']);
+    expect(edited).toEqual(['spec-1']);
+
+    const toggleBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-sidebar-specialist-bots-toggle]'
+    );
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+    await act(async () => {
+      toggleBtn!.click();
+    });
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(container!.querySelector('[data-sidebar-specialist-bot-row="spec-1"]')).toBeNull();
+    expect(localStorage.getItem('lody-sidebar-specialist-bots-collapsed')).toBe('1');
   });
 });

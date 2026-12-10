@@ -17,6 +17,7 @@ import {
   LocalProjectId,
   LocalProjectMeta,
   MachineId,
+  McpServerId,
   MessageContent,
   ProjectRef,
   PreviewCandidate,
@@ -567,13 +568,23 @@ export type PendingScheduledTask = {
 
 export type SessionHistoryBackendKind = 'loro' | 'roost';
 
-/** Versioned Bot contract marker carrying the user's Bot name, optional custom prompt, and optional avatar image URL/data URL. */
+export type SessionBotKind = 'primary' | 'specialist';
+export type SessionBotVisibility = 'private' | 'workspace';
+
+/** Versioned Bot contract marker carrying identity, kind, visibility, instructions, and default capability mounts. */
 export type SessionCoordinatorMarker = {
   version: 1;
   mode?: 'bot';
+  botId?: string;
+  botKind?: SessionBotKind;
   name?: string;
+  description?: string;
   customPrompt?: string;
   avatarUrl?: string;
+  visibility?: SessionBotVisibility;
+  mcpServerIds?: McpServerId[];
+  skillNames?: string[];
+  defaultWorkerRoleIds?: AgentRoleId[];
 };
 
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */

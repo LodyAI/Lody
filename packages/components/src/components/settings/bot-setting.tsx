@@ -488,9 +488,16 @@ export function BotSetting() {
     setSaving(true);
     try {
       const nextMarker = createSessionCoordinatorMarker({
+        botId: profile?.botId,
+        botKind: profile?.botKind,
         name,
+        description: profile?.description,
         customPrompt,
         avatarUrl,
+        visibility: profile?.visibility,
+        mcpServerIds: profile?.mcpServerIds,
+        skillNames: profile?.skillNames,
+        defaultWorkerRoleIds: profile?.defaultWorkerRoleIds,
       });
       await updateSessionMetadata(botSession.id, {
         title: name,

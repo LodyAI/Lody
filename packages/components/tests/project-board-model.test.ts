@@ -16,6 +16,7 @@ import {
   EMPTY_BOT_UNREAD_TRACKER,
   findWorkspaceBotSession,
   hasMultiplePullRequestRepos,
+  listWorkspaceSpecialistBotSessions,
   resolveBotSidebarBadgeCount,
   resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
@@ -255,6 +256,72 @@ describe('project board', () => {
       findWorkspaceBotSession([legacyBound, preOnboardingUnbound, theirs], 'user-1')
     ).toBeNull();
     expect(findWorkspaceBotSession([unboundOriginal], null)).toBeNull();
+
+    const specialistLate = session('spec-late', {
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        botKind: 'specialist',
+        botId: 'bot:spec:user-1:late',
+        name: 'Release Bot',
+        visibility: 'workspace',
+      },
+      createdAt: created(12),
+      project: undefined,
+    });
+    const specialistEarly = session('spec-early', {
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        botKind: 'specialist',
+        botId: 'bot:spec:user-1:early',
+        name: 'Issue Triage Bot',
+        visibility: 'private',
+      },
+      createdAt: created(3),
+      project: undefined,
+    });
+    const specialistArchived = session('spec-archived', {
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        botKind: 'specialist',
+        botId: 'bot:spec:user-1:arch',
+        name: 'Old Bot',
+        visibility: 'private',
+      },
+      createdAt: created(2),
+      isArchived: true,
+      project: undefined,
+    });
+    const specialistTheirs = session('spec-theirs', {
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        botKind: 'specialist',
+        botId: 'bot:spec:user-2:a',
+        name: 'Teammate Bot',
+        visibility: 'workspace',
+      },
+      createdAt: created(4),
+      userId: 'user-2',
+      project: undefined,
+    });
+
+    const mixed = [
+      unboundOriginal,
+      specialistLate,
+      specialistEarly,
+      specialistArchived,
+      specialistTheirs,
+      plain,
+    ];
+    expect(findWorkspaceBotSession(mixed, 'user-1')?.id).toBe('unbound-original');
+    expect(listWorkspaceSpecialistBotSessions(mixed, 'user-1').map((s) => s.id)).toEqual([
+      'spec-early',
+      'spec-late',
+    ]);
+    expect(listWorkspaceSpecialistBotSessions(mixed, null)).toEqual([]);
   });
 
   it('derives cross-project and cross-machine origin badges and counts Bot needs-you child tasks', () => {
