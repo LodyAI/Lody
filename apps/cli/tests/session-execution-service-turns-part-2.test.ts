@@ -4278,4 +4278,31 @@ describe('Operation Inbox execution boundary', () => {
       await f.close();
     }
   });
+
+  it('publishes turn completion immediately when only auxiliary background work remains after end_turn', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const outcomes: TurnOutcomeFact[] = [];
+    const settledOutcome = createDeferred<void>();
+    f.deps.turnFinalization.onTurnOutcome = async (fact) => {
+      outcomes.push(fact);
+      if (fact.outcome.kind === 'succeeded') settledOutcome.resolve();
+    };
+    Object.assign(f.client, {
+      getNativeWork: () => 'background',
+      hasUnsettledNativeWork: () => true,
+    });
+    try {
+      await f.service.continueSession(f.message, {
+        notificationAudience: { kind: 'user' },
+      });
+      await settledOutcome.promise;
+      expect(outcomes).toContainEqual(
+        expect.objectContaining({
+          outcome: { kind: 'succeeded' },
+        })
+      );
+    } finally {
+      await f.close();
+    }
+  });
 });

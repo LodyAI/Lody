@@ -1466,7 +1466,6 @@ export function personalEntry(options: PersonalEntryOptions) {
       // Route selection keys on these methods; a failure means "use Streams RPC".
       facade.irohPath = (id, target) =>
         call(id, 'irohPath', [id, target]).catch(() => 'none' as const);
-      // These reach the network directly, so a retained login is not enough.
       facade.irohReady = (id, target) =>
         execute(liveAccount())
           .then(() => call(id, 'irohReady', [id, target]))
