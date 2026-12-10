@@ -72,6 +72,7 @@ import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
   createRendererNativeDocs,
   createRendererNativeFlockDocs,
+  isRendererNativeRoostSupported,
   markLegacyReplicaUse,
   replayRendererLegacyBacklog,
   openRendererNativeWorkspaceMeta,
@@ -617,6 +618,98 @@ function createPendingResponseRegistry<T>(defaultTimeoutMs: number) {
   };
 
   return { wait, handle, clearAll };
+}
+
+/**
+ * Resolves a native Session's persisted history backend and owner machine from
+ * Workspace Meta without opening a local LoroDoc replica. Once native Meta's
+ * initial snapshot already contains an active row without `historyBackend`,
+ * resolve as legacy Loro even if `machineId` is absent.
+ */
+export function awaitNativeSessionReaderMetadata(
+  repo: Pick<LoroRepo, 'observeDocs'>,
+  roomId: string,
+  signal: AbortSignal
+): Promise<{ historyBackend?: SessionHistoryBackendKind; machineId?: MachineId }> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Runtime disposed'));
+      return;
+    }
+    let meta: { historyBackend?: SessionHistoryBackendKind; machineId?: MachineId } = {};
+    let exists = false;
+    let fromInitialSnapshot = false;
+    let settled = false;
+    let unsubscribe = () => {};
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      unsubscribe();
+      signal.removeEventListener('abort', aborted);
+      if (error) reject(error);
+      else resolve(meta);
+    };
+    const aborted = () => finish(new Error('Runtime disposed'));
+    const evaluate = () => {
+      if (settled) return;
+      if (signal.aborted) {
+        aborted();
+        return;
+      }
+      if (meta.historyBackend) {
+        if (meta.historyBackend !== 'roost' || meta.machineId) finish();
+        return;
+      }
+      if (exists && (meta.machineId || fromInitialSnapshot)) {
+        finish();
+      }
+    };
+    signal.addEventListener('abort', aborted, { once: true });
+    const observation = repo.observeDocs(
+      (event) => {
+        if (event.kind === 'doc-metadata') meta = { ...meta, ...event.patch };
+        if (event.kind === 'doc-existence-changed') {
+          if (event.to === 'deleted' || (event.to === 'missing' && exists)) {
+            finish(new Error('Session was deleted'));
+            return;
+          }
+          exists = event.to === 'active';
+        }
+        evaluate();
+      },
+      {
+        query: { prefix: roomId },
+        filter: {
+          docIds: [roomId],
+          kinds: ['doc-metadata', 'doc-existence-changed'],
+          metadataFields: ['historyBackend', 'machineId'],
+        },
+      }
+    );
+    if (settled) {
+      observation.unsubscribe();
+      return;
+    }
+    unsubscribe = observation.unsubscribe;
+    const snapshot = observation.snapshot.find((entry) => entry.docId === roomId);
+    exists = Boolean(snapshot && !snapshot.deleted);
+    fromInitialSnapshot = exists;
+    meta = snapshot?.meta ?? {};
+    if (snapshot?.deleted) finish(new Error('Session was deleted'));
+    else evaluate();
+  });
+}
+
+/**
+ * Evaluates whether a native Roost Session's owning machine runs on this device's
+ * local daemon (sharing the same native `loro-repo-rs` host process).
+ */
+export function isNativeRoostLocalTarget(
+  machineId: MachineId,
+  sendLocalMachineId: MachineId | null,
+  targetRouter: Pick<WorkspaceTargetRouter, 'getPlaneForMachine'>
+): boolean {
+  return sendLocalMachineId === machineId || targetRouter.getPlaneForMachine(machineId) === 'local';
 }
 
 export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<WorkspaceRuntime> {
@@ -2812,8 +2905,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         ).requestMachineProviderRateLimitsRefresh(configId);
         success = result?.machineId === machineId && result.configId === configId && result.success;
       }
-      if (success && !disposePromise)
-        await resyncMachineFlockRows(machineFlockRuntime, machineId);
+      if (success && !disposePromise) await resyncMachineFlockRows(machineFlockRuntime, machineId);
       return success;
     })()
       .catch(() => false)
@@ -5712,12 +5804,44 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const createSessionStore = async (sessionId: SessionId): Promise<SessionDocStore> => {
     const roomId = getSessionRoomId(sessionId);
-    if (nativeMeta && isNativeSessionDocId(roomId))
+    if (nativeMeta && isNativeSessionDocId(roomId)) {
+      const sessionMeta = await awaitNativeSessionReaderMetadata(
+        repo,
+        roomId,
+        sessionReaderAbort.signal
+      );
+      const backendKind = resolveSessionHistoryBackendKind(sessionMeta);
+      if (backendKind === 'roost') {
+        const machineId = sessionMeta.machineId;
+        if (!machineId) {
+          throw new Error(`Roost session ${sessionId} has no owning machine`);
+        }
+        if (protectedContent) {
+          requireEncryptedRoostStreamsOwner({
+            protocolCapabilities: await getMachineProtocolCapabilities(machineId),
+          });
+        }
+        if (!(await isRendererNativeRoostSupported(deps.workspaceId))) {
+          throw new Error(
+            `Native engine host does not support Roost session ${sessionId}; update the CLI/engine`
+          );
+        }
+        return createNativeRemoteSessionStore({
+          sessionId,
+          roomId,
+          workspaceId: deps.workspaceId,
+          historyBackend: 'roost',
+          targetMachineId: machineId,
+          isLocalTarget: () =>
+            isNativeRoostLocalTarget(machineId, sendLocalMachineId, targetRouter),
+        });
+      }
       return createNativeRemoteSessionStore({
         sessionId,
         roomId,
         workspaceId: deps.workspaceId,
       });
+    }
     // Backend selection is part of the persisted session identity, so resolve it
     // before composing the reader even when this runtime has no injected factory.
     // That lets createConversationSession fail closed for a Roost session instead
@@ -6265,6 +6389,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
     },
     releaseDelayMs: STORE_RELEASE_DELAY_MS,
+    ...(nativeMeta ? { idleCap: 24 } : {}),
     // The cache is the doc's sole application-layer owner: hard release = stop
     // sync + Mirror.dispose (store.dispose) + repo.unloadDoc, serialized per key
     // by the cache so a concurrent acquire waits for the unload, then recreates.

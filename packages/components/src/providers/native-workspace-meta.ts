@@ -11,11 +11,20 @@ import {
   type JsonObject,
   type StorageAdapter,
 } from 'loro-repo';
-import { IncrementalSha256 } from '@lody/shared';
+import { StoreError } from '@loro-dev/roost';
+import {
+  IncrementalSha256,
+  RoostCloudHistoryTransportError,
+  SESSION_HISTORY_READ_MAX_PAGE,
+  type PermissionOutcome,
+  type RoostHistorySyncState,
+  type SessionId,
+} from '@lody/shared';
 import {
   NATIVE_DOC_PATHS_CHANNEL,
   NATIVE_DOC_CHANNEL,
   NATIVE_FLOCK_CHANNEL,
+  NATIVE_ROOST_CHANNEL,
   isNativeDocId,
   NATIVE_META_CHANNEL,
   isNativeFlockDocId,
@@ -36,6 +45,12 @@ import {
   RemoteWriteConflictError,
   RemoteWriteIndeterminateError,
   type RemoteSessionDocPort,
+  type SessionDataChange,
+  type SessionEntry,
+  type SessionHistoryDirectoryPage,
+  type SessionHistoryMetadata,
+  type SessionTurn,
+  type SessionTurnRead,
 } from '@lody/shared/session-data';
 
 /** A receipt's revision normally arrives before the IPC reply; bound the gap. */
@@ -361,6 +376,291 @@ export function createRendererRemoteSessionPort(
       return {
         ready,
         close() {
+          stop();
+          void api.release({ observationId }).catch(() => {});
+        },
+      };
+    },
+  };
+}
+
+export interface RendererNativeRoostPort {
+  readPage(input: {
+    readonly direction: 'latest' | 'older' | 'oldest' | 'newer';
+    readonly cursor?: string;
+    readonly limit: number;
+  }): Promise<SessionHistoryDirectoryPage>;
+  readTurns(turnIds: readonly string[]): Promise<readonly SessionTurnRead[]>;
+  readSnapshot(): Promise<SessionEntry[]>;
+  readMetadata(): Promise<readonly SessionHistoryMetadata[]>;
+  count(): Promise<number>;
+  compareTurnOrder(leftTurnId: string, rightTurnId: string): Promise<-1 | 0 | 1 | null>;
+  readTurnOutput(userTurnId: string): Promise<SessionEntry[]>;
+  acceptUserTurn(
+    entry: SessionTurn
+  ): Promise<{ readonly turnId: string; readonly active: boolean }>;
+  lookupUserTurn(
+    entry: SessionTurn
+  ): Promise<
+    | { readonly status: 'accepted'; readonly turnId: string; readonly active: boolean }
+    | { readonly status: 'unobserved' }
+  >;
+  replaceTurn(turnId: string, turn: SessionTurn): Promise<void>;
+  respondPermission(
+    requestId: string,
+    outcome: PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean>;
+  sync(options?: { readonly pullOnly?: boolean; readonly timeoutMs?: number }): Promise<boolean>;
+  syncState(): Promise<RoostHistorySyncState>;
+  observe(
+    listener: (change: SessionDataChange) => void,
+    onInvalidated?: () => void
+  ): {
+    readonly ready: Promise<void>;
+    close(): void;
+  };
+}
+
+/** Whether main's native engine host supports Roost streams for this workspace. */
+export async function isRendererNativeRoostSupported(workspaceId: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !window.ipc?.nativeWorkspaceMeta) return false;
+  const api = getIpcServices()?.nativeWorkspaceMeta;
+  if (!api) return false;
+  return await api.roostSupported({ workspaceId });
+}
+
+function rethrowRendererRoostError(error: unknown): never {
+  const message = String((error as Error | undefined)?.message ?? error);
+  if (message.includes('native_roost_conflict')) {
+    throw new StoreError('conflict', message);
+  }
+  if (message.includes('native_roost_transport_unavailable')) {
+    throw new RoostCloudHistoryTransportError({ cause: error });
+  }
+  throw error;
+}
+
+const ROOST_READ_TURNS_CHUNK = 256;
+
+/**
+ * A remote Roost Session history port for this renderer, backed by Electron Main's
+ * local `loro-repo-rs` host process. No browser IndexedDB replica or JS crypto.
+ */
+export function createRendererNativeRoostPort(
+  workspaceId: string,
+  sessionId: SessionId
+): RendererNativeRoostPort {
+  const api = getIpcServices()?.nativeWorkspaceMeta;
+  if (!api) throw new Error('native_meta_ipc_unavailable');
+  return {
+    readPage: async (input) => {
+      const limit = Number.isFinite(input.limit)
+        ? Math.max(1, Math.min(Math.trunc(input.limit), SESSION_HISTORY_READ_MAX_PAGE))
+        : SESSION_HISTORY_READ_MAX_PAGE;
+      try {
+        return await api.roostReadPage({
+          workspaceId,
+          sessionId,
+          direction: input.direction,
+          ...(input.cursor ? { cursor: input.cursor } : {}),
+          limit,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readTurns: async (turnIds) => {
+      if (turnIds.length === 0) return [];
+      try {
+        if (turnIds.length <= ROOST_READ_TURNS_CHUNK) {
+          return await api.roostReadTurns({ workspaceId, sessionId, turnIds: [...turnIds] });
+        }
+        const out: SessionTurnRead[] = [];
+        for (let offset = 0; offset < turnIds.length; offset += ROOST_READ_TURNS_CHUNK) {
+          const chunk = await api.roostReadTurns({
+            workspaceId,
+            sessionId,
+            turnIds: turnIds.slice(offset, offset + ROOST_READ_TURNS_CHUNK),
+          });
+          out.push(...chunk);
+        }
+        return out;
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readSnapshot: async () => {
+      try {
+        return await api.roostReadSnapshot({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readMetadata: async () => {
+      try {
+        return await api.roostReadMetadata({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    count: async () => {
+      try {
+        return await api.roostCount({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    compareTurnOrder: async (leftTurnId, rightTurnId) => {
+      try {
+        return await api.roostCompareTurnOrder({ workspaceId, sessionId, leftTurnId, rightTurnId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readTurnOutput: async (userTurnId) => {
+      try {
+        return await api.roostReadTurnOutput({ workspaceId, sessionId, userTurnId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    acceptUserTurn: async (entry) => {
+      try {
+        return await api.roostAcceptUserTurn({
+          workspaceId,
+          sessionId,
+          entry: entry as unknown as Record<string, unknown>,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    lookupUserTurn: async (entry) => {
+      try {
+        return await api.roostLookupUserTurn({
+          workspaceId,
+          sessionId,
+          entry: entry as unknown as Record<string, unknown>,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    replaceTurn: async (turnId, turn) => {
+      try {
+        await api.roostReplaceTurn({
+          workspaceId,
+          sessionId,
+          turnId,
+          turn: turn as unknown as Record<string, unknown>,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    respondPermission: async (requestId, outcome, options) => {
+      try {
+        return await api.roostRespondPermission({
+          workspaceId,
+          sessionId,
+          requestId,
+          outcome: outcome as unknown as Record<string, unknown>,
+          ...(options?.turnId ? { turnId: options.turnId } : {}),
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    sync: async (options) => {
+      try {
+        return await api.roostSync({
+          workspaceId,
+          sessionId,
+          ...(options?.pullOnly !== undefined ? { pullOnly: options.pullOnly } : {}),
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    syncState: async () => {
+      try {
+        return await api.roostSyncState({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    observe(listener, onInvalidated) {
+      const observationId = crypto.randomUUID();
+      let closed = false;
+      let established = false;
+      let invalidatedBeforeReady = false;
+      let readySettled = false;
+      let resolveReady!: () => void;
+      let rejectReady!: (error: unknown) => void;
+      const ready = new Promise<void>((resolve, reject) => {
+        resolveReady = () => {
+          if (readySettled) return;
+          readySettled = true;
+          resolve();
+        };
+        rejectReady = (error) => {
+          if (readySettled) return;
+          readySettled = true;
+          reject(error);
+        };
+      });
+      const stop = onIpcEvent(NATIVE_ROOST_CHANNEL, (event) => {
+        if (closed || event.observationId !== observationId) return;
+        if (event.invalidated) {
+          closed = true;
+          stop();
+          if (established) onInvalidated?.();
+          else invalidatedBeforeReady = true;
+          return;
+        }
+        listener(event.change);
+      });
+      void api.roostObserve({ workspaceId, sessionId, observationId }).then(
+        () => {
+          if (invalidatedBeforeReady) {
+            invalidatedBeforeReady = false;
+            if (!readySettled) {
+              void ready.catch(() => {});
+              rejectReady(new Error('native_roost_observation_invalidated'));
+            }
+            onInvalidated?.();
+            return;
+          }
+          if (closed) {
+            void api.release({ observationId }).catch(() => {});
+            if (!readySettled) {
+              void ready.catch(() => {});
+              rejectReady(new Error('native_roost_observation_closed'));
+            }
+            return;
+          }
+          established = true;
+          resolveReady();
+        },
+        (error) => {
+          closed = true;
+          invalidatedBeforeReady = false;
+          stop();
+          rejectReady(error);
+        }
+      );
+      return {
+        ready,
+        close() {
+          invalidatedBeforeReady = false;
+          if (!readySettled) {
+            void ready.catch(() => {});
+            rejectReady(new Error('native_roost_observation_closed'));
+          }
+          if (closed) return;
+          closed = true;
           stop();
           void api.release({ observationId }).catch(() => {});
         },
