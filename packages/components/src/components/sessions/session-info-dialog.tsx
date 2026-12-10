@@ -218,7 +218,13 @@ export function SessionInfoDialog({
             </InfoRow>
           ) : null}
           {pullRequest && prMeta && prPresentation && prRefLabel ? (
-            <InfoRow label={t('sessions.infoCard.pullRequest', 'Pull request')}>
+            <InfoRow
+              label={
+                prPresentation.kind === 'gitlab'
+                  ? t('sessions.infoCard.mergeRequest', 'Merge request')
+                  : t('sessions.infoCard.pullRequest', 'Pull request')
+              }
+            >
               <Button
                 variant="link"
                 onClick={() => {

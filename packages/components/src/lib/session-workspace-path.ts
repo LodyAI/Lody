@@ -24,7 +24,8 @@ export function resolveSessionWorkspacePath(args: {
   ownerSessionId?: SessionId | null;
   isWorktree?: boolean;
   dotlodyPath?: string | null;
-  project?: ProjectRef | null;
+  /** Required key so callers never silently omit GitLab/local project identity. */
+  project: ProjectRef | null | undefined;
   localProjectRootPath?: string | null;
   repoFullName?: string | null;
   legacyWorkspacePath?: string | null;

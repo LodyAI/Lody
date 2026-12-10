@@ -1,9 +1,5 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import {
-  isMissingHistoryUserTurn,
-  normalizeRemoteRepoRef,
-  resolveProjectFromSessionMeta,
-} from '@lody/shared';
+import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {

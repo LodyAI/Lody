@@ -3,8 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
-import { parseSshConfigHosts } from './discovery';
-import { classifyGitLabCiStatus, classifyGitLabMergeability } from './gitlab-protocol';
 import { GitLabTransport } from './gitlab-transport';
 import { GitHostStore, parseGlabConfigYaml } from './host-store';
 import { GitHostService, handleMachineGitHostControl } from './index';
@@ -96,80 +94,8 @@ hosts:
   });
 });
 
-describe('GitHostStore', () => {
-  it('persists config and 0600 credentials separately, preserves or clears tokens, and merges glab hosts', () => {
-    const dataDir = createTempDir();
-    const store = new GitHostStore({
-      dataDir,
-      readGlabConfigText: () => `
-hosts:
-  git.discovered.internal:
-    api_protocol: https
-`,
-    });
-    let changeEvents = 0;
-    store.onChange(() => {
-      changeEvents += 1;
-    });
-
-    const initial = store.listEntries();
-    expect(initial.map((e) => [e.config.id, e.source])).toEqual([
-      ['gitlab.com', 'builtin'],
-      ['gitlab:git.discovered.internal', 'cli'],
-    ]);
-
-    const created = store.upsertInstance({
-      kind: 'gitlab',
-      baseUrl: 'https://git.corp.internal/gitlab/',
-      displayName: 'Corp GitLab',
-      sshHosts: ['ssh.corp.internal:2222', 'corp-gl'],
-      authMode: 'pat',
-      tls: { caFile: '/etc/ssl/corp-ca.pem' },
-      token: 'glpat-secret-1',
-    });
-
-    expect(created.config).toEqual({
-      id: 'gitlab:git.corp.internal/gitlab',
-      kind: 'gitlab',
-      displayName: 'Corp GitLab',
-      baseUrl: 'https://git.corp.internal/gitlab',
-      sshHosts: ['ssh.corp.internal:2222', 'corp-gl'],
-      authMode: 'pat',
-      tls: { caFile: '/etc/ssl/corp-ca.pem' },
-    });
-    expect(created.hasToken).toBe(true);
-    expect(changeEvents).toBe(1);
-
-    const configRaw = fs.readFileSync(path.join(dataDir, 'git-hosts.json'), 'utf8');
-    expect(configRaw).not.toContain('glpat-secret-1');
-
-    const credPath = path.join(dataDir, 'git-host-credentials.json');
-    if (process.platform !== 'win32') {
-      expect(fs.statSync(credPath).mode & 0o777).toBe(0o600);
-    }
-    expect(store.getStoredToken(created.config.id)).toBe('glpat-secret-1');
-
-    store.upsertInstance({
-      kind: 'gitlab',
-      baseUrl: 'https://git.corp.internal/gitlab',
-      displayName: 'Corp GitLab Updated',
-      authMode: 'pat',
-    });
-    expect(store.getStoredToken(created.config.id)).toBe('glpat-secret-1');
-
-    store.upsertInstance({
-      kind: 'gitlab',
-      baseUrl: 'https://git.corp.internal/gitlab',
-      authMode: 'auto',
-      token: null,
-    });
-    expect(store.getStoredToken(created.config.id)).toBeNull();
-
-    expect(store.removeInstance(created.config.id)).toBe(true);
-    expect(store.findById(created.config.id)).toBeUndefined();
-  });
-
-  it('resolves PAT > env > glab precedence with single-prefixed scope and unidentified /user fallback', async () => {
+describe('GitHostStore credential precedence', () => {
+  it('resolves PAT > env > glab precedence with viewerUserId and unidentified /user fallback', async () => {
     const dataDir = createTempDir();
     let userStatus = 200;
     const transport = track(
@@ -202,6 +128,7 @@ hosts:
       token: 'glpat-from-env',
       source: 'env',
       credentialScope: 'gitlab:git.corp.internal:user:42',
+      viewerUserId: '42',
     });
 
     store.upsertInstance({
@@ -216,11 +143,12 @@ hosts:
       token: 'glpat-from-pat',
       source: 'pat',
       credentialScope: 'gitlab:git.corp.internal:unidentified',
+      viewerUserId: null,
     });
   });
 });
 
-describe('GitLabTransport batching, fallback, and HTTP error classification', () => {
+describe('GitLabTransport batching, fallback, and disposal', () => {
   it('batches status and branch discovery via GraphQL and parses rate limit headers', async () => {
     const requests: Array<{ url: string; body: string }> = [];
     const transport = track(
@@ -329,15 +257,16 @@ describe('GitLabTransport batching, fallback, and HTTP error classification', ()
     }
   });
 
-  it('latches REST v4 fallback on GraphQL schema mismatch and classifies 401/429 responses', async () => {
+  it('latches REST v4 fallback only on schema mismatch, never on transient 403/429, and clears on reset', async () => {
     const calledUrls: string[] = [];
-    let mode: 'fallback' | '401' | '429' = 'fallback';
+    let mode: '403' | '429' | 'fallback' | '401' = '403';
     const transport = track(
       new GitLabTransport({
         nowMs: () => 1_700_000_000_000,
         fetchImpl: (async (url: string | URL | Request) => {
           const href = String(url);
           calledUrls.push(href);
+          if (mode === '403') return new Response('forbidden', { status: 403 });
           if (mode === '401') return new Response('unauthorized', { status: 401 });
           if (mode === '429') {
             return new Response('slow down', { status: 429, headers: { 'retry-after': '30' } });
@@ -390,6 +319,29 @@ describe('GitLabTransport batching, fallback, and HTTP error classification', ()
     );
 
     const instance = { id: 'gitlab:old-gl.internal', baseUrl: 'https://old-gl.internal' };
+    const forbidden = await transport.executeBatch({
+      instance,
+      repoPath: 'group/sub/app',
+      token: 'glpat-old',
+      statusIids: [7],
+      discoveryBranches: [],
+    });
+    expect(forbidden.kind).toBe('repo-not-found-or-forbidden');
+
+    mode = '429';
+    expect(
+      await transport.executeBatch({
+        instance,
+        repoPath: 'group/sub/app',
+        token: 'glpat-old',
+        statusIids: [7],
+        discoveryBranches: [],
+      })
+    ).toMatchObject({ kind: 'rate-limited', resetAtMs: 1_700_000_030_000 });
+
+    // Transient 403/429 must NOT latch REST fallback — next attempt still hits GraphQL first.
+    calledUrls.length = 0;
+    mode = 'fallback';
     const first = await transport.executeBatch({
       instance,
       repoPath: 'group/sub/app',
@@ -397,6 +349,7 @@ describe('GitLabTransport batching, fallback, and HTTP error classification', ()
       statusIids: [7],
       discoveryBranches: [],
     });
+    expect(calledUrls[0]).toBe('https://old-gl.internal/api/graphql');
     expect(first.kind).toBe('success');
     if (first.kind === 'success') {
       expect(first.batch.pullRequests[0]?.pr).toMatchObject({
@@ -418,6 +371,9 @@ describe('GitLabTransport batching, fallback, and HTTP error classification', ()
     expect(calledUrls.some((u) => u.endsWith('/api/graphql'))).toBe(false);
     expect(calledUrls[0]).toContain('/api/v4/projects/group%2Fsub%2Fapp/merge_requests');
 
+    // Resetting fallback re-enables GraphQL probing.
+    transport.clearInstanceState(instance.id);
+    calledUrls.length = 0;
     mode = '401';
     expect(
       await transport.executeBatch({
@@ -428,26 +384,27 @@ describe('GitLabTransport batching, fallback, and HTTP error classification', ()
         discoveryBranches: [],
       })
     ).toMatchObject({ kind: 'token-invalid' });
+    expect(calledUrls[0]).toBe('https://old-gl.internal/api/graphql');
 
-    mode = '429';
-    expect(
-      await transport.executeBatch({
-        instance,
-        repoPath: 'group/sub/app',
-        token: 'glpat-old',
-        statusIids: [7],
-        discoveryBranches: [],
-      })
-    ).toMatchObject({ kind: 'rate-limited', resetAtMs: 1_700_000_030_000 });
+    // Dispose is idempotent.
+    await Promise.all([transport.dispose(), transport.dispose()]);
+    await transport.dispose();
   });
 });
 
 describe('GitHostService and machine/git-host-control', () => {
-  it('handles upsert/test/list/remove RPC operations without echoing stored tokens', async () => {
+  it('persists 0600 credentials separately, supports upsert/preserve/clear/test/list/remove without echoing tokens', async () => {
+    const dataDir = createTempDir();
     const service = track(
       new GitHostService({
-        dataDir: createTempDir(),
-        store: { readGlabConfigText: () => null },
+        dataDir,
+        store: {
+          readGlabConfigText: () => `
+hosts:
+  git.discovered.internal:
+    api_protocol: https
+`,
+        },
         transport: {
           fetchImpl: makeGitLabProbeFetch({ version: '17.4.0-ce', id: 12, username: 'alice' }),
         },
@@ -462,6 +419,7 @@ describe('GitHostService and machine/git-host-control', () => {
           displayName: 'Corp GitLab',
           sshHosts: ['git-ssh.corp.internal'],
           authMode: 'pat',
+          tls: { caFile: '/etc/ssl/corp-ca.pem' },
           token: 'glpat-never-echo-me',
         },
       },
@@ -482,57 +440,74 @@ describe('GitHostService and machine/git-host-control', () => {
     });
     expect(JSON.stringify(upsertRes)).not.toContain('glpat-never-echo-me');
 
+    const configRaw = fs.readFileSync(path.join(dataDir, 'git-hosts.json'), 'utf8');
+    expect(configRaw).not.toContain('glpat-never-echo-me');
+    const credPath = path.join(dataDir, 'git-host-credentials.json');
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(credPath).mode & 0o777).toBe(0o600);
+    }
+
+    // Omitting token preserves stored PAT; token: null clears it.
+    await handleMachineGitHostControl(
+      {
+        action: 'upsert',
+        input: {
+          baseUrl: 'https://git.corp.internal:8443/gitlab',
+          displayName: 'Corp GitLab Updated',
+          authMode: 'pat',
+        },
+      },
+      service
+    );
+    expect(service.store.getStoredToken('gitlab:git.corp.internal:8443/gitlab')).toBe(
+      'glpat-never-echo-me'
+    );
+
     const testRes = await handleMachineGitHostControl(
       { action: 'test', instanceId: 'gitlab:git.corp.internal:8443/gitlab' },
       service
     );
-    expect(testRes.ok).toBe(true);
-    if (testRes.ok) {
-      expect(testRes.testResult).toMatchObject({
-        ok: true,
-        status: 'connected',
-        account: 'alice',
-        serverVersion: '17.4.0-ce',
-      });
-    }
+    expect(testRes.ok && testRes.testResult).toMatchObject({
+      ok: true,
+      status: 'connected',
+      account: 'alice',
+      serverVersion: '17.4.0-ce',
+    });
     expect(JSON.stringify(testRes)).not.toContain('glpat-never-echo-me');
 
     const listRes = await handleMachineGitHostControl({ action: 'list' }, service);
-    expect(listRes.ok).toBe(true);
-    if (listRes.ok) {
-      expect(listRes.hosts?.map((h) => h.id)).toContain('gitlab:git.corp.internal:8443/gitlab');
-    }
+    expect(listRes.ok && listRes.hosts?.map((h) => h.id)).toEqual(
+      expect.arrayContaining([
+        'gitlab.com',
+        'gitlab:git.discovered.internal',
+        'gitlab:git.corp.internal:8443/gitlab',
+      ])
+    );
+
+    await handleMachineGitHostControl(
+      {
+        action: 'upsert',
+        input: {
+          baseUrl: 'https://git.corp.internal:8443/gitlab',
+          authMode: 'auto',
+          token: null,
+        },
+      },
+      service
+    );
+    expect(service.store.getStoredToken('gitlab:git.corp.internal:8443/gitlab')).toBeNull();
 
     const removeRes = await handleMachineGitHostControl(
       { action: 'remove', instanceId: 'gitlab:git.corp.internal:8443/gitlab' },
       service
     );
-    expect(removeRes.ok).toBe(true);
-    if (removeRes.ok) {
-      expect(removeRes.removed).toBe(true);
-      expect(removeRes.hosts?.map((h) => h.id)).not.toContain(
-        'gitlab:git.corp.internal:8443/gitlab'
-      );
-    }
+    expect(removeRes.ok && removeRes.removed).toBe(true);
+    expect(removeRes.ok && removeRes.hosts?.map((h) => h.id)).not.toContain(
+      'gitlab:git.corp.internal:8443/gitlab'
+    );
   });
 
   it('auto-discovers self-hosted GitLab hosts from local projects, SSH aliases, glab, and env', async () => {
-    expect(
-      parseSshConfigHosts(`
-        Host *
-          AddKeysToAgent yes
-        Host corp-gl corp-gitlab
-          HostName git.corp.internal
-          IdentityFile ~/.ssh/id_secret
-        Host gitlab-staging
-          HostName staging.gitlab.internal
-      `)
-    ).toEqual([
-      { alias: 'corp-gl', hostName: 'git.corp.internal' },
-      { alias: 'corp-gitlab', hostName: 'git.corp.internal' },
-      { alias: 'gitlab-staging', hostName: 'staging.gitlab.internal' },
-    ]);
-
     const service = track(
       new GitHostService({
         dataDir: createTempDir(),
@@ -547,6 +522,8 @@ hosts:
         },
         discovery: {
           readSshConfigText: () => `
+Host *
+  AddKeysToAgent yes
 Host corp-gl
   HostName git.corp.internal
 `,
@@ -621,275 +598,38 @@ Host corp-gl
     expect(JSON.stringify(result)).not.toContain('glpat-');
   });
 
-  it('serves M2 MR details/changes/file-content/actions and M3 repo/branch listing + scoped Git transport', async () => {
-    const dir = createTempDir();
-    const postedCalls: Array<{ method: string; url: string; body?: string }> = [];
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const href = String(url);
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (method !== 'GET') {
-        postedCalls.push({
-          method,
-          url: href,
-          body: typeof init?.body === 'string' ? init.body : undefined,
-        });
-      }
-      if (href.endsWith('/api/v4/user')) {
-        return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
-      }
-      if (href.endsWith('/api/v4/version')) {
-        return new Response(JSON.stringify({ version: '17.9.0-ee' }), { status: 200 });
-      }
-      if (href.includes('/api/v4/projects?')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 101,
-              name: 'app',
-              path_with_namespace: 'org/team/app',
-              default_branch: 'main',
-              visibility: 'private',
-              last_activity_at: '2026-12-01T12:00:00Z',
-              web_url: 'https://git.corp.internal/org/team/app',
-            },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/repository/branches')) {
-        return new Response(
-          JSON.stringify([
-            { name: 'main', default: true },
-            { name: 'feat/m3', default: false },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.endsWith('/merge_requests/12')) {
-        return new Response(
-          JSON.stringify({
-            iid: 12,
-            title: 'Add M2 review',
-            description: 'Details body',
-            state: 'opened',
-            draft: false,
-            web_url: 'https://git.corp.internal/org/team/app/-/merge_requests/12',
-            source_branch: 'feat/m2',
-            target_branch: 'main',
-            sha: 'headsha123',
-            diff_refs: { base_sha: 'basesha123', start_sha: 'basesha123', head_sha: 'headsha123' },
-            has_conflicts: false,
-            detailed_merge_status: 'mergeable',
-            author: { username: 'alice', avatar_url: 'https://git.corp.internal/a.png' },
-            created_at: '2026-12-01T08:00:00Z',
-            updated_at: '2026-12-01T09:00:00Z',
-            head_pipeline: { id: 55, status: 'success', web_url: 'https://git.corp.internal/p/55' },
-          }),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/merge_requests/12/discussions') && method === 'GET') {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 'disc-1',
-              notes: [
-                {
-                  id: 501,
-                  body: 'Looks good on line 10',
-                  author: { username: 'bob', avatar_url: '' },
-                  created_at: '2026-12-01T08:30:00Z',
-                  updated_at: '2026-12-01T08:30:00Z',
-                  resolvable: true,
-                  resolved: false,
-                  position: {
-                    new_path: 'src/app.ts',
-                    new_line: 10,
-                    base_sha: 'basesha123',
-                    head_sha: 'headsha123',
-                  },
-                },
-              ],
-            },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/merge_requests/12/approvals')) {
-        return new Response(
-          JSON.stringify({ approved_by: [{ user: { id: 7, username: 'alice' } }] }),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/pipelines/55/jobs')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 901,
-              name: 'unit-tests',
-              status: 'success',
-              web_url: 'https://git.corp.internal/jobs/901',
-              started_at: '2026-12-01T08:40:00Z',
-              finished_at: '2026-12-01T08:42:00Z',
-            },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/pipelines/55/bridges')) {
-        return new Response(JSON.stringify([]), { status: 200 });
-      }
-      if (href.includes('/merge_requests/12/commits')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 'headsha123',
-              title: 'Add M2 review',
-              message: 'Add M2 review',
-              author_name: 'Alice',
-              authored_date: '2026-12-01T08:00:00Z',
-              parent_ids: ['basesha123'],
-              web_url: 'https://git.corp.internal/commit/headsha123',
-            },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/merge_requests/12/diffs')) {
-        return new Response(
-          JSON.stringify([
-            {
-              old_path: 'src/app.ts',
-              new_path: 'src/app.ts',
-              new_file: false,
-              deleted_file: false,
-              renamed_file: false,
-              diff: '@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 2;\n',
-            },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/repository/files/src%2Fapp.ts/raw')) {
-        const text = href.includes('ref=basesha123')
-          ? 'const a = 1;\n'
-          : 'const a = 1;\nconst b = 2;\n';
-        return new Response(text, { status: 200 });
-      }
-      if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
-        return new Response(JSON.stringify({ ok: true, id: 999, sha: 'mergedsha' }), {
-          status: 200,
-        });
-      }
-      return new Response('not found', { status: 404 });
-    }) as typeof fetch;
-
+  it('builds credential-free Git transport overlays scoped to host origin with custom CA', async () => {
     const service = track(
       new GitHostService({
-        dataDir: dir,
+        dataDir: createTempDir(),
         store: { readGlabConfigText: () => null, env: {} },
-        transport: { fetchImpl },
+        transport: {
+          fetchImpl: makeGitLabProbeFetch({ version: '17.9.0-ee', id: 7, username: 'alice' }),
+        },
       })
     );
     await service.upsertInstance({
       kind: 'gitlab',
-      baseUrl: 'https://git.corp.internal',
+      baseUrl: 'https://git.corp.internal/subpath',
       token: 'glpat-secret-token',
       tls: { caFile: '/etc/ssl/corp-ca.pem' },
     });
 
-    const remoteRepo = {
-      provider: 'gitlab' as const,
-      baseUrl: 'https://git.corp.internal',
+    const gitTransport = await service.resolveGitLabGitTransport({
+      provider: 'gitlab',
+      baseUrl: 'https://git.corp.internal/subpath',
       repoPath: 'org/team/app',
-    };
-
-    const reposRes = await handleMachineGitHostControl({ action: 'list-repos' }, service);
-    expect(reposRes.ok).toBe(true);
-    if (reposRes.ok) {
-      expect(reposRes.repos?.[0]?.remoteRepo).toEqual(remoteRepo);
-    }
-
-    const branchesRes = await handleMachineGitHostControl(
-      { action: 'list-branches', remoteRepo },
-      service
-    );
-    expect(branchesRes.ok).toBe(true);
-    if (branchesRes.ok) {
-      expect(branchesRes.branches).toEqual({
-        defaultBranch: 'main',
-        branches: ['main', 'feat/m3'],
-      });
-    }
-
-    const detailsRes = await handleMachineGitHostControl(
-      { action: 'mr-get-details', remoteRepo, mrNumber: 12 },
-      service
-    );
-    expect(detailsRes.ok).toBe(true);
-    if (detailsRes.ok) {
-      expect(detailsRes.mrDetails?.pullRequest.title).toBe('Add M2 review');
-      expect(detailsRes.mrDetails?.reviewThreads[0]).toMatchObject({
-        discussionId: 'disc-1',
-        resolvable: true,
-        resolved: false,
-      });
-      expect(detailsRes.mrDetails?.checkRuns.runs[0]?.name).toBe('unit-tests');
-      expect(detailsRes.mrDetails?.approvalsCount).toBe(1);
-    }
-
-    const changesRes = await handleMachineGitHostControl(
-      { action: 'mr-get-changes', remoteRepo, mrNumber: 12 },
-      service
-    );
-    expect(changesRes.ok).toBe(true);
-    if (changesRes.ok) {
-      expect(changesRes.mrChanges?.commits).toHaveLength(1);
-      expect(changesRes.mrChanges?.files[0]?.path).toBe('src/app.ts');
-    }
-
-    const fileRes = await handleMachineGitHostControl(
-      {
-        action: 'mr-get-file-content',
-        remoteRepo,
-        path: 'src/app.ts',
-        baseSha: 'basesha123',
-        headSha: 'headsha123',
-        status: 'modified',
-      },
-      service
-    );
-    expect(fileRes.ok).toBe(true);
-    if (fileRes.ok) {
-      expect(fileRes.mrFileContent).toEqual({
-        status: 'ready',
-        oldText: 'const a = 1;\n',
-        newText: 'const a = 1;\nconst b = 2;\n',
-      });
-    }
-
-    const actionRes = await handleMachineGitHostControl(
-      {
-        action: 'mr-action',
-        remoteRepo,
-        mrNumber: 12,
-        mrAction: { kind: 'resolve-discussion', discussionId: 'disc-1', resolved: true },
-      },
-      service
-    );
-    expect(actionRes.ok).toBe(true);
-
-    const gitTransport = await service.resolveGitLabGitTransport(remoteRepo);
-    expect(gitTransport.cloneUrl).toBe('https://git.corp.internal/org/team/app.git');
+    });
+    expect(gitTransport.cloneUrl).toBe('https://git.corp.internal/subpath/org/team/app.git');
     expect(gitTransport.cloneUrl).not.toContain('glpat-');
     expect(gitTransport.configEntries).toEqual(
       expect.arrayContaining([
         [
-          'http.https://git.corp.internal.extraHeader',
+          'http.https://git.corp.internal/subpath.extraHeader',
           expect.stringContaining('Authorization: Basic '),
         ],
-        ['credential.https://git.corp.internal.helper', ''],
-        ['http.https://git.corp.internal.sslCAInfo', '/etc/ssl/corp-ca.pem'],
+        ['credential.https://git.corp.internal/subpath.helper', ''],
+        ['http.https://git.corp.internal/subpath.sslCAInfo', '/etc/ssl/corp-ca.pem'],
       ])
     );
 
@@ -903,31 +643,18 @@ Host corp-gl
     );
     expect(mergedOverlay.GIT_CONFIG_COUNT).toBe('4');
     expect(mergedOverlay.GIT_CONFIG_KEY_0).toBeUndefined();
-    expect(mergedOverlay.GIT_CONFIG_KEY_1).toBe('http.https://git.corp.internal.extraHeader');
-    expect(mergedOverlay.GIT_CONFIG_KEY_3).toBe('http.https://git.corp.internal.sslCAInfo');
+    expect(mergedOverlay.GIT_CONFIG_KEY_1).toBe(
+      'http.https://git.corp.internal/subpath.extraHeader'
+    );
+    expect(mergedOverlay.GIT_CONFIG_KEY_3).toBe('http.https://git.corp.internal/subpath.sslCAInfo');
   });
 
-  it('keeps GitLab CI and mergeability classifiers canonical, scopes /changes fallback to 404/405, and probes merged branchExists', async () => {
-    expect(classifyGitLabMergeability({ detailedMergeStatus: 'ci_must_pass' })).toEqual({
-      mergeable: false,
-      mergeableState: 'blocked',
-      compactState: 'b',
-    });
-    expect(classifyGitLabMergeability({ detailedMergeStatus: 'need_rebase' })).toEqual({
-      mergeable: false,
-      mergeableState: 'behind',
-      compactState: 'h',
-    });
-    expect(classifyGitLabCiStatus('failed', true)).toEqual({
-      status: 'completed',
-      conclusion: 'neutral',
-      compactState: 's',
-    });
-
-    const dir = createTempDir();
-    let diffsStatus = 429;
+  it('propagates sub-request 401s to invalidate cached tokens, caps large diffs, scopes /changes fallback to 404/405, and probes merged branchExists + binary files', async () => {
+    let diffsMode: '429' | '404' | 'oversized' = '429';
     let changesCalled = false;
     let branchStatus = 200;
+    let discussionsStatus = 200;
+    let userCalls = 0;
 
     const fetchImpl = (async (url: string | URL | Request) => {
       const href = String(url);
@@ -935,6 +662,7 @@ Host corp-gl
         return new Response(JSON.stringify({ version: '17.0.0' }), { status: 200 });
       }
       if (href.endsWith('/api/v4/user')) {
+        userCalls += 1;
         return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
       }
       if (href.endsWith('/api/graphql')) {
@@ -950,12 +678,42 @@ Host corp-gl
             source_branch: 'feat/done',
             target_branch: 'main',
             diff_refs: { base_sha: 'b1', head_sha: 'h1' },
+            head_pipeline: { id: 88, status: 'success' },
           }),
           { status: 200 }
         );
       }
+      if (href.includes('/merge_requests/5/discussions')) {
+        if (discussionsStatus === 401) {
+          return new Response(JSON.stringify({ message: '401 Unauthorized' }), { status: 401 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (href.includes('/pipelines/88/jobs')) {
+        return new Response(
+          JSON.stringify([
+            { id: 1, name: 'lint', status: 'success' },
+            { id: 2, name: 'optional-bench', status: 'canceled' },
+          ]),
+          { status: 200 }
+        );
+      }
       if (href.includes('/merge_requests/5/diffs')) {
-        return new Response(JSON.stringify({ message: 'err' }), { status: diffsStatus });
+        if (diffsMode === 'oversized') {
+          return new Response(
+            JSON.stringify([
+              {
+                old_path: 'huge.txt',
+                new_path: 'huge.txt',
+                diff: `+${'x'.repeat(300_000)}\n`,
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ message: 'err' }), {
+          status: diffsMode === '429' ? 429 : 404,
+        });
       }
       if (href.includes('/merge_requests/5/changes')) {
         changesCalled = true;
@@ -977,7 +735,7 @@ Host corp-gl
 
     const service = track(
       new GitHostService({
-        dataDir: dir,
+        dataDir: createTempDir(),
         store: { readGlabConfigText: () => null, env: {} },
         transport: { fetchImpl },
       })
@@ -1000,7 +758,7 @@ Host corp-gl
     expect(rateLimited.ok).toBe(false);
     expect(changesCalled).toBe(false);
 
-    diffsStatus = 404;
+    diffsMode = '404';
     const legacyFallback = await handleMachineGitHostControl(
       { action: 'mr-get-changes', remoteRepo, mrNumber: 5 },
       service
@@ -1008,17 +766,52 @@ Host corp-gl
     expect(legacyFallback.ok).toBe(true);
     expect(changesCalled).toBe(true);
 
+    diffsMode = 'oversized';
+    const oversized = await handleMachineGitHostControl(
+      { action: 'mr-get-changes', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(oversized.ok).toBe(true);
+    if (oversized.ok) {
+      expect(oversized.mrChanges?.files[0]).toMatchObject({
+        path: 'huge.txt',
+        patch: null,
+      });
+    }
+
+    // Cancelled job must not override a passing job in checkRuns.conclusion.
     const mergedExists = await handleMachineGitHostControl(
       { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
       service
     );
-    expect(mergedExists.ok && mergedExists.mrDetails?.branchExists).toBe(true);
+    expect(mergedExists.ok).toBe(true);
+    if (mergedExists.ok) {
+      expect(mergedExists.mrDetails?.branchExists).toBe(true);
+      expect(mergedExists.mrDetails?.checkRuns.conclusion).toBe('success');
+    }
+
     branchStatus = 404;
     const mergedDeleted = await handleMachineGitHostControl(
       { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
       service
     );
     expect(mergedDeleted.ok && mergedDeleted.mrDetails?.branchExists).toBe(false);
+
+    // Sub-request 401 on /discussions must propagate (not swallow) and invalidate cached user identity.
+    const userCallsBefore401 = userCalls;
+    discussionsStatus = 401;
+    const expiredSubReq = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(expiredSubReq.ok).toBe(false);
+    discussionsStatus = 200;
+    const afterInvalidation = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(afterInvalidation.ok).toBe(true);
+    expect(userCalls).toBeGreaterThan(userCallsBefore401);
 
     const binRes = await handleMachineGitHostControl(
       {

@@ -179,6 +179,22 @@ export function resolveSessionPullRequestViews(
   });
 }
 
+type DescribedRepositoryScope = {
+  repoPath: string;
+  baseUrl?: string;
+};
+
+function matchesDescribedRepository(
+  view: SessionPullRequestView,
+  scope: DescribedRepositoryScope
+): boolean {
+  if (view.repoFullName?.toLowerCase() !== scope.repoPath.toLowerCase()) return false;
+  if (scope.baseUrl && (!view.baseUrl || view.baseUrl.toLowerCase() !== scope.baseUrl.toLowerCase())) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * The PR a single-PR surface shows. `repository` undefined keeps the legacy
  * whole-session rule (newest legacy `reportedAt`, else the last association);
@@ -187,12 +203,17 @@ export function resolveSessionPullRequestViews(
  */
 export function selectPrimarySessionPullRequest(
   views: readonly SessionPullRequestView[],
-  repository?: string | null
+  repository?: string | DescribedRepositoryScope | null
 ): SessionPullRequestView | null {
   if (repository === null) return null;
-  const target = repository?.trim().toLowerCase();
-  const candidates = target
-    ? views.filter((view) => view.repoFullName?.toLowerCase() === target)
+  const scope: DescribedRepositoryScope | undefined =
+    typeof repository === 'string'
+      ? repository.trim()
+        ? { repoPath: repository.trim() }
+        : undefined
+      : repository;
+  const candidates = scope
+    ? views.filter((view) => matchesDescribedRepository(view, scope))
     : views;
   if (!candidates.some((view) => getSessionPullRequestLegacyFields(view.pr).reportedAt)) {
     return candidates[candidates.length - 1] ?? null;
@@ -231,17 +252,18 @@ function resolveDescribedRepository(
   meta: SessionPullRequestViewSource | null | undefined,
   activeRepository: string | null | undefined,
   views: readonly SessionPullRequestView[]
-): string | null | undefined {
-  if (activeRepository !== undefined) return activeRepository?.trim() || null;
-  const project =
-    (
-      resolveProjectRemoteRepo(meta?.project)?.repoPath ??
-      resolveProjectGitHubRepo(meta?.project) ??
-      meta?.repoFullName
-    )?.trim() || null;
-  return project && views.some((view) => view.repoFullName?.toLowerCase() === project.toLowerCase())
-    ? project
-    : undefined;
+): DescribedRepositoryScope | null | undefined {
+  if (activeRepository !== undefined) {
+    const trimmed = activeRepository?.trim();
+    return trimmed ? { repoPath: trimmed } : null;
+  }
+  const remote = resolveProjectRemoteRepo(meta?.project);
+  const scope: DescribedRepositoryScope | null = remote
+    ? { repoPath: remote.repoPath, baseUrl: remote.baseUrl }
+    : (resolveProjectGitHubRepo(meta?.project) ?? meta?.repoFullName)?.trim()
+      ? { repoPath: (resolveProjectGitHubRepo(meta?.project) ?? meta?.repoFullName)!.trim() }
+      : null;
+  return scope && views.some((view) => matchesDescribedRepository(view, scope)) ? scope : undefined;
 }
 
 /**
@@ -257,8 +279,9 @@ export function resolveSessionPullRequestHistory(
   const all = resolveSessionPullRequestViews(meta);
   const repository = resolveDescribedRepository(meta, activeRepository, all);
   if (repository === null) return [];
-  const target = repository?.toLowerCase();
-  const views = all.filter((view) => !target || view.repoFullName?.toLowerCase() === target);
+  const views = repository
+    ? all.filter((view) => matchesDescribedRepository(view, repository))
+    : all;
   const primary = selectPrimarySessionPullRequest(views);
   return primary ? [primary, ...views.filter((view) => view !== primary).reverse()] : [];
 }

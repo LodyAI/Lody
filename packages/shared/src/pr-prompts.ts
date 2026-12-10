@@ -79,16 +79,15 @@ export type PrPromptTarget = {
   provider?: PrPromptProvider;
 };
 
-const prLabel = (target: PrPromptTarget) =>
-  target.prNumber ? `#${target.prNumber}` : target.prUrl;
-
 const prSubject = (target: PrPromptTarget) => {
-  const kind = target.provider === 'gitlab' ? 'merge request' : 'pull request';
+  const isGitLab = target.provider === 'gitlab';
+  const kind = isGitLab ? 'merge request' : 'pull request';
   if (target.repoFullName && target.prNumber) {
-    return `${target.repoFullName} ${kind} #${target.prNumber}: ${target.prUrl}`;
+    const ref = `${isGitLab ? '!' : '#'}${target.prNumber}`;
+    return `${target.repoFullName} ${kind} ${ref}: ${target.prUrl}`;
   }
   if (target.repoFullName) {
-    return `${target.repoFullName} ${kind} ${prLabel(target)}`;
+    return `${target.repoFullName} ${kind} ${target.prUrl}`;
   }
   return `${kind} ${target.prUrl}`;
 };

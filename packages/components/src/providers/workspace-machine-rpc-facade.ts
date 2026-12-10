@@ -2786,22 +2786,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       }
       const plane = targetRouter.getPlaneForMachine(machineId);
       if (plane === null) return fail('Machine RPC routing is not available.');
-      if (plane === 'local') {
-        const sender = getLocalMachineRpcSender();
-        if (!sender) return fail('Local Machine RPC is not available.');
-        const response = await sender({
-          machineId,
-          workspaceId,
-          method: 'machine/git-host-control',
-          params: parsedOperation,
-          timeoutMs: 35_000,
-        });
-        return response.ok
-          ? MachineGitHostControlResultSchema.parse(response.result)
-          : fail(response.error);
-      }
-      if (deps.requestEncryptedFeature) {
-        const response = await deps.requestEncryptedFeature({
+      const directSender =
+        plane === 'local'
+          ? getLocalMachineRpcSender()
+          : (deps.requestEncryptedFeature ?? null);
+      if (plane === 'local' && !directSender) return fail('Local Machine RPC is not available.');
+      if (directSender) {
+        const response = await directSender({
           machineId,
           workspaceId,
           method: 'machine/git-host-control',

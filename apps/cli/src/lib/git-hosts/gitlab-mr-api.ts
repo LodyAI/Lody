@@ -1,5 +1,6 @@
-import type {
-  GitHostBranchListResult,
+import {
+  sniffLooksLikeText,
+  type GitHostBranchListResult,
   GitHostMrActionInput,
   GitHostMrActionResult,
   GitHostMrChangesPayload,
@@ -80,6 +81,25 @@ function mapJobToCheckRun(raw: unknown): GitHubCheckRun | null {
   };
 }
 
+async function optionalRestJson<T>(
+  transport: GitLabTransport,
+  auth: ApiAuth,
+  url: string,
+  fallback: T
+): Promise<{ data: T; headers: Headers; status: number }> {
+  try {
+    return await transport.restJson<T>(auth, url);
+  } catch (error) {
+    if (error instanceof GitLabHttpError && error.status === 401) throw error;
+    return { data: fallback, headers: new Headers(), status: 200 };
+  }
+}
+
+function parseNextPageHeader(headers: Headers, currentPage: number): number | undefined {
+  const nextPageRaw = Number(headers.get('x-next-page'));
+  return Number.isInteger(nextPageRaw) && nextPageRaw > currentPage ? nextPageRaw : undefined;
+}
+
 function summarizeCheckRuns(
   runs: GitHubCheckRun[],
   fallbackPipelineStatus?: string | null
@@ -98,9 +118,13 @@ function summarizeCheckRuns(
     : hasQueued
       ? 'queued'
       : 'completed';
-  const hasFailure = runs.some((r) => r.conclusion === 'failure' || r.conclusion === 'timed_out');
-  const hasActionRequired = runs.some((r) => r.conclusion === 'action_required');
-  const hasCancelled = runs.some((r) => r.conclusion === 'cancelled');
+  const decisive = runs.filter(
+    (r) => r.conclusion !== 'skipped' && r.conclusion !== 'neutral' && r.conclusion !== 'cancelled'
+  );
+  const pool = decisive.length > 0 ? decisive : runs;
+  const hasFailure = pool.some((r) => r.conclusion === 'failure' || r.conclusion === 'timed_out');
+  const hasActionRequired = pool.some((r) => r.conclusion === 'action_required');
+  const hasCancelled = pool.some((r) => r.conclusion === 'cancelled');
   const conclusion: GitHubCheckRunConclusion =
     status !== 'completed'
       ? null
@@ -270,21 +294,9 @@ export async function fetchGitLabMrDetails(
 
   const [mrRes, discussionsRes, approvalsRes, commitsRes] = await Promise.all([
     transport.restJson<Record<string, unknown>>(args, mrBase),
-    transport.restJson<unknown[]>(args, `${mrBase}/discussions?per_page=100`).catch(() => ({
-      data: [] as unknown[],
-      headers: new Headers(),
-      status: 200,
-    })),
-    transport.restJson<Record<string, unknown>>(args, `${mrBase}/approvals`).catch(() => ({
-      data: null as Record<string, unknown> | null,
-      headers: new Headers(),
-      status: 200,
-    })),
-    transport.restJson<unknown[]>(args, `${mrBase}/commits?per_page=1`).catch(() => ({
-      data: [] as unknown[],
-      headers: new Headers(),
-      status: 200,
-    })),
+    optionalRestJson<unknown[]>(transport, args, `${mrBase}/discussions?per_page=100`, []),
+    optionalRestJson<Record<string, unknown> | null>(transport, args, `${mrBase}/approvals`, null),
+    optionalRestJson<unknown[]>(transport, args, `${mrBase}/commits?per_page=1`, []),
   ]);
 
   const mr = mrRes.data ?? {};
@@ -314,18 +326,18 @@ export async function fetchGitLabMrDetails(
       const fallbackStatus = typeof headPipeline?.status === 'string' ? headPipeline.status : null;
       if (!headPipelineId) return summarizeCheckRuns([], fallbackStatus);
       const [jobsRes, bridgesRes] = await Promise.all([
-        transport
-          .restJson<unknown[]>(
-            args,
-            `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`
-          )
-          .catch(() => ({ data: [] as unknown[], headers: new Headers(), status: 200 })),
-        transport
-          .restJson<unknown[]>(
-            args,
-            `${base}/pipelines/${encodeURIComponent(headPipelineId)}/bridges?per_page=50`
-          )
-          .catch(() => ({ data: [] as unknown[], headers: new Headers(), status: 200 })),
+        optionalRestJson<unknown[]>(
+          transport,
+          args,
+          `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`,
+          []
+        ),
+        optionalRestJson<unknown[]>(
+          transport,
+          args,
+          `${base}/pipelines/${encodeURIComponent(headPipelineId)}/bridges?per_page=50`,
+          []
+        ),
       ]);
       const runs = [
         ...(Array.isArray(jobsRes.data) ? jobsRes.data : []),
@@ -461,11 +473,7 @@ export async function fetchGitLabMrChanges(
 
   const [mrRes, commitsRes] = await Promise.all([
     transport.restJson<Record<string, unknown>>(args, mrBase),
-    transport.restJson<unknown[]>(args, `${mrBase}/commits?per_page=100`).catch(() => ({
-      data: [] as unknown[],
-      headers: new Headers(),
-      status: 200,
-    })),
+    optionalRestJson<unknown[]>(transport, args, `${mrBase}/commits?per_page=100`, []),
   ]);
 
   const mr = mrRes.data ?? {};
@@ -585,10 +593,7 @@ async function fetchRawFileAtSha(
   }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.byteLength > MAX_RAW_FILE_BYTES) return { ok: false, reason: 'large' };
-  const sampleEnd = Math.min(buf.byteLength, 8192);
-  for (let i = 0; i < sampleEnd; i += 1) {
-    if (buf[i] === 0) return { ok: false, reason: 'binary' };
-  }
+  if (!sniffLooksLikeText(buf.subarray(0, 8192))) return { ok: false, reason: 'binary' };
   return { ok: true, text: buf.toString('utf8') };
 }
 
@@ -753,9 +758,7 @@ export async function listGitLabProjects(
       ...(typeof p.web_url === 'string' && p.web_url.trim() ? { webUrl: p.web_url.trim() } : {}),
     });
   }
-  const nextPageRaw = Number(headers.get('x-next-page'));
-  const nextPage =
-    Number.isInteger(nextPageRaw) && nextPageRaw > (args.page ?? 1) ? nextPageRaw : undefined;
+  const nextPage = parseNextPageHeader(headers, args.page ?? 1);
   return { repos, ...(nextPage ? { nextPage } : {}) };
 }
 
@@ -774,11 +777,7 @@ export async function listGitLabBranches(
   const [branchesRes, projectRes] = await Promise.all([
     transport.restJson<unknown[]>(args, `${base}/repository/branches?${params.toString()}`),
     page === 1
-      ? transport.restJson<{ default_branch?: unknown }>(args, base).catch(() => ({
-          data: null as { default_branch?: unknown } | null,
-          headers: new Headers(),
-          status: 200,
-        }))
+      ? optionalRestJson<{ default_branch?: unknown } | null>(transport, args, base, null)
       : Promise.resolve({
           data: null as { default_branch?: unknown } | null,
           headers: new Headers(),
@@ -823,8 +822,7 @@ export async function listGitLabBranches(
     branchNames.push(name);
   }
 
-  const nextPageRaw = Number(branchesRes.headers.get('x-next-page'));
-  const nextPage = Number.isInteger(nextPageRaw) && nextPageRaw > page ? nextPageRaw : undefined;
+  const nextPage = parseNextPageHeader(branchesRes.headers, page);
   return {
     defaultBranch,
     branches: branchNames,

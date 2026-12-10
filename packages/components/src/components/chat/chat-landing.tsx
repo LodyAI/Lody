@@ -1698,7 +1698,10 @@ function WorkspaceChatLanding({
               project: { kind: 'github', repoFullName: selectedRepo, branch: '' },
               machineId: defaultMcpMachineId,
             }
-          : selectedGitLabRepo
+          : contextType === 'chat' &&
+              !selectedProjectGroupId &&
+              selectedGitLabRepo &&
+              (!selectedMachineId || selectedGitLabRepo.machineId === selectedMachineId)
             ? {
                 project: { kind: 'gitlab', remoteRepo: selectedGitLabRepo.remoteRepo, branch: '' },
                 machineId: selectedGitLabRepo.machineId,
@@ -2621,6 +2624,12 @@ function WorkspaceChatLanding({
       // here; leaving that machine leaves the group.
       const pinnedMachineId = projectGroupPinnedMachineIdRef.current;
       if (pinnedMachineId && pinnedMachineId !== machineId) selectProjectGroup(null);
+      setSelectedGitLabRepo((prev) => {
+        if (!prev || prev.machineId === machineId) return prev;
+        setSelectedGitLabBranch(null);
+        setGitLabBranchQuery('');
+        return null;
+      });
       if (contextType === 'local') {
         const currentProject = selectedLocalProjectRef.current;
         if (currentProject?.machineId !== machineId) {
@@ -4414,18 +4423,6 @@ function WorkspaceChatLanding({
     query: gitlabBranchQuery,
     enabled: Boolean(activeGitLabRepo),
   });
-  useEffect(() => {
-    if (
-      selectedGitLabRepo &&
-      (contextType !== 'chat' ||
-        Boolean(selectedProjectGroupId) ||
-        (scopedMachineId && selectedGitLabRepo.machineId !== scopedMachineId))
-    ) {
-      setSelectedGitLabRepo(null);
-      setSelectedGitLabBranch(null);
-      setGitLabBranchQuery('');
-    }
-  }, [contextType, scopedMachineId, selectedGitLabRepo, selectedProjectGroupId]);
   const desktopGitLabRestoredWorkspaceRef = useRef<string | null>(null);
   useEffect(() => {
     if (isMobile || !workspaceId || !defaultsReady) return;
@@ -4454,12 +4451,6 @@ function WorkspaceChatLanding({
     selectedProjectGroupId,
     workspaceId,
   ]);
-  useEffect(() => {
-    if (!activeGitLabRepo) return;
-    if (!selectedGitLabBranch && gitlabRepoBranches.defaultBranch) {
-      setSelectedGitLabBranch(gitlabRepoBranches.defaultBranch);
-    }
-  }, [activeGitLabRepo, gitlabRepoBranches.defaultBranch, selectedGitLabBranch]);
 
   const isBlockingLocalGitLoading =
     contextType === 'local' && loadingLocalGitState && !worktreeAvailable;
@@ -4492,16 +4483,22 @@ function WorkspaceChatLanding({
   const branchSelectorKey = activeGitLabRepo
     ? `gitlab:${activeGitLabRepo.remoteRepo.baseUrl}:${activeGitLabRepo.remoteRepo.repoPath}`
     : baseBranchSelectorKey;
+  const effectiveBranchValue = isGitLabBranchMode
+    ? (selectedGitLabBranch ??
+      gitlabRepoBranches.defaultBranch ??
+      activeGitLabRepo?.defaultBranch ??
+      null)
+    : currentBranch;
   const effectiveBranchOptions = useMemo(() => {
     if (!activeGitLabRepo) return branchOptions;
     const names =
       gitlabRepoBranches.branches.length > 0
         ? gitlabRepoBranches.branches
-        : selectedGitLabBranch
-          ? [selectedGitLabBranch]
+        : effectiveBranchValue
+          ? [effectiveBranchValue]
           : [];
     return names.map((b) => ({ value: b, label: b }));
-  }, [activeGitLabRepo, branchOptions, gitlabRepoBranches.branches, selectedGitLabBranch]);
+  }, [activeGitLabRepo, branchOptions, effectiveBranchValue, gitlabRepoBranches.branches]);
 
   const isGitHubBranchList = contextType === 'github';
   const localBranchesHaveMore = Boolean(
@@ -4532,12 +4529,6 @@ function WorkspaceChatLanding({
         ? t('chat.branchLoadingMore', { defaultValue: 'Loading more branches...' })
         : null;
 
-  const effectiveBranchValue = isGitLabBranchMode
-    ? (selectedGitLabBranch ??
-      gitlabRepoBranches.defaultBranch ??
-      activeGitLabRepo?.defaultBranch ??
-      null)
-    : currentBranch;
   const handleEffectiveBranchChange = isGitLabBranchMode
     ? setSelectedGitLabBranch
     : setCurrentBranch;
@@ -4619,15 +4610,22 @@ function WorkspaceChatLanding({
       : (localGitStateError ?? undefined);
 
   const topWorktreeNode =
-    contextType === 'github' && selectedRepo ? (
+    (contextType === 'github' && selectedRepo) || activeGitLabRepo ? (
       <WorktreeCheckboxPill
         checked
         disabled
         surface="context"
-        disabledReason={t(
-          'chat.workdir.githubRequired',
-          'GitHub projects always run in an isolated worktree.'
-        )}
+        disabledReason={
+          activeGitLabRepo
+            ? t(
+                'chat.workdir.gitlabRequired',
+                'GitLab projects always run in an isolated worktree.'
+              )
+            : t(
+                'chat.workdir.githubRequired',
+                'GitHub projects always run in an isolated worktree.'
+              )
+        }
       />
     ) : contextType === 'local' && selectedLocalProject ? (
       <WorktreeCheckboxPill
@@ -5470,6 +5468,9 @@ function WorkspaceChatLanding({
     mobileProjectFolders,
     mobileProjectRepos,
     mobileProjectGroups,
+    gitlabMachineRepos.supported,
+    gitlabMachineRepos.repos,
+    mobileSheetRecency.byGitLabRepo,
     mobileProjectSelectedMachineId,
     handleDesktopProjectChange,
     activeAgentRole,

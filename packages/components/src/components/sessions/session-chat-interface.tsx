@@ -401,6 +401,7 @@ import { buildFixCiErrorsPrompt, buildResolvePrConflictsPrompt } from './session
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
 import {
   notifyPrAutoMergeOutcome,
+  notifyPrMergeError,
   setPreferredPrMergeMethod,
   usePreferredPrMergeMethod,
 } from './pr-merge-method';
@@ -3505,11 +3506,15 @@ export const SessionChatInterface = memo(
       state: activePrState,
       mergePullRequest: mergeActivePullRequest,
       isMerging: isActivePrMerging,
-      enableAutoMerge: enableActivePrAutoMerge,
-      isUpdatingMergeQueue: isActivePrUpdatingMergeQueue,
       markReadyForReview: markActivePrReadyForReview,
       isMarkingReady: isActivePrMarkingReady,
     } = activePrDetails;
+    const enableActivePrAutoMerge = latestPrIsGitLab
+      ? undefined
+      : activeGitHubPrDetails.enableAutoMerge;
+    const isActivePrUpdatingMergeQueue = latestPrIsGitLab
+      ? false
+      : activeGitHubPrDetails.isUpdatingMergeQueue;
     const [prActionPendingSessionId, setPrActionPendingSessionId] = useState<SessionId | null>(
       null
     );
@@ -6620,19 +6625,11 @@ export const SessionChatInterface = memo(
           }
         } catch (error) {
           if (!latestPrIsGitLab && isGitHubOperationTokenConnectionLostError(error)) return;
-          toast.error(
-            targetPrNumber
-              ? latestPrIsGitLab
-                ? t('sessions.prMergeStatus.failedNumberGitLab', 'Failed to merge {{ref}}', {
-                    ref: `MR !${targetPrNumber}`,
-                  })
-                : t('sessions.prMergeStatus.failedNumber', 'Failed to merge PR #{{number}}', {
-                    number: targetPrNumber,
-                  })
-              : t('sessions.prTab.mergeError', 'Failed to merge'),
-            {
-              description: getErrorMessage(error),
-            }
+          notifyPrMergeError(
+            latestPrIsGitLab ? 'gitlab' : 'github',
+            targetPrNumber,
+            error,
+            t
           );
         }
       },
@@ -6649,6 +6646,7 @@ export const SessionChatInterface = memo(
 
     const handleEnableAutoMerge = useCallback(
       async (method: GitHubMergeMethod) => {
+        if (!enableActivePrAutoMerge) return;
         try {
           const result = await enableActivePrAutoMerge(method);
           if (result === 'merged') {

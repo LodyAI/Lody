@@ -4804,15 +4804,7 @@ export class LoroStreamsMachineRpcClient {
       | {
           method: 'machine/sorbet-control';
           timeoutMs: number;
-          params:
-            | { action: 'prepare'; requestId: string }
-            | {
-                action: 'execute';
-                requestId: string;
-                runtimeNonce: string;
-                operationEnvelope: z.infer<typeof AnyRpcSecretEnvelopeSchema>;
-                responseKey: z.infer<typeof AnyRpcSecretPublicKeySchema>;
-              };
+          params: SealedControlRpcParams;
         }
       | {
           method: 'machine/git-host-control';

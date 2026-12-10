@@ -1,11 +1,7 @@
-import {
-  DEFAULT_GITLAB_BASE_URL,
-  remoteRepoKey,
-  type GitHostRepositorySummary,
-  type MachineId,
-} from '@lody/shared';
+import type { GitHostRepositorySummary, MachineId } from '@lody/shared';
 import { compareUnifiedProjectOptions } from '../chat/chat-landing-derived';
 import {
+  buildUnifiedGitLabProjectOptions,
   getUnifiedProjectSelectionValue,
   type UnifiedProjectSelection,
 } from '../chat/unified-project-selector';
@@ -75,24 +71,12 @@ export function resolveMobileNewChatDefaultProject(
 ): UnifiedProjectSelection {
   if (remembered?.kind === 'none') return remembered;
   const available = options.filter((option) => !option.disabledReason);
-  const match = remembered
-    ? available.find((option) => {
-        const selection = option.selection;
-        return (
-          selection.kind === remembered.kind &&
-          (selection.kind === 'github' && remembered.kind === 'github'
-            ? selection.repoFullName === remembered.repoFullName
-            : selection.kind === 'gitlab' && remembered.kind === 'gitlab'
-              ? selection.machineId === remembered.machineId &&
-                remoteRepoKey(selection.remoteRepo) === remoteRepoKey(remembered.remoteRepo)
-              : selection.kind === 'local' && remembered.kind === 'local'
-                ? selection.machineId === remembered.machineId &&
-                  selection.localProjectId === remembered.localProjectId
-                : selection.kind === 'group' && remembered.kind === 'group'
-                  ? selection.projectId === remembered.projectId
-                  : false)
-        );
-      })
+  const rememberedSelection = remembered as UnifiedProjectSelection | undefined;
+  const rememberedValue = rememberedSelection
+    ? getUnifiedProjectSelectionValue(rememberedSelection)
+    : null;
+  const match = rememberedValue
+    ? available.find((option) => option.value === rememberedValue)
     : [...available]
         .sort(compareUnifiedProjectOptions)
         .find((option) => option.lastUsedAt !== undefined);
@@ -118,7 +102,6 @@ export function getMobileProjectOptions(
   }
 ): MobileProjectOption[] {
   const { folders, repositories, groups } = filterMobileProjectOptions(input);
-  const term = input.query.trim().toLocaleLowerCase();
   const options: MobileProjectOption[] = [
     ...groups.map((group) => {
       const selection = { kind: 'group' as const, projectId: group.projectId };
@@ -154,37 +137,12 @@ export function getMobileProjectOptions(
         selection,
       };
     }),
+    ...buildUnifiedGitLabProjectOptions({
+      machineId: input.gitlabMachineId,
+      repositories: input.gitlabRepositories,
+      latestMessageAtByGitLabRepo: input.latestMessageAtByGitLabRepo,
+      query: input.query,
+    }),
   ];
-  if (input.gitlabMachineId && input.gitlabRepositories) {
-    for (const repo of input.gitlabRepositories) {
-      const searchText = `${repo.remoteRepo.repoPath} ${repo.remoteRepo.baseUrl} ${repo.name}`;
-      if (term && !searchText.toLocaleLowerCase().includes(term)) continue;
-      const selection: Exclude<UnifiedProjectSelection, { kind: 'none' }> = {
-        kind: 'gitlab',
-        machineId: input.gitlabMachineId,
-        remoteRepo: repo.remoteRepo,
-        defaultBranch: repo.defaultBranch ?? undefined,
-      };
-      const repoKey = remoteRepoKey(repo.remoteRepo);
-      const sessionRecency = input.latestMessageAtByGitLabRepo?.get(repoKey);
-      const activityRecency = repo.lastActivityAt
-        ? Date.parse(repo.lastActivityAt) || undefined
-        : undefined;
-      options.push({
-        value: getUnifiedProjectSelectionValue(selection)!,
-        label: repo.remoteRepo.repoPath,
-        description:
-          repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
-            ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
-            : undefined,
-        searchText,
-        lastUsedAt:
-          sessionRecency !== undefined && activityRecency !== undefined
-            ? Math.max(sessionRecency, activityRecency)
-            : (sessionRecency ?? activityRecency),
-        selection,
-      });
-    }
-  }
   return options.sort(compareUnifiedProjectOptions);
 }

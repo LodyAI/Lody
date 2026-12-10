@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import {
-  machineSupportsGitHostManagedRepos,
+  machineSupportsGitHostControl,
   type GitHostBranchListResult,
   type GitHostRepositorySummary,
   type GitLabRepoRef,
   type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 
 const REPOS_CACHE_TTL_MS = 60_000;
@@ -16,9 +17,20 @@ const SEARCH_DEBOUNCE_MS = 250;
 const MAX_CACHE_ENTRIES = 64;
 
 type CacheEntry<T> = { value: T; fetchedAtMs: number };
+type QueryResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-const reposCache = new Map<string, CacheEntry<GitHostRepositorySummary[]>>();
-const branchesCache = new Map<string, CacheEntry<GitHostBranchListResult>>();
+interface QueryCache<T> {
+  entries: Map<string, CacheEntry<T>>;
+  inFlight: Map<string, Promise<QueryResult<T>>>;
+}
+
+function createQueryCache<T>(): QueryCache<T> {
+  return { entries: new Map(), inFlight: new Map() };
+}
+
+const reposCache = createQueryCache<GitHostRepositorySummary[]>();
+const branchesCache = createQueryCache<GitHostBranchListResult>();
+const invalidationListeners = new Set<(machineId: MachineId) => void>();
 
 function setLruEntry<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
   cache.delete(key);
@@ -30,42 +42,73 @@ function setLruEntry<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T
   }
 }
 
-export function invalidateGitLabMachineCache(machineId: MachineId): void {
-  const prefix = `${machineId}::`;
-  for (const key of reposCache.keys()) {
-    if (key.startsWith(prefix)) reposCache.delete(key);
+function purgeMachineEntries<T>(cache: QueryCache<T>, machineId: MachineId): void {
+  const token = `::${machineId}::`;
+  for (const key of cache.entries.keys()) {
+    if (key.includes(token)) cache.entries.delete(key);
   }
-  for (const key of branchesCache.keys()) {
-    if (key.startsWith(prefix)) branchesCache.delete(key);
+  for (const key of cache.inFlight.keys()) {
+    if (key.includes(token)) cache.inFlight.delete(key);
   }
 }
 
+export function invalidateGitLabMachineCache(machineId: MachineId): void {
+  purgeMachineEntries(reposCache, machineId);
+  purgeMachineEntries(branchesCache, machineId);
+  for (const listener of invalidationListeners) {
+    listener(machineId);
+  }
+}
+
+export function clearGitLabMachineReposCacheForTest(): void {
+  reposCache.entries.clear();
+  reposCache.inFlight.clear();
+  branchesCache.entries.clear();
+  branchesCache.inFlight.clear();
+  invalidationListeners.clear();
+}
+
 function useCachedMachineGitHostQuery<T>(args: {
-  cache: Map<string, CacheEntry<T>>;
+  cache: QueryCache<T>;
+  machineId: MachineId | null | undefined;
   ttlMs: number;
   cacheKey: string | null;
   debounceMs: number;
-  fetcher: () => Promise<{ ok: true; value: T } | { ok: false; error: string }>;
+  fetcher: () => Promise<QueryResult<T>>;
 }): {
   data: T | null;
   isLoading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
 } {
-  const { cache, ttlMs, cacheKey, debounceMs, fetcher } = args;
+  const { cache, machineId, ttlMs, cacheKey, debounceMs, fetcher } = args;
   const [data, setData] = useState<T | null>(() =>
-    cacheKey ? (cache.get(cacheKey)?.value ?? null) : null
+    cacheKey ? (cache.entries.get(cacheKey)?.value ?? null) : null
   );
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invalidationEpoch, setInvalidationEpoch] = useState(0);
   const generationRef = useRef(0);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
 
+  useEffect(() => {
+    if (!machineId) return;
+    const listener = (invalidatedId: MachineId) => {
+      if (invalidatedId === machineId) {
+        setInvalidationEpoch((prev) => prev + 1);
+      }
+    };
+    invalidationListeners.add(listener);
+    return () => {
+      invalidationListeners.delete(listener);
+    };
+  }, [machineId]);
+
   const runFetch = useCallback(
     async (force: boolean) => {
       if (!cacheKey) return;
-      const cached = cache.get(cacheKey);
+      const cached = cache.entries.get(cacheKey);
       if (!force && cached && Date.now() - cached.fetchedAtMs < ttlMs) {
         generationRef.current += 1;
         setData(cached.value);
@@ -78,13 +121,24 @@ function useCachedMachineGitHostQuery<T>(args: {
       setIsLoading(true);
       setError(null);
       try {
-        const res = await fetcherRef.current();
+        let flight = !force ? cache.inFlight.get(cacheKey) : undefined;
+        if (!flight) {
+          const started = fetcherRef.current();
+          cache.inFlight.set(cacheKey, started);
+          flight = started;
+          void started.finally(() => {
+            if (cache.inFlight.get(cacheKey) === started) {
+              cache.inFlight.delete(cacheKey);
+            }
+          });
+        }
+        const res = await flight;
         if (generationRef.current !== gen) return;
         if (!res.ok) {
           setError(res.error);
           return;
         }
-        setLruEntry(cache, cacheKey, res.value);
+        setLruEntry(cache.entries, cacheKey, res.value);
         setData(res.value);
       } catch (err) {
         if (generationRef.current !== gen) return;
@@ -106,7 +160,7 @@ function useCachedMachineGitHostQuery<T>(args: {
       setError(null);
       return;
     }
-    const cached = cache.get(cacheKey);
+    const cached = cache.entries.get(cacheKey);
     if (cached) {
       setData(cached.value);
       setError(null);
@@ -115,9 +169,16 @@ function useCachedMachineGitHostQuery<T>(args: {
         return;
       }
     } else {
-      // Immediately clear prior repo's data so Repo A's branches/defaultBranch never bleed into Repo B.
+      // Clear prior repo's data immediately so Repo A never bleeds into Repo B.
       setData(null);
       setError(null);
+    }
+
+    if (debounceMs <= 0) {
+      void runFetch(false);
+      return () => {
+        generationRef.current += 1;
+      };
     }
 
     const timer = window.setTimeout(() => {
@@ -128,7 +189,7 @@ function useCachedMachineGitHostQuery<T>(args: {
       window.clearTimeout(timer);
       generationRef.current += 1;
     };
-  }, [cache, cacheKey, debounceMs, runFetch, ttlMs]);
+  }, [cache, cacheKey, debounceMs, invalidationEpoch, runFetch, ttlMs]);
 
   const refresh = useCallback(() => runFetch(true), [runFetch]);
   return { data, isLoading, error, refresh };
@@ -148,19 +209,23 @@ export function useGitLabMachineRepos(input: {
   refresh: () => Promise<void>;
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? 'local';
   const supported = Boolean(
     input.machineId &&
-    input.isMachineOnline !== false &&
-    machineSupportsGitHostManagedRepos(input.machineMeta)
+      input.isMachineOnline !== false &&
+      machineSupportsGitHostControl(input.machineMeta, 2)
   );
   const active = Boolean((input.enabled ?? true) && runtime && supported && input.machineId);
   const trimmedQuery = input.query?.trim() ?? '';
-  const cacheKey = active ? `${input.machineId}::${trimmedQuery.toLowerCase()}` : null;
+  const cacheKey = active
+    ? `${workspaceId}::${input.machineId}::${trimmedQuery.toLowerCase()}`
+    : null;
 
   const { data, isLoading, error, refresh } = useCachedMachineGitHostQuery<
     GitHostRepositorySummary[]
   >({
     cache: reposCache,
+    machineId: input.machineId,
     ttlMs: REPOS_CACHE_TTL_MS,
     cacheKey,
     debounceMs: trimmedQuery ? SEARCH_DEBOUNCE_MS : 0,
@@ -188,24 +253,26 @@ export function useGitLabRepoBranches(input: {
   enabled?: boolean;
 }): {
   branches: string[];
-  defaultBranch: string;
+  defaultBranch: string | null;
   isLoading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? 'local';
   const active = Boolean(
     (input.enabled ?? true) && runtime && input.machineId && input.remoteRepo
   );
   const trimmedQuery = input.query?.trim() ?? '';
   const cacheKey =
     active && input.remoteRepo
-      ? `${input.machineId}::${input.remoteRepo.baseUrl}::${input.remoteRepo.repoPath.toLowerCase()}::${trimmedQuery.toLowerCase()}`
+      ? `${workspaceId}::${input.machineId}::${input.remoteRepo.baseUrl}::${input.remoteRepo.repoPath.toLowerCase()}::${trimmedQuery.toLowerCase()}`
       : null;
 
   const { data, isLoading, error, refresh } = useCachedMachineGitHostQuery<GitHostBranchListResult>(
     {
       cache: branchesCache,
+      machineId: input.machineId,
       ttlMs: BRANCHES_CACHE_TTL_MS,
       cacheKey,
       debounceMs: trimmedQuery ? SEARCH_DEBOUNCE_MS : 0,
@@ -230,7 +297,7 @@ export function useGitLabRepoBranches(input: {
 
   return {
     branches: data?.branches ?? [],
-    defaultBranch: data?.defaultBranch ?? 'main',
+    defaultBranch: data?.defaultBranch ?? null,
     isLoading,
     error,
     refresh,

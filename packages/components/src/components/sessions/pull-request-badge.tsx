@@ -1,13 +1,9 @@
-import type { SessionPullRequestMeta, PrStatus } from '@lody/shared';
+import type { SessionPullRequestMeta } from '@lody/shared';
 import type React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
 import { useTranslation } from 'react-i18next';
-import {
-  getGitHostPresentation,
-  resolveGitHostPresentationFromUrl,
-  type ChangeRequestStatusVisual,
-} from '@/lib/git-host-presentation';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { getPullRequestNumber } from '@/lib/session-github-state';
 import {
   themeDuration,
@@ -20,8 +16,6 @@ import {
 } from '../../style/theme-scale.stylex';
 
 type PullRequestBadgeSize = 'sm' | 'md';
-
-type StatusMeta = ChangeRequestStatusVisual;
 
 const styles = stylex.create({
   badge: {
@@ -60,10 +54,6 @@ const styles = stylex.create({
   iconSm: { width: themeSpace[3], height: themeSpace[3] },
   iconMd: { width: themeSpace[3.5], height: themeSpace[3.5] },
 });
-
-/** Shared per-status icon/color/label meta (GitHub default; use `getGitHostPresentation` for multi-host). */
-export const PR_STATUS_META: Record<PrStatus, StatusMeta> =
-  getGitHostPresentation('github').statusVisuals;
 
 type PullRequestBadgeProps = {
   pr: SessionPullRequestMeta;

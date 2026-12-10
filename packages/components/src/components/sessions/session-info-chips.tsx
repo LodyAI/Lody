@@ -1207,8 +1207,16 @@ export function ContextChip({
       <button
         type="button"
         onClick={onOpenPr}
-        aria-label={t('sessions.pr.openTab', 'Open pull request')}
-        title={t('sessions.pr.openTab', 'Open pull request')}
+        aria-label={
+          prProvider === 'gitlab'
+            ? t('sessions.pr.openMr', 'Open merge request')
+            : t('sessions.pr.openTab', 'Open pull request')
+        }
+        title={
+          prProvider === 'gitlab'
+            ? t('sessions.pr.openMr', 'Open merge request')
+            : t('sessions.pr.openTab', 'Open pull request')
+        }
         className={cn(stylex.props(styles.prButton).className, INFO_BAR_TEXT_CLASS)}
       >
         {prMarker}

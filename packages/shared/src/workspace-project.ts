@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { normalizeRemoteRepoRef, type RemoteRepoRef } from './git-host';
+import { RemoteRepoRefSchema, type RemoteRepoRef } from './git-host';
 import type { MachineId } from './ids';
 import type { LocalProjectId } from './project';
 import type { LineChange } from './schema';
@@ -212,14 +212,7 @@ export const SessionProjectMemberSchema = z.object({
     .string()
     .regex(/^[\w.-]+\/[\w.-]+$/)
     .optional(),
-  remoteRepo: z
-    .object({
-      provider: z.enum(['github', 'gitlab']),
-      baseUrl: z.string().min(1),
-      repoPath: z.string().min(1),
-    })
-    .refine((value) => normalizeRemoteRepoRef(value) !== undefined)
-    .optional(),
+  remoteRepo: RemoteRepoRefSchema.optional(),
   o: z.number().int().nonnegative(),
   src: ProjectMemberSourceSchema,
   placement: ProjectMemberPlacementSchema,

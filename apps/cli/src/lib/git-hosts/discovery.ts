@@ -307,11 +307,8 @@ export async function discoverGitLabHostCandidates(args: {
               authMode: 'auto',
             };
 
-      const resolvedCred = await args.store
-        .resolveGitLabCredential(instanceConfig, args.transport, { signal: budgetSignal })
-        .catch(() => null);
-      const hasCredential =
-        acc.hasCredential || Boolean(existing?.hasToken) || Boolean(resolvedCred);
+      const rawToken = await args.store.resolveRawToken(instanceConfig).catch(() => null);
+      const hasCredential = acc.hasCredential || Boolean(existing?.hasToken) || Boolean(rawToken);
 
       let probeStatus: DiscoveredGitHostProbeStatus = 'unprobed';
       let account: string | undefined;
@@ -321,7 +318,7 @@ export async function discoverGitLabHostCandidates(args: {
       if (shouldProbe && !budgetSignal.aborted) {
         const probe = await args.transport.testConnection({
           instance: instanceConfig,
-          token: resolvedCred?.token ?? null,
+          token: rawToken?.token ?? null,
           timeoutMs: probeTimeoutMs,
           signal: budgetSignal,
         });

@@ -1,9 +1,15 @@
 import fs from 'node:fs';
-import { Data, Effect, Semaphore } from 'effect';
-import { Agent, type Dispatcher } from 'undici';
-import type { GitHostInstanceConfig, GitHostTlsConfig } from '@lody/shared';
+import { Data, Effect, Exit, Option, Scope, Semaphore } from 'effect';
+import { Agent, ProxyAgent, type Dispatcher } from 'undici';
+import {
+  normalizeRepoPathSegments,
+  type GitHostInstanceConfig,
+  type GitHostTlsConfig,
+} from '@lody/shared';
+import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
+import { resolveProxyUrl } from '@/utils/proxy';
 import { fetchWithUndiciDispatcher } from '@/utils/undici-fetch-compat';
 import type {
   ParsedPrPollBatch,
@@ -25,7 +31,7 @@ import {
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_POLL_CONCURRENCY = 2;
 const DEFAULT_INTERACTIVE_CONCURRENCY = 4;
-const REST_DETAIL_CONCURRENCY = 4;
+const DISPATCHER_CLOSE_TIMEOUT = '5 seconds';
 
 export class GitLabHttpError extends Data.TaggedError('GitLabHttpError')<{
   readonly status: number;
@@ -43,7 +49,30 @@ export type GitLabRestAuth = {
 type CachedDispatcher = {
   key: string;
   dispatcher: Dispatcher;
+  scope: Scope.Closeable;
 };
+
+function gitlabHeaders(
+  token: string | null,
+  extra?: Record<string, string>
+): Record<string, string> {
+  return {
+    Accept: 'application/json',
+    ...(token ? { 'PRIVATE-TOKEN': token } : {}),
+    ...extra,
+  };
+}
+
+const closeDispatcherBounded = (dispatcher: Dispatcher): Effect.Effect<void> =>
+  Effect.tryPromise(() => dispatcher.close()).pipe(
+    Effect.timeoutOption(DISPATCHER_CLOSE_TIMEOUT),
+    Effect.flatMap((closed) =>
+      Option.isNone(closed)
+        ? Effect.tryPromise(() => dispatcher.destroy()).pipe(Effect.ignore)
+        : Effect.void
+    ),
+    Effect.ignore
+  );
 
 async function readGitLabHttpErrorMessage(res: Response): Promise<string> {
   const text = await res.text().catch(() => '');
@@ -64,32 +93,31 @@ export function buildGitLabProjectApiBase(
   instance: Pick<GitHostInstanceConfig, 'baseUrl'>,
   repoPath: string
 ): string {
-  const clean = repoPath
-    .trim()
-    .replace(/^\/+|\/+$/g, '')
-    .replace(/\.git$/i, '');
+  const segments = normalizeRepoPathSegments(repoPath);
+  const clean = segments
+    ? segments.join('/')
+    : repoPath
+        .trim()
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.git$/i, '');
   return `${instance.baseUrl}/api/v4/projects/${encodeURIComponent(clean)}`;
 }
 
-function computeTlsCacheKey(tls: GitHostTlsConfig | undefined): {
-  key: string;
-  caPem?: string;
-} | null {
+function computeTlsCacheKey(
+  baseUrl: string,
+  tls: GitHostTlsConfig | undefined
+): { key: string; proxyUrl: string | null } | null {
   if (!tls || (!tls.caFile && !tls.insecureSkipVerify)) return null;
-  let mtimeMs: number | null = null;
-  let caPem: string | undefined;
-  if (tls.caFile) {
-    const stat = fs.statSync(tls.caFile);
-    mtimeMs = stat.mtimeMs;
-    caPem = fs.readFileSync(tls.caFile, 'utf8');
-  }
+  const mtimeMs = tls.caFile ? fs.statSync(tls.caFile).mtimeMs : null;
+  const proxyUrl = resolveProxyUrl(baseUrl).proxyUrl ?? null;
   return {
     key: JSON.stringify({
       caFile: tls.caFile ?? null,
       mtimeMs,
       insecureSkipVerify: tls.insecureSkipVerify === true,
+      proxyUrl,
     }),
-    caPem,
+    proxyUrl,
   };
 }
 
@@ -109,8 +137,11 @@ export class GitLabTransport {
   /** Separate pools so background PR polling never starves interactive MR review RPCs. */
   private readonly pollSemaphore: Semaphore.Semaphore;
   private readonly interactiveSemaphore: Semaphore.Semaphore;
+  private readonly scope: Scope.Closeable;
   private readonly dispatchers = new Map<string, CachedDispatcher>();
-  private readonly pendingCloses = new Set<Promise<void>>();
+  private readonly pendingScopeCloses = new Set<Promise<void>>();
+  private disposePromise: Promise<void> | null = null;
+  private disposed = false;
   /** Instances where GraphQL failed due to schema incompatibility / disabled endpoint fall back to REST v4. */
   private readonly restFallbackInstances = new Set<string>();
 
@@ -119,6 +150,7 @@ export class GitLabTransport {
     this.hasCustomFetch = deps.fetchImpl !== undefined;
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.scope = Effect.runSync(Scope.make());
     this.pollSemaphore = Effect.runSync(
       Semaphore.make(deps.concurrency ?? DEFAULT_POLL_CONCURRENCY)
     );
@@ -127,14 +159,13 @@ export class GitLabTransport {
     );
   }
 
-  private scheduleDispatcherClose(dispatcher: Dispatcher): void {
-    const closePromise = dispatcher
-      .close()
+  private releaseCachedDispatcher(cached: CachedDispatcher): void {
+    const closePromise = Effect.runPromise(Scope.close(cached.scope, Exit.void))
       .catch(() => undefined)
       .finally(() => {
-        this.pendingCloses.delete(closePromise);
+        this.pendingScopeCloses.delete(closePromise);
       });
-    this.pendingCloses.add(closePromise);
+    this.pendingScopeCloses.add(closePromise);
   }
 
   clearInstanceState(instanceId: string): void {
@@ -142,45 +173,60 @@ export class GitLabTransport {
     const cached = this.dispatchers.get(instanceId);
     if (cached) {
       this.dispatchers.delete(instanceId);
-      this.scheduleDispatcherClose(cached.dispatcher);
+      this.releaseCachedDispatcher(cached);
     }
   }
 
   private getDispatcherForInstance(
-    instanceId: string | undefined,
-    tls: GitHostTlsConfig | undefined
+    instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string }
   ): Dispatcher | null {
-    const resolved = computeTlsCacheKey(tls);
+    if (this.disposed) return null;
+    const resolved = computeTlsCacheKey(instance.baseUrl, instance.tls);
     if (!resolved) {
-      if (instanceId) {
-        const prev = this.dispatchers.get(instanceId);
+      if (instance.id) {
+        const prev = this.dispatchers.get(instance.id);
         if (prev) {
-          this.dispatchers.delete(instanceId);
-          this.scheduleDispatcherClose(prev.dispatcher);
+          this.dispatchers.delete(instance.id);
+          this.releaseCachedDispatcher(prev);
         }
       }
       return null;
     }
 
-    const cacheId = instanceId ?? resolved.key;
+    const cacheId = instance.id ?? resolved.key;
     const existing = this.dispatchers.get(cacheId);
     if (existing && existing.key === resolved.key) {
       return existing.dispatcher;
     }
     if (existing) {
-      this.scheduleDispatcherClose(existing.dispatcher);
+      this.dispatchers.delete(cacheId);
+      this.releaseCachedDispatcher(existing);
     }
 
-    const connect: { ca?: string; rejectUnauthorized?: boolean } = {};
-    if (resolved.caPem) connect.ca = resolved.caPem;
-    if (tls?.insecureSkipVerify === true) connect.rejectUnauthorized = false;
+    const connect: { ca?: string; rejectUnauthorized?: boolean; autoSelectFamily: boolean } = {
+      autoSelectFamily: true,
+    };
+    if (instance.tls?.caFile) connect.ca = fs.readFileSync(instance.tls.caFile, 'utf8');
+    if (instance.tls?.insecureSkipVerify === true) connect.rejectUnauthorized = false;
 
-    const agent = new Agent({ connect });
-    this.dispatchers.set(cacheId, { key: resolved.key, dispatcher: agent });
+    const agent: Dispatcher = resolved.proxyUrl
+      ? new ProxyAgent({
+          uri: resolved.proxyUrl,
+          proxyTunnel: true,
+          requestTls: connect,
+        })
+      : new Agent({ connect });
+
+    const entryScope = Effect.runSync(Scope.fork(this.scope));
+    Effect.runSync(Scope.addFinalizer(entryScope, closeDispatcherBounded(agent)));
+    this.dispatchers.set(cacheId, { key: resolved.key, dispatcher: agent, scope: entryScope });
     return agent;
   }
 
-  private runWithLane<A>(lane: 'poll' | 'interactive', fn: () => Promise<A>): Promise<A> {
+  private runWithLane<A>(
+    lane: 'poll' | 'interactive',
+    fn: (signal: AbortSignal) => Promise<A>
+  ): Promise<A> {
     const sem = lane === 'poll' ? this.pollSemaphore : this.interactiveSemaphore;
     return Effect.runPromise(
       Semaphore.withPermits(
@@ -188,7 +234,7 @@ export class GitLabTransport {
         1
       )(
         Effect.tryPromise({
-          try: fn,
+          try: (signal) => fn(signal),
           catch: (error) => error,
         })
       )
@@ -202,7 +248,11 @@ export class GitLabTransport {
     timeoutMs = this.timeoutMs,
     lane: 'poll' | 'interactive' = 'interactive'
   ): Promise<Response> {
-    return await this.runWithLane(lane, () => this.request(instance, url, init, timeoutMs));
+    return await this.runWithLane(lane, (fiberSignal) => {
+      const signals: AbortSignal[] = [fiberSignal, AbortSignal.timeout(timeoutMs)];
+      if (init.signal) signals.push(init.signal);
+      return this.request(instance, url, { ...init, signal: AbortSignal.any(signals) });
+    });
   }
 
   /** Interactive GitLab REST JSON request with typed `GitLabHttpError` on non-2xx responses. */
@@ -211,15 +261,11 @@ export class GitLabTransport {
     url: string,
     options?: { method?: string; jsonBody?: unknown; timeoutMs?: number }
   ): Promise<{ data: T; headers: Headers; status: number }> {
-    const headers: Record<string, string> = {
-      'PRIVATE-TOKEN': auth.token,
-      Accept: 'application/json',
-    };
-    let body: string | undefined;
-    if (options?.jsonBody !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      body = JSON.stringify(options.jsonBody);
-    }
+    const body = options?.jsonBody !== undefined ? JSON.stringify(options.jsonBody) : undefined;
+    const headers = gitlabHeaders(
+      auth.token,
+      body !== undefined ? { 'Content-Type': 'application/json' } : undefined
+    );
     const res = await this.apiRequest(
       auth.instance,
       url,
@@ -264,19 +310,15 @@ export class GitLabTransport {
   private async request(
     instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string },
     url: string,
-    init: RequestInit,
-    timeoutMs = this.timeoutMs
+    init: RequestInit
   ): Promise<Response> {
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
-    const mergedInit: RequestInit = { ...init, signal };
     if (!this.hasCustomFetch) {
-      const dispatcher = this.getDispatcherForInstance(instance.id, instance.tls);
+      const dispatcher = this.getDispatcherForInstance(instance);
       if (dispatcher) {
-        return await fetchWithUndiciDispatcher(url, mergedInit, dispatcher);
+        return await fetchWithUndiciDispatcher(url, init, dispatcher);
       }
     }
-    return await this.fetchImpl(url, mergedInit);
+    return await this.fetchImpl(url, init);
   }
 
   private async fetchVersion(
@@ -284,13 +326,12 @@ export class GitLabTransport {
     token: string | null,
     options?: { signal?: AbortSignal; timeoutMs?: number }
   ): Promise<{ ok: true; serverVersion?: string } | { ok: false; status: number }> {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (token) headers['PRIVATE-TOKEN'] = token;
-    const res = await this.request(
+    const res = await this.apiRequest(
       instance,
       `${instance.baseUrl}/api/v4/version`,
-      { method: 'GET', headers, signal: options?.signal },
-      options?.timeoutMs
+      { method: 'GET', headers: gitlabHeaders(token), signal: options?.signal },
+      options?.timeoutMs,
+      'interactive'
     );
     if (!res.ok) return { ok: false, status: res.status };
     const body = (await res.json().catch(() => null)) as { version?: unknown } | null;
@@ -309,15 +350,16 @@ export class GitLabTransport {
     | { ok: false; status?: number; error: string; tlsError: boolean }
   > {
     try {
-      const res = await this.request(
+      const res = await this.apiRequest(
         args.instance,
         `${args.instance.baseUrl}/api/v4/user`,
         {
           method: 'GET',
-          headers: { 'PRIVATE-TOKEN': args.token, Accept: 'application/json' },
+          headers: gitlabHeaders(args.token),
           signal: args.signal,
         },
-        args.timeoutMs
+        args.timeoutMs,
+        'interactive'
       );
       if (!res.ok) {
         return { ok: false, status: res.status, error: `HTTP ${res.status}`, tlsError: false };
@@ -407,20 +449,17 @@ export class GitLabTransport {
 
     let graphqlSupported = false;
     try {
-      const gqlRes = await this.request(
+      const gqlRes = await this.apiRequest(
         args.instance,
         `${args.instance.baseUrl}/api/graphql`,
         {
           method: 'POST',
-          headers: {
-            'PRIVATE-TOKEN': args.token,
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
+          headers: gitlabHeaders(args.token, { 'Content-Type': 'application/json' }),
           body: JSON.stringify({ query: '{ __typename }' }),
           signal: args.signal,
         },
-        args.timeoutMs
+        args.timeoutMs,
+        'interactive'
       );
       if (gqlRes.ok) {
         const gqlBody = (await gqlRes.json().catch(() => null)) as {
@@ -600,8 +639,8 @@ export class GitLabTransport {
     discoveryBranches: readonly string[];
     signal?: AbortSignal;
   }): Promise<PrPollQueryOutcome> {
-    const baseApi = `${args.instance.baseUrl}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests`;
-    const headers = { 'PRIVATE-TOKEN': args.token, Accept: 'application/json' };
+    const baseApi = `${buildGitLabProjectApiBase(args.instance, args.repoPath)}/merge_requests`;
+    const headers = gitlabHeaders(args.token);
     let latestRateLimit: ParsedPrPollBatch['rateLimit'] = null;
 
     const restGet = async (
@@ -679,19 +718,20 @@ export class GitLabTransport {
           }
         }
       }
-      for (let i = 0; i < openIidsNeedingPipeline.length; i += REST_DETAIL_CONCURRENCY) {
-        const chunk = openIidsNeedingPipeline.slice(i, i + REST_DETAIL_CONCURRENCY);
-        const details = await Promise.all(chunk.map((iid) => restGet(`${baseApi}/${iid}`)));
-        for (const detail of details) {
-          if (!detail.ok) {
-            if (detail.outcome.kind === 'rate-limited' || detail.outcome.kind === 'token-invalid') {
-              return detail.outcome;
-            }
-            continue;
+      const details = await mapWithConcurrency(
+        openIidsNeedingPipeline,
+        DEFAULT_POLL_CONCURRENCY,
+        (iid) => restGet(`${baseApi}/${iid}`)
+      );
+      for (const detail of details) {
+        if (!detail.ok) {
+          if (detail.outcome.kind === 'rate-limited' || detail.outcome.kind === 'token-invalid') {
+            return detail.outcome;
           }
-          const parsed = parseRestMrItem(detail.data);
-          if (parsed) statusByIid.set(parsed.number, parsed);
+          continue;
         }
+        const parsed = parseRestMrItem(detail.data);
+        if (parsed) statusByIid.set(parsed.number, parsed);
       }
     }
 
@@ -743,12 +783,17 @@ export class GitLabTransport {
   }
 
   async dispose(): Promise<void> {
-    const closing = [...this.dispatchers.values()].map(({ dispatcher }) =>
-      dispatcher.close().catch(() => undefined)
-    );
+    if (this.disposePromise) return await this.disposePromise;
+    this.disposed = true;
     this.dispatchers.clear();
     this.restFallbackInstances.clear();
-    await Promise.all([...closing, ...this.pendingCloses]);
-    this.pendingCloses.clear();
+    this.disposePromise = (async () => {
+      await Promise.all([
+        Effect.runPromise(Scope.close(this.scope, Exit.void)).catch(() => undefined),
+        ...this.pendingScopeCloses,
+      ]);
+      this.pendingScopeCloses.clear();
+    })();
+    return await this.disposePromise;
   }
 }

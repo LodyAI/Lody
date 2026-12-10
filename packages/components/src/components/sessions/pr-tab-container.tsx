@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { toast } from '@/lib/toast';
@@ -26,10 +26,9 @@ import {
   type UseGitHubPrDetailsResult,
 } from '@/hooks/use-github-pr-details';
 import { useGitHubPrDiff, type UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
-import { useGitLabMrDetails } from '@/hooks/use-gitlab-mr-details';
+import { useGitLabMrDetails, type UseGitLabMrDetailsResult } from '@/hooks/use-gitlab-mr-details';
 import { useGitLabMrDiff } from '@/hooks/use-gitlab-mr-diff';
 import type { PrCommitSelection } from '@/lib/github-pr-diff';
-import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import { PrTabView, type PrTabViewData, type PrTabViewState } from './pr-tab-view';
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
 import {
@@ -42,6 +41,7 @@ import {
 } from './diff-pr-analytics';
 import {
   notifyPrAutoMergeOutcome,
+  notifyPrMergeError,
   setPreferredPrMergeMethod,
   usePreferredPrMergeMethod,
 } from './pr-merge-method';
@@ -67,72 +67,87 @@ export interface PrTabContainerProps {
 }
 
 const NOT_AUTHENTICATED_ERROR_MESSAGE = 'Not authenticated. Please sign in.';
+const ALL_CHANGES_SELECTION: PrCommitSelection = { type: 'all' };
 
 function isRecoverableReadyForReviewAuthError(error: unknown): boolean {
   if (isGitHubUnauthorizedTokenError(error)) return true;
   return error instanceof Error && error.message === NOT_AUTHENTICATED_ERROR_MESSAGE;
 }
 
-interface PrTabShellProps extends PrTabContainerProps {
-  provider: GitHostKind;
-  details: UseGitHubPrDetailsResult;
+function useScopedChangeSelection(
+  scopeKey: string
+): [PrCommitSelection, (next: PrCommitSelection) => void] {
+  const [scoped, setScoped] = useState<{ key: string; selection: PrCommitSelection }>(() => ({
+    key: scopeKey,
+    selection: ALL_CHANGES_SELECTION,
+  }));
+  const selection = scoped.key === scopeKey ? scoped.selection : ALL_CHANGES_SELECTION;
+  const setSelection = useCallback(
+    (next: PrCommitSelection) => {
+      setScoped({ key: scopeKey, selection: next });
+    },
+    [scopeKey]
+  );
+  return [selection, setSelection];
+}
+
+type PrTabShellProps = PrTabContainerProps & {
   prDiff: UseGitHubPrDiffResult;
   changeSelection: PrCommitSelection;
   onChangeSelection: (next: PrCommitSelection) => void;
-  approvedByViewer?: boolean;
-  approvalsCount?: number;
-  isUpdatingApproval?: boolean;
-  onToggleApproval?: () => void | Promise<void>;
-  onReplyThread?: (input: { thread: GitHubReviewThread; body: string }) => void | Promise<void>;
-  onResolveThread?: (input: {
-    thread: GitHubReviewThread;
-    resolved: boolean;
-  }) => void | Promise<void>;
-  onGrantChecksPermission?: () => void;
-}
+} & (
+    | {
+        provider: 'github';
+        details: UseGitHubPrDetailsResult;
+        onGrantChecksPermission?: () => void;
+      }
+    | {
+        provider: 'gitlab';
+        details: UseGitLabMrDetailsResult;
+        onToggleApproval?: () => void | Promise<void>;
+        onReplyThread?: (input: {
+          thread: GitHubReviewThread;
+          body: string;
+        }) => void | Promise<void>;
+        onResolveThread?: (input: {
+          thread: GitHubReviewThread;
+          resolved: boolean;
+        }) => void | Promise<void>;
+      }
+  );
 
-function PrTabShell({
-  provider,
-  baseUrl,
-  repoFullName,
-  prNumber,
-  leadingSlot,
-  className,
-  sessionId,
-  actionSessionId,
-  details,
-  prDiff,
-  changeSelection,
-  onChangeSelection,
-  approvedByViewer,
-  approvalsCount,
-  isUpdatingApproval,
-  onToggleApproval,
-  onReplyThread,
-  onResolveThread,
-  onGrantChecksPermission,
-}: PrTabShellProps) {
+function PrTabShell(props: PrTabShellProps) {
+  const {
+    provider,
+    baseUrl,
+    repoFullName,
+    prNumber,
+    leadingSlot,
+    className,
+    sessionId,
+    actionSessionId,
+    details,
+    prDiff,
+    changeSelection,
+    onChangeSelection,
+  } = props;
   const { t } = useTranslation();
   const postHog = usePostHog();
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const isGitLab = provider === 'gitlab';
-  const presentation = getGitHostPresentation(provider);
+  const githubDetails = props.provider === 'github' ? props.details : null;
+  const gitlabDetails = props.provider === 'gitlab' ? props.details : null;
 
   const {
     canWrite,
     state,
     data,
     error,
-    checksPermissionError,
     refresh,
     postComment,
     isPostingComment,
     mergePullRequest,
     isMerging,
-    enableAutoMerge,
-    disableAutoMerge,
-    dequeuePullRequest,
-    isUpdatingMergeQueue,
     setPullRequestState,
     isUpdatingState,
     markReadyForReview,
@@ -200,25 +215,8 @@ function PrTabShell({
           errorKind: classifyMergeError(err, pr),
           durationMs: getDurationSinceMs(startedAt),
         });
-        // The request only obtains the credential used for the subsequent
-        // GitHub merge. If Convex disconnects here, the merge was never sent;
-        // the retry above has already had a chance to recover, so leave the
-        // action ready to try again instead of exposing a backend transport
-        // detail as a merge failure.
         if (!isGitLab && isGitHubOperationTokenConnectionLostError(err)) return;
-        const message = err instanceof Error ? err.message : String(err);
-        toast.error(
-          prNumber
-            ? isGitLab
-              ? t('sessions.prMergeStatus.failedNumberGitLab', 'Failed to merge {{ref}}', {
-                  ref: presentation.formatShortRef(prNumber),
-                })
-              : t('sessions.prMergeStatus.failedNumber', 'Failed to merge PR #{{number}}', {
-                  number: prNumber,
-                })
-            : t('sessions.prTab.mergeError', 'Failed to merge'),
-          { description: message }
-        );
+        notifyPrMergeError(provider, prNumber, err, t);
       }
     },
     [
@@ -228,14 +226,19 @@ function PrTabShell({
       isGitLab,
       mergePullRequest,
       postHog,
-      presentation,
       prNumber,
+      provider,
       t,
     ]
   );
 
+  const enableAutoMerge = githubDetails?.enableAutoMerge;
+  const disableAutoMerge = githubDetails?.disableAutoMerge;
+  const dequeuePullRequest = githubDetails?.dequeuePullRequest;
+
   const handleEnableAutoMerge = useCallback(
     async (method: GitHubMergeMethod) => {
+      if (!enableAutoMerge) return;
       try {
         const result = await enableAutoMerge(method);
         notifyPrAutoMergeOutcome(result, Boolean(data?.pullRequest.mergeQueue?.enabled), t);
@@ -251,6 +254,7 @@ function PrTabShell({
   );
 
   const handleDisableAutoMerge = useCallback(async () => {
+    if (!disableAutoMerge) return;
     try {
       if (await disableAutoMerge()) {
         toast.success(t('sessions.prTab.autoMergeDisabledToast', 'Auto-merge cancelled'));
@@ -265,6 +269,7 @@ function PrTabShell({
   }, [disableAutoMerge, t]);
 
   const handleDequeuePullRequest = useCallback(async () => {
+    if (!dequeuePullRequest) return;
     try {
       if (await dequeuePullRequest()) {
         toast.success(t('sessions.prTab.removedFromQueueToast', 'Removed from the merge queue'));
@@ -390,31 +395,31 @@ function PrTabShell({
       error={error?.message ?? null}
       isRefreshing={isRevalidating}
       isPostingComment={isPostingComment}
-      checksPermissionError={checksPermissionError}
+      checksPermissionError={githubDetails?.checksPermissionError ?? false}
       leadingSlot={leadingSlot}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
-      isUpdatingMergeQueue={isUpdatingMergeQueue}
+      isUpdatingMergeQueue={githubDetails?.isUpdatingMergeQueue ?? false}
       isUpdatingState={isUpdatingState}
       isMarkingReady={isMarkingReady}
       isDeletingBranch={isDeletingBranch}
-      approvedByViewer={approvedByViewer}
-      approvalsCount={approvalsCount}
-      isUpdatingApproval={isUpdatingApproval}
+      approvedByViewer={gitlabDetails?.approvedByViewer}
+      approvalsCount={gitlabDetails?.approvalsCount}
+      isUpdatingApproval={gitlabDetails?.isUpdatingApproval}
       branchExists={branchExists}
       onSelectMergeMethod={handleSelectMergeMethod}
       onMerge={canWrite && !pullRequest?.stack ? handleMerge : undefined}
       onEnableAutoMerge={
-        !isGitLab && canWrite && !pullRequest?.stack ? handleEnableAutoMerge : undefined
+        githubDetails && canWrite && !pullRequest?.stack ? handleEnableAutoMerge : undefined
       }
-      onDisableAutoMerge={!isGitLab && canWrite ? handleDisableAutoMerge : undefined}
-      onDequeuePullRequest={!isGitLab && canWrite ? handleDequeuePullRequest : undefined}
+      onDisableAutoMerge={githubDetails && canWrite ? handleDisableAutoMerge : undefined}
+      onDequeuePullRequest={githubDetails && canWrite ? handleDequeuePullRequest : undefined}
       onSetState={canWrite ? handleSetState : undefined}
       onMarkReadyForReview={canWrite ? handleMarkReadyForReview : undefined}
       onDeleteBranch={canWrite ? handleDeleteBranch : undefined}
-      onToggleApproval={onToggleApproval}
-      onReplyThread={onReplyThread}
-      onResolveThread={onResolveThread}
+      onToggleApproval={props.provider === 'gitlab' ? props.onToggleApproval : undefined}
+      onReplyThread={props.provider === 'gitlab' ? props.onReplyThread : undefined}
+      onResolveThread={props.provider === 'gitlab' ? props.onResolveThread : undefined}
       onResolveConflicts={canResolveConflicts ? resolveConflictsAction?.run : undefined}
       // Pending only counts for an offerable action: while the session hydrates
       // or cannot offer it, the header shows the disabled merge instead.
@@ -423,7 +428,9 @@ function PrTabShell({
       )}
       onRefresh={handleRefresh}
       onPostComment={canWrite ? handlePostComment : undefined}
-      onGrantChecksPermission={onGrantChecksPermission}
+      onGrantChecksPermission={
+        props.provider === 'github' ? props.onGrantChecksPermission : undefined
+      }
       className={className}
     />
   );
@@ -443,10 +450,9 @@ function GitHubPrTabContainer(props: PrTabContainerProps) {
     visible,
   });
   const pullRequest = details.data?.pullRequest ?? null;
-  const [changeSelection, setChangeSelection] = useState<PrCommitSelection>({ type: 'all' });
-  useEffect(() => {
-    setChangeSelection({ type: 'all' });
-  }, [pullRequest?.headSha, prNumber, repoFullName]);
+  const [changeSelection, setChangeSelection] = useScopedChangeSelection(
+    `${repoFullName}|${prNumber}|${pullRequest?.headSha ?? ''}`
+  );
 
   const prDiff = useGitHubPrDiff({
     workspaceId: currentWorkspaceId ?? null,
@@ -489,11 +495,19 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     enabled: true,
     visible,
   });
+  const {
+    approvedByViewer,
+    approve,
+    unapprove,
+    replyToDiscussion,
+    resolveDiscussion,
+    canWrite,
+    canApprove,
+  } = details;
   const pullRequest = details.data?.pullRequest ?? null;
-  const [changeSelection, setChangeSelection] = useState<PrCommitSelection>({ type: 'all' });
-  useEffect(() => {
-    setChangeSelection({ type: 'all' });
-  }, [pullRequest?.headSha, prNumber, repoFullName, baseUrl]);
+  const [changeSelection, setChangeSelection] = useScopedChangeSelection(
+    `${baseUrl ?? ''}|${repoFullName}|${prNumber}|${pullRequest?.headSha ?? ''}`
+  );
 
   const prDiff = useGitLabMrDiff({
     machineId,
@@ -510,10 +524,10 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
 
   const handleToggleApproval = useCallback(async () => {
     try {
-      if (details.approvedByViewer) {
-        await details.unapprove();
+      if (approvedByViewer) {
+        await unapprove();
       } else {
-        await details.approve();
+        await approve();
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -521,13 +535,13 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
         description: message,
       });
     }
-  }, [details, t]);
+  }, [approve, approvedByViewer, t, unapprove]);
 
   const handleReplyThread = useCallback(
     async ({ thread, body }: { thread: GitHubReviewThread; body: string }) => {
       if (!thread.discussionId) return;
       try {
-        await details.replyToDiscussion(thread.discussionId, body);
+        await replyToDiscussion(thread.discussionId, body);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         toast.error(t('sessions.prTab.postCommentError', 'Failed to post comment'), {
@@ -536,14 +550,14 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
         throw err;
       }
     },
-    [details, t]
+    [replyToDiscussion, t]
   );
 
   const handleResolveThread = useCallback(
     async ({ thread, resolved }: { thread: GitHubReviewThread; resolved: boolean }) => {
       if (!thread.discussionId) return;
       try {
-        await details.resolveDiscussion(thread.discussionId, resolved);
+        await resolveDiscussion(thread.discussionId, resolved);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         toast.error(t('sessions.prTab.resolveDiscussionError', 'Failed to update discussion'), {
@@ -551,7 +565,7 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
         });
       }
     },
-    [details, t]
+    [resolveDiscussion, t]
   );
 
   return (
@@ -562,14 +576,9 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
       prDiff={prDiff}
       changeSelection={changeSelection}
       onChangeSelection={setChangeSelection}
-      approvedByViewer={details.approvedByViewer}
-      approvalsCount={details.approvalsCount}
-      isUpdatingApproval={details.isUpdatingApproval}
-      onToggleApproval={
-        details.canWrite && details.canApprove ? handleToggleApproval : undefined
-      }
-      onReplyThread={details.canWrite ? handleReplyThread : undefined}
-      onResolveThread={details.canWrite ? handleResolveThread : undefined}
+      onToggleApproval={canWrite && canApprove ? handleToggleApproval : undefined}
+      onReplyThread={canWrite ? handleReplyThread : undefined}
+      onResolveThread={canWrite ? handleResolveThread : undefined}
     />
   );
 }

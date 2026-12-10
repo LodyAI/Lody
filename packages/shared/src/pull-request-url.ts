@@ -3,13 +3,15 @@ import {
   normalizeGitHostBaseUrl,
   normalizeRepoPathSegments,
   type GitHostInstanceDescriptor,
+  type GitHostKind,
+  type RemoteRepoRef,
 } from './git-host';
 
 /**
  * Provider-neutral pull/merge request identity. Every provider that Lody can
  * link registers a parser here; a URL no parser accepts is "not supported yet".
  */
-export type PullRequestProvider = 'github' | 'gitlab';
+export type PullRequestProvider = GitHostKind;
 
 export type PullRequestUrlParts = {
   provider: PullRequestProvider;
@@ -19,6 +21,8 @@ export type PullRequestUrlParts = {
   baseUrl: string;
   /** Repository path below `baseUrl` as written in the URL (case preserved). */
   repoFullName: string;
+  /** Canonical typed repository reference derived from `(provider, baseUrl, repoFullName)`. */
+  remoteRepo: RemoteRepoRef;
   number: number;
   /** The URL without suffixes, query or fragment, case preserved. */
   canonicalUrl: string;
@@ -65,6 +69,7 @@ const parseGitHub: ProviderParser = (parsed, _knownInstances, options) => {
     host: 'github.com',
     baseUrl: DEFAULT_GITHUB_BASE_URL,
     repoFullName,
+    remoteRepo: { provider: 'github', baseUrl: DEFAULT_GITHUB_BASE_URL, repoPath: repoFullName },
     number,
     canonicalUrl,
     key: canonicalUrl.toLowerCase(),
@@ -110,6 +115,7 @@ const parseGitLab: ProviderParser = (parsed, knownInstances) => {
     host: parsed.hostname.toLowerCase(),
     baseUrl,
     repoFullName,
+    remoteRepo: { provider: 'gitlab', baseUrl, repoPath: repoFullName },
     number,
     canonicalUrl,
     key: canonicalUrl.toLowerCase(),

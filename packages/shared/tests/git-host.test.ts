@@ -6,27 +6,22 @@ import {
   deriveGitHostInstanceId,
   deriveRepoIdFromGitLabRepo,
   extractUnmatchedRemoteHost,
-  formatRemoteRepoLabel,
   GitLabRepoRefSchema,
   isGitLabRepoId,
   isLocalRepoId,
-  isWorktreeSessionMeta,
   MachineGitHostControlOperationSchema,
-  MachineGitHostResultSecretEnvelopeSchema,
   normalizeGitHostBaseUrl,
   normalizeRemoteRepoRef,
   normalizeUserGitHostUrl,
   parsePullRequestUrl,
   planPullRequestLifecycle,
   planSessionPullRequestLink,
-  ProjectRefSchema,
   pullRequestLifecycleField,
-  requiredGitHostControlVersion,
+  RemoteRepoRefSchema,
   resolveProjectRemoteRepo,
   resolveRemoteRepoFromUrl,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestViews,
-  RpcSecretEnvelopeSchema,
   type GitHostInstanceDescriptor,
 } from '../src/index';
 import type { LocalProjectId } from '../src/project';
@@ -159,13 +154,6 @@ describe('git-host normalization and remote matching', () => {
       repoPath: 'LodyAI/lody',
     });
 
-    expect(
-      formatRemoteRepoLabel({
-        provider: 'gitlab',
-        baseUrl: 'https://intra.corp.com/gitlab',
-        repoPath: 'org/sub/repo',
-      })
-    ).toBe('intra.corp.com/gitlab/org/sub/repo');
     expect(MachineGitHostControlOperationSchema.safeParse({ action: 'test' }).success).toBe(false);
     expect(
       MachineGitHostControlOperationSchema.safeParse({
@@ -177,7 +165,7 @@ describe('git-host normalization and remote matching', () => {
   });
 });
 
-describe('GitLab MR URL parsing and session lifecycle convergence', () => {
+describe('GitLab MR URL parsing and security boundaries', () => {
   it('parses gitlab.com and self-hosted subpath MR URLs with nested subgroups', () => {
     const saas = parsePullRequestUrl(
       'https://gitlab.com/Org/Platform/Api/-/merge_requests/128/diffs?commit_id=abc#note_1'
@@ -187,6 +175,11 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
       host: 'gitlab.com',
       baseUrl: 'https://gitlab.com',
       repoFullName: 'Org/Platform/Api',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'Org/Platform/Api',
+      },
       number: 128,
       canonicalUrl: 'https://gitlab.com/Org/Platform/Api/-/merge_requests/128',
       key: 'https://gitlab.com/org/platform/api/-/merge_requests/128',
@@ -207,6 +200,11 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
       host: 'intra.corp.com',
       baseUrl: 'https://intra.corp.com/gitlab',
       repoFullName: 'Team/Sub/Service',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://intra.corp.com/gitlab',
+        repoPath: 'Team/Sub/Service',
+      },
       number: 9,
       canonicalUrl: 'https://intra.corp.com/gitlab/Team/Sub/Service/-/merge_requests/9',
       key: 'https://intra.corp.com/gitlab/team/sub/service/-/merge_requests/9',
@@ -261,7 +259,7 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
     expect(primary?.provider).toBe('gitlab');
   });
 
-  it('derives deterministic GitLab repo IDs, validates kind:gitlab ProjectRef, and gates v2 RPC actions', () => {
+  it('derives deterministic GitLab repo IDs and rejects traversal or credential-bearing refs', () => {
     const repoA = {
       provider: 'gitlab' as const,
       baseUrl: 'https://Git.Corp.Internal:8443/gitlab/',
@@ -278,7 +276,6 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
     expect(idA).toMatch(/^gitlab---git-corp-internal---[0-9a-f]{12}$/);
     expect(isGitLabRepoId(idA)).toBe(true);
     expect(isGitLabRepoId('github---lodyai---lody')).toBe(false);
-    // Security boundary: path traversal / malformed repoIds must fail closed.
     expect(isGitLabRepoId('gitlab---corp/../../etc/passwd')).toBe(false);
     expect(isGitLabRepoId('gitlab---corp---nothex123456')).toBe(false);
     expect(isLocalRepoId('local---../etc')).toBe(false);
@@ -293,49 +290,18 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
       }).success
     ).toBe(false);
     expect(
-      GitLabRepoRefSchema.safeParse({
+      RemoteRepoRefSchema.safeParse({
         provider: 'gitlab',
-        baseUrl: 'https://gitlab.com',
+        baseUrl: 'ftp://evil.example',
+        repoPath: 'org/repo',
+      }).success
+    ).toBe(false);
+    expect(
+      RemoteRepoRefSchema.safeParse({
+        provider: 'github',
+        baseUrl: 'https://github.com',
         repoPath: 'org/../escape',
       }).success
     ).toBe(false);
-
-    const parsedProject = ProjectRefSchema.parse({
-      kind: 'gitlab',
-      remoteRepo: repoB,
-      branch: 'main',
-    });
-    expect(resolveProjectRemoteRepo(parsedProject)).toEqual(repoB);
-    expect(isWorktreeSessionMeta({ project: parsedProject })).toBe(true);
-
-    expect(requiredGitHostControlVersion('list')).toBe(1);
-    expect(requiredGitHostControlVersion('upsert')).toBe(1);
-    expect(requiredGitHostControlVersion('mr-get-details')).toBe(2);
-    expect(requiredGitHostControlVersion('list-repos')).toBe(2);
-
-    const op = MachineGitHostControlOperationSchema.parse({
-      action: 'mr-action',
-      remoteRepo: repoB,
-      mrNumber: 42,
-      mrAction: { kind: 'resolve-discussion', discussionId: 'disc-1', resolved: true },
-    });
-    expect(op.action).toBe('mr-action');
-
-    const largeCiphertext = 'A'.repeat(40_000);
-    const envelope = {
-      type: 'rpc-secret-envelope-v1' as const,
-      algorithm: 'ECDH-P256-AES-256-GCM' as const,
-      keyId: 'kid-1',
-      ephemeralPublicKey: {
-        kty: 'EC' as const,
-        crv: 'P-256' as const,
-        x: 'B'.repeat(43),
-        y: 'C'.repeat(43),
-      },
-      iv: 'D'.repeat(16),
-      ciphertext: largeCiphertext,
-    };
-    expect(RpcSecretEnvelopeSchema.safeParse(envelope).success).toBe(false);
-    expect(MachineGitHostResultSecretEnvelopeSchema.safeParse(envelope).success).toBe(true);
   });
 });

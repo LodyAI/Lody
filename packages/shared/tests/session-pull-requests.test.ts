@@ -237,6 +237,28 @@ describe('session PR views', () => {
     expect(resolveSessionPullRequestHistory(meta, null)).toEqual([]);
     expect(resolveSessionPullRequestHistory({})).toEqual([]);
   });
+
+  it('isolates GitHub and self-hosted GitLab PRs/MRs that share the same owner/repo path', () => {
+    const githubPr = 'https://github.com/org/app/pull/10';
+    const gitlabMr = 'https://git.corp.internal/org/app/-/merge_requests/77';
+    const meta = {
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal',
+          repoPath: 'org/app',
+        },
+        branch: 'main',
+      },
+      pullRequests: [
+        { url: gitlabMr, status: 'open' },
+        { url: githubPr, status: 'open' },
+      ],
+    } as unknown as SessionMeta;
+    expect(resolveSessionPrimaryPullRequest(meta)?.url).toBe(gitlabMr);
+    expect(resolveSessionPullRequestHistory(meta).map((v) => v.url)).toEqual([gitlabMr]);
+  });
 });
 
 describe('explicit session PR links', () => {
@@ -257,6 +279,11 @@ describe('explicit session PR links', () => {
       host: 'github.com',
       baseUrl: 'https://github.com',
       repoFullName: 'Example/API',
+      remoteRepo: {
+        provider: 'github',
+        baseUrl: 'https://github.com',
+        repoPath: 'Example/API',
+      },
       number: 3019,
       canonicalUrl: 'https://github.com/Example/API/pull/3019',
       key: 'https://github.com/example/api/pull/3019',

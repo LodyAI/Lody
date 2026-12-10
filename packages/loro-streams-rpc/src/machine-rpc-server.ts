@@ -753,11 +753,7 @@ export class LoroStreamsMachineRpcServer {
   private readonly inFlightRequests = new Set<Promise<void>>();
   private readonly historyRequests = new Map<string, { identity: string; task: Promise<void> }>();
   private readonly acpAuthorizationCodeRecipients = new Map<string, RpcSecretRecipient>();
-  private readonly sorbetRecipients = new Map<
-    string,
-    { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }
-  >();
-  private readonly gitHostRecipients = new Map<
+  private readonly sealedControlRecipients = new Map<
     string,
     { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }
   >();
@@ -817,10 +813,8 @@ export class LoroStreamsMachineRpcServer {
     this.stopped = true;
     for (const recipient of this.acpAuthorizationCodeRecipients.values()) recipient.dispose();
     this.acpAuthorizationCodeRecipients.clear();
-    for (const entry of this.sorbetRecipients.values()) entry.recipient.dispose();
-    this.sorbetRecipients.clear();
-    for (const entry of this.gitHostRecipients.values()) entry.recipient.dispose();
-    this.gitHostRecipients.clear();
+    for (const entry of this.sealedControlRecipients.values()) entry.recipient.dispose();
+    this.sealedControlRecipients.clear();
     for (const controller of this.acpCapabilitiesRefreshControllers.values()) {
       controller.abort();
     }
@@ -828,11 +822,14 @@ export class LoroStreamsMachineRpcServer {
     this.stopController.abort();
   }
 
-  private async handleSealedControlRequest<TOp, TRes>(args: {
+  private async handleSealedControlRequest<
+    TOp,
+    TRes,
+    TResponseType extends 'machine/sorbet-control_response' | 'machine/git-host-control_response',
+  >(args: {
     method: 'machine/sorbet-control' | 'machine/git-host-control';
-    responseType: 'machine/sorbet-control_response' | 'machine/git-host-control_response';
+    responseType: TResponseType;
     label: string;
-    recipients: Map<string, { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }>;
     params:
       | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
       | {
@@ -851,27 +848,31 @@ export class LoroStreamsMachineRpcServer {
       method,
       responseType,
       label,
-      recipients,
       params,
       parseOperation,
       execute,
       requestEnvelopeSchema,
       responseEnvelopeSchema,
     } = args;
+    const recipientKey = `${method}:${params.requestId}`;
     if (params.action === 'prepare') {
-      for (const [id, entry] of recipients) {
+      for (const [id, entry] of this.sealedControlRecipients) {
         if (entry.expiresAt <= this.now()) {
           entry.recipient.dispose();
-          recipients.delete(id);
+          this.sealedControlRecipients.delete(id);
         }
       }
-      if (recipients.size >= 128 || recipients.has(params.requestId)) {
+      if (this.sealedControlRecipients.size >= 256 || this.sealedControlRecipients.has(recipientKey)) {
         throw new Error(`${label} remote request could not be prepared.`);
       }
       const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
+      if (this.stopped) {
+        recipient.dispose();
+        throw new Error('RPC server stopped.');
+      }
       const runtimeNonce = crypto.randomUUID();
       const expiresAt = this.now() + 60_000;
-      recipients.set(params.requestId, { recipient, nonce: runtimeNonce, expiresAt });
+      this.sealedControlRecipients.set(recipientKey, { recipient, nonce: runtimeNonce, expiresAt });
       return {
         type: responseType,
         machineId: this.deps.machineId,
@@ -881,11 +882,11 @@ export class LoroStreamsMachineRpcServer {
         runtimeNonce,
         operationPublicKey: recipient.publicKey,
         expiresAt,
-      } as SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse;
+      };
     }
 
-    const pending = recipients.get(params.requestId);
-    recipients.delete(params.requestId);
+    const pending = this.sealedControlRecipients.get(recipientKey);
+    this.sealedControlRecipients.delete(recipientKey);
     if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce) {
       pending?.recipient.dispose();
       throw new Error(`${label} remote request expired.`);
@@ -923,7 +924,7 @@ export class LoroStreamsMachineRpcServer {
       requestId: params.requestId,
       runtimeNonce: params.runtimeNonce,
       resultEnvelope,
-    } as SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse;
+    };
   }
 
   private async runLoop(): Promise<void> {
@@ -1435,7 +1436,6 @@ export class LoroStreamsMachineRpcServer {
             method: 'machine/sorbet-control',
             responseType: 'machine/sorbet-control_response',
             label: 'Sorbet',
-            recipients: this.sorbetRecipients,
             params: request.params,
             parseOperation: (raw) => SorbetRemoteControlOperationSchema.parse(raw),
             execute: this.deps.controlSorbet,
@@ -1450,7 +1450,6 @@ export class LoroStreamsMachineRpcServer {
             method: 'machine/git-host-control',
             responseType: 'machine/git-host-control_response',
             label: 'Git host',
-            recipients: this.gitHostRecipients,
             params: request.params,
             parseOperation: (raw) => MachineGitHostControlOperationSchema.parse(raw),
             execute: this.deps.controlGitHost,

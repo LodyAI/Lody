@@ -246,35 +246,15 @@ export function machineSupportsMemoryProviders(
   );
 }
 
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos). */
 export function machineSupportsGitHostControl(
-  machine: MachineProtocolCapabilityCarrier | null | undefined
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  minimumVersion: 1 | 2 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
-    GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
-  );
-}
-
-/** Whether the daemon supports machine-RPC GitLab MR details/actions (M2). */
-export function machineSupportsGitHostMrControl(
-  machine: MachineProtocolCapabilityCarrier | null | undefined
-): boolean {
-  return machineSupportsProtocolCapability(
-    machine,
-    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
-    GIT_HOST_CONTROL_PROTOCOL_VERSION
-  );
-}
-
-/** Whether the daemon supports GitLab repo/branch browsing and managed bare-repo worktrees (M3). */
-export function machineSupportsGitHostManagedRepos(
-  machine: MachineProtocolCapabilityCarrier | null | undefined
-): boolean {
-  return machineSupportsProtocolCapability(
-    machine,
-    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
-    GIT_HOST_CONTROL_PROTOCOL_VERSION
+    minimumVersion
   );
 }
 

@@ -86,7 +86,7 @@ export const GitLabIcon: GitHostIconComponent = (props) => (
   </SvgIcon>
 );
 
-export const GitLabMergeRequestIcon: GitHostIconComponent = (props) => (
+const GitLabMergeRequestIcon: GitHostIconComponent = (props) => (
   <SvgIcon {...props}>
     <circle cx="6" cy="6" r="3" />
     <circle cx="6" cy="18" r="3" />
@@ -97,7 +97,7 @@ export const GitLabMergeRequestIcon: GitHostIconComponent = (props) => (
   </SvgIcon>
 );
 
-export const GitLabMergeRequestDraftIcon: GitHostIconComponent = (props) => (
+const GitLabMergeRequestDraftIcon: GitHostIconComponent = (props) => (
   <SvgIcon {...props}>
     <circle cx="6" cy="6" r="3" />
     <circle cx="6" cy="18" r="3" />
@@ -109,7 +109,7 @@ export const GitLabMergeRequestDraftIcon: GitHostIconComponent = (props) => (
   </SvgIcon>
 );
 
-export const GitLabMergeRequestClosedIcon: GitHostIconComponent = (props) => (
+const GitLabMergeRequestClosedIcon: GitHostIconComponent = (props) => (
   <SvgIcon {...props}>
     <circle cx="6" cy="6" r="3" />
     <circle cx="6" cy="18" r="3" />

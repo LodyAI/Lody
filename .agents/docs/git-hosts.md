@@ -36,13 +36,14 @@ flowchart LR
 ## Layer Responsibilities
 
 1. **Shared contract (`packages/shared`)**
-   - `packages/shared/src/git-host.ts` defines `RemoteRepoRef` (`provider`, `hostKey`, `baseUrl`,
-     `projectPath`), machine host summaries/inputs, `DiscoveredGitHostCandidateSchema`, URL
-     normalization (ports, HTTP/HTTPS, relative subpaths like `/gitlab`), and RPC schemas.
-   - `packages/shared/src/pull-request-url.ts` parses GitHub PR URLs and GitLab MR URLs (`/-/merge_requests/<iid>`),
-     handling nested subgroups and stripping instance subpaths when matching `hostKey`.
-   - `packages/shared/src/session-pull-requests.ts` carries `RemoteRepoRef` metadata and provider-aware
-     PR/MR link projection across session records.
+   - `packages/shared/src/git-host.ts` defines canonical `RemoteRepoRefSchema` (`provider`,
+     `baseUrl`, `repoPath`), machine host summaries/inputs, `DiscoveredGitHostCandidateSchema`,
+     URL normalization (ports, HTTP/HTTPS, relative subpaths like `/gitlab`), and RPC schemas.
+   - `packages/shared/src/pull-request-url.ts` parses GitHub PR URLs and GitLab MR URLs
+     (`/-/merge_requests/<iid>`), returning `remoteRepo` and handling nested subgroups and
+     instance subpaths.
+   - `packages/shared/src/session-pull-requests.ts` scopes primary/history PR/MR selection by
+     canonical `(baseUrl, repoPath)` so identical repo paths on GitHub and GitLab never collide.
    - `packages/shared/src/node/file-preview-path-policy.ts` denylists `git-host-credentials.json` so
      tokens cannot be read through file preview surfaces.
 2. **Sealed machine RPC (`packages/loro-streams-rpc`)**
@@ -70,20 +71,27 @@ flowchart LR
 4. **UI presentation, In-App MR Review & Managed Worktrees (`packages/components`)**
    - `packages/components/src/lib/git-host-presentation.tsx` defines the discriminated
      `GitHostPresentation` contract (`BrandIcon`, `getStatusVisual`, `formatNumber`,
-     `formatShortRef`, `supportsInAppPrTab`) consumed by session badges, info chips, PR/MR link lists,
-     sidebar rows, and the in-app review tab.
-   - `packages/components/src/hooks/use-gitlab-mr-details.ts` and `use-gitlab-mr-diff.ts` drive
-     `PrTabContainer`, `PrTabView`, and the session Info Bar over `machine/git-host-control` v2 for
-     in-app MR review (Summary, Commits, Changes/Diff, Discussions, Reply, Resolve, Approve/Unapprove,
-     Ready for review, Merge/Squash/Rebase, Close/Reopen, Delete branch, and live CI check runs).
-   - `packages/components/src/hooks/use-gitlab-machine-repos.ts` feeds `UnifiedProjectSelectorView`
-     and `chat-landing.tsx` so users can select a GitLab repository and branch directly on a machine
-     without manually cloning it first.
-   - `packages/components/src/components/settings/integrations-setting.tsx` presents a unified
-     **Git integrations** page (`GitHub` + `GitLab` tabs) available in both cloud and local builds.
+     `formatShortRef`) consumed by session badges, info chips, PR/MR link lists, sidebar rows,
+     and the in-app review tab.
+   - `packages/components/src/hooks/use-pr-diff-controller.ts` owns the shared diff/file-content
+     state machine (visibility-preserving `loadedKeyRef`, identity-fenced in-flight dedupe,
+     unmount guards) consumed by both `useGitHubPrDiff` and `useGitLabMrDiff`.
+   - `packages/components/src/hooks/use-gitlab-mr-details.ts` extends provider-neutral
+     `PrDetailsBaseResult`, converges cache/in-flight/listeners/seq into one slot map (producer-only
+     notification so joiners cannot clobber optimistic `deleteBranch`), polls via `usePoll`, and
+     syncs `isMerging` with `sessionPrMergeStatusAtomFamily`. `PrTabShellProps` discriminates on
+     `provider` so GitHub merge-queue operations cannot be wired on GitLab tabs.
+   - `packages/components/src/hooks/use-gitlab-machine-repos.ts` scopes caches by `workspaceId`,
+     deduplicates in-flight RPCs, returns `defaultBranch: string | null` (never pre-filling
+     `'main'` while loading), and refetches mounted pickers when `invalidateGitLabMachineCache`
+     runs. Both desktop (`unified-project-selector.tsx`) and mobile
+     (`mobile-new-chat-project-options.ts`) share `buildUnifiedGitLabProjectOptions`.
+   - `packages/components/src/lib/session-workspace-path.ts` requires the `project` key so callers
+     never omit GitLab project identity when computing worktree paths.
    - `packages/components/src/components/settings/machine-git-hosts.tsx` renders the per-machine
-     **Detected on this machine** auto-discovery list (with one-click **Add**) alongside configured
-     GitLab hosts using generation-fenced machine RPC state.
+     **Detected on this machine** auto-discovery list alongside configured GitLab hosts with
+     separate `loadReqIdRef` and `hostsVersionRef` fencing so fast `discover` responses never
+     strand `loading === true`, and clears `testResult` whenever draft inputs change.
 
 ## Security & Credential Invariants
 

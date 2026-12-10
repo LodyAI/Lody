@@ -179,22 +179,6 @@ export function remoteReposEqual(
   return remoteRepoKey(a) === remoteRepoKey(b);
 }
 
-/** Display label for a remote repository: omits host for github.com / gitlab.com. */
-export function formatRemoteRepoLabel(ref: RemoteRepoRef): string {
-  const normalizedBase = ref.baseUrl.toLowerCase();
-  if (normalizedBase === DEFAULT_GITHUB_BASE_URL || normalizedBase === DEFAULT_GITLAB_BASE_URL) {
-    return ref.repoPath;
-  }
-  try {
-    const parsed = new URL(ref.baseUrl);
-    const subpath = parsed.pathname.replace(/^\/+|\/+$/g, '');
-    const prefix = subpath ? `${parsed.host}/${subpath}` : parsed.host;
-    return `${prefix}/${ref.repoPath}`;
-  } catch {
-    return ref.repoPath;
-  }
-}
-
 export type ParsedGitRemoteUrl = {
   scheme: 'http' | 'https' | 'ssh' | 'scp';
   /** Hostname with non-default port for HTTP(S), or `hostname:port` for SSH when explicit. */
@@ -382,25 +366,25 @@ export function pullRequestShortLabel(provider: GitHostKind): 'PR' | 'MR' {
   return provider === 'gitlab' ? 'MR' : 'PR';
 }
 
-export const GitHostKindSchema = z.enum(['github', 'gitlab']);
-export const ConfigurableGitHostKindSchema = z.enum(['gitlab']);
+const GitHostKindSchema = z.enum(['github', 'gitlab']);
+const ConfigurableGitHostKindSchema = z.enum(['gitlab']);
 export const GitHostAuthModeSchema = z.enum(['pat', 'env', 'cli', 'auto']);
-export const GitHostInstanceSourceSchema = z.enum(['builtin', 'manual', 'cli']);
-export const GitHostConnectionStatusSchema = z.enum([
+const GitHostInstanceSourceSchema = z.enum(['builtin', 'manual', 'cli']);
+const GitHostConnectionStatusSchema = z.enum([
   'connected',
   'unauthenticated',
   'unreachable',
   'unconfigured',
 ]);
 
-export const GitHostTlsConfigSchema = z
+const GitHostTlsConfigSchema = z
   .object({
     caFile: z.string().trim().min(1).max(1024).optional(),
     insecureSkipVerify: z.boolean().optional(),
   })
   .strict();
 
-export const MachineGitHostSummarySchema = z
+const MachineGitHostSummarySchema = z
   .object({
     id: z.string().trim().min(1).max(256),
     kind: GitHostKindSchema,
@@ -421,7 +405,7 @@ export const MachineGitHostSummarySchema = z
   })
   .strict();
 
-export const GitHostConnectionTestResultSchema = z
+const GitHostConnectionTestResultSchema = z
   .object({
     ok: z.boolean(),
     status: GitHostConnectionStatusSchema,
@@ -433,7 +417,7 @@ export const GitHostConnectionTestResultSchema = z
   .strict();
 export type GitHostConnectionTestResult = z.infer<typeof GitHostConnectionTestResultSchema>;
 
-export const GitHostUpsertInputSchema = z
+const GitHostUpsertInputSchema = z
   .object({
     id: z.string().trim().min(1).max(256).optional(),
     kind: ConfigurableGitHostKindSchema.optional(),
@@ -448,7 +432,7 @@ export const GitHostUpsertInputSchema = z
   .strict();
 export type GitHostUpsertInput = z.infer<typeof GitHostUpsertInputSchema>;
 
-export const DiscoveredGitHostSourceSchema = z.enum([
+const DiscoveredGitHostSourceSchema = z.enum([
   'local-project',
   'glab',
   'ssh-config',
@@ -456,7 +440,7 @@ export const DiscoveredGitHostSourceSchema = z.enum([
 ]);
 export type DiscoveredGitHostSource = z.infer<typeof DiscoveredGitHostSourceSchema>;
 
-export const DiscoveredGitHostProbeStatusSchema = z.enum([
+const DiscoveredGitHostProbeStatusSchema = z.enum([
   'gitlab-ready',
   'gitlab-auth-required',
   'tls-error',
@@ -465,7 +449,7 @@ export const DiscoveredGitHostProbeStatusSchema = z.enum([
 ]);
 export type DiscoveredGitHostProbeStatus = z.infer<typeof DiscoveredGitHostProbeStatusSchema>;
 
-export const DiscoveredGitHostCandidateSchema = z
+const DiscoveredGitHostCandidateSchema = z
   .object({
     id: z.string().trim().min(1).max(256),
     kind: ConfigurableGitHostKindSchema,
@@ -491,17 +475,34 @@ export const MachineGitHostResultSecretEnvelopeSchema = createAnyRpcSecretEnvelo
   4 * 1024 * 1024
 );
 
-export const GitLabRepoRefSchema = z
+const NormalizedGitHostBaseUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine((value) => normalizeGitHostBaseUrl(value) !== null, {
+    message: 'Invalid Git host base URL',
+  });
+
+export const GitHubRepoRefSchema = z
   .object({
-    provider: z.literal('gitlab'),
-    baseUrl: z
+    provider: z.literal('github'),
+    baseUrl: NormalizedGitHostBaseUrlSchema,
+    repoPath: z
       .string()
       .trim()
       .min(1)
       .max(512)
-      .refine((value) => normalizeGitHostBaseUrl(value) !== null, {
-        message: 'Invalid GitLab base URL',
+      .refine((value) => normalizeRepoPathSegments(value)?.length === 2, {
+        message: 'Invalid GitHub repository path',
       }),
+  })
+  .strict();
+
+export const GitLabRepoRefSchema = z
+  .object({
+    provider: z.literal('gitlab'),
+    baseUrl: NormalizedGitHostBaseUrlSchema,
     repoPath: z
       .string()
       .trim()
@@ -513,7 +514,12 @@ export const GitLabRepoRefSchema = z
   })
   .strict();
 
-export const GitHostRepositorySummarySchema = z
+export const RemoteRepoRefSchema = z.discriminatedUnion('provider', [
+  GitHubRepoRefSchema,
+  GitLabRepoRefSchema,
+]);
+
+const GitHostRepositorySummarySchema = z
   .object({
     instanceId: z.string().trim().min(1).max(256),
     remoteRepo: GitLabRepoRefSchema,
@@ -526,7 +532,7 @@ export const GitHostRepositorySummarySchema = z
   .strict();
 export type GitHostRepositorySummary = z.infer<typeof GitHostRepositorySummarySchema>;
 
-export const GitHostBranchListResultSchema = z
+const GitHostBranchListResultSchema = z
   .object({
     defaultBranch: z.string().trim().min(1).max(256).nullable(),
     branches: z.array(z.string().trim().min(1).max(256)).max(200),
@@ -535,7 +541,7 @@ export const GitHostBranchListResultSchema = z
   .strict();
 export type GitHostBranchListResult = z.infer<typeof GitHostBranchListResultSchema>;
 
-export const GitHostMrCommitSelectionSchema = z.discriminatedUnion('type', [
+const GitHostMrCommitSelectionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('all') }).strict(),
   z.object({ type: z.literal('commit'), sha: z.string().trim().min(1).max(128) }).strict(),
   z
@@ -548,7 +554,7 @@ export const GitHostMrCommitSelectionSchema = z.discriminatedUnion('type', [
 ]);
 export type GitHostMrCommitSelection = z.infer<typeof GitHostMrCommitSelectionSchema>;
 
-export const GitHostMrActionInputSchema = z.discriminatedUnion('kind', [
+const GitHostMrActionInputSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('comment'), body: z.string().trim().min(1).max(65_536) }).strict(),
   z
     .object({
@@ -599,7 +605,7 @@ export type GitHostMrChangesPayload = {
   truncated?: boolean;
 };
 
-export const GitHostMrFileContentPayloadSchema = z.discriminatedUnion('status', [
+const GitHostMrFileContentPayloadSchema = z.discriminatedUnion('status', [
   z
     .object({
       status: z.literal('ready'),
@@ -616,7 +622,7 @@ export const GitHostMrFileContentPayloadSchema = z.discriminatedUnion('status', 
 ]);
 export type GitHostMrFileContentPayload = z.infer<typeof GitHostMrFileContentPayloadSchema>;
 
-export const GitHostMrActionResultSchema = z
+const GitHostMrActionResultSchema = z
   .object({
     ok: z.literal(true),
     merged: z.boolean().optional(),

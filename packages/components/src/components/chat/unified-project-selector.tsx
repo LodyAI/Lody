@@ -655,6 +655,56 @@ export function getUnifiedProjectSelectionValue(
   return null;
 }
 
+export interface UnifiedGitLabProjectOptionBase {
+  value: string;
+  label: string;
+  description?: string;
+  searchText: string;
+  lastUsedAt?: number;
+  selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }>;
+}
+
+export function buildUnifiedGitLabProjectOptions(input: {
+  machineId?: MachineId | null;
+  repositories?: ReadonlyArray<GitHostRepositorySummary>;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  query?: string;
+}): UnifiedGitLabProjectOptionBase[] {
+  if (!input.machineId || !input.repositories?.length) return [];
+  const term = input.query?.trim().toLocaleLowerCase() ?? '';
+  const options: UnifiedGitLabProjectOptionBase[] = [];
+  for (const repo of input.repositories) {
+    const searchText = `${repo.remoteRepo.repoPath} ${repo.remoteRepo.baseUrl} ${repo.name}`;
+    if (term && !searchText.toLocaleLowerCase().includes(term)) continue;
+    const selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }> = {
+      kind: 'gitlab',
+      machineId: input.machineId,
+      remoteRepo: repo.remoteRepo,
+      defaultBranch: repo.defaultBranch ?? undefined,
+    };
+    const repoKey = remoteRepoKey(repo.remoteRepo);
+    const sessionRecency = input.latestMessageAtByGitLabRepo?.get(repoKey);
+    const activityRecency = repo.lastActivityAt
+      ? Date.parse(repo.lastActivityAt) || undefined
+      : undefined;
+    options.push({
+      value: getUnifiedProjectSelectionValue(selection)!,
+      label: repo.remoteRepo.repoPath,
+      description:
+        repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
+          ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
+          : undefined,
+      searchText,
+      lastUsedAt:
+        sessionRecency !== undefined && activityRecency !== undefined
+          ? Math.max(sessionRecency, activityRecency)
+          : (sessionRecency ?? activityRecency),
+      selection,
+    });
+  }
+  return options;
+}
+
 export function UnifiedProjectSelector({
   value,
   onChange,
@@ -781,35 +831,15 @@ export function UnifiedProjectSelectorView({
         lastUsedAt: latestMessageAtByRepo?.get(repository.fullName),
       });
     }
-    if (gitlabMachineId) {
-      for (const repo of gitlabRepositories ?? []) {
-        const hostLabel =
-          repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
-            ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
-            : undefined;
-        const repoKey = remoteRepoKey(repo.remoteRepo);
-        const selection: Exclude<UnifiedProjectSelection, { kind: 'none' }> = {
-          kind: 'gitlab',
-          machineId: gitlabMachineId,
-          remoteRepo: repo.remoteRepo,
-          defaultBranch: repo.defaultBranch ?? undefined,
-        };
-        const sessionRecency = latestMessageAtByGitLabRepo?.get(repoKey);
-        const activityRecency = repo.lastActivityAt
-          ? Date.parse(repo.lastActivityAt) || undefined
-          : undefined;
-        combined.push({
-          value: getUnifiedProjectSelectionValue(selection)!,
-          label: repo.remoteRepo.repoPath,
-          description: hostLabel,
-          icon: <GitLabIcon {...stylex.props(styles.ownerGlyph)} />,
-          selection,
-          lastUsedAt:
-            sessionRecency !== undefined && activityRecency !== undefined
-              ? Math.max(sessionRecency, activityRecency)
-              : (sessionRecency ?? activityRecency),
-        });
-      }
+    for (const option of buildUnifiedGitLabProjectOptions({
+      machineId: gitlabMachineId,
+      repositories: gitlabRepositories,
+      latestMessageAtByGitLabRepo,
+    })) {
+      combined.push({
+        ...option,
+        icon: <GitLabIcon {...stylex.props(styles.ownerGlyph)} />,
+      });
     }
     return combined.sort(compareUnifiedProjectOptions);
   }, [

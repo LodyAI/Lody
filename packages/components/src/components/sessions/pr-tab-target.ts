@@ -1,7 +1,7 @@
 import {
   DEFAULT_GITLAB_BASE_URL,
   getSessionPullRequestLegacyFields,
-  machineSupportsGitHostMrControl,
+  machineSupportsGitHostControl,
   normalizeGitHostBaseUrl,
   normalizeRepoPathSegments,
   parsePullRequestUrl,
@@ -35,28 +35,6 @@ export type ActivePrTab = SelectedPrTab & {
   /** True when this PR/MR is the session's current primary work PR/MR. */
   isCurrentWorkPr: boolean;
 };
-
-export function normalizePrTarget(input: {
-  provider?: GitHostKind;
-  baseUrl?: string | null;
-  repoFullName: string;
-  prNumber: number;
-}): PrTarget {
-  const normalizedBase = normalizeOptionalBaseUrl(input.baseUrl);
-  if (input.provider === 'gitlab' || (!input.provider && normalizedBase)) {
-    return {
-      provider: 'gitlab',
-      baseUrl: normalizedBase ?? DEFAULT_GITLAB_BASE_URL,
-      repoFullName: input.repoFullName,
-      prNumber: input.prNumber,
-    };
-  }
-  return {
-    provider: 'github',
-    repoFullName: input.repoFullName,
-    prNumber: input.prNumber,
-  };
-}
 
 export function prTabKey(target: PrTarget): string {
   if (target.provider === 'gitlab') {
@@ -102,10 +80,10 @@ export function prViewToSelectedTab(view: SessionPullRequestView): SelectedPrTab
 export function canMachineHandleGitLabMrRpc(
   machineId: MachineId | null | undefined,
   onlineStatus: string | undefined,
-  machine: Parameters<typeof machineSupportsGitHostMrControl>[0]
+  machine: Parameters<typeof machineSupportsGitHostControl>[0]
 ): boolean {
   return Boolean(
-    machineId && onlineStatus !== 'offline' && machineSupportsGitHostMrControl(machine)
+    machineId && onlineStatus !== 'offline' && machineSupportsGitHostControl(machine, 2)
   );
 }
 
@@ -160,7 +138,6 @@ export function matchesPrTabUrl(
     const tabBase = normalizeOptionalBaseUrl(tab.baseUrl) ?? DEFAULT_GITLAB_BASE_URL;
     if (normalizedUrlBase !== tabBase) return false;
   } else if (urlPrRepo && tab.provider === 'gitlab') {
-    // An explicit `prRepo` without `prBaseUrl` identifies a GitHub PR, not a GitLab MR.
     return false;
   }
   return true;
@@ -214,10 +191,10 @@ export function resolveActivePrTab({
     );
     const isCurrentWorkPr = Boolean(
       latestPr &&
-      latestPrNumber === prNumber &&
-      latestPrRepoFullName &&
-      latestPrRepoFullName.toLowerCase() === normalizedRepo &&
-      matchHost(latestPr)
+        latestPrNumber === prNumber &&
+        latestPrRepoFullName &&
+        latestPrRepoFullName.toLowerCase() === normalizedRepo &&
+        matchHost(latestPr)
     );
     const canonicalRepo =
       associatedMatch?.repoFullName ??
@@ -256,17 +233,36 @@ export function resolveActivePrTab({
     };
   };
 
+  const buildFromSelected = (tab: SelectedPrTab): ActivePrTab =>
+    buildPrTab(
+      tab.repoFullName,
+      tab.prNumber,
+      tab.headCommitSha,
+      tab.provider,
+      tab.provider === 'gitlab' ? tab.baseUrl : undefined
+    );
+
+  const buildFromMeta = (
+    repoFullName: string,
+    prNumber: number,
+    meta: SessionPullRequestMeta,
+    overrideBaseUrl?: string
+  ): ActivePrTab => {
+    const inferred = inferProviderAndBaseUrlFromMeta(meta);
+    return buildPrTab(
+      repoFullName,
+      prNumber,
+      getSessionPullRequestLegacyFields(meta).headCommitSha,
+      inferred.provider,
+      overrideBaseUrl ?? inferred.baseUrl
+    );
+  };
+
   if (
     selectedPrTab &&
     (urlPrNumber == null || matchesPrTabUrl(selectedPrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl))
   ) {
-    return buildPrTab(
-      selectedPrTab.repoFullName,
-      selectedPrTab.prNumber,
-      selectedPrTab.headCommitSha,
-      selectedPrTab.provider,
-      selectedPrTab.provider === 'gitlab' ? selectedPrTab.baseUrl : undefined
-    );
+    return buildFromSelected(selectedPrTab);
   }
 
   if (urlPrNumber != null) {
@@ -280,61 +276,27 @@ export function resolveActivePrTab({
       );
     }
     if (latestPr && latestPrNumber === urlPrNumber && latestPrRepoFullName) {
-      const inferred = inferProviderAndBaseUrlFromMeta(latestPr);
-      return buildPrTab(
-        latestPrRepoFullName,
-        latestPrNumber,
-        getSessionPullRequestLegacyFields(latestPr).headCommitSha,
-        inferred.provider,
-        urlPrBaseUrl ?? inferred.baseUrl
-      );
+      return buildFromMeta(latestPrRepoFullName, latestPrNumber, latestPr, urlPrBaseUrl);
     }
     const byNumber = associatedPrViews.find(
       (view) => view.number === urlPrNumber && view.repoFullName
     );
     if (byNumber && byNumber.repoFullName && byNumber.number != null) {
-      const inferred = inferProviderAndBaseUrlFromMeta(byNumber.pr);
-      return buildPrTab(
-        byNumber.repoFullName,
-        byNumber.number,
-        getSessionPullRequestLegacyFields(byNumber.pr).headCommitSha,
-        inferred.provider,
-        urlPrBaseUrl ?? inferred.baseUrl
-      );
+      return buildFromMeta(byNumber.repoFullName, byNumber.number, byNumber.pr, urlPrBaseUrl);
     }
   }
 
   if (selectedPrTab) {
-    return buildPrTab(
-      selectedPrTab.repoFullName,
-      selectedPrTab.prNumber,
-      selectedPrTab.headCommitSha,
-      selectedPrTab.provider,
-      selectedPrTab.provider === 'gitlab' ? selectedPrTab.baseUrl : undefined
-    );
+    return buildFromSelected(selectedPrTab);
   }
 
   if (latestPr && latestPrRepoFullName && latestPrNumber != null) {
-    const inferred = inferProviderAndBaseUrlFromMeta(latestPr);
-    return buildPrTab(
-      latestPrRepoFullName,
-      latestPrNumber,
-      getSessionPullRequestLegacyFields(latestPr).headCommitSha,
-      inferred.provider,
-      inferred.baseUrl
-    );
+    return buildFromMeta(latestPrRepoFullName, latestPrNumber, latestPr);
   }
 
   const fallback = associatedPrViews.find((view) => view.repoFullName && view.number != null);
   if (fallback && fallback.repoFullName && fallback.number != null) {
-    const inferred = inferProviderAndBaseUrlFromMeta(fallback.pr);
-    return buildPrTab(
-      fallback.repoFullName,
-      fallback.number,
-      getSessionPullRequestLegacyFields(fallback.pr).headCommitSha,
-      inferred.provider,
-      inferred.baseUrl
-    );
+    return buildFromMeta(fallback.repoFullName, fallback.number, fallback.pr);
   }
 
   return null;

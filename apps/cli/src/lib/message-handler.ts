@@ -20,7 +20,6 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isContainedSession,
-  normalizeRemoteRepoRef,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
@@ -373,7 +372,6 @@ import {
 import { deriveRepoIdFromGitHubRepo } from '@/utils/github';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
 import {
-  deriveRepoIdFromGitLabRepo,
   deriveRepoIdFromLocalProjectPath,
   deriveWorktreeRepoId,
   getWorktreeHostPathFromDotlodyPath,
@@ -8423,13 +8421,10 @@ export class MessageHandler {
       }
     }
 
-    const repoFullName = resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim();
-    const managedRemoteRepoId =
-      project?.kind === 'gitlab'
-        ? deriveRepoIdFromGitLabRepo(project.remoteRepo)
-        : repoFullName
-          ? deriveRepoIdFromGitHubRepo(repoFullName)
-          : undefined;
+    const managedRemoteRepoId = deriveWorktreeRepoId({
+      project,
+      repoFullName: resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim(),
+    });
     if (managedRemoteRepoId) {
       const worktreeManager = getWorktreeManager({
         repoId: managedRemoteRepoId,
@@ -8449,7 +8444,7 @@ export class MessageHandler {
       }
 
       this.logCodeCollabDebug(
-        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${repoFullName ?? (project?.kind === 'gitlab' ? project.remoteRepo.repoPath : managedRemoteRepoId)}`
+        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${managedRemoteRepoId}`
       );
       const waited = await waitForSessionWorkspaceRoot({
         targetSessionId: ownerSessionId,
@@ -14144,41 +14139,48 @@ export class MessageHandler {
     }
   }
 
-  private async listRegisteredLocalProjectsForGitHostDiscovery(): Promise<
-    Array<{ name: string; rootPath: string }>
+  private async listRegisteredLocalProjectsWithRootPaths(): Promise<
+    Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }>
   > {
     const projects = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId
     );
-    const result: Array<{ name: string; rootPath: string }> = [];
+    const result: Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }> = [];
     for (const [localProjectId, project] of Object.entries(projects)) {
+      // Legacy machine meta is not validated on read, so a row can omit rootPath.
       const rootPath = (project as { rootPath?: unknown } | undefined)?.rootPath;
       if (typeof rootPath !== 'string' || !rootPath.trim()) continue;
       const rawName = (project as { name?: unknown } | undefined)?.name;
       const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : localProjectId;
-      result.push({ name, rootPath: rootPath.trim() });
+      result.push({
+        localProjectId: localProjectId as LocalProjectId,
+        name,
+        rootPath: rootPath.trim(),
+      });
     }
     return result;
+  }
+
+  private async listRegisteredLocalProjectsForGitHostDiscovery(): Promise<
+    Array<{ name: string; rootPath: string }>
+  > {
+    return (await this.listRegisteredLocalProjectsWithRootPaths()).map(({ name, rootPath }) => ({
+      name,
+      rootPath,
+    }));
   }
 
   private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
     Record<LocalProjectId, string>
   > {
-    const projects = await readMachineLocalProjects(
-      this.workspaceDocument.repo,
-      this.workspaceId,
-      this.machineId
-    );
     const rootPaths: Record<string, string> = {};
-    for (const [localProjectId, project] of Object.entries(projects)) {
-      // Legacy machine meta is not validated on read, so a row can omit rootPath.
-      const rootPath = (project as { rootPath?: unknown } | undefined)?.rootPath;
-      if (typeof rootPath !== 'string') continue;
-      const trimmed = rootPath.trim();
-      if (!trimmed) continue;
-      rootPaths[localProjectId] = trimmed;
+    for (const {
+      localProjectId,
+      rootPath,
+    } of await this.listRegisteredLocalProjectsWithRootPaths()) {
+      rootPaths[localProjectId] = rootPath;
     }
     return rootPaths as Record<LocalProjectId, string>;
   }

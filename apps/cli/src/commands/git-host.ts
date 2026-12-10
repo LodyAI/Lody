@@ -6,9 +6,13 @@ import {
   type MachineGitHostControlResult,
   type MachineGitHostSummary,
 } from '@lody/shared';
+import { printJson, runOneShotCommand } from '@/lib/command-runtime';
 import { GitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 
 async function readStdinTrimmed(): Promise<string> {
+  if (process.stdin.isTTY) {
+    throw new Error('Expected token on stdin (pipe it in rather than running interactively).');
+  }
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer));
@@ -40,21 +44,30 @@ function formatHostLine(host: MachineGitHostSummary): string {
     .join('  ');
 }
 
-async function runControl(
-  operation: MachineGitHostControlOperation
-): Promise<Extract<MachineGitHostControlResult, { ok: true }> | null> {
-  const service = new GitHostService();
-  try {
-    const result = await handleMachineGitHostControl(operation, service);
-    if (!result.ok) {
-      console.error(result.error);
-      process.exitCode = 1;
-      return null;
-    }
-    return result;
-  } finally {
-    await service.dispose();
-  }
+async function runGitHostAction(
+  options: { json?: boolean },
+  operation: MachineGitHostControlOperation,
+  onSuccess: (result: Extract<MachineGitHostControlResult, { ok: true }>) => void
+): Promise<void> {
+  await runOneShotCommand(
+    'git-host',
+    { json: options.json },
+    async () => {
+      const service = new GitHostService();
+      try {
+        const result = await handleMachineGitHostControl(operation, service);
+        if (!result.ok) {
+          console.error(result.error);
+          process.exitCode = 1;
+          return;
+        }
+        onSuccess(result);
+      } finally {
+        await service.dispose();
+      }
+    },
+    { localOnly: true }
+  );
 }
 
 export const gitHostCommand = new Command('git-host').description(
@@ -67,25 +80,25 @@ gitHostCommand
   .option('--probe', 'Probe live connectivity and authentication for each host')
   .option('--json', 'Output as JSON')
   .action(async (options: { probe?: boolean; json?: boolean }) => {
-    const result = await runControl({
-      action: 'list',
-      probe: Boolean(options.probe),
-      forceRefresh: true,
-    });
-    if (!result) return;
-    const hosts = result.hosts ?? [];
-    if (options.json) {
-      console.log(JSON.stringify(hosts, null, 2));
-      return;
-    }
-    if (hosts.length === 0) {
-      console.log('No Git hosts configured.');
-      return;
-    }
-    for (const host of hosts) {
-      console.log(formatHostLine(host));
-      if (host.lastError) console.log(`  error: ${host.lastError}`);
-    }
+    await runGitHostAction(
+      options,
+      { action: 'list', probe: Boolean(options.probe), forceRefresh: true },
+      (result) => {
+        const hosts = result.hosts ?? [];
+        if (options.json) {
+          printJson(hosts);
+          return;
+        }
+        if (hosts.length === 0) {
+          console.log('No Git hosts configured.');
+          return;
+        }
+        for (const host of hosts) {
+          console.log(formatHostLine(host));
+          if (host.lastError) console.log(`  error: ${host.lastError}`);
+        }
+      }
+    );
   });
 
 gitHostCommand
@@ -159,32 +172,35 @@ gitHostCommand
               ...(options.insecureSkipVerify ? { insecureSkipVerify: true } : {}),
             }
           : undefined;
-      const result = await runControl({
-        action: 'upsert',
-        input: {
-          kind: 'gitlab',
-          baseUrl: normalized,
-          ...(options.name ? { displayName: options.name } : {}),
-          ...(options.sshHost.length > 0 ? { sshHosts: options.sshHost } : {}),
-          authMode: parsedMode.data,
-          ...(options.envVar ? { envVar: options.envVar } : {}),
-          ...(tls ? { tls } : {}),
-          ...(token !== undefined ? { token } : {}),
+      await runGitHostAction(
+        options,
+        {
+          action: 'upsert',
+          input: {
+            kind: 'gitlab',
+            baseUrl: normalized,
+            ...(options.name ? { displayName: options.name } : {}),
+            ...(options.sshHost.length > 0 ? { sshHosts: options.sshHost } : {}),
+            authMode: parsedMode.data,
+            ...(options.envVar ? { envVar: options.envVar } : {}),
+            ...(tls ? { tls } : {}),
+            ...(token !== undefined ? { token } : {}),
+          },
         },
-      });
-      if (!result?.host) {
-        if (result) {
-          console.error('Failed to save Git host.');
-          process.exitCode = 1;
+        (result) => {
+          if (!result.host) {
+            console.error('Failed to save Git host.');
+            process.exitCode = 1;
+            return;
+          }
+          if (options.json) {
+            printJson(result.host);
+            return;
+          }
+          console.log(`Saved Git host: ${formatHostLine(result.host)}`);
+          if (result.host.lastError) console.log(`  warning: ${result.host.lastError}`);
         }
-        return;
-      }
-      if (options.json) {
-        console.log(JSON.stringify(result.host, null, 2));
-        return;
-      }
-      console.log(`Saved Git host: ${formatHostLine(result.host)}`);
-      if (result.host.lastError) console.log(`  warning: ${result.host.lastError}`);
+      );
     }
   );
 
@@ -193,33 +209,32 @@ gitHostCommand
   .description('Test connectivity and credentials for a configured Git host (id or URL)')
   .option('--json', 'Output as JSON')
   .action(async (target: string, options: { json?: boolean }) => {
-    const result = await runControl({ action: 'test', instanceId: target });
-    const tr = result?.testResult;
-    if (!tr) {
-      if (result) {
+    await runGitHostAction(options, { action: 'test', instanceId: target }, (result) => {
+      const tr = result.testResult;
+      if (!tr) {
         console.error('Failed to test Git host.');
         process.exitCode = 1;
+        return;
       }
-      return;
-    }
-    if (options.json) {
-      console.log(JSON.stringify(tr, null, 2));
-    } else {
-      console.log(
-        [
-          `status=${tr.status}`,
-          tr.account ? `account=@${tr.account}` : null,
-          tr.serverVersion ? `version=${tr.serverVersion}` : null,
-          tr.graphqlSupported !== undefined
-            ? `api=${tr.graphqlSupported ? 'graphql' : 'rest-v4'}`
-            : null,
-        ]
-          .filter(Boolean)
-          .join('  ')
-      );
-      if (tr.error) console.error(`error: ${tr.error}`);
-    }
-    if (!tr.ok) process.exitCode = 1;
+      if (options.json) {
+        printJson(tr);
+      } else {
+        console.log(
+          [
+            `status=${tr.status}`,
+            tr.account ? `account=@${tr.account}` : null,
+            tr.serverVersion ? `version=${tr.serverVersion}` : null,
+            tr.graphqlSupported !== undefined
+              ? `api=${tr.graphqlSupported ? 'graphql' : 'rest-v4'}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join('  ')
+        );
+        if (tr.error) console.error(`error: ${tr.error}`);
+      }
+      if (!tr.ok) process.exitCode = 1;
+    });
   });
 
 gitHostCommand
@@ -228,31 +243,35 @@ gitHostCommand
   .option('--no-probe', 'Skip live connectivity probes')
   .option('--json', 'Output as JSON')
   .action(async (options: { probe?: boolean; json?: boolean }) => {
-    const result = await runControl({ action: 'discover', probe: options.probe !== false });
-    if (!result) return;
-    const discovered = result.discovered ?? [];
-    if (options.json) {
-      console.log(JSON.stringify(discovered, null, 2));
-      return;
-    }
-    if (discovered.length === 0) {
-      console.log('No self-hosted GitLab candidates discovered.');
-      return;
-    }
-    for (const item of discovered) {
-      console.log(
-        [
-          item.baseUrl,
-          `probe=${item.probeStatus}`,
-          `sources=${item.sources.join(',')}`,
-          item.sshHosts.length ? `ssh=${item.sshHosts.join(',')}` : null,
-          item.serverVersion ? `version=${item.serverVersion}` : null,
-          item.alreadyConfigured ? '[configured]' : null,
-        ]
-          .filter(Boolean)
-          .join('  ')
-      );
-    }
+    await runGitHostAction(
+      options,
+      { action: 'discover', probe: options.probe !== false },
+      (result) => {
+        const discovered = result.discovered ?? [];
+        if (options.json) {
+          printJson(discovered);
+          return;
+        }
+        if (discovered.length === 0) {
+          console.log('No self-hosted GitLab candidates discovered.');
+          return;
+        }
+        for (const item of discovered) {
+          console.log(
+            [
+              item.baseUrl,
+              `probe=${item.probeStatus}`,
+              `sources=${item.sources.join(',')}`,
+              item.sshHosts.length ? `ssh=${item.sshHosts.join(',')}` : null,
+              item.serverVersion ? `version=${item.serverVersion}` : null,
+              item.alreadyConfigured ? '[configured]' : null,
+            ]
+              .filter(Boolean)
+              .join('  ')
+          );
+        }
+      }
+    );
   });
 
 gitHostCommand
@@ -260,15 +279,15 @@ gitHostCommand
   .description('Remove a manually configured Git host instance and its stored token')
   .option('--json', 'Output as JSON')
   .action(async (instanceId: string, options: { json?: boolean }) => {
-    const result = await runControl({ action: 'remove', instanceId });
-    if (!result) return;
-    if (options.json) {
-      console.log(JSON.stringify({ removed: Boolean(result.removed), instanceId }, null, 2));
-      return;
-    }
-    console.log(
-      result.removed
-        ? `Removed Git host: ${instanceId}`
-        : `No manual Git host configuration found for: ${instanceId}`
-    );
+    await runGitHostAction(options, { action: 'remove', instanceId }, (result) => {
+      if (options.json) {
+        printJson({ removed: Boolean(result.removed), instanceId });
+        return;
+      }
+      console.log(
+        result.removed
+          ? `Removed Git host: ${instanceId}`
+          : `No manual Git host configuration found for: ${instanceId}`
+      );
+    });
   });

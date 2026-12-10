@@ -506,6 +506,11 @@ export class PrPollScheduler {
     this.enqueue(async () => {
       if (!this.started) return;
       this.knownRepoScopes.clear();
+      for (const key of Array.from(this.lastAttemptAtMs.keys())) {
+        if (key.includes('gitlab|')) {
+          this.lastAttemptAtMs.delete(key);
+        }
+      }
       for (const runtime of this.workspaces.values()) {
         if (runtime.ready) {
           this.projectRuntimeEntries(runtime);

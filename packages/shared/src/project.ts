@@ -1,6 +1,7 @@
 import type { AgentConfigCliType, AgentType } from './ai';
 import {
   githubRemoteRepoRef,
+  isDefaultGitHubRemoteRepo,
   normalizeRemoteRepoRef,
   type GitLabRepoRef,
   type RemoteRepoRef,
@@ -208,15 +209,7 @@ export type LocalProjectMeta = {
 
 const DEFAULT_BASE_BRANCH = 'main';
 
-function getTrimmedBranch(value: unknown): string | undefined {
-  if (typeof value !== 'string') {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed ? trimmed : undefined;
-}
-
-function getTrimmedRepoFullName(value: unknown): string | undefined {
+function getTrimmedNonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     return undefined;
   }
@@ -228,7 +221,7 @@ export function getProjectRefBranch(project: unknown): string | undefined {
   if (!project || typeof project !== 'object') {
     return undefined;
   }
-  return getTrimmedBranch((project as { branch?: unknown }).branch);
+  return getTrimmedNonEmptyString((project as { branch?: unknown }).branch);
 }
 
 export function resolveProjectGitHubRepo(project: unknown): string | undefined {
@@ -242,13 +235,13 @@ export function resolveProjectGitHubRepo(project: unknown): string | undefined {
     remoteRepo?: unknown;
   };
   if (typedProject.kind === 'github') {
-    return getTrimmedRepoFullName(typedProject.repoFullName);
+    return getTrimmedNonEmptyString(typedProject.repoFullName);
   }
   if (typedProject.kind === 'local') {
-    const direct = getTrimmedRepoFullName(typedProject.githubRepoFullName);
+    const direct = getTrimmedNonEmptyString(typedProject.githubRepoFullName);
     if (direct) return direct;
     const remoteRepo = normalizeRemoteRepoRef(typedProject.remoteRepo);
-    if (remoteRepo?.provider === 'github' && remoteRepo.baseUrl === 'https://github.com') {
+    if (isDefaultGitHubRemoteRepo(remoteRepo)) {
       return remoteRepo.repoPath;
     }
   }
@@ -266,7 +259,7 @@ export function resolveProjectRemoteRepo(project: unknown): RemoteRepoRef | unde
     remoteRepo?: unknown;
   };
   if (typedProject.kind === 'github') {
-    const repoFullName = getTrimmedRepoFullName(typedProject.repoFullName);
+    const repoFullName = getTrimmedNonEmptyString(typedProject.repoFullName);
     return repoFullName ? githubRemoteRepoRef(repoFullName) : undefined;
   }
   if (typedProject.kind === 'gitlab') {
@@ -276,7 +269,7 @@ export function resolveProjectRemoteRepo(project: unknown): RemoteRepoRef | unde
   if (typedProject.kind === 'local') {
     const explicit = normalizeRemoteRepoRef(typedProject.remoteRepo);
     if (explicit) return explicit;
-    const githubRepo = getTrimmedRepoFullName(typedProject.githubRepoFullName);
+    const githubRepo = getTrimmedNonEmptyString(typedProject.githubRepoFullName);
     return githubRepo ? githubRemoteRepoRef(githubRepo) : undefined;
   }
   return undefined;
@@ -302,7 +295,7 @@ export function resolveProjectRepoLabel(
 ): string | undefined {
   const remote = resolveProjectRemoteRepo(project);
   if (remote) return remote.repoPath;
-  return getTrimmedRepoFullName(legacyRepoFullName);
+  return getTrimmedNonEmptyString(legacyRepoFullName);
 }
 
 /**
@@ -323,9 +316,9 @@ export function resolveProjectFromSessionMeta(
   defaultBranch = 'main'
 ): ProjectRef | undefined {
   const resolvedDefaultBranch =
-    (typeof preferredBranch === 'string' && preferredBranch.trim()) ||
-    meta?.baseBranch?.trim() ||
-    meta?.branchName?.trim() ||
+    getTrimmedNonEmptyString(preferredBranch) ??
+    getTrimmedNonEmptyString(meta?.baseBranch) ??
+    getTrimmedNonEmptyString(meta?.branchName) ??
     defaultBranch;
 
   const rawProject = meta?.project as
@@ -344,42 +337,33 @@ export function resolveProjectFromSessionMeta(
     | undefined;
 
   if (rawProject?.kind === 'github') {
-    const repoFullName = getTrimmedRepoFullName(rawProject.repoFullName);
+    const repoFullName = getTrimmedNonEmptyString(rawProject.repoFullName);
     if (!repoFullName) return undefined;
-    const projectBranch =
-      typeof rawProject.branch === 'string' && rawProject.branch.trim()
-        ? rawProject.branch.trim()
-        : resolvedDefaultBranch;
+    const projectBranch = getTrimmedNonEmptyString(rawProject.branch) ?? resolvedDefaultBranch;
     return { kind: 'github', repoFullName, branch: projectBranch };
   }
 
   if (rawProject?.kind === 'gitlab') {
     const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
     if (!remoteRepo || remoteRepo.provider !== 'gitlab') return undefined;
-    const projectBranch =
-      typeof rawProject.branch === 'string' && rawProject.branch.trim()
-        ? rawProject.branch.trim()
-        : resolvedDefaultBranch;
+    const projectBranch = getTrimmedNonEmptyString(rawProject.branch) ?? resolvedDefaultBranch;
     return { kind: 'gitlab', remoteRepo, branch: projectBranch };
   }
 
   if (rawProject?.kind === 'local') {
-    if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
+    const localProjectId = getTrimmedNonEmptyString(rawProject.localProjectId);
+    if (!localProjectId) {
       return undefined;
     }
     const projectBranch =
-      typeof rawProject.branch === 'string' && rawProject.branch.trim()
-        ? rawProject.branch.trim()
-        : typeof preferredBranch === 'string' && preferredBranch.trim()
-          ? preferredBranch.trim()
-          : undefined;
+      getTrimmedNonEmptyString(rawProject.branch) ?? getTrimmedNonEmptyString(preferredBranch);
     const githubRepoFullName =
-      getTrimmedRepoFullName(rawProject.githubRepoFullName) ??
-      getTrimmedRepoFullName(meta?.repoFullName);
+      getTrimmedNonEmptyString(rawProject.githubRepoFullName) ??
+      getTrimmedNonEmptyString(meta?.repoFullName);
     const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
     return {
       kind: 'local',
-      localProjectId: rawProject.localProjectId as LocalProjectId,
+      localProjectId: localProjectId as LocalProjectId,
       ...(githubRepoFullName ? { githubRepoFullName } : {}),
       ...(remoteRepo ? { remoteRepo } : {}),
       ...(projectBranch ? { branch: projectBranch } : {}),
@@ -389,7 +373,7 @@ export function resolveProjectFromSessionMeta(
     };
   }
 
-  const repoFullName = getTrimmedRepoFullName(meta?.repoFullName);
+  const repoFullName = getTrimmedNonEmptyString(meta?.repoFullName);
   if (!repoFullName) return undefined;
   return { kind: 'github', repoFullName, branch: resolvedDefaultBranch };
 }
@@ -428,8 +412,8 @@ export function isWorktreeSessionMeta(meta: WorktreeSessionMetaInput | null | un
     );
   }
   if (meta.project && typeof meta.project === 'object') {
-    const typedProject = meta.project as { kind?: unknown };
-    if (typedProject.kind === 'github' || typedProject.kind === 'gitlab') {
+    const typedProject = meta.project as ProjectRef;
+    if (isManagedRemoteProject(typedProject)) {
       return true;
     }
     if (typedProject.kind === 'local') {
@@ -439,7 +423,7 @@ export function isWorktreeSessionMeta(meta: WorktreeSessionMetaInput | null | un
   if (meta.isWorktree === true) {
     return true;
   }
-  return getTrimmedRepoFullName(meta.repoFullName) !== undefined;
+  return getTrimmedNonEmptyString(meta.repoFullName) !== undefined;
 }
 
 export function resolveBaseBranchPreference(options: {
@@ -448,10 +432,10 @@ export function resolveBaseBranchPreference(options: {
   project?: unknown;
   fallbackBranch?: string;
 }): string {
-  const fallback = getTrimmedBranch(options.fallbackBranch) ?? DEFAULT_BASE_BRANCH;
+  const fallback = getTrimmedNonEmptyString(options.fallbackBranch) ?? DEFAULT_BASE_BRANCH;
   return (
-    getTrimmedBranch(options.preferredBranch) ??
-    getTrimmedBranch(options.baseBranch) ??
+    getTrimmedNonEmptyString(options.preferredBranch) ??
+    getTrimmedNonEmptyString(options.baseBranch) ??
     getProjectRefBranch(options.project) ??
     fallback
   );

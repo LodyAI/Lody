@@ -122,12 +122,6 @@ export function classifyGitLabCiStatus(
   }
 }
 
-export function mapGitLabPipelineStatus(
-  status: string | null | undefined
-): SessionPullRequestCiState | null {
-  return classifyGitLabCiStatus(status)?.compactState ?? null;
-}
-
 export type GitLabMergeabilityClassification = {
   mergeable: boolean | null;
   mergeableState: GitHubMergeableState;
@@ -191,15 +185,6 @@ export function classifyGitLabMergeability(args: {
     default:
       return { mergeable: null, mergeableState: 'unknown', compactState: null };
   }
-}
-
-export function mapGitLabMergeState(args: {
-  detailedMergeStatus?: string | null;
-  mergeStatus?: string | null;
-  hasConflicts?: boolean | null;
-  draft?: boolean | null;
-}): SessionPullRequestMergeState | null {
-  return classifyGitLabMergeability(args).compactState;
 }
 
 export function parseResetOrRetryAfterMs(headers: Headers, nowMs: number): number | null {
@@ -325,16 +310,17 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
     headRefName,
     ...(headSha ? { headSha } : {}),
     updatedAt,
-    ciState: mapGitLabPipelineStatus(
-      typeof fields.pipelineStatus === 'string' ? fields.pipelineStatus : null
-    ),
-    mergeState: mapGitLabMergeState({
+    ciState:
+      classifyGitLabCiStatus(
+        typeof fields.pipelineStatus === 'string' ? fields.pipelineStatus : null
+      )?.compactState ?? null,
+    mergeState: classifyGitLabMergeability({
       detailedMergeStatus:
         typeof fields.detailedMergeStatus === 'string' ? fields.detailedMergeStatus : null,
       mergeStatus: typeof fields.mergeStatus === 'string' ? fields.mergeStatus : null,
       hasConflicts: typeof fields.hasConflicts === 'boolean' ? fields.hasConflicts : null,
       draft: draft || wip,
-    }),
+    }).compactState,
   };
 }
 

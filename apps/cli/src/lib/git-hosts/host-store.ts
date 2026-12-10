@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import {
   DEFAULT_GITHUB_BASE_URL,
   DEFAULT_GITLAB_BASE_URL,
@@ -17,11 +17,15 @@ import {
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
-import { writePrivateCredentialFile } from '@/lib/private-credential-file';
+import { writeFileAtomicSync, writePrivateCredentialFile } from '@/lib/private-credential-file';
 import type { ResolvedPollCredential } from '@/lib/pr-poller/pr-poll-provider';
 import { toShared } from '@/platform/process-options';
 import type { GitLabInstanceConfig } from './gitlab-protocol';
 import type { GitLabTransport } from './gitlab-transport';
+
+export type ResolvedGitLabCredential = ResolvedPollCredential & {
+  readonly viewerUserId: string | null;
+};
 
 const CONFIG_FILE_NAME = 'git-hosts.json';
 const CREDENTIALS_FILE_NAME = 'git-host-credentials.json';
@@ -46,7 +50,7 @@ export type DiscoveredGlabHost = {
 };
 
 export type UpsertGitHostInstanceInput = {
-  kind: GitHostKind;
+  kind: 'gitlab';
   baseUrl: string;
   displayName?: string;
   sshHosts?: string[];
@@ -79,68 +83,26 @@ const BUILTIN_INSTANCES: readonly GitLabInstanceConfig[] = [
   },
 ];
 
-function stripYamlScalar(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
-  }
-  const commentIdx = trimmed.indexOf(' #');
-  return (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
-}
-
 export function parseGlabConfigYaml(content: string): DiscoveredGlabHost[] {
-  const lines = content.split(/\r?\n/);
-  let inHosts = false;
-  let hostsIndent = -1;
-  let currentHost: string | null = null;
-  let hostIndent = -1;
-  const hostEntries = new Map<string, Record<string, string>>();
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const indent = rawLine.length - rawLine.trimStart().length;
-
-    if (!inHosts) {
-      if (indent === 0 && /^hosts\s*:\s*$/.test(trimmed)) {
-        inHosts = true;
-        hostsIndent = indent;
-      }
-      continue;
-    }
-    if (indent <= hostsIndent) break;
-
-    if (hostIndent === -1 || indent === hostIndent) {
-      const hostMatch = /^([^#\s][^#]*?)\s*:\s*(?:#.*)?$/.exec(trimmed);
-      if (hostMatch) {
-        hostIndent = indent;
-        currentHost = stripYamlScalar(hostMatch[1] ?? '');
-        if (currentHost && !hostEntries.has(currentHost)) {
-          hostEntries.set(currentHost, {});
-        }
-      }
-      continue;
-    }
-
-    if (currentHost && indent > hostIndent) {
-      const kvMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(trimmed);
-      if (kvMatch) {
-        const key = kvMatch[1]!;
-        const value = stripYamlScalar(kvMatch[2] ?? '');
-        const entry = hostEntries.get(currentHost);
-        if (entry && value) entry[key] = value;
-      }
-    }
+  let doc: unknown;
+  try {
+    doc = parseYaml(content);
+  } catch {
+    return [];
   }
+  if (!doc || typeof doc !== 'object') return [];
+  const hosts = (doc as { hosts?: unknown }).hosts;
+  if (!hosts || typeof hosts !== 'object' || Array.isArray(hosts)) return [];
 
   const results: DiscoveredGlabHost[] = [];
-  for (const [rawHost, props] of hostEntries.entries()) {
-    const protocol = props.api_protocol?.toLowerCase() === 'http' ? 'http' : 'https';
-    const apiHost = (props.api_host || rawHost).replace(/^https?:\/\//i, '').replace(/\/+$/g, '');
-    const subfolder = (props.subfolder || '').replace(/^\/+|\/+$/g, '');
+  for (const [rawHostKey, rawProps] of Object.entries(hosts as Record<string, unknown>)) {
+    const rawHost = rawHostKey.trim();
+    if (!rawHost || !rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) continue;
+    const props = rawProps as Record<string, unknown>;
+    const str = (key: string): string => (typeof props[key] === 'string' ? props[key].trim() : '');
+    const protocol = str('api_protocol').toLowerCase() === 'http' ? 'http' : 'https';
+    const apiHost = (str('api_host') || rawHost).replace(/^https?:\/\//i, '').replace(/\/+$/g, '');
+    const subfolder = str('subfolder').replace(/^\/+|\/+$/g, '');
     const baseUrl = normalizeGitHostBaseUrl(
       subfolder ? `${protocol}://${apiHost}/${subfolder}` : `${protocol}://${apiHost}`
     );
@@ -148,6 +110,7 @@ export function parseGlabConfigYaml(content: string): DiscoveredGlabHost[] {
 
     const sshHosts =
       rawHost.toLowerCase() !== apiHost.toLowerCase() ? [rawHost.toLowerCase()] : undefined;
+    const token = str('token');
     results.push({
       rawHost,
       config: {
@@ -158,7 +121,7 @@ export function parseGlabConfigYaml(content: string): DiscoveredGlabHost[] {
         ...(sshHosts ? { sshHosts } : {}),
         authMode: 'cli',
       },
-      ...(props.token ? { inlineToken: props.token } : {}),
+      ...(token ? { inlineToken: token } : {}),
     });
   }
   return results;
@@ -259,22 +222,7 @@ function normalizePersistedConfig(value: unknown): GitLabInstanceConfig | null {
 function writeConfigFileAtomic(filePath: string, payload: string): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform === 'win32') {
-    fs.writeFileSync(filePath, payload, 'utf8');
-    return;
-  }
-  const tmp = `${filePath}.${randomBytes(12).toString('hex')}.tmp`;
-  const fd = fs.openSync(tmp, 'wx', 0o644);
-  try {
-    try {
-      fs.writeFileSync(fd, payload, 'utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, filePath);
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
+  writeFileAtomicSync(filePath, payload, 0o644);
 }
 
 const defaultReadFileText = (filePath: string): string | null => {
@@ -362,33 +310,51 @@ export class GitHostStore {
     }
   }
 
-  private readManualConfigs(): GitLabInstanceConfig[] {
-    const mtimeMs = readMtimeMs(this.configPath);
-    if (this.configCache && this.configCache.mtimeMs === mtimeMs) {
-      return this.configCache.data;
-    }
+  private readCachedJsonFile<T>(
+    filePath: string,
+    cache: CachedFile<T> | null,
+    setCache: (next: CachedFile<T>) => void,
+    empty: () => T,
+    parse: (raw: unknown) => T
+  ): T {
+    const mtimeMs = readMtimeMs(filePath);
+    if (cache && cache.mtimeMs === mtimeMs) return cache.data;
     if (mtimeMs === null) {
-      this.configCache = { mtimeMs: null, data: [] };
-      return [];
+      const data = empty();
+      setCache({ mtimeMs: null, data });
+      return data;
     }
     try {
-      const parsed = JSON.parse(
-        fs.readFileSync(this.configPath, 'utf8')
-      ) as Partial<PersistedGitHostsFile>;
-      const deduped = new Map<string, GitLabInstanceConfig>();
-      if (Array.isArray(parsed.instances)) {
-        for (const item of parsed.instances) {
-          const normalized = normalizePersistedConfig(item);
-          if (normalized) deduped.set(normalized.id, normalized);
-        }
-      }
-      const data = [...deduped.values()];
-      this.configCache = { mtimeMs, data };
+      const data = parse(JSON.parse(fs.readFileSync(filePath, 'utf8')));
+      setCache({ mtimeMs, data });
       return data;
     } catch {
-      this.configCache = { mtimeMs, data: [] };
-      return [];
+      const data = empty();
+      setCache({ mtimeMs, data });
+      return data;
     }
+  }
+
+  private readManualConfigs(): GitLabInstanceConfig[] {
+    return this.readCachedJsonFile(
+      this.configPath,
+      this.configCache,
+      (next) => {
+        this.configCache = next;
+      },
+      () => [],
+      (raw) => {
+        const parsed = raw as Partial<PersistedGitHostsFile>;
+        const deduped = new Map<string, GitLabInstanceConfig>();
+        if (Array.isArray(parsed.instances)) {
+          for (const item of parsed.instances) {
+            const normalized = normalizePersistedConfig(item);
+            if (normalized) deduped.set(normalized.id, normalized);
+          }
+        }
+        return [...deduped.values()];
+      }
+    );
   }
 
   private writeManualConfigs(instances: GitLabInstanceConfig[]): void {
@@ -398,30 +364,24 @@ export class GitHostStore {
   }
 
   private readStoredTokens(): Record<string, string> {
-    const mtimeMs = readMtimeMs(this.credentialsPath);
-    if (this.tokensCache && this.tokensCache.mtimeMs === mtimeMs) {
-      return this.tokensCache.data;
-    }
-    if (mtimeMs === null) {
-      this.tokensCache = { mtimeMs: null, data: {} };
-      return {};
-    }
-    try {
-      const parsed = JSON.parse(
-        fs.readFileSync(this.credentialsPath, 'utf8')
-      ) as Partial<PersistedGitHostCredentialsFile>;
-      const clean: Record<string, string> = {};
-      if (parsed.tokens && typeof parsed.tokens === 'object') {
-        for (const [key, value] of Object.entries(parsed.tokens)) {
-          if (typeof value === 'string' && value.trim()) clean[key] = value.trim();
+    return this.readCachedJsonFile(
+      this.credentialsPath,
+      this.tokensCache,
+      (next) => {
+        this.tokensCache = next;
+      },
+      () => ({}),
+      (raw) => {
+        const parsed = raw as Partial<PersistedGitHostCredentialsFile>;
+        const clean: Record<string, string> = {};
+        if (parsed.tokens && typeof parsed.tokens === 'object') {
+          for (const [key, value] of Object.entries(parsed.tokens)) {
+            if (typeof value === 'string' && value.trim()) clean[key] = value.trim();
+          }
         }
+        return clean;
       }
-      this.tokensCache = { mtimeMs, data: clean };
-      return clean;
-    } catch {
-      this.tokensCache = { mtimeMs, data: {} };
-      return {};
-    }
+    );
   }
 
   private writeStoredTokens(tokens: Record<string, string>): void {
@@ -459,51 +419,48 @@ export class GitHostStore {
     return this.glabHostsCache;
   }
 
+  private mergeConfiguredInstances(forceRefreshDiscovery = false): Array<{
+    config: GitLabInstanceConfig;
+    source: GitHostInstanceSource;
+  }> {
+    const byId = new Map<string, { config: GitLabInstanceConfig; source: GitHostInstanceSource }>();
+    for (const builtin of BUILTIN_INSTANCES)
+      byId.set(builtin.id, { config: builtin, source: 'builtin' });
+    for (const discovered of this.listGlabHosts(forceRefreshDiscovery)) {
+      if (!byId.has(discovered.config.id)) {
+        byId.set(discovered.config.id, { config: discovered.config, source: 'cli' });
+      }
+    }
+    for (const manual of this.readManualConfigs()) {
+      byId.set(manual.id, { config: manual, source: 'manual' });
+    }
+    return [...byId.values()];
+  }
+
   /** Non-secret host list; never reads `git-host-credentials.json`. */
   listDescriptors(options?: { forceRefreshDiscovery?: boolean }): GitHostInstanceDescriptor[] {
-    const byId = new Map<string, GitHostInstanceDescriptor>();
-    for (const builtin of BUILTIN_INSTANCES) byId.set(builtin.id, builtin);
-    for (const discovered of this.listGlabHosts(options?.forceRefreshDiscovery === true)) {
-      if (!byId.has(discovered.config.id)) byId.set(discovered.config.id, discovered.config);
-    }
-    for (const manual of this.readManualConfigs()) byId.set(manual.id, manual);
-    if (!byId.has('github.com')) {
-      byId.set('github.com', {
+    const descriptors: GitHostInstanceDescriptor[] = this.mergeConfiguredInstances(
+      options?.forceRefreshDiscovery === true
+    ).map((item) => item.config);
+    if (!descriptors.some((item) => item.id === 'github.com')) {
+      descriptors.push({
         id: 'github.com',
         kind: 'github',
         baseUrl: DEFAULT_GITHUB_BASE_URL,
       });
     }
-    return [...byId.values()];
+    return descriptors;
   }
 
   listEntries(options?: { forceRefreshDiscovery?: boolean }): StoredGitHostEntry[] {
     const tokens = this.readStoredTokens();
-    const byId = new Map<string, StoredGitHostEntry>();
-    for (const builtin of BUILTIN_INSTANCES) {
-      byId.set(builtin.id, {
-        config: builtin,
-        source: 'builtin',
-        hasToken: Boolean(tokens[builtin.id]),
-      });
-    }
-    for (const discovered of this.listGlabHosts(options?.forceRefreshDiscovery === true)) {
-      if (!byId.has(discovered.config.id)) {
-        byId.set(discovered.config.id, {
-          config: discovered.config,
-          source: 'cli',
-          hasToken: Boolean(tokens[discovered.config.id]),
-        });
-      }
-    }
-    for (const manual of this.readManualConfigs()) {
-      byId.set(manual.id, {
-        config: manual,
-        source: 'manual',
-        hasToken: Boolean(tokens[manual.id]),
-      });
-    }
-    return [...byId.values()];
+    return this.mergeConfiguredInstances(options?.forceRefreshDiscovery === true).map(
+      ({ config, source }) => ({
+        config,
+        source,
+        hasToken: Boolean(tokens[config.id]),
+      })
+    );
   }
 
   findById(instanceId: string): StoredGitHostEntry | undefined {
@@ -617,37 +574,34 @@ export class GitHostStore {
     return token;
   }
 
+  /** Resolve the local token without performing any network `/api/v4/user` probe. */
+  async resolveRawToken(
+    instance: GitLabInstanceConfig
+  ): Promise<{ token: string; source: 'pat' | 'env' | 'glab' } | null> {
+    const env = this.deps.env ?? process.env;
+    if (instance.authMode === 'pat' || instance.authMode === 'auto') {
+      const stored = this.getStoredToken(instance.id);
+      if (stored) return { token: stored, source: 'pat' };
+    }
+    if (instance.authMode === 'env' || instance.authMode === 'auto') {
+      const fromEnv = resolveEnvGitLabToken(instance, env);
+      if (fromEnv) return { token: fromEnv, source: 'env' };
+    }
+    if (instance.authMode === 'cli' || instance.authMode === 'auto') {
+      const fromGlab = await this.resolveGlabToken(instance);
+      if (fromGlab) return { token: fromGlab, source: 'glab' };
+    }
+    return null;
+  }
+
   async resolveGitLabCredential(
     instance: GitLabInstanceConfig,
     transport: GitLabTransport,
     options?: { signal?: AbortSignal }
-  ): Promise<ResolvedPollCredential | null> {
-    const env = this.deps.env ?? process.env;
-    let token: string | null = null;
-    let source: 'pat' | 'env' | 'glab' | null = null;
-
-    if (instance.authMode === 'pat' || instance.authMode === 'auto') {
-      const stored = this.getStoredToken(instance.id);
-      if (stored) {
-        token = stored;
-        source = 'pat';
-      }
-    }
-    if (!token && (instance.authMode === 'env' || instance.authMode === 'auto')) {
-      const fromEnv = resolveEnvGitLabToken(instance, env);
-      if (fromEnv) {
-        token = fromEnv;
-        source = 'env';
-      }
-    }
-    if (!token && (instance.authMode === 'cli' || instance.authMode === 'auto')) {
-      const fromGlab = await this.resolveGlabToken(instance);
-      if (fromGlab) {
-        token = fromGlab;
-        source = 'glab';
-      }
-    }
-    if (!token || !source) return null;
+  ): Promise<ResolvedGitLabCredential | null> {
+    const raw = await this.resolveRawToken(instance);
+    if (!raw) return null;
+    const { token, source } = raw;
 
     const now = this.nowMs();
     const cachedViewer = this.viewerCache.get(instance.id);
@@ -669,6 +623,7 @@ export class GitHostStore {
       token,
       source,
       credentialScope: userId ? `${scopePrefix}:user:${userId}` : `${scopePrefix}:unidentified`,
+      viewerUserId: userId,
     };
   }
 

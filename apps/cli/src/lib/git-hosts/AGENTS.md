@@ -27,20 +27,27 @@ and `gitlab-transport.ts`.
 - **No product-cloud coupling.** GitLab and self-hosted Git hosts execute
   directly from the machine daemon and never depend on `CloudPort` or hosted
   GitHub webhook association; local-only and cloud builds behave identically.
-- **Per-instance TLS isolation and disposal.** Isolate custom `caFile` bundles
-  and `insecureSkipVerify` to per-instance undici `Agent` dispatchers cached by
-  `(caFile, mtimeMs, insecureSkipVerify)`; never mutate process-global TLS
-  settings. Clear an instance's cached dispatcher and fallback state on
-  `upsertInstance` and `removeInstance`. Every `GitHostService` owner must call
-  `dispose()` on shutdown (`LodyFleet.finishGlobalShutdownOnce()`, CLI
-  `lody git-host` commands, and tests).
+- **Per-instance TLS isolation, proxy preservation, and Effect Scope disposal.**
+  Isolate custom `caFile` bundles and `insecureSkipVerify` to per-instance undici
+  `Agent` / `ProxyAgent` dispatchers (honoring `resolveProxyUrl` so custom TLS
+  never bypasses corporate proxies), keyed by `(caFile, mtimeMs, insecureSkipVerify)`
+  with `statSync` before reading PEM files; never mutate process-global TLS
+  settings. Each cached dispatcher is owned by a forked Effect v4 `Scope` with a
+  bounded `close()` → `destroy()` finalizer so `dispose()` is idempotent,
+  race-safe, and never hangs on stalled sockets. Clear an instance's cached
+  dispatcher and fallback state on `upsertInstance` and `removeInstance`. Every
+  `GitHostService` owner must call `dispose()` on shutdown
+  (`LodyFleet.finishGlobalShutdownOnce()`, `runOneShotCommand` in `lody git-host`,
+  and tests).
 - **Scoped GraphQL → REST v4 and `/diffs` → `/changes` fallbacks.** Latch REST
   v4 fallback per instance only on GraphQL schema incompatibility or disabled
   endpoints (`404`/`405`), never on transient `403`, `429`, or network failures.
   Similarly, `fetchGitLabMrChanges` falls back from `/diffs` to legacy `/changes`
-  strictly on `GitLabHttpError` `404`/`405`, and all interactive MR RPCs go
-  through `GitLabTransport.restJson`/`restRaw` on the interactive semaphore lane
-  (isolated from background PR polling) with `401` credential invalidation.
+  strictly on `GitLabHttpError` `404`/`405`, all interactive MR RPCs go through
+  `GitLabTransport.restJson`/`restRaw` on the interactive semaphore lane
+  (isolated from background PR polling), and optional sub-requests
+  (`optionalRestJson`) must always rethrow `401` so `withAuthedGitLab`
+  invalidates expired tokens.
 - **Canonical protocol classifiers.** `classifyGitLabCiStatus` and
   `classifyGitLabMergeability` in `gitlab-protocol.ts` are the single source of
   truth for both background Info Bar polling and in-app MR review tabs; do not

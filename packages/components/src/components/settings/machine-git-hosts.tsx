@@ -324,10 +324,10 @@ function draftToInput(
 
 /**
  * Generation-fenced state hook for machine-local Git host RPCs.
- * Prevents stale `discover` / `list` responses from clobbering newer mutations
- * and suppresses state updates / toasts after unmount or machine switch.
+ * Keeps load-request spinner fencing separate from hosts-version fencing so a
+ * fast `discover` response never strands `loading === true`.
  */
-function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate) {
+export function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const [hosts, setHosts] = useState<MachineGitHostSummary[]>([]);
   const [discovered, setDiscovered] = useState<DiscoveredGitHostCandidate[]>([]);
@@ -339,17 +339,24 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
   const tRef = useRef(t);
   tRef.current = t;
   const activeRef = useRef(true);
-  const hostsGenRef = useRef(0);
-  const discoverGenRef = useRef(0);
+  const loadReqIdRef = useRef(0);
+  const hostsVersionRef = useRef(0);
+  const discoverReqIdRef = useRef(0);
 
   useEffect(() => {
     activeRef.current = true;
-    hostsGenRef.current += 1;
-    discoverGenRef.current += 1;
+    loadReqIdRef.current += 1;
+    hostsVersionRef.current += 1;
+    discoverReqIdRef.current += 1;
     return () => {
       activeRef.current = false;
     };
   }, [machineId]);
+
+  const applyHosts = useCallback((nextHosts: MachineGitHostSummary[]) => {
+    hostsVersionRef.current += 1;
+    setHosts(nextHosts);
+  }, []);
 
   const withBusy = useCallback(async <T,>(id: string, work: () => Promise<T>): Promise<T> => {
     setBusyIds((prev) => new Set(prev).add(id));
@@ -369,7 +376,8 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
   const loadHosts = useCallback(
     async (options?: { probe?: boolean; forceRefresh?: boolean }) => {
       if (!runtime || !enabled) return;
-      const gen = ++hostsGenRef.current;
+      const reqId = ++loadReqIdRef.current;
+      const versionAtStart = hostsVersionRef.current;
       setLoading(true);
       setLoadError(null);
       try {
@@ -378,43 +386,43 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
           ...(options?.probe ? { probe: true } : {}),
           ...(options?.forceRefresh ? { forceRefresh: true } : {}),
         });
-        if (!activeRef.current || gen !== hostsGenRef.current) return;
+        if (!activeRef.current || reqId !== loadReqIdRef.current) return;
         if (!result.ok) {
           setLoadError(
             result.error || tRef.current('settings.gitHosts.loadError', 'Failed to load Git hosts.')
           );
           return;
         }
-        setHosts(result.hosts ?? []);
+        if (hostsVersionRef.current === versionAtStart) {
+          applyHosts(result.hosts ?? []);
+        }
       } finally {
-        if (activeRef.current && gen === hostsGenRef.current) setLoading(false);
+        if (activeRef.current && reqId === loadReqIdRef.current) setLoading(false);
       }
     },
-    [enabled, machineId, runtime]
+    [applyHosts, enabled, machineId, runtime]
   );
 
   const scanDiscovered = useCallback(async () => {
     if (!runtime || !enabled) return;
-    const discoverGen = ++discoverGenRef.current;
-    const hostsGenAtStart = hostsGenRef.current;
+    const discoverReqId = ++discoverReqIdRef.current;
+    const versionAtStart = hostsVersionRef.current;
     setDiscovering(true);
     try {
       const result = await runtime.requestMachineGitHostControl(machineId, {
         action: 'discover',
         probe: true,
       });
-      if (!activeRef.current || discoverGen !== discoverGenRef.current) return;
+      if (!activeRef.current || discoverReqId !== discoverReqIdRef.current) return;
       if (!result.ok) return;
       setDiscovered(result.discovered ?? []);
-      // Only apply hosts from discover if no newer list/mutation landed meanwhile.
-      if (result.hosts && hostsGenRef.current === hostsGenAtStart) {
-        hostsGenRef.current += 1;
-        setHosts(result.hosts);
+      if (result.hosts && hostsVersionRef.current === versionAtStart) {
+        applyHosts(result.hosts);
       }
     } finally {
-      if (activeRef.current && discoverGen === discoverGenRef.current) setDiscovering(false);
+      if (activeRef.current && discoverReqId === discoverReqIdRef.current) setDiscovering(false);
     }
-  }, [enabled, machineId, runtime]);
+  }, [applyHosts, enabled, machineId, runtime]);
 
   useEffect(() => {
     void loadHosts();
@@ -431,13 +439,10 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
       if (!activeRef.current) return { ok: false as const, aborted: true as const };
       if (!result.ok) return { ok: false as const, error: result.error };
       invalidateGitLabMachineCache(machineId);
-      if (result.hosts) {
-        hostsGenRef.current += 1;
-        setHosts(result.hosts);
-      }
+      if (result.hosts) applyHosts(result.hosts);
       return { ok: true as const };
     },
-    [machineId, runtime]
+    [applyHosts, machineId, runtime]
   );
 
   const testDraft = useCallback(
@@ -499,10 +504,7 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
           );
           return;
         }
-        if (result.hosts) {
-          hostsGenRef.current += 1;
-          setHosts(result.hosts);
-        }
+        if (result.hosts) applyHosts(result.hosts);
         if (result.testResult?.ok) {
           toast.success(
             tRef.current('settings.gitHosts.testSuccess', 'Connected to {{host}}', {
@@ -517,7 +519,7 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
         }
       });
     },
-    [machineId, runtime, withBusy]
+    [applyHosts, machineId, runtime, withBusy]
   );
 
   const removeRow = useCallback(
@@ -537,10 +539,7 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
           return;
         }
         invalidateGitLabMachineCache(machineId);
-        if (result.hosts) {
-          hostsGenRef.current += 1;
-          setHosts(result.hosts);
-        }
+        if (result.hosts) applyHosts(result.hosts);
         toast.success(
           tRef.current('settings.gitHosts.removed', 'Removed {{host}}', {
             host: host.displayName ?? host.baseUrl,
@@ -548,7 +547,7 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
         );
       });
     },
-    [machineId, runtime, withBusy]
+    [applyHosts, machineId, runtime, withBusy]
   );
 
   const unconfiguredCandidates = useMemo(() => {
@@ -597,7 +596,22 @@ function GitHostEditorDialog({
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const patchDraft = (patch: Partial<EditorDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const mountedRef = useRef(true);
+  const testReqIdRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      testReqIdRef.current += 1;
+    };
+  }, []);
+
+  const patchDraft = (patch: Partial<EditorDraft>) => {
+    testReqIdRef.current += 1;
+    setFormError(null);
+    setTestResult(null);
+    setDraft((prev) => ({ ...prev, ...patch }));
+  };
   const busy = testing || saving;
   const isEdit = draft.mode.kind === 'edit';
   const hasExistingToken = draft.mode.kind === 'edit' && draft.mode.hasExistingToken;
@@ -607,6 +621,7 @@ function GitHostEditorDialog({
     (draft.insecureSkipVerify ? 1 : 0);
 
   const handleTest = async () => {
+    const reqId = ++testReqIdRef.current;
     setFormError(null);
     setTestResult(null);
     const built = draftToInput(draft);
@@ -617,6 +632,7 @@ function GitHostEditorDialog({
     setTesting(true);
     try {
       const res = await onTest(built.input);
+      if (!mountedRef.current || reqId !== testReqIdRef.current) return;
       if ('aborted' in res && res.aborted) return;
       if (!res.ok) {
         setFormError(res.error || t('settings.gitHosts.testFailed', 'Connection test failed.'));
@@ -624,7 +640,7 @@ function GitHostEditorDialog({
       }
       setTestResult(res.testResult);
     } finally {
-      setTesting(false);
+      if (mountedRef.current && reqId === testReqIdRef.current) setTesting(false);
     }
   };
 
@@ -638,6 +654,7 @@ function GitHostEditorDialog({
     setSaving(true);
     try {
       const res = await onSave(built.input);
+      if (!mountedRef.current) return;
       if ('aborted' in res && res.aborted) return;
       if (!res.ok) {
         setFormError(res.error || t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
@@ -646,7 +663,7 @@ function GitHostEditorDialog({
       onClose();
       toast.success(t('settings.gitHosts.saved', 'Git host saved on this machine.'));
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 

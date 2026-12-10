@@ -2,6 +2,7 @@ import {
   DEFAULT_GITLAB_BASE_URL,
   deriveGitHostInstanceId,
   normalizeGitHostBaseUrl,
+  normalizeRepoPathSegments,
   normalizeUserGitHostUrl,
   type DiscoveredGitHostCandidate,
   type GitHostConnectionTestResult,
@@ -191,25 +192,20 @@ export class GitHostService {
     const entries = this.store.listEntries({
       forceRefreshDiscovery: options?.forceRefreshDiscovery,
     });
-    const summaries: MachineGitHostSummary[] = [];
-    for (const entry of entries) {
-      if (options?.probe) {
+    if (options?.probe) {
+      await mapWithConcurrency(entries, 4, async (entry) => {
         await this.probeInstance(entry.config);
-      }
-      summaries.push(this.toSummary(entry));
+      });
     }
-    return summaries;
+    return entries.map((entry) => this.toSummary(entry));
   }
 
   async probeInstance(
     instance: GitLabInstanceConfig,
     overrideToken?: string | null
   ): Promise<GitLabConnectionTestResult> {
-    let token = overrideToken?.trim() || null;
-    if (!token) {
-      const resolved = await this.store.resolveGitLabCredential(instance, this.transport);
-      token = resolved?.token ?? null;
-    }
+    const token =
+      overrideToken?.trim() || (await this.store.resolveRawToken(instance))?.token || null;
     const result = await this.transport.testConnection({ instance, token });
     this.probes.set(instance.id, { ...result, checkedAtMs: this.nowMs() });
     return result;
@@ -247,7 +243,7 @@ export class GitHostService {
       input.token !== undefined
         ? input.token
         : (this.store.getStoredToken(id) ??
-          (await this.store.resolveGitLabCredential(candidate, this.transport))?.token ??
+          (await this.store.resolveRawToken(candidate))?.token ??
           null);
     return await this.transport.testConnection({ instance: candidate, token });
   }
@@ -303,12 +299,11 @@ export class GitHostService {
         `No GitLab credentials configured on this machine for ${instance.baseUrl}. Add a Personal Access Token in Settings → Git integrations.`
       );
     }
-    const userMatch = /:user:(\d+)$/.exec(credential.credentialScope);
     try {
       return await fn({
         instance,
         token: credential.token,
-        viewerUserId: userMatch?.[1] ?? null,
+        viewerUserId: credential.viewerUserId,
       });
     } catch (error) {
       if (error instanceof GitLabHttpError && error.status === 401) {
@@ -331,14 +326,12 @@ export class GitHostService {
     if (!instance) {
       throw new Error(`Invalid GitLab host URL: ${remoteRepo.baseUrl}`);
     }
-    const cleanPath = remoteRepo.repoPath
-      .trim()
-      .replace(/^\/+|\/+$/g, '')
-      .replace(/\.git$/i, '');
-    const cloneUrl = `${instance.baseUrl}/${cleanPath}.git`;
-    const credential = await this.store
-      .resolveGitLabCredential(instance, this.transport)
-      .catch(() => null);
+    const segments = normalizeRepoPathSegments(remoteRepo.repoPath);
+    if (!segments) {
+      throw new Error(`Invalid GitLab repository path: ${remoteRepo.repoPath}`);
+    }
+    const cloneUrl = `${instance.baseUrl}/${segments.join('/')}.git`;
+    const credential = await this.store.resolveRawToken(instance).catch(() => null);
 
     const configEntries: Array<readonly [string, string]> = [];
     if (credential?.token) {

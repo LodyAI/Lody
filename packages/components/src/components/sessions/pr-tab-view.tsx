@@ -61,7 +61,7 @@ import {
   GitHubCommentThread,
   formatGitHubRelativeTime,
 } from '@/ui/diff-viewer/github-comment-thread';
-import { PR_STATUS_META, PullRequestBadge } from '@/components/sessions/pull-request-badge';
+import { PullRequestBadge } from '@/components/sessions/pull-request-badge';
 import { Menu } from '@/ui/menu';
 import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
@@ -933,6 +933,7 @@ const CheckRunRow = memo(function CheckRunRow({
       {run.appName && <span {...stylex.props(styles.runApp)}>{run.appName}</span>}
       {run.htmlUrl && (
         <GitHubLink
+          provider={provider}
           href={run.htmlUrl}
           label={
             provider === 'gitlab'
@@ -1000,6 +1001,7 @@ function EntryHeader({
         {when && <span {...stylex.props(styles.entryMeta)}>{formatRelativeTime(when, t)}</span>}
       </span>
       <GitHubLink
+        provider={provider}
         href={href}
         label={t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)}
         pushEnd
@@ -2380,7 +2382,7 @@ export const PrTabView = memo(function PrTabView({
                             : entry.draft
                               ? 'draft'
                               : 'open';
-                        const meta = PR_STATUS_META[status];
+                        const meta = getGitHostPresentation(provider).getStatusVisual(status);
                         const Icon = meta.icon;
                         const statusStyle = {
                           open: styles.stackOpen,

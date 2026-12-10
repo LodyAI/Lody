@@ -980,30 +980,6 @@ function probeRemoteRepoNormalizedImpl(
   });
 }
 
-function probeGitHubRemoteNormalizedImpl(
-  rootPath: string,
-  remotes: string[],
-  currentBranch: string | null
-): Effect.Effect<
-  {
-    repoFullName: string;
-    remoteName: string;
-    remoteUrl: string;
-  } | null,
-  LocalProjectError,
-  NativeServices
-> {
-  return Effect.gen(function* () {
-    const probed = yield* probeRemoteRepoNormalizedImpl(rootPath, remotes, currentBranch);
-    if (!probed?.githubRepoFullName) return null;
-    return {
-      repoFullName: probed.githubRepoFullName,
-      remoteName: probed.remoteName,
-      remoteUrl: probed.remoteUrl,
-    };
-  });
-}
-
 function getLocalProjectRemoteRepoAtRootPathImpl(
   rootPath: string,
   options?: { gitHostInstances?: readonly GitHostInstanceDescriptor[] }
@@ -1034,33 +1010,12 @@ function getLocalProjectRemoteRepoAtRootPathImpl(
   });
 }
 
-function probeGitHubRemoteAtRootPathImpl(rootPath: string): Effect.Effect<
-  {
-    repoFullName: string;
-    remoteName: string;
-    remoteUrl: string;
-  } | null,
-  LocalProjectError,
-  NativeServices
-> {
-  return Effect.gen(function* () {
-    const normalizedRootPath = yield* normalizeLocalProjectRootPathImpl(rootPath);
-    if (!(yield* isGitRepositoryNormalizedImpl(normalizedRootPath))) {
-      return null;
-    }
-    const [remotes, currentBranch] = yield* Effect.all(
-      [listGitRemotesImpl(normalizedRootPath), readCommittedHeadBranchNameImpl(normalizedRootPath)],
-      { concurrency: 'unbounded' }
-    );
-    return yield* probeGitHubRemoteNormalizedImpl(normalizedRootPath, remotes, currentBranch);
-  });
-}
-
 function getLocalProjectGitHubRepoAtRootPathImpl(
   rootPath: string
 ): Effect.Effect<string | null, LocalProjectError, NativeServices> {
   return Effect.gen(function* () {
-    return (yield* probeGitHubRemoteAtRootPathImpl(rootPath))?.repoFullName ?? null;
+    const { remoteRepo } = yield* getLocalProjectRemoteRepoAtRootPathImpl(rootPath);
+    return isDefaultGitHubRemoteRepo(remoteRepo) ? remoteRepo.repoPath : null;
   });
 }
 
