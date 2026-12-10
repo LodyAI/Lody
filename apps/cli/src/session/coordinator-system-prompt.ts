@@ -43,11 +43,6 @@ export function resolveSessionSystemPrompt(
           `Bound skills\n\n- Preferred skills configured for this Bot: ${profile.skillNames.join(', ')}.`
         );
       }
-      if (profile.defaultWorkerRoleIds && profile.defaultWorkerRoleIds.length > 0) {
-        sections.push(
-          `Preferred worker Agent Roles\n\n- When dispatching child worker conversations via lody_session_create, prefer these Agent Role IDs when suitable: ${profile.defaultWorkerRoleIds.join(', ')}.`
-        );
-      }
       if (customPrompt) {
         sections.push(`User custom instructions\n\n${customPrompt}`);
       }

@@ -584,7 +584,6 @@ export type SessionCoordinatorMarker = {
   visibility?: SessionBotVisibility;
   mcpServerIds?: McpServerId[];
   skillNames?: string[];
-  defaultWorkerRoleIds?: AgentRoleId[];
 };
 
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */

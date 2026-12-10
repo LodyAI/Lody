@@ -934,7 +934,6 @@ export function useResetBotConversation() {
           visibility: profile?.visibility,
           mcpServerIds: profile?.mcpServerIds,
           skillNames: profile?.skillNames,
-          defaultWorkerRoleIds: profile?.defaultWorkerRoleIds,
         });
         const created = await createSession({
           userId,

@@ -4564,7 +4564,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           description: 'Own version releases and changelogs',
           visibility: 'workspace',
           skillNames: ['release-checklist'],
-          defaultWorkerRoleIds: ['role-release'],
         },
       },
       {
@@ -4655,7 +4654,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       description: 'Own version releases and changelogs',
       visibility: 'workspace',
       skillNames: ['release-checklist'],
-      defaultWorkerRoleIds: ['role-release'],
       isCurrent: false,
     });
 

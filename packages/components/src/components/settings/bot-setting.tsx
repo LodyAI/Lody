@@ -497,7 +497,6 @@ export function BotSetting() {
         visibility: profile?.visibility,
         mcpServerIds: profile?.mcpServerIds,
         skillNames: profile?.skillNames,
-        defaultWorkerRoleIds: profile?.defaultWorkerRoleIds,
       });
       await updateSessionMetadata(botSession.id, {
         title: name,

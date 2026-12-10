@@ -7497,7 +7497,7 @@ export function buildSessionToolServer(
       summary:
         'List Bots owned by the current user (primary and specialist Bots) with sessionId, responsibility, machine, and configured capabilities.',
       description:
-        'List primary and specialist Bots owned by the current user in this workspace. Each item includes sessionId (pass to lody_session_chat to dispatch work), botId, botKind, name, description, visibility, machineId, default mcpServerIds, skillNames, and defaultWorkerRoleIds. Read-only.',
+        'List primary and specialist Bots owned by the current user in this workspace. Each item includes sessionId (pass to lody_session_chat to dispatch work), botId, botKind, name, description, visibility, machineId, default mcpServerIds, and skillNames. Read-only.',
       inputSchema: z
         .object({
           query: z
@@ -7581,9 +7581,6 @@ export function buildSessionToolServer(
                 ...(meta.machineId ? { machineId: meta.machineId } : {}),
                 ...(profile?.mcpServerIds ? { mcpServerIds: profile.mcpServerIds } : {}),
                 ...(profile?.skillNames?.length ? { skillNames: profile.skillNames } : {}),
-                ...(profile?.defaultWorkerRoleIds?.length
-                  ? { defaultWorkerRoleIds: profile.defaultWorkerRoleIds }
-                  : {}),
                 isCurrent: meta.id === ctx.sessionId,
                 isArchived: Boolean(meta.isArchived),
                 ...(meta.createdAt ? { createdAt: meta.createdAt } : {}),

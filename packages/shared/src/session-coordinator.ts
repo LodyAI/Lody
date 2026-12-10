@@ -1,5 +1,5 @@
 import type { AcpCapabilityCacheEntry } from './ai';
-import type { AgentRoleId, McpServerId } from './ids';
+import type { McpServerId } from './ids';
 import { machineSupportsCoordinatorSessions } from './machine-protocol-capabilities';
 import type {
   AgentConfigMeta,
@@ -29,7 +29,6 @@ export type SessionBotProfile = {
   readonly visibility: SessionBotVisibility;
   readonly mcpServerIds?: readonly McpServerId[];
   readonly skillNames?: readonly string[];
-  readonly defaultWorkerRoleIds?: readonly AgentRoleId[];
 };
 
 const normalizeStringList = (raw: unknown, maxCount = 64): string[] | undefined => {
@@ -57,7 +56,6 @@ export const createSessionCoordinatorMarker = (profile?: {
   visibility?: SessionBotVisibility | null;
   mcpServerIds?: readonly McpServerId[] | null;
   skillNames?: readonly string[] | null;
-  defaultWorkerRoleIds?: readonly AgentRoleId[] | null;
 }): SessionCoordinatorMarker => {
   const botId = profile?.botId?.trim();
   const botKind: SessionBotKind = profile?.botKind === 'specialist' ? 'specialist' : 'primary';
@@ -73,9 +71,6 @@ export const createSessionCoordinatorMarker = (profile?: {
         : 'workspace';
   const mcpServerIds = normalizeStringList(profile?.mcpServerIds) as McpServerId[] | undefined;
   const skillNames = normalizeStringList(profile?.skillNames);
-  const defaultWorkerRoleIds = normalizeStringList(profile?.defaultWorkerRoleIds) as
-    | AgentRoleId[]
-    | undefined;
   return {
     version: 1,
     mode: 'bot',
@@ -88,7 +83,6 @@ export const createSessionCoordinatorMarker = (profile?: {
     ...(visibility !== (botKind === 'specialist' ? 'private' : 'workspace') ? { visibility } : {}),
     ...(mcpServerIds ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
-    ...(defaultWorkerRoleIds ? { defaultWorkerRoleIds } : {}),
   };
 };
 
@@ -129,7 +123,6 @@ export const readSessionBotProfile = (
         visibility?: unknown;
         mcpServerIds?: unknown;
         skillNames?: unknown;
-        defaultWorkerRoleIds?: unknown;
       }
     | null
     | undefined;
@@ -148,9 +141,6 @@ export const readSessionBotProfile = (
         : 'workspace';
   const mcpServerIds = normalizeStringList(marker?.mcpServerIds) as McpServerId[] | undefined;
   const skillNames = normalizeStringList(marker?.skillNames);
-  const defaultWorkerRoleIds = normalizeStringList(marker?.defaultWorkerRoleIds) as
-    | AgentRoleId[]
-    | undefined;
   return {
     ...(botId ? { botId } : {}),
     botKind,
@@ -161,7 +151,6 @@ export const readSessionBotProfile = (
     visibility,
     ...(mcpServerIds ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
-    ...(defaultWorkerRoleIds ? { defaultWorkerRoleIds } : {}),
   };
 };
 

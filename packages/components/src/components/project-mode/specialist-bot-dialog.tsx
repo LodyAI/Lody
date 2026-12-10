@@ -5,7 +5,6 @@ import {
   isLodyAgentConfig,
   readSessionBotProfile,
   type AgentConfigMeta,
-  type AgentRoleId,
   type MachineId,
   type McpServerId,
   type SessionBotVisibility,
@@ -30,7 +29,6 @@ import {
   Plus,
   RotateCcw,
   Sparkles,
-  Users,
   Wrench,
   X,
 } from 'lucide-react';
@@ -42,7 +40,6 @@ import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useProjectSkills } from '@/hooks/use-project-skills';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
@@ -439,7 +436,7 @@ const styles = stylex.create({
   },
 });
 
-type SpecialistBotTab = 'general' | 'tools' | 'workers';
+type SpecialistBotTab = 'general' | 'tools';
 
 export interface SpecialistBotDialogProps {
   readonly open: boolean;
@@ -467,7 +464,6 @@ export function SpecialistBotDialog({
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
   const { servers: workspaceMcpServers } = useWorkspaceCatalog();
-  const { roles: workspaceRoles } = useWorkspaceAgentRoles();
   const { createSession, addSessionHistory, updateSessionMetadata, archiveSession } =
     useSessionActions();
 
@@ -510,7 +506,6 @@ export function SpecialistBotDialog({
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
-  const [defaultWorkerRoleIds, setDefaultWorkerRoleIds] = useState<AgentRoleId[]>([]);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -526,9 +521,6 @@ export function SpecialistBotDialog({
       setSelectedMachineId(editSession.machineId ?? null);
       setMcpServerIds(editProfile.mcpServerIds ? [...editProfile.mcpServerIds] : []);
       setSkillNames(editProfile.skillNames ? [...editProfile.skillNames] : []);
-      setDefaultWorkerRoleIds(
-        editProfile.defaultWorkerRoleIds ? [...editProfile.defaultWorkerRoleIds] : []
-      );
     } else {
       setName('');
       setDescription('');
@@ -542,7 +534,6 @@ export function SpecialistBotDialog({
       setSelectedMachineId(defaultMachine);
       setMcpServerIds([]);
       setSkillNames([]);
-      setDefaultWorkerRoleIds([]);
     }
   }, [editProfile, editSession, machineCandidates, mode, open, preferredMachineId]);
 
@@ -605,12 +596,6 @@ export function SpecialistBotDialog({
     setCustomSkillInput('');
   };
 
-  const toggleWorkerRole = (roleId: AgentRoleId) => {
-    setDefaultWorkerRoleIds((prev) =>
-      prev.includes(roleId) ? prev.filter((id) => id !== roleId) : [...prev, roleId]
-    );
-  };
-
   const handleSubmit = async () => {
     const cleanName = name.trim();
     if (!cleanName) {
@@ -633,7 +618,6 @@ export function SpecialistBotDialog({
           visibility,
           mcpServerIds,
           skillNames,
-          defaultWorkerRoleIds,
         });
         await updateSessionMetadata(editSession.id, {
           title: cleanName,
@@ -670,7 +654,6 @@ export function SpecialistBotDialog({
         visibility,
         mcpServerIds,
         skillNames,
-        defaultWorkerRoleIds,
       });
       const created = await createSession({
         userId,
@@ -749,7 +732,6 @@ export function SpecialistBotDialog({
   };
 
   const toolsCount = mcpServerIds.length + skillNames.length;
-  const workersCount = defaultWorkerRoleIds.length;
   const editMachineName = editSession?.machineId
     ? machines.get(editSession.machineId)?.name?.trim() || editSession.machineId
     : null;
@@ -773,7 +755,7 @@ export function SpecialistBotDialog({
               <Dialog.Description xstyle={styles.titleSub}>
                 {t(
                   'bot.specialist.dialogSubtitle',
-                  'Create a dedicated Bot with isolated context for a specific role. You can configure MCP, Skills, and preferred Workers anytime.'
+                  'Create a dedicated Bot with isolated context for a specific role. You can configure MCP and Skills anytime.'
                 )}
               </Dialog.Description>
             </div>
@@ -802,20 +784,6 @@ export function SpecialistBotDialog({
                 {t('bot.specialist.tabs.tools', 'MCP & Skills')}
                 {toolsCount > 0 ? (
                   <span {...stylex.props(styles.tabBadge)}>{toolsCount}</span>
-                ) : null}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'workers'}
-                data-specialist-tab="workers"
-                onClick={() => setActiveTab('workers')}
-                {...stylex.props(styles.tabBtn, activeTab === 'workers' && styles.tabBtnActive)}
-              >
-                <Users size={13} />
-                {t('bot.specialist.tabs.workers', 'Workers')}
-                {workersCount > 0 ? (
-                  <span {...stylex.props(styles.tabBadge)}>{workersCount}</span>
                 ) : null}
               </button>
             </div>
@@ -1115,51 +1083,7 @@ export function SpecialistBotDialog({
                   ) : null}
                 </div>
               </>
-            ) : (
-              <div {...stylex.props(styles.sectionCard)}>
-                <div {...stylex.props(styles.sectionHeader)}>
-                  <span {...stylex.props(styles.sectionTitle)}>
-                    {t('bot.specialist.workersSectionTitle', 'Preferred Worker Agent Roles')}
-                  </span>
-                  <span {...stylex.props(styles.sectionHint)}>
-                    {t(
-                      'bot.specialist.workersSectionHint',
-                      'Agent Roles remain reusable execution workers. Select the roles this specialist Bot should prefer when delegating tasks.'
-                    )}
-                  </span>
-                </div>
-                {workspaceRoles.length === 0 ? (
-                  <span {...stylex.props(styles.emptyHint)}>
-                    {t(
-                      'bot.specialist.workersEmpty',
-                      'No Agent Roles configured yet. You can add Agent Roles in Settings.'
-                    )}
-                  </span>
-                ) : (
-                  <div {...stylex.props(styles.optionList)}>
-                    {workspaceRoles.map((role) => {
-                      const selected = defaultWorkerRoleIds.includes(role.id);
-                      return (
-                        <button
-                          key={role.id}
-                          type="button"
-                          onClick={() => toggleWorkerRole(role.id)}
-                          {...stylex.props(styles.optionRow, selected && styles.optionRowActive)}
-                        >
-                          <div {...stylex.props(styles.optionText)}>
-                            <span {...stylex.props(styles.optionName)}>{role.name}</span>
-                            {role.description ? (
-                              <span {...stylex.props(styles.optionDesc)}>{role.description}</span>
-                            ) : null}
-                          </div>
-                          {selected ? <Check size={14} /> : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
+            ) : null}
           </div>
 
           <div {...stylex.props(styles.footerBar)}>
