@@ -1,15 +1,16 @@
 import {
   getSessionPullRequestLegacyFields,
   parseGitHubPrNumber,
+  type PrDisplayStatus,
   type SessionPullRequestMeta,
-  type PrStatus,
 } from '@lody/shared';
 import { GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
+import type { ComponentType, SVGProps } from 'react';
 import type React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
 import { useTranslation } from 'react-i18next';
+import { GitMergeQueueIcon } from '@/components/icons/git-merge-queue-icon';
 import {
   themeDuration,
   themeEasing,
@@ -22,8 +23,13 @@ import {
 
 type PullRequestBadgeSize = 'sm' | 'md';
 
+export type PrStatusIcon = ComponentType<SVGProps<SVGSVGElement>>;
+export type PullRequestBadgeMeta = Omit<SessionPullRequestMeta, 'status'> & {
+  status: PrDisplayStatus;
+};
+
 type StatusMeta = {
-  icon: LucideIcon;
+  icon: PrStatusIcon;
   iconXstyle: stylex.StyleXStyles;
   labelKey: string;
   labelFallback: string;
@@ -69,10 +75,11 @@ const styles = stylex.create({
   merged: { color: 'hsl(var(--github-merged))' },
   closed: { color: 'hsl(var(--github-closed) / 1)' },
   draft: { color: 'hsl(var(--github-draft) / 1)' },
+  queued: { color: 'hsl(var(--github-queued) / 1)' },
 });
 
 /** Shared per-status icon/color/label meta (also used by the info-bar ContextChip). */
-export const PR_STATUS_META: Record<PrStatus, StatusMeta> = {
+export const PR_STATUS_META: Record<PrDisplayStatus, StatusMeta> = {
   open: {
     icon: GitPullRequest,
     iconXstyle: styles.open,
@@ -97,10 +104,16 @@ export const PR_STATUS_META: Record<PrStatus, StatusMeta> = {
     labelKey: 'sessions.pr.statusDraft',
     labelFallback: 'Draft',
   },
+  queued: {
+    icon: GitMergeQueueIcon,
+    iconXstyle: styles.queued,
+    labelKey: 'sessions.pr.statusQueued',
+    labelFallback: 'Queued',
+  },
 };
 
 type PullRequestBadgeProps = {
-  pr: SessionPullRequestMeta;
+  pr: PullRequestBadgeMeta;
   size?: PullRequestBadgeSize;
   className?: string;
   xstyle?: stylex.StyleXStyles;

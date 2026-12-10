@@ -8,6 +8,7 @@
  */
 
 export type PrStatus = 'open' | 'closed' | 'merged' | 'draft';
+export type PrDisplayStatus = PrStatus | 'queued';
 
 export type SessionPullRequestMeta = {
   url: string;
@@ -31,7 +32,11 @@ export type SessionPullRequestMetaWithLegacy = SessionPullRequestMeta &
   Partial<SessionPullRequestLegacyMetaFields>;
 
 export function getSessionPullRequestLegacyFields(
-  pr: SessionPullRequestMeta | null | undefined
+  pr:
+    | SessionPullRequestMeta
+    | (Omit<SessionPullRequestMeta, 'status'> & { status: PrDisplayStatus })
+    | null
+    | undefined
 ): Partial<SessionPullRequestLegacyMetaFields> {
   return (pr ?? {}) as Partial<SessionPullRequestLegacyMetaFields>;
 }
@@ -123,10 +128,11 @@ export type SessionPullRequestCiState = 's' | 'f' | 'p' | 'e' | 'x';
 /**
  * Merge readiness reported by the provider (GitHub `mergeStateStatus`):
  * clean / blocked (protection rules) / dirty (conflicts) / behind (needs
- * rebase) / unstable (checks failing but mergeable). Absent = unknown
- * (provider still computing); drafts are already covered by `PrStatus`.
+ * rebase) / unstable (checks failing but mergeable) / queued (in GitHub merge
+ * queue). Absent = unknown (provider still computing); drafts are already
+ * covered by `PrStatus`.
  */
-export type SessionPullRequestMergeState = 'c' | 'b' | 'd' | 'h' | 'u';
+export type SessionPullRequestMergeState = 'c' | 'b' | 'd' | 'h' | 'u' | 'q';
 
 /**
  * Product-level merge readiness. `y` means the PR is cleanly mergeable with
@@ -164,6 +170,18 @@ export function deriveSessionPullRequestReadiness(
     return null;
   }
   return state.s === undefined || state.s === 's' ? 'y' : null;
+}
+
+/**
+ * Derive the UI display status from persisted `PrStatus` and compact merge state.
+ * Only an `open` PR with `m === 'q'` displays as `'queued'`, so terminal or
+ * draft lifecycle updates immediately override a stale queue flag.
+ */
+export function resolveSessionPullRequestDisplayStatus(
+  status: PrStatus,
+  merge: SessionPullRequestMergeState | null | undefined
+): PrDisplayStatus {
+  return status === 'open' && merge === 'q' ? 'queued' : status;
 }
 
 export type SessionPullRequestLifecycle = { s: PrStatus; u: number };

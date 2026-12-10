@@ -148,7 +148,7 @@ import { SidebarFocusDndContainer } from './sidebar-status-focus-dnd';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import type {
   LocalProjectHistoryProvider,
-  PrStatus,
+  PrDisplayStatus,
   SessionHistoryBackendKind,
   SessionId,
   SessionPullRequestCiState,
@@ -232,7 +232,7 @@ export type SidebarUpdatedItem = {
   hasFailedTurn?: boolean;
   /** Auto delivery stopped for this conversation's PR and needs the person. */
   deliveryStalled?: boolean;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   prNumber?: number | null;
@@ -1311,7 +1311,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       : prUrl
         ? parseGitHubPrNumber(prUrl)
         : null;
-  const prStatus: PrStatus = item.prStatus ?? 'open';
+  const prStatus: PrDisplayStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
   // Local-project sessions can carry one too: their repo identity lives on
   // `session.project`, not the legacy `repoFullName` field that `kind` derives from.
@@ -1328,7 +1328,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // clear that field, and the poller stops observing terminal PRs). Gate the
   // pill on the PR still being live so it doesn't linger next to a merged PR.
   const isMergeable =
-    showPr && item.prReadiness === 'y' && prStatus !== 'merged' && prStatus !== 'closed';
+    showPr &&
+    item.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !selected;
   const branchName =
     typeof item.branchName === 'string' && item.branchName.trim() ? item.branchName.trim() : null;
@@ -1622,6 +1626,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             hasFailedTurn={item.hasFailedTurn}
             hasUnreadMessages={item.hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={showPr ? prStatus : null}
             fadeClassName={stylex.props(updatedStyles.rowFade).className}
             restIcon={
               snoozeCountdown ||

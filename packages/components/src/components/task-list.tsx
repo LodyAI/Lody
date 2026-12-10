@@ -389,6 +389,7 @@ import { ContextMenu } from '@lody/ui/context-menu';
 import type {
   LocalProjectHistoryProvider,
   MachineId,
+  PrDisplayStatus,
   PrStatus,
   SessionPullRequestCiState,
   SessionPullRequestReadiness,
@@ -415,7 +416,7 @@ import { SessionSharingIndicator } from '@/components/session-sharing';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
-export type { PrStatus };
+export type { PrDisplayStatus, PrStatus };
 
 export type TaskListTaskOwner = {
   name?: string | null;
@@ -433,7 +434,7 @@ export type TaskListTask = {
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   latestMessageAt: Date | number | string;
@@ -979,7 +980,12 @@ const TaskGroupSection = memo(function TaskGroupSection({
               const prStatus = task.prStatus ?? 'open';
               const hasPr = Boolean(prUrl);
               const hasChanges = task.addedLines !== 0 || task.deletedLines !== 0;
-              const isMergeable = hasPr && task.prReadiness === 'y';
+              const isMergeable =
+                hasPr &&
+                task.prReadiness === 'y' &&
+                prStatus !== 'merged' &&
+                prStatus !== 'closed' &&
+                prStatus !== 'queued';
               const showMergeablePill = isMergeable && !isSelected;
               const canArchive = typeof onArchiveTask === 'function';
               const showInlineArchive = canArchive && !isMobile;
@@ -1174,6 +1180,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
                       isWaitingPermission={task.isWaitingPermission}
                       isWorking={task.isWorking}
                       hasUnreadMessages={task.hasUnreadMessages}
+                      prStatus={hasPr ? prStatus : null}
                       restIcon={
                         isChatTask ? (
                           <span

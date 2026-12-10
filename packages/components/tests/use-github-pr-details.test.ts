@@ -888,6 +888,47 @@ describe('useGitHubPrDetails target isolation', () => {
     });
   });
 
+  it('sets optimistic queued session merge status on enqueue and clears it on dequeue', async () => {
+    identityMocks.versions = { repositoryId: 123, repoFullName: 'loro-dev/lody' };
+    await renderHook({
+      sessionId: 'session-queue',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 1,
+    });
+    await waitForResult((result) => result.state === 'ready' && !result.isRevalidating);
+    const store = currentStore!;
+
+    githubMocks.githubMergePullRequest.mockResolvedValueOnce({
+      queued: true,
+      merged: false,
+      message: 'Added to the merge queue',
+    });
+    let outcome: unknown;
+    await act(async () => {
+      outcome = await currentResult?.mergePullRequest('merge');
+    });
+    expect(outcome).toBe('enqueued');
+    expect(store.get(sessionPrMergeStatusesAtom)['session-queue']).toEqual({
+      phase: 'queued',
+      prNumber: 1,
+      repoFullName: 'loro-dev/lody',
+    });
+
+    githubMocks.githubDequeuePullRequest.mockResolvedValueOnce(undefined);
+    let dequeued: unknown;
+    await act(async () => {
+      dequeued = await currentResult?.dequeuePullRequest();
+    });
+    expect(dequeued).toBe(true);
+    expect(store.get(sessionPrMergeStatusesAtom)['session-queue']).toBeUndefined();
+    expect(currentResult?.data?.pullRequest.mergeQueue).toMatchObject({
+      enabled: true,
+      inQueue: false,
+      entry: null,
+    });
+  });
+
   it('reports ready-for-review as not done when the PR cannot be addressed', async () => {
     githubMocks.githubFetchPullRequestDetails.mockImplementation(
       async (_token: string, _repoFullName: string, prNumber: number) =>

@@ -6154,7 +6154,7 @@ function WorkspaceChatLanding({
   const chatFilterPills = useMemo<FilterPill[]>(() => {
     if (!isMobile) return [];
     const allRunning = ['working', 'waiting', 'idle', 'offline'] as const;
-    const allPr = ['open', 'draft', 'merged', 'closed', 'no-pr'] as const;
+    const allPr = ['open', 'queued', 'draft', 'merged', 'closed', 'no-pr'] as const;
     const machineOptions = mobileHomeMachines.map((machine) => ({
       id: machine.id,
       label: machine.name,
@@ -6278,6 +6278,7 @@ function WorkspaceChatLanding({
         label: t('chat.mobileHome.filters.pr.label', 'PR'),
         options: [
           { id: 'open', label: t('chat.mobileHome.filters.pr.open', 'Open') },
+          { id: 'queued', label: t('chat.mobileHome.filters.pr.queued', 'Queued') },
           { id: 'draft', label: t('chat.mobileHome.filters.pr.draft', 'Draft') },
           { id: 'merged', label: t('chat.mobileHome.filters.pr.merged', 'Merged') },
           { id: 'closed', label: t('chat.mobileHome.filters.pr.closed', 'Closed') },
@@ -7097,7 +7098,7 @@ function WorkspaceChatLanding({
   const mobileProjectFilterPills = useMemo<FilterPill[]>(() => {
     if (!mobileProjectContext) return [];
     const allRunning = ['working', 'waiting', 'idle', 'offline'] as const;
-    const allPr = ['open', 'draft', 'merged', 'closed', 'no-pr'] as const;
+    const allPr = ['open', 'queued', 'draft', 'merged', 'closed', 'no-pr'] as const;
     const machineOptions = mobileHomeMachines.map((m) => ({ id: m.id, label: m.name }));
     const allMachineIds = machineOptions.map((m) => m.id);
 
@@ -7134,6 +7135,7 @@ function WorkspaceChatLanding({
         label: t('chat.mobileHome.filters.pr.label', 'PR'),
         options: [
           { id: 'open', label: t('chat.mobileHome.filters.pr.open', 'Open') },
+          { id: 'queued', label: t('chat.mobileHome.filters.pr.queued', 'Queued') },
           { id: 'draft', label: t('chat.mobileHome.filters.pr.draft', 'Draft') },
           { id: 'merged', label: t('chat.mobileHome.filters.pr.merged', 'Merged') },
           { id: 'closed', label: t('chat.mobileHome.filters.pr.closed', 'Closed') },

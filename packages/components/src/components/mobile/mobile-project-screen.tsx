@@ -26,7 +26,11 @@ import { cn } from '@/lib/utils';
 import { MdChat, MdSettings } from 'react-icons/md';
 import { FaRegFileCode } from 'react-icons/fa';
 import type { IconType } from 'react-icons';
-import type { SessionPullRequestCiState, SessionPullRequestReadiness } from '@lody/shared';
+import type {
+  PrDisplayStatus,
+  SessionPullRequestCiState,
+  SessionPullRequestReadiness,
+} from '@lody/shared';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { withClassName } from '@/lib/stylex';
 import { useLongPress } from '@/hooks/use-long-press';
@@ -681,7 +685,7 @@ export type MobileProjectContext =
       avatarUrl?: string | null;
     };
 
-export type MobilePrStatus = 'open' | 'merged' | 'closed' | 'draft';
+export type MobilePrStatus = PrDisplayStatus;
 
 export type MobileConversationKind = 'chat' | 'local' | 'github';
 
@@ -1096,7 +1100,12 @@ export function ConversationRow({
     Boolean(conversation.prUrl?.trim()) ||
     (typeof conversation.prNumber === 'number' && conversation.prNumber > 0) ||
     prMergeStatus != null;
-  const prStatus = prMergeStatus?.phase === 'merged' ? 'merged' : (conversation.prStatus ?? 'open');
+  const prStatus: PrDisplayStatus =
+    prMergeStatus?.phase === 'merged'
+      ? 'merged'
+      : prMergeStatus?.phase === 'queued' && (conversation.prStatus ?? 'open') === 'open'
+        ? 'queued'
+        : (conversation.prStatus ?? 'open');
   const isPrMerging = prMergeStatus?.phase === 'merging';
   const isPrMergeFailed = prMergeStatus?.phase === 'failed';
   /* Readiness can linger on a terminal PR (the webhook fan-out flips status to
@@ -1108,7 +1117,8 @@ export function ConversationRow({
     !isPrMergeFailed &&
     conversation.prReadiness === 'y' &&
     prStatus !== 'merged' &&
-    prStatus !== 'closed';
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   /* The pill takes the line diff's slot: once a PR is ready, "it can merge" is
      the more useful fact than how many lines changed. Hidden on the open
      conversation, whose own info bar owns the merge control. */
@@ -1222,7 +1232,11 @@ export function ConversationRow({
       ) : showPr ? (
         <SessionPrIcon
           prStatus={prStatus}
-          prCiState={prMergeStatus?.phase === 'merged' ? null : conversation.prCiState}
+          prCiState={
+            prMergeStatus?.phase === 'merged' || prMergeStatus?.phase === 'queued'
+              ? null
+              : conversation.prCiState
+          }
         />
       ) : null}
     </button>

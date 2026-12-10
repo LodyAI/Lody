@@ -1,4 +1,4 @@
-import { SessionPrIcon } from '../src/components/sidebar-row-shared';
+import { SessionPrIcon, SidebarRowEndSlot } from '../src/components/sidebar-row-shared';
 // @vitest-environment jsdom
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,9 +9,11 @@ import { sessionSendStatusesAtom } from '../src/atoms/session-send-status';
 import {
   clearSessionPrMergeStatus,
   OPTIMISTIC_PR_MERGED_TTL_MS,
+  OPTIMISTIC_PR_QUEUED_TTL_MS,
   setSessionPrMergeFailed,
   setSessionPrMergedOptimistic,
   setSessionPrMerging,
+  setSessionPrQueuedOptimistic,
 } from '../src/atoms/session-pr-merge-status';
 import { SessionList } from '../src/components/session-list';
 import { initI18n } from '../src/i18n';
@@ -19,6 +21,7 @@ import { WORKING_HAND_OVER_MS } from '../src/ui/working-status-mark';
 
 const PR_STATUS_CASES = [
   ['open', '.lucide-git-pull-request'],
+  ['queued', '.lucide-git-merge-queue'],
   ['merged', '.lucide-git-merge'],
   ['closed', '.lucide-git-pull-request-closed'],
   ['draft', '.lucide-git-pull-request-draft'],
@@ -508,6 +511,116 @@ describe('SessionList PR badge', () => {
       clearSessionPrMergeStatus(store, 'session-merge', 'failed');
     });
     expect(row()?.querySelector('[data-session-row-indicator]')).toBeNull();
+
+    flushSync(() => {
+      setSessionPrQueuedOptimistic(store, 'session-merge', {
+        prNumber: 42,
+        repoFullName: 'loro-dev/lody',
+      });
+    });
+    expect(row()?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(OPTIMISTIC_PR_QUEUED_TTL_MS);
+    });
+    expect(row()?.querySelector('.lucide-git-merge-queue')).toBeNull();
+    expect(row()?.querySelector('[data-session-mergeable-pill]')).not.toBeNull();
+    vi.useRealTimers();
+  });
+
+  it('never shows the Mergeable pill when PR status is queued', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    flushSync(() => {
+      root?.render(
+        React.createElement(SessionList, {
+          repos: [{ repoFullName: 'loro-dev/lody', collapsed: false }],
+          sessions: [
+            {
+              sessionId: 'queued-session',
+              title: 'Queued PR',
+              repoFullName: 'loro-dev/lody',
+              branchName: 'feat/queued-pr',
+              prUrl: 'https://github.com/loro-dev/lody/pull/42',
+              prStatus: 'queued',
+              prCiState: 's',
+              prReadiness: 'y',
+              latestMessageAt: '2026-04-22T00:00:00.000Z',
+              addedLines: 4,
+              deletedLines: 1,
+              isWorking: false,
+              hasUnreadMessages: false,
+              isOffline: false,
+              isWaitingPermission: false,
+            },
+          ],
+        })
+      );
+    });
+
+    const row = container.querySelector('[data-sidebar-session-id="queued-session"]');
+    expect(row?.querySelector('[data-session-mergeable-pill]')).toBeNull();
+    expect(row?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+  });
+
+  it('yields optimistic queued icon in SidebarRowEndSlot once persisted PR status is merged, closed, or queued', () => {
+    vi.useFakeTimers();
+    const store = createStore();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    setSessionPrQueuedOptimistic(store, 'session-end-slot', {
+      prNumber: 42,
+      repoFullName: 'loro-dev/lody',
+    });
+
+    const renderSlot = (prStatus: 'open' | 'merged' | 'closed' | 'queued') => {
+      flushSync(() => {
+        root?.render(
+          React.createElement(
+            Provider,
+            { store },
+            React.createElement(SidebarRowEndSlot, {
+              sessionId: 'session-end-slot',
+              prStatus,
+              restIcon: React.createElement(
+                'span',
+                { 'data-testid': 'rest-icon' },
+                React.createElement(SessionPrIcon, {
+                  compact: true,
+                  prStatus,
+                  prCiState: prStatus === 'queued' ? 's' : undefined,
+                })
+              ),
+            })
+          )
+        );
+      });
+    };
+
+    renderSlot('open');
+    expect(container.querySelector('[data-testid="rest-icon"]')).toBeNull();
+    expect(container.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+
+    for (const settledStatus of ['merged', 'closed', 'queued'] as const) {
+      renderSlot(settledStatus);
+      const rest = container.querySelector('[data-testid="rest-icon"]');
+      expect(rest).not.toBeNull();
+      if (settledStatus === 'merged') {
+        expect(rest?.querySelector('.lucide-git-merge')).not.toBeNull();
+        expect(container.querySelector('.lucide-git-merge-queue')).toBeNull();
+      } else if (settledStatus === 'closed') {
+        expect(rest?.querySelector('.lucide-git-pull-request-closed')).not.toBeNull();
+        expect(container.querySelector('.lucide-git-merge-queue')).toBeNull();
+      } else {
+        expect(rest?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+        expect(rest?.querySelector('[data-pr-ci-verdict="success"]')).not.toBeNull();
+      }
+    }
+
     vi.useRealTimers();
   });
 

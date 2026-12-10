@@ -11,9 +11,9 @@ import type {
   SessionGoalCommand,
   SessionGoalMessage,
   SessionPullRequestCiState,
-  SessionPullRequestMeta,
   SessionPullRequestView,
 } from '@lody/shared';
+import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { hasWorkspaceChanges, sanitizeGoalObjective } from '@lody/shared';
 import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -84,7 +84,7 @@ export type SessionInfoBarProps = {
    *  path; drives the context chip's leading glyph and its click-to-copy. Omit
    *  for remote/repo-only sessions with no local path. */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
   /** Every PR of the described context, `pr` first; more than one turns the
    *  PR marker into a history list. */

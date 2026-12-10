@@ -47,14 +47,14 @@ import {
 } from '@/atoms/session-pr-merge-status';
 import type { SessionSendState } from '@/lib/session-send-status';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import type { PrStatus, SessionPullRequestCiState } from '@lody/shared';
+import type { PrDisplayStatus, SessionPullRequestCiState } from '@lody/shared';
 import { Tooltip } from '@lody/ui/tooltip';
 import * as stylex from '@stylexjs/stylex';
 import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { Skeleton } from '@lody/ui/skeleton';
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import { PR_STATUS_META, type PrStatusIcon } from '@/components/sessions/pull-request-badge';
 import { SidebarConfirmArchiveButton } from '@/components/sidebar-confirm-archive-button';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import { UserAvatar } from '@/components/user-avatar';
@@ -192,6 +192,7 @@ const rowParts = stylex.create({
   prClosed: { color: themeColors.githubClosed },
   prDraft: { color: themeColors.githubDraft },
   prMerged: { color: themeColors.githubMerged },
+  prQueued: { color: themeColors.githubQueued },
   reveal: {
     opacity: { default: null, [GROUP_HOVER]: { '@media (hover: hover)': 1 }, [GROUP_OPEN]: 1 },
     pointerEvents: {
@@ -525,7 +526,7 @@ function MaskedPrCiIcon({
   verdict,
   className,
 }: {
-  BaseIcon: LucideIcon;
+  BaseIcon: PrStatusIcon;
   VerdictIcon: LucideIcon | null;
   baseToneClassName: string;
   verdict: PrCiVerdict;
@@ -889,7 +890,7 @@ export function SessionPrIcon({
   compact = false,
   className,
 }: {
-  prStatus: PrStatus;
+  prStatus: PrDisplayStatus;
   prCiState?: SessionPullRequestCiState | null;
   /**
    * Sidebar rows: a 12px mark (14px with a CI verdict) at reduced saturation, so
@@ -908,7 +909,9 @@ export function SessionPrIcon({
           ? rowParts.prClosed
           : prStatus === 'draft'
             ? rowParts.prDraft
-            : rowParts.prOpen
+            : prStatus === 'queued'
+              ? rowParts.prQueued
+              : rowParts.prOpen
     ).className ?? '';
   const verdict: PrCiVerdict | null =
     prCiState === 's'
@@ -1339,6 +1342,7 @@ export function SidebarRowEndSlot({
   hasFailedTurn,
   hasUnreadMessages,
   foldedChildrenActivity,
+  prStatus,
   restIcon,
   menu,
   archive,
@@ -1359,6 +1363,7 @@ export function SidebarRowEndSlot({
   hasUnreadMessages?: boolean;
   /** Status of hidden sub-conversations when this opener row is folded. */
   foldedChildrenActivity?: SidebarGroupActivity | null;
+  prStatus?: PrDisplayStatus | null;
   restIcon?: ReactNode;
   /** The hover-revealed ⋯ menu (`SessionRowMenuButton`), pinned left of Archive. */
   menu?: ReactNode;
@@ -1435,6 +1440,11 @@ export function SidebarRowEndSlot({
     />
   ) : prMergeStatus?.phase === 'merged' ? (
     <SessionPrIcon compact prStatus="merged" />
+  ) : prMergeStatus?.phase === 'queued' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued' ? (
+    <SessionPrIcon compact prStatus="queued" />
   ) : (
     restIcon
   );

@@ -35,11 +35,10 @@ import {
   type GitHubMergeMethod,
   type LineChange,
   type PendingScheduledTask,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionGoalCommand,
   type SessionGoalMessage,
   type SessionPullRequestCiState,
-  type SessionPullRequestMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
 import { cn } from '@/lib/utils';
@@ -57,7 +56,7 @@ import { Menu } from '@/ui/menu';
 import { GoalActionButton, formatTokensCompact } from './session-goal-banner';
 import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-panel';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
-import { PR_STATUS_META } from './pull-request-badge';
+import { PR_STATUS_META, type PullRequestBadgeMeta } from './pull-request-badge';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
 import { PrMergeButton, PrMergeMethodLabel, type PrMergeButtonMode } from './pr-merge-button';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -1071,7 +1070,7 @@ export function ContextChip({
    *  it a click-to-copy control for `path`. Omit for remote/repo-only sessions
    *  that have no local path to surface (leading icon stays an inert branch). */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
   /** Every PR of this context, `pr` first (see `resolveSessionPullRequestHistory`).
    *  With more than one, the PR marker opens this list instead of `pr` directly. */
@@ -1099,7 +1098,7 @@ export function ContextChip({
   if (!pr && !hasPrLinks && !projectName && !trimmedBranch && !hasDiff && !actions?.length)
     return null;
 
-  const status: PrStatus | null = pr ? (pr.status ?? 'open') : null;
+  const status: PrDisplayStatus | null = pr ? (pr.status ?? 'open') : null;
   const statusMeta = status ? (PR_STATUS_META[status] ?? PR_STATUS_META.open) : null;
   // The neutral leading glyph reflects the session's location/identity: the
   // GitHub mark for a GitHub session (always a worktree, so its worktree-ness is
@@ -1146,7 +1145,10 @@ export function ContextChip({
   const fallbackPrMarker = leadLinkItem ? (
     <>
       {leadLinkItem.kind === 'associated' ? (
-        <SessionPrIcon prStatus={leadLinkItem.view.status} prCiState={leadLinkItem.view.ci} />
+        <SessionPrIcon
+          prStatus={leadLinkItem.view.displayStatus}
+          prCiState={leadLinkItem.view.ci}
+        />
       ) : leadLinkItem.reason === 'checking' ? (
         <CircleDashed {...stylex.props(themeStyles.glyph)} aria-hidden="true" />
       ) : (
@@ -1370,7 +1372,7 @@ function PrHistoryControl({
                   : undefined;
               const content = (
                 <>
-                  <SessionPrIcon prStatus={view.status} prCiState={view.ci} />
+                  <SessionPrIcon prStatus={view.displayStatus} prCiState={view.ci} />
                   <span {...stylex.props(prHistoryStyles.number)}>
                     {view.number != null ? `#${view.number}` : 'PR'}
                   </span>

@@ -139,7 +139,7 @@ export function SessionPullRequestLinksPanel({
                 {...stylex.props(styles.open)}
               >
                 {item.kind === 'associated' ? (
-                  <SessionPrIcon prStatus={item.view.status} prCiState={item.view.ci} />
+                  <SessionPrIcon prStatus={item.view.displayStatus} prCiState={item.view.ci} />
                 ) : item.reason === 'checking' ? (
                   <CircleDashed {...stylex.props(styles.glyph)} aria-hidden="true" />
                 ) : (

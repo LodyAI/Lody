@@ -409,11 +409,12 @@ function pullRequestsChanged(
  * poll). Returns null when all signals are absent. Never emits legacy `r`.
  */
 function buildStateEntry(
-  observation: Pick<PrObservation, 'ciState' | 'mergeState'>,
+  observation: Pick<PrObservation, 'ciState' | 'mergeState' | 'queuedForMerge'>,
   existing: SessionPullRequestStateMeta | undefined,
   nowSec: number
 ): SessionPullRequestStateMeta | null {
-  const { ciState, mergeState } = observation;
+  const { ciState } = observation;
+  const mergeState = observation.queuedForMerge ? 'q' : observation.mergeState;
   if (ciState === null && mergeState === null) {
     return null;
   }
