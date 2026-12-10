@@ -1,13 +1,21 @@
-import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
-import { parseLodyExtensionCapabilities, parseRateLimitsSnapshot } from './lody-acp-extension';
 import {
   parseAntigravityCliQuota,
   isAntigravityBuiltinAgent,
-  createAntigravityQuotaReader,
   isAntigravityRegistryAgent,
 } from './antigravity-quota';
+import {
+  initializeAndQueryAcpRateLimits,
+  initializeAndSetStandaloneSessionArchived,
+  type StandaloneSessionArchiveResult,
+} from './drivers/extensions/lody-extensions';
+import {
+  createProtocolVersionCacheStore,
+  type ProtocolVersionCacheKey,
+  type ProtocolVersionCacheStore,
+} from './drivers/negotiate-connection';
 import { platformLayer, toShared } from '@/platform/process-options';
 import { Effect } from 'effect';
+import { z } from 'zod';
 import { prepareDeepSeekNodeEnvironment } from './deepseek-system-node';
 import type { ChildProcess } from 'child_process';
 import os from 'os';
@@ -15,19 +23,19 @@ import path from 'path';
 import * as fs from 'fs';
 import {
   ndJsonStream,
-  ClientSideConnection,
-  PROTOCOL_VERSION,
   type Stream,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from './drivers/protocol-driver';
 import { v4 as uuidV4 } from 'uuid';
-import { z } from 'zod';
 
-import type { Logger } from '@/utils/logger';
+import { rootLogger, type Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   ProcessCleanupFailed,
+  childTree,
+  terminateTree,
+  waitUntilGone,
   runCommandOk,
   runPromiseSquashedLegacy,
   startProcessLegacy,
@@ -72,7 +80,6 @@ import type {
 } from '@lody/shared';
 
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
-import type { SorbetCustomProviderInput } from '@lody/shared/local-machine-rpc';
 import type {
   LodyPromptSuggestion,
   RateLimitsSnapshot,
@@ -128,6 +135,9 @@ export type CreateAcpClientOptions = {
    */
   terminalEnabled?: boolean;
   discoverAuthenticationMethods?: boolean;
+  probeOptionsOnly?: boolean;
+  versionCache?: ProtocolVersionCacheStore;
+  agentVersionKey?: string;
   workspaceId?: WorkspaceId;
   machineId?: MachineId;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
@@ -155,9 +165,13 @@ export type CreateAcpClientOptions = {
   startupAbort?: Promise<never>;
 };
 
+export const daemonProtocolVersionCache: ProtocolVersionCacheStore =
+  createProtocolVersionCacheStore();
+
 export const createAcpClient = async (options: CreateAcpClientOptions) => {
   const sessionId = options.sessionId ?? (uuidV4() as SessionId);
   options.logger.debug(`[${sessionId}] createAcpClient: creating AgentClient`);
+  const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
   const client = new AgentClient({
     logger: options.logger,
     sessionId,
@@ -172,6 +186,9 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     launcher: options.launcher,
     terminalEnabled: options.terminalEnabled,
     discoverAuthenticationMethods: options.discoverAuthenticationMethods,
+    probeOptionsOnly: options.probeOptionsOnly,
+    versionCache: effectiveVersionCache,
+    agentVersionKey: options.agentVersionKey,
     onStartupStage: options.onStartupStage,
     onUpdateMessage: options.onUpdateMessage,
     onRequestPermission: options.onRequestPermission,
@@ -191,15 +208,21 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     onWriteTextFile: options.onWriteTextFile,
   });
   options.logger.debug(`[${sessionId}] createAcpClient: AgentClient created, calling startSession`);
-  const sessionResponse = await client.startSession(
-    options.stream,
-    options.workdir,
-    options.resumeSessionId,
-    options.startupTimeouts,
-    options.startupAbort,
-    options.forkSessionId,
-    options.forkSessionTurnId
-  );
+  let sessionResponse: Awaited<ReturnType<AgentClient['startSession']>>;
+  try {
+    sessionResponse = await client.startSession(
+      options.stream,
+      options.workdir,
+      options.resumeSessionId,
+      options.startupTimeouts,
+      options.startupAbort,
+      options.forkSessionId,
+      options.forkSessionTurnId
+    );
+  } catch (error) {
+    await client.shutdownRuntime().catch(() => {});
+    throw error;
+  }
   options.logger.debug(
     `[${sessionId}] createAcpClient: startSession returned (acpSessionId=${sessionResponse.sessionId})`
   );
@@ -226,6 +249,17 @@ export async function terminateAcpProcessTree(
     nodeProcess?: NodeProcessApi;
   }
 ): Promise<void> {
+  // Deliver stdin EOF before signalling the process group so stdio ACP adapters
+  // that stop child runtimes on `stdin` close (e.g. codex-acp) begin graceful
+  // teardown immediately instead of waiting out the SIGTERM grace window.
+  try {
+    const stdin = child.stdin;
+    if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
+      stdin.end();
+    }
+  } catch {
+    /** Best-effort EOF before process-group termination. */
+  }
   await terminateChildTreeLegacy(
     child,
     {
@@ -297,7 +331,7 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
 };
 
 export type StartLocalAcpAgentOptions = {
-  codexProfile?: CodexProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   cliType: AgentConfigCliType;
   agentType: string;
   customAcp?: CustomAcpLaunchSpec;
@@ -317,6 +351,8 @@ export type StartLocalAcpAgentOptions = {
   /** Set to false to disable terminal capability advertisement. Defaults to true. */
   terminalEnabled?: boolean;
   discoverAuthenticationMethods?: boolean;
+  probeOptionsOnly?: boolean;
+  versionCache?: ProtocolVersionCacheStore;
   onUsageUpdate?: CreateAcpClientOptions['onUsageUpdate'];
   onContextWindowUsageUpdate?: CreateAcpClientOptions['onContextWindowUsageUpdate'];
   onUpdateMessage(message: AcpSessionNotification): void;
@@ -392,13 +428,16 @@ type LocalAcpProtocolOptions = Omit<
 type LocalAcpConnectionOptions = Pick<
   CreateAcpClientOptions,
   'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts'
->;
+> & {
+  capabilitySourceVersion?: string;
+};
 
 export const startLocalAcpAgent = (options: StartLocalAcpAgentOptions) =>
   startLocalAcpProtocol(options, (connection) =>
     createAcpClient({
       ...options,
       ...connection,
+      agentVersionKey: connection.capabilitySourceVersion,
       agentConfig: { cliType: options.cliType, agentType: options.agentType },
     })
   );
@@ -414,36 +453,17 @@ export class AcpQuotaCleanupError extends Error {
 
 export async function initializeAndReadAcpRateLimits(
   stream: Stream,
-  agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string }
-) {
-  const antigravity = createAntigravityQuotaReader();
-  const connection = new ClientSideConnection(
-    () => ({
-      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
-      sessionUpdate: antigravity.update,
-    }),
-    stream
-  );
-  const initialized = await connection.initialize({
-    protocolVersion: PROTOCOL_VERSION,
-    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
-  });
-  const capabilities = parseLodyExtensionCapabilities(initialized.agentCapabilities?._meta);
-  if (capabilities.rateLimits?.query !== true) {
-    if (
-      agent &&
-      isAntigravityRegistryAgent(agent) &&
-      initialized.agentInfo?.name === 'antigravity-acp'
-    ) {
-      return antigravity.read(connection, agent.workdir, {
-        deleteSession: initialized.agentCapabilities?.sessionCapabilities?.delete != null,
-      });
-    }
-    throw new Error('Rate-limit query unsupported');
+  agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string },
+  signal?: AbortSignal,
+  cache?: {
+    versionCache: ProtocolVersionCacheStore;
+    cacheKey: ProtocolVersionCacheKey;
   }
-  return parseRateLimitsSnapshot(
-    await connection.request(LODY_EXTENSION_METHODS.rateLimitsGet, {})
-  );
+) {
+  return await initializeAndQueryAcpRateLimits(stream, signal, {
+    ...cache,
+    ...(agent ? { agent } : {}),
+  });
 }
 
 /** Core queries need no session; official Antigravity /usage needs an isolated scratch session. */
@@ -462,12 +482,13 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
         mergeLoginShellEnv(options.env ?? process.env, await getLoginShellEnvLegacy())
       )
     );
+    const quotaArgs = ['--print', '/usage', '--output-format', 'json'];
     delete env.ELECTRON_RUN_AS_NODE;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(
       runCommandOk({
         command: launch.command,
-        args: ['--print', '/usage', '--output-format', 'json'],
+        args: quotaArgs,
         cwd: os.tmpdir(),
         env,
         timeout: 20_000,
@@ -486,6 +507,7 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
     });
     return parseAntigravityCliQuota(JSON.parse(output.stdout.toString('utf8')));
   }
+  const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
   const workdir = isAntigravityRegistryAgent(options)
     ? fs.mkdtempSync(path.join(os.tmpdir(), 'lody-antigravity-quota-'))
     : undefined;
@@ -493,18 +515,30 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
   try {
     const started = await startLocalAcpProtocol(
       workdir ? { ...options, workdir } : options,
-      async ({ stream, startupAbort }) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
+      async ({ stream, startupAbort, capabilitySourceVersion }) => {
+        const timeoutController = new AbortController();
+        const timer = setTimeout(
+          () => timeoutController.abort(new Error('Rate-limit query timed out')),
+          20_000
+        );
         try {
+          const cache = capabilitySourceVersion
+            ? {
+                versionCache: effectiveVersionCache,
+                cacheKey: {
+                  agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                  versionKey: capabilitySourceVersion,
+                },
+              }
+            : undefined;
           const snapshot = await Promise.race([
-            initializeAndReadAcpRateLimits(stream, {
-              ...options,
-              workdir: workdir ?? options.workdir,
-            }),
+            initializeAndReadAcpRateLimits(
+              stream,
+              { ...options, workdir: workdir ?? options.workdir },
+              timeoutController.signal,
+              cache
+            ),
             ...(startupAbort ? [startupAbort] : []),
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error('Rate-limit query timed out')), 20_000);
-            }),
           ]);
           return { snapshot };
         } finally {
@@ -537,7 +571,38 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
   }
 }
 
-export type SessionArchiveResult = 'native' | 'title-marker' | 'unsupported' | 'superseded';
+// The connector can start a shared service on a cold launch. EOF disconnects it;
+// fallback signals may target the owned connector PID only, never its Windows process tree.
+async function closeSorbetConnector(proxy: ChildProcess) {
+  proxy.stdin?.end();
+  const owned = childTree(proxy);
+  await runPromiseSquashedLegacy(
+    Effect.gen(function* () {
+      if (!(yield* waitUntilGone(owned, 3000)))
+        yield* terminateTree(owned, { graceMs: 1000, killWaitMs: 3000 });
+    })
+  );
+}
+
+export async function runLocalSorbetProviderOperation<T>(
+  signal: AbortSignal,
+  operation: (stream: Stream) => Promise<T>
+): Promise<T> {
+  const started = await startLocalAcpProtocol(
+    { cliType: 'builtin', agentType: 'sorbet', workdir: os.tmpdir(), logger: rootLogger, signal },
+    async ({ stream, startupAbort }) => ({
+      result: await Promise.race([operation(stream), ...(startupAbort ? [startupAbort] : [])]),
+    }),
+    true,
+    true,
+    undefined,
+    closeSorbetConnector
+  );
+  await closeSorbetConnector(started.agentProcess);
+  return started.result;
+}
+
+export type SessionArchiveResult = StandaloneSessionArchiveResult;
 
 /** Negotiates only Core, with no session creation, permissions, filesystem or MCP access. */
 export async function initializeAndSetAcpSessionArchived(
@@ -547,36 +612,11 @@ export async function initializeAndSetAcpSessionArchived(
     archived: boolean;
     shouldApply: () => Promise<boolean>;
     signal?: AbortSignal;
+    versionCache?: ProtocolVersionCacheStore;
+    cacheKey?: ProtocolVersionCacheKey;
   }
 ): Promise<SessionArchiveResult> {
-  const connection = new ClientSideConnection(
-    () => ({
-      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
-      sessionUpdate: async () => {},
-    }),
-    stream
-  );
-  const initialized = await connection.initialize({
-    protocolVersion: PROTOCOL_VERSION,
-    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
-  });
-  const capability = parseLodyExtensionCapabilities(
-    initialized.agentCapabilities?._meta
-  ).sessionArchive;
-  if (!capability) return 'unsupported';
-  if (!(await options.shouldApply())) return 'superseded';
-  options.signal?.throwIfAborted();
-  z.object({})
-    .strict()
-    .parse(
-      await connection.request(
-        options.archived
-          ? LODY_EXTENSION_METHODS.sessionArchive
-          : LODY_EXTENSION_METHODS.sessionUnarchive,
-        { sessionId: options.nativeSessionId }
-      )
-    );
-  return capability.mode;
+  return await initializeAndSetStandaloneSessionArchived(stream, options);
 }
 
 export async function setLocalAcpSessionArchived(
@@ -590,13 +630,26 @@ export async function setLocalAcpSessionArchived(
     ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
     : AbortSignal.timeout(30_000);
   signal.throwIfAborted();
+  const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-session-archive-'));
   try {
     const started = await startLocalAcpProtocol(
       { ...options, workdir, signal },
-      async ({ stream, startupAbort }) => ({
+      async ({ stream, startupAbort, capabilitySourceVersion }) => ({
         result: await Promise.race([
-          initializeAndSetAcpSessionArchived(stream, { ...options, signal }),
+          initializeAndSetAcpSessionArchived(stream, {
+            ...options,
+            signal,
+            ...(capabilitySourceVersion
+              ? {
+                  versionCache: effectiveVersionCache,
+                  cacheKey: {
+                    agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                    versionKey: capabilitySourceVersion,
+                  },
+                }
+              : {}),
+          }),
           ...(startupAbort ? [startupAbort] : []),
         ]),
       }),
@@ -633,7 +686,8 @@ async function startLocalAcpProtocol<T>(
   startClient: (options: LocalAcpConnectionOptions) => Promise<T>,
   retainCleanupFailure = false,
   sensitiveOutput = false,
-  safeOfflineBeforeInitialization?: () => boolean
+  safeOfflineBeforeInitialization?: () => boolean,
+  cleanupOnFailure?: (child: ChildProcess) => Promise<void>
 ) {
   options.signal?.throwIfAborted();
   // Async resolve so registry agents distributed as a platform binary are
@@ -666,8 +720,8 @@ async function startLocalAcpProtocol<T>(
   };
 
   const baseEnv = withoutElectronBootstrapCredentials(
-    options.codexProfile
-      ? codexProfileEnvironment(options.codexProfile.profile, options.env ?? process.env)
+    options.managedProfile
+      ? buildProfileEnvironment(options.managedProfile, options.env ?? process.env)
       : (options.env ?? process.env)
   );
   // Codex CLI reads config from `~/.codex` by default. E2E and title-agent runs use a temporary,
@@ -763,41 +817,36 @@ async function startLocalAcpProtocol<T>(
 
     captureAcpSpawnStarted(spawnAnalyticsProps);
     let agentProcess: ChildProcess;
-    const releaseProfile =
-      options.codexProfile?.profile.profile.mode === 'chatgpt'
-        ? await registerCodexProfileProcess(options.codexProfile.profile)
-        : undefined;
-    let closeBroker: (() => Promise<void>) | undefined;
-    const releaseResources = async () => {
-      await closeBroker?.();
-      await releaseProfile?.();
-    };
+    let preparedLaunch: PreparedProfileLaunch | undefined;
     try {
-      const prepared = options.codexProfile
-        ? await codexProfileSpawnEnvironment(options.codexProfile, envWithAcpStartup)
-        : { env: envWithAcpStartup, close: undefined };
-      closeBroker = prepared.close;
-      if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+      let spawnEnv = envWithAcpStartup;
+      let spawnArgs = [...attemptArgs];
+      if (options.managedProfile) {
+        preparedLaunch = await prepareProfileSpawn(options.managedProfile, envWithAcpStartup, {
+          mode: 'acp',
+          logger: options.logger,
+        });
+        spawnEnv = preparedLaunch.env;
+        spawnArgs = [...preparedLaunch.prependArgs, ...attemptArgs];
+      }
       agentProcess = spawnAcpProcess({
         cliType: options.cliType,
         agentType: options.agentType,
         workdir: options.workdir,
-        env: prepared.env,
+        env: spawnEnv,
         command: launch.command,
-        args: [...attemptArgs],
+        args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
+      preparedLaunch?.recordSpawnedPid(agentProcess.pid);
       agentProcess.once('exit', () => {
-        void releaseResources().catch(() => {});
+        void preparedLaunch?.release();
       });
       agentProcess.once('error', () => {
-        void (
-          agentProcess.pid === undefined ? releaseProfile?.abandonBeforeSpawn() : releaseResources()
-        )?.catch(() => {});
+        void preparedLaunch?.release();
       });
     } catch (error) {
-      await releaseProfile?.abandonBeforeSpawn();
-      await releaseResources();
+      await preparedLaunch?.release();
       // Synchronous spawn failure (e.g. spawnImpl throws). Async ENOENT/EACCES
       // surface later via the startup monitor and are captured in the catch below.
       cleanupCodexHome();
@@ -888,6 +937,7 @@ async function startLocalAcpProtocol<T>(
         stream,
         launcher,
         startupTimeouts,
+        capabilitySourceVersion: launch.capabilitySourceVersion,
         startupAbort: signalAbort
           ? Promise.race([startupMonitor.abortPromise, signalAbort])
           : startupMonitor.abortPromise,
@@ -914,11 +964,15 @@ async function startLocalAcpProtocol<T>(
         });
       }
       // Report a survivor, but keep the startup error: it is why the call failed.
-      await terminateAcpProcessTree(agentProcess, {
-        logger: options.logger,
-        sessionLabel: 'acp-startup',
-        exitTimeoutMs: 3000,
-      }).catch((terminationError: unknown) => {
+      await (
+        cleanupOnFailure
+          ? cleanupOnFailure(agentProcess)
+          : terminateAcpProcessTree(agentProcess, {
+              logger: options.logger,
+              sessionLabel: 'acp-startup',
+              exitTimeoutMs: 3000,
+            })
+      ).catch((terminationError: unknown) => {
         if (retainCleanupFailure) throw new AcpQuotaCleanupError(agentProcess, terminationError);
         options.logger.warn(
           `[acp-startup] ACP agent process could not be terminated after a failed start: ${formatErrorMessage(terminationError)}`
@@ -1005,6 +1059,14 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
     }
   }
 
+  if (typeof options.client?.shutdownRuntime === 'function') {
+    try {
+      await options.client.shutdownRuntime();
+    } catch {
+      /** Best-effort runtime scope teardown before process termination. */
+    }
+  }
+
   try {
     await terminateAcpProcessTree(options.agentProcess, {
       logger: options.logger,
@@ -1021,8 +1083,8 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
   }
 }
 import {
-  codexProfileEnvironment,
-  codexProfileSpawnEnvironment,
-  registerCodexProfileProcess,
-  type CodexProfileExecution,
-} from './codex-profile-runtime';
+  buildProfileEnvironment,
+  prepareProfileSpawn,
+  type ManagedProfileExecution,
+  type PreparedProfileLaunch,
+} from './managed-profile';

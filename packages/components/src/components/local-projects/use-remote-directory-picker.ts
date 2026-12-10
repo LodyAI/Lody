@@ -40,14 +40,24 @@ export interface RemoteDirectoryOps {
   ) => Promise<RemoteDirectoryOpResult<AddLocalProjectResult>>;
 }
 
+export type RemoteDirectoryPickerMachineOwnership =
+  | { readonly kind: 'own' }
+  | { readonly kind: 'workspace_cloud' }
+  | { readonly kind: 'teammate'; readonly ownerName: string | null };
+
 export interface RemoteDirectoryPickerMachine {
   id: MachineId;
   name: string;
   online: boolean;
-  ownerName: string | null;
-  canAddProjects: boolean;
+  ownership: RemoteDirectoryPickerMachineOwnership;
   supportsCreateDirectory?: boolean;
   supportsProjectFolderSelection?: boolean;
+}
+
+export function canAddProjectsToPickerMachine(
+  machine: Pick<RemoteDirectoryPickerMachine, 'ownership'> | null | undefined
+): boolean {
+  return machine != null && machine.ownership.kind !== 'teammate';
 }
 
 export type RemoteDirectoryPickerPhase = 'machine' | 'browse';
@@ -393,7 +403,7 @@ export function useRemoteDirectoryPicker({
       return;
     }
     const machine = machines.find((item) => item.id === initialMachineId);
-    if (!machine?.online || !machine.canAddProjects) {
+    if (!machine?.online || !canAddProjectsToPickerMachine(machine)) {
       return;
     }
     if (initialMachineLoadRef.current === initialMachineId) {
@@ -408,7 +418,7 @@ export function useRemoteDirectoryPicker({
   const selectMachine = useCallback(
     (machineId: MachineId) => {
       const machine = machines.find((item) => item.id === machineId);
-      if (!machine?.canAddProjects) {
+      if (!machine || !canAddProjectsToPickerMachine(machine)) {
         setBlockedMachineId(machineId);
         return;
       }
@@ -474,8 +484,8 @@ export function useRemoteDirectoryPicker({
     current && roots && isSameBrowsePath(current.path, roots.homeDir, roots.pathSeparator)
   );
   const canCreateFolder = Boolean(
-    selectedMachine?.canAddProjects &&
-    selectedMachine.online &&
+    canAddProjectsToPickerMachine(selectedMachine) &&
+    selectedMachine?.online &&
     selectedMachine.supportsCreateDirectory === true &&
     current &&
     status === 'ready' &&
@@ -484,8 +494,8 @@ export function useRemoteDirectoryPicker({
     !creating
   );
   const canAddCurrentFolder = Boolean(
-    selectedMachine?.canAddProjects &&
-    selectedMachine.online &&
+    canAddProjectsToPickerMachine(selectedMachine) &&
+    selectedMachine?.online &&
     current &&
     status === 'ready' &&
     !editingPath &&

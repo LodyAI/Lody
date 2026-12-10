@@ -79,7 +79,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(accepted.ok, JSON.stringify(accepted)).toBe(true);
       const opened = await call(page, 'accountOpen');
       expect(opened.ok, JSON.stringify(opened)).toBe(true);
-      expect(record(await call(page, 'ledger')).length).toBe(2);
+      expect(record(await call(page, 'ledger')).length).toBe(3);
       expect((await call(page, 'keyRound')).ok).toBe(true);
       const sealed = await call(page, 'seal');
       expect(sealed.ok, JSON.stringify(sealed)).toBe(true);
@@ -97,9 +97,21 @@ it.each(['chromium', 'webkit'] as const)(
         sleeps: [KEY_DELIVERY_RETRY_DELAYS[0]],
         refused: true,
         retriedExactly: true,
-        length: 3,
-        invitation: true,
+        length: 4,
         access: true,
+      });
+      const race = await call(page, 'accountApproveRace');
+      expect(race.ok, JSON.stringify(race)).toBe(true);
+      expect(race.value).toEqual({ distinct: true, loser: 'lost', winner: 'committed' });
+      const original = await call(page, 'accountApproveOriginal');
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      expect(original.value).toEqual({ onLedger: true, settled: 'committed', unadmitted: null });
+      const afterRevoke = await call(page, 'accountApproveOriginalAfterSignerRevoked');
+      expect(afterRevoke.ok, JSON.stringify(afterRevoke)).toBe(true);
+      expect(afterRevoke.value).toEqual({
+        settledWithRefresh: 'committed',
+        onLedger: true,
+        settled: 'committed',
       });
     } finally {
       await context?.close();
@@ -149,7 +161,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(accepted.ok, JSON.stringify(accepted)).toBe(true);
       const opened = await call(page, 'accountOpen');
       expect(opened.ok, JSON.stringify(opened)).toBe(true);
-      expect(record(await call(page, 'ledger')).length).toBe(2);
+      expect(record(await call(page, 'ledger')).length).toBe(3);
       expect((await call(page, 'keyRound')).ok).toBe(true);
     } finally {
       await context?.close();
@@ -208,7 +220,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await call(page, 'claim')).toEqual({ ok: true, value: { status: 'approved' } });
       expect(await call(page, 'claim')).toEqual({ ok: true, value: { status: 'approved' } });
       expect((await call(page, 'open')).ok).toBe(true);
-      expect(record(await call(page, 'ledger')).length).toBe(2);
+      expect(record(await call(page, 'ledger')).length).toBe(3);
       expect((await call(page, 'keyFailure')).ok).toBe(false);
       expect((await call(page, 'ledger')).ok).toBe(true);
       expect((await call(page, 'keyRound')).ok).toBe(true);
@@ -216,7 +228,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(sealed.ok, JSON.stringify(sealed)).toBe(true);
       expect((await call(page, 'openBody')).value).toEqual([72, 105]);
       expect((await call(page, 'events')).value).toContain('installation-report');
-      expect(record(await call(page, 'receipt')).recipient).toBe(record(prepared).signingPublicKey);
+      expect(record(await call(page, 'receipt')).transport).toBe(record(prepared).signingPublicKey);
       expect((await call(page, 'addMachine')).ok).toBe(true);
       expect((await call(page, 'refresh')).ok).toBe(true);
       const rpc = await call(page, 'rpc');
@@ -226,7 +238,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await call(page, 'rpc')).toEqual(rpc);
       expect((await call(page, 'poisonSubmission')).ok).toBe(true);
       expect((await call(page, 'resumeForeign')).reason).toBe('conflict');
-      expect(record(await call(page, 'ledger')).length).toBe(3);
+      expect(record(await call(page, 'ledger')).length).toBe(4);
       expect((await call(page, 'candidate')).ok).toBe(true);
       expect((await call(page, 'secondCandidate')).reason).toBe('conflict');
       expect((await call(page, 'ledger')).ok).toBe(true);
@@ -274,7 +286,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await call(page, 'openBody')).value).toEqual([72, 105]);
       expect((await call(page, 'revoke')).ok).toBe(true);
       expect((await call(page, 'refresh')).ok).toBe(true);
-      expect(record(await call(page, 'ledger')).length).toBe(5);
+      expect(record(await call(page, 'ledger')).length).toBe(6);
       expect((await call(page, 'seal')).ok).toBe(false);
       expect((await call(page, 'rpc')).ok).toBe(false);
       const events = (await call(page, 'events')).value;
@@ -433,7 +445,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await call(page, 'releasedReaders')).value).toEqual([
         { device: record(first).signingPublicKey, phase: 'ready' },
       ]);
-      expect(record(await call(page, 'ledger')).length).toBe(3);
+      expect(record(await call(page, 'ledger')).length).toBe(4);
       expect((await call(page, 'keyRound')).ok).toBe(true);
       expect((await call(page, 'seal')).ok).toBe(true);
       await page.evaluate(() => (globalThis as HostGlobal).HostFixture.stop());
@@ -480,7 +492,7 @@ it.each(['chromium', 'webkit'] as const)(
           '</script>'
       );
       for (const purpose of [
-        'signing-private-key',
+        'transport-private-key',
         'encryption-private-key',
         'device-credential',
       ]) {
@@ -513,7 +525,7 @@ it.each(['chromium', 'webkit'] as const)(
                 new TextDecoder().decode(aad).includes(selectedPurpose) &&
                 // Exclude the public KEK availability probe from credential acquisitions.
                 (selectedPurpose !== 'device-credential' || result.byteLength > 64) &&
-                ++seen === 2
+                ++seen === 1
               ) {
                 held = result;
                 enter();
@@ -705,7 +717,8 @@ it.each(['chromium', 'webkit'] as const)(
           });
           SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
             const aad = (algorithm as AesGcmParams).additionalData;
-            const purpose = ownerKind === 'session' ? 'installed-epoch-key' : 'signing-private-key';
+            const purpose =
+              ownerKind === 'session' ? 'installed-epoch-key' : 'transport-private-key';
             if (!held && aad && new TextDecoder().decode(aad).includes(purpose)) {
               held =
                 data instanceof ArrayBuffer
@@ -756,7 +769,7 @@ it.each(['chromium', 'webkit'] as const)(
             settled: Array.from({ length: kind === 'parent' ? 1 : 2 }, () => false),
           });
           if (kind === 'session') {
-            expect(record(await call(page, 'otherLedger')).length).toBe(2);
+            expect(record(await call(page, 'otherLedger')).length).toBe(3);
             expect((await call(page, 'status')).reason).toBe('closed');
             expect((await call(page, 'candidate')).reason).toBe('conflict');
           } else expect((await call(page, 'prepare')).reason).toBe('closed');
@@ -785,7 +798,7 @@ it.each(['chromium', 'webkit'] as const)(
           });
           if (kind === 'session') {
             expect((await call(page, 'open')).ok).toBe(true);
-            expect(record(await call(page, 'ledger')).length).toBe(2);
+            expect(record(await call(page, 'ledger')).length).toBe(3);
           } else expect((await call(page, 'open')).reason).toBe('closed');
         } finally {
           await page.evaluate(() => (globalThis as HostGlobal).nativeBorrow.release());

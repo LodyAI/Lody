@@ -4,14 +4,12 @@ import {
   type ElectronPublicBrowserBounds,
   type ElectronPublicBrowserState,
   type ElectronPublicBrowserInteraction,
+  type ElectronPublicBrowserFocusEvent,
   type IpcPushMap,
   type IpcSendMap,
   type SendLocalSessionControlResult,
 } from '@lody/shared/electron-ipc';
-import {
-  decodeExternalObject,
-  formatBoundaryDecodeDiagnostic,
-} from '@lody/shared/boundary-decode';
+import { decodeExternalObject, formatBoundaryDecodeDiagnostic } from '@lody/shared/boundary-decode';
 import type { LocalSessionControlRequest, LocalSessionControlResponse } from '@lody/shared';
 import { LocalSessionControlResponseSchema } from '@lody/shared/message-schemas';
 import { recordClientLog } from './client-log';
@@ -70,24 +68,35 @@ const PreparedWindowTargetSchema = ElectronWindowTargetSchema.extend({
   preparationId: z.string().min(1),
 });
 
-const IPC_PUSH_SCHEMAS: Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[K]> }> = {
-  'auth.loginState': ElectronLoginStateSchema,
-  'app.deepLink': z.string(),
-  'app.menuAction': z.string(),
-  'app.fullscreen': z.boolean(),
-  'loro.status': z.boolean(),
-  'app.nativeTheme': z.enum(['light', 'dark']),
-  'app.windowTarget': ElectronWindowTargetSchema,
-  'app.prepareWindowTarget': PreparedWindowTargetSchema,
-  'app.activatePreparedWindow': PreparedWindowTargetSchema,
-  'e2ee.accessLost': z.object({ workspaceId: z.string().min(1) }).passthrough(),
+let ipcPushSchemas: Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[K]> }> | undefined;
+const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[K]> }> => {
+  ipcPushSchemas ??= {
+    'auth.loginState': ElectronLoginStateSchema,
+    'app.deepLink': z.string(),
+    'app.menuAction': z.string(),
+    'app.previewFocusExit': z.null(),
+    'app.fullscreen': z.boolean(),
+    'publicBrowser.focus': z.object({ browserId: z.string().min(1), focused: z.boolean() }).strict(),
+    'app.companionFullscreen': z
+      .object({ name: z.string().min(1), fullscreen: z.boolean() })
+      .strict(),
+    'loro.status': z.boolean(),
+    'app.nativeTheme': z.enum(['light', 'dark']),
+    'app.windowTarget': ElectronWindowTargetSchema,
+    'app.prepareWindowTarget': PreparedWindowTargetSchema,
+    'app.activatePreparedWindow': PreparedWindowTargetSchema,
+    'e2ee.accessLost': z
+      .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
+      .passthrough(),
+  };
+  return ipcPushSchemas;
 };
 
 function decodeIpcPushPayload<K extends keyof IpcPushMap>(
   channel: K,
   payload: unknown
 ): { ok: true; data: IpcPushMap[K] } | { ok: false } {
-  const schema = IPC_PUSH_SCHEMAS[channel] as z.ZodType<IpcPushMap[K]> | undefined;
+  const schema = getIpcPushSchemas()[channel] as z.ZodType<IpcPushMap[K]> | undefined;
   if (!schema) {
     return { ok: true, data: payload as IpcPushMap[K] };
   }
@@ -147,15 +156,21 @@ export function getPublicBrowserBridge() {
   const pub = services.publicBrowser;
   return {
     capability: 'web-contents-view-v1' as const,
-    create: (browserId: string, bounds: ElectronPublicBrowserBounds) =>
-      pub.create({ browserId, bounds }),
+    create: (
+      browserId: string,
+      bounds: ElectronPublicBrowserBounds,
+      targetWindowName?: string
+    ) => pub.create({ browserId, bounds, ...(targetWindowName ? { targetWindowName } : {}) }),
     navigate: (browserId: string, url: string) => pub.navigate({ browserId, url }),
     back: (browserId: string) => pub.back({ browserId }),
     forward: (browserId: string) => pub.forward({ browserId }),
     reload: (browserId: string) => pub.reload({ browserId }),
     stop: (browserId: string) => pub.stop({ browserId }),
-    setBounds: (browserId: string, bounds: ElectronPublicBrowserBounds) =>
-      pub.setBounds({ browserId, bounds }),
+    setBounds: (
+      browserId: string,
+      bounds: ElectronPublicBrowserBounds,
+      targetWindowName?: string
+    ) => pub.setBounds({ browserId, bounds, ...(targetWindowName ? { targetWindowName } : {}) }),
     setVisible: (browserId: string, visible: boolean, trackInteraction?: boolean) =>
       pub.setVisible({
         browserId,
@@ -167,5 +182,7 @@ export function getPublicBrowserBridge() {
       onIpcEvent('publicBrowser.state', handler),
     onInteraction: (handler: (event: ElectronPublicBrowserInteraction) => void) =>
       onIpcEvent('publicBrowser.interaction', handler),
+    onFocus: (handler: (event: ElectronPublicBrowserFocusEvent) => void) =>
+      onIpcEvent('publicBrowser.focus', handler),
   };
 }

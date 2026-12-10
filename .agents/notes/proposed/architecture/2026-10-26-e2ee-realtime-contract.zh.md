@@ -14,7 +14,8 @@ Translation: current
 [PR #1894 批准记录](https://github.com/LodyAI/Lody/pull/1894)；RPC 完整帧上限与机器资源规范编码已于 2026-10-28 获 owner
 批准。MVP 采用加密 Streams RPC 加持久回退，iroh 延后为加速层；产品执行和延迟
 验收仍未证实。Owner 还选择现有 90 秒通道的最小明文 presence，发布前白名单过滤
-仍待接线。
+仍待接线。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟把 RPC
+帧改为开销 175 字节的内容帧 v1，并让 iroh 使用登记在账本中的传输密钥，不再使用设备签名公钥。
 
 ## 决定与替代方案
 
@@ -28,7 +29,7 @@ Translation: current
 
 此前审计与开发兼容建议已由合入的机器绑定格式取代：旧开发账本按 current-only
 重建，没有旧机器记录 reader 或文档同步例外。生产没有需要兼容的加密工作区。签名
-tag4 和机器 possession 绑定严格 UTF-8 machineId；credential-binding/v1 继续
+tag4 和机器 possession 绑定严格 UTF-8 machineId；凭证绑定（现为 v2，P-384）继续
 绑定配对 session。不另造机器绑定证明或 capability code。`rotationRequired` 只
 提示管理员，单独不阻断封装、发送或执行；当前授权和 epoch 钥检查保留。
 

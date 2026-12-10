@@ -5,7 +5,7 @@ description: How Lody collects, uses, and protects personal data.
 
 # Privacy Policy
 
-Last updated: November 25, 2026
+Last updated: December 5, 2026
 
 This Privacy Policy explains how LoroHub LLC ("Lody", "we", "us", or "our") collects, uses,
 stores, and protects information when you use our Services, including our website, web app,
@@ -29,11 +29,14 @@ Based on current product behavior, we collect the following categories of data:
 
 ### 2.2 Device, Analytics, and Technical Data
 
-- Unless you turn off usage sharing in Settings → About, cloud clients collect minimal product usage
-  counts (such as sign-ups, message submission counts, coarse platform/OS, and built-in agent
-  provider category) and redacted error categories. Conversation content, repository paths, URLs,
-  page titles, custom agent names, and raw error stacks are excluded from product analytics. Local
-  open-source builds disable product analytics entirely.
+- Unless you turn off usage sharing in Settings → About, cloud clients send product usage events
+  (such as sign-ups, message submissions, session starts, and agent runs and failures) with their
+  event details: opaque account, workspace, session, and machine identifiers, coarse platform/OS,
+  agent provider and agent type (including custom agent identifiers), model and mode selections,
+  counts, durations, outcome and reason codes, and redacted error categories. Credentials, email
+  addresses, URLs, file and repository paths, branch names, and error message text are removed
+  before upload; private repository names are sent only as hashes, and conversation content is not
+  sent to product analytics. Local open-source builds disable product analytics entirely.
 - Product analytics resolves coarse country-level region before discarding raw client IP addresses
   prior to storage.
 - On our public website, optional analytics cookies are disabled by default in the European Economic

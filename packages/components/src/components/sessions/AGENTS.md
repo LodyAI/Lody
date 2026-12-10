@@ -10,8 +10,8 @@ Read parent rules and linked context.
   Hide IDE/share pills below `SESSION_PAGE_HEADER_PILLS_MIN_WIDTH_PX`; keep them on `⋯`.
 - Conversation and side-panel tabs share `TAB_PILL_*_CLASS`. Never
   `--tab-active`/`--tab-inactive` (both collapse onto `--background` in dark).
-- One leading status slot per tab, `waiting > working > unread > agent icon`;
-  Test `isWaiting` first; use `sessionHasUnreadMessages` to exclude closed/archived output.
+- One leading status slot per tab, `waiting > working > unseen failed > unread > agent icon`;
+  Test `isWaiting` first; use `sessionHasUnreadMessages` and `hasUnseenFailedLatestTurn` to exclude closed/archived output.
 - `?tab` owns selection; never mirror it in state (#193). Confirmed shared closure
   may replace the current choice with a neighbour or local draft. Close writes
   `isTabClosed`, never archive/delete; reopen clears only it, never unarchives.
@@ -21,16 +21,20 @@ Read parent rules and linked context.
 
 ## Opener provenance
 
-- Keep `openedBySessionId` (precise opener) distinct from `openedByRowSessionId`
-  (row). `buildSidebarOpenerRowResolver` in `session-list-rows.ts` walks
-  `parentSessionId` to root using sidebar `allActiveSessions`, never visible rows.
-  Preserve the precise opener and independent child workspace; `parentSessionId`
-  children stay out of `sessionListAtom` rows.
+- Keep `openedBySessionId` / `openerRootSessionId` (immutable creation provenance)
+  distinct from `parentConversationId` / `openedByRowSessionId` (mutable logical parent
+  row, where `null` detaches without falling back). `resolveSidebarLogicalParentRowId`
+  and `resolveSidebarOpenerProvenanceRootId` live in `lib/session-opened-by-tree.ts`;
+  `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using sidebar
+  `allActiveSessions`, never visible rows. Preserve the precise opener and independent
+  child workspace; `parentSessionId` children stay out of `sessionListAtom` rows.
 
 ## [Shell, side panel, side chats](../../../../../.agents/docs/sessions-side-panel.md)
 
 - Desktop file/diff/browser/PR viewers are closeable right-panel tabs; never split
   the conversation. `sidePanelTabs` owns order and close fallback neighbours.
+  Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
+  [side-panel/AGENTS.md](side-panel/AGENTS.md).
 - Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
   no top tab or sidebar row; rolls up into the parent row. Only tab close deletes it;
   mount lazily.
@@ -64,7 +68,14 @@ Read parent rules and linked context.
   with the original error and React component stacks.
 - Read receipts require per-surface `isVisible`, foreground and interaction; not mounting alone.
 - Every user management action uses `useSessionActions`; its shared guard checks current Repo metadata for every affected target before side effects, including contained/opened sessions.
-- `RenameSessionDialog` mounts zero hooks or presence subscriptions when closed (`target == null`), keeps AI title regeneration draft-only until explicit Save, treats unknown presence as non-offline, and fences/cancels in-flight generation on edit, dismiss, or target switch.
+- `RenameSessionDialog` and `ParentConversationPickerHost` mount zero hooks or active-list
+  subscriptions when closed (`target == null`). `RenameSessionDialog` keeps AI title
+  regeneration draft-only until explicit Save, treats unknown presence as non-offline,
+  and fences/cancels in-flight generation on edit, dismiss, or target switch.
+  `ParentConversationPickerDialog` computes cycles over `allActiveSessionsAtom`, filters
+  displayed candidates through `useVisibleSessionMetas` (never leaking private or read-only
+  sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
+  switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.
@@ -96,6 +107,7 @@ Read parent rules and linked context.
 - `AgentRoleDetailPane` is the ONE pane that reads a Role and shows only what it
   pins; `AgentRoleEditorDialog` is the one editor. When the pane cannot fit,
   `ComposerAgentRolePanel` puts agent · model on a second line instead.
+- Mid-session agent switching flows through `useSessionAgentSwitch` and `ComposerAgentState`, scopes Role drafts per switch target, clears staged switches on scheduled send, resolves base identity (`pendingSends > mq > history > SessionMeta`), locks `queuedEdit` to its agent/commands, and derives `forkBlockedByAgentSwitch` in `useSessionDocSyncState`.
 
 ## [Live status and dispatch](../../../../../.agents/docs/sessions-live-status.md)
 

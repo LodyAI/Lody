@@ -67,6 +67,11 @@ export interface CloudE2eePort {
   readonly machineSharing?: import('./e2ee-machine-sharing').E2eeMachineSharingTransport;
   /** Absent: no iroh route; the host keeps Streams RPC and durable dispatch. */
   readonly irohRelays?: E2eeIrohRelays;
+  readonly snapshotRoutes?: {
+    readonly origin: string;
+    readonly cliToken?: string;
+    readonly fetch?: typeof fetch;
+  };
 
   /** Raw retained update messages, never a snapshot or an attribution verdict. */
   readExecutionOriginPage?(

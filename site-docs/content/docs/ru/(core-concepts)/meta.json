@@ -5,6 +5,7 @@
     "session",
     "session-tabs",
     "local-project",
+    "cloud-machine",
     "github",
     "gitlab",
     "worktrees",

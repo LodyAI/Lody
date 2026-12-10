@@ -1,12 +1,8 @@
 import type { SessionId } from '@lody/shared';
-import { lazy, Suspense } from 'react';
+import { Suspense, useRef } from 'react';
 import { createFileRoute, redirect } from '@tanstack/react-router';
 import { AppThemeShell } from '@/components/app-theme-shell';
-
-/* Lazy so the multi-MB session-detail graph is not modulepreloaded at app
-   entry; it loads when this route's component first renders. Only the render
-   is deferred — `validateSearch`/`beforeLoad` below stay synchronous. */
-const SessionDetail = lazy(() => import('@/components/sessions/session-detail'));
+import { getSessionDetailComponent } from '@/components/session-detail-code';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { readStoredLastActiveTabState } from '@/lib/session-draft-tabs';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
@@ -16,6 +12,7 @@ import {
 } from '@/components/sessions/pr-tab-target';
 
 export type SessionDetailSearch = {
+  panel?: string;
   tab?: string;
   /** When set, opens the PR/MR sidebar tab (desktop) or full-screen PR/MR view (mobile). */
   pr?: number;
@@ -32,6 +29,7 @@ export type SessionDetailSearch = {
 const SessionDetailRoute = () => {
   const { sessionId } = Route.useParams();
   const search = Route.useSearch();
+  const SessionDetail = useRef(getSessionDetailComponent()).current;
   const isMobile = useIsMobile();
 
   /* Do NOT wrap `SessionDetail` in `useDeferredValue` to make session switches
@@ -95,6 +93,8 @@ export const Route = createFileRoute('/$workspaceName/_auth/sessions/$sessionId'
   validateSearch: (search: Record<string, unknown>): SessionDetailSearch => {
     const pr = parsePrNumber(search.pr);
     return {
+      ...search,
+      panel: typeof search.panel === 'string' ? search.panel : undefined,
       tab: typeof search.tab === 'string' ? search.tab : undefined,
       pr,
       prRepo: pr !== undefined ? parsePrRepoSearchParam(search.prRepo) : undefined,

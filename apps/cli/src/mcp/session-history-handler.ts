@@ -1,4 +1,4 @@
-import { describeChatFailure, readChatFailureNotice } from '@lody/shared';
+import { describeChatFailure, estimateTextTokens, readChatFailureNotice } from '@lody/shared';
 import { pageVisibleTranscript, type SessionHistoryReader } from '@lody/shared/session-data';
 import { isVisibleTranscriptTurn, toSessionTranscriptEntry } from '@/commands/session';
 import { LodyOperationStoreError } from '@/orchestration/operation-store';
@@ -25,6 +25,8 @@ export type SessionHistoryReadFilters = {
   since?: string;
   /** Per-entry character cap; longer text is truncated, never dropped. */
   maxChars?: number;
+  /** Optional total estimated-token cap for the page response. */
+  maxTokens?: number;
   /** Return each entry's complete author record instead of the compact one. */
   verbose?: boolean;
 };
@@ -146,7 +148,9 @@ export async function buildSessionHistoryForReader(
     cursor?: string;
   }> = [];
   page.turns.forEach((turn, offset) => {
-    const formatted = toSessionTranscriptEntry(page.positions[offset] ?? offset, turn);
+    const formatted = toSessionTranscriptEntry(page.positions[offset] ?? offset, turn, {
+      summarizeOperationCompletions: true,
+    });
     if (formatted) {
       formattedEntries.push({
         entry: capEntryText(formatted, params.maxChars),
@@ -194,6 +198,7 @@ export async function buildSessionHistoryForReader(
     ...(entryCursors ? { entryCursors } : {}),
     hasOlder: page.hasMore,
     maxBytes: params.maxBytes,
+    ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
     ...(forward
       ? isOpaquePage
         ? { forward: { nextCursor: page.nextCursor } }
@@ -211,9 +216,21 @@ export async function buildSessionHistoryForReader(
 /** Characters one by-turn read returns unless `maxChars` asks for another amount. */
 export const DEFAULT_TURN_READ_CHARS = 8_000;
 
+export type SessionHistoryTurnItem = {
+  id: string;
+  role: string;
+  author?: unknown;
+  timestamp: string;
+  completedAt?: string;
+  totalChars: number;
+  offset: number;
+  nextOffset?: number;
+  text: string;
+};
+
 export type SessionHistoryTurnRead = {
   sessionId: string;
-  item: Record<string, unknown>;
+  item: SessionHistoryTurnItem;
 };
 
 /**
@@ -228,6 +245,7 @@ export async function readSessionHistoryTurn(params: {
   turnId: string;
   offset?: number;
   maxChars?: number;
+  maxTokens?: number;
   maxBytes: number;
   verbose?: boolean;
 }): Promise<SessionHistoryTurnRead> {
@@ -267,6 +285,7 @@ export async function readSessionHistoryTurn(params: {
         role: transcript.role,
         ...author,
         timestamp: transcript.timestamp,
+        ...(transcript.completedAt ? { completedAt: transcript.completedAt } : {}),
         totalChars: characters.length,
         offset,
         ...(end < characters.length ? { nextOffset: end } : {}),
@@ -274,11 +293,93 @@ export async function readSessionHistoryTurn(params: {
       },
     };
   };
-  let count = Math.min(params.maxChars ?? DEFAULT_TURN_READ_CHARS, characters.length - offset);
-  let reply = render(count);
-  while (count > 0 && Buffer.byteLength(JSON.stringify(reply), 'utf8') > params.maxBytes) {
-    count = Math.floor(count / 2);
-    reply = render(count);
+  const remaining = characters.length - offset;
+  const fits = (reply: SessionHistoryTurnRead): boolean => {
+    const serialized = JSON.stringify(reply);
+    if (Buffer.byteLength(serialized, 'utf8') > params.maxBytes) return false;
+    if (params.maxTokens !== undefined && estimateTextTokens(reply.item.text) > params.maxTokens)
+      return false;
+    return true;
+  };
+  const maxCount =
+    params.maxChars !== undefined
+      ? Math.min(params.maxChars, remaining)
+      : params.maxTokens !== undefined
+        ? remaining
+        : Math.min(DEFAULT_TURN_READ_CHARS, remaining);
+  let reply = render(maxCount);
+  if (!fits(reply)) {
+    let low = 0;
+    let high = maxCount;
+    let best = render(0);
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const candidate = render(middle);
+      if (fits(candidate)) {
+        best = candidate;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    reply = best;
   }
   return reply;
+}
+
+const formatCompactAuthor = (author: unknown): string | undefined => {
+  if (typeof author !== 'object' || author === null) return undefined;
+  const record = author as Record<string, unknown>;
+  const parts = [
+    typeof record.role === 'string' ? record.role : undefined,
+    typeof record.name === 'string' ? record.name : undefined,
+    typeof record.model === 'string' ? record.model : undefined,
+    typeof record.sessionId === 'string' ? `from:${record.sessionId}` : undefined,
+  ].filter(Boolean);
+  return parts.length ? parts.join(' / ') : undefined;
+};
+
+const formatCompactEntry = (entry: SessionHistoryPageEntry | SessionHistoryTurnItem): string => {
+  const author = formatCompactAuthor(entry.author);
+  const timeRange =
+    entry.completedAt && entry.completedAt !== entry.timestamp
+      ? `${entry.timestamp}..${entry.completedAt}`
+      : entry.timestamp;
+  const flags: string[] = [];
+  if ('isError' in entry && entry.isError === true) {
+    flags.push(entry.errorReason ? `error:${entry.errorReason}` : 'error');
+  }
+  if ('truncated' in entry && entry.truncated === true) {
+    const orig = entry.originalChars !== undefined ? `/${entry.originalChars}` : '';
+    flags.push(`truncated:${Array.from(entry.text).length}${orig} chars`);
+  }
+  if ('offset' in entry) {
+    const next = entry.nextOffset !== undefined ? ` nextOffset=${entry.nextOffset}` : '';
+    flags.push(`offset=${entry.offset}/${entry.totalChars}${next}`);
+  }
+  const header = [
+    `[${entry.id}]`,
+    entry.role,
+    author ? `(${author})` : undefined,
+    timeRange,
+    flags.length ? `[${flags.join(', ')}]` : undefined,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return `--- ${header} ---\n${entry.text}`;
+};
+
+/** Compact plain-text transcript rendering that avoids JSON string-escaping bloat. */
+export function formatSessionHistoryCompact(
+  result: SessionHistoryPageResponse | SessionHistoryTurnRead
+): string {
+  const headerLines = [`sessionId: ${result.sessionId}`];
+  if ('item' in result) {
+    return `${headerLines.join('\n')}\n\n${formatCompactEntry(result.item)}`;
+  }
+  if (result.nextCursor) {
+    headerLines.push(`nextCursor: ${result.nextCursor}`);
+  }
+  const body = result.items.map(formatCompactEntry).join('\n\n');
+  return body ? `${headerLines.join('\n')}\n\n${body}` : `${headerLines.join('\n')}\n(no entries)`;
 }

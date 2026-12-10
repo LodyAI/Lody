@@ -45,6 +45,7 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { Dialog } from '@/ui/dialog';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import {
+  canAddProjectsToPickerMachine,
   describeBrowseError,
   getTailPriorityBreadcrumbs,
   splitBreadcrumbs,
@@ -55,6 +56,7 @@ import {
   type RemoteDirectoryPickerArgs,
   type RemoteDirectoryPickerMachine,
 } from './use-remote-directory-picker';
+import { formatLocalProjectMachineSubtitle } from './local-project-machine-options';
 import { MobileAddLocalProjectFlow } from './mobile-add-local-project-flow';
 import {
   RemoteDirectoryNewFolderAction,
@@ -65,6 +67,7 @@ export type {
   RemoteDirectoryOpResult,
   RemoteDirectoryOps,
   RemoteDirectoryPickerMachine,
+  RemoteDirectoryPickerMachineOwnership,
 } from './use-remote-directory-picker';
 
 /** Inside the panel a block is the region rung: a fill with no edge. */
@@ -529,7 +532,8 @@ function MachineStep({
       {blockedMachine ? <MachineOwnerNotice machine={blockedMachine} /> : null}
       <ul {...stylex.props(styles.list, styles.machineList)}>
         {machines.map((machine) => {
-          const unavailable = machine.canAddProjects && !machine.online;
+          const canAddProjects = canAddProjectsToPickerMachine(machine);
+          const unavailable = canAddProjects && !machine.online;
           return (
             <li key={machine.id}>
               <button
@@ -543,16 +547,7 @@ function MachineStep({
                 <span {...stylex.props(styles.machineText)}>
                   <span {...stylex.props(styles.machineName, styles.truncate)}>{machine.name}</span>
                   <span {...stylex.props(styles.machineMeta, styles.truncate)}>
-                    {machine.canAddProjects
-                      ? t('localProjects.add.yourMachine', 'Your machine')
-                      : machine.ownerName
-                        ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
-                            owner: machine.ownerName,
-                          })
-                        : t(
-                            'localProjects.add.ownedByWorkspaceMember',
-                            'Owned by another workspace member'
-                          )}
+                    {formatLocalProjectMachineSubtitle(machine, t)}
                   </span>
                 </span>
                 <span {...stylex.props(styles.machineStatus)}>
@@ -563,13 +558,13 @@ function MachineStep({
                       ? t('localProjects.add.online', 'Online')
                       : t('localProjects.add.offline', 'Offline')}
                   </span>
-                  {!machine.canAddProjects ? (
+                  {!canAddProjects ? (
                     <span {...stylex.props(styles.ownerOnly)}>
                       {t('localProjects.add.ownerOnly', 'Owner only')}
                     </span>
                   ) : null}
                 </span>
-                {machine.canAddProjects ? (
+                {canAddProjects ? (
                   <ChevronRight
                     {...stylex.props(
                       styles.icon16,
@@ -592,15 +587,16 @@ function MachineStep({
 
 function MachineOwnerNotice({ machine }: { machine: RemoteDirectoryPickerMachine }) {
   const { t } = useTranslation();
+  const ownerName = machine.ownership.kind === 'teammate' ? machine.ownership.ownerName : null;
   return (
     <div role="alert" {...stylex.props(styles.message, styles.messageWarning)}>
       <Lock {...stylex.props(styles.icon14, styles.messageMark, styles.markWarning)} aria-hidden />
       <span>
-        {machine.ownerName
+        {ownerName
           ? t(
               'localProjects.add.ownerRequired',
               'This machine belongs to {{owner}}. Only {{owner}} can add a project from it.',
-              { owner: machine.ownerName }
+              { owner: ownerName }
             )
           : t(
               'localProjects.add.ownerRequiredUnknown',

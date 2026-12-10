@@ -85,8 +85,9 @@ export function makeIndexedDbAccountPairingStore(options: {
   const databaseName = `lody-e2ee-account-pairing:${options.accountId}`;
   let connection: Promise<IDBDatabase> | undefined;
   let closed = false;
-  const open = () =>
-    (connection ??= new Promise<IDBDatabase>((resolve, reject) => {
+  const open = () => {
+    if (connection) return connection;
+    const pending = new Promise<IDBDatabase>((resolve, reject) => {
       const request = factory.open(databaseName, DATABASE_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
@@ -119,7 +120,13 @@ export function makeIndexedDbAccountPairingStore(options: {
       };
       request.onerror = () => reject(request.error ?? fail('storage'));
       request.onblocked = () => reject(fail('storage'));
-    }));
+    }).catch((error) => {
+      if (connection === pending) connection = undefined;
+      throw error;
+    });
+    connection = pending;
+    return pending;
+  };
   /** Runs synchronous request callbacks in one transaction; the result is read
    * only after the transaction completes. */
   const transact = <A>(
@@ -208,7 +215,9 @@ export function makeIndexedDbAccountPairingStore(options: {
     joined: (lookupId) =>
       transact(['joined'], 'readonly', (tx) => {
         const rows = read(
-          tx.objectStore('joined').getAll(IDBKeyRange.bound([lookupId, ''], [lookupId, '￿']))
+          tx
+            .objectStore('joined')
+            .getAll(IDBKeyRange.bound([lookupId, ''], [lookupId, []], false, true))
         );
         return () => new Set((rows() as { workspaceId: string }[]).map((row) => row.workspaceId));
       }),
@@ -243,7 +252,6 @@ export function makeIndexedDbAccountPairingStore(options: {
             ? {
                 ...value,
                 record: copy(value.record),
-                invitation: value.invitation ? copy(value.invitation) : null,
               }
             : null;
         };
@@ -253,18 +261,7 @@ export function makeIndexedDbAccountPairingStore(options: {
         tx.objectStore('admissions').add({
           ...record,
           record: copy(record.record),
-          invitation: record.invitation ? copy(record.invitation) : null,
         });
-        return () => undefined;
-      }),
-    setAdmissionInvitation: (workspaceId, signingKey, invitation) =>
-      transact(['admissions'], 'readwrite', (tx) => {
-        const store = tx.objectStore('admissions');
-        const existing = store.get([workspaceId, signingKey]);
-        existing.onsuccess = () => {
-          const row = existing.result as AccountPairingAdmissionRecord | undefined;
-          if (row && !row.invitation) store.put({ ...row, invitation: copy(invitation) });
-        };
         return () => undefined;
       }),
     deleteAdmission: (workspaceId, signingKey, requestId) =>
@@ -284,7 +281,10 @@ export function makeIndexedDbAccountPairingStore(options: {
       }),
     close: () => {
       closed = true;
-      void connection?.then((db) => db.close());
+      void connection?.then(
+        (db) => db.close(),
+        () => {}
+      );
     },
   };
 }

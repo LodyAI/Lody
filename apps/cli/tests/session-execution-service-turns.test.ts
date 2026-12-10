@@ -1521,7 +1521,10 @@ describe('SessionExecutionService', () => {
       error: new Error(
         'Error running remote compact task: Connection failed: error sending request'
       ),
-      expectedFailure: null,
+      expectedFailure: [
+        'acp_unknown_error',
+        'Error running remote compact task: Connection failed: error sending request',
+      ] as const,
     },
   ])('settles context compaction after a provider prompt rejects ($name)', async (testCase) => {
     const upsertDocMeta = vi.fn(async () => {});
@@ -1617,11 +1620,7 @@ describe('SessionExecutionService', () => {
       userEmail: 'user@example.com',
     });
 
-    if (testCase.expectedFailure) {
-      expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
-    } else {
-      expect(deps.recordChatFailure).not.toHaveBeenCalled();
-    }
+    expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
     expect(history[0]).toMatchObject({
       finished: true,
       items: [expect.objectContaining({ toolCallId: 'compact-1', status: 'failed' })],
@@ -2289,10 +2288,13 @@ describe('SessionExecutionService', () => {
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
     // Keep the real AgentClient's local abort and raw ACP tracking behavior.
-    // @ts-expect-error - inject an already-created ACP session at the transport boundary
-    agentClient.acpSessionId = 'acp-prompt-cancel' as ACPSessionId;
-    // @ts-expect-error - only prompt and cancel transport methods are needed here
-    agentClient.connection = {
+    const fakeConn = {
+      protocolVersion: 1 as const,
+      signal: new AbortController().signal,
+      closed: new Promise<void>(() => {}),
+      close: () => {},
+      rawRequest: async () => ({}),
+      rawNotify: async () => {},
       request: async (_method: string, request: { prompt: ContentBlock[] }) => {
         deliveredSteers.push(request.prompt);
         steerSubmitted.resolve();
@@ -2318,6 +2320,39 @@ describe('SessionExecutionService', () => {
         }
       },
     };
+    // @ts-expect-error - inject an already-created ACP session at the transport boundary
+    agentClient.acpSessionId = 'acp-prompt-cancel' as ACPSessionId;
+    // @ts-expect-error - inject a focused V1 transport at the boundary
+    agentClient.transport = {
+      kind: 'v1',
+      connection: fakeConn,
+      ports: {
+        cancelSession: () => fakeConn.cancel(),
+      },
+      capabilities: { protocolVersion: 1 },
+      lodyCapabilities: {},
+      agentInfo: undefined,
+      authMethods: [],
+      supportsHttpMcp: false,
+      supportsLoadSession: false,
+      supportsResume: false,
+      supportsClose: false,
+      supportsDelete: false,
+      supportsFork: false,
+      supportsForkAtTurn: false,
+      supportsAdditionalDirectories: false,
+      acknowledgedSteer:
+        completion === 'stalled-steer-request'
+          ? {
+              provider: 'codex',
+              requestMethod: '_session/steering',
+              appliedNotificationMethod: 'codex/steerApplied',
+              upstreamTurn: 'same',
+              configPolicy: 'active',
+            }
+          : null,
+      closeListener: () => {},
+    };
     const sendPrompt = agentClient.prompt.bind(agentClient);
     vi.spyOn(agentClient, 'prompt').mockImplementation((id, blocks, options) => {
       promptSignal = options?.signal;
@@ -2341,15 +2376,6 @@ describe('SessionExecutionService', () => {
           completion: nativeTerminal.promise,
         };
       });
-    }
-    if (completion === 'stalled-steer-request') {
-      agentClient['acknowledgedSteerCapability'] = {
-        provider: 'codex',
-        requestMethod: '_session/steering',
-        appliedNotificationMethod: 'codex/steerApplied',
-        upstreamTurn: 'same',
-        configPolicy: 'active',
-      };
     }
     const session = {
       sessionId: 'session-prompt-cancel' as SessionId,
@@ -3076,7 +3102,8 @@ describe('SessionExecutionService', () => {
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(2);
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenLastCalledWith(
         'session-prompt-cancel-resolved',
-        'assistant-prompt-cancel-resolved'
+        'assistant-prompt-cancel-resolved',
+        'cancelled'
       );
       expect(deps.processMessageQueue).not.toHaveBeenCalled();
       expect(upsertDocMeta).toHaveBeenCalledWith('session-session-prompt-cancel-resolved', {

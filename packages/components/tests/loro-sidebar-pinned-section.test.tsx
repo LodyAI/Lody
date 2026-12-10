@@ -1,11 +1,20 @@
 // @vitest-environment jsdom
 
+import {
+  beginShellGeneration,
+  endShellGeneration,
+  finishShellGeneration,
+} from '../src/plugins/shell-generation';
+import { RoutedSurface } from '../src/plugins/shell-surfaces';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useState } from 'react';
+import { act, useState } from 'react';
+import { SessionRow, type SessionSummary } from '@lody/plugin-sdk/client';
+import { createProductionSurfaces } from '../src/plugins/surface-factory';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { LoroSidebar, type LoroSidebarProps } from '../src/components/loro-sidebar';
+import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { moveRowIntoSection } from '../src/components/pinned-rows-dnd';
 import {
@@ -83,6 +92,140 @@ describe('LoroSidebar pinned section', () => {
     await vi.advanceTimersByTimeAsync(40);
   };
 
+  it('keeps plugin navigation alongside a selected view and restores native sessions on disable', () => {
+    const controller = new AbortController();
+    const entry = {
+      workspaceId: 'workspace',
+      digest: 'test',
+      sourceKey: 'local',
+      pluginId: 'sample',
+      dev: { machineId: 'm', manifest: {} },
+    } as Parameters<typeof createProductionSurfaces>[0];
+    const { sidebar } = createProductionSurfaces(
+      entry,
+      controller.signal,
+      {} as Parameters<typeof createProductionSurfaces>[2],
+      { url: () => '' }
+    );
+    const session = {
+      title: 'Custom body',
+      session: { workspaceId: 'workspace', machineId: 'm', sessionId: 's' },
+    } as SessionSummary;
+    try {
+      sidebar.headerItems.add({ id: 'hub', Component: () => <span>Plugin hub</span> });
+      sidebar.sessionRow.decorate({ id: 'badge', trailing: () => <span>Waiting badge</span> });
+      sidebar.views.add({
+        id: 'focus',
+        Component: () => <SessionRow session={session} />,
+        title: 'Focus view',
+      });
+      renderSidebar({});
+      expect(container?.textContent).toContain(pinnedItem.title);
+      flushSync(() =>
+        Array.from(container!.querySelectorAll('button'))
+          .find((b) => b.textContent === 'Focus view')!
+          .click()
+      );
+      expect(container?.textContent).toContain('Plugin hub');
+      expect(container?.textContent).toContain('Custom body');
+      expect(container?.textContent).toContain('Waiting badge');
+      expect(container?.textContent).not.toContain(pinnedItem.title);
+      flushSync(() => controller.abort());
+      expect(container?.textContent).toContain(pinnedItem.title);
+      expect(container?.textContent).not.toContain('Plugin hub');
+    } finally {
+      controller.abort();
+    }
+  });
+  it('rebinds a selected view and open screen to fresh implementations without replay after revocation', () => {
+    const controllers: AbortController[] = [];
+    const mount = (digest: string, prev?: AbortController) => {
+      const c = new AbortController();
+      controllers.push(c);
+      beginShellGeneration(c.signal, prev?.signal);
+      prev?.abort();
+      const entry = {
+        workspaceId: 'workspace',
+        sourceKey: 'local',
+        pluginId: 'sample',
+        digest,
+        dev: { machineId: 'm', manifest: {} },
+      } as Parameters<typeof createProductionSurfaces>[0];
+      const registry = createProductionSurfaces(
+        entry,
+        c.signal,
+        {} as Parameters<typeof createProductionSurfaces>[2],
+        { url: () => '' }
+      );
+      registry.sidebar.views.add({
+        id: 'tree',
+        title: 'Agent Tree',
+        Component: () => <span>view:{digest}</span>,
+      });
+      registry.screens.add({
+        id: 'detail',
+        title: 'Detail',
+        Component: ({ params }) => (
+          <span>
+            screen:{digest}:{params.item}
+          </span>
+        ),
+      });
+      finishShellGeneration(c.signal);
+      return c;
+    };
+    const pressed = (name: string) =>
+      Array.from(container!.querySelectorAll('button'))
+        .find((b) => b.textContent === name)
+        ?.getAttribute('aria-pressed');
+    try {
+      const a = mount('one');
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      flushSync(() =>
+        root!.render(
+          <>
+            <LoroSidebar {...baseProps} />
+            <RoutedSurface
+              workspaceId="workspace"
+              pluginId="sample"
+              kind="screen"
+              id="detail"
+              params={{ item: 'chosen' }}
+            />
+          </>
+        )
+      );
+      flushSync(() => {
+        Array.from(container!.querySelectorAll('button'))
+          .find((b) => b.textContent === 'Agent Tree')!
+          .click();
+      });
+      expect(pressed('Agent Tree')).toBe('true');
+      let b!: AbortController;
+      flushSync(() => {
+        b = mount('two', a);
+      });
+      expect(pressed('Agent Tree')).toBe('true');
+      expect(pressed('Default')).toBe('false');
+      expect(document.body.textContent).toContain('screen:two:chosen');
+      expect(container.textContent).toContain('view:two');
+      flushSync(() => {
+        endShellGeneration(b.signal);
+        b.abort();
+        mount('three');
+      });
+      expect(pressed('Default')).toBe('true');
+      expect(pressed('Agent Tree')).toBe('false');
+      expect(document.body.textContent).toContain('screen:three:chosen');
+    } finally {
+      controllers.forEach((c) => {
+        endShellGeneration(c.signal);
+        c.abort();
+      });
+    }
+  });
   it('offers workspace context actions without switching the selected workspace', async () => {
     const previous = window.__LODY_ELECTRON__;
     window.__LODY_ELECTRON__ = true;
@@ -987,6 +1130,116 @@ describe('LoroSidebar pinned section', () => {
     expect(updated?.getAttribute('draggable')).toBe('true');
   });
 
+  it('keeps parent+children grouped on parent drag while separating a dragged child', () => {
+    const parentPinned: SidebarUpdatedItem = {
+      ...pinnedItem,
+      id: 'parent-pinned',
+      title: 'Parent pinned',
+      isPinned: true,
+    };
+    const childPinned: SidebarUpdatedItem = {
+      id: 'child-pinned',
+      kind: 'chat',
+      title: 'Child under pinned',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T09:30:00.000Z'),
+      openedBySessionId: 'parent-pinned',
+      openedByRowSessionId: 'parent-pinned',
+    };
+    const parentUpdated: SidebarUpdatedItem = {
+      id: 'parent-updated',
+      kind: 'chat',
+      title: 'Parent updated',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T09:00:00.000Z'),
+    };
+    const childUpdated: SidebarUpdatedItem = {
+      id: 'child-updated',
+      kind: 'chat',
+      title: 'Child updated',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T09:10:00.000Z'),
+      openedBySessionId: 'parent-updated',
+      openedByRowSessionId: 'parent-updated',
+    };
+    renderSidebar({
+      organizeMode: 'updated',
+      pinnedSections: [{ id: null, name: 'Pinned', items: [parentPinned, childPinned] }],
+      updatedItems: [parentUpdated, childUpdated],
+      pinSectionActions: {
+        onDropItem: () => {},
+        onMoveSection: () => {},
+        onCreateSection: () => {},
+        onRenameSection: () => {},
+        onDeleteSection: () => {},
+      },
+    });
+
+    const parentSlot = container?.querySelector<HTMLElement>('[data-pin-node="parent-pinned"]');
+    const childSlot = container?.querySelector<HTMLElement>('[data-pin-child-node="child-pinned"]');
+    expect(parentSlot).not.toBeNull();
+    expect(childSlot).not.toBeNull();
+    expect(parentSlot?.contains(childSlot!)).toBe(true);
+
+    // Dragging the child hides only the child; the parent slot stays visible.
+    act(() => {
+      armSessionMentionDrag('child-pinned');
+    });
+    expect(childSlot?.style.opacity).toBe('0');
+    expect(parentSlot?.style.opacity).toBe('');
+
+    // Dragging the parent hides the whole parent+children slot together.
+    act(() => {
+      armSessionMentionDrag('parent-pinned');
+    });
+    expect(parentSlot?.style.opacity).toBe('0');
+
+    act(() => {
+      clearSessionMentionDrag();
+    });
+
+    // Native drag in unpinned lists: parent drag uses the group preview; child drag uses only the child row.
+    const updatedGroup = container?.querySelector<HTMLElement>(
+      '[data-session-tree-group="parent-updated"]'
+    );
+    const parentRow = container?.querySelector<HTMLElement>(
+      '[data-sidebar-updated-id="parent-updated"]'
+    );
+    const childRow = container?.querySelector<HTMLElement>(
+      '[data-sidebar-updated-id="child-updated"]'
+    );
+    expect(updatedGroup).not.toBeNull();
+
+    const setDragImage = vi.fn();
+    const makeDragStart = () => {
+      const event = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(event, 'dataTransfer', {
+        value: {
+          effectAllowed: '',
+          setData: () => {},
+          setDragImage,
+        },
+      });
+      return event;
+    };
+
+    act(() => {
+      parentRow?.dispatchEvent(makeDragStart());
+    });
+    expect(setDragImage).toHaveBeenCalledTimes(1);
+    expect(setDragImage.mock.calls[0]?.[0]).toBe(updatedGroup);
+
+    setDragImage.mockClear();
+    act(() => {
+      childRow?.dispatchEvent(makeDragStart());
+    });
+    expect(setDragImage).not.toHaveBeenCalled();
+
+    act(() => {
+      clearSessionMentionDrag();
+    });
+  });
+
   it('starts a new chat from a user section menu, not from the default one', async () => {
     const onNewChat = vi.fn();
     renderSidebar({
@@ -1120,6 +1373,203 @@ describe('LoroSidebar pinned section', () => {
     expect(
       defaultMenuSlot!.compareDocumentPosition(filterButton!) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
+  });
+
+  it('keeps hook order stable when toggling desktop collapsed state on a mounted sidebar', () => {
+    renderSidebar({
+      collapsed: false,
+      pinnedItems: [pinnedItem],
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="pinned-session"]')).not.toBeNull();
+
+    flushSync(() => {
+      root?.render(<LoroSidebar {...baseProps} collapsed={true} pinnedItems={[pinnedItem]} />);
+    });
+    expect(container?.childNodes.length).toBe(0);
+
+    flushSync(() => {
+      root?.render(<LoroSidebar {...baseProps} collapsed={false} pinnedItems={[pinnedItem]} />);
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="pinned-session"]')).not.toBeNull();
+  });
+
+  describe('custom pin section Settle actions in Status view', () => {
+    const nowMs = Date.UTC(2026, 6, 14, 12, 0);
+    const makeRow = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      kind: 'chat' as const,
+      title: id,
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date(nowMs - 60_000),
+      ...extra,
+    });
+    const rowOf = (id: string) => {
+      const row = container?.querySelector<HTMLElement>(`[data-sidebar-updated-id="${id}"]`);
+      expect(row).not.toBeNull();
+      return row!;
+    };
+    const openRowContextMenu = async (id: string) => {
+      const row = rowOf(id);
+      flushSync(() => {
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+      });
+      await flushFrame();
+      return Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    };
+
+    it('replaces hover Archive with one-click Settle and adds menu Settle for custom pin section rows only', async () => {
+      const onSettleUpdatedItem = vi.fn();
+      const onArchiveUpdatedItem = vi.fn();
+      const defaultRow = makeRow('default-pinned', { isPinned: true });
+      const activeCustomRow = makeRow('custom-active', {
+        isPinned: true,
+        snoozedUntil: nowMs + 3_600_000,
+      });
+      const inactiveCustomRow = makeRow('custom-7d', {
+        isPinned: true,
+        latestMessageAt: new Date(nowMs - 10 * 86_400_000),
+      });
+      const settledCustomRow = makeRow('custom-settled', {
+        isPinned: true,
+        settledAt: nowMs - 1_000,
+      });
+      const carriedChildRow = makeRow('carried-child', {
+        isPinned: false,
+        openedByRowSessionId: 'custom-active',
+      });
+      const readOnlyCustomRow = makeRow('custom-readonly', {
+        isPinned: true,
+        sharing: { visibility: 'team', access: 'read', canManage: false },
+      });
+
+      renderSidebar({
+        organizeMode: 'status',
+        statusNow: new Date(nowMs),
+        pinnedItems: [
+          defaultRow,
+          activeCustomRow,
+          inactiveCustomRow,
+          settledCustomRow,
+          carriedChildRow,
+          readOnlyCustomRow,
+        ],
+        pinnedSections: [
+          { id: null, name: 'Pinned', items: [defaultRow] },
+          {
+            id: 'maintenance',
+            name: 'Maintenance',
+            items: [
+              activeCustomRow,
+              inactiveCustomRow,
+              settledCustomRow,
+              carriedChildRow,
+              readOnlyCustomRow,
+            ],
+          },
+        ],
+        onSettleUpdatedItem,
+        onArchiveUpdatedItem,
+      });
+
+      for (const id of ['custom-active', 'custom-7d', 'custom-settled']) {
+        const row = rowOf(id);
+        expect(row.querySelector('button[aria-label="Settle"]')).not.toBeNull();
+        expect(row.querySelector('button[aria-label="Archive session"]')).toBeNull();
+      }
+      expect(rowOf('custom-active').querySelector('[data-snooze-countdown]')).toBeNull();
+
+      for (const id of ['default-pinned', 'carried-child']) {
+        const row = rowOf(id);
+        expect(row.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+        expect(row.querySelector('button[aria-label="Settle"]')).toBeNull();
+      }
+
+      const readOnlyRow = rowOf('custom-readonly');
+      expect(readOnlyRow.querySelector('button[aria-label="Settle"]')).toBeNull();
+      expect(readOnlyRow.querySelector('button[aria-label="Archive session"]')).toBeNull();
+
+      flushSync(() => {
+        rowOf('custom-active')
+          .querySelector('button[aria-label="Settle"]')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(onSettleUpdatedItem).toHaveBeenCalledTimes(1);
+      expect(onSettleUpdatedItem).toHaveBeenCalledWith('custom-active');
+      expect(onArchiveUpdatedItem).not.toHaveBeenCalled();
+
+      const customMenuItems = await openRowContextMenu('custom-settled');
+      expect(customMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
+      const settleMenuItem = customMenuItems.find((entry) => entry.textContent === 'Settle');
+      expect(settleMenuItem).toBeDefined();
+      flushSync(() => settleMenuItem?.click());
+      expect(onSettleUpdatedItem).toHaveBeenCalledTimes(2);
+      expect(onSettleUpdatedItem).toHaveBeenLastCalledWith('custom-settled');
+
+      await flushFrame();
+      const defaultMenuItems = await openRowContextMenu('default-pinned');
+      expect(defaultMenuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+      expect(defaultMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
+
+      flushSync(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      await flushFrame();
+      const carriedMenuItems = await openRowContextMenu('carried-child');
+      expect(carriedMenuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+      expect(carriedMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
+    });
+
+    it('keeps Archive when settle handler is absent, outside Status view, or on mobile', async () => {
+      const customRow = makeRow('custom-row', { isPinned: true });
+      const sharedProps: Partial<LoroSidebarProps> = {
+        statusNow: new Date(nowMs),
+        pinnedItems: [customRow],
+        pinnedSections: [
+          { id: null, name: 'Pinned', items: [] },
+          { id: 'maintenance', name: 'Maintenance', items: [customRow] },
+        ],
+        onArchiveUpdatedItem: vi.fn(),
+      };
+
+      renderSidebar({ ...sharedProps, organizeMode: 'status', onSettleUpdatedItem: undefined });
+      expect(rowOf('custom-row').querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+      expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+
+      for (const organizeMode of ['updated', 'workspace'] as const) {
+        flushSync(() => {
+          root?.render(
+            <LoroSidebar
+              {...baseProps}
+              {...sharedProps}
+              organizeMode={organizeMode}
+              onSettleUpdatedItem={vi.fn()}
+            />
+          );
+        });
+        expect(rowOf('custom-row').querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+        expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+        const menuItems = await openRowContextMenu('custom-row');
+        expect(menuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+        flushSync(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+        await flushFrame();
+      }
+
+      flushSync(() => {
+        root?.render(
+          <ForceMobileLayoutProvider force>
+            <LoroSidebar
+              {...baseProps}
+              {...sharedProps}
+              organizeMode="status"
+              onSettleUpdatedItem={vi.fn()}
+            />
+          </ForceMobileLayoutProvider>
+        );
+      });
+      expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+    });
   });
 });
 

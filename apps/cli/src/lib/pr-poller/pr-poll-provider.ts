@@ -25,6 +25,7 @@ export type PrObservation = {
   ciState: SessionPullRequestCiState | null;
   /** Merge/conflict state; null while the provider is still computing it (or for drafts). */
   mergeState: SessionPullRequestMergeState | null;
+  queuedForMerge?: true;
 };
 
 export type ParsedPrPollBatch = {

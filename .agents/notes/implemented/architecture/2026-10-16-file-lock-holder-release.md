@@ -28,7 +28,7 @@ Three turns on one Linux daemon failed this way on 2026-10-16. Each log shows
 reported `turn_pre_prompt_failed`; a restored Session reported
 `session_restore_failed`. Sending the same message again succeeded each time. The
 running build predated
-[preparation cleanup diagnostics](../bug-fix/2026-10-16-preparation-cleanup-diagnostics.md),
+preparation cleanup diagnostics,
 so the user saw an empty reason. That note recorded the same two-wait signature
 during preparation retirement and left this question open.
 

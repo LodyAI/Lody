@@ -51,13 +51,19 @@ and what can wait or has settled.
      Focus within the last 7 days). Sorted by latest activity descending when
      expanded. A newer message (`lastMessageAt > settledAt`) automatically
      returns a settled conversation to Focus.
-- **Opened-by child sessions**: Each conversation is classified into its own
-  Status tier based on its own metadata. When an opener `A` and its child `B`
-  are in the same Status tier, `B` renders indented under `A`. Acting on `B`
-  (Later, Settle, Move to Focus) updates only `B`; when `A` and `B` are in
-  different tiers they appear independently in their own tiers, and returning
-  to the same tier restores the indentation. Each row's menu reflects the tier
-  it is rendered in.
+- **Logical child sessions (`parentConversationId` / `openedBySessionId`)**: Each
+  conversation is classified into its own Status tier based on its own metadata.
+  Hierarchy uses the resolved logical parent (`parentConversationId` when set,
+  `null` for explicitly standalone, otherwise `openedBySessionId`). When parent
+  `A` and child `B` are in the same Status tier, `B` renders indented under `A`
+  (capped at one visual indent level). Acting on `B` (Later, Settle, Move to
+  Focus) updates only `B`; when `A` and `B` are in different tiers they appear
+  independently in their own tiers, and returning to the same tier restores the
+  indentation. Each row's menu reflects the tier it is rendered in, and root rows
+  offer **Set/Change parent conversation…** and **Detach as standalone**. When an
+  opener row is manually collapsed, its trailing status mark aggregates the
+  highest-priority status of its hidden children (`Waiting > Working > Failed > Unread`),
+  putting counts in the hover title and screen-reader label.
 
 ### Entry points and actions
 
@@ -66,11 +72,14 @@ and what can wait or has settled.
   - **Snooze / Later** submenu with quick presets (In 1 hour, In 3 hours,
     Tomorrow morning 9:00, Next week Monday 9:00, Custom date/time) and
     **Move to Focus** when already snoozed.
-  - **Settle** when in Focus or Later, or **Move to Focus** when in Settled.
-- On desktop, Focus and Later rows reveal a one-click **Settle** action on
-  hover in the slot other organize modes give to Archive; Settled rows keep
-  Archive there. A Later row's wake-up countdown parks at the row's right
-  edge in neutral ink.
+  - **Settle** when in Focus, Later, or a custom pin section, or **Move to Focus**
+    when in Settled.
+- On desktop, Focus, Later, and pinned rows in custom pin sections reveal a
+  one-click **Settle** action on hover in the slot other organize modes give to
+  Archive; Settled rows and the default **Pinned** section keep Archive there.
+  Settling a pinned conversation unpins it (clearing `pinSectionId` while
+  retaining `orderKey`) and moves it into **Settled**. A Later row's wake-up
+  countdown parks at the row's right edge in neutral ink.
 - Snoozing, settling, or moving a conversation back to Focus when it has
   active opened sub-conversations first asks whether they should follow —
   apply to this conversation only, or to the whole opened-session tree.
@@ -132,6 +141,11 @@ All three ship this; the design, its limits and what was verified are in the
     to tolerate clock skew)
   - `focusRestoredAt?: number` (epoch ms; overrides the 7-day inactivity rule
     until 7 days elapse from `focusRestoredAt`)
+  - `unreadMessageAt?: number | null` (epoch ms; drives human unread dots
+    independently of `lastMessageAt`, where `null` means quiet Agent-consumed
+    output and `undefined` falls back to `lastMessageAt`)
+  - `parentConversationId?: SessionId | null` (mutable logical parent; `null`
+    detaches as standalone, `undefined` falls back to `openedBySessionId`)
 - Conversations waiting on a human permission approval always surface in
   **Focus** regardless of snooze or settle timestamps.
 - Both 7-day automatic settling and snooze expiration wake-up are pure derived
@@ -149,8 +163,8 @@ All three ship this; the design, its limits and what was verified are in the
 ## Out of scope
 
 - Keyboard reordering of Focus rows.
-- Agent-managed unread suppression and MCP owner directory tools (deferred to
-  separate changes).
+- MCP owner directory tools (deferred to a separate change).
+- Drag-to-reparent sidebar gestures (parent changes use menus and the searchable picker dialog in this phase).
 - Per-user private Focus ordering or per-session LoroDoc scratch pads / Today
   outliner (tracked for a later experimental phase).
 - Encrypted workspaces on the native iOS and Android clients, which do not open
@@ -181,9 +195,10 @@ Implementation:
   shared runtime and lists in the `apps/mobile/ios` and `apps/mobile/android`
   submodules.
 
-Executed validation: the golden vectors (13 layout and 38 command cases) in
-`packages/shared/tests/status-view.test.ts`, against the desktop and phone adapters
-in `packages/components` and in the iOS and Android runtime tests; the Storybook
+Executed validation: the golden vectors (13 layout and 39 command cases) in
+`packages/shared/tests/status-view.test.ts` and against the desktop and phone
+adapters in `packages/components` (the earlier 38 command cases also ran in the
+pinned iOS and Android runtime tests); the Storybook
 end-to-end suite `packages/components/tests/e2e/sidebar-status-focus-drop.spec.ts`
 (5 cases); the phone WebView in Storybook on the iOS Simulator and the Android
 emulator, and with real touch input in Chromium; the native lists with the offline

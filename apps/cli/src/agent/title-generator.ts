@@ -29,14 +29,14 @@ import type {
   RequestPermissionResponse,
   SessionConfigOption,
   SessionConfigSelectGroup,
-} from '@agentclientprotocol/sdk';
+} from './drivers/protocol-driver';
 import { extractTextFromAgentResponse } from './response-utils';
 import { formatErrorMessage } from '@/utils/format-error';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { normalizeConfigOptions } from './acp-capabilities';
 import { readLegacySessionModelState } from './acp-capability-normalization';
-import { parseLodyMessagePhase } from './lody-acp-extension';
+import { parseLodyMessagePhase } from '@lody/shared';
 
 const TITLE_GIT_TIMEOUT_MS = 5_000;
 const CODEX_TITLE_TIMEOUT_MS = 5 * 60_000;
@@ -423,7 +423,7 @@ type BaseIsolatedTitleOptions = {
   logger: Logger;
   env?: Record<string, string>;
   userExplicitEnv?: Record<string, string>;
-  codexProfile?: import('./codex-profile-runtime').CodexProfileExecution;
+  managedProfile?: import('./managed-profile').ManagedProfileExecution;
   titleConfig?: TitleGenerationConfig;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -526,7 +526,7 @@ const runIsolatedTitlePrompt = async (
       `[title-generator] Starting isolated title ACP agent (cliType=${options.cliType} agentType=${options.agentType})`
     );
     const { agentProcess, client, acpSessionId, sessionResponse } = await startLocalAcpAgent({
-      codexProfile: options.codexProfile,
+      managedProfile: options.managedProfile,
       cliType: options.cliType,
       agentType: options.agentType,
       customAcp: options.customAcp,

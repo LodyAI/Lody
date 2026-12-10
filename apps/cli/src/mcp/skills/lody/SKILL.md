@@ -45,7 +45,7 @@ Whenever a user asks how to configure, open, or set up something in Lody, make t
 
 | Destination | Canonical `lody://` URI | Notes & allowed parameters |
 | --- | --- | --- |
-| Create Agent Config (pre-selected) | `lody://settings/agents?create=<target>[&machine=<id>]` | `<target>`: `codex`, `claude`, `kimi`, `deepseek`, `pi`, `devin`, `grok`, `antigravity`, `bub`, `dimcode`, `glm-over-claude-code`, `mimo-over-claude-code`, `minimax-over-claude-code`, `custom`, or `registry:<id>` (e.g. `registry:opencode`) |
+| Create Agent Config (pre-selected) | `lody://settings/agents?create=<target>[&machine=<id>]` | `<target>`: `codex`, `claude`, `kimi`, `deepseek`, `pi`, `devin`, `grok`, `antigravity`, `bub`, `dimcode`, `minimax`, `glm-over-claude-code`, `mimo-over-claude-code`, `minimax-over-claude-code`, `custom`, or `registry:<id>` (e.g. `registry:opencode`) |
 | Edit / refresh existing Agent Config | `lody://settings/agents?config=<configId>[&machine=<id>]` | Opens that config's edit & capability-refresh dialog |
 | Agent Roles | `lody://settings/agent-roles[?create=1 \| ?role=<id>][&machine=<id>]` | Opens Role list, new-Role dialog, or an editable Role |
 | MCP Servers | `lody://settings/mcp[?create=1 \| ?server=<id>]` | Opens MCP list, add dialog, or a specific server's editor/auth |
@@ -53,6 +53,7 @@ Whenever a user asks how to configure, open, or set up something in Lody, make t
 | Prompt Shortcuts | `lody://settings/prompt-shortcuts[?create=1]` | Opens Prompt Shortcuts or its new-shortcut editor |
 | Scheduled Tasks | `lody://schedules[?create=1 \| ?schedule=<id>]` | Opens Schedules list, new-schedule editor, or a schedule's detail |
 | Specific Session | `lody://session/<sessionId>[?workspace=<workspaceId>]` | Renders as a conversation chip (`[@Title](lody://session/...)`) |
+| Today outline page or node | `lody://today/<encodedUserId>/<YYYY-MM-DD>?workspace=<workspaceId>[&focus=<encodedTreeId>]` | Opens a member's Today page or zooms into one focused node (`workspace` is required; read/edit via `lody_today` / `lody_today_edit` or `lody today`) |
 | Other Settings tabs | `lody://settings/<tab>[?workspace=<id>]` | `<tab>`: `machines` (`&machine=<id>`), `memory` (`&machine=<id>`), `github`, `preferences`, `appearance`, `keyboard-shortcuts`, `workspace` (members & encryption console button), `shares`, `ai-usage`, `billing`, `data`, `account`, `about` |
 
 - **Strict validation boundary**: Every `lody://` link above also accepts optional `workspace=<workspaceId>`. Never add unlisted parameters (`command`, `url`, `env`, `apiKey`, `token`, `prompt`, trailing slashes, or `#fragments`) — Lody's parser rejects non-allowlisted query keys and strips invalid links for security.

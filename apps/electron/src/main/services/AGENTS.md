@@ -57,6 +57,15 @@ background agents keep running
   `installNavigationGuard` in `window.ts`: `will-navigate` does not fire for a
   server-side 3xx, so a public page redirecting to loopback would otherwise
   commit here and never reach Managed Preview.
+  Docked `WebContentsView` focus acquires a revocable lease from
+  `window-shortcuts.ts` (never on detached passthrough windows), releases it on
+  blur, hide, reparent, re-home, or destroy, and consumes docked plain `Escape`
+  before forwarding keyboard interaction signals.
+- `PublicBrowserService` is app-owned across windows and keeps `ownerWindow`
+  distinct from an explicit `hostWindow` (never falling back silently when
+  `targetWindowName` is missing or unknown). Gate interaction events on
+  `hostWindow.isFocused()`, re-home views on companion `close` before native
+  window teardown, and never dispose a healthy view on transient bounds errors.
 
 Product-window `beforeunload` vetoes always show native Stay/Leave confirmation
 (`../renderer-unload.ts`). Leave ignores only that document's veto. Quit closes

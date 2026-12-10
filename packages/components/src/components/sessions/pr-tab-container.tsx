@@ -40,7 +40,11 @@ import {
   resolveCiAnalyticsStatus,
   resolvePrAnalyticsStatus,
 } from './diff-pr-analytics';
-import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
+import {
+  notifyPrAutoMergeOutcome,
+  setPreferredPrMergeMethod,
+  usePreferredPrMergeMethod,
+} from './pr-merge-method';
 
 export interface PrTabContainerProps {
   provider?: GitHostKind;
@@ -125,6 +129,10 @@ function PrTabShell({
     isPostingComment,
     mergePullRequest,
     isMerging,
+    enableAutoMerge,
+    disableAutoMerge,
+    dequeuePullRequest,
+    isUpdatingMergeQueue,
     setPullRequestState,
     isUpdatingState,
     markReadyForReview,
@@ -171,9 +179,15 @@ function PrTabShell({
       });
       const startedAt = getPerformanceNowMs();
       try {
-        const merged = await mergePullRequest(method);
-        if (!merged && isGitLab && method === 'rebase') {
-          toast.info(t('sessions.prTab.rebaseScheduled', 'Rebase scheduled on GitLab'));
+        const result = await mergePullRequest(method);
+        if (result === 'enqueued') {
+          toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
+          return;
+        }
+        if (!result) {
+          if (isGitLab && method === 'rebase') {
+            toast.info(t('sessions.prTab.rebaseScheduled', 'Rebase scheduled on GitLab'));
+          }
           return;
         }
         capturePrMergeSucceeded(postHog, analyticsBase, {
@@ -219,6 +233,50 @@ function PrTabShell({
       t,
     ]
   );
+
+  const handleEnableAutoMerge = useCallback(
+    async (method: GitHubMergeMethod) => {
+      try {
+        const result = await enableAutoMerge(method);
+        notifyPrAutoMergeOutcome(result, Boolean(data?.pullRequest.mergeQueue?.enabled), t);
+      } catch (err) {
+        if (isGitHubOperationTokenConnectionLostError(err)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
+          description: message,
+        });
+      }
+    },
+    [data?.pullRequest.mergeQueue?.enabled, enableAutoMerge, t]
+  );
+
+  const handleDisableAutoMerge = useCallback(async () => {
+    try {
+      if (await disableAutoMerge()) {
+        toast.success(t('sessions.prTab.autoMergeDisabledToast', 'Auto-merge cancelled'));
+      }
+    } catch (err) {
+      if (isGitHubOperationTokenConnectionLostError(err)) return;
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(t('sessions.prTab.disableAutoMergeError', 'Failed to cancel auto-merge'), {
+        description: message,
+      });
+    }
+  }, [disableAutoMerge, t]);
+
+  const handleDequeuePullRequest = useCallback(async () => {
+    try {
+      if (await dequeuePullRequest()) {
+        toast.success(t('sessions.prTab.removedFromQueueToast', 'Removed from the merge queue'));
+      }
+    } catch (err) {
+      if (isGitHubOperationTokenConnectionLostError(err)) return;
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(t('sessions.prTab.dequeueError', 'Failed to remove from the merge queue'), {
+        description: message,
+      });
+    }
+  }, [dequeuePullRequest, t]);
 
   const handleSetState = useCallback(
     async (nextState: 'open' | 'closed') => {
@@ -336,6 +394,7 @@ function PrTabShell({
       leadingSlot={leadingSlot}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
+      isUpdatingMergeQueue={isUpdatingMergeQueue}
       isUpdatingState={isUpdatingState}
       isMarkingReady={isMarkingReady}
       isDeletingBranch={isDeletingBranch}
@@ -345,6 +404,11 @@ function PrTabShell({
       branchExists={branchExists}
       onSelectMergeMethod={handleSelectMergeMethod}
       onMerge={canWrite && !pullRequest?.stack ? handleMerge : undefined}
+      onEnableAutoMerge={
+        !isGitLab && canWrite && !pullRequest?.stack ? handleEnableAutoMerge : undefined
+      }
+      onDisableAutoMerge={!isGitLab && canWrite ? handleDisableAutoMerge : undefined}
+      onDequeuePullRequest={!isGitLab && canWrite ? handleDequeuePullRequest : undefined}
       onSetState={canWrite ? handleSetState : undefined}
       onMarkReadyForReview={canWrite ? handleMarkReadyForReview : undefined}
       onDeleteBranch={canWrite ? handleDeleteBranch : undefined}

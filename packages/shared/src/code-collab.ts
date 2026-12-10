@@ -542,6 +542,95 @@ export const CodeCollabV2InitDirectoryOkSchema = z
   .strict();
 export type CodeCollabV2InitDirectoryOk = z.infer<typeof CodeCollabV2InitDirectoryOkSchema>;
 
+export const CODE_COLLAB_ON_DEMAND_QUERY_LIMITS = {
+  defaultSearchLimit: 100,
+  maxSearchLimit: 200,
+  maxSearchQueryLength: 512,
+  defaultListDirLimit: 1_000,
+  maxListDirLimit: 5_000,
+  maxCheckPaths: 128,
+} as const;
+
+export const CodeCollabV2SearchFilesRequestSchema = z
+  .object({
+    rootId: SessionFileRootIdSchema.optional(),
+    sessionId: z.string().trim().min(1),
+    query: z.string().max(CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.maxSearchQueryLength),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.maxSearchLimit)
+      .optional(),
+  })
+  .strict();
+export type CodeCollabV2SearchFilesRequest = z.infer<typeof CodeCollabV2SearchFilesRequestSchema>;
+
+export const CodeCollabV2SearchFilesOkSchema = z
+  .object({
+    status: z.literal('ok'),
+    paths: z.array(z.string().min(1)),
+    truncated: z.boolean(),
+  })
+  .strict();
+export type CodeCollabV2SearchFilesOk = z.infer<typeof CodeCollabV2SearchFilesOkSchema>;
+
+export const CodeCollabV2ListDirEntrySchema = z
+  .object({
+    name: z.string().min(1),
+    kind: z.enum(['file', 'dir', 'symlink', 'special']),
+  })
+  .strict();
+export type CodeCollabV2ListDirEntry = z.infer<typeof CodeCollabV2ListDirEntrySchema>;
+
+export const CodeCollabV2ListDirRequestSchema = z
+  .object({
+    rootId: SessionFileRootIdSchema.optional(),
+    sessionId: z.string().trim().min(1),
+    path: z.string().max(4096),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.maxListDirLimit)
+      .optional(),
+    cursor: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+export type CodeCollabV2ListDirRequest = z.infer<typeof CodeCollabV2ListDirRequestSchema>;
+
+export const CodeCollabV2ListDirOkSchema = z
+  .object({
+    status: z.literal('ok'),
+    path: z.string(),
+    entries: z.array(CodeCollabV2ListDirEntrySchema),
+    truncated: z.boolean(),
+    nextCursor: z.string().min(1).optional(),
+  })
+  .strict();
+export type CodeCollabV2ListDirOk = z.infer<typeof CodeCollabV2ListDirOkSchema>;
+
+export const CodeCollabV2CheckPathsRequestSchema = z
+  .object({
+    rootId: SessionFileRootIdSchema.optional(),
+    sessionId: z.string().trim().min(1),
+    paths: z
+      .array(z.string().min(1).max(4096))
+      .min(1)
+      .max(CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.maxCheckPaths),
+  })
+  .strict();
+export type CodeCollabV2CheckPathsRequest = z.infer<typeof CodeCollabV2CheckPathsRequestSchema>;
+
+export const CodeCollabV2CheckPathsOkSchema = z
+  .object({
+    status: z.literal('ok'),
+    existing: z.array(z.string().min(1)),
+    directories: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+export type CodeCollabV2CheckPathsOk = z.infer<typeof CodeCollabV2CheckPathsOkSchema>;
+
 export const CodeCollabV2LspUnsupportedSchema = z
   .object({
     status: z.literal('unsupported'),
@@ -836,11 +925,15 @@ const isCodeCollabFileIndexSignalKey = (key: readonly unknown[]): boolean =>
 const isCorruptedCodeCollabWorkspacePath = (workspacePath: string): boolean =>
   workspacePath.includes('\uFFFD');
 
-function scanCodeCollabFileIndexFlock(flock: CodeCollabFileIndexReadableFlock): {
-  fileIndex: CodeCollabV2FileIndexState;
-  corruptedPaths: string[];
-  generations: CodeCollabFileGenerations;
-} {
+export type ScannedCodeCollabFileIndexFlock = {
+  readonly fileIndex: CodeCollabV2FileIndexState;
+  readonly corruptedPaths: readonly string[];
+  readonly generations: CodeCollabFileGenerations;
+};
+
+export function scanCodeCollabFileIndexFlock(
+  flock: CodeCollabFileIndexReadableFlock
+): ScannedCodeCollabFileIndexFlock {
   const fileIndex: CodeCollabV2FileIndexState = {};
   const corruptedPaths: string[] = [];
   const generations: Record<string, string> = {};
@@ -1039,6 +1132,7 @@ export function planCodeCollabFileIndexFlockWrite(
   options: {
     readonly maxBatchBytes?: number;
     readonly generations?: CodeCollabFileGenerations;
+    readonly preScanned?: ScannedCodeCollabFileIndexFlock;
   } = {}
 ): CodeCollabFileIndexFlockWriteBatch[] {
   const maxBatchBytes = options.maxBatchBytes ?? CODE_COLLAB_FILE_INDEX_LIMITS.maxBytes;
@@ -1046,7 +1140,7 @@ export function planCodeCollabFileIndexFlockWrite(
     fileIndex: previous,
     corruptedPaths,
     generations: previousGenerations,
-  } = scanCodeCollabFileIndexFlock(flock);
+  } = options.preScanned ?? scanCodeCollabFileIndexFlock(flock);
   const batches: CodeCollabFileIndexFlockWriteBatch[] = [];
   let batch: {
     sets: Array<readonly [string, CodeCollabV2FileIndexValue]>;
@@ -1556,6 +1650,9 @@ export const CodeCollabV2RpcResponseSchema = z.union([
   CodeCollabV2OpenAllChangesDiffResponseSchema,
   CodeCollabV2OpenTurnDiffResponseSchema,
   CodeCollabV2InitDirectoryOkSchema,
+  CodeCollabV2SearchFilesOkSchema,
+  CodeCollabV2ListDirOkSchema,
+  CodeCollabV2CheckPathsOkSchema,
   CodeCollabV2LspUnsupportedSchema,
 ]);
 export type CodeCollabV2RpcResponse = z.infer<typeof CodeCollabV2RpcResponseSchema>;

@@ -70,7 +70,7 @@
   },
   "scripts": {
     "dev": "tsr generate && oxfmt src/routeTree.gen.ts",
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsgo --noEmit && tsgo --noEmit -p tsconfig.code-collab-tests.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
@@ -107,6 +107,7 @@
     "@lody/e2ee-core": "workspace:*",
     "@lody/genui": "workspace:*",
     "@lody/loro-streams-rpc": "workspace:*",
+    "@lody/plugin-sdk": "workspace:*",
     "@lody/platform": "workspace:*",
     "@lody/shared": "workspace:*",
     "@lody/ui": "workspace:*",
@@ -205,6 +206,7 @@
     "validator": "^13.15.35",
     "vaul": "^1.1.2",
     "virtua": "0.52.7",
+    "yaml": "2.8.2",
     "zod": "catalog:"
   },
   "devDependencies": {

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createRpcSecretEnvelopeSchema } from './rpc-secret';
+import { createAnyRpcSecretEnvelopeSchema } from './rpc-secret';
 import type {
   GitHubCheckRunsSummary,
   GitHubIssueComment,
@@ -485,9 +485,11 @@ export const DiscoveredGitHostCandidateSchema = z
 export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
 /** Extended sealed envelopes for `machine/git-host-control` (covers large MR diffs and repo lists). */
-export const MachineGitHostRequestSecretEnvelopeSchema = createRpcSecretEnvelopeSchema(131_072);
-export const MachineGitHostResultSecretEnvelopeSchema =
-  createRpcSecretEnvelopeSchema(4 * 1024 * 1024);
+export const MachineGitHostRequestSecretEnvelopeSchema =
+  createAnyRpcSecretEnvelopeSchema(131_072);
+export const MachineGitHostResultSecretEnvelopeSchema = createAnyRpcSecretEnvelopeSchema(
+  4 * 1024 * 1024
+);
 
 export const GitLabRepoRefSchema = z
   .object({

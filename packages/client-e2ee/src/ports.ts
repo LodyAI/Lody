@@ -11,7 +11,7 @@ import {
   type PersonalHostPorts,
 } from '@lody/e2ee-client';
 import { InstalledEpochHistory } from '@lody/e2ee-core';
-import { decodeRecord } from '@lody/e2ee-core/protocol';
+import { decodeRecord, isEpochPublication } from '@lody/e2ee-core/protocol';
 import { makeLazyMachineSharingHost } from '@lody/e2ee-machine-sharing';
 import { openIndexedDbMachineSharingStore } from '@lody/e2ee-machine-sharing/indexeddb';
 import {
@@ -22,6 +22,7 @@ import {
   LedgerPinStore,
   SubmissionJournal,
   LedgerFeedSource,
+  LedgerJoinSource,
   LedgerLog,
   LedgerViewSource,
   DeviceIdentity,
@@ -124,6 +125,7 @@ export function personalCloudHostPorts(
         genesisRecordHex: options.offer.genesisRecordHex,
         client: options.client,
         currentAccount: options.currentAccount,
+        ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
         replacement: (request) =>
           Effect.gen(function* () {
             // Select proof shape from the retained installation, never an authorization verdict.
@@ -174,6 +176,7 @@ export function personalCloudHostPorts(
                       Layer.succeed(LedgerPinStore, pins),
                       Layer.succeed(SubmissionJournal, Context.get(business, SubmissionJournal)),
                       Layer.succeed(LedgerFeedSource, remote.source),
+                      Layer.succeed(LedgerJoinSource, remote.join),
                       Layer.succeed(LedgerLog, remote.log)
                     )
                   )
@@ -221,8 +224,7 @@ export function personalCloudHostPorts(
                           );
                           if (
                             parsed.body.type === 'ordinary' &&
-                            (parsed.body.operation.type === 'publishEpoch' ||
-                              parsed.body.operation.type === 'removeMemberAndPublishEpoch') &&
+                            isEpochPublication(parsed.body.operation) &&
                             parsed.body.operation.epoch === epoch
                           )
                             return new Uint8Array(stored.records[i]);
@@ -296,7 +298,7 @@ export function personalCloudHostPorts(
                 store: openIndexedDbMachineSharingStore(names.machineSharing(binding)),
                 workspaceId: scope.workspaceId,
                 genesisHash: hex(scope.genesis.toBytes()),
-                signer: device.signer,
+                signer: device.ledgerSigner,
                 ledger: () => ledger.current(),
                 // Local originals only; core authenticates every position against the
                 // verified view. A missing admission refuses sharing, never execution.

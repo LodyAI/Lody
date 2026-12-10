@@ -38,6 +38,7 @@ export { SUMMARY_SOURCE_WINDOW as TURN_SUMMARY_HEAD_CHARS } from '../conversatio
  */
 export type TurnIndexInputConfig = Pick<
   SessionTurnInputConfig,
+  | 'agentConfigId'
   | 'agentRoleId'
   | 'agentRoleRevision'
   | 'agentRoleSnapshot'

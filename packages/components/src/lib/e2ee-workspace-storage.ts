@@ -1,8 +1,8 @@
 import type { WorkspaceAdmissionDescriptor, WorkspaceModeDescriptor } from '@lody/cloud-api';
-import type { ObservedLedgerCheckpoint, VerifiedLedgerHistory } from './e2ee-ledger-history';
+import type { ObservedLedgerTip, VerifiedLedgerHistory } from './e2ee-ledger-history';
 import { Result } from 'effect';
 import * as Hex from 'effect/encoding/Hex';
-import { Bytes, hasVerifiedCheckpoint } from '@lody/e2ee-core/protocol';
+import { Bytes, hasVerifiedTip } from '@lody/e2ee-core/protocol';
 
 /** Unreadable local evidence. Only optional caches may be repaired by deleting them. */
 export class E2eeLocalEvidenceCorruptError extends Error {
@@ -502,15 +502,15 @@ function observedCheckpoints(
   storage: Storage,
   accountId: string,
   workspaceId: string
-): ObservedLedgerCheckpoint[] {
-  const points = new Map<number, ObservedLedgerCheckpoint>();
+): ObservedLedgerTip[] {
+  const points = new Map<number, ObservedLedgerTip>();
   const prefix = observedPrefix(accountId, workspaceId);
   for (let index = 0; index < storage.length; index += 1) {
     const key = storage.key(index);
     if (!key?.startsWith(prefix)) continue;
     const raw = storage.getItem(key);
     if (raw === null) continue;
-    const value = parseJson(raw, 'Invalid observed ledger checkpoint') as ObservedLedgerCheckpoint;
+    const value = parseJson(raw, 'Invalid observed ledger checkpoint') as ObservedLedgerTip;
     if (
       !value ||
       !/^[0-9a-f]{64}$/.test(value.genesisHash) ||
@@ -533,11 +533,11 @@ function observedCheckpoints(
   return result;
 }
 
-export function readObservedLedgerCheckpoint(
+export function readObservedLedgerTip(
   storage: Storage,
   accountId: string,
   workspaceId: string
-): ObservedLedgerCheckpoint | null {
+): ObservedLedgerTip | null {
   return observedCheckpoints(storage, accountId, workspaceId).at(-1) ?? null;
 }
 
@@ -546,7 +546,7 @@ export function readObservedLedgerCheckpoint(
  * weakening the snapshot's own endpoint check. */
 function hasVerifiedRecordCheckpoint(
   history: VerifiedLedgerHistory,
-  previous: ObservedLedgerCheckpoint
+  previous: ObservedLedgerTip
 ): boolean {
   return history.records.some(
     (record) => record.index === previous.length - 1 && record.hash === previous.headHash
@@ -556,7 +556,7 @@ function hasVerifiedRecordCheckpoint(
 /** Retain only the locally verified prefix, never an unread server endpoint.
  * Returns false while a paged refresh has not reached the last observed record.
  */
-export function retainObservedLedgerCheckpoint(
+export function retainObservedLedgerTip(
   storage: Storage,
   accountId: string,
   workspaceId: string,
@@ -574,7 +574,7 @@ export function retainObservedLedgerCheckpoint(
       continue;
     }
     const viewHasCheckpoint = Result.getOrThrow(
-      hasVerifiedCheckpoint(history.view, {
+      hasVerifiedTip(history.view, {
         length: previous.length,
         head: Result.getOrThrow(Bytes.recordHash(Result.getOrThrow(Hex.decode(previous.headHash)))),
       })
@@ -594,7 +594,7 @@ export function retainObservedLedgerCheckpoint(
       genesisHash: history.page.genesisHash,
       headHash: head,
       length: history.view.length,
-    } satisfies ObservedLedgerCheckpoint)
+    } satisfies ObservedLedgerTip)
   );
   return true;
 }
@@ -649,9 +649,9 @@ export function repairUnreadableE2eeCaches(storage: Storage, accountId: string):
   for (const key of keysWithPrefix(storage, `lody-e2ee-observed-ledger:${account}:`)) {
     const raw = storage.getItem(key);
     if (raw === null) continue;
-    let value: Partial<ObservedLedgerCheckpoint> | null = null;
+    let value: Partial<ObservedLedgerTip> | null = null;
     try {
-      value = JSON.parse(raw) as Partial<ObservedLedgerCheckpoint> | null;
+      value = JSON.parse(raw) as Partial<ObservedLedgerTip> | null;
     } catch {
       value = null;
     }

@@ -46,6 +46,7 @@ export const BUILTIN_AGENTS = [
   { agentType: 'deepseek', displayName: 'DeepSeek Harness' },
   { agentType: 'bub', displayName: 'Bub' },
   { agentType: 'dimcode', displayName: 'Dimcode' },
+  { agentType: 'minimax', displayName: 'MiniMax Code' },
   { agentType: 'sorbet', displayName: 'Lody Agent' },
 ] as const;
 
@@ -77,6 +78,7 @@ const BUILTIN_ACP_TITLE_OWNERSHIP: Record<BuiltinAgentType, 'none' | 'untagged'>
   // keeps running its isolated title agent.
   bub: 'none',
   dimcode: 'none',
+  minimax: 'none',
   sorbet: 'none',
 };
 
@@ -395,11 +397,13 @@ export type AcpConfigOptionSummary = {
 };
 
 /**
- * Cached summary of an ACP AvailableCommand returned by Lody's NewSessionResponse extension.
+ * Cached summary of an ACP `AvailableCommand` or ACP v2 `skill` command entry.
  */
 export type AcpCommandSummary = {
   name: string;
   description?: string;
+  kind?: 'command' | 'skill';
+  inputHint?: string;
 };
 
 // Bump when cached ACP probes need to be invalidated across clients.
@@ -782,6 +786,7 @@ export const supportsBuiltinProviderSetup = (agentType: string): agentType is Bu
   isManagedBuiltinAgentType(agentType) ||
   agentType === 'bub' ||
   agentType === 'dimcode' ||
+  agentType === 'minimax' ||
   agentType === 'sorbet';
 
 export const getManagedBuiltinRuntimeByAgentType = (
@@ -1489,8 +1494,29 @@ export type SystemNoticeName =
   | 'task_proposal'
   | 'schedule_proposal'
   | 'schedule_edit_proposal'
+  | 'plugin_proposal'
   | 'agent_role_proposal'
-  | 'session_fork_origin';
+  | 'session_fork_origin'
+  | 'agent_switched';
+
+/**
+ * Metadata for the agent_switched system notice emitted when a session switches to another agent.
+ */
+export type AgentSwitchedMeta = {
+  readonly fromAgentConfigId?: AgentConfigId;
+  readonly fromCliType?: AgentConfigCliType;
+  readonly fromAgentType?: AgentType;
+  readonly fromAgentName?: string;
+  readonly toAgentConfigId?: AgentConfigId;
+  readonly toCliType: AgentConfigCliType;
+  readonly toAgentType: AgentType;
+  readonly toAgentName?: string;
+  readonly truncated?: boolean;
+  readonly messagesIncluded?: number;
+  readonly messagesOmitted?: number;
+  /** Target ACP session ids whose initial switched prompt failed before insertion. */
+  readonly notSubmittedAcpSessionIds?: string[];
+};
 
 /**
  * Metadata for the resume_from_external_chat_history system notice
@@ -1696,8 +1722,10 @@ export type SystemNoticeMeta = {
   task_proposal: TaskProposalMeta;
   schedule_proposal: ScheduleProposalMeta;
   schedule_edit_proposal: ScheduleEditProposalMeta;
+  plugin_proposal: import('./plugins/proposal').PluginProposalMeta;
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
+  agent_switched: AgentSwitchedMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
@@ -2029,6 +2057,10 @@ export type MessageContent =
        * `collectPendingScheduledTasksFromHistory`.
        */
       recordedAtMs?: number;
+      /** Epoch ms when live execution entered `in_progress` (or completed directly), excluding pre-approval `pending` wait. */
+      startedAtMs?: number;
+      /** Epoch ms latched once when live execution first reached a terminal status (`completed` | `failed`). */
+      endedAtMs?: number;
       permissionRequest?: {
         requestId: string;
         options: PermissionOption[];
@@ -2135,6 +2167,8 @@ export type ACPTurnConfig = {
   prompt: string;
   /** Authored input for display/editing and structured attachments for execution. */
   inputBlocks?: SessionInputBlock[];
+  /** Selected machine Agent Config id when explicitly targeting or switching an agent. */
+  agentConfigId?: AgentConfigId;
   cliType: AgentConfigCliType;
   agentType: AgentType;
   modeId?: SessionMode['id'];
@@ -2178,5 +2212,7 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyAutomation?: import('./automations/contracts').AutomationOrigin;
   /** An accepted steer has no independently editable provider turn boundary. */
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
+  /** Standalone fire-and-forget creation: no completion receipt returns to the creator, so completion alerts the human. */
+  _lodyStandaloneCreate?: true;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

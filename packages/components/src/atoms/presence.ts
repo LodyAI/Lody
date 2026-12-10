@@ -5,12 +5,19 @@ import {
   collectOnlineMachineIdsFromPresence,
   findFreshSessionPresenceState,
   getServerNow,
+  isFreshLodyPresenceState,
   type LodyMachinePresenceResources,
+  type LodySessionPresenceState,
   type LodyPresenceStateMap,
   type MachineId,
   type SessionId,
+  type SessionStatus,
 } from '@lody/shared';
+import { jsonValueEqual } from '@/lib/json-value-equal';
 import type { RoomSyncState } from '@/lib/room-sync-state';
+import { alwaysOnlineCloudMachineIdsAtom, rawWakingCloudMachineIdsAtom } from './cloud-machines';
+
+export { alwaysOnlineCloudMachineIdsAtom };
 
 export const lodyPresenceStatesAtom = atom<LodyPresenceStateMap>({});
 export const lodyPresenceNowMsAtom = atom(getServerNow());
@@ -54,6 +61,43 @@ export const sessionLiveStatusAtomFamily = atomFamily((sessionId: SessionId) =>
   atom((get) => get(sessionLivePresenceAtomFamily(sessionId))?.status ?? null)
 );
 
+const statusMapsEqual = (
+  a: ReadonlyMap<string, SessionStatus>,
+  b: ReadonlyMap<string, SessionStatus>
+): boolean => {
+  if (a.size !== b.size) return false;
+  for (const [sessionId, status] of a) {
+    if (!jsonValueEqual(b.get(sessionId), status)) return false;
+  }
+  return true;
+};
+
+/** Stable empty value for surfaces that do not show live status. */
+export const noLiveSessionStatusesAtom = atom<ReadonlyMap<string, SessionStatus>>(new Map());
+
+let _prevSessionLiveStatuses: ReadonlyMap<string, SessionStatus> = new Map();
+/**
+ * Fresh live status of every session in the presence snapshot. Heartbeats, viewer and
+ * desktop-foreground entries and clock ticks keep the previous map, so a layout-level
+ * subscriber re-renders only when some session's status actually changes.
+ */
+export const sessionLiveStatusesAtom = atom<ReadonlyMap<string, SessionStatus>>((get) => {
+  const nowMs = get(lodyPresenceNowMsAtom);
+  const latest = new Map<string, LodySessionPresenceState>();
+  for (const state of Object.values(get(lodyPresenceStatesAtom))) {
+    if (state.kind !== 'session' || !isFreshLodyPresenceState(state, nowMs)) continue;
+    const previous = latest.get(state.sessionId);
+    if (!previous || state.updatedAt > previous.updatedAt) latest.set(state.sessionId, state);
+  }
+  const next = new Map<string, SessionStatus>();
+  for (const [sessionId, state] of latest) {
+    next.set(sessionId, state.status);
+  }
+  if (statusMapsEqual(next, _prevSessionLiveStatuses)) return _prevSessionLiveStatuses;
+  _prevSessionLiveStatuses = next;
+  return next;
+});
+
 const setsEqual = (a: ReadonlySet<MachineId>, b: ReadonlySet<MachineId>): boolean => {
   if (a.size !== b.size) return false;
   for (const id of a) {
@@ -63,12 +107,25 @@ const setsEqual = (a: ReadonlySet<MachineId>, b: ReadonlySet<MachineId>): boolea
 };
 
 /**
- * Machine ids with a fresh ephemeral presence heartbeat. This is the single
- * source of truth for machine online status; durable `MachineMeta.lastSeen`
- * is legacy registration-time data and must not be consulted.
- *
- * Recomputes on every presence snapshot and on the 30s presence-now tick, so
- * consumers do not need their own recheck timers.
+ * Machine ids with a fresh ephemeral Loro presence heartbeat. Used for real daemon
+ * reachability checks (remote Flock syncs, RPC probes, cloud wake triggers).
+ */
+let _prevRealOnlineMachineIds: ReadonlySet<MachineId> = new Set();
+export const realOnlineMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
+  const next = collectOnlineMachineIdsFromPresence(
+    get(lodyPresenceStatesAtom),
+    get(lodyPresenceNowMsAtom)
+  );
+  if (setsEqual(next, _prevRealOnlineMachineIds)) {
+    return _prevRealOnlineMachineIds;
+  }
+  _prevRealOnlineMachineIds = next;
+  return next;
+});
+
+/**
+ * Effective online machine ids for UI display (`realOnlineMachineIds ∪ alwaysOnlineCloudMachineIds`).
+ * Ready cloud machines stay selectable and appear online even while asleep.
  *
  * Membership is evidence of online; absence is not evidence of offline, because
  * an unsynced room has no heartbeats. Anything that concludes "offline" or blocks
@@ -76,14 +133,45 @@ const setsEqual = (a: ReadonlySet<MachineId>, b: ReadonlySet<MachineId>): boolea
  */
 let _prevOnlineMachineIds: ReadonlySet<MachineId> = new Set();
 export const onlineMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
-  const next = collectOnlineMachineIdsFromPresence(
-    get(lodyPresenceStatesAtom),
-    get(lodyPresenceNowMsAtom)
-  );
+  const realOnline = get(realOnlineMachineIdsAtom);
+  const cloudOnline = get(alwaysOnlineCloudMachineIdsAtom);
+  if (cloudOnline.size === 0) {
+    if (setsEqual(realOnline, _prevOnlineMachineIds)) {
+      return _prevOnlineMachineIds;
+    }
+    _prevOnlineMachineIds = realOnline;
+    return realOnline;
+  }
+  const next = new Set(realOnline);
+  for (const id of cloudOnline) {
+    next.add(id);
+  }
   if (setsEqual(next, _prevOnlineMachineIds)) {
     return _prevOnlineMachineIds;
   }
   _prevOnlineMachineIds = next;
+  return next;
+});
+
+let _prevWakingCloudMachineIds: ReadonlySet<MachineId> = new Set();
+export const wakingCloudMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
+  const rawWaking = get(rawWakingCloudMachineIdsAtom);
+  if (rawWaking.size === 0) {
+    if (_prevWakingCloudMachineIds.size === 0) return _prevWakingCloudMachineIds;
+    _prevWakingCloudMachineIds = new Set();
+    return _prevWakingCloudMachineIds;
+  }
+  const realOnline = get(realOnlineMachineIdsAtom);
+  const next = new Set<MachineId>();
+  for (const id of rawWaking) {
+    if (!realOnline.has(id)) {
+      next.add(id);
+    }
+  }
+  if (setsEqual(next, _prevWakingCloudMachineIds)) {
+    return _prevWakingCloudMachineIds;
+  }
+  _prevWakingCloudMachineIds = next;
   return next;
 });
 
@@ -172,7 +260,7 @@ export const machineOnlineStatusAtomFamily = atomFamily((machineId?: MachineId) 
 );
 
 const recordOnlineMachinesAtom = atom(null, (get, set) => {
-  const online = get(onlineMachineIdsAtom);
+  const online = get(realOnlineMachineIdsAtom);
   if (online.size === 0) return;
   const nowMs = get(lodyPresenceNowMsAtom);
   const next = new Map(get(machineLastOnlineMsAtom));

@@ -62,6 +62,9 @@ export function streamsRoomBinding(sub: RepoRoomSubscription): StreamsRoomBindin
     get firstSyncedWithRemote() {
       return binding.firstSyncedWithRemote;
     },
-    waitUntilSynced: () => binding.waitUntilSynced(),
+    waitUntilSynced: () =>
+      typeof binding.waitUntilSynced === 'function'
+        ? binding.waitUntilSynced()
+        : sub.waitUntilSynced(),
   };
 }

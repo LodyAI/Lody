@@ -13,18 +13,16 @@ export { PersonalHostError, PersonalRuntimeFailure } from './errors';
 export {
   PersonalPairingOfferSchema,
   decodePersonalRequest,
-  encodePersonalInvitation,
-  decodePersonalInvitation,
   verifyPersonalOffer,
   verifyPersonalRequest,
-  verifyPersonalApproval,
   type PersonalPairingOffer,
   type PersonalPairingRequest,
 } from './pairing';
 export { verifyPersonalHistory } from './admission';
 /** Local custody payload construction only; the packet never crosses the UI. */
-export { credentialPacket } from './identity';
-export { personalLedgerControl, type PersonalLedgerOrigin } from './ledger';
+export { clientDeviceId, credentialPacket } from './identity';
+export { openLedgerSigner } from './installation';
+export { personalLedgerControl } from './ledger';
 
 export {
   makeOwnedPersonalDeviceHost,
@@ -43,3 +41,20 @@ export {
   type PersonalRuntimeOptions,
 } from './runtime';
 export { PersonalMachineSharing, type PersonalIrohEndpoint } from './platform';
+export {
+  SnapshotReadError,
+  createSnapshotDownloader,
+  readSnapshotManifest,
+  readSnapshotChunk,
+  type SnapshotDownloader,
+  type SnapshotRouteAccess,
+} from './snapshot-reader';
+export {
+  isSnapshotBudgetExceeded,
+  joinWorkspaceFromAnchor,
+  joinWorkspaceFromAdmission,
+  encodeCheckpointOrigin,
+  decodeCheckpointOrigin,
+  encodeCheckpointOriginBlob,
+  decodeCheckpointOriginBlob,
+} from './checkpoint-join';

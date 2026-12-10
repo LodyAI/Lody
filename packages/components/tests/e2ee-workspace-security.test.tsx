@@ -2022,6 +2022,67 @@ describe('authorized device identities', () => {
     }
   });
 
+  it('offers revoke-and-rotate only for a native tag 12 target and sends that device key', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const plain: string[] = [];
+    const rotated: string[] = [];
+    const base = { cryptoUserId: 'owner-a', kind: 'personal' as const, machineId: null };
+    const state = {
+      epoch: 1,
+      rotationRequired: false,
+      updatePending: false,
+      mayRotate: true,
+      devices: [
+        { ...base, key: 'aa'.repeat(32), self: true, mayRevoke: true },
+        { ...base, key: 'bb'.repeat(32), self: false, mayRevoke: true, mayRevokeAndRotate: true },
+        { ...base, key: 'cc'.repeat(32), self: false, mayRevoke: true },
+      ],
+    };
+    const open = async (key: string) => {
+      await act(async () =>
+        (
+          container.querySelector(
+            `[data-testid="e2ee-device-revoke"][data-device-key="${key}"]`
+          ) as HTMLButtonElement
+        ).click()
+      );
+      return document.querySelector('[data-testid="e2ee-device-revoke-rotate-action"]');
+    };
+    try {
+      await act(async () =>
+        root.render(
+          <E2eeDevicesPanel
+            state={state}
+            onRevoke={(key) => void plain.push(key)}
+            onRevokeAndRotate={(key) => void rotated.push(key)}
+            onRetry={() => {}}
+            onUpdate={() => {}}
+          />
+        )
+      );
+      expect(await open('cc'.repeat(32))).toBeNull();
+      await act(async () =>
+        (
+          document.querySelector(
+            '[data-testid="e2ee-device-revoke-confirm-action"]'
+          ) as HTMLButtonElement
+        ).click()
+      );
+      expect(plain).toEqual(['cc'.repeat(32)]);
+      const action = (await open('bb'.repeat(32))) as HTMLButtonElement;
+      expect(action.textContent).toBe('e2ee.security.revokeAndRotate');
+      expect(document.querySelector('[data-testid="e2ee-revoke-rotate-hint"]')?.textContent).toBe(
+        'e2ee.security.revokeAndRotateHint'
+      );
+      await act(async () => action.click());
+      expect(rotated).toEqual(['bb'.repeat(32)]);
+      expect(plain).toEqual(['cc'.repeat(32)]);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('fills this device from local facts and machine rows from the machine directory only', async () => {
     const container = document.createElement('div');
     const root = createRoot(container);

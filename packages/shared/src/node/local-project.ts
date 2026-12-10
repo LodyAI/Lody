@@ -268,10 +268,10 @@ function resolveCommitAtRefImpl(
     // `rev-parse --verify` accepts revision expressions such as `foo~0`; branch
     // selectors must resolve one exact ref so a failed lookup cannot mutate the
     // registered repository before reporting branch-not-found.
-    const exists = yield* runGitCommandImpl(rootPath, ['show-ref', '--verify', '--quiet', refName]);
-    yield* checkGitStatus(exists, 'Failed to inspect git ref', [0, 1]);
-    if (exists.status === 1) return null;
     const result = yield* runGitCommandImpl(rootPath, ['show-ref', '--verify', '--hash', refName]);
+    if (result.status === 1 || (result.status === 128 && /not a valid ref/i.test(result.stderr))) {
+      return null;
+    }
     yield* checkGitStatus(result, 'Failed to resolve git ref');
     const commitHash = result.stdout.trim();
     return commitHash || null;
@@ -1476,6 +1476,8 @@ function getLocalProjectWorkingTreeAtRootPathImpl(
     const statusResult = yield* runGitCommandImpl(rootPath, [
       'status',
       '--porcelain=v1',
+      '--branch',
+      '--ahead-behind',
       '--untracked-files=normal',
     ]);
     if (statusResult.status !== 0) {
@@ -1484,6 +1486,7 @@ function getLocalProjectWorkingTreeAtRootPathImpl(
         new LocalProjectGitError({ message: `Failed to inspect git status: ${reason}` })
       );
     }
+    let upstream: LocalProjectWorkingTreeState['upstream'];
     let staged = false;
     let unstaged = false;
     let untracked = false;
@@ -1491,6 +1494,14 @@ function getLocalProjectWorkingTreeAtRootPathImpl(
     for (const rawLine of statusResult.stdout.split('\n')) {
       const line = rawLine.trimEnd();
       if (!line) continue;
+      if (line.startsWith('## ')) {
+        if (line.includes('...') && !line.endsWith(' [gone]'))
+          upstream = {
+            ahead: Number(/\bahead (\d+)/.exec(line)?.[1] ?? 0),
+            behind: Number(/\bbehind (\d+)/.exec(line)?.[1] ?? 0),
+          };
+        continue;
+      }
       const x = line[0] ?? ' ';
       const y = line[1] ?? ' ';
       if (x === '?' && y === '?') {
@@ -1511,6 +1522,7 @@ function getLocalProjectWorkingTreeAtRootPathImpl(
       }
     }
     return {
+      ...(upstream ? { upstream } : {}),
       clean: !staged && !unstaged && !untracked && !conflicted,
       staged,
       unstaged,

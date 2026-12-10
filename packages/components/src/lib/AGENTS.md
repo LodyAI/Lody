@@ -3,10 +3,10 @@
 Rules bind callers too. [Background](../../../../.agents/docs/components-package.md).
 
 - Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback.
-- Send/RPC await local commits, never Repo flush. Save `humanInputReceipts` before activation; RPC is redundant.
+- Send/cancel/RPC await local commits, never Repo flush; interrupt follows turn write. Save `humanInputReceipts` before activation; RPC is redundant.
 - Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
 - Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
-- Plaintext remote Roost uses Loro Streams exclusively, never machine RPC fallback. Streams refusal ends that read route.
+- Remote Roost uses Streams exclusively. Refusal ends access and preserves encrypted replicas and pending writes.
 
 - Markdown caches hold bounded raw ASTs per grammar; clone per use; skip streams.
 
@@ -141,5 +141,11 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   `formatAgentRateLimitWindowLabel`, even when duration/utilization/reset match.
 - Before creating top-level or child sessions, call `filterAcpSessionConfigOptionValues()`
   so cached values outside the current selector schema are neither dispatched nor persisted.
+
+## Machine access and Cloud Machine permissions
+
+- `lib/machine-access.ts` owns Cloud Machine privilege resolution across four tiers: signed-in members in a verified plaintext workspace manage folders, default MCP, worktree scripts, workflows, connected resources, wake, schedules, and plaintext plugins on shared `svc_ws_<workspaceId>` Cloud Machines; admins/owners manage Cloud Machine compute (`sleep`, `updateSpec`, `remove`); personal daemon controls and share toggles remain owner-only; E2EE and `unverified` boot contexts fail closed.
+- Client guards are not security boundaries: Workspace Machine RPC does not authenticate caller user IDs, so Convex and the CLI daemon must enforce exact `svc_ws_<workspaceId>` matching (never `startsWith`) in sync with this module.
+- `visible-local-project-index.ts` passes `requireRegistered: true` (`updatedAt > 0 && sharedWithTeam === true`) for non-owner Cloud Machine visibility, separate from `updatedAt === 0` owner fallbacks.
 
 Attachment lifetime: [workspace ownership](../providers/AGENTS.md#attachment-transfer-ownership).

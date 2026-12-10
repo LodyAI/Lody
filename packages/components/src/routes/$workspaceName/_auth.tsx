@@ -1,7 +1,7 @@
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { useWorkspaceNotificationMutation } from '@/hooks/use-workspace-notifications';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudMutation, useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { createFileRoute } from '@tanstack/react-router';
 import { AuthenticatedWorkspaceContent } from '@/components/authenticated-workspace-content';
@@ -44,7 +44,14 @@ import {
   useRecordWorkspaceDataReady,
   WorkspaceDataWait,
 } from '@/components/workspace-data-wait';
+import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
+import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
+import {
+  useWorkspaceCloudMachineProvisionNotifications,
+  useWorkspaceCloudMachinesSync,
+} from '../../hooks/use-workspace-cloud-machines';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
@@ -357,6 +364,24 @@ function BillingOverviewPreloadHost() {
   return <BillingOverviewPreload workspaceId={user ? workspaceId : null} />;
 }
 
+function WorkspaceCloudMachinesWakeFlushHost() {
+  useFlushPendingCloudMachineSendWakes();
+  return null;
+}
+
+/** Keeps ready cloud machines always-online and flushes pending wakes for every workspace member. */
+function WorkspaceCloudMachinesSyncHost() {
+  useWorkspaceCloudMachinesSync();
+  const { openSettings } = useOpenSettings();
+  useWorkspaceCloudMachineProvisionNotifications({ onOpenSettings: openSettings });
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
+  const convexAuth = useOptionalAuthenticatedConvex();
+  if (!cloudAccountAvailable || !convexAuth?.isAuthenticated) {
+    return null;
+  }
+  return <WorkspaceCloudMachinesWakeFlushHost />;
+}
+
 function AuthedLayoutContent({
   hasLocalToken,
   workspaceName,
@@ -369,6 +394,7 @@ function AuthedLayoutContent({
       <LodyLiveActivityHost workspaceName={workspaceName} />
       <WorkspaceSyncStuckReporter />
       <BillingOverviewPreloadHost />
+      <WorkspaceCloudMachinesSyncHost />
       <AuthedLayoutRoutes hasLocalToken={hasLocalToken} workspaceName={workspaceName} />
     </>
   );

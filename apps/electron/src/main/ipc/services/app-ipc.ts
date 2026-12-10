@@ -25,16 +25,22 @@ import {
   setActiveTodayWorkspace,
   updateTodayCompanion
 } from '../../today-windows'
+import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../detached-panel-windows'
+import { windowShortcuts } from '../../window-shortcuts'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
+  DetachedPanelWindowActionSchema,
+  DetachedPanelWindowOptionsSchema,
   GLOBAL_SHORTCUT_DEFAULTS,
   IPC_PUSH_CHANNELS,
   PathLauncherRequestSchema,
   PathLauncherProbeSchema,
+  type DetachedPanelWindowAction,
+  type DetachedPanelWindowOptions,
   type NativeThemeSource,
   type RendererFatalErrorReport,
   type SetGlobalShortcutInput,
@@ -78,6 +84,12 @@ import {
   resolveNativeWindowTheme
 } from '../../window-theme'
 import { writeStartupThemeSource } from '../../theme-settings'
+import {
+  collectDesktopNativeDiagnostics,
+  nativeEngineSwitchView,
+  recordNativeEngineRemote,
+  setNativeEngineSetting
+} from '../../native-engine-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -220,11 +232,7 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async prepareTodayCompanion(raw: { workspace: string; member?: string; date?: string }) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner) throw new Error('Missing Today companion owner')
-    return prepareTodayCompanion(owner, parseTodayWindowTarget(raw))
+    return prepareTodayCompanion(this.getSenderWindow(), parseTodayWindowTarget(raw))
   }
 
   @IpcMethod()
@@ -235,11 +243,8 @@ export class AppIpc extends ProductWindowIpcService {
       | { type: 'pin'; pinned: boolean }
       | { type: 'target'; target: { workspace: string; member?: string; date?: string } }
   ) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner || typeof name !== 'string' || !action)
-      throw new Error('Invalid Today companion action')
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !action) throw new Error('Invalid Today companion action')
     if (action.type === 'show') return updateTodayCompanion(owner, name, action)
     if (action.type === 'pin' && typeof action.pinned === 'boolean') {
       return updateTodayCompanion(owner, name, action)
@@ -251,6 +256,32 @@ export class AppIpc extends ProductWindowIpcService {
       })
     }
     throw new Error('Invalid Today companion action')
+  }
+
+  @IpcMethod()
+  async prepareDetachedPanelWindow(raw: DetachedPanelWindowOptions) {
+    return prepareDetachedPanelWindow(
+      this.getSenderWindow(),
+      DetachedPanelWindowOptionsSchema.parse(raw)
+    )
+  }
+
+  @IpcMethod()
+  async updateDetachedPanelWindow(name: string, rawAction: DetachedPanelWindowAction) {
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !name) {
+      throw new Error('Invalid detached panel action')
+    }
+    return updateDetachedPanelWindow(owner, name, DetachedPanelWindowActionSchema.parse(rawAction))
+  }
+
+  /** Enables or disables docked preview shortcut passthrough for the calling window. */
+  @IpcMethod()
+  async setPreviewShortcutPassthrough(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('Invalid preview shortcut passthrough value')
+    }
+    windowShortcuts.setDockedRendererFocus(this.getSenderWindow(), enabled)
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */
@@ -753,6 +784,40 @@ export class AppIpc extends ProductWindowIpcService {
   @IpcMethod()
   async getPreventSleepEnabled() {
     return { enabled: getIpcServiceDeps().cliService.getPreventSleepEnabled() }
+  }
+
+  @IpcMethod()
+  async getNativeEngineSwitch() {
+    return nativeEngineSwitchView()
+  }
+
+  /** Stores the choice; it applies after Lody restarts. */
+  @IpcMethod()
+  async setNativeEngineEnabled(enabledRaw: boolean) {
+    if (typeof enabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return setNativeEngineSetting(enabledRaw)
+  }
+
+  /** The remote switch a signed-in cloud window received; ignored by local builds. */
+  @IpcMethod()
+  async reportNativeEngineRemote(disabledRaw: boolean) {
+    if (typeof disabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return recordNativeEngineRemote(disabledRaw)
+  }
+
+  /** Counts-only native engine diagnostics for an encrypted workspace's bug report. */
+  @IpcMethod()
+  async collectNativeDiagnostics(workspaceId: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
+    return collectDesktopNativeDiagnostics(workspaceId)
+  }
+
+  /** Applies a changed native engine switch through the normal quit barrier. */
+  @IpcMethod()
+  async relaunchForNativeEngine(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
   }
 
   @IpcMethod()

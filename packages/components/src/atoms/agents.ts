@@ -1,9 +1,10 @@
+import { internalExtensionsFeatureEnabledAtom } from './settings';
 import { isMagpieGatewayUrl } from '@lody/shared';
 import { atom } from 'jotai';
 import {
   AGENT_CONFIG_DOC_PREFIX,
-  assertManagedCodexProfileConfig,
-  encodeCodexProfileConfig,
+  assertManagedAgentAccountProfileConfig,
+  encodeAgentAccountProfileConfig,
   getMachineFlockAgentConfigs,
   getMachineFlockProviderSetups,
   getMachineFlockDocId,
@@ -50,8 +51,8 @@ export async function writeAgentConfigToMachineFlock(
 ): Promise<MachineFlockRowMap> {
   const flockDocId = getMachineFlockDocId(runtime.workspaceId, config.machineId);
   const key = machineFlockKeys.agentConfig(config.id);
-  assertManagedCodexProfileConfig(config);
-  await runtime.writer.flockRowPut(flockDocId, key, encodeCodexProfileConfig(config));
+  assertManagedAgentAccountProfileConfig(config);
+  await runtime.writer.flockRowPut(flockDocId, key, encodeAgentAccountProfileConfig(config));
   // The write goes through the writer seam (in local-first mode the CLI is the
   // sole author and the row syncs back into the local mirror asynchronously).
   // Read back the current rows from the local mirror and overlay the just-written
@@ -99,10 +100,10 @@ async function writeProviderSetupToMachineFlock(
 ): Promise<MachineFlockRowMap> {
   const flockDocId = getMachineFlockDocId(runtime.workspaceId, setup.machineId);
   const key = machineFlockKeys.providerSetup(setup.id);
-  assertManagedCodexProfileConfig(setup.config);
+  assertManagedAgentAccountProfileConfig(setup.config);
   await runtime.writer.flockRowPut(flockDocId, key, {
     ...setup,
-    config: encodeCodexProfileConfig(setup.config),
+    config: encodeAgentAccountProfileConfig(setup.config),
   });
   const handle = await runtime.repo.openFlockDoc(flockDocId);
   return {
@@ -308,11 +309,25 @@ export const getAgentMetaByIdAtomFamily = atomFamily((agentId?: AgentConfigId) =
       getMergedAgentConfigMap(
         get(agentConfigMetaCacheAtom),
         runtime ? machineFlockRowsByWorkspace[String(runtime.workspaceId)] : undefined
-      ).get(agentId) ?? null
+      ).get(agentId) ??
+      (get(workflowCatalogAtom)?.workspaceId === runtime?.workspaceId
+        ? get(workflowCatalogAtom)?.providers.find((c) => c.id === agentId)
+        : undefined) ??
+      null
     );
   })
 );
 
+type WorkflowCatalog = {
+  workspaceId: string;
+  providers: AgentConfigMeta[];
+  servers: import('@lody/shared').WorkspaceMcpServerMeta[];
+} | null;
+const workflowCatalogStateAtom = atom<WorkflowCatalog>(null);
+export const workflowCatalogAtom = atom(
+  (get) => (get(internalExtensionsFeatureEnabledAtom) ? get(workflowCatalogStateAtom) : null),
+  (_get, set, value: WorkflowCatalog) => set(workflowCatalogStateAtom, value)
+);
 export const getAllAgentConfigAtom = atom((get) => {
   const runtime = get(activeWorkspaceRuntimeAtom);
   const machineFlockRowsByWorkspace = get(machineFlockRowsByWorkspaceAtom);
@@ -321,6 +336,9 @@ export const getAllAgentConfigAtom = atom((get) => {
       get(agentConfigMetaCacheAtom),
       runtime ? machineFlockRowsByWorkspace[String(runtime.workspaceId)] : undefined
     ).values(),
+    ...(get(workflowCatalogAtom)?.workspaceId === runtime?.workspaceId
+      ? (get(workflowCatalogAtom)?.providers ?? [])
+      : []),
   ];
 });
 

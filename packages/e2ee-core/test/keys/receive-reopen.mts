@@ -4,7 +4,7 @@ import { makeSqliteEpochReceiver } from './harness';
 import { ReceiveError } from '@lody/e2ee-core';
 import type { KeyMailboxStatus } from '@lody/e2ee-core/services';
 import { ContentError } from '../../src/internal/foundation/errors';
-import { envelopeFixture, recipientPair } from './fixture';
+import { envelopeFixture, recipientPair, withSignDevice } from './fixture';
 import { synthetic } from './protection-fixture';
 const f = envelopeFixture(),
   pair = await recipientPair();
@@ -30,10 +30,10 @@ try {
           path: workerData.journal,
           mode: 'open',
           genesis: f.context.genesis,
-          signer: {
-            publicKey: f.phone.publicKey,
-            sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
-          },
+          signer: { publicKey: f.phone.publicKey },
+          ledgerSigner: withSignDevice(f.phone, () =>
+            Effect.fail(new ContentError({ code: 'sign-failed' }))
+          ),
           pair,
           ledger: f.ledger,
           keyStore: { path: workerData.keys, mode: 'open', protector: synthetic().protector },

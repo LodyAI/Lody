@@ -1,6 +1,6 @@
 import { workspaceFeatureUnavailableMessage } from '@/lib/workspace-feature';
 import type { ComponentType, SVGProps } from 'react';
-import { Trash2, WifiOff, Info } from 'lucide-react';
+import { Cloud, Info, Moon, Trash2, WifiOff } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
@@ -13,6 +13,9 @@ import {
 } from '../../style/theme-scale.stylex';
 import { FamiconsCloudOfflineOutline } from '@/components/icons/famicons-cloud-offline-outline';
 import type { MachineOnlineStatus } from '@/atoms/presence';
+import type { MachineId } from '@lody/shared';
+import { Button } from '@lody/ui/button';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const styles = stylex.create({
   root: {
@@ -72,20 +75,35 @@ export type SessionStatusStripState =
   | { kind: 'presence-unavailable' }
   | { kind: 'browser-offline' }
   | { kind: 'machine-removed' }
-  | { kind: 'machine-offline'; machineName: string | null };
+  | { kind: 'cloud-machine-waking'; machineName: string | null }
+  | { kind: 'cloud-machine-sleeping'; machineName: string | null }
+  | { kind: 'machine-offline'; machineName: string | null; machineId?: MachineId };
 
 export function resolveSessionStatusStripState(args: {
   browserOnline: boolean;
   presenceAvailable?: boolean;
   machineRemoved: boolean;
   machineOnlineStatus: MachineOnlineStatus;
+  cloudMachineWaking?: boolean;
+  cloudMachineSleeping?: boolean;
   machineName?: string | null;
+  machineId?: MachineId;
 }): SessionStatusStripState | null {
   if (!args.browserOnline) return { kind: 'browser-offline' };
   if (args.machineRemoved) return { kind: 'machine-removed' };
   if (args.presenceAvailable === false) return { kind: 'presence-unavailable' };
+  if (args.cloudMachineWaking) {
+    return { kind: 'cloud-machine-waking', machineName: args.machineName ?? null };
+  }
+  if (args.cloudMachineSleeping) {
+    return { kind: 'cloud-machine-sleeping', machineName: args.machineName ?? null };
+  }
   if (args.machineOnlineStatus === 'offline') {
-    return { kind: 'machine-offline', machineName: args.machineName ?? null };
+    return {
+      kind: 'machine-offline',
+      machineName: args.machineName ?? null,
+      ...(args.machineId ? { machineId: args.machineId } : {}),
+    };
   }
   return null;
 }
@@ -94,12 +112,14 @@ type SessionStatusPresentation = {
   text: string;
   /** Warning tone for states that block sending or imply a stale view. */
   warning: boolean;
+  action?: { label: string; onClick: () => void; ariaLabel: string };
 };
 
 export function useSessionStatusPresentation(
   state: SessionStatusStripState | null
 ): SessionStatusPresentation | null {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   if (!state) return null;
 
   switch (state.kind) {
@@ -128,6 +148,18 @@ export function useSessionStatusPresentation(
         warning: true,
       };
     }
+    case 'cloud-machine-waking':
+      return {
+        Icon: Cloud,
+        text: t('cloudMachines.wakingIndicator', 'Waking cloud machine…'),
+        warning: false,
+      };
+    case 'cloud-machine-sleeping':
+      return {
+        Icon: Moon,
+        text: t('cloudMachines.sleepingHint', 'Cloud machine sleeping · sends will auto-wake it'),
+        warning: false,
+      };
     case 'machine-offline':
       // Deliberately NOT warning-toned: an offline machine is a normal state
       // (sends still work, deferred), so it reads as info, not alarm.
@@ -140,6 +172,15 @@ export function useSessionStatusPresentation(
             })
           : t('sessions.statusStrip.machineOffline', 'Machine is offline'),
         warning: false,
+        ...(state.machineId
+          ? {
+              action: {
+                label: t('sessions.statusStrip.machineSettings', 'Machine settings'),
+                ariaLabel: t('sessions.statusStrip.machineSettings', 'Machine settings'),
+                onClick: () => openSettings('machines', { machineId: state.machineId }),
+              },
+            }
+          : {}),
       };
     default:
       return null;
@@ -156,7 +197,7 @@ export function SessionStatusStrip({
 }) {
   const presentation = useSessionStatusPresentation(state);
   if (!presentation) return null;
-  const { Icon, text, warning } = presentation;
+  const { Icon, text, warning, action } = presentation;
 
   const rootProps = stylex.props(styles.root, warning ? styles.rootWarning : styles.rootMuted);
 
@@ -164,6 +205,17 @@ export function SessionStatusStrip({
     <div {...rootProps} role="status" className={cn(rootProps.className, className)}>
       <Icon {...stylex.props(styles.icon)} aria-hidden="true" />
       <span {...stylex.props(styles.label)}>{text}</span>
+      {action ? (
+        <Button
+          type="button"
+          variant="secondary"
+          size="small"
+          aria-label={action.ariaLabel}
+          onClick={action.onClick}
+        >
+          {action.label}
+        </Button>
+      ) : null}
     </div>
   );
 }

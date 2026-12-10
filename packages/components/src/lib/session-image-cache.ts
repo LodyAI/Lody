@@ -410,6 +410,13 @@ const getSessionImageCacheEntry = async (
   }
 };
 
+export const getSessionImageBlob = async (
+  args: GetSessionImageCacheEntryArgs
+): Promise<Blob> => {
+  const entry = await getSessionImageCacheEntry(args);
+  return entry.blob;
+};
+
 export const getSessionImageBlobUrl = async (
   args: GetSessionImageCacheEntryArgs
 ): Promise<string> => {

@@ -6,11 +6,9 @@ import { todayPinnedAtom, todayPinnedTargetAtom } from '@/atoms/sidebar-state';
 import { todayRouteOutcome, validateTodaySearch } from '@/components/today/today-stream';
 import { useIsCompactDesktop, useIsMobile } from '@/hooks/use-mobile';
 import { RouteSuspense } from '@/components/route-suspense';
+import { loadTodayPage } from '@/lib/workspace-route-code';
 
-const LazyTodayPage = lazy(async () => {
-  const module = await import('@/components/today/today-page');
-  return { default: module.TodayPage };
-});
+const LazyTodayPage = lazy(loadTodayPage);
 
 export const Route = createFileRoute('/$workspaceName/_auth/today')({
   validateSearch: validateTodaySearch,
@@ -28,8 +26,14 @@ function TodayRoute() {
   const outcome = todayRouteOutcome({ pinned, compact: compact || isMobile });
   useEffect(() => {
     // Pinned beside the sidebar: the column shows the requested day instead.
-    if (outcome === 'to-column') setPinnedTarget({ member: search.member, date: search.date });
-  }, [outcome, search.date, search.member, setPinnedTarget]);
+    if (outcome === 'to-column') {
+      setPinnedTarget({
+        ...(search.member ? { member: search.member } : {}),
+        ...(search.date ? { date: search.date } : {}),
+        ...(search.focus ? { focus: search.focus } : {}),
+      });
+    }
+  }, [outcome, search.date, search.focus, search.member, setPinnedTarget]);
   useEffect(() => {
     if (!isMobile || outcome !== 'page') return;
     setMobileBaseContext((prev) => ({

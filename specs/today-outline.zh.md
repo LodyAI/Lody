@@ -246,16 +246,17 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
   结构变化时从树的 JS 镜像重建可见行，不逐个节点读取文档。`Today/Stress` story 保存压测用的大纲。
 - 侧栏置顶对话的指针拖拽桥目前只在松手时投递，需要增加悬停回调才能画出插入线；该改动会经过置顶区拖拽，
   需一并回归。
-- 新增 deeplink `lody://today/<userId>/<date>?workspace=<workspaceId>`，在 [深链接](deep-links.zh.md) 中登记；
-  其中 userId 允许规范化的 `%XX` 编码，这是相对会话链接的有意例外。
-- 不开放 MCP 工具，Agent 不能读写 Today。
+- 新增 deeplink `lody://today/<userId>/<date>?workspace=<workspaceId>[&focus=<编码后的 focus>]`，在 [深链接](deep-links.zh.md) 中登记；
+  其中 `userId` 与可选 `focus`（`day` 或 `<counter>@<peer>`）允许规范化的 `%XX` 编码，这是相对会话链接的有意例外。
+  对话 Markdown 渲染器在实时工作区将其渲染为可点击卡片，在只读分享中保持不可点击。
+- CLI 与 MCP 入口（负责人决定 2026-12-07）：通过共享的 `TodayCommandService` 暴露 `lody today`（`[read]`、`list`、`search`、`export`、`open`、`add`、`edit`、`todo`、`move`、`rm`）及两个经 Daemon 路由的极简 MCP 工具（只读 `lody_today`、可写 `lody_today_edit`，外加 `lody_catalog` `members`）。成员在满足工作区写权限前提下可读写工作区所有成员的 Today；展开会话 mention 必须走 `resolveSessionVisibilityState`，无权或已删统一脱敏为 `Unavailable`。只读操作绝不注册空页，`export`/`search`/`rm` 遍历 `getAllNodes()`（包含折叠子树），`add` 默认建单节点、显式 `--outline` 才贴子树，v1 的 `move` 仅限同页移动，`lody export` 默认包含 `today/`（可用 `--no-today` 跳过）。
 
 ## 不在范围内
 
 - 行内格式、图片、给网址以外的文字挂链接、YouTube 与 X 以外的嵌入、移动端嵌入。隐藏或归档已完成节点；完成父节点不影响其子节点。
-- 移到明天或指定日期；待办池；未完成内容自动顺延。
+- CLI/MCP 跨日期移动（v1 `move` 仅限同页）；CLI `convert` 转任务；待办池；未完成内容自动顺延。
 - 他人光标与在场状态、按页面主人限制编辑。
-- Agent 读写 Today；原生 iOS 在加密工作区中的 Today 读写（随原生端 E2EE 一并支持）。
+- 原生 iOS 在加密工作区中的 Today 读写（随原生端 E2EE 一并支持）。
 
 ## 待确认
 

@@ -12,6 +12,7 @@
     "./automatic-pairing": "./src/automatic-pairing.ts",
     "./account-requester": "./src/account-requester.ts",
     "./history": "./src/admission.ts",
+    "./checkpoint-join": "./src/checkpoint-join.ts",
     "./member": "./src/member.ts",
     "./errors": "./src/errors.ts",
     "./maintenance": "./src/maintenance.ts",

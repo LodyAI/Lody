@@ -141,4 +141,35 @@ describe('MachineFlockSyncCoordinator sync confirmation', () => {
     );
     await coordinator.cleanUp();
   });
+
+  it('bounds markDirtyAndWait to its timeout even when an earlier longer sync is in flight', async () => {
+    vi.useFakeTimers();
+    let releaseSync!: (value: { ok: boolean; transports: Array<{ ok: boolean }> }) => void;
+    const coordinator = makeCoordinator(
+      () =>
+        new Promise((resolve) => {
+          releaseSync = resolve;
+        })
+    );
+    const machineId = 'machine-1' as MachineId;
+    try {
+      // Simulate an unrelated background write holding a 30s default activeSync.
+      coordinator.markDirty(machineId, { reason: 'earlier-write', scheduleRetry: false });
+      let settled = false;
+      const waited = coordinator
+        .markDirtyAndWait(machineId, { reason: 'rate-limit-refresh', timeoutMs: 5_000 })
+        .then((ok) => {
+          settled = true;
+          return ok;
+        });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(waited).resolves.toBe(false);
+      releaseSync({ ok: true, transports: [{ ok: true }] });
+    } finally {
+      await coordinator.cleanUp();
+      vi.useRealTimers();
+    }
+  });
 });

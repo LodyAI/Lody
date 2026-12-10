@@ -188,6 +188,9 @@ export class LodyOperationCoordinator {
         return pending;
       },
       report: (cause) => this.options.logger.warn(`[inbox] ${String(cause)}`),
+      onDepthLimited: () => {
+        void this.wake('depth-limited');
+      },
     });
     this.options.executionService.setOperationInbox?.(
       this.inbox,
@@ -507,8 +510,12 @@ export class LodyOperationCoordinator {
       (await isSessionCollaborationStopped(this.options.workspaceDocument.repo, sessionId))
     )
       return;
-    // Result continuations are system input, not the delegating Automation input.
-    const { _lodyAutomation: _origin, ...config } = batch.config;
+    // Result continuations are system input, not the delegating Automation or initial standalone turn.
+    const {
+      _lodyAutomation: _origin,
+      _lodyStandaloneCreate: _standalone,
+      ...config
+    } = batch.config;
     const cliType = config.cliType ?? meta.cliType;
     if (!cliType) return;
     const requester = await this.resolveRequesterIdentity(batch.userId);

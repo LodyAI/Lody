@@ -290,6 +290,9 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
+                return 'decimal'
+              }
               if (isMermaidRuntimeDependency(id)) {
                 return 'mermaid-deps'
               }
@@ -302,7 +305,10 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
         cloudRendererCspHtmlPlugin({
           env: runtimeEnv
         }),
-        stylex.vite(componentsStylexOptions),
+        stylex.vite({
+          ...componentsStylexOptions,
+          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+        }),
         loroCrdtWasmUrlWorkaround(),
         react(),
         wasm(),

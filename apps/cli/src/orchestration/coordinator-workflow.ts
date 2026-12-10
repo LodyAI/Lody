@@ -21,6 +21,7 @@ import {
   assistantOutputPreview,
   buildHeldResultsNotice,
   findSteerSuccessor,
+  isStandaloneCreateOperationItem,
   isTerminalAssistantEntry,
   MAX_STEER_HANDOFF_HOPS,
   progressIsSettled,
@@ -193,6 +194,10 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       limited: DepthLimitedIntent
     ): Effect.fn.Return<void, unknown> {
+      if (limited.pendingResults <= 0) {
+        yield* this.ports.acknowledgeDepthLimited(limited.intentId);
+        return;
+      }
       const sessionId = limited.sessionId as SessionId;
       if (!(yield* this.ports.metadata(sessionId))?.meta) return;
       const backend = yield* this.ports.session(sessionId);
@@ -315,11 +320,17 @@ export class CoordinatorWorkflow {
       operation: StoredLodyOperation
     ): Effect.fn.Return<OperationProgressStatusByTarget, unknown> {
       const statuses = new Map<string, OperationProgressStatus>();
-      yield* this.mapItemsWithConcurrency(operation.items, 5, (item) =>
+      yield* this.mapItemsWithConcurrency(operation.items, 5, (item, index) =>
         Effect.gen(
           function* (this: CoordinatorWorkflow) {
             if (!('target' in item) || !item.target) return;
             if (item.status === 'active' && !item.inputDurable) return;
+            if (
+              (item.status === 'succeeded' && item.standalone === true) ||
+              isStandaloneCreateOperationItem(operation, index)
+            ) {
+              return;
+            }
             const target = item.target;
             const metaRecord = yield* this.ports.metadata(target.sessionId);
             if (!metaRecord?.meta) return;
@@ -604,6 +615,14 @@ export class CoordinatorWorkflow {
           );
           return item;
         }
+      }
+      if (isStandaloneCreateOperationItem(operation, index)) {
+        return {
+          status: 'succeeded',
+          ...(item.label ? { label: item.label } : {}),
+          target: item.target,
+          standalone: true,
+        };
       }
       const metaRecord = yield* this.ports.metadata(item.target.sessionId);
       if (!metaRecord?.meta) {

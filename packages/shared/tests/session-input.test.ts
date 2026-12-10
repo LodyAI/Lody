@@ -12,7 +12,12 @@ import {
   resolveSessionExecutionInputBlocks,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
+  stripInlineAttachmentSpansFromInputBlocks,
 } from '../src/session-input';
+import {
+  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsInlineAttachments,
+} from '../src/machine-protocol-capabilities';
 import { normalizeSessionTurnInputConfig, SessionFileBlockSchema } from '../src/message-schemas';
 import { turnExecutionDigest } from '../src/e2ee-execution-intent';
 import { buildInitialHistoryEntry, buildInitialSessionMetaPatch } from '../src/session-bootstrap';
@@ -26,7 +31,7 @@ import type {
   SessionInputBlock,
   VisualAnnotationReferencePayload,
 } from '../src/ai';
-import type { AgentRoleId, McpServerId } from '../src/ids';
+import type { AgentConfigId, AgentRoleId, McpServerId } from '../src/ids';
 
 const commentReference: CommentReferencePayload = {
   source: 'lody',
@@ -218,6 +223,8 @@ describe('session-input helpers', () => {
 
     expect(resolveSessionConversationConfig(history)).toEqual({
       sourceConfigKey: 'history:turn-3',
+      cliType: 'builtin',
+      agentType: 'codex',
       modelId: 'model-b',
       configOptionValues: { approval: 'never' },
     });
@@ -681,5 +688,70 @@ describe('session MCP selection CRDT round-trip', () => {
       ]
     );
     expect(resolveSessionConversationConfig(withNone.history, withNone.mq).agentRoleId).toBeNull();
+  });
+
+  it('round-trips agentConfigId when present and omits it when absent', () => {
+    const withoutAgentConfig = buildSessionTurnInputConfig({
+      inputBlocks: [{ type: 'text', text: 'hello' }],
+      cliType: 'builtin',
+      agentType: 'codex',
+    });
+    expect('agentConfigId' in withoutAgentConfig).toBe(false);
+
+    const switchedTurn = userTurn('turn-switched', undefined);
+    switchedTurn.inputConfig = buildSessionTurnInputConfig({
+      inputBlocks: [{ type: 'text', text: 'continue with claude' }],
+      agentConfigId: 'agent-cfg-claude' as AgentConfigId,
+      cliType: 'builtin',
+      agentType: 'claude',
+    });
+    const roundTripped = roundTrip([switchedTurn]);
+    expect(resolveSessionConversationConfig(roundTripped.history, roundTripped.mq)).toMatchObject({
+      agentConfigId: 'agent-cfg-claude',
+    });
+    expect(
+      normalizeSessionTurnInputConfig(roundTripped.history[0]?.inputConfig)?.agentConfigId
+    ).toBe('agent-cfg-claude');
+  });
+
+  it('advertises inlineAttachments capability and strips only attachment spans for pre-capability daemons', () => {
+    expect(CURRENT_MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments).toBe(1);
+    expect(machineSupportsInlineAttachments(undefined)).toBe(false);
+    expect(machineSupportsInlineAttachments({ protocolCapabilities: {} })).toBe(false);
+    expect(
+      machineSupportsInlineAttachments({ protocolCapabilities: { inlineAttachments: 0 } })
+    ).toBe(false);
+    expect(
+      machineSupportsInlineAttachments({ protocolCapabilities: { inlineAttachments: 1 } })
+    ).toBe(true);
+
+    const blocks: SessionInputBlock[] = [
+      r2FilePayload,
+      {
+        type: 'text',
+        text: 'Inspect @src/a.ts and [File #1: report.pdf]',
+        spans: [
+          { start: 8, end: 17, kind: 'file', label: '@src/a.ts', target: 'src/a.ts' },
+          { start: 22, end: 43, kind: 'attachment', label: 'report.pdf', target: '0' },
+        ],
+      },
+    ];
+    expect(stripInlineAttachmentSpansFromInputBlocks(blocks)).toEqual([
+      r2FilePayload,
+      {
+        type: 'text',
+        text: 'Inspect @src/a.ts and [File #1: report.pdf]',
+        spans: [{ start: 8, end: 17, kind: 'file', label: '@src/a.ts', target: 'src/a.ts' }],
+      },
+    ]);
+    expect(
+      stripInlineAttachmentSpansFromInputBlocks([
+        {
+          type: 'text',
+          text: '[File #1: report.pdf]',
+          spans: [{ start: 0, end: 21, kind: 'attachment', label: 'report.pdf', target: '0' }],
+        },
+      ])
+    ).toEqual([{ type: 'text', text: '[File #1: report.pdf]' }]);
   });
 });

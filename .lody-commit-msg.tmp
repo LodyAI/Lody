@@ -1,0 +1,12 @@
+fix: keep the extension inside the comment budget and share the catalog assertions
+
+The repository's comment ratchet only lets prose shrink, so a new module has to pay
+for its own inline comments. Move the load-bearing wake, name-mapping and lifetime
+rationale into the file-level JSDoc (exempt as API documentation) and drop the
+restatements.
+
+The daemon catalog tests also assumed they were the only registered definition; a
+production built-in now shares that catalog, so address the extension each test
+registered by id.
+
+Model: sorbet

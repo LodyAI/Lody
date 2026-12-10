@@ -1,6 +1,4 @@
-import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
-import { RoostHistoryError } from '../lib/roost-history-error';
-import { v5 as uuidv5 } from 'uuid';
+import { pluginRpcResultSchema } from '@lody/shared/plugins/machine-rpc';
 import {
   type CodeCollabOpenDiffManifestRequest,
   type CodeCollabOpenDiffManifestResponse,
@@ -13,7 +11,12 @@ import {
   type AndroidEmulatorCommand,
   type AndroidEmulatorResponse,
 } from '@lody/shared';
-import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/shared';
+import {
+  HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2,
+  rpcSecretKeyVersion,
+  type FileDownloadRequest,
+  type FileDownloadResponse,
+} from '@lody/shared';
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
@@ -44,8 +47,13 @@ import {
   SorbetProvidersResultSchema,
   SorbetRemoteControlOperationSchema,
   SorbetRemoteControlResultSchema,
+  SorbetRemoteResultEnvelopeSchema,
 } from '@lody/shared/local-machine-rpc';
-import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
+import {
+  createRpcSecretRecipient,
+  encryptRpcSecret,
+  selectRpcSecretVersion,
+} from '@lody/loro-streams-rpc';
 import type { PreviewControlOperation } from '@lody/shared';
 import { mintPreviewControlProof } from '@/lib/preview-control-api';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
@@ -64,6 +72,8 @@ import {
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -76,24 +86,28 @@ import {
   machineSupportsPiExtensions,
   machineSupportsSubagentCancellation,
   machineSupportsIosSimulatorProtocol,
+  machineSupportsDirectWebPreviewControl,
   machineSupportsPreviewControlProtocol,
   IosSimulatorResponseSchema,
   type IosSimulatorCommand,
   type IosSimulatorResponse,
-  SessionHistoryReadQuerySchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
   type MachineProtocolCapabilities,
   type AgentConfigId,
   type CodeCollabRole,
+  type CodeCollabV2CheckPathsOk,
+  type CodeCollabV2CheckPathsRequest,
   type CodeCollabV2Error,
   type CodeCollabV2FileIndexRequest,
   type CodeCollabV2FileIndexSnapshot,
   type CodeCollabV2InitDirectoryOk,
   type CodeCollabV2InitDirectoryRequest,
+  type CodeCollabV2ListDirOk,
+  type CodeCollabV2ListDirRequest,
   type CodeCollabV2LspUnsupported,
   type CodeCollabV2OpenAllChangesDiffRequest,
   type CodeCollabV2OpenAllChangesDiffResponse,
+  type CodeCollabV2SearchFilesOk,
+  type CodeCollabV2SearchFilesRequest,
   type CodeCollabV2OpenCurrentDiffRequest,
   type CodeCollabV2OpenCurrentDiffResponse,
   type CodeCollabV2OpenTextOk,
@@ -140,10 +154,6 @@ import {
   type SessionEditAndResendResponse,
   type SessionEditAndResendSpec,
   type SessionTurnInputConfig,
-  type SessionHistoryReadResponse,
-  type SessionHistoryReadQuery,
-  type SessionHistoryWriteOperation,
-  type SessionHistoryWriteResponse,
   type WorkspaceId,
   machineSupportsSessionTitleRegeneration,
   sessionForkFailure,
@@ -185,7 +195,7 @@ export type WorkspaceMachineRpcFacadeDeps = {
   waitForContentAdmission?: () => Promise<void>;
   requestEncryptedFeature?: (
     request: LocalMachineRpcRequest,
-    options?: { requestId: string }
+    options?: { requestId?: string; signal?: AbortSignal }
   ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
   getSessionToken?: () => string | null;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
@@ -199,6 +209,8 @@ export type WorkspaceMachineRpcFacadeDeps = {
   getMachineProtocolCapabilities: (
     machineId: MachineId
   ) => Promise<MachineProtocolCapabilities | undefined>;
+  /** Defaults to `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2`; tests set both states. */
+  hostedBackendAcceptsRpcSecretV2?: boolean;
   getMachineRpcClient: (machineId: MachineId) => Promise<LoroStreamsMachineRpcClient>;
 };
 
@@ -213,6 +225,11 @@ const getPlatformLocalMachineRpcSender = (): LocalMachineRpcSender | undefined =
   getIpcServices()?.machineRpc.send;
 
 export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeDeps) {
+  /** The `responseKey` version for intents the hosted backend signs (automation, preview). */
+  const hostedSignedSecretVersion = async (machineId: MachineId) =>
+    (deps.hostedBackendAcceptsRpcSecretV2 ?? HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2)
+      ? await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
+      : (1 as const);
   const { workspaceId, targetRouter, getMachineRpcClient } = deps;
   const getLocalMachineRpcSender = (): LocalMachineRpcSender | undefined => {
     const sender = getPlatformLocalMachineRpcSender();
@@ -329,82 +346,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     options?.ownerSessionId === undefined
       ? {}
       : { ownerSessionId: options.ownerSessionId.toString() };
-
-  const requireSessionHistoryCapability = async (machineId: MachineId): Promise<void> => {
-    await deps.waitForContentAdmission?.();
-    if (!deps.protectedContent) {
-      throw new Error('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
-    }
-    const machine = { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) };
-    requireEncryptedRoostOwner(machine);
-  };
-
-  const requestSessionHistoryRead = async (
-    machineId: MachineId,
-    sessionId: SessionId,
-    query: SessionHistoryReadQuery,
-    options?: { timeoutMs?: number }
-  ): Promise<SessionHistoryReadResponse> => {
-    await requireSessionHistoryCapability(machineId);
-    if (!deps.requestEncryptedFeature) throw new Error('e2ee_feature_unavailable');
-    const response = await deps.requestEncryptedFeature({
-      method: 'session/history-read',
-      machineId,
-      workspaceId,
-      params: { sessionId, query: SessionHistoryReadQuerySchema.parse(query) },
-      timeoutMs: options?.timeoutMs ?? 30_000,
-    });
-    if (!response.ok) throw new Error(response.code ?? 'session_history_read_denied');
-    const read = SessionHistoryReadResponseSchema.parse(response.result);
-    if (read.sessionId !== sessionId) throw new Error('e2ee_rpc_request_binding');
-    if (!read.success) throw new RoostHistoryError('read', read.error ?? '', read.retryReason);
-    return read as SessionHistoryReadResponse;
-  };
-
-  const requestSessionHistoryWrite = async (
-    machineId: MachineId,
-    args: {
-      sessionId: SessionId;
-      operation: SessionHistoryWriteOperation;
-      payload: Record<string, unknown>;
-    },
-    options?: { timeoutMs?: number }
-  ): Promise<SessionHistoryWriteResponse> => {
-    await requireSessionHistoryCapability(machineId);
-    const { sessionId, operation, payload } = args;
-    const entry = payload.entry;
-    if (
-      !deps.requestEncryptedFeature ||
-      (operation !== 'accept_input' && operation !== 'accept_input_and_dispatch') ||
-      !entry ||
-      typeof entry !== 'object' ||
-      !('id' in entry) ||
-      typeof entry.id !== 'string' ||
-      !('e2eeIntent' in entry) ||
-      !entry.e2eeIntent
-    )
-      throw new Error('e2ee_history_write_unavailable');
-    const requestId = uuidv5(
-      JSON.stringify([workspaceId, machineId, sessionId, operation, entry.id]),
-      uuidv5.URL
-    ).replaceAll('-', '');
-    const response = await deps.requestEncryptedFeature(
-      {
-        method: 'session/history-write',
-        workspaceId,
-        machineId,
-        params: { sessionId, operation, payload: { entry: { ...entry } } },
-        timeoutMs: options?.timeoutMs ?? 30_000,
-      },
-      { requestId }
-    );
-    if (!response.ok) throw new Error(response.code ?? response.error);
-    const write = SessionHistoryWriteResponseSchema.parse(response.result);
-    if (write.sessionId !== sessionId || write.operation !== operation)
-      throw new Error('e2ee_rpc_request_binding');
-    if (!write.success) throw new RoostHistoryError('write', write.error ?? '');
-    return write as SessionHistoryWriteResponse;
-  };
 
   /**
    * File Preview v3. Its own transport wrapper (rather than `requestCodeCollab`)
@@ -836,6 +777,103 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           ...request,
           ownerSessionId: options?.ownerSessionId,
           timeoutMs: options?.timeoutMs ?? 30_000,
+        })
+    );
+
+  const ON_DEMAND_QUERY_TIMEOUT_MS = 25_000;
+
+  const supportsCodeCollabOnDemandQueries = async (machineId: MachineId): Promise<boolean> =>
+    machineSupportsProtocolCapability(
+      { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) },
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries
+    );
+
+  type OnDemandCodeCollabCall =
+    | {
+        readonly method: 'code-collab/search-files';
+        readonly params: CodeCollabV2SearchFilesRequest;
+      }
+    | {
+        readonly method: 'code-collab/list-dir';
+        readonly params: CodeCollabV2ListDirRequest;
+      }
+    | {
+        readonly method: 'code-collab/check-paths';
+        readonly params: CodeCollabV2CheckPathsRequest;
+      };
+
+  const requestOnDemandCodeCollab = async <TResult>(
+    machineId: MachineId,
+    call: OnDemandCodeCollabCall,
+    options: CodeCollabRequestOptions | undefined,
+    cloudRequest: (
+      client: LoroStreamsMachineRpcClient,
+      timeoutMs: number
+    ) => Promise<TResult | null>
+  ): Promise<TResult | CodeCollabV2Error | null> => {
+    if (!(await supportsCodeCollabOnDemandQueries(machineId))) return null;
+    const timeoutMs = options?.timeoutMs ?? ON_DEMAND_QUERY_TIMEOUT_MS;
+    return await requestCodeCollab(
+      machineId,
+      {
+        machineId,
+        workspaceId,
+        ...call,
+        ...ownerSessionFields(options),
+        timeoutMs,
+      },
+      async (client) => await cloudRequest(client, timeoutMs)
+    );
+  };
+
+  const requestCodeCollabSearchFiles = (
+    machineId: MachineId,
+    request: CodeCollabV2SearchFilesRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null> =>
+    requestOnDemandCodeCollab(
+      machineId,
+      { method: 'code-collab/search-files', params: request },
+      options,
+      async (client, timeoutMs) =>
+        await client.requestCodeCollabSearchFiles({
+          ...request,
+          ownerSessionId: options?.ownerSessionId,
+          timeoutMs,
+        })
+    );
+
+  const requestCodeCollabListDir = (
+    machineId: MachineId,
+    request: CodeCollabV2ListDirRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null> =>
+    requestOnDemandCodeCollab(
+      machineId,
+      { method: 'code-collab/list-dir', params: request },
+      options,
+      async (client, timeoutMs) =>
+        await client.requestCodeCollabListDir({
+          ...request,
+          ownerSessionId: options?.ownerSessionId,
+          timeoutMs,
+        })
+    );
+
+  const requestCodeCollabCheckPaths = (
+    machineId: MachineId,
+    request: CodeCollabV2CheckPathsRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null> =>
+    requestOnDemandCodeCollab(
+      machineId,
+      { method: 'code-collab/check-paths', params: request },
+      options,
+      async (client, timeoutMs) =>
+        await client.requestCodeCollabCheckPaths({
+          ...request,
+          ownerSessionId: options?.ownerSessionId,
+          timeoutMs,
         })
     );
 
@@ -1361,11 +1399,61 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       throw new Error(protectedPreviewControlDeniedMessage());
   };
 
+  const previewRuntimeNonceByMachine = new Map<MachineId, string>();
+  const previewRuntimeNonceInFlight = new Map<MachineId, Promise<string>>();
+
+  const getPreviewRuntimeNonce = async (
+    machineId: MachineId,
+    options?: { forceRefresh?: boolean }
+  ): Promise<{ runtimeNonce: string; fromCache: boolean }> => {
+    if (!options?.forceRefresh) {
+      const cached = previewRuntimeNonceByMachine.get(machineId);
+      if (cached) return { runtimeNonce: cached, fromCache: true };
+    } else {
+      previewRuntimeNonceByMachine.delete(machineId);
+    }
+    let inFlight = previewRuntimeNonceInFlight.get(machineId);
+    if (!inFlight) {
+      inFlight = (async () => {
+        const status = await (
+          await getMachineRpcClient(machineId)
+        ).requestPreviewControl({ timeoutMs: 15_000 });
+        if (!status) {
+          throw new Error('The machine did not respond to preview control authorization in time.');
+        }
+        if (!status.success || !status.runtimeNonce) {
+          throw new Error(
+            status.error ?? 'The machine did not provide preview control authorization.'
+          );
+        }
+        previewRuntimeNonceByMachine.set(machineId, status.runtimeNonce);
+        return status.runtimeNonce;
+      })().finally(() => {
+        if (previewRuntimeNonceInFlight.get(machineId) === inFlight) {
+          previewRuntimeNonceInFlight.delete(machineId);
+        }
+      });
+      previewRuntimeNonceInFlight.set(machineId, inFlight);
+    }
+    return { runtimeNonce: await inFlight, fromCache: false };
+  };
+
+  const isPreviewRuntimeChanged = (
+    response: { success?: boolean; message?: string; error?: string } | null | undefined
+  ): boolean =>
+    Boolean(
+      response &&
+      response.success === false &&
+      (response.message?.includes('Preview runtime changed') ||
+        response.error?.includes('Preview runtime changed'))
+    );
+
   const previewProof = async (
     machineId: MachineId,
     sessionId: SessionId,
     requesterUserId: string,
-    operation: PreviewControlOperation
+    operation: PreviewControlOperation,
+    options?: { forceRefresh?: boolean }
   ) => {
     if (
       !machineSupportsPreviewControlProtocol({
@@ -1374,26 +1462,42 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     ) {
       throw new Error('Update this machine to manage remote previews.');
     }
-    const status = await (
-      await getMachineRpcClient(machineId)
-    ).requestPreviewControl({ timeoutMs: 15_000 });
-    if (!status?.success || !status.runtimeNonce)
-      throw new Error(
-        status?.error ?? 'The machine did not provide preview control authorization.'
-      );
-    return mintPreviewControlProof(
+    const { runtimeNonce, fromCache } = await getPreviewRuntimeNonce(machineId, options);
+    const proof = await mintPreviewControlProof(
       {
         workspaceId,
         machineId,
         sessionId,
         requesterUserId,
         operation,
-        runtimeNonce: status.runtimeNonce,
+        runtimeNonce,
         requestId: crypto.randomUUID(),
       },
       deps.getSessionToken?.() ?? null
     );
+    return { proof, fromCache };
   };
+
+  const runWithPreviewProof = async <
+    TResponse extends { success?: boolean; message?: string; error?: string } | null,
+  >(
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    operation: PreviewControlOperation,
+    execute: (proof: Awaited<ReturnType<typeof mintPreviewControlProof>>) => Promise<TResponse>
+  ): Promise<TResponse> => {
+    const first = await previewProof(machineId, sessionId, requesterUserId, operation);
+    const response = await execute(first.proof);
+    if (!first.fromCache || !isPreviewRuntimeChanged(response)) return response;
+    previewRuntimeNonceByMachine.delete(machineId);
+    const refreshed = await previewProof(machineId, sessionId, requesterUserId, operation, {
+      forceRefresh: true,
+    });
+    return await execute(refreshed.proof);
+  };
+
+  const automationRuntimeNonceByMachine = new Map<MachineId, string>();
 
   const requestSessionAutomationControl = async (
     machineId: MachineId,
@@ -1418,31 +1522,55 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const token = deps.getSessionToken?.();
     if (!mint || !token) throw new Error('Remote automation authorization is unavailable.');
     const client = await getMachineRpcClient(machineId);
-    const handshake = await client.requestAutomationControlHandshake();
-    if (!handshake?.success) throw new Error('Remote automation owner is unavailable.');
+    const getRuntimeNonce = async (
+      forceRefresh = false
+    ): Promise<{ nonce: string; fromCache: boolean }> => {
+      if (!forceRefresh) {
+        const cached = automationRuntimeNonceByMachine.get(machineId);
+        if (cached) return { nonce: cached, fromCache: true };
+      }
+      const handshake = await client.requestAutomationControlHandshake();
+      if (!handshake?.success) throw new Error('Remote automation owner is unavailable.');
+      automationRuntimeNonceByMachine.set(machineId, handshake.runtimeNonce);
+      return { nonce: handshake.runtimeNonce, fromCache: false };
+    };
+    let runtime = await getRuntimeNonce();
     let current = operation;
     const waits: Extract<RemoteAutomationResult, { type: 'list' }>['waits'] = [];
+    const secretVersion = await hostedSignedSecretVersion(machineId);
     while (true) {
-      const responseRecipient = await createRpcSecretRecipient();
-      const intent = {
-        workspaceId,
-        machineId,
-        sessionId,
-        requesterUserId,
-        operation: current,
-        runtimeNonce: handshake.runtimeNonce,
-        requestId: crypto.randomUUID(),
-        responseKey: responseRecipient.publicKey,
+      const sendOnce = async (nonce: string) => {
+        const responseRecipient = await createRpcSecretRecipient(secretVersion);
+        try {
+          const intent = {
+            workspaceId,
+            machineId,
+            sessionId,
+            requesterUserId,
+            operation: current,
+            runtimeNonce: nonce,
+            requestId: crypto.randomUUID(),
+            responseKey: responseRecipient.publicKey,
+          };
+          const proof = await mint(intent, token);
+          return await client.requestSessionAutomationControl({
+            sessionId,
+            ownerSessionId: sessionId,
+            requesterUserId,
+            operation: current,
+            proof,
+            responseRecipient,
+          });
+        } finally {
+          responseRecipient.dispose();
+        }
       };
-      const proof = await mint(intent, token);
-      const response = await client.requestSessionAutomationControl({
-        sessionId,
-        ownerSessionId: sessionId,
-        requesterUserId,
-        operation: current,
-        proof,
-        responseRecipient,
-      });
+      let response = await sendOnce(runtime.nonce);
+      if (runtime.fromCache && (!response || !response.success)) {
+        automationRuntimeNonceByMachine.delete(machineId);
+        runtime = await getRuntimeNonce(true);
+        response = await sendOnce(runtime.nonce);
+      }
       if (!response) throw new Error('Remote automation control outcome is unknown.');
       if (!response.success) throw new Error(response.error);
       if (response.sessionId !== sessionId) throw new Error('Remote automation Session mismatch.');
@@ -1490,21 +1618,43 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (!response.ok) throw new Error(response.error);
         return response.result as SessionPreviewCreateResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionPreviewCreate({
+      const capabilities = {
+        protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId),
+      };
+      if (machineSupportsDirectWebPreviewControl(capabilities)) {
+        return await (
+          await getMachineRpcClient(machineId)
+        ).requestSessionPreviewCreate({
+          sessionId,
+          requestedByUserId,
+          target,
+          approval,
+          restart: options?.restart,
+          timeoutMs: options?.timeoutMs ?? DEFAULT_PREVIEW_CREATE_TIMEOUT_MS,
+        });
+      }
+      return await runWithPreviewProof(
+        machineId,
         sessionId,
         requestedByUserId,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
+        {
           action: 'create',
           target,
           restart: options?.restart ?? false,
-        }),
-        target,
-        approval,
-        restart: options?.restart,
-        timeoutMs: options?.timeoutMs ?? DEFAULT_PREVIEW_CREATE_TIMEOUT_MS,
-      });
+        },
+        async (proof) =>
+          await (
+            await getMachineRpcClient(machineId)
+          ).requestSessionPreviewCreate({
+            sessionId,
+            requestedByUserId,
+            proof,
+            target,
+            approval,
+            restart: options?.restart,
+            timeoutMs: options?.timeoutMs ?? DEFAULT_PREVIEW_CREATE_TIMEOUT_MS,
+          })
+      );
     } catch (error) {
       return {
         type: 'session/preview-create_response',
@@ -1662,17 +1812,36 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (!response.ok) throw new Error(response.error);
         return response.result as SessionPreviewStatusResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionPreviewStatus({
+      const capabilities = {
+        protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId),
+      };
+      if (machineSupportsDirectWebPreviewControl(capabilities)) {
+        return await (
+          await getMachineRpcClient(machineId)
+        ).requestSessionPreviewStatus({
+          sessionId,
+          requestedByUserId,
+          ...options,
+        });
+      }
+      return await runWithPreviewProof(
+        machineId,
         sessionId,
         requestedByUserId,
-        ...options,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
+        {
           action: 'status',
           renewEndpointId: options?.renewEndpointId,
-        }),
-      });
+        },
+        async (proof) =>
+          await (
+            await getMachineRpcClient(machineId)
+          ).requestSessionPreviewStatus({
+            sessionId,
+            requestedByUserId,
+            ...options,
+            proof,
+          })
+      );
     } catch (error) {
       return {
         type: 'session/preview-status_response',
@@ -1753,21 +1922,35 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (result.sessionId !== sessionId) throw new Error('Simulator Session mismatch.');
         return result;
       }
-      const responseRecipient = await createRpcSecretRecipient();
-      const response = await (
-        await getMachineRpcClient(machineId)
-      ).requestIosSimulatorControl({
-        sessionId,
-        requestedByUserId,
-        command,
-        responseRecipient,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
-          action: 'ios-simulator',
-          command,
-          responseKey: responseRecipient.publicKey,
-        }),
-        timeoutMs,
-      });
+      const responseRecipient = await createRpcSecretRecipient(
+        await hostedSignedSecretVersion(machineId)
+      );
+      let response: Awaited<ReturnType<LoroStreamsMachineRpcClient['requestIosSimulatorControl']>>;
+      try {
+        response = await runWithPreviewProof(
+          machineId,
+          sessionId,
+          requestedByUserId,
+          {
+            action: 'ios-simulator',
+            command,
+            responseKey: responseRecipient.publicKey,
+          },
+          async (proof) =>
+            await (
+              await getMachineRpcClient(machineId)
+            ).requestIosSimulatorControl({
+              sessionId,
+              requestedByUserId,
+              command,
+              responseRecipient,
+              proof,
+              timeoutMs,
+            })
+        );
+      } finally {
+        responseRecipient.dispose();
+      }
       return response ?? iosSimulatorFailure(sessionId, 'failed', 'The machine did not answer.');
     } catch (error) {
       return iosSimulatorFailure(
@@ -1847,21 +2030,37 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (result.sessionId !== sessionId) throw new Error('Simulator Session mismatch.');
         return result;
       }
-      const responseRecipient = await createRpcSecretRecipient();
-      const response = await (
-        await getMachineRpcClient(machineId)
-      ).requestAndroidEmulatorControl({
-        sessionId,
-        requestedByUserId,
-        command,
-        responseRecipient,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
-          action: 'android-emulator',
-          command,
-          responseKey: responseRecipient.publicKey,
-        }),
-        timeoutMs,
-      });
+      const responseRecipient = await createRpcSecretRecipient(
+        await hostedSignedSecretVersion(machineId)
+      );
+      let response: Awaited<
+        ReturnType<LoroStreamsMachineRpcClient['requestAndroidEmulatorControl']>
+      >;
+      try {
+        response = await runWithPreviewProof(
+          machineId,
+          sessionId,
+          requestedByUserId,
+          {
+            action: 'android-emulator',
+            command,
+            responseKey: responseRecipient.publicKey,
+          },
+          async (proof) =>
+            await (
+              await getMachineRpcClient(machineId)
+            ).requestAndroidEmulatorControl({
+              sessionId,
+              requestedByUserId,
+              command,
+              responseRecipient,
+              proof,
+              timeoutMs,
+            })
+        );
+      } finally {
+        responseRecipient.dispose();
+      }
       return response ?? androidEmulatorFailure(sessionId, 'failed', 'The machine did not answer.');
     } catch (error) {
       return androidEmulatorFailure(
@@ -1918,19 +2117,39 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (!response.ok) throw new Error(response.error);
         return response.result as SessionPreviewRevokeResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionPreviewRevoke({
+      const capabilities = {
+        protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId),
+      };
+      if (!stopProcess && machineSupportsDirectWebPreviewControl(capabilities)) {
+        return await (
+          await getMachineRpcClient(machineId)
+        ).requestSessionPreviewRevoke({
+          sessionId,
+          requestedByUserId,
+          reason: options?.reason,
+          timeoutMs: options?.timeoutMs ?? 30_000,
+        });
+      }
+      return await runWithPreviewProof(
+        machineId,
         sessionId,
         requestedByUserId,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
+        {
           action: 'revoke',
           ...(stopProcess ? { stopProcess: true } : {}),
-        }),
-        reason: options?.reason,
-        ...(stopProcess ? { stopProcess: true } : {}),
-        timeoutMs: options?.timeoutMs ?? 30_000,
-      });
+        },
+        async (proof) =>
+          await (
+            await getMachineRpcClient(machineId)
+          ).requestSessionPreviewRevoke({
+            sessionId,
+            requestedByUserId,
+            proof,
+            reason: options?.reason,
+            ...(stopProcess ? { stopProcess: true } : {}),
+            timeoutMs: options?.timeoutMs ?? 30_000,
+          })
+      );
     } catch (error) {
       return {
         type: 'session/preview-revoke_response',
@@ -2432,7 +2651,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     send: (
       client: LoroStreamsMachineRpcClient,
       params:
-        | { action: 'prepare'; requestId: string }
+        | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
         | {
             action: 'execute';
             requestId: string;
@@ -2441,8 +2660,20 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             responseKey: Awaited<ReturnType<typeof createRpcSecretRecipient>>['publicKey'];
           }
     ) => Promise<
-      | { action: 'prepare'; machineId: string; runtimeNonce: string; operationPublicKey: Parameters<typeof encryptRpcSecret>[0] }
-      | { action: 'execute'; machineId: string; requestId: string; resultEnvelope: Parameters<Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']>[0] }
+      | {
+          action: 'prepare';
+          machineId: string;
+          runtimeNonce: string;
+          operationPublicKey: Parameters<typeof encryptRpcSecret>[0];
+        }
+      | {
+          action: 'execute';
+          machineId: string;
+          requestId: string;
+          resultEnvelope: Parameters<
+            Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
+          >[0];
+        }
       | null
     >;
     parseResult: (raw: unknown) => TResult;
@@ -2454,43 +2685,63 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
   }): Promise<TResult> => {
     const client = await getMachineRpcClient(args.machineId);
     const requestId = crypto.randomUUID();
-    const prepared = await args.send(client, { action: 'prepare', requestId });
-    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
-      throw new Error(`${args.label} remote request could not be prepared.`);
-    }
-    const responseRecipient = await createRpcSecretRecipient();
-    const context = JSON.stringify([
-      args.method,
-      workspaceId,
-      args.machineId,
-      requestId,
-      prepared.runtimeNonce,
-    ]);
-    const operationEnvelope = await encryptRpcSecret(
-      prepared.operationPublicKey,
-      JSON.stringify(args.operation),
-      context,
-      args.requestEnvelopeSchema
+    const secretVersion = await selectRpcSecretVersion(
+      await deps.getMachineProtocolCapabilities(args.machineId)
     );
-    const executed = await args.send(client, {
-      action: 'execute',
+    const prepared = await args.send(client, {
+      action: 'prepare',
       requestId,
-      runtimeNonce: prepared.runtimeNonce,
-      operationEnvelope,
-      responseKey: responseRecipient.publicKey,
+      ...(secretVersion === 2 ? { rpcSecretVersion: 2 as const } : {}),
     });
     if (
-      !executed ||
-      executed.action !== 'execute' ||
-      executed.machineId !== args.machineId ||
-      executed.requestId !== requestId
+      !prepared ||
+      prepared.action !== 'prepare' ||
+      prepared.machineId !== args.machineId ||
+      rpcSecretKeyVersion(prepared.operationPublicKey) !== secretVersion
     ) {
-      throw new Error(`${args.label} remote operation returned an invalid response.`);
+      throw new Error(`${args.label} remote request could not be prepared.`);
     }
-    const decoded = JSON.parse(
-      await responseRecipient.decrypt(executed.resultEnvelope, context, args.responseEnvelopeSchema)
-    ) as { result?: unknown };
-    return args.parseResult(decoded.result);
+    const responseRecipient = await createRpcSecretRecipient(secretVersion);
+    try {
+      const context = JSON.stringify([
+        args.method,
+        workspaceId,
+        args.machineId,
+        requestId,
+        prepared.runtimeNonce,
+      ]);
+      const operationEnvelope = await encryptRpcSecret(
+        prepared.operationPublicKey,
+        JSON.stringify(args.operation),
+        context,
+        args.requestEnvelopeSchema
+      );
+      const executed = await args.send(client, {
+        action: 'execute',
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operationEnvelope,
+        responseKey: responseRecipient.publicKey,
+      });
+      if (
+        !executed ||
+        executed.action !== 'execute' ||
+        executed.machineId !== args.machineId ||
+        executed.requestId !== requestId
+      ) {
+        throw new Error(`${args.label} remote operation returned an invalid response.`);
+      }
+      const decoded = JSON.parse(
+        await responseRecipient.decrypt(
+          executed.resultEnvelope,
+          context,
+          args.responseEnvelopeSchema
+        )
+      ) as { result?: unknown };
+      return args.parseResult(decoded.result);
+    } finally {
+      responseRecipient.dispose();
+    }
   };
 
   const requestSorbetRemoteRpc = async (machineId: MachineId, operation: unknown) =>
@@ -2501,6 +2752,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       send: (client, params) => client.requestMachineSorbetControl(params),
       parseResult: (raw) => SorbetRemoteControlResultSchema.parse(raw),
       label: 'Sorbet',
+      responseEnvelopeSchema: SorbetRemoteResultEnvelopeSchema,
     });
 
   const requestMachineGitHostControl = async (
@@ -2736,28 +2988,49 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
       SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
-    const capability = local
-      ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
-      : supportsSorbetRpc
-        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
-        : 'sorbetHostSettingsRemote';
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        supportsSorbetRpc && !local
-          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-          : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
-      )
-    ) {
+    const ordinaryRemote = !local && supportsSorbetRpc;
+    const capability =
+      local || ordinaryRemote
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettingsRemote;
+    const supportsVersion = (version: number) =>
+      machineSupportsProtocolCapability({ protocolCapabilities }, capability, version);
+    if (!supportsVersion(SORBET_HOST_SETTINGS_PROTOCOL_VERSION)) {
       throw new Error('Sorbet Host settings are unsupported on this machine.');
     }
-    const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
+    const supportsFeedback = supportsVersion(
+      SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
+    );
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      request.params.patch.harnessFeedback &&
+      !supportsFeedback
+    ) {
+      throw new Error('Harness feedback is unsupported on this machine.');
+    }
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      (request.params.patch.defaultChildModel === null ||
+        request.params.patch.approvalReviewer === null) &&
+      !supportsVersion(SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION)
+    ) {
+      // An older daemon's strict schema rejects the null silently downstream;
+      // refuse here so the control can say what happened.
+      throw new Error('Update Lody on this machine to clear the subagent model.');
+    }
+    const operation =
+      request.method === 'sorbet/host-settings-get'
+        ? {
+            method: request.method,
+            params: supportsFeedback ? { includeHarnessFeedback: true as const } : {},
+          }
+        : request;
+    const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
-    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
-      rawResult = await requestSorbetRemoteRpc(machineId, request);
+    } else if (ordinaryRemote) {
+      rawResult = await requestSorbetRemoteRpc(machineId, operation);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet Host settings transport unavailable.');
@@ -2771,7 +3044,35 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     return result;
   };
 
+  type PluginRequest = Extract<LocalMachineRpcRequest, { method: `plugin/${string}` }>;
+  type PluginCall<T> = T extends PluginRequest ? Pick<T, 'method' | 'params'> : never;
+  const requestPlugin = async (
+    machineId: MachineId,
+    call: PluginCall<PluginRequest>,
+    options?: { signal?: AbortSignal; requireLocal?: boolean }
+  ) => {
+    const request = { ...call, workspaceId, machineId };
+    if (new TextEncoder().encode(JSON.stringify(request)).length > 262144)
+      throw new Error('Plugin request exceeds 256 KiB');
+    await deps.waitForContentAdmission?.();
+    const local = !deps.protectedContent && (await canUseLocalMachineRpc(machineId));
+    if (local && call.method === 'plugin/control' && call.params.action === 'manage-workflow-grant')
+      throw Error('Signed owner grant required');
+    if (!local && options?.requireLocal) throw Error('Local plugin route unavailable');
+    options?.signal?.throwIfAborted();
+    const send = local ? getLocalMachineRpcSender() : deps.requestEncryptedFeature;
+    if (!send) throw new Error('Plugin transport unavailable');
+    const reply = local
+      ? await send(request)
+      : await deps.requestEncryptedFeature!(request, { signal: options?.signal });
+    options?.signal?.throwIfAborted();
+    if (!reply.ok) throw new Error(reply.error);
+    const result = pluginRpcResultSchema.parse(reply.result);
+    if (result.type !== call.method) throw new Error('Unexpected plugin response');
+    return { ...result, transport: local ? ('local' as const) : ('encrypted' as const) };
+  };
   return {
+    requestPlugin,
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
@@ -2787,8 +3088,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionGenerateTitle,
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
-    requestSessionHistoryRead,
-    requestSessionHistoryWrite,
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
@@ -2802,6 +3101,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestCodeCollabOpenAllChangesDiff,
     requestCodeCollabOpenTurnDiff,
     requestCodeCollabInitDirectory,
+    requestCodeCollabSearchFiles,
+    requestCodeCollabListDir,
+    requestCodeCollabCheckPaths,
     requestCodeCollabLspDefinition,
     requestCodeCollabLspReferences,
     requestSessionPreviewCreate,

@@ -585,4 +585,56 @@ describe('BillingSettingsView', () => {
     expect(container?.textContent).not.toContain('Keep Plus after the gift ends');
     expect(container?.textContent).not.toContain('Subscribe after gift');
   });
+
+  it('surfaces a top-of-page unpaid-invoice banner with direct pay link even while the subscription is active', async () => {
+    const viewed: string[] = [];
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_1',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'year',
+        currentPeriodEnd: Date.now() + 300 * 86400_000,
+      },
+      invoices: [
+        {
+          id: 'in_open_seat',
+          number: 'INV-OPEN-1',
+          status: 'open',
+          reason: 'seats_added',
+          seatChange: { from: 1, to: 2 },
+          amountPaid: 0,
+          amountDue: 5589,
+          amountRemaining: 5589,
+          total: 5589,
+          currency: 'USD',
+          periodStart: null,
+          periodEnd: null,
+          interval: null,
+          kind: 'subscription',
+          giftDurationMonths: null,
+          createdAt: Date.now() - 86400_000,
+          hostedInvoiceUrl: 'https://invoice.stripe.com/i/open-seat',
+        },
+      ],
+      onViewInvoice: (invoice) => {
+        viewed.push(invoice.id);
+      },
+    });
+
+    const banner = container?.querySelector('[role="status"]');
+    expect(banner?.textContent).toContain('Unpaid invoice');
+    expect(banner?.textContent).toContain('$55.89');
+    const payLink = banner?.querySelector('a');
+    expect(payLink?.getAttribute('href')).toBe('https://invoice.stripe.com/i/open-seat');
+    expect(payLink?.textContent).toContain('Pay invoice');
+    const viewButton = Array.from(banner?.querySelectorAll('button') ?? []).find((btn) =>
+      btn.textContent?.includes('View invoice')
+    );
+    expect(viewButton).toBeDefined();
+    await act(async () => viewButton!.click());
+    expect(viewed).toEqual(['in_open_seat']);
+  });
 });

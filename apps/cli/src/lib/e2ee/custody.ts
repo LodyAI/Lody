@@ -480,6 +480,12 @@ export const makeCliE2eeCustody = Effect.fn('CliE2eeCustody.open')(function* (op
       signingKey: Parameters<typeof custody.withTransportSeed>[1],
       open: (seed: Uint8Array) => Promise<A>
     ) => custody.withTransportSeed(genesis, signingKey, open, 'machine'),
+    /** Machine P-384 device key for the native engine keyring's writer only; see node custody `withEngineDeviceKey`. */
+    withEngineDeviceKey: <A>(
+      genesis: Parameters<typeof custody.withEngineDeviceKey>[0],
+      signingKey: Parameters<typeof custody.withEngineDeviceKey>[1],
+      install: Parameters<typeof custody.withEngineDeviceKey<A>>[2]
+    ) => custody.withEngineDeviceKey(genesis, signingKey, install, 'machine'),
     prepareDeviceCredential: custody.prepareDeviceCredential,
     deviceCredential: custody.deviceCredential,
     installed: custody.installed,

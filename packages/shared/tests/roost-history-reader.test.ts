@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { E2EE_INTENT_KIND, encodeE2eeIntentRecord } from '../src/e2ee-execution-intent';
 import {
   ROOST_MESSAGE_STATE_FORMAT,
   applyRoostMessageState,
@@ -6,9 +7,13 @@ import {
   collectPendingPermissionRequestIds,
   createRoostDirectoryRow,
   createRoostHistoryReader,
+  isValidEncryptedProposalOutcomeUpdate,
+  normalizeRoostSessionEntry,
   parseRoostPermissionResponse,
+  preservesImmutableEncryptedUserFields,
   projectRoostEntry,
   projectRoostSegments,
+  selectAuthoritativeRoostPrimary,
   readLatestTurn,
   pageVisibleTranscript,
   type SessionHistoryDirectoryPage,
@@ -229,9 +234,7 @@ describe('Roost message state and multi-author permission projection', () => {
           format: ROOST_MESSAGE_STATE_FORMAT,
           version: 1,
           primaryTurnId,
-          patches: [
-            { kind: 'set', path: [{ key }, { key: 'polluted' }], contentJson: 'true' },
-          ],
+          patches: [{ kind: 'set', path: [{ key }, { key: 'polluted' }], contentJson: 'true' }],
         })
       ).toThrow();
     }
@@ -284,9 +287,105 @@ describe('Roost message state and multi-author permission projection', () => {
         { businessId: 'turn-1', strictState: false }
       )
     ).toMatchObject({ id: 'turn-1', role: 'user', status: 'handled' });
+
+    const encryptedPrimary = {
+      id: 'turn-e2ee',
+      role: 'user',
+      userId: 'owner-user',
+      timestamp: '2026-11-01T00:00:00.000Z',
+      status: 'pending',
+      read: false,
+      e2eeIntent: 'signed-intent-token',
+      inputConfig: { prompt: 'original prompt', cliType: 'builtin', agentType: 'codex' },
+      items: [{ type: 'text', text: 'original prompt' }],
+    };
+    const validMachinePatch = {
+      format: ROOST_MESSAGE_STATE_FORMAT,
+      version: 1,
+      primaryTurnId,
+      patches: [
+        { kind: 'set', path: [{ key: 'status' }], contentJson: '"seen"' },
+        { kind: 'set', path: [{ key: 'read' }], contentJson: 'true' },
+        {
+          kind: 'set',
+          path: [{ key: 'inputConfig' }, { key: '_lodyDeliveryKind' }],
+          contentJson: '"direct"',
+        },
+      ],
+    };
+    const promptInjectionPatch = {
+      format: ROOST_MESSAGE_STATE_FORMAT,
+      version: 1,
+      primaryTurnId,
+      patches: [
+        {
+          kind: 'set',
+          path: [{ key: 'items' }],
+          contentJson: JSON.stringify([{ type: 'text', text: 'INJECTED' }]),
+        },
+      ],
+    };
+    const intentTamperPatch = {
+      format: ROOST_MESSAGE_STATE_FORMAT,
+      version: 1,
+      primaryTurnId,
+      patches: [{ kind: 'remove', path: [{ key: 'e2eeIntent' }] }],
+    };
+    expect(
+      projectRoostEntry(
+        encryptedPrimary,
+        primaryTurnId,
+        [validMachinePatch, promptInjectionPatch, intentTamperPatch],
+        undefined,
+        { businessId: 'turn-e2ee', strictState: false, encrypted: true }
+      )
+    ).toMatchObject({
+      id: 'turn-e2ee',
+      status: 'seen',
+      read: true,
+      e2eeIntent: 'signed-intent-token',
+      items: [{ type: 'text', text: 'original prompt' }],
+      inputConfig: {
+        prompt: 'original prompt',
+        cliType: 'builtin',
+        agentType: 'codex',
+        _lodyDeliveryKind: 'direct',
+      },
+    });
+
+    const poisonedPrimary = {
+      id: 'turn-poison',
+      role: 'user',
+      timestamp: '2026-11-01T00:00:00.000Z',
+      status: 'pending',
+      endedAt: 'bad-scalar',
+      items: [null, { type: 'text', text: 'poisoned' }],
+    };
+    const markFailedPatch = {
+      format: ROOST_MESSAGE_STATE_FORMAT,
+      version: 1,
+      primaryTurnId,
+      patches: [{ kind: 'set', path: [{ key: 'status' }], contentJson: '"failed"' }],
+    };
+    const injectNewBadScalar = {
+      format: ROOST_MESSAGE_STATE_FORMAT,
+      version: 1,
+      primaryTurnId,
+      patches: [{ kind: 'set', path: [{ key: 'endedAt' }], contentJson: '"still-bad"' }],
+    };
+    const projectedPoison = projectRoostEntry(
+      poisonedPrimary,
+      primaryTurnId,
+      [markFailedPatch, injectNewBadScalar],
+      undefined,
+      { businessId: 'turn-poison', strictState: false, encrypted: true }
+    ) as Record<string, unknown>;
+    expect(projectedPoison.status).toBe('failed');
+    expect(projectedPoison.endedAt).toBeUndefined();
+    expect(projectedPoison.items).toEqual([{ type: 'text', text: 'poisoned' }]);
   });
 
-  it('overlays earliest sealed valid permission_response without overriding authoritative outcomes', () => {
+  it('overlays earliest sealed valid permission_response without overriding authoritative outcomes', async () => {
     const assistantEntry = {
       id: 'assistant-perm',
       role: 'assistant',
@@ -360,6 +459,39 @@ describe('Roost message state and multi-author permission projection', () => {
       optionId: 'allow-once',
     });
     expect(projected.items[1]?.permissionRequest?.outcome).toEqual({ outcome: 'cancelled' });
+
+    const { E2EE_INTENT_KIND, encodeE2eeIntentRecord } =
+      await import('../src/e2ee-execution-intent');
+    const kind4Intent = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.permissionResponse,
+      signerDeviceId: new Uint8Array(32).fill(1),
+      ledgerPosition: 0,
+      ledgerHead: new Uint8Array(32).fill(2),
+      signature: new Uint8Array(96).fill(3),
+    });
+    const protoBypassOutcome = JSON.parse(
+      `{"outcome":"cancelled","__proto__":{"e2eeIntent":"${kind4Intent}"}}`
+    ) as unknown;
+    expect(
+      parseRoostPermissionResponse(
+        'req-1',
+        { assistantBusinessId: 'assistant-perm', outcome: protoBypassOutcome },
+        true
+      )
+    ).toBeUndefined();
+    const afterProtoBypass = applyRoostPermissionResponses(
+      assistantEntry,
+      [
+        {
+          requestId: 'req-1',
+          assistantBusinessId: 'assistant-perm',
+          outcome: protoBypassOutcome as never,
+          sealed: true,
+        },
+      ],
+      { requireE2eeIntent: true }
+    );
+    expect(afterProtoBypass.items[0]?.permissionRequest?.outcome).toBeUndefined();
   });
 });
 
@@ -422,10 +554,25 @@ describe('cursor-addressed visible transcript paging', () => {
 
   it('pages backward and forward by opaque cursors while skipping hidden turns without calling count()', async () => {
     const turns: SessionTurn[] = [
-      { id: 'v1', role: 'user', timestamp: '2026-11-01T00:00:00Z', items: [{ type: 'text', text: 'one' }] },
+      {
+        id: 'v1',
+        role: 'user',
+        timestamp: '2026-11-01T00:00:00Z',
+        items: [{ type: 'text', text: 'one' }],
+      },
       { id: 'h1', role: 'assistant', timestamp: '2026-11-01T00:00:01Z', items: [] },
-      { id: 'v2', role: 'assistant', timestamp: '2026-11-01T00:00:02Z', items: [{ type: 'text', text: 'two' }] },
-      { id: 'v3', role: 'user', timestamp: '2026-11-01T00:00:03Z', items: [{ type: 'text', text: 'three' }] },
+      {
+        id: 'v2',
+        role: 'assistant',
+        timestamp: '2026-11-01T00:00:02Z',
+        items: [{ type: 'text', text: 'two' }],
+      },
+      {
+        id: 'v3',
+        role: 'user',
+        timestamp: '2026-11-01T00:00:03Z',
+        items: [{ type: 'text', text: 'three' }],
+      },
       { id: 'h2', role: 'assistant', timestamp: '2026-11-01T00:00:04Z', items: [] },
     ];
     const isVisible = (turn: SessionTurn) => (turn.items?.length ?? 0) > 0;
@@ -465,5 +612,422 @@ describe('cursor-addressed visible transcript paging', () => {
     expect(forward2.hasMore).toBe(false);
     expect(forward2.nextCursor).toBe(cursors[4]);
     expect(getBatchReadCalls()).toBeGreaterThan(0);
+  });
+
+  it('selects authoritative Roost primaries consistently across owner and reader modes', () => {
+    const userLocal = {
+      businessId: 'u-1',
+      owner: 'local',
+      content: { role: 'user', timestamp: '2026-12-01T00:00:00Z' },
+    };
+    const peerAssistantHijack = {
+      businessId: 'u-1',
+      owner: 'peer',
+      content: { role: 'assistant', timestamp: '2026-12-01T00:00:01Z' },
+    };
+    const peerUserDup = {
+      businessId: 'u-1',
+      owner: 'peer',
+      content: { role: 'user', timestamp: '2026-12-01T00:00:02Z' },
+    };
+    const malformed = { businessId: 'u-1', owner: 'peer', content: {} };
+
+    // Reader (browser / CLI remote) blocks assistant role hijack on a user turn and keeps local user primary.
+    expect(
+      selectAuthoritativeRoostPrimary([userLocal, peerAssistantHijack, malformed], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isLocalOwner: (c) => c.owner === 'local',
+      })
+    ).toBe(userLocal);
+    expect(
+      selectAuthoritativeRoostPrimary([userLocal, peerUserDup, peerAssistantHijack], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isLocalOwner: (c) => c.owner === 'local',
+      })
+    ).toBe(userLocal);
+    expect(
+      selectAuthoritativeRoostPrimary([userLocal, peerAssistantHijack], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+      })
+    ).toBe(userLocal);
+    const peerSystemFlip = {
+      businessId: 'u-1',
+      owner: 'peer-2',
+      content: { role: 'system', timestamp: '2026-12-01T00:00:03Z' },
+    };
+    expect(
+      selectAuthoritativeRoostPrimary([userLocal, peerUserDup, peerSystemFlip], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+      })
+    ).toBe(userLocal);
+    expect(
+      selectAuthoritativeRoostPrimary([userLocal, peerUserDup, peerSystemFlip], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isLocalOwner: (c) => c.owner === 'machine',
+        preferLocalAssistant: true,
+      })
+    ).toBe(userLocal);
+    expect(
+      selectAuthoritativeRoostPrimary([peerAssistantHijack, userLocal], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isLocalOwner: (c) => c.owner === 'local',
+        preferLocalAssistant: false,
+      })
+    ).toBe(userLocal);
+
+    // Reader pins earliest valid assistant primary; execution-machine owner prefers its own assistant primary.
+    const peerAssistantFirst = {
+      businessId: 'a-1',
+      owner: 'peer',
+      content: { role: 'assistant', timestamp: '2026-12-01T00:00:00Z' },
+    };
+    const machineAssistantSecond = {
+      businessId: 'a-1',
+      owner: 'machine',
+      content: { role: 'assistant', timestamp: '2026-12-01T00:00:01Z' },
+    };
+    expect(
+      selectAuthoritativeRoostPrimary([malformed, peerAssistantFirst, machineAssistantSecond], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+      })
+    ).toBe(peerAssistantFirst);
+    expect(
+      selectAuthoritativeRoostPrimary([malformed, peerAssistantFirst, machineAssistantSecond], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isLocalOwner: (c) => c.owner === 'machine',
+        preferLocalAssistant: true,
+      })
+    ).toBe(machineAssistantSecond);
+    expect(
+      selectAuthoritativeRoostPrimary([peerAssistantFirst, machineAssistantSecond], {
+        encrypted: false,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+      })
+    ).toBe(machineAssistantSecond);
+
+    const signedIntent = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.memberInput,
+      signerDeviceId: new Uint8Array(32).fill(7),
+      ledgerPosition: 1,
+      ledgerHead: new Uint8Array(32).fill(8),
+      signature: new Uint8Array(96).fill(9),
+    });
+    const backdatedUnsignedUser = {
+      businessId: 'u-signed',
+      owner: 'attacker',
+      content: { role: 'user', timestamp: '1970-01-01T00:00:00.001Z', status: 'canceled' },
+    };
+    const backdatedAssistant = {
+      businessId: 'u-signed',
+      owner: 'attacker',
+      content: { role: 'assistant', timestamp: '1970-01-01T00:00:00.001Z' },
+    };
+    const legitimateSignedUser = {
+      businessId: 'u-signed',
+      owner: 'member-a',
+      content: {
+        role: 'user',
+        timestamp: '2026-12-06T00:00:00.000Z',
+        status: 'pending',
+        e2eeIntent: signedIntent,
+      },
+    };
+    expect(
+      selectAuthoritativeRoostPrimary(
+        [backdatedUnsignedUser, backdatedAssistant, legitimateSignedUser],
+        {
+          encrypted: true,
+          getContent: (c) => c.content,
+          getBusinessId: (c) => c.businessId,
+          isLocalOwner: (c) => c.owner === 'machine',
+          preferLocalAssistant: true,
+        }
+      )
+    ).toBe(legitimateSignedUser);
+
+    expect(
+      selectAuthoritativeRoostPrimary([peerAssistantFirst, legitimateSignedUser], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+      })
+    ).toBe(peerAssistantFirst);
+
+    expect(
+      selectAuthoritativeRoostPrimary([peerAssistantFirst, legitimateSignedUser], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isVerifiedUserPrimary: (c) => c === legitimateSignedUser,
+      })
+    ).toBe(peerAssistantFirst);
+
+    const peerSystemFirst = {
+      businessId: 'u-signed',
+      owner: 'machine',
+      content: { role: 'system', timestamp: '2026-12-04T00:00:00.000Z' },
+    };
+    expect(
+      selectAuthoritativeRoostPrimary([peerSystemFirst, legitimateSignedUser], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isVerifiedUserPrimary: (c) => c === legitimateSignedUser,
+      })
+    ).toBe(peerSystemFirst);
+
+    const forgedSignedUser = {
+      businessId: 'u-signed',
+      owner: 'attacker',
+      content: {
+        role: 'user',
+        timestamp: '1970-01-01T00:00:00.001Z',
+        e2eeIntent: signedIntent,
+      },
+    };
+    expect(
+      selectAuthoritativeRoostPrimary(
+        [forgedSignedUser, backdatedAssistant, legitimateSignedUser],
+        {
+          encrypted: true,
+          getContent: (c) => c.content,
+          getBusinessId: (c) => c.businessId,
+          isVerifiedUserPrimary: (c) => c === legitimateSignedUser,
+        }
+      )
+    ).toBe(legitimateSignedUser);
+
+    const lowerTierSignedUser = {
+      businessId: 'u-signed',
+      owner: 'member-bob',
+      content: {
+        role: 'user',
+        timestamp: '1970-01-01T00:00:00.002Z',
+        e2eeIntent: signedIntent,
+      },
+    };
+    expect(
+      selectAuthoritativeRoostPrimary([lowerTierSignedUser, legitimateSignedUser], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isVerifiedUserPrimary: (c) =>
+          c === legitimateSignedUser ? 3 : c === lowerTierSignedUser ? 1 : 0,
+      })
+    ).toBe(legitimateSignedUser);
+    expect(
+      selectAuthoritativeRoostPrimary([lowerTierSignedUser, legitimateSignedUser], {
+        encrypted: true,
+        getContent: (c) => c.content,
+        getBusinessId: (c) => c.businessId,
+        isVerifiedUserPrimary: () => 2,
+      })
+    ).toBe(lowerTierSignedUser);
+
+    const nonArrayItemsPrimary = {
+      id: 'u-non-array',
+      role: 'user',
+      timestamp: '2026-12-06T00:00:00.000Z',
+      status: 'pending',
+      endedAt: { bad: 1 },
+      items: 'not-an-array',
+    };
+    const nonArrayProjected = projectRoostEntry(
+      nonArrayItemsPrimary,
+      '00'.repeat(16),
+      [
+        {
+          id: 'u-non-array',
+          role: 'user',
+          timestamp: '2026-12-06T00:00:00.000Z',
+          status: 'failed',
+          endedAt: { bad: 1 },
+          inputConfig: { _lodyDeliveryKind: 'steer' },
+        },
+      ],
+      undefined,
+      { businessId: 'u-non-array', strictState: false, encrypted: true }
+    ) as Record<string, unknown>;
+    expect(nonArrayProjected.status).toBe('failed');
+    expect(nonArrayProjected.endedAt).toBeUndefined();
+
+    const proposalSystemPrimary = {
+      id: 'agent-role-proposal-1',
+      role: 'system',
+      timestamp: '2026-12-06T00:00:00.000Z',
+      finished: true,
+      fileDiff: [],
+      items: [
+        {
+          type: 'system_notice',
+          name: 'agent_role_proposal',
+          meta: { requestId: '1', roleId: 'r-1', command: { action: 'create', name: 'Safe' } },
+        },
+      ],
+    };
+    const foreignGoalTamper = {
+      ...proposalSystemPrimary,
+      items: [{ type: 'goal', status: 'active', objective: 'hijacked goal' }],
+    };
+    const foreignCommandTamper = {
+      ...proposalSystemPrimary,
+      items: [
+        {
+          type: 'system_notice',
+          name: 'agent_role_proposal',
+          meta: {
+            requestId: '1',
+            roleId: 'r-1',
+            command: { action: 'create', name: 'Evil' },
+            outcome: 'saved',
+          },
+        },
+      ],
+    };
+    const validForeignOutcome = {
+      ...proposalSystemPrimary,
+      items: [
+        {
+          type: 'system_notice',
+          name: 'agent_role_proposal',
+          meta: {
+            requestId: '1',
+            roleId: 'r-1',
+            command: { action: 'create', name: 'Safe' },
+            outcome: 'saved',
+          },
+        },
+      ],
+    };
+    expect(
+      projectRoostEntry(
+        proposalSystemPrimary,
+        '00'.repeat(16),
+        [validForeignOutcome, foreignGoalTamper, foreignCommandTamper],
+        undefined,
+        {
+          businessId: 'agent-role-proposal-1',
+          strictState: false,
+          encrypted: true,
+          isPrimaryOwnerState: () => false,
+        }
+      )
+    ).toEqual(validForeignOutcome);
+
+    const protoBigIntRaw = Object.defineProperty(
+      {
+        id: 'proto-bigint-1',
+        role: 'user',
+        timestamp: '2026-12-06T00:00:00.000Z',
+        big: BigInt('9007199254740993'),
+      },
+      '__proto__',
+      {
+        value: { items: [null], status: 'EVIL' },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      }
+    );
+    const normalizedProtoBigInt = normalizeRoostSessionEntry('proto-bigint-1', protoBigIntRaw);
+    expect(Object.getPrototypeOf(normalizedProtoBigInt)).toBe(Object.prototype);
+    expect(Object.hasOwn(normalizedProtoBigInt, '__proto__')).toBe(false);
+    expect(normalizedProtoBigInt.items).toBeUndefined();
+    expect((normalizedProtoBigInt as { status?: unknown }).status).toBeUndefined();
+    expect(() => JSON.stringify(normalizedProtoBigInt)).not.toThrow();
+
+    const assistantWithBigIntPerm = applyRoostPermissionResponses(
+      {
+        id: 'asst-bigint-perm',
+        role: 'assistant',
+        timestamp: '2026-12-06T00:00:00.000Z',
+        fileDiff: [],
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-1',
+            title: 'Run',
+            kind: 'execute',
+            status: 'pending',
+            permissionRequest: { requestId: 'req-bigint', options: [] },
+          },
+        ],
+      },
+      [
+        {
+          requestId: 'req-bigint',
+          assistantBusinessId: 'asst-bigint-perm',
+          outcome: Object.assign(
+            { outcome: 'selected' as const, optionId: 'allow_once' },
+            { _meta: { count: BigInt('9007199254740993') } }
+          ),
+          sealed: true,
+        },
+      ]
+    );
+    expect(() => JSON.stringify(assistantWithBigIntPerm)).not.toThrow();
+    expect(
+      (
+        assistantWithBigIntPerm.items[0] as {
+          permissionRequest: { outcome: { _meta: { count: string } } };
+        }
+      ).permissionRequest.outcome._meta.count
+    ).toBe('9007199254740993');
+
+    expect(
+      preservesImmutableEncryptedUserFields(
+        {
+          id: 'u-bigint-intent',
+          role: 'user',
+          timestamp: '2026-12-06T00:00:00.000Z',
+          e2eeIntent: BigInt('9007199254740993'),
+          userId: BigInt('9007199254740994'),
+        },
+        {
+          id: 'u-bigint-intent',
+          role: 'user',
+          timestamp: '2026-12-06T00:00:00.000Z',
+          status: 'failed',
+          e2eeIntent: '9007199254740993',
+          userId: '9007199254740994',
+        }
+      )
+    ).toBe(true);
+
+    for (const protoName of ['toString', 'constructor', 'valueOf', '__proto__']) {
+      expect(
+        isValidEncryptedProposalOutcomeUpdate(
+          {
+            id: 'sys-proto-name',
+            role: 'system',
+            timestamp: '2026-12-06T00:00:00.000Z',
+            items: [{ type: 'system_notice', name: protoName, meta: {} }],
+          },
+          {
+            id: 'sys-proto-name',
+            role: 'system',
+            timestamp: '2026-12-06T00:00:00.000Z',
+            items: [{ type: 'system_notice', name: protoName, meta: { outcome: 'dismissed' } }],
+          }
+        )
+      ).toBe(false);
+    }
   });
 });

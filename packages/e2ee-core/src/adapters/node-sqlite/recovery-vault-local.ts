@@ -96,5 +96,12 @@ export const sqliteRecoveryVaultLocalStore = Effect.fnUntraced(function* (
           })
           .immediate();
       }),
+    delete: (key) =>
+      sql(() => {
+        if (!validKey(key)) throw fail('storage');
+        db.transaction(() => {
+          db.prepare('DELETE FROM vault_local WHERE key=?').run(key);
+        }).immediate();
+      }),
   } satisfies RecoveryVaultLocalStore['Service']);
 });

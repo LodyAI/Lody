@@ -13,6 +13,10 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 | Session controls    | [`shared/workdir-mode-selector.tsx`](shared/workdir-mode-selector.tsx), [`shared/session-relation-card.tsx`](shared/session-relation-card.tsx) | Selects workdir mode and navigates session provenance.           |
 | Conversation access | [`session-sharing.tsx`](session-sharing.tsx), [`sharing/`](sharing/)                                                                           | Presents team visibility and static sharing controls.            |
 
+## Workspace code warm-up
+
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+
 ## About notices
 
 [`settings/open-source-attributions-dialog.tsx`](settings/open-source-attributions-dialog.tsx)
@@ -64,8 +68,17 @@ explains why exact opener navigation and root-row indentation use separate ids.
 A child Tab may open an independent Session: the row sits under the root, but its
 navigation must still return to the precise creating Tab.
 
-Updated organize mode is a mixed recency list. The sidebar filter menu is one
-flat list: the View and Tasks pickers open submenus that carry the current
+Updated organize mode is a flat mixed-recency list; Status uses the same rows
+split into status groups. Unlike Workspace mode, neither includes per-repository
+collapse/reorder groups, project headers with rename/remove, per-group new-session
+buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+that structure select Workspace through the sidebar filter popover;
+`sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
+actions remain available in every mode: rename, pin, archive, copy URL, copy
+branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
+to the corresponding row lists.
+
+The sidebar filter menu is one flat list: the View and Tasks pickers open submenus that carry the current
 value beside their labels, and each second-line segment has a switch row —
 `Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay
@@ -168,7 +181,7 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   layout action; the mounted desktop Session publishes its right-panel controls.
 
 - Sidebar Search, immediately below New Chat, opens the shared command palette
-  through `lib/commands/palette-state.ts`; see the [Spec](../../../../specs/sidebar-search.md).
+  through `lib/commands/palette-state.ts`; see the [sidebar search note](../../../../.agents/notes/implemented/feature/2026-09-11-sidebar-search.md).
 - Chat landing: `chat/chat-landing.tsx`.
 - Desktop Settings: [`settings/desktop-settings-modal.tsx`](settings/desktop-settings-modal.tsx)
   collapses its sidebar to an icon rail when the panel is at most 720px wide:

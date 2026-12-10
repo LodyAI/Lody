@@ -61,7 +61,7 @@ import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
-import { PrMergeButton, PrMergeMethodLabel } from './pr-merge-button';
+import { PrMergeButton, PrMergeMethodLabel, type PrMergeButtonMode } from './pr-merge-button';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -567,7 +567,7 @@ export function StatusChip({
 }: { state: SessionStatusStripState } & InfoBarItemMode) {
   const presentation = useSessionStatusPresentation(state);
   if (!presentation) return null;
-  const { Icon, text, warning } = presentation;
+  const { Icon, text, warning, action } = presentation;
   const textClassName = stylex.props(warning ? styles.textWarning : styles.textMuted).className;
 
   if (itemMode.mode === 'cluster') {
@@ -580,7 +580,27 @@ export function StatusChip({
       />
     );
   }
-  return <StageChip icon={Icon} label={text} textClassName={textClassName} summary={text} />;
+  return (
+    <StageChip
+      icon={Icon}
+      label={text}
+      textClassName={textClassName}
+      summary={text}
+      trailing={
+        action ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            aria-label={action.ariaLabel}
+            onClick={action.onClick}
+          >
+            {action.label}
+          </Button>
+        ) : null
+      }
+    />
+  );
 }
 
 /* ── Goal ────────────────────────────────────────────────────────────── */
@@ -857,6 +877,7 @@ export type ContextChipMergeAction = {
   kind: 'merge';
   id: 'merge';
   method: GitHubMergeMethod;
+  mode?: PrMergeButtonMode;
   isMerging?: boolean;
   disabled?: boolean;
   onMerge: (method: GitHubMergeMethod) => void | Promise<void>;
@@ -875,6 +896,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
       <PrMergeButton
         compact
         method={primaryAction.method}
+        mode={primaryAction.mode}
         isMerging={primaryAction.isMerging}
         disabled={primaryAction.disabled}
         onMerge={primaryAction.onMerge}
@@ -933,7 +955,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
                   {action.isMerging ? (
                     t('sessions.prTab.merging', 'Merging…')
                   ) : (
-                    <PrMergeMethodLabel method={action.method} />
+                    <PrMergeMethodLabel method={action.method} mode={action.mode} />
                   )}
                 </Menu.Item>
               ) : (

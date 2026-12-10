@@ -11,8 +11,13 @@ import {
 import { useAtom } from 'jotai';
 import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
-import { chatLandingPendingImagesAtomFamily, type PendingImage } from '@/atoms/chat-landing-draft';
+import {
+  chatLandingPendingImagesAtomFamily,
+  type PendingAttachmentSource,
+  type PendingImage,
+} from '@/atoms/chat-landing-draft';
 import { selectPastedClipboardFiles } from '@/lib/file-drop';
+import { formatFileSize } from '@/lib/session-file-presentation';
 import { validateSessionImageFile } from '@/lib/session-image-upload';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 
@@ -20,6 +25,8 @@ export type ChatLandingImageDraftItem = {
   id: string;
   name: string;
   previewUrl: string;
+  sizeLabel: string;
+  source?: PendingAttachmentSource;
   status: 'draft' | 'uploading' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
@@ -98,7 +105,7 @@ export function useChatLandingImageDraft(args: {
   // to another tab.
 
   const handleAddFiles = useCallback(
-    (files: File[]) => {
+    (files: File[], source?: PendingAttachmentSource) => {
       if (files.length === 0) {
         return;
       }
@@ -123,6 +130,7 @@ export function useChatLandingImageDraft(args: {
           localId: createLocalImageId(),
           previewUrl: URL.createObjectURL(file),
           file,
+          source,
           status: 'draft',
           progress: 0,
         };
@@ -169,7 +177,7 @@ export function useChatLandingImageDraft(args: {
       }
 
       event.preventDefault();
-      handleAddFiles(fileItems);
+      handleAddFiles(fileItems, 'paste');
     },
     [handleAddFiles, isMobile]
   );
@@ -210,6 +218,8 @@ export function useChatLandingImageDraft(args: {
         id: image.localId,
         name: image.file.name,
         previewUrl: image.previewUrl,
+        sizeLabel: formatFileSize(image.file.size),
+        source: image.source,
         status: image.status,
         progress: image.progress,
         error: image.error,

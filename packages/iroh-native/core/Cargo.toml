@@ -15,5 +15,5 @@ zeroize.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-iroh = { version = "1.4.1", default-features = false, features = ["tls-ring", "portmapper", "test-utils"] }
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "portmapper", "test-utils"] }
 tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time", "macros", "test-util"] }

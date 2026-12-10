@@ -149,11 +149,13 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
     await symlink(customAwsTarget, customAwsCreds);
     const customKubeConfig = path.join(tempDir, 'custom-kubeconfig');
     const customPiDir = path.join(tempDir, 'custom-pi-agent');
+    const customMinimaxDir = path.join(tempDir, 'custom-minimax-data');
     const env: NodeJS.ProcessEnv = {
       LODY_DATA_DIR: path.join(homeDir, '.lody'),
       AWS_SHARED_CREDENTIALS_FILE: customAwsCreds,
       KUBECONFIG: customKubeConfig,
       PI_CODING_AGENT_DIR: customPiDir,
+      MINIMAX_DATA_DIR: customMinimaxDir,
     };
 
     const allowedRelativeToHome = [
@@ -222,6 +224,10 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.pi', 'agent', 'models.json'),
       path.join(customPiDir, 'auth.json'),
       path.join(customPiDir, 'models.json'),
+      path.join(homeDir, '.minimax', 'auth', 'auth-state.json'),
+      path.join(homeDir, '.minimax', 'config.yaml'),
+      path.join(customMinimaxDir, 'auth', 'prod', 'cn', 'mcode-public', 'auth-state.json'),
+      path.join(customMinimaxDir, 'config.yaml'),
       path.join(homeDir, 'Library', 'Keychains', 'login.keychain-db'),
       path.join(
         homeDir,
@@ -241,6 +247,7 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.lody', 'run', 'daemon.json'),
       path.join(homeDir, '.lody', 'sorbet', 'auth.json'),
       path.join(homeDir, '.lody', 'codex-profiles', 'default', 'auth.json'),
+      path.join(homeDir, '.lody', 'agent-profiles', 'claude', 'default', '.credentials.json'),
       path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
       path.join(homeDir, '.lody', 'logs', 'daemon.log'),
       path.join(homeDir, '.lody-oss', 'local-identity.json'),

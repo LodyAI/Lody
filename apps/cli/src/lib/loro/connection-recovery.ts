@@ -114,6 +114,12 @@ type LoroConnectionRecoveryControllerOptions = {
   initialMetaSyncPromise: Promise<boolean>;
   initialMetaSyncCompleted: boolean;
   onMetaRoomReady: () => void;
+  /**
+   * Meta is the native engine's (native Workspace Meta): local, authoritative,
+   * with no legacy Meta room to join or catch up on. It counts as joined and
+   * synced from the start, and recovery never tries to join a room.
+   */
+  externalMetadata?: boolean;
 };
 
 const isRecoverableMetaRoomStatus = isRecoverableStreamsRoomStatus;
@@ -151,6 +157,7 @@ export class LoroConnectionRecoveryController {
   private readonly pendingReconnectCompletions = new Set<ReconnectCompletion>();
   private readonly eventFiber: Fiber.Fiber<never, never>;
   private readonly repo: LoroRepo;
+  private readonly externalMetadata: boolean;
   private readonly workspaceId: WorkspaceId;
   private readonly logger: Logger;
   private readonly onMetaRoomReady: () => void;
@@ -199,6 +206,8 @@ export class LoroConnectionRecoveryController {
 
   constructor(options: LoroConnectionRecoveryControllerOptions) {
     this.repo = options.repo;
+    this.externalMetadata =
+      options.externalMetadata === true || this.repo.metadataMode === 'external';
     this.workspaceId = options.workspaceId;
     this.logger = options.logger;
     this.onMetaRoomReady = options.onMetaRoomReady;
@@ -206,14 +215,18 @@ export class LoroConnectionRecoveryController {
     this.initialMetaSyncCompleted = options.initialMetaSyncCompleted;
     this.eventFiber = Effect.runFork(this.createEventLoop());
 
+    if (this.externalMetadata) {
+      this.metaRoomStatus = 'joined';
+      this.initialMetaSyncCompleted = true;
+      this.onMetaRoomReady();
+      return;
+    }
+
     void options.initialMetaSyncPromise
       .then((completed) => {
-        if (completed) {
-          this.initialMetaSyncCompleted = true;
-        }
+        if (completed) this.initialMetaSyncCompleted = true;
       })
       .catch(() => {});
-
     this.attachMetaRoomStatusLogger(options.initialMetaSub, {
       emitReadyIfJoined: !this.initialMetaSyncCompleted,
     });
@@ -373,6 +386,7 @@ export class LoroConnectionRecoveryController {
       return false;
     }
 
+    if (this.externalMetadata) return true;
     const reason = options.reason ?? 'explicit-wait';
     try {
       await this.ensureMetaRoomJoined(`wait-until-synced:${reason}`);
@@ -1111,7 +1125,7 @@ export class LoroConnectionRecoveryController {
   }
 
   private async ensureMetaRoomJoined(reason: string): Promise<void> {
-    if (this.metaSub) {
+    if (this.metaSub || this.externalMetadata) {
       return;
     }
 

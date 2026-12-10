@@ -134,8 +134,18 @@ describe('agent-config command helpers', () => {
     ).toThrow(/ambiguous/i);
   });
 
-  it('classifies Sorbet as a builtin agent', () => {
+  it('classifies unambiguous builtin agent types as builtin', () => {
     expect(inferAgentConfigCliType('sorbet')).toBe('builtin');
+    expect(inferAgentConfigCliType('antigravity')).toBe('builtin');
+    expect(inferAgentConfigCliType('pi')).toBe('builtin');
+    expect(inferAgentConfigCliType('deepseek')).toBe('builtin');
+  });
+
+  it('keeps legacy registry aliases classified as registry', () => {
+    expect(inferAgentConfigCliType('antigravity-acp')).toBe('registry');
+    expect(inferAgentConfigCliType('pi-acp')).toBe('registry');
+    expect(inferAgentConfigCliType('kimi')).toBe('registry');
+    expect(inferAgentConfigCliType('devin')).toBe('registry');
   });
 });
 

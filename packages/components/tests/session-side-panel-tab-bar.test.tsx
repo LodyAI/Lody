@@ -4,43 +4,15 @@ import { frame, visualElementStore } from 'framer-motion';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import {
-  getSidePanelTabCloseFallback,
-  getSidePanelTabSelection,
-  getSidePanelTabStateAfterClose,
   SessionSidePanelTabBar,
-  type SessionSidePanelOption,
   type SessionSidePanelTabItem,
 } from '../src/components/sessions/session-side-panel-tab-bar';
+import type { SidePanelTabSplit } from '../src/components/sessions/side-panel';
+import { PopupWindowShell } from '../src/lib/popup-window-portal';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-
-const TABS: SessionSidePanelTabItem[] = [
-  { id: 'files', label: 'Files', kind: 'files', closeable: true },
-  { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
-  { id: 'browser', label: 'Browser', kind: 'browser', closeable: true },
-  {
-    id: 'file:src/app.tsx',
-    label: 'app.tsx',
-    kind: 'file',
-    filePath: 'src/app.tsx',
-    closeable: true,
-  },
-  {
-    id: 'side-session:one',
-    label: '(fork) First',
-    kind: 'session',
-    closeable: true,
-  },
-  {
-    id: 'side-session:two',
-    label: '(fork) Second',
-    kind: 'session',
-    closeable: true,
-  },
-];
-const AVAILABLE_PANELS: SessionSidePanelOption[] = [{ id: 'pr', label: 'PR', kind: 'pr' }];
 
 async function settleLayout() {
   await act(async () => {
@@ -55,82 +27,11 @@ function getProjection(element: Element) {
   return projection;
 }
 
-describe('getSidePanelTabCloseFallback', () => {
-  const tabIds = ['files', 'changes', 'browser'];
-
-  it('prefers the previous tab', () => {
-    expect(getSidePanelTabCloseFallback(tabIds, 'browser')).toBe('changes');
-    expect(getSidePanelTabCloseFallback(tabIds, 'changes')).toBe('files');
-  });
-
-  it('uses the next tab when closing the first tab', () => {
-    expect(getSidePanelTabCloseFallback(tabIds, 'files')).toBe('changes');
-  });
-
-  it('returns null only when no tab remains', () => {
-    expect(getSidePanelTabCloseFallback(['files'], 'files')).toBeNull();
-  });
-});
-
-describe('getSidePanelTabStateAfterClose', () => {
-  it('keeps the sidebar open while another tab remains', () => {
-    expect(getSidePanelTabStateAfterClose(['files', 'changes'], 'changes')).toEqual({
-      fallbackTabId: 'files',
-      sidebarOpen: true,
-    });
-  });
-
-  it('closes the sidebar with the last tab', () => {
-    expect(getSidePanelTabStateAfterClose(['files'], 'files')).toEqual({
-      fallbackTabId: null,
-      sidebarOpen: false,
-    });
-  });
-
-  it('ignores a close request for a tab that is no longer open', () => {
-    expect(getSidePanelTabStateAfterClose(['files'], 'changes')).toEqual({
-      fallbackTabId: null,
-      sidebarOpen: true,
-    });
-  });
-});
-
-describe('getSidePanelTabSelection', () => {
-  it('keeps fixed panels, side chats, and viewers mutually exclusive', () => {
-    expect(getSidePanelTabSelection('side-session:forked')).toEqual({
-      activeSidebarTabId: null,
-      activeSideSessionId: 'forked',
-      activeViewerTabId: null,
-    });
-    expect(getSidePanelTabSelection('file:README.md')).toEqual({
-      activeSidebarTabId: null,
-      activeSideSessionId: null,
-      activeViewerTabId: 'file:README.md',
-    });
-    expect(getSidePanelTabSelection('attachment:sess-1:file-1')).toEqual({
-      activeSidebarTabId: null,
-      activeSideSessionId: null,
-      activeViewerTabId: 'attachment:sess-1:file-1',
-    });
-    expect(getSidePanelTabSelection('files')).toEqual({
-      activeSidebarTabId: 'files',
-      activeSideSessionId: null,
-      activeViewerTabId: null,
-    });
-  });
-});
-
-describe('SessionSidePanelTabBar', () => {
+describe('SessionSidePanelTabBar motion projection boundary', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
-  const onTabSelect = vi.fn();
-  const onTabClose = vi.fn();
-  const onPanelOpen = vi.fn();
 
   beforeEach(() => {
-    onTabSelect.mockClear();
-    onTabClose.mockClear();
-    onPanelOpen.mockClear();
     HTMLElement.prototype.scrollIntoView = vi.fn();
   });
 
@@ -142,59 +43,6 @@ describe('SessionSidePanelTabBar', () => {
     root = undefined;
     container = undefined;
     vi.restoreAllMocks();
-  });
-
-  async function renderTabBar() {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root?.render(
-        createElement(SessionSidePanelTabBar, {
-          tabs: TABS,
-          activeTabId: 'files',
-          availablePanels: AVAILABLE_PANELS,
-          onTabSelect,
-          onTabClose,
-          onPanelOpen,
-          addPanelLabel: 'Add panel',
-          closeTabLabel: (label: string) => `Close ${label}`,
-        })
-      );
-    });
-  }
-
-  it('closes both functional and dynamic viewer tabs', async () => {
-    await renderTabBar();
-
-    const closeFilesButton = container?.querySelector('[aria-label="Close Files"]');
-    const closeChangesButton = container?.querySelector('[aria-label="Close All Changes"]');
-    const closeBrowserButton = container?.querySelector('[aria-label="Close Browser"]');
-    expect(closeFilesButton).toBeInstanceOf(HTMLButtonElement);
-    expect(closeChangesButton).toBeInstanceOf(HTMLButtonElement);
-    expect(closeBrowserButton).toBeInstanceOf(HTMLButtonElement);
-
-    const closeFileButton = container?.querySelector('[aria-label="Close app.tsx"]');
-    expect(closeFileButton).toBeInstanceOf(HTMLButtonElement);
-    await act(async () => {
-      (closeFilesButton as HTMLButtonElement).click();
-      (closeFileButton as HTMLButtonElement).click();
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    });
-    expect(onTabClose.mock.calls).toEqual([['files'], ['file:src/app.tsx']]);
-    expect(onTabSelect).not.toHaveBeenCalled();
-  });
-
-  it('keeps multiple side-session tabs independently selectable and closeable', async () => {
-    await renderTabBar();
-
-    const tabs = Array.from(container?.querySelectorAll<HTMLElement>('[role="tab"]') ?? []);
-    await act(async () => tabs.find((tab) => tab.textContent?.includes('(fork) Second'))?.click());
-    const closeFirstButton = container?.querySelector('[aria-label="Close (fork) First"]');
-    await act(async () => (closeFirstButton as HTMLButtonElement).click());
-
-    expect(onTabSelect).toHaveBeenCalledWith('side-session:two');
-    expect(onTabClose).toHaveBeenCalledWith('side-session:one');
   });
 
   it('releases Review tab layout ownership after close and repeated session unmounts', async () => {
@@ -246,15 +94,15 @@ describe('SessionSidePanelTabBar', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    const renderDevices = (split: readonly [string, string] | null) =>
+    const renderDevices = (split: SidePanelTabSplit | null) =>
       act(() =>
         root?.render(
           createElement(SessionSidePanelTabBar, {
             tabs: devices,
             activeTabId: 'ios-simulator',
             split,
-            onTabSelect,
-            onTabClose,
+            onTabSelect: () => undefined,
+            onTabClose: () => undefined,
             onTabsSplit: () => undefined,
             onTabUnsplit: () => undefined,
             closeTabLabel: (label: string) => `Close ${label}`,
@@ -284,48 +132,77 @@ describe('SessionSidePanelTabBar', () => {
     await settleLayout();
     for (const id of layoutIds) expect(projectionRoot.sharedNodes.has(id)).toBe(false);
   });
+});
 
-  it('draws a split pair as one group in split order that still selects each member', async () => {
+describe('PopupWindowShell stylesheet mirroring', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => root?.unmount());
+    }
+    container?.remove();
+    root = undefined;
+    container = undefined;
+  });
+
+  it('mirrors body-linked production stylesheets and head styles into detached popup documents', async () => {
+    const bodyLink = document.createElement('link');
+    bodyLink.rel = 'stylesheet';
+    bodyLink.href = 'file:///app/assets/index.css';
+    document.body.appendChild(bodyLink);
+
+    const headStyle = document.createElement('style');
+    headStyle.textContent = '.drag-header { -webkit-app-region: drag; }';
+    document.head.appendChild(headStyle);
+
+    const popupDocument = document.implementation.createHTMLDocument('detached');
+    const fakePopup = { document: popupDocument, closed: false } as unknown as Window;
+
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    await act(async () => {
-      root?.render(
-        createElement(SessionSidePanelTabBar, {
-          tabs: [
-            { id: 'files', label: 'Files', kind: 'files', closeable: true },
-            { id: 'ios-simulator', label: 'iOS', kind: 'ios-simulator', closeable: true },
-            { id: 'browser', label: 'Browser', kind: 'browser', closeable: true },
-            { id: 'android-emulator', label: 'Android', kind: 'android-emulator', closeable: true },
-          ],
-          activeTabId: 'ios-simulator',
-          onTabSelect,
-          onTabClose,
-          closeTabLabel: (label: string) => `Close ${label}`,
-          split: ['android-emulator', 'ios-simulator'],
-          onTabsSplit: () => undefined,
-          onTabUnsplit: () => undefined,
-        })
+    try {
+      await act(async () =>
+        root?.render(
+          createElement(
+            PopupWindowShell,
+            { target: { host: 'browser', popup: fakePopup }, title: 'PR #3789' },
+            createElement('div', null, 'body')
+          )
+        )
       );
-    });
 
-    const strip = Array.from(
-      container.querySelectorAll<HTMLElement>('[role="tablist"] > *'),
-      (element) =>
-        element.getAttribute('role') === 'group'
-          ? `[${Array.from(element.querySelectorAll('[role="tab"]'), (tab) => tab.textContent).join('|')}]`
-          : element.textContent
-    );
-    expect(strip).toEqual(['Files', '[Android|iOS]', 'Browser']);
+      expect(popupDocument.title).toBe('PR #3789');
+      const mirroredLinks = Array.from(
+        popupDocument.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
+      );
+      expect(mirroredLinks.some((link) => link.getAttribute('href') === bodyLink.href)).toBe(true);
+      const mirroredStyles = Array.from(popupDocument.head.querySelectorAll('style')).map(
+        (style) => style.textContent
+      );
+      expect(mirroredStyles).toContain('.drag-header { -webkit-app-region: drag; }');
 
-    const android = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]')).find(
-      (tab) => tab.textContent === 'Android'
-    );
-    await act(async () => android?.click());
-    expect(onTabSelect).toHaveBeenCalledWith('android-emulator');
-    await act(async () =>
-      container?.querySelector<HTMLButtonElement>('[aria-label="Close Android"]')?.click()
-    );
-    expect(onTabClose).toHaveBeenCalledWith('android-emulator');
+      // Late style additions in head/body propagate through the shared observer,
+      // while unrelated body portals do not disturb mirrored stylesheets.
+      const unrelatedPortal = document.createElement('div');
+      document.body.appendChild(unrelatedPortal);
+      const lateStyle = document.createElement('style');
+      lateStyle.textContent = '.late-chunk { color: red; }';
+      document.head.appendChild(lateStyle);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const updatedStyles = Array.from(popupDocument.head.querySelectorAll('style')).map(
+        (style) => style.textContent
+      );
+      expect(updatedStyles).toContain('.late-chunk { color: red; }');
+      unrelatedPortal.remove();
+      lateStyle.remove();
+    } finally {
+      bodyLink.remove();
+      headStyle.remove();
+    }
   });
 });

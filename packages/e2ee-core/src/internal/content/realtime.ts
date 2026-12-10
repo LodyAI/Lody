@@ -2,9 +2,10 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { ContentError } from '../foundation/errors';
 import { concat } from '../foundation/concat';
+import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
-  contentSigningBytes,
+  contentSignatureInput,
   copyContentAdditionalData,
   encodeContentContext,
   encodeContentHeader,
@@ -20,21 +21,25 @@ import {
   openContentAead,
   sealContentAead,
 } from '../crypto/content';
-import { signVerified, type DeviceSigner } from '../foundation/signing';
-import { verifyParsedContentSignature } from '../foundation/signature';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import { verifyDeviceSignatureEffect } from '../crypto/p384';
+import { verifyParsedContentSignature, type ContentSignerKey } from '../foundation/signature';
 
 type RealtimePurpose = 'presence' | 'rpc-request' | 'rpc-response';
 type SealInput = {
   readonly scope: DocumentScope;
   readonly epochKey: Bytes.EpochKey;
-  readonly signer: DeviceSigner;
+  readonly signer: DeviceKeySigner;
+  /** The P-384 key a verified ledger registered for the signer's deviceId. When given, the
+   * signer's own key must equal it and the self-check uses it; ledger-aware callers pass it. */
+  readonly registeredSigningKey?: Uint8Array;
   readonly plaintext: Uint8Array;
   readonly additionalData?: Uint8Array;
 };
 type OpenInput = {
   readonly scope: DocumentScope;
   readonly epochKey: Bytes.EpochKey;
-  readonly expectedSigner: Bytes.SigningPublicKey;
+  readonly expectedSigner: ContentSignerKey;
   readonly frame: Uint8Array;
   readonly additionalData?: Uint8Array;
 };
@@ -49,18 +54,20 @@ function seal(input: SealInput, purpose: RealtimePurpose): Effect.Effect<Uint8Ar
       if (!(source instanceof Uint8Array)) return yield* fail('invalid-content-plaintext');
       if (source.byteLength > MAX_CONTENT_BYTES) return yield* fail('content-too-large');
       const binding = yield* copyContentAdditionalData(input.additionalData);
-      const borrowed = input.signer;
-      const signer = yield* Result.try({
-        try: () => {
-          const publicKey = Result.getOrThrow(Bytes.signingPublicKey(borrowed.publicKey.toBytes()));
-          return Object.freeze({ publicKey, sign: borrowed.sign.bind(borrowed) });
-        },
-        catch: () => new ContentError({ code: 'invalid-signing-key' }),
-      });
-      return { scope, source, binding, signer, epochKey: input.epochKey };
+      const signer = input.signer;
+      const deviceId = yield* Result.mapError(
+        Bytes.deviceId(signer.deviceId),
+        () => new ContentError({ code: 'invalid-signer-device' })
+      );
+      const claimed = new Uint8Array(signer.keyBundle.signingPublicKey);
+      const registered = input.registeredSigningKey;
+      if (registered !== undefined && !bytesEqual(registered, claimed))
+        return yield* fail('invalid-signer-device');
+      const signingKey = registered === undefined ? claimed : new Uint8Array(registered);
+      return { scope, source, binding, signer, signingKey, deviceId, epochKey: input.epochKey };
     });
     return Effect.fromResult(captured).pipe(
-      Effect.flatMap(({ scope, source, binding, signer, epochKey }) =>
+      Effect.flatMap(({ scope, source, binding, signer, signingKey, deviceId, epochKey }) =>
         Effect.acquireUseRelease(
           Effect.suspend(() => Effect.fromResult(deriveContentKey(epochKey, scope))),
           (key) =>
@@ -71,7 +78,7 @@ function seal(input: SealInput, purpose: RealtimePurpose): Effect.Effect<Uint8Ar
                   const header: ContentHeader = {
                     ...scope,
                     docEpoch: 0,
-                    device: keyId(signer.publicKey.toBytes()),
+                    signerDeviceId: keyId(deviceId.toBytes()),
                   };
                   const prefix = yield* Effect.fromResult(encodeContentHeader(header));
                   const sealed = yield* Effect.fromResult(
@@ -79,17 +86,30 @@ function seal(input: SealInput, purpose: RealtimePurpose): Effect.Effect<Uint8Ar
                   );
                   plaintext.fill(0);
                   const unsigned = concat([prefix, sealed.nonce, sealed.ciphertext]);
-                  const message = yield* Effect.fromResult(
-                    contentSigningBytes(scope, unsigned, binding)
+                  const signing = yield* Effect.fromResult(
+                    contentSignatureInput(scope, unsigned, binding)
                   );
-                  const signature = yield* signVerified(signer, message).pipe(
-                    Effect.mapError((error) =>
-                      error instanceof ContentError
-                        ? error
-                        : new ContentError({ code: 'invalid-signing-key' })
+                  const signature = yield* signer.signDevice(signing.domain, signing.encoding).pipe(
+                    Effect.tap((signature) =>
+                      verifyDeviceSignatureEffect(
+                        signingKey,
+                        signing.domain,
+                        signing.encoding,
+                        signature
+                      ).pipe(
+                        Effect.mapError(
+                          (error) =>
+                            new ContentError({
+                              code:
+                                error._tag === 'NativeSignatureError'
+                                  ? 'native-unavailable'
+                                  : 'sign-failed',
+                            })
+                        )
+                      )
                     )
                   );
-                  return concat([unsigned, signature.toBytes()]);
+                  return concat([unsigned, signature]);
                 }),
               (plaintext) => Effect.sync(() => plaintext.fill(0))
             ),
@@ -100,38 +120,50 @@ function seal(input: SealInput, purpose: RealtimePurpose): Effect.Effect<Uint8Ar
   });
 }
 
-function open(input: OpenInput, purpose: RealtimePurpose): Result.Result<Uint8Array, ContentError> {
-  return Result.gen(function* () {
-    const scope: ContentScope = Object.freeze({ ...input.scope, purpose });
-    yield* encodeContentContext(scope);
-    const binding = yield* copyContentAdditionalData(input.additionalData);
-    const parsed = yield* parseContentFrame(input.frame, purpose);
-    const signer = yield* Result.try({
-      try: () => Result.getOrThrow(Bytes.signingPublicKey(input.expectedSigner.toBytes())),
-      catch: () => new ContentError({ code: 'invalid-signing-key' }),
+function open(input: OpenInput, purpose: RealtimePurpose): Effect.Effect<Uint8Array, ContentError> {
+  return Effect.suspend(() => {
+    const captured = Result.gen(function* () {
+      const scope: ContentScope = Object.freeze({ ...input.scope, purpose });
+      yield* encodeContentContext(scope);
+      const binding = yield* copyContentAdditionalData(input.additionalData);
+      const parsed = yield* parseContentFrame(input.frame, purpose);
+      const expected = input.expectedSigner;
+      if (
+        typeof expected?.deviceId !== 'string' ||
+        !(expected.signingPublicKey instanceof Uint8Array)
+      )
+        return yield* fail('invalid-signer-device');
+      const signer: ContentSignerKey = Object.freeze({
+        deviceId: expected.deviceId,
+        signingPublicKey: new Uint8Array(expected.signingPublicKey),
+      });
+      return { scope, binding, parsed, signer, epochKey: input.epochKey };
     });
-    yield* verifyParsedContentSignature(parsed, scope, signer, binding);
-    const key = yield* deriveContentKey(input.epochKey, scope);
-    // Result.gen does not close a short-circuited iterator. Release in this
-    // ordinary call before yielding its Result, including authentication failure.
-    const opened = (() => {
-      try {
-        return openContentAead(
-          key,
-          { ...scope, docEpoch: 0, device: parsed.header.device },
-          parsed.nonce,
-          parsed.ciphertext,
-          binding
-        );
-      } finally {
-        disposeContentKey(key);
-      }
-    })();
-    return yield* opened;
+    return Effect.fromResult(captured).pipe(
+      Effect.tap(({ scope, binding, parsed, signer }) =>
+        verifyParsedContentSignature(parsed, scope, signer, binding)
+      ),
+      Effect.flatMap(({ scope, binding, parsed, epochKey }) =>
+        Effect.acquireUseRelease(
+          Effect.suspend(() => Effect.fromResult(deriveContentKey(epochKey, scope))),
+          (key) =>
+            Effect.fromResult(
+              openContentAead(
+                key,
+                { ...scope, docEpoch: 0, signerDeviceId: parsed.header.signerDeviceId },
+                parsed.nonce,
+                parsed.ciphertext,
+                binding
+              )
+            ),
+          (key) => Effect.sync(() => disposeContentKey(key))
+        )
+      )
+    );
   });
 }
 
-/** Seal opaque bytes with the existing content-v0 presence purpose (7).
+/** Seal opaque bytes with the existing content-v1 presence purpose (7).
  * Inert until run; captures inputs before async signing, borrows the epoch key
  * and signer, and wipes owned plaintext and derived key on every exit. Retain
  * returned original bytes for retries. This primitive defines no presence body,
@@ -143,10 +175,10 @@ export function sealPresenceContent(input: SealInput): Effect.Effect<Uint8Array,
  * Returns owned plaintext for the caller to wipe, or a typed ContentError.
  * The caller establishes scope, epoch installation, permission and freshness;
  * cryptographic success supplies none of those authority decisions. */
-export function openPresenceContent(input: OpenInput): Result.Result<Uint8Array, ContentError> {
+export function openPresenceContent(input: OpenInput): Effect.Effect<Uint8Array, ContentError> {
   return open(input, 'presence');
 }
-/** Seal opaque bytes with the existing content-v0 RPC-request purpose (8).
+/** Seal opaque bytes with the existing content-v1 RPC-request purpose (8).
  * Inert until run; borrows the epoch key/signer and releases owned plaintext and
  * derived key on every exit. Retain original bytes for retries. No RPC body,
  * target-machine mapping, authorization, freshness or deduplication is defined. */
@@ -157,10 +189,10 @@ export function sealRpcRequestContent(input: SealInput): Effect.Effect<Uint8Arra
  * The caller wipes returned owned plaintext and independently establishes scope,
  * installed epoch, machine binding, permission and freshness. Typed failures do
  * not authorize retrying an execution or changing the original frame. */
-export function openRpcRequestContent(input: OpenInput): Result.Result<Uint8Array, ContentError> {
+export function openRpcRequestContent(input: OpenInput): Effect.Effect<Uint8Array, ContentError> {
   return open(input, 'rpc-request');
 }
-/** Seal opaque bytes with the existing content-v0 RPC-response purpose (9).
+/** Seal opaque bytes with the existing content-v1 RPC-response purpose (9).
  * Inert until run; borrows the epoch key/signer and releases owned plaintext and
  * derived key on every exit. Retain original bytes for retries. Request digest,
  * progress/result/error encoding and target-device authority remain caller work. */
@@ -171,6 +203,6 @@ export function sealRpcResponseContent(input: SealInput): Effect.Effect<Uint8Arr
  * Returns caller-owned plaintext to wipe or a typed ContentError. Caller trust
  * must establish the original target's signer, scope, epoch, request binding and
  * permission; holding the same epoch key does not satisfy expectedSigner. */
-export function openRpcResponseContent(input: OpenInput): Result.Result<Uint8Array, ContentError> {
+export function openRpcResponseContent(input: OpenInput): Effect.Effect<Uint8Array, ContentError> {
   return open(input, 'rpc-response');
 }

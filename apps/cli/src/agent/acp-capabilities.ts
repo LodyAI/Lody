@@ -10,13 +10,13 @@ import {
   type CustomAcpLaunchSpec,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
-import type { AuthMethod } from '@agentclientprotocol/sdk';
+import type { AuthMethod } from '@/agent/drivers/protocol-driver';
 import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/claude-env-conflict';
 import { normalizeAgentProcessEnv } from '@/agent/setting';
 import type { ManagedRuntimeProgressCallback } from '@/agent/managed-agent-runtime';
 import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
-import type { CodexProfileExecution } from './codex-profile-runtime';
+import type { ManagedProfileExecution } from './managed-profile';
 import { startCodexCredentialBroker } from './codex-credential-broker';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -35,7 +35,7 @@ export type { AcpCapabilitiesResult } from '@/agent/acp-capability-normalization
 export type FetchAcpCapabilitiesOptions = {
   agentConfigId?: string;
   magpieGatewayUrl?: string;
-  codexProfile?: CodexProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   verifyCodexCredential?: boolean;
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
   signal?: AbortSignal;
@@ -271,6 +271,7 @@ export async function fetchAcpCapabilities(
     runtimeOverrides,
     env: probeEnv,
     userExplicitEnv: env,
+    managedProfile: options.managedProfile,
     onManagedRuntimeProgress: options.onManagedRuntimeProgress,
     signal: options.signal,
     logger,
@@ -302,7 +303,7 @@ export async function fetchAcpCapabilities(
       sessionResponse: startedSessionResponse,
       capabilitySourceVersion,
     } = await startLocalAcpAgent({
-      codexProfile: options.codexProfile,
+      managedProfile: options.managedProfile,
       cliType,
       agentType,
       customAcp,
@@ -318,6 +319,7 @@ export async function fetchAcpCapabilities(
       terminalManager: noopTerminalManager,
       terminalEnabled: false,
       discoverAuthenticationMethods: cliType === 'builtin' && agentType === 'sorbet',
+      probeOptionsOnly: !options.sessionDefaults && !options.readModelOptions,
       onUpdateMessage: () => {},
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
@@ -336,14 +338,11 @@ export async function fetchAcpCapabilities(
         ACP_PROBE_COMMANDS_WAIT_MS,
         options.signal
       );
-      if (
-        options.verifyCodexCredential &&
-        options.codexProfile?.profile.profile.mode === 'api-key'
-      ) {
-        const key = options.codexProfile.candidateKey;
+      if (options.verifyCodexCredential && options.managedProfile?.kind === 'codex-api-key') {
+        const key = options.managedProfile.candidateKey;
         if (!key) throw new Error('Codex credential verification requires a candidate key');
         const broker = await startCodexCredentialBroker({
-          baseUrl: options.codexProfile.profile.profile.baseUrl,
+          baseUrl: options.managedProfile.profile.profile.baseUrl,
           apiKey: key,
           signal: options.signal,
         });

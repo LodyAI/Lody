@@ -196,6 +196,10 @@ What the four are chosen for is the whole reachable space (2,160 states of the f
 
 Costs, named and accepted. `HOME_NOW_TALLEST_COLUMN` is 21 with every list at its cap; nothing reserves it any more. A compact room with three tiles in the left column still costs rows: with fourteen waiting it shows one of them. And the row budget, the caps, fitting and levelling are as they were — only which list stands where is decided per state, and only for the two middle lists.
 
+## Board switching keeps its transition (2026-12-08, reversed same week)
+
+The owner called the board switch's motion meaningless and asked for it gone: `morph.ts` was deleted, the typed `home-board` transition rules came out of `style/index.css`, and switching, folding and unfolding applied in place. Days later the same owner complained the page opens with no motion and asked for it back, so the removal was reversed and the View Transition was restored as designed: it is not decorative after all, it is the only motion that says what happened when the boards, the pill and the folding line move. The settings tab bar's sliding indicator stayed gone — that removal was a separate change the owner did not reverse. If this transition is questioned again, the rejection already happened twice in both directions: cut it only with a replacement that keeps the geometry change legible.
+
 ## Verification and limits## Verification and limits
 
 - Pure suites cover the window, lines and comparison, merged PRs, agents, repository and emptiness, and the plan-usage selection; a jsdom suite covers the tiles' text, the wall's day tooltip and the session count's wide placement, the omitted comparison, both usage windows and their resets, the provider selector's closed states (opening its menu is not exercised in jsdom), the session-count fallback, the forecast line, bar counts and plural units. They use fixed dates but were not run here: the authoring sandbox has no Node runtime, so type checking, linting, formatting, tests, Storybook and documentation checks all remain to be run.
