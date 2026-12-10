@@ -221,7 +221,10 @@ export function createStableSessionSupervisor(
     preserveUntilMs = null;
     hasConsumedInitialBootstrapGrace = true;
     retryCount = 0;
-    authSession.withhold(tokens.filter((value) => value != null));
+    // The stored login may already be the next account's, so it is never withheld.
+    authSession.withhold(
+      tokens.filter((value) => value != null).filter((value) => value !== knownToken)
+    );
   };
 
   /** Compares the stored login with the one this tab shows. The tab that signs in stores
@@ -247,11 +250,9 @@ export function createStableSessionSupervisor(
       return;
     }
     const sessionToken = rawSession.data?.session?.token;
-    if (
-      token !== null &&
-      (token === sessionToken || readAuthBootstrapSnapshot()?.user.id === accountId)
-    ) {
-      if (bootstrapSnapshot?.user.id === accountId) bootstrapToken = token;
+    const ownsToken = readAuthBootstrapSnapshot()?.user.id === accountId;
+    if (token !== null && (token === sessionToken || ownsToken)) {
+      if (ownsToken && bootstrapSnapshot?.user.id === accountId) bootstrapToken = token;
       knownToken = token;
       return;
     }

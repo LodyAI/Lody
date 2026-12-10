@@ -58,6 +58,7 @@ import { formatExplicitSessionTabSearch } from '@/lib/session-tab-url';
 import { usePlatformWorkspaces } from '@lody/platform/react';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { onIpcEvent, getIpcServices } from '@/lib/electron-ipc-client';
+import { useLeaveReplacedLogin } from '@/hooks/use-leave-replaced-login';
 import { useStableSession } from '@/hooks/useStableSession';
 import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { writeAuthBootstrapSnapshot } from '@/lib/auth-bootstrap';
@@ -324,7 +325,6 @@ function RootLocationEffects() {
   const setAuthToken = useSetAtom(authTokenAtom);
   const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
   const authInvalidationRef = useRef(false);
-  const loginReplacedRef = useRef(false);
 
   useEffect(() => {
     markStartupNavigationForEagerSync();
@@ -375,23 +375,7 @@ function RootLocationEffects() {
     }
   }, [confirmedUnauthenticated, hasRawUser]);
 
-  // Another tab ended this login. Leave without signing out: the stored login may already
-  // be the next account's.
-  useEffect(() => {
-    if (!loginReplaced) {
-      loginReplacedRef.current = false;
-      return;
-    }
-    if (loginReplacedRef.current) return;
-    loginReplacedRef.current = true;
-    setWorkspaceContext({ slug: null, workspaceId: null });
-    if (location.pathname === '/login') return;
-    void navigate({
-      to: '/login',
-      search: { redirect: getAppCurrentPathWithSearch() },
-      replace: true,
-    });
-  }, [location.pathname, loginReplaced, navigate, setWorkspaceContext]);
+  useLeaveReplacedLogin(Boolean(loginReplaced), electronSignInInProgress || nativeSignInInProgress);
 
   useEffect(() => {
     if (!confirmedUnauthenticated || authInvalidationRef.current) {
