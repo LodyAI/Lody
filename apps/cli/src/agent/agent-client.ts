@@ -1301,13 +1301,16 @@ export class AgentClient {
 
     if (isRootSession && update.sessionUpdate === 'state_update') {
       const previousWork = this.getNativeWork();
-      this.activitySnapshot = mapV2StateUpdateToSnapshot(update);
-      const currentWork = this.getNativeWork();
-      if (previousWork !== currentWork) {
-        this.options.onNativeWorkChanged?.(currentWork);
-      }
+      const nextSnapshot = mapV2StateUpdateToSnapshot(update);
+      this.activitySnapshot = nextSnapshot;
       if (domainEvents.length > 0) {
         await this.sessionRuntime.ingestEvents(domainEvents);
+      }
+      if (this.activitySnapshot === nextSnapshot) {
+        const currentWork = this.getNativeWork();
+        if (previousWork !== currentWork) {
+          this.options.onNativeWorkChanged?.(currentWork);
+        }
       }
       return;
     }
@@ -1803,9 +1806,11 @@ export class AgentClient {
           const previous = this.getNativeWork();
           const domainEvent = upliftV1SessionActivityUpdate(event.update);
           this.activitySnapshot = domainEvent.snapshot;
-          const current = this.getNativeWork();
-          if (previous !== current) this.options.onNativeWorkChanged?.(current);
           await this.sessionRuntime.ingestEvents([domainEvent]);
+          if (this.activitySnapshot === domainEvent.snapshot) {
+            const current = this.getNativeWork();
+            if (previous !== current) this.options.onNativeWorkChanged?.(current);
+          }
         }
         return;
       case 'rateLimits':

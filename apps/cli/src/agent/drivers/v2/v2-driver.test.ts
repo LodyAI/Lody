@@ -875,8 +875,8 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
 
   it('keeps active V2 foreground prompt running when _lody/session/activity_update idle arrives before output and settles only on native state_update', async () => {
     let promptCount = 0;
-    const prompt1Accepted = createDeferred<void>();
-    const prompt2Accepted = createDeferred<void>();
+    const turn1Inserted = createDeferred<void>();
+    const turn2Inserted = createDeferred<void>();
 
     const v2ExtIdleAgent = v2
       .agent({ name: 'kao-v2-ext-idle', version: '2.0.0' })
@@ -894,12 +894,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-ext-idle-sess' }))
       .onRequest(v2.methods.agent.session.prompt, async () => {
         promptCount += 1;
-        if (promptCount === 1) {
-          prompt1Accepted.resolve();
-          return { messageId: 'u-start-race' };
-        }
-        prompt2Accepted.resolve();
-        return { messageId: 'u-mid-turn' };
+        return { messageId: promptCount === 1 ? 'u-start-race' : 'u-mid-turn' };
       })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
@@ -940,11 +935,15 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
 
         let turn1Settled = false;
         const turn1Promise = client
-          .prompt('v2-ext-idle-sess' as ACPSessionId, [{ type: 'text', text: 'first prompt' }])
+          .prompt('v2-ext-idle-sess' as ACPSessionId, [{ type: 'text', text: 'first prompt' }], {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turn1Inserted.resolve();
+            },
+          })
           .finally(() => {
             turn1Settled = true;
           });
-        await prompt1Accepted.promise;
+        await turn1Inserted.promise;
 
         await (
           agentConn.client.notify as (
@@ -986,11 +985,15 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         idleFromExtGate = createDeferred<void>();
         let turn2Settled = false;
         const turn2Promise = client
-          .prompt('v2-ext-idle-sess' as ACPSessionId, [{ type: 'text', text: 'second prompt' }])
+          .prompt('v2-ext-idle-sess' as ACPSessionId, [{ type: 'text', text: 'second prompt' }], {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turn2Inserted.resolve();
+            },
+          })
           .finally(() => {
             turn2Settled = true;
           });
-        await prompt2Accepted.promise;
+        await turn2Inserted.promise;
 
         await agentConn.client.notify(v2.methods.client.session.update, {
           sessionId: 'v2-ext-idle-sess',
@@ -1034,6 +1037,60 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(turn2Res?.stopReason).toBe('end_turn');
         expect(observedChunks).toEqual(['First turn startup answer', 'Mid-turn answer']);
         expect(nativeWorkChanges).toEqual(['running', null]);
+      }
+    );
+  });
+
+  it('settles V2 prompt and updates getNativeWork even when onNativeWorkChanged throws on root state_update', async () => {
+    const turnInserted = createDeferred<void>();
+    const agent = v2
+      .agent({ name: 'v2-callback-throw', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-callback-throw', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-throw-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-throw-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'lody-v2-callback-throw' as SessionId,
+        onNativeWorkChanged: (work) => {
+          if (work === 'background') {
+            throw new Error('native work listener failure');
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const promptPromise = client.prompt(
+          'v2-throw-sess' as ACPSessionId,
+          [{ type: 'text', text: 'run' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turnInserted.resolve();
+            },
+          }
+        );
+        await turnInserted.promise;
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-throw-sess',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'bg-1' }],
+          },
+        });
+
+        const result = await promptPromise;
+        expect(result?.stopReason).toBe('end_turn');
+        expect(client.getNativeWork()).toBe('background');
       }
     );
   });
