@@ -584,10 +584,13 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   const plan = (): Effect.Effect<RecoveryWorkspacePlan, unknown> =>
     Effect.scoped(
       Effect.gen(function* () {
-        const state = yield* rpc(() =>
-          options.client.query(api.e2eeRecoveryVault.replacementState, {})
+        const [state, visible] = yield* Effect.all(
+          [
+            rpc(() => options.client.query(api.e2eeRecoveryVault.replacementState, {})),
+            workspaceList(),
+          ],
+          { concurrency: 'unbounded' }
         );
-        const visible = yield* workspaceList();
         const local = yield* clientRecoveryJournal(options.accountId, check, options.platform);
         const progress = state.current
           ? yield* readWorkspaceRecoveryProgress(local, state.current)
@@ -622,12 +625,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                   : { kind: 'saved' },
           });
         }
-        const [methods, replacingMethods] = yield* Effect.all([
-          state.current ? recovery.methods(state.current, { local }) : Effect.succeed(undefined),
-          state.replacing
-            ? recovery.methods(state.replacing, { isReplacing: true, local })
-            : Effect.succeed(undefined),
-        ]);
+        const [methods, replacingMethods] = yield* Effect.all(
+          [
+            state.current ? recovery.methods(state.current, { local }) : Effect.succeed(undefined),
+            state.replacing
+              ? recovery.methods(state.replacing, { isReplacing: true, local })
+              : Effect.succeed(undefined),
+          ],
+          { concurrency: 'unbounded' }
+        );
         yield* Effect.try({ try: check, catch: recoveryFailure });
         const result: RecoveryWorkspacePlan = {
           ...(methods ? { methods } : {}),
