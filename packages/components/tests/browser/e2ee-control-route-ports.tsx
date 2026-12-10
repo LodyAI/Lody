@@ -32,6 +32,8 @@ export const getIpcServices = () => undefined;
 export const useRecoveryPort = () => null;
 export const useE2eeRecoverySection = () => undefined;
 export const useWorkspaceRecoveryReady = () => undefined;
+export const useE2eeDeviceNotes = () => new Map();
+export const useLocalDeviceLabel = () => undefined;
 export const isElectronRenderer = () => false;
 export const isNativeAppShell = () => false;
 export const setWorkspaceContextAtom = {};
