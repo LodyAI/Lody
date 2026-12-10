@@ -13827,6 +13827,7 @@ export class MessageHandler {
         meta: {
           message: warning.message,
           ...(warning.source ? { source: warning.source } : {}),
+          ...(warning.branch ? { branch: warning.branch } : {}),
         },
       };
       const systemNotice: SessionHistoryInput = {

@@ -3684,6 +3684,7 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseDivergedGuidance": "Votre branche locale et la branche distante ont chacune des commits que l’autre n’a pas. Ce worktree part de la version locale ; faites un pull ou un rebase si vous avez besoin des changements distants.",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed": "Impossible de récupérer la dernière version distante",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailedGuidance": "Lody n’a pas pu récupérer la branche distante ; ce worktree part donc de la version déjà présente sur cette machine et peut ne pas être à jour.",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseOrigin": "Cette conversation a été extraite de {{branch}}",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused": "Créé depuis la branche distante choisie",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "Votre branche locale du même nom contient des commits absents de cette branche distante ; ils ne sont donc pas dans ce worktree.",
   "sessions.tabs.archivedTabs": "Onglets archivés",

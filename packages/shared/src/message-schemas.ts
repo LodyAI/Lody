@@ -3787,6 +3787,7 @@ export const ResumeFromExternalChatHistoryMetaSchema = z.object({
 export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
+  branch: SharedOptionalStringSchema,
 });
 
 export const MessageItemActorSchema = z.object({

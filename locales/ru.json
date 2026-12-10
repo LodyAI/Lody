@@ -3684,6 +3684,7 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseDivergedGuidance": "В локальной и удалённой ветках есть коммиты, которых нет в другой. Этот worktree создан из локальной версии; выполните pull или rebase, если нужны удалённые изменения.",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed": "Не удалось получить последнюю удалённую версию",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailedGuidance": "Lody не удалось загрузить удалённую ветку, поэтому этот worktree создан из версии, которая уже есть на этой машине, и может быть устаревшим.",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseOrigin": "Эта беседа создана из {{branch}}",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused": "Создано из выбранной удалённой ветки",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "В локальной ветке с тем же именем есть коммиты, которых нет в этой удалённой ветке, поэтому их нет в этом worktree.",
   "sessions.tabs.archivedTabs": "Архивные вкладки",

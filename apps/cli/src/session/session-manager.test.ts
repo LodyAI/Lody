@@ -1347,8 +1347,8 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
-    const warnings: string[] = [];
-    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning.message));
+    const warnings: Array<{ message: string; source?: string; branch?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
 
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
@@ -1356,7 +1356,11 @@ describe('SessionManager worktree setup', () => {
     expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
     expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
     expect(warnings).toEqual([
-      'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+      {
+        message: 'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        source: 'localWorktreeBaseFromRemote',
+        branch: 'refs/remotes/origin/main',
+      },
     ]);
     docs.get(sessionId)!.setBaseBranch.mockClear();
     runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);

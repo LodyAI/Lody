@@ -3804,6 +3804,7 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseDivergedGuidance": "Your local branch and its remote each have commits the other does not. This worktree starts from the local version; pull or rebase if you need the remote changes.",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed": "Could not get the latest remote version",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailedGuidance": "Lody could not fetch the remote branch, so this worktree starts from the version already on this machine and may be out of date.",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseOrigin": "This conversation was checked out from {{branch}}",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused": "Started from the remote branch you selected",
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "Your local branch of the same name has commits that are not on this remote branch, so they are not in this worktree.",
   "sessions.tabs.archivedTabs": "Archived tabs",

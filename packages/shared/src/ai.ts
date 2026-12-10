@@ -1591,6 +1591,8 @@ export type ChatFailedMeta = {
 export type AgentWarningMeta = {
   message: string;
   source?: string;
+  /** For local-worktree base notices: the Git ref the worktree started from. */
+  branch?: string;
 };
 
 /** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
