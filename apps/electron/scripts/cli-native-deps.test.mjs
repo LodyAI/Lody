@@ -392,6 +392,8 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       false
     )
     const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'build-id')), true)
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'plugin', 'runtime.js')), true)
     assert.equal(
       distFiles.some((name) => name.startsWith('typescript-')),
       false
@@ -457,7 +459,6 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
           deps.warnings.join('; ')
         );
       }
-      assert.equal(fs.existsSync(req.resolve('quickjs-wasi/quickjs.wasm')), true);
       const eff = await import(req.resolve('effect'));
       assert.ok(eff.Effect);
       for (const subpath of ['effect/Effect', 'effect/http', 'effect/JsonSchema', 'effect/Schema', 'effect/Stream']) {
@@ -694,7 +695,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       assert.equal(/^\s*TypeError:/m.test(sandboxFailProbe.stderr), false, sandboxFailProbe.stderr)
     }
 
-    for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js', 'managed-worker.js']) {
+    for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js']) {
       const workerProbe = spawnSync(
         process.execPath,
         [path.join(stagedSorbetDir, 'dist', workerFile)],
@@ -708,68 +709,6 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       )
       assert.equal(workerProbe.status, 0, workerProbe.stderr)
     }
-
-    const png2x2 = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AP//////////AP//////////j4IP8W2eVPIAAAAASUVORK5CYII=',
-      'base64'
-    )
-    const imageWorker = new Worker(
-      pathToFileURL(path.join(stagedSorbetDir, 'dist', 'image-resize-worker.js')),
-      { execArgv: [] }
-    )
-    try {
-      const resizeMsg = await new Promise((resolve, reject) => {
-        imageWorker.once('message', resolve)
-        imageWorker.once('error', reject)
-        imageWorker.postMessage({
-          inputBytes: new Uint8Array(png2x2),
-          mimeType: 'image/png',
-          options: { maxWidth: 1, maxHeight: 1 }
-        })
-      })
-      assert.equal(resizeMsg?.type, 'pi:image-resize-response')
-      assert.equal(resizeMsg?.result?.wasResized, true)
-      assert.equal(resizeMsg?.result?.width, 1)
-      assert.equal(resizeMsg?.result?.height, 1)
-    } finally {
-      await imageWorker.terminate()
-    }
-
-    const codemodeWorker = await readFile(
-      path.join(stagedSorbetDir, 'dist', 'codemode-worker.js'),
-      'utf8'
-    )
-    assert.equal(codemodeWorker.includes('import.meta'), false)
-    assert.equal(/from\s*["']\./.test(codemodeWorker), false)
-    const quickjsWasmBytes = await readFile(
-      path.join(stagedSorbetDir, 'node_modules', 'quickjs-wasi', 'quickjs.wasm')
-    )
-    const codemodeThread = new Worker(
-      new URL(`data:text/javascript;base64,${Buffer.from(codemodeWorker).toString('base64')}`),
-      {
-        execArgv: [],
-        workerData: {
-          wasm: new WebAssembly.Module(quickjsWasmBytes),
-          interrupt: new SharedArrayBuffer(4),
-          memoryLimitBytes: 16 * 1024 * 1024,
-          tools: [],
-          globals: [],
-          store: {},
-          code: 'return 21 * 2;'
-        }
-      }
-    )
-    try {
-      const cmMsg = await new Promise((resolve, reject) => {
-        codemodeThread.once('message', resolve)
-        codemodeThread.once('error', reject)
-      })
-      assert.equal(cmMsg?.type, 'done')
-      assert.equal(cmMsg?.ok, true)
-      assert.equal(cmMsg?.value, '42')
-    } finally {
-      await codemodeThread.terminate()
-    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -778,7 +717,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector and sandbox-runtime vendor assets per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.41'
+    const version = '0.1.0-alpha.43'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })
     await writeFile(path.join(emptySourceRoot, 'package.json'), JSON.stringify({ name: 'empty' }))

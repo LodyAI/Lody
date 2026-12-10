@@ -539,16 +539,15 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     'package.json',
     path.join('dist', 'stdio-cli.js'),
     path.join('dist', 'acp-service.js'),
-    path.join('dist', 'managed-worker.js'),
+    path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
-    path.join('dist', 'codemode-worker.js'),
     path.join('dist', 'plugin', 'codemode.js'),
+    path.join('dist', 'plugin', 'runtime.js'),
     path.join('node_modules', 'effect', 'package.json'),
     path.join('node_modules', '@anthropic-ai', 'sandbox-runtime', 'dist', 'index.js'),
     path.join('node_modules', '@anthropic-ai', 'sandbox-runtime', 'dist', 'sandbox', 'index.js'),
-    path.join('node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm'),
-    path.join('node_modules', 'quickjs-wasi', 'quickjs.wasm')
+    path.join('node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm')
   ]
   for (const relativePath of requiredPaths) {
     if (!fs.existsSync(path.join(packedSorbetDir, relativePath))) {
