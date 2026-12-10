@@ -19,6 +19,10 @@ identity, so a revoked identity, or an interrupted or partial replacement, resto
 or resumes on its replacement. A retained ordinary offer whose identity the verified
 history shows lost fails as access loss and is never restored onto.
 
+`open-key-round.ts` is the only schedule for the background key round after an open; the
+portable runtime and the desktop main process both run on it. Hosts own the slot and the
+round, and a round never opens a workspace.
+
 Remote CLI pairing requires an active non-guest personal device and the retained
 verified ledger. Persist command and admission originals per installation before
 network dispatch; retries reuse them and terminal retirement archives them.
