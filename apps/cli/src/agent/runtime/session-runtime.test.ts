@@ -217,21 +217,25 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and bounded shutd
           kind: 'activity_changed',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'running', background: [] },
+          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'running', background: [] },
+          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: childSessionScope(rootSessionScope(wire1), child1),
           snapshot: { state: 'idle', background: [] },
+          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: rootSessionScope(detachedWire),
           snapshot: { state: 'idle', background: [] },
+          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
@@ -240,11 +244,13 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and bounded shutd
             state: 'idle',
             background: [{ kind: 'subagent', id: 'sub-1', title: 'Researcher' }],
           },
+          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'idle', background: [] },
+          settlesForegroundTurn: true,
         });
 
         yield* TestClock.adjust(0);
@@ -408,11 +414,13 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
               kind: 'activity_changed',
               scope: subScope,
               snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
+              settlesForegroundTurn: true,
             });
             yield* rt.ingestEvent({
               kind: 'activity_changed',
               scope,
               snapshot: { state: 'idle', stopReason: 'max_tokens', background: [] },
+              settlesForegroundTurn: true,
             });
             return { status: 'inserted' as const, messageId: 'msg-fast-1' };
           }),
@@ -524,6 +532,7 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
           kind: 'activity_changed',
           scope,
           snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
+          settlesForegroundTurn: true,
         });
         yield* Fiber.await(turnFiber);
 
@@ -620,5 +629,53 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
       role: 'user',
       messageId: 'other-user-msg',
     });
+  });
+
+  it('updates activityRef without settling active submitForegroundTurn when settlesForegroundTurn is false', async () => {
+    const rootId = asAgentWireSessionId('v2-turn-ext-idle');
+    const scope = rootSessionScope(rootId);
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession(rootId);
+        const insertedGate = yield* Deferred.make<void>();
+
+        const turnFiber = yield* Effect.forkChild(
+          rt.submitForegroundTurn({
+            scope,
+            submitEffect: Effect.succeed({ status: 'inserted' as const, messageId: 'msg-ext-1' }),
+            onOutcome: () => Deferred.succeed(insertedGate, undefined).pipe(Effect.asVoid),
+          })
+        );
+
+        yield* Deferred.await(insertedGate);
+        yield* rt.ingestEvent({
+          kind: 'activity_changed',
+          scope,
+          snapshot: { state: 'running', background: [] },
+          settlesForegroundTurn: true,
+        });
+        yield* rt.ingestEvent({
+          kind: 'activity_changed',
+          scope,
+          snapshot: { state: 'idle', background: [] },
+          settlesForegroundTurn: false,
+        });
+
+        expect(rt.activityRef.value).toEqual({ state: 'idle', background: [] });
+        expect(turnFiber.pollUnsafe()).toBeUndefined();
+
+        yield* rt.ingestEvent({
+          kind: 'activity_changed',
+          scope,
+          snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
+          settlesForegroundTurn: true,
+        });
+        return yield* Fiber.join(turnFiber);
+      }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer('lody-turn-ext-idle')))
+    );
+
+    expect(outcome).toEqual({ state: 'idle', stopReason: 'end_turn', background: [] });
   });
 });

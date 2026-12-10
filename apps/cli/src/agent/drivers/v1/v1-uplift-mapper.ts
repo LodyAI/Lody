@@ -351,7 +351,11 @@ export const upliftV1SessionNotification = (
   }
 };
 
-/** Uplift a V1 `_lody/session/activity_update` into an `activity_changed` domain event. */
+/**
+ * Uplift a `_lody/session/activity_update` extension notification into an
+ * `activity_changed` domain event. Extension activity notifications update
+ * session state only and never settle an active foreground turn.
+ */
 export const upliftV1SessionActivityUpdate = (
   update: LodySessionActivityUpdate
 ): Extract<AgentDomainEvent, { readonly kind: 'activity_changed' }> => {
@@ -364,6 +368,7 @@ export const upliftV1SessionActivityUpdate = (
     scope: rootSessionScope(asAgentWireSessionId(update.sessionId)),
     snapshot:
       update.state === 'idle' ? { state: 'idle', background } : { state: update.state, background },
+    settlesForegroundTurn: false,
   };
 };
 

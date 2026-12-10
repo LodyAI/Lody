@@ -491,6 +491,7 @@ export const mapV2SessionNotification = (
           kind: 'activity_changed',
           scope,
           snapshot: mapV2StateUpdateToSnapshot(update),
+          settlesForegroundTurn: true,
         },
       ];
 

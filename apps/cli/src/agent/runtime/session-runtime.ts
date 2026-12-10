@@ -529,7 +529,7 @@ export class AgentSessionRuntime extends Context.Service<
         if (!areActivitySnapshotsEqual(prev, event.snapshot)) {
           yield* SubscriptionRef.set(activityRef, event.snapshot);
         }
-        if (event.snapshot.state === 'idle') {
+        if (event.snapshot.state === 'idle' && event.settlesForegroundTurn) {
           const settled = yield* Ref.modify(foregroundTurnRef, (state) =>
             state._tag === 'Active' && state.sessionId === event.scope.sessionId
               ? ([state.deferred, { _tag: 'Idle' as const }] as const)

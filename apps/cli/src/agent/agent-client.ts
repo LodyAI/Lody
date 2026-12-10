@@ -1298,20 +1298,24 @@ export class AgentClient {
     );
 
     const domainEvents = mapV2SessionNotification(params, () => resolvedScope);
+
+    if (isRootSession && update.sessionUpdate === 'state_update') {
+      const previousWork = this.getNativeWork();
+      this.activitySnapshot = mapV2StateUpdateToSnapshot(update);
+      const currentWork = this.getNativeWork();
+      if (previousWork !== currentWork) {
+        this.options.onNativeWorkChanged?.(currentWork);
+      }
+      if (domainEvents.length > 0) {
+        await this.sessionRuntime.ingestEvents(domainEvents);
+      }
+      return;
+    }
+
     const transitions =
       domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
 
     if (isRootSession) {
-      if (update.sessionUpdate === 'state_update') {
-        const previousWork = this.getNativeWork();
-        this.activitySnapshot = mapV2StateUpdateToSnapshot(update);
-        const currentWork = this.getNativeWork();
-        if (previousWork !== currentWork) {
-          this.options.onNativeWorkChanged?.(currentWork);
-        }
-        return;
-      }
-
       if (update.sessionUpdate === 'usage_update') {
         this.handleUsageUpdate(update);
         return;

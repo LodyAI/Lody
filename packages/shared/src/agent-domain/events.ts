@@ -215,6 +215,13 @@ export type AgentDomainEvent =
       readonly kind: 'activity_changed';
       readonly scope: SessionScope;
       readonly snapshot: SessionActivitySnapshot;
+      /**
+       * Whether an `idle` snapshot from this event may settle an active foreground turn.
+       * True for authoritative ACP v2 `state_update` transitions; false for advisory
+       * session-activity notifications (such as `_lody/session/activity_update`), which
+       * update session activity state without signaling turn completion.
+       */
+      readonly settlesForegroundTurn: boolean;
     }
   | DomainMessageUpsertedEvent
   | {
