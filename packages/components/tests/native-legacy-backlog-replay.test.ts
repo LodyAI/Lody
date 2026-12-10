@@ -106,7 +106,14 @@ class FakeMainHarness {
     readonly workspaceId: string;
     readonly source: string;
     readonly restart?: boolean;
-  }) => void;
+  }) => void | Promise<void>;
+  onSettleLegacyBacklog?: (input: {
+    readonly workspaceId: string;
+    readonly source: string;
+    readonly key: string;
+    readonly outcome: SettledOutcome;
+  }) => Promise<void>;
+  onReadDocPath?: (docId: string, path: readonly (string | number)[]) => Promise<void>;
   onSessionVersion?: (docId: string) => Promise<{
     readonly pulled: boolean;
     readonly version: Readonly<Record<string, number>>;
@@ -174,7 +181,7 @@ class FakeMainHarness {
     }) => {
       NativeLegacyBacklogBeginSchema.parse(input);
       this.begins.push({ ...input });
-      this.duringBegin?.(input);
+      await this.duringBegin?.(input);
       const key = this.claimKey(input.workspaceId, input.source);
       if (this.activeClaims.has(key)) return null;
       const claimId = (this.nextClaimId += 1);
@@ -192,6 +199,7 @@ class FakeMainHarness {
     }) => {
       const claimKey = this.claimKey(input.workspaceId, input.source);
       if (!this.activeClaims.has(claimKey)) throw new Error('native_backlog_claim_missing');
+      await this.onSettleLegacyBacklog?.(input);
       this.getSettledMap(input.workspaceId, input.source).set(input.key, input.outcome);
     },
     endLegacyBacklog: async (input: { workspaceId: string; source: string }) => {
@@ -220,6 +228,7 @@ class FakeMainHarness {
       docId: string;
       path: readonly (string | number)[];
     }) => {
+      await this.onReadDocPath?.(input.docId, input.path);
       if (input.path[0] === 'mq') {
         return { value: [...(this.mqByDocId.get(input.docId) ?? [])], roomTxId: 1 };
       }
@@ -1752,6 +1761,244 @@ describe('the desktop replay of legacy Loro and shared browser Roost IndexedDB b
     ).toBe(true);
     expect(
       activeHarness.settledBySource.get(`${workspaceId}\0${loroSource}`)?.has(LEGACY_BACKLOG_DONE)
+    ).toBe(true);
+  });
+
+  it('catches T1 arriving during beginLegacyBacklog on an already roost-replica-done source before Phase 3 runs', async () => {
+    const workspaceId = 'ws-t1-during-begin' as WorkspaceId;
+    const sessionId = 's-race' as SessionId;
+    const docId = `session-${sessionId}`;
+    const bucketId = 'lody-streams';
+    const roostDbName = roostReplicaDbName('user-1', workspaceId);
+    const roostSource = formatRendererRoostSource(roostDbName);
+
+    activeHarness.seedSettled(workspaceId, roostSource, [LEGACY_ROOST_BACKLOG_DONE]);
+    let injected = false;
+    activeHarness.duringBegin = async (input) => {
+      if (input.source === roostSource && !input.restart && !injected) {
+        injected = true;
+        markLegacyRoostUse(roostDbName);
+        await seedLegacyRoostDatabase({
+          dbName: roostDbName,
+          workspaceId,
+          sessionId,
+          bucketId,
+          write: async ({ history }) => {
+            await history.accept(
+              {
+                kind: 'message',
+                businessId: 'u-race-t1',
+                segmentId: 'primary',
+                parents: [],
+                content: fromApplicationJson(makeUserTurn('u-race-t1', 'raced during begin')),
+              },
+              { seal: true }
+            );
+          },
+        });
+      }
+    };
+    activeHarness.onWaitForRemote = async (timeoutMs) => timeoutMs > 1;
+
+    const rounds: Array<readonly string[]> = [];
+    const final = await replayRendererLegacyBacklog({
+      workspaceId,
+      replicaName: `lody-loro-repo-db-${workspaceId}:primary`,
+      roostDbName,
+      bucketId: () => bucketId,
+      gatewayOrigins: [],
+      storage: createInMemoryStorage({
+        docs: new Map([[docId, createLoroDocWithQueuedInput('q-race', 'u-race-t1')]]),
+      }) as never,
+      docCursors: { load: async () => null, save: async () => {} },
+      meta: createEmptyReplayMeta(),
+      signal: new AbortController().signal,
+      onRound: (round) => rounds.push([...round.deferred]),
+    });
+
+    expect(rounds).toEqual([['roost-restart', `session:${docId}`], []]);
+    expect(final?.deferred).toEqual([]);
+    expect(activeHarness.roostAcceptHistory.map((item) => item.turn.id)).toEqual(['u-race-t1']);
+    expect(activeHarness.appliedPatches).toEqual([]);
+    expect(activeHarness.mqByDocId.get(docId)).toBeUndefined();
+    expect(readLegacyRoostUse(roostDbName)).toBeNull();
+    expect(
+      activeHarness.settledBySource
+        .get(`${workspaceId}\0${roostSource}`)
+        ?.has(LEGACY_ROOST_BACKLOG_DONE)
+    ).toBe(true);
+  });
+
+  it('performs zero post-abort mutating or settle IPC writes when signal aborts mid-readTurns or mid-readPathAt', async () => {
+    const wsRoost = 'ws-abort-read-turns' as WorkspaceId;
+    const sRoost = 's-mid-read' as SessionId;
+    const roostDbName = roostReplicaDbName('user-1', wsRoost);
+    const baseUser = makeUserTurn('u-mid', 'hello', { status: 'pending' });
+    const nextUser = makeUserTurn('u-mid', 'hello', { status: 'handled' });
+    const assistant = makeAssistantPermissionTurn('a-mid', 'req-mid');
+    activeHarness.seedRoostTurn(sRoost, baseUser);
+    activeHarness.seedRoostTurn(sRoost, assistant);
+    await seedLegacyRoostDatabase({
+      dbName: roostDbName,
+      workspaceId: wsRoost,
+      sessionId: sRoost,
+      bucketId: 'lody-streams',
+      write: async ({ history, confirmPending }) => {
+        const primary = await history.accept(
+          {
+            kind: 'message',
+            businessId: 'u-mid',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(baseUser),
+          },
+          { seal: true }
+        );
+        await confirmPending();
+        await history.acceptState({
+          businessId: 'u-mid',
+          primaryTurnId: primary.turnId,
+          suffix: 'mid-state',
+          content: fromApplicationJson(nextUser),
+          parents: [],
+          seal: true,
+        });
+        await history.respondPermission({
+          requestId: 'req-mid',
+          assistantBusinessId: 'a-mid',
+          outcome: fromApplicationJson({ outcome: 'selected', optionId: 'allow' }),
+          parents: [],
+        });
+      },
+    });
+
+    const roostAbort = new AbortController();
+    const postAbortSettles: string[] = [];
+    activeHarness.onSettleLegacyBacklog = async (input) => {
+      if (roostAbort.signal.aborted) postAbortSettles.push(input.key);
+    };
+    activeHarness.onRoostReadTurns = async (_sid, turnIds) => {
+      roostAbort.abort();
+      return turnIds.map((id) => ({
+        state: 'ready' as const,
+        turn: structuredClone(id === 'a-mid' ? assistant : baseUser),
+      }));
+    };
+
+    const abortedRoost = await replayRendererLegacyBacklog({
+      workspaceId: wsRoost,
+      replicaName: `lody-loro-repo-db-${wsRoost}:primary`,
+      roostDbName,
+      bucketId: () => 'lody-streams',
+      gatewayOrigins: [],
+      storage: createInMemoryStorage() as never,
+      docCursors: { load: async () => null, save: async () => {} },
+      meta: createEmptyReplayMeta(),
+      signal: roostAbort.signal,
+    });
+
+    expect(abortedRoost).toBeUndefined();
+    expect(activeHarness.roostReplaceHistory).toEqual([]);
+    expect(activeHarness.roostPermissionHistory).toEqual([]);
+    expect(postAbortSettles).toEqual([]);
+    expect(activeHarness.activeClaims.size).toBe(0);
+
+    const wsLoro = 'ws-abort-read-path' as WorkspaceId;
+    const docId = 'session-s-loro-mid';
+    const loroAbort = new AbortController();
+    const loroPostAbortSettles: string[] = [];
+    activeHarness.onRoostReadTurns = undefined;
+    activeHarness.onSettleLegacyBacklog = async (input) => {
+      if (loroAbort.signal.aborted) loroPostAbortSettles.push(input.key);
+    };
+    activeHarness.onReadDocPath = async (targetDocId, path) => {
+      if (targetDocId === docId && path[0] === 'mq') {
+        loroAbort.abort();
+      }
+    };
+
+    const abortedLoro = await replayRendererLegacyBacklog({
+      workspaceId: wsLoro,
+      replicaName: `lody-loro-repo-db-${wsLoro}:primary`,
+      roostDbName: roostReplicaDbName('user-1', wsLoro),
+      bucketId: () => 'lody-streams',
+      gatewayOrigins: [],
+      storage: createInMemoryStorage({
+        docs: new Map([[docId, createLoroDocWithQueuedInput('q-mid', 'u-missing')]]),
+      }) as never,
+      docCursors: { load: async () => null, save: async () => {} },
+      meta: createEmptyReplayMeta(),
+      signal: loroAbort.signal,
+    });
+
+    expect(abortedLoro).toBeUndefined();
+    expect(activeHarness.appliedPatches).toEqual([]);
+    expect(loroPostAbortSettles).toEqual([]);
+    expect(activeHarness.activeClaims.size).toBe(0);
+  });
+
+  it('defers and retries cleanly when settling LEGACY_ROOST_BACKLOG_DONE fails transiently', async () => {
+    const workspaceId = 'ws-settle-done-retry' as WorkspaceId;
+    const sessionId = 's-settle' as SessionId;
+    const docId = `session-${sessionId}`;
+    const roostDbName = roostReplicaDbName('user-1', workspaceId);
+    const roostSource = formatRendererRoostSource(roostDbName);
+
+    await seedLegacyRoostDatabase({
+      dbName: roostDbName,
+      workspaceId,
+      sessionId,
+      bucketId: 'lody-streams',
+      write: async ({ history }) => {
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: 'u-settle-1',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(makeUserTurn('u-settle-1', 'turn before done settle')),
+          },
+          { seal: true }
+        );
+      },
+    });
+
+    let doneSettleAttempts = 0;
+    activeHarness.onSettleLegacyBacklog = async (input) => {
+      if (input.source === roostSource && input.key === LEGACY_ROOST_BACKLOG_DONE) {
+        doneSettleAttempts += 1;
+        if (doneSettleAttempts === 1) throw new Error('ENGINE_STARTING');
+      }
+    };
+    activeHarness.onWaitForRemote = async (timeoutMs) => timeoutMs > 1;
+
+    const rounds: Array<readonly string[]> = [];
+    const final = await replayRendererLegacyBacklog({
+      workspaceId,
+      replicaName: `lody-loro-repo-db-${workspaceId}:primary`,
+      roostDbName,
+      bucketId: () => 'lody-streams',
+      gatewayOrigins: [],
+      storage: createInMemoryStorage({
+        docs: new Map([[docId, createLoroDocWithQueuedInput('q-settle', 'u-settle-other')]]),
+      }) as never,
+      docCursors: { load: async () => null, save: async () => {} },
+      meta: createEmptyReplayMeta(),
+      signal: new AbortController().signal,
+      onRound: (round) => rounds.push([...round.deferred]),
+    });
+
+    expect(rounds).toEqual([['roost-restart', `session:${docId}`], []]);
+    expect(doneSettleAttempts).toBe(2);
+    expect(final?.deferred).toEqual([]);
+    expect(activeHarness.roostAcceptHistory.map((item) => item.turn.id)).toEqual(['u-settle-1']);
+    expect(activeHarness.mqByDocId.get(docId)).toEqual([
+      { id: 'q-settle', userTurnId: 'u-settle-other', text: 'queued body' },
+    ]);
+    expect(
+      activeHarness.settledBySource
+        .get(`${workspaceId}\0${roostSource}`)
+        ?.has(LEGACY_ROOST_BACKLOG_DONE)
     ).toBe(true);
   });
 });

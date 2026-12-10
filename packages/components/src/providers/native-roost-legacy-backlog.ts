@@ -240,7 +240,13 @@ export async function replayLegacyRoostBacklog(
   input: ReplayLegacyRoostBacklogInput
 ): Promise<LegacyBacklogReplay> {
   const result: LegacyBacklogReplay = { written: 0, refused: [], deferred: [], unrecognized: [] };
-  if (input.signal?.aborted || input.progress.settled.has(LEGACY_ROOST_BACKLOG_DONE)) return result;
+  if (input.signal?.aborted) return result;
+  if (input.progress.settled.has(LEGACY_ROOST_BACKLOG_DONE)) {
+    if (input.canSettleDone && !input.canSettleDone()) {
+      result.deferred.push('roost-restart');
+    }
+    return result;
+  }
 
   const tryFinishDone = async (): Promise<void> => {
     if (input.signal?.aborted || result.deferred.length > 0) return;
@@ -249,7 +255,11 @@ export async function replayLegacyRoostBacklog(
       return;
     }
     if (!input.onlySessions) {
-      await input.progress.settle(LEGACY_ROOST_BACKLOG_DONE, 'written');
+      try {
+        await input.progress.settle(LEGACY_ROOST_BACKLOG_DONE, 'written');
+      } catch {
+        if (!input.signal?.aborted) result.deferred.push('roost-restart');
+      }
     }
   };
 
@@ -458,8 +468,10 @@ export async function replayLegacyRoostBacklog(
         }
         try {
           await settleSuperseded();
+          if (input.signal?.aborted) return 'deferred';
           await input.progress.settle(key, 'refused');
         } catch {
+          if (input.signal?.aborted) return 'deferred';
           result.deferred.push(key);
           return 'deferred';
         }
@@ -587,6 +599,7 @@ export async function replayLegacyRoostBacklog(
             const status = await settleItem(itemKey, async () => {
               if (deferredBusinessIds.has(assistantBusinessId)) return 'defer';
               const [target] = await port.readTurns([assistantBusinessId]);
+              if (input.signal?.aborted) return 'defer';
               if (target?.state === 'unavailable') return 'defer';
               if (target?.state !== 'ready') return 'skipped';
               const applied = await port.respondPermission(
@@ -608,6 +621,7 @@ export async function replayLegacyRoostBacklog(
             async () => {
               if (deferredBusinessIds.has(businessId)) return 'defer';
               const [target] = await port.readTurns([businessId]);
+              if (input.signal?.aborted) return 'defer';
               if (target?.state === 'unavailable') return 'defer';
               if (target?.state !== 'ready') return 'skipped';
               if (jsonValuesEqual(target.turn, content)) return 'skipped';

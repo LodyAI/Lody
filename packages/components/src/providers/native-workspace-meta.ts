@@ -828,14 +828,15 @@ export async function replayRendererLegacyBacklog(input: {
       ...(typeof api.roostSync === 'function' && typeof api.roostReadTurns === 'function'
         ? {
             hasTurn: async (docId: string, turnId: string) => {
-              if (!isNativeSessionDocId(docId)) return undefined;
+              if (signal.aborted || !isNativeSessionDocId(docId)) return undefined;
               let supported = false;
               try {
                 supported = await checkRoostSupported();
               } catch {
+                if (signal.aborted) return undefined;
                 throw new Error('native_roost_pull_incomplete');
               }
-              if (!supported) return undefined;
+              if (signal.aborted || !supported) return undefined;
               const cached = roostPulledDocs.get(docId);
               if (cached === 'non-roost') return undefined;
               const sessionId = docId.slice(SESSION_DOC_PREFIX.length) as SessionId;
@@ -845,6 +846,7 @@ export async function replayRendererLegacyBacklog(input: {
                 try {
                   pulled = await port.sync({ pullOnly: true });
                 } catch (error) {
+                  if (signal.aborted) return undefined;
                   const message = String((error as Error | undefined)?.message ?? error);
                   if (message.includes('native_roost_session_mismatch')) {
                     roostPulledDocs.set(docId, 'non-roost');
@@ -852,17 +854,21 @@ export async function replayRendererLegacyBacklog(input: {
                   }
                   throw new Error('native_roost_pull_incomplete');
                 }
+                if (signal.aborted) return undefined;
                 if (!pulled) throw new Error('native_roost_pull_incomplete');
                 roostPulledDocs.set(docId, 'pulled');
               }
+              if (signal.aborted) return undefined;
               try {
                 const [read] = await port.readTurns([turnId]);
+                if (signal.aborted) return undefined;
                 if (read?.state === 'unavailable') {
                   roostPulledDocs.delete(docId);
                   throw new Error('native_roost_pull_incomplete');
                 }
                 return read?.state === 'ready';
               } catch (error) {
+                if (signal.aborted) return undefined;
                 const message = String((error as Error | undefined)?.message ?? error);
                 if (message.includes('native_roost_session_mismatch')) {
                   roostPulledDocs.set(docId, 'non-roost');

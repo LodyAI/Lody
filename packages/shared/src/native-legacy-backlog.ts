@@ -378,9 +378,11 @@ export async function replayLegacyBacklog(input: {
     if (signal?.aborted || progress.settled.has(key)) return;
     try {
       const outcome = await write();
+      if (signal?.aborted) return;
       if (outcome === 'written') result.written += 1;
       await progress.settle(key, outcome);
     } catch (error) {
+      if (signal?.aborted) return;
       if (!isPermanentReplayRefusal(error)) {
         result.deferred.push(key);
         return;
@@ -394,6 +396,7 @@ export async function replayLegacyBacklog(input: {
   };
 
   const meta = runNonSession && (!scope || scope.meta) ? await confirmed.meta() : undefined;
+  if (signal?.aborted) return result;
   if (meta) {
     const delta = new FlockClass();
     delta.importJson(unconfirmedFlock(meta.flock, meta.confirmed));
@@ -419,6 +422,7 @@ export async function replayLegacyBacklog(input: {
         if (doc.exists === false) await ports.commitMeta({ kind: 'delete-doc', docId });
         else {
           if (doc.exists) await ports.commitMeta({ kind: 'ensure-doc', docId });
+          if (signal?.aborted) return 'skipped';
           if (Object.keys(doc.patch).length)
             await ports.commitMeta({ kind: 'upsert-doc', docId, patch: doc.patch });
         }
@@ -440,7 +444,7 @@ export async function replayLegacyBacklog(input: {
       if (!input.ownsFlock(flockDocId) || (scope && !scope.flocks.has(flockDocId))) continue;
       await item(`flock:${flockDocId}`, async () => {
         const replica = await confirmed.flock(flockDocId);
-        if (!replica) return 'skipped';
+        if (signal?.aborted || !replica) return 'skipped';
         const bundle = unconfirmedFlock(replica.flock, replica.confirmed);
         if (Object.keys(bundle.entries).length === 0) return 'skipped';
         await ports.commitFlock(flockDocId, new TextEncoder().encode(JSON.stringify(bundle)));
@@ -456,8 +460,10 @@ export async function replayLegacyBacklog(input: {
     if (!session && (!runNonSession || !input.isReplicaDoc(docId))) continue;
     if ((scope && !scope.docs.has(docId)) || progress.settled.has(`session:${docId}`)) continue;
     const doc = await storage.loadDoc(docId);
+    if (signal?.aborted) return result;
     if (!doc) continue;
     const known = await confirmed.doc(docId);
+    if (signal?.aborted) return result;
     if (covers(new Map(doc.oplogVersion().toJSON()), known)) continue;
     if (!session) {
       await item(`doc:${docId}`, async () => {
@@ -474,6 +480,7 @@ export async function replayLegacyBacklog(input: {
     try {
       engine = await ports.sessionVersion(docId);
     } catch {}
+    if (signal?.aborted) return result;
     const confirmedPeers = new Map(
       Object.entries(known ?? {}).filter(
         (entry): entry is [string, number] => typeof entry[1] === 'number'
@@ -497,29 +504,32 @@ export async function replayLegacyBacklog(input: {
     const engineHas = async (turnId: string) => {
       if (ports.hasTurn) {
         const found = await ports.hasTurn(docId, turnId);
-        if (found) return true;
+        if (found || signal?.aborted) return true;
       }
       return (present ??= await engineTurnIds(port)).has(turnId);
     };
     for (const turn of list(local.history)) {
+      if (signal?.aborted) return result;
       const turnId = idOf(turn);
       if (!turnId) continue;
       const before = baseTurns.get(turnId);
       if (!before) {
         await item(`turn:${docId}:${turnId}`, async () => {
-          if (await engineHas(turnId)) return 'skipped';
+          if ((await engineHas(turnId)) || signal?.aborted) return 'skipped';
           await commands.appendTurn(turn as never);
           return 'written';
         });
         continue;
       }
       const answers = newPermissionAnswers(before, turn);
-      for (const [requestId, outcome] of answers)
+      for (const [requestId, outcome] of answers) {
+        if (signal?.aborted) return result;
         await item(`permission:${docId}:${requestId}`, async () =>
           (await commands.respondPermission(requestId, outcome as never, { turnId }))
             ? 'written'
             : 'skipped'
         );
+      }
       if (!answers.length && JSON.stringify(before) !== JSON.stringify(turn))
         result.unrecognized.push(`turn:${docId}:${turnId}`);
     }
@@ -527,9 +537,11 @@ export async function replayLegacyBacklog(input: {
     for (const [key, value] of Object.entries(
       (local.humanInputReceipts ?? {}) as Record<string, unknown>
     )) {
+      if (signal?.aborted) return result;
       if (JSON.stringify(baseReceipts[key]) === JSON.stringify(value)) continue;
       await item(`receipt:${docId}:${key}`, async () => {
         const { roomTxId } = await port.readPathAt(['humanInputReceipts']);
+        if (signal?.aborted) return 'skipped';
         await port.applyPatch([{ op: 'set', path: ['humanInputReceipts', key], value }], {
           mode: 'rebase',
           base_room_tx_id: roomTxId,
@@ -539,13 +551,16 @@ export async function replayLegacyBacklog(input: {
     }
     const baseQueue = new Set(list(base.mq).map(idOf));
     for (const queued of list(local.mq)) {
+      if (signal?.aborted) return result;
       const queuedId = idOf(queued);
       if (!queuedId || baseQueue.has(queuedId)) continue;
       await item(`queued:${docId}:${queuedId}`, async () => {
         const turnId = typeof queued.userTurnId === 'string' ? queued.userTurnId : queuedId;
         if ((await engineHas(turnId)) || (queuedId !== turnId && (await engineHas(queuedId))))
           return 'skipped';
+        if (signal?.aborted) return 'skipped';
         const current = await port.readPathAt(['mq']);
+        if (signal?.aborted) return 'skipped';
         if (list(current.value).some((entry) => idOf(entry) === queuedId)) return 'skipped';
         await port.applyPatch(
           [
