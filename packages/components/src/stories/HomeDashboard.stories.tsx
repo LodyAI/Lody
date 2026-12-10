@@ -70,14 +70,11 @@ export const NoAgentsRunning: Story = {
 };
 
 /**
- * The 5-hour window is nearly spent; the Codex reset the forecast knows about sits beside it. In
- * the half tile two meters no longer fit, so the week's reset reads as a countdown ("Weekly in
- * 20h") in the head.
+ * The 5-hour window is nearly spent, shown beside the weekly window with both reset times.
  */
 export const NowNearReset: Story = {
   args: {
     usage: homeWeekUsageFixture('nearReset'),
-    forecast: { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' },
   },
 };
 
@@ -149,7 +146,6 @@ export const LandingFirstAgent: Story = landingAt('100vh', { now: homeNowFixture
  */
 export const LandingShortWindow: Story = landingAt('620px', {
   usage: homeWeekUsageFixture('nearReset'),
-  forecast: { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' },
 });
 
 type MotionArgs = typeof FOCUS_TUNING;

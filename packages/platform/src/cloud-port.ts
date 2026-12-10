@@ -36,7 +36,7 @@ export interface CloudSessionSharingPort {
   getResult(
     input: Pick<
       SessionShareRequestInput,
-      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryPublicKey'
+      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryXWingPublicKey'
     > & { shareRequestId: string }
   ): Promise<SessionShareRequestResult>;
 }

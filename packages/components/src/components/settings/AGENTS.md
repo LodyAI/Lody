@@ -71,11 +71,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   `--lody-font-ligatures` for conversation, code, and tool output.
 - Quota UI requires Core `rateLimits`; refresh also requires `query: true`.
   Keep cached values while the shared Provider RPC refreshes.
-- Provider rows show identity, read-only remaining quota, a direct flat forecast
-  action, and a persistent Provider `…` menu. The forecast action opens its dialog
-  in one step; no quota-details interstitial or forecast probability belongs in
-  the overview. Listing rows does not fetch forecasts:
-  [../codex-reset/AGENTS.md](../codex-reset/AGENTS.md).
+- Provider rows show identity, read-only remaining quota, and a persistent
+  Provider `…` menu. No quota-details interstitial belongs in the overview;
+  remaining windows stay visible directly in the row.
 - The usage share card is a fixed-format report, not a second `ChatShareCard`:
   fixed aspects, period = page range, headline = range total.
   Derive numbers through `usage-share-stats.ts` (stamp the metric on stats,

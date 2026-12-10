@@ -789,16 +789,6 @@ export interface SessionChatInputAreaProps {
   /** Subscription limits already resolved from this session's machine Flock data. */
   rateLimits?: MachineRateLimits;
   quotaConfig?: AgentConfigMeta;
-  /**
-   * Whether to offer the third-party Codex reset forecast, resolved by the
-   * container from `canShowCodexResetForecast` with the session's full
-   * `AgentConfigMeta`. It must be decided there, not here: this component only
-   * sees `cliType`/`agentType`, which cannot tell a first-party Codex provider
-   * from a Codex-compatible one pointed at another vendor via env or brand.
-   * Defaults to hidden, so a container that has not resolved its config yet
-   * never shows an OpenAI forecast beside someone else's quota.
-   */
-  showCodexResetForecast?: boolean;
   isContextCompacting?: boolean;
   /** Dynamic config option selectors from the agent's configOptions. */
   configOptionSelectors?: AcpConfigOptionSelector[];
@@ -941,7 +931,6 @@ export const SessionChatInputArea = memo(
       modelOptions,
       rateLimits,
       quotaConfig,
-      showCodexResetForecast = false,
       isContextCompacting = false,
       configOptionSelectors,
       configOptionValues,
@@ -3182,7 +3171,6 @@ export const SessionChatInputArea = memo(
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
-          showCodexResetForecast={showCodexResetForecast}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>

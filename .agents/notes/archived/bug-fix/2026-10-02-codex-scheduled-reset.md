@@ -1,6 +1,7 @@
 # Codex scheduled reset compatibility
 
 Status: implemented
+Archived: 2026-12-10
 Translation: current
 PR: https://github.com/LodyAI/Lody/pull/1209
 

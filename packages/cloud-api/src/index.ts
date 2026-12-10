@@ -728,7 +728,7 @@ export type CloudApi = {
         shareRequestId: string;
         sourceSessionId: string;
         requesterUserId: string;
-        deliveryPublicKey: string;
+        deliveryXWingPublicKey: string;
       },
       SessionShareRequestResult
     >;

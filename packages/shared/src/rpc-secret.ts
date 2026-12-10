@@ -140,11 +140,10 @@ export function createAnyRpcSecretEnvelopeSchema(maxCiphertextChars: number) {
 
 /**
  * Whether the hosted backend accepts v2 in what it validates or signs: an
- * `rpc-secret` v2 `responseKey` in automation and preview-control intents, and
- * `deliveryXWingPublicKey` / share delivery version 2. Enabled by default now
- * that the hosted backend validators (`#4591`) are deployed in production.
- * Machines without `rpcSecretV2` and clients without X-Wing still fall back to
- * v1; direct client-to-machine flows negotiate through `rpcSecretV2` directly.
+ * `rpc-secret` v2 `responseKey` in automation and preview-control intents.
+ * Enabled by default now that the hosted backend validators (`#4591`) are
+ * deployed in production. Machines without `rpcSecretV2` still fall back to v1;
+ * direct client-to-machine flows negotiate through `rpcSecretV2` directly.
  */
 export const HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2 = true;
 

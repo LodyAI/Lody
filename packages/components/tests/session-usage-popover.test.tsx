@@ -338,4 +338,46 @@ describe('SessionUsagePopover', () => {
     });
     expect(popover?.querySelector('[role="status"]')).toBeNull();
   });
+
+  it('shows upstream Codex reset time without fetching or rendering reset forecasts', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const resetsAtEpochSeconds = Math.floor(Date.now() / 1_000) + 2 * 60 * 60;
+    const codexLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('codex', 'codex')]: {
+        limitId: 'codex',
+        scope: { providerId: 'codex' },
+        planName: 'ChatGPT Plus',
+        windows: [
+          {
+            usedPercent: 42,
+            windowDurationSeconds: 5 * 60 * 60,
+            resetsAtEpochSeconds,
+          },
+        ],
+      },
+    };
+
+    try {
+      await renderUsage({
+        agentType: 'codex',
+        rateLimits: codexLimits,
+        showRateLimitWithoutContext: true,
+      });
+
+      await act(async () => {
+        container
+          .querySelector('button')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+
+      const popover = document.body.querySelector('[aria-label="Usage"]');
+      expect(popover?.textContent).toContain('42% used');
+      expect(popover?.textContent).toContain('Resets ');
+      expect(popover?.textContent).not.toContain('Reset forecast');
+      expect(popover?.textContent).not.toContain('codex-resets');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
