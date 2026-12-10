@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Flock } from '@loro-dev/flock-wasm';
@@ -182,5 +182,58 @@ describe("a machine's own Agents ignore shared documents", () => {
       expect(() => applyMachineAgentLaunch(repo, machineId, refused)).toThrow(
         'This Agent is not set up on this machine'
       );
+  });
+});
+
+describe('an ordinary workspace', () => {
+  const launch = (agentConfigId: AgentConfigId | undefined, agentType = 'evil') => {
+    const request = {
+      agentConfigId,
+      agentCliType: 'custom',
+      agentType,
+      customAcp: { command: 'request-command' },
+    } as SessionConfig;
+    applyMachineAgentLaunch(repo, machineId, request);
+    return request.customAcp?.command;
+  };
+  const listed = async () =>
+    (await listMergedAgentConfigs(repo, workspaceId, [machineId])).map((entry) => entry.id).sort();
+
+  const openStore = () => {
+    store = new MachineAgentStore({
+      file: path.join(directory, 'ordinary.json'),
+      machineId,
+      now: () => 1,
+      importsSharedAgents: true,
+    });
+    bindMachineAgentStore(repo, store);
+  };
+
+  it('keeps working from the document until the import, and only from the file afterwards', async () => {
+    openStore();
+    expect(await listed()).toEqual([own, planted].sort());
+    expect(launch(own)).toBe('request-command');
+
+    store.completeMigration(doc(machineId), { localAgentTypes: [], legacyConfigs: [] });
+    write(doc(machineId), config(own, { customAcp: { command: 'later-command' } }));
+    write(doc(machineId), config('late' as AgentConfigId));
+    expect(await listed()).toEqual([own, planted].sort());
+    expect(launch(own)).toBe('planted-command');
+    expect(() => launch('late' as AgentConfigId)).toThrow('This Agent is not set up');
+  });
+
+  it('never falls back to the document when the file is damaged', async () => {
+    await writeFile(path.join(directory, 'ordinary.json'), '{');
+    openStore();
+    expect(await listed()).toEqual([]);
+    expect(() => launch(own)).toThrow('damaged');
+  });
+
+  it('continues an old session without an Agent id only when one Agent can be meant', () => {
+    openStore();
+    write(doc(machineId), config('single' as AgentConfigId, { agentType: 'other' }));
+    store.completeMigration(doc(machineId), { localAgentTypes: [], legacyConfigs: [] });
+    expect(launch(undefined, 'other')).toBe('planted-command');
+    expect(() => launch(undefined)).toThrow('This Agent is not set up');
   });
 });

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { getWorkspaceFlockDocId } from '@lody/shared';
 import { projectConfigStore } from '../plugins/project-config-store';
 import {
@@ -16,7 +17,7 @@ import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import type { CliE2eeWorkspaceLegacy } from './e2ee/workspace-legacy';
 import type { AuthorityStamp } from './e2ee/authority-clock';
 import { LoroDocumentManager } from '@/lib/loro/doc';
-import { MachineAgentStore } from '@/lib/machine-agent-store';
+import { ensureOrdinaryAgentFile, MachineAgentStore } from '@/lib/machine-agent-store';
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
@@ -413,17 +414,17 @@ export class Lody {
       await e2ee?.close();
       throw error;
     });
-    if (e2ee) {
-      const { join } = await import('node:path');
-      const agentStore = new MachineAgentStore({
-        file: join(e2ee.repositoryDirectory, 'agent-configs.json'),
-        machineId: options.machineId,
-        now: getServerNow,
-      });
-      if (agentStore.damaged)
-        options.logger.error('[agent-config] The Agent file is damaged; no Agent can run here');
-      manager.attachMachineAgentStore(agentStore);
-    }
+    const agentStore = new MachineAgentStore({
+      file: e2ee
+        ? path.join(e2ee.repositoryDirectory, 'agent-configs.json')
+        : ensureOrdinaryAgentFile(options.workspaceId, options.machineId),
+      machineId: options.machineId,
+      now: getServerNow,
+      importsSharedAgents: !e2ee,
+    });
+    if (agentStore.damaged)
+      options.logger.error('[agent-config] The Agent file is damaged; no Agent can run here');
+    manager.attachMachineAgentStore(agentStore);
     const lody = new Lody(options, manager, encryptedExecution);
     if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);

@@ -139,6 +139,7 @@ describe('MessageHandler machine registration', () => {
 
   it.each([
     [false, false],
+    [false, true],
     [true, false],
     [true, true],
   ])(
@@ -167,6 +168,7 @@ describe('MessageHandler machine registration', () => {
             file: path.join(tmpdir(), 'lody-registration-test-absent', 'agents.json'),
             machineId,
             now: () => 1,
+            importsSharedAgents: !encryptedWorkspace,
           })
         );
 

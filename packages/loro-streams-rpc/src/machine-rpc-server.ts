@@ -21,6 +21,7 @@ import {
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
+import { AgentConfigExchanges } from './agent-config-exchange';
 import {
   SorbetRemoteControlOperationSchema,
   SorbetRemoteResultEnvelopeSchema,
@@ -28,6 +29,9 @@ import {
   type SorbetRemoteControlOperation,
 } from '@lody/shared/local-machine-rpc';
 import type {
+  AgentConfigControlOperation,
+  AgentConfigControlResult,
+  AgentConfigRpcResult,
   MachineGitHostControlOperation,
   MachineGitHostControlResult,
   MachineGitHostRemoteControlResponse,
@@ -287,6 +291,9 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   if (request.method === 'machine/git-host-control') {
     return { method: request.method, params: '[REDACTED GIT HOST CONTROL]' };
   }
+  if (request.method === 'machine/agent-config') {
+    return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
+  }
   if (
     (request.method !== 'machine/acp-authenticate' &&
       request.method !== 'machine/acp-capabilities-refresh') ||
@@ -447,7 +454,13 @@ type RpcServerDeps = {
   /** Required for history writes; retain a refusal until the original request expires. */
   historyRequestRejections?: SessionHistoryRpcRejectionStore;
   controlSorbet?: (operation: SorbetRemoteControlOperation) => Promise<unknown>;
-  controlGitHost?: (operation: MachineGitHostControlOperation) => Promise<MachineGitHostControlResult>;
+  controlGitHost?: (
+    operation: MachineGitHostControlOperation
+  ) => Promise<MachineGitHostControlResult>;
+  /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
+  controlAgentConfig?: (
+    operation: AgentConfigControlOperation
+  ) => Promise<AgentConfigControlResult>;
   getMachineStatus: (args?: {
     includeDisk?: boolean;
     includeDaemonUpdate?: boolean;
@@ -757,6 +770,7 @@ export class LoroStreamsMachineRpcServer {
     string,
     { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }
   >();
+  private readonly agentConfigExchanges?: AgentConfigExchanges;
   private readonly acpCapabilitiesRefreshControllers = new Map<string, AbortController>();
   private requestLoopFailure: {
     message: string;
@@ -773,6 +787,13 @@ export class LoroStreamsMachineRpcServer {
     this.requestConcurrency = new Semaphore(
       deps.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS
     );
+    if (deps.controlAgentConfig)
+      this.agentConfigExchanges = new AgentConfigExchanges({
+        workspaceId: deps.workspaceId,
+        machineId: deps.machineId,
+        now: () => this.now(),
+        control: deps.controlAgentConfig,
+      });
   }
 
   async start(): Promise<void> {
@@ -815,6 +836,7 @@ export class LoroStreamsMachineRpcServer {
     this.acpAuthorizationCodeRecipients.clear();
     for (const entry of this.sealedControlRecipients.values()) entry.recipient.dispose();
     this.sealedControlRecipients.clear();
+    this.agentConfigExchanges?.close();
     for (const controller of this.acpCapabilitiesRefreshControllers.values()) {
       controller.abort();
     }
@@ -862,7 +884,10 @@ export class LoroStreamsMachineRpcServer {
           this.sealedControlRecipients.delete(id);
         }
       }
-      if (this.sealedControlRecipients.size >= 256 || this.sealedControlRecipients.has(recipientKey)) {
+      if (
+        this.sealedControlRecipients.size >= 256 ||
+        this.sealedControlRecipients.has(recipientKey)
+      ) {
         throw new Error(`${label} remote request could not be prepared.`);
       }
       const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
@@ -1456,6 +1481,17 @@ export class LoroStreamsMachineRpcServer {
             requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
             responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
           });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/agent-config': {
+          if (!this.agentConfigExchanges) throw new Error('Agent configuration is unavailable.');
+          const response = await this.agentConfigExchanges
+            .handle(request.params, { requesterDevice: '', isCurrent: () => !this.stopped })
+            .catch(() => {
+              // The cause may quote the opened operation, which can hold a key.
+              throw new Error('Agent configuration request failed.');
+            });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
@@ -2963,6 +2999,7 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpAuthenticationProgressMessage
       | SorbetRemoteControlResponse
       | MachineGitHostRemoteControlResponse
+      | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse
       | MachineAcpBinaryStatusResponse

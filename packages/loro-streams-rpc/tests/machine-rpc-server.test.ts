@@ -4969,6 +4969,61 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     },
   ] as const;
 
+  it('carries an Agent change and its outcome sealed, and repeats it when the answer is lost', async () => {
+    const { sent, replies, serverStream, clientStream } = wire();
+    const operation = {
+      action: 'save' as const,
+      operationId: '00000000-0000-4000-8000-000000000001',
+      expectedRevision: null,
+      config: {
+        id: 'agent-1',
+        machineId,
+        name: 'Synthetic Agent',
+        cliType: 'builtin' as const,
+        agentType: 'claude',
+        env: { ANTHROPIC_API_KEY: 'synthetic-key-never-valid' },
+      },
+    };
+    const applied: unknown[] = [];
+    const deps = {
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+    };
+    const server = new LoroStreamsMachineRpcServer({
+      ...deps,
+      controlAgentConfig: async (received) => {
+        applied.push(received);
+        if (applied.length === 1) throw new Error('synthetic-key-never-valid');
+        return { ok: true, id: 'agent-1', revision: 1 };
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      expect(await client.requestMachineAgentConfig(operation)).toEqual({
+        ok: true,
+        id: 'agent-1',
+        revision: 1,
+      });
+      expect(applied).toEqual([operation, operation]);
+      const all = JSON.stringify([sent, replies]);
+      expect(all).toContain('machine/agent-config');
+      expect(all).not.toContain('synthetic-key-never-valid');
+      expect(all).not.toContain('Synthetic Agent');
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
+
   it.each(cases)('Sorbet control round-trips both directions: $name', async (scenario) => {
     setXWingHpkeWasmEnabled(scenario.wasm);
     const { sent, replies, serverStream, clientStream } = wire();

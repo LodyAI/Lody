@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { ensureLodyDataDir } from '@lody/shared/node/installation-profile';
 import { z } from 'zod';
 import {
   acceptSharedAgentConfig,
@@ -27,10 +30,13 @@ import {
   type AgentConfigMeta,
   type MachineFlockKey,
   type MachineFlockRow,
+  type MachineFlockRowMap,
   type MachineFlockScanOptions,
   type MachineFlockScanRow,
   type MachineFlockWritableFlock,
   type MachineId,
+  type ProviderSetupTask,
+  type WorkspaceId,
 } from '@lody/shared';
 import { writePrivateCredentialFile } from './private-credential-file';
 
@@ -44,6 +50,16 @@ const OWNED_SHARED_FAMILIES = [
 
 export const isMachineOwnedSharedFamily = (family: unknown): boolean =>
   (OWNED_SHARED_FAMILIES as readonly unknown[]).includes(family);
+
+/** Where an ordinary workspace's Agents live; an encrypted one keeps them beside its replica. */
+export function ensureOrdinaryAgentFile(workspaceId: WorkspaceId, machineId: MachineId): string {
+  const directory = path.join(ensureLodyDataDir(), 'agent-configs');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const name = createHash('sha256')
+    .update(JSON.stringify([workspaceId, machineId]))
+    .digest('hex');
+  return path.join(directory, `${name}.json`);
+}
 
 const StoredRowSchema = z.object({ key: z.array(z.unknown()), value: z.unknown() });
 const StateSchema = z.object({
@@ -109,6 +125,11 @@ export class MachineAgentStore {
       readonly file: string;
       readonly machineId: MachineId;
       readonly now: () => number;
+      /**
+       * Ordinary workspaces: the previous version already ran every shared row, so the import
+       * keeps them all. Until it happens, the shared document stays the source.
+       */
+      readonly importsSharedAgents?: boolean;
     }
   ) {
     let state: State | undefined;
@@ -128,6 +149,15 @@ export class MachineAgentStore {
 
   get migrated(): boolean {
     return this.state.migrated;
+  }
+
+  /** Whether this machine's Agents are read from here rather than from the shared document. */
+  get ownsRows(): boolean {
+    return !this.options.importsSharedAgents || this.state.migrated || this.damaged;
+  }
+
+  get importsSharedAgents(): boolean {
+    return this.options.importsSharedAgents === true;
   }
 
   onChange(listener: () => void): () => void {
@@ -166,6 +196,8 @@ export class MachineAgentStore {
         'unavailable',
         `The Agent file on this machine is damaged: ${this.options.file}`
       );
+    if (!this.ownsRows)
+      return failure('unavailable', 'Lody is still preparing the Agents on this machine.');
     if (operation.action === 'list')
       return {
         ok: true,
@@ -196,7 +228,8 @@ export class MachineAgentStore {
 
   /**
    * One import of the rows that predate this store. A shared row does not prove who wrote
-   * it, so only an Agent that adds nothing to a local sign-in is kept without review.
+   * it, so only an Agent that adds nothing to a local sign-in is kept without review, unless
+   * the workspace is an ordinary one.
    */
   completeMigration(
     shared: MachineFlockWritableFlock,
@@ -206,13 +239,19 @@ export class MachineAgentStore {
     }
   ): void {
     if (this.state.migrated || this.damaged) return;
+    const keepAll = this.importsSharedAgents;
     const rows = readMachineFlockRowsFromFlock(shared, {
-      families: ['agentConfig', 'providerSetup', 'builtinAgentOptOut'],
+      families: keepAll
+        ? MACHINE_AGENT_ROW_FAMILIES
+        : ['agentConfig', 'providerSetup', 'builtinAgentOptOut'],
     });
+    if (keepAll) this.stageSharedWork(rows);
     const found = new Map<string, AgentConfigMeta>();
     for (const config of [
       ...options.legacyConfigs,
-      ...Object.values(getMachineFlockProviderSetups(rows)).map((setup) => setup.config),
+      ...(keepAll
+        ? []
+        : Object.values(getMachineFlockProviderSetups(rows)).map((setup) => setup.config)),
       ...Object.values(getMachineFlockAgentConfigs(rows)),
     ])
       if (config.machineId === this.options.machineId) found.set(config.id, config);
@@ -224,7 +263,8 @@ export class MachineAgentStore {
       if (!config || revisions[config.id] || this.state.deleted.includes(config.id)) continue;
       const row = parseMachineFlockRow(machineFlockKeys.agentConfig(config.id), config);
       if (!row) continue;
-      if (isPlainLocalAgent(config, options.localAgentTypes)) this.flock.set(row.key, row.value);
+      if (keepAll || isPlainLocalAgent(config, options.localAgentTypes))
+        this.flock.set(row.key, row.value);
       else {
         pendingReview.push({ key: [...row.key], value: structuredClone(row.value) });
         revisions[config.id] = ++sequence;
@@ -236,6 +276,21 @@ export class MachineAgentStore {
         removedAt: this.options.now(),
       });
     this.commit({ migrated: true, pendingReview, revisions, sequence });
+  }
+
+  /** Unfinished setups continue and model lists stay filled; Agents themselves are imported apart. */
+  private stageSharedWork(rows: MachineFlockRowMap): void {
+    for (const row of Object.values(rows)) {
+      if (row.key[0] === 'agentConfig' || row.key[0] === 'builtinAgentOptOut') continue;
+      if (row.key[0] !== 'providerSetup') {
+        this.flock.set(row.key, row.value);
+        continue;
+      }
+      const setup = row.value as ProviderSetupTask;
+      const config = acceptSharedAgentConfig(setup.config);
+      if (config && setup.machineId === this.options.machineId)
+        this.flock.set(row.key, { ...setup, config });
+    }
   }
 
   /** Make the shared document match this store. Returns whether it had to change. */

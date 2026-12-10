@@ -335,7 +335,7 @@ import type {
 } from '@lody/platform';
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
-import { getMachineAgentStore } from './machine-agent-rows';
+import { getBoundMachineAgentStore, getMachineAgentStore } from './machine-agent-rows';
 import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
 import {
@@ -996,7 +996,7 @@ export class MessageHandler {
     ReturnType<typeof import('./e2ee/acp-interaction-owner').createAcpInteractionOwner>
   >;
   private acpInteractionStopping = false;
-  private agentConfigExchanges?: import('./e2ee/agent-config-exchange').AgentConfigExchanges;
+  private agentConfigExchanges?: import('@lody/loro-streams-rpc').AgentConfigExchanges;
 
   private readonly pluginTurnEvents: PluginTurnEvents;
   private machineId: MachineId;
@@ -4647,6 +4647,9 @@ export class MessageHandler {
                 await handleMachineGitHostControl(operation, undefined, {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
                 }),
+          controlAgentConfig: this.encryptedAttachments
+            ? undefined
+            : async (operation) => this.controlMachineAgents(operation),
           getMachineStatus: async (args) =>
             await this.readMachineStatus({
               type: 'machine/status',
@@ -5250,7 +5253,7 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
-          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+          ...(getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId)
             ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
             : {}),
           ...(this.sorbetCredentials
@@ -8130,7 +8133,7 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
-          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+          ...(getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId)
             ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
             : {}),
           ...(this.sorbetCredentials
@@ -9128,9 +9131,9 @@ export class MessageHandler {
     );
   }
 
-  /** The one place that changes this machine's Agents, for local and encrypted requests alike. */
+  /** The one place that changes this machine's Agents, whichever route a request took. */
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
-    const store = getMachineAgentStore(this.workspaceDocument.repo, this.machineId);
+    const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
     const outcome = store.control(operation);
     if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
@@ -9154,7 +9157,7 @@ export class MessageHandler {
           (params.action !== 'prepare' && params.action !== 'execute')
         )
           return { ok: false, error: 'Agent configuration request refused.' };
-        const { AgentConfigExchanges } = await import('./e2ee/agent-config-exchange');
+        const { AgentConfigExchanges } = await import('@lody/loro-streams-rpc');
         this.agentConfigExchanges ??= new AgentConfigExchanges({
           workspaceId: this.workspaceId,
           machineId: this.machineId,
