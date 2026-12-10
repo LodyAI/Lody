@@ -312,11 +312,11 @@ export function MobileRecoverySettings({
       >
         <AlertDialog.Content>
           <AlertDialog.Header>
-            <AlertDialog.Title>{t('e2ee.recovery.passkeyNameTitle')}</AlertDialog.Title>
-            <AlertDialog.Description>{t('e2ee.recovery.passkeyNameHelp')}</AlertDialog.Description>
+            <AlertDialog.Title>{t('e2ee.recovery.passkeyAddNew')}</AlertDialog.Title>
+            <AlertDialog.Description>{t('e2ee.recovery.passkeyAddHelp')}</AlertDialog.Description>
           </AlertDialog.Header>
           <Input
-            aria-label={t('e2ee.recovery.passkeyNameTitle')}
+            aria-label={t('e2ee.recovery.passkeyNameLabel')}
             value={naming ?? ''}
             maxLength={64}
             onChange={(event) => setNaming(event.target.value)}
@@ -331,7 +331,7 @@ export function MobileRecoverySettings({
                 chooseFile({ kind: 'add', label });
               }}
             >
-              {t('e2ee.recovery.passkeyAdd')}
+              {t('e2ee.recovery.passkeyAddNew')}
             </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>

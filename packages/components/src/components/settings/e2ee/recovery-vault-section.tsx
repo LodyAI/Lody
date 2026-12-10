@@ -1287,7 +1287,7 @@ export function RecoveryVaultSection({
   if (mode === 'ready' && passkey) {
     passkeyLeadActions.push({
       key: 'add-passkey',
-      label: t('e2ee.recovery.passkeyAdd'),
+      label: t(activePasskey ? 'e2ee.recovery.passkeyAddNew' : 'e2ee.recovery.passkeyAdd'),
       variant: 'secondary',
       onClick: () => {
         if (!activePasskey && replacement) {
@@ -1987,11 +1987,23 @@ export function RecoveryVaultSection({
       >
         <AlertDialog.Content>
           <AlertDialog.Header>
-            <AlertDialog.Title>{t('e2ee.recovery.passkeyNameTitle')}</AlertDialog.Title>
-            <AlertDialog.Description>{t('e2ee.recovery.passkeyNameHelp')}</AlertDialog.Description>
+            <AlertDialog.Title>
+              {t(
+                naming?.mode === 'create'
+                  ? 'e2ee.recovery.passkeyNameTitle'
+                  : 'e2ee.recovery.passkeyAddNew'
+              )}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t(
+                naming?.mode === 'create'
+                  ? 'e2ee.recovery.passkeyNameHelp'
+                  : 'e2ee.recovery.passkeyAddHelp'
+              )}
+            </AlertDialog.Description>
           </AlertDialog.Header>
           <Input
-            aria-label={t('e2ee.recovery.passkeyNameTitle')}
+            aria-label={t('e2ee.recovery.passkeyNameLabel')}
             value={naming?.label ?? ''}
             maxLength={64}
             onChange={(event) =>
@@ -2023,7 +2035,7 @@ export function RecoveryVaultSection({
             >
               {naming?.mode === 'create'
                 ? t('e2ee.recovery.createWithPasskey')
-                : t('e2ee.recovery.passkeyAdd')}
+                : t('e2ee.recovery.passkeyAddNew')}
             </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>

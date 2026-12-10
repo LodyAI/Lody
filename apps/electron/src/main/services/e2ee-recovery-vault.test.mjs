@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'effect'
+import { TestClock } from 'effect/testing'
 import { recoveryHistoryBatcher } from './e2ee-recovery-history.mts'
 import { RecoveryVaults } from '@lody/e2ee-core'
 import { RecoveryVaultLocalStore, RecoveryVaultStore } from '@lody/e2ee-core/services'
@@ -705,6 +706,42 @@ void test('the plan names workspaces this device cannot act on', async () => {
     uncovered: [{ id: 'elsewhere', name: 'Elsewhere', status: { kind: 'notSet' } }]
   })
   rmSync(dir, { recursive: true, force: true })
+})
+
+void test('the plan waits for two service round trips, also while a replacement is unfinished', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))
+  const roundTrip = (value) => Effect.as(Effect.sleep('100 millis'), value)
+  try {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const plan = yield* Effect.forkChild(
+          recoveryReplacementPlan({
+            journalPath: join(dir, 'recovery-vault.sqlite'),
+            store: {
+              readEntry: () => roundTrip(null),
+              readEntries: (_vaultId, ids) => roundTrip(ids.map(() => null)),
+              readIndex: () => roundTrip(null)
+            },
+            replacement: {
+              state: () => roundTrip({ current: 'a'.repeat(64), replacing: 'b'.repeat(64) })
+            },
+            accountWorkspaces: roundTrip([{ id: 'here', name: 'Here' }]),
+            hasIdentity: () => Effect.succeed(true)
+          })
+        )
+        yield* TestClock.adjust('200 millis')
+        const settled = plan.pollUnsafe()
+        yield* Fiber.interrupt(plan)
+        assert.ok(settled && Exit.isSuccess(settled))
+        assert.deepEqual(settled.value.covered, [
+          { id: 'here', name: 'Here', status: { kind: 'notSet' } }
+        ])
+        assert.equal(settled.value.replacing, true)
+      }).pipe(Effect.provide(TestClock.layer()))
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 void test('a damaged journal row shows that workspace as unknown and keeps the plan', async () => {

@@ -46,6 +46,12 @@ key delivery retains the approved admission and its bounded retry owner. Deliver
 slots retain their login generation; starts, retries and result settlement cannot
 borrow a later same-account login.
 
+A window's open also starts `services/e2ee-open-key-round.mts`: one delayed, quiet
+background round per account and workspace on the shared schedule. It refreshes the
+verified ledger to the relay's tip before it sends, starts deliveries only to active
+devices whose mailbox slot still needs the current key, and never signs a ledger record.
+It takes no main-owned reader, so closing the last window, sign-out and quit abort it.
+
 ## E2EE access loss
 
 Only parsed HTTP 560 codes `e2ee_member_removed`/`e2ee_device_revoked` from explicitly
