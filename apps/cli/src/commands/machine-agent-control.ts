@@ -1,6 +1,7 @@
 import { requestSealedAgentConfig } from '@lody/loro-streams-rpc';
 import {
   AgentConfigRpcResultSchema,
+  isWorkspaceServicePrincipalForWorkspace,
   machineOwnsAgentConfig,
   type AgentConfigControlOperation,
   type AgentConfigControlResult,
@@ -67,7 +68,11 @@ async function requestOrdinary(
   machine: MachineMeta,
   operation: AgentConfigControlOperation
 ): Promise<AgentConfigControlResult> {
-  if (machine.ownerUserId && machine.ownerUserId !== auth.userId)
+  if (
+    machine.ownerUserId &&
+    machine.ownerUserId !== auth.userId &&
+    !isWorkspaceServicePrincipalForWorkspace(machine.ownerUserId, workspaceId)
+  )
     throw new Error(`Only the owner of ${machine.name} can change its Agents.`);
   return await withMachineRpcClient({ auth, workspaceId, machineId: machine.id }, (client) =>
     client.requestMachineAgentConfig(operation)

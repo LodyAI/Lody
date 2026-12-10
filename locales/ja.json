@@ -4041,7 +4041,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "デーモンを更新",
   "settings.agent.machineLifecycle.upgradeFailed": "更新リクエストに失敗しました",
   "settings.agent.machineLifecycle.upgradeTimeout": "更新リクエストがタイムアウトしました",
-  "settings.agent.migration.banner": "エージェント設定をマシンごとの構成にアップグレード中…",
   "settings.agent.provider.addProvider": "プロバイダーを追加",
   "settings.agent.provider.empty": "このマシンにはまだプロバイダーがありません。",
   "settings.agent.provider.envCount": "環境変数 {{count}} 件",

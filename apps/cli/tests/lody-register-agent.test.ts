@@ -548,6 +548,16 @@ describe('Lody.registerAgent', () => {
 });
 
 describe('Lody workspace cloud-port composition', () => {
+  let dataDirectory: string;
+  beforeEach(() => {
+    dataDirectory = mkdtempSync(join(tmpdir(), 'lody-composition-data-'));
+    vi.stubEnv('LODY_DATA_DIR', dataDirectory);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDirectory, { recursive: true, force: true });
+  });
+
   it('keeps ordinary catalog reads available when the encrypted plugin host cannot start', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'lody-plugin-start-failure-'));
     const manager = {
@@ -764,6 +774,7 @@ describe('Lody workspace cloud-port composition', () => {
           ).toEqual({ state: 'denied' });
         } else {
           expect(gate).toBeUndefined();
+          expect(readdirSync(dataDirectory)).toContain('agent-configs');
           expect(readdirSync(directory)).toEqual([]);
         }
 

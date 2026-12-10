@@ -193,3 +193,14 @@ it("names the owner's right before it contacts another member's machine", async 
   await expect(create()).rejects.toThrow('Only the owner of Box can change its Agents');
   expect(stored()).toEqual({});
 });
+
+it("changes the workspace's own cloud machine for a member", async () => {
+  Object.assign(state, {
+    contentMode: undefined,
+    thisMachine: 'laptop',
+    ownerUserId: 'svc_ws_workspace-id',
+  });
+  vi.stubEnv('LODY_MACHINE_ID', 'machine-id');
+  await create();
+  expect(Object.values(stored())).toHaveLength(1);
+});

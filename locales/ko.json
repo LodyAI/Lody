@@ -4041,7 +4041,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "데몬 업데이트",
   "settings.agent.machineLifecycle.upgradeFailed": "업데이트 요청에 실패했습니다",
   "settings.agent.machineLifecycle.upgradeTimeout": "업데이트 요청 시간이 초과되었습니다",
-  "settings.agent.migration.banner": "에이전트 구성을 머신별 구성으로 업그레이드하는 중…",
   "settings.agent.provider.addProvider": "프로바이더 추가",
   "settings.agent.provider.empty": "이 머신에 아직 프로바이더가 없습니다.",
   "settings.agent.provider.envCount": "환경 변수 {{count}}개",

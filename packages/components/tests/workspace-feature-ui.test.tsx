@@ -240,7 +240,7 @@ it.each([false, true])(
       workspaceSlug: 'encrypted',
     } as unknown as WorkspaceRuntime);
     store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
-    const machine = { id: 'remote', name: 'Remote machine' };
+    const machine = { id: 'remote', name: 'Remote machine', ownerUserId: 'another-user' };
     const config = { id: 'agent', machineId: 'remote', name: 'Release helper', env: {} };
     await act(async () =>
       root.render(

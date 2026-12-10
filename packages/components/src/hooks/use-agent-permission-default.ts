@@ -3,12 +3,15 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import {
   readAgentPermissionDefault,
   writeAgentPermissionDefault,
   type PermissionDefaultSource,
 } from '@/lib/agent-permission-default';
+import { machineAgentErrorMessage } from '@/lib/machine-agent-control';
 import { toast } from '@/lib/toast';
+import { useAgentManagementReason } from './use-agent-management-reason';
 
 /**
  * Reads and writes one Provider's synced default permission for new
@@ -20,6 +23,9 @@ export function useAgentPermissionDefault(agentConfigId: string | null | undefin
   const configs = useAtomValue(getAllAgentConfigAtom);
   const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const config = agentConfigId ? configs.find((entry) => entry.id === agentConfigId) : undefined;
+  const blocked = useAgentManagementReason(
+    useAtomValue(getMachineMetaByIdAtomFamily(config?.machineId))
+  );
 
   return useMemo(() => {
     if (!config) return undefined;
@@ -27,6 +33,15 @@ export function useAgentPermissionDefault(agentConfigId: string | null | undefin
       value: (source: PermissionDefaultSource) =>
         readAgentPermissionDefault(config.sessionDefaults, source),
       onChange: (source: PermissionDefaultSource, value: string | null) => {
+        const fail = (description: string | undefined) =>
+          toast.error(
+            t('chat.runConfig.permissionDefaultFailed', 'Could not save the default permission'),
+            { description }
+          );
+        if (blocked) {
+          fail(blocked);
+          return;
+        }
         patchConfig({
           config,
           patch: (current) => ({
@@ -45,12 +60,9 @@ export function useAgentPermissionDefault(agentConfigId: string | null | undefin
                     'New conversations will start with this permission'
                   )
             ),
-          () =>
-            toast.error(
-              t('chat.runConfig.permissionDefaultFailed', 'Could not save the default permission')
-            )
+          (error: unknown) => fail(machineAgentErrorMessage(error, t))
         );
       },
     };
-  }, [config, patchConfig, t]);
+  }, [blocked, config, patchConfig, t]);
 }

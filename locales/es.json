@@ -4041,7 +4041,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "Actualizar daemon",
   "settings.agent.machineLifecycle.upgradeFailed": "Falló la solicitud de actualización",
   "settings.agent.machineLifecycle.upgradeTimeout": "Se agotó el tiempo de espera de la solicitud de actualización",
-  "settings.agent.migration.banner": "Actualizando las configuraciones de agentes para que sean por máquina…",
   "settings.agent.provider.addProvider": "Agregar proveedor",
   "settings.agent.provider.empty": "Aún no hay proveedores en esta máquina.",
   "settings.agent.provider.envCount": "{{count}} vars. de entorno",

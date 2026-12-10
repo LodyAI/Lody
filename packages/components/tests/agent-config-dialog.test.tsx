@@ -18,8 +18,11 @@ import {
   type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
-  type MachineFlockScanRow,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
+  type MachineFlockRow,
   type WorkspaceId,
+  toOwnerAgentConfigView,
 } from '@lody/shared';
 import {
   cmdCreateProviderSetupAtom,
@@ -52,7 +55,7 @@ const claudeConfigId = 'claude-config' as AgentConfigId;
 const kimiConfigId = 'kimi-config' as AgentConfigId;
 type RefreshCapabilities = ComponentProps<typeof AgentConfigDialog>['onRefreshCapabilities'];
 
-/** Omits `protocolCapabilities` by default, so the machine reads as legacy. */
+/** Owns its Agents; every other capability is absent unless named. */
 const createMachine = (
   name: string,
   protocolCapabilities?: MachineViewMeta['protocolCapabilities']
@@ -63,7 +66,7 @@ const createMachine = (
   os: 'macOS',
   sessions: [],
   raceLimits: {},
-  ...(protocolCapabilities ? { protocolCapabilities } : {}),
+  protocolCapabilities: { machineAgentConfig: 1, ...protocolCapabilities },
   acpCapabilities: {
     [getAcpCapabilityCacheKey(claudeConfigId)]: {
       cliType: 'builtin',
@@ -191,6 +194,7 @@ describe('AgentConfigDialog', () => {
 
   beforeEach(async () => {
     store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     vi.stubGlobal(
       'ResizeObserver',
@@ -275,22 +279,25 @@ describe('AgentConfigDialog', () => {
 
   const owned = { machineAgentConfig: 1 } as MachineViewMeta['protocolCapabilities'];
   it.each([
-    ['another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
-    ['an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
-    ['an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
-  ])(
-    'explains why %s cannot be managed before any write or probe',
-    async (_name, accountId, protocolCapabilities, reason) => {
+    ['e2ee', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['e2ee', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['e2ee', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+    ['plaintext', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['plaintext', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['plaintext', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+  ] as const)(
+    'explains in a workspace (%s) why %s cannot be managed before any write or probe',
+    async (contentMode, _name, accountId, protocolCapabilities, reason) => {
       store.set(userAtom, { id: accountId } as never);
       store.set(workspaceContentModeAtom, {
         accountId: 'fixture-owner',
         workspaceSlug: 'encrypted-fixture',
         workspaceId: 'encrypted-fixture',
-        descriptor: { contentMode: 'e2ee', contentModeVersion: 1 },
+        descriptor: { contentMode, contentModeVersion: 1 },
       } as never);
       store.set(runtimeAtom, {
-        contentMode: 'e2ee',
-        protectedRpcAvailable: true,
+        contentMode,
+        protectedRpcAvailable: contentMode === 'e2ee',
         accountId: 'fixture-owner',
         workspaceId: 'encrypted-fixture',
         workspaceSlug: 'encrypted-fixture',
@@ -307,7 +314,7 @@ describe('AgentConfigDialog', () => {
             customCommandLine: 'fixture-agent --acp',
           },
         },
-        { ...createMachine('Remote fixture', protocolCapabilities), ownerUserId: 'fixture-owner' },
+        { ...createMachine('Remote fixture'), protocolCapabilities, ownerUserId: 'fixture-owner' },
         async () => {
           effects.push('write');
         },
@@ -1125,29 +1132,35 @@ describe('AgentConfigDialog', () => {
   it.each(['bub', 'dimcode', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
     const workspaceId = 'workspace-bub-test' as WorkspaceId;
     const workspaceSlug = 'workspace-bub-test';
-    const mirrorRows = new Map<string, MachineFlockScanRow>();
+    const setups = new Set<string>();
+    let published: AgentConfigMeta | undefined;
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug,
-      repo: { openFlockDoc: async () => ({ flock: { scan: () => mirrorRows.values() } }) },
-      writer: {
-        flockRowPut: async (_docId: string, key: MachineFlockScanRow['key'], value: unknown) => {
-          mirrorRows.set(serializeMachineFlockKey(key), { key, value } as MachineFlockScanRow);
-        },
-        flockRowDelete: async (_docId: string, key: MachineFlockScanRow['key']) => {
-          mirrorRows.delete(serializeMachineFlockKey(key));
-        },
+      requestMachineAgentConfig: async (
+        _machineId: MachineId,
+        operation: AgentConfigControlOperation
+      ): Promise<AgentConfigControlResult> => {
+        if (operation.action === 'list')
+          return { ok: true, configs: published ? [toOwnerAgentConfigView(published, 1)] : [] };
+        if (operation.action === 'save' && operation.setup) setups.add(operation.config.id);
+        else if (operation.action === 'save' && published && operation.expectedRevision === 1)
+          return { ok: true, id: published.id, revision: 2 };
+        else if (operation.action === 'setup-cancel') setups.delete(operation.id);
+        else if (operation.action !== 'setup-retry' || !setups.has(operation.id))
+          return { ok: false, code: 'invalid', error: operation.action };
+        return { ok: true };
       },
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
     } as unknown as WorkspaceRuntime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceSlug);
-    const publishRows = () =>
+    const publishRow = (key: MachineFlockRow['key'], value: unknown) =>
       store.set(setMachineFlockRowsForMachineAtom, {
         workspaceId,
         machineId,
-        rows: Object.fromEntries(mirrorRows),
+        rows: { [serializeMachineFlockKey(key)]: { key, value } as MachineFlockRow },
       });
     const onSubmit = async (payload: AgentConfigSubmitPayload) => {
       const { backgroundSetup, ...fields } = payload;
@@ -1188,11 +1201,7 @@ describe('AgentConfigDialog', () => {
       document.body.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')!.click();
     });
     expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
-    expect(
-      mirrorRows.has(
-        serializeMachineFlockKey(machineFlockKeys.providerSetupCancellation(cancelledId))
-      )
-    ).toBe(true);
+    expect(setups.size).toBe(0);
     expect(getOptionByText('Claude').disabled).toBe(false);
     await act(async () => {
       document.body
@@ -1203,16 +1212,11 @@ describe('AgentConfigDialog', () => {
     expect(setup.id).not.toBe(cancelledId);
 
     await act(async () => {
-      const key = machineFlockKeys.providerSetup(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), {
-        key,
-        value: {
-          ...setup,
-          status: 'failed',
-          failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
-        },
+      publishRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        status: 'failed',
+        failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
       });
-      publishRows();
     });
     if (agentType === 'bub') {
       expect(document.body.textContent).toContain('Bub or its ACP server is not installed');
@@ -1236,10 +1240,8 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).not.toContain('Install it in one step:');
 
     await act(async () => {
-      mirrorRows.delete(serializeMachineFlockKey(machineFlockKeys.providerSetup(setup.id)));
-      const key = machineFlockKeys.agentConfig(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), { key, value: setup.config });
-      publishRows();
+      published = setup.config;
+      publishRow(machineFlockKeys.agentConfig(setup.id), published);
     });
     expect(getPrimaryAction('Save').disabled).toBe(false);
     expect(document.body.querySelector('#agent-config-name')?.closest('[hidden]')).toBeNull();
@@ -2022,7 +2024,7 @@ describe('AgentConfigDialog', () => {
           agentType: 'kimi',
         },
       },
-      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      { ...createMachine('Cloud Box'), protocolCapabilities: undefined, hostType: 'cloud' },
       onSubmit,
       onCheckBinaryStatus
     );

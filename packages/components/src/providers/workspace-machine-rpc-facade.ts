@@ -2864,7 +2864,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           : unavailable('The machine answered a different Agent request.');
       }
       const sendEncrypted = deps.requestEncryptedFeature;
-      if (!sendEncrypted) return unavailable(workspaceFeatureUnavailableMessage('rpc'));
+      if (!sendEncrypted) {
+        if (deps.protectedContent) return unavailable(workspaceFeatureUnavailableMessage('rpc'));
+        return await (await getMachineRpcClient(machineId)).requestMachineAgentConfig(parsed);
+      }
       return await requestSealedAgentConfig({
         workspaceId,
         machineId,

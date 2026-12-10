@@ -8,12 +8,19 @@ const ready = {
   online: true,
   channelAvailable: true,
   accountId: 'owner',
+  sharedCloud: false,
   machine: { ownerUserId: 'owner', protocolCapabilities: current },
 };
 
 describe('who may manage the Agents of a machine from here', () => {
   it('lets the owner manage an online, current machine remotely', () => {
     expect(resolveAgentManagementBlock(ready)).toBeUndefined();
+  });
+
+  it("lets members manage the workspace's own cloud machine", () => {
+    const machine = { ownerUserId: 'svc_ws_workspace', protocolCapabilities: current };
+    expect(resolveAgentManagementBlock({ ...ready, machine, sharedCloud: true })).toBeUndefined();
+    expect(resolveAgentManagementBlock({ ...ready, machine })).toBe('not-owner');
   });
 
   it.each([
