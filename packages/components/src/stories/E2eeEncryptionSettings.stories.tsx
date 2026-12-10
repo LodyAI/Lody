@@ -73,7 +73,7 @@ const directory = {
   ],
 };
 
-const here = (kind: 'notSet' | 'saved' | 'verified' | 'unknown') => ({
+const here = (kind: 'notSet' | 'saved' | 'verified' | 'revoked' | 'unknown') => ({
   id: workspaceId,
   name: 'Cipher Lab',
   status: kind === 'verified' ? { kind, update: 3 } : { kind },
@@ -93,13 +93,16 @@ const vault = (status: Parameters<typeof here>[0]) => ({
   uncovered: [],
 });
 const never = () => new Promise<never>(() => {});
-const port = (plan: object | null): RecoveryPort => ({
+const port = (
+  plan: object | null,
+  { passkey = true, replaceable = false }: { passkey?: boolean; replaceable?: boolean } = {}
+): RecoveryPort => ({
   plan: async () => {
     if (!plan) throw new Error('offline');
     return plan as RecoveryPlan;
   },
   securityEvents: async () => [],
-  passkeyAvailable: async () => true,
+  passkeyAvailable: async () => passkey,
   create: never,
   createWithPasskey: never,
   createWithPassword: never,
@@ -112,7 +115,9 @@ const port = (plan: object | null): RecoveryPort => ({
   listPasskeys: never,
   removePasskey: never,
   checkFile: null,
-  replacement: null,
+  replacement: replaceable
+    ? { begin: never, finish: never, replace: never, continue: never, abandon: never }
+    : null,
 });
 
 const teamRuntime = {
@@ -129,6 +134,10 @@ interface HarnessProps {
   /** Null when the backup status cannot be read. */
   plan: object | null;
   rotationRequired?: boolean;
+  /** This device can use passkeys. */
+  passkey?: boolean;
+  /** This host can replace the backup. */
+  replaceable?: boolean;
 }
 
 function Frame({ page, phone, children }: Omit<HarnessProps, 'plan'> & { children: ReactNode }) {
@@ -244,7 +253,14 @@ function Harness(props: HarnessProps) {
   );
   return (
     <Provider store={store}>
-      <E2eeRecoveryHostContext.Provider value={{ port: port(props.plan) }}>
+      <E2eeRecoveryHostContext.Provider
+        value={{
+          port: port(props.plan, {
+            ...(props.passkey === undefined ? {} : { passkey: props.passkey }),
+            ...(props.replaceable === undefined ? {} : { replaceable: props.replaceable }),
+          }),
+        }}
+      >
         <SettingsStoryProviders>
           <RoutedStory initialPath="/">
             <Frame {...props}>
@@ -308,6 +324,24 @@ export const CannotOpen: Story = {
   },
 };
 export const CannotOpenBackupUnreadable: Story = { args: { page: 'blocked', plan: null } };
+/** Only a passkey opens the backup, and this device cannot use one. */
+export const CannotOpenPasskeyElsewhere: Story = {
+  args: {
+    page: 'blocked',
+    passkey: false,
+    plan: {
+      ...vault('verified'),
+      methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+      covered: others,
+      uncovered: [here('verified')],
+    },
+  },
+};
+/** Its recovery device was revoked, for example by a replacement for a suspected leak. */
+export const RecoveryDeviceRevoked: Story = {
+  args: { plan: vault('revoked'), replaceable: true },
+};
+export const RecoveryDeviceRevokedReplaceElsewhere: Story = { args: { plan: vault('revoked') } };
 
 const styles = stylex.create({
   pane: {

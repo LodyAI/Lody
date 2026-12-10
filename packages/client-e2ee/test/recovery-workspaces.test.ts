@@ -253,6 +253,41 @@ it('restores through R alone when its next record is the due checkpoint at posit
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
 
+it.each(['restore', 'setup'] as const)(
+  'finishes a %s whose record was never sent after another record took its position',
+  async (kind) => {
+    const f = await load();
+    if (kind === 'setup') await f.admitted();
+    const attempt = () =>
+      f.execute()(f.controller()[kind]({ file: new Uint8Array(f.fileBytes()) }, ['A']));
+    const from = f.appendLog().length;
+    f.dropNextAppend();
+    expect(await attempt()).toMatchObject([{ workspaceId: 'A', outcome: 'Failed' }]);
+    const length = f.state().records.find((row) => row.id === 'A')!.records.length;
+    await f.padLedger('A', length + 1);
+    expect(await attempt()).toEqual([
+      { workspaceId: 'A', name: 'A', outcome: kind === 'restore' ? 'Committed' : 'recoverable' },
+    ]);
+    // Never sent, refused for its position, then signed again for the new tail.
+    expect(f.appendLog().length - from).toBe(3);
+  },
+  60_000
+);
+
+it('stops showing a workspace as backed up once its recovery device is revoked', async () => {
+  const f = await load();
+  await f.admitted();
+  await f.setupWorkspace('A');
+  const status = async () => (await f.portPlan()).covered.find((row) => row.id === 'A')?.status;
+  expect(await status()).toEqual({ kind: 'verified', update: 0 });
+  f.resetIoCounters();
+  await status();
+  expect(f.state().historyReads).toBe(0);
+  expect(await f.revokeRecoveryDevices('A')).not.toEqual([]);
+  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
+  expect(await status()).toEqual({ kind: 'revoked' });
+}, 60_000);
+
 it('resumes the original an earlier attempt landed instead of resubmitting a fresh signature', async () => {
   const { Effect, Result } = await import('effect');
   const { importBrowserDevice } = await import('@lody/e2ee-core/adapters/browser-crypto');

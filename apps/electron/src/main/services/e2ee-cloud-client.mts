@@ -313,6 +313,13 @@ export class E2eeSelfServiceRateLimitedError extends BackendError {
   }
 }
 
+/** The service refused a ledger record that does not extend the current tail. */
+export class E2eeTransitionRefusedError extends BackendError {
+  constructor() {
+    super({ service: 'E2eeCloud', reason: 'unauthorized' })
+  }
+}
+
 /** Only an explicit backend refusal may be presented as recovery switched off. */
 export class E2eeRecoveryDisabledError extends BackendError {
   readonly code = 'disabled'
@@ -351,6 +358,7 @@ function requestFailure(error: unknown): BackendError {
   const result = z.object({ data: z.object({ code: z.string() }) }).safeParse(error)
   const code = result.success ? result.data.data.code : ''
   if (code === 'e2ee_recovery_vault_disabled') return new E2eeRecoveryDisabledError()
+  if (code === 'e2ee_unauthorized_transition') return new E2eeTransitionRefusedError()
   if (
     code === 'workspace_transfer_active_subscription' ||
     code === 'workspace_transfer_payment_required'

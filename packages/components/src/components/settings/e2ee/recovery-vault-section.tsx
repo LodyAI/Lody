@@ -407,6 +407,8 @@ type WorkspaceBackup = {
   state: BackupState;
   /** This device can back it up now, or finish a backup it already sent. */
   ready: boolean;
+  /** Its recovery device was revoked: only a new backup covers it again. */
+  revoked?: boolean;
 };
 
 export function preferredRecoveryUnlock(
@@ -431,17 +433,19 @@ const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
         ? 'e2ee.recovery.disabled'
         : code.includes('e2ee_recovery_prf-unavailable')
           ? 'e2ee.recovery.passkeyUnsupported'
-          : code.includes('e2ee_recovery_replacing')
-            ? 'e2ee.recovery.replacingElsewhere'
-            : code.includes('e2ee_recovery_exists')
-              ? 'e2ee.recovery.exists'
-              : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
-                ? method === 'password'
-                  ? 'e2ee.recovery.wrongPassword'
-                  : method === 'passkey'
-                    ? 'e2ee.recovery.wrongPasskey'
-                    : 'e2ee.recovery.wrongFile'
-                : 'e2ee.recovery.failed'));
+          : code.includes('e2ee_recovery_last-method')
+            ? 'e2ee.recovery.lastMethod'
+            : code.includes('e2ee_recovery_replacing')
+              ? 'e2ee.recovery.replacingElsewhere'
+              : code.includes('e2ee_recovery_exists')
+                ? 'e2ee.recovery.exists'
+                : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
+                  ? method === 'password'
+                    ? 'e2ee.recovery.wrongPassword'
+                    : method === 'passkey'
+                      ? 'e2ee.recovery.wrongPasskey'
+                      : 'e2ee.recovery.wrongFile'
+                  : 'e2ee.recovery.failed'));
 
 /**
  * Account recovery vault controls, enabled by default; desktop main independently honors
@@ -497,6 +501,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const [reload, setReload] = useState(0);
   const [dialog, setDialog] = useState<'begin' | 'continue'>();
   const [passkey, setPasskey] = useState(false);
+  const [passkeyKnown, setPasskeyKnown] = useState(false);
   const [events, setEvents] = useState<readonly RecoverySecurityEvent[]>([]);
   const [naming, setNaming] = useState<{ mode: 'add' | 'create'; label: string }>();
   const [passkeys, setPasskeys] = useState<readonly RecoveryPasskey[]>();
@@ -597,9 +602,13 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     );
     void port.passkeyAvailable().then(
       (next) => {
-        if (live) setPasskey(next);
+        if (!live) return;
+        setPasskey(next);
+        setPasskeyKnown(true);
       },
-      () => undefined
+      () => {
+        if (live) setPasskeyKnown(true);
+      }
     );
     return () => {
       live = false;
@@ -761,7 +770,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       id,
       name,
       state:
-        mode === 'none' || (mode === 'ready' && status.kind === 'notSet')
+        mode === 'none' ||
+        status.kind === 'revoked' ||
+        (mode === 'ready' && status.kind === 'notSet')
           ? ('missing' as const)
           : mode === 'ready' && status.kind === 'verified'
             ? ('done' as const)
@@ -769,6 +780,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       // Saved but not yet verified still needs its setup finished: a held receipt or an
       // undelivered envelope continues from the journal's original submission.
       ready: mode === 'ready' && (status.kind === 'notSet' || status.kind === 'saved'),
+      revoked: status.kind === 'revoked',
     })),
     ...(plan?.uncovered ?? []).map(({ id, name }) => ({
       id,
@@ -1675,21 +1687,42 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           <div data-testid="e2ee-recovery-here" {...stylex.props(styles.workspaceRow)}>
             <div {...stylex.props(styles.workspaceInfo)}>
               {backupStatus(here.state)}
-              <p {...stylex.props(styles.methodNote)}>{t('e2ee.recovery.here.help')}</p>
+              <p {...stylex.props(styles.methodNote)}>
+                {here.revoked
+                  ? t(
+                      replacement
+                        ? 'e2ee.recovery.here.revoked'
+                        : 'e2ee.recovery.here.revokedElsewhere'
+                    )
+                  : t('e2ee.recovery.here.help')}
+              </p>
             </div>
-            {here.ready
-              ? backupButtons('here', [here], t('e2ee.recovery.backup'), 'primary')
-              : createRecommended && (
+            {here.revoked
+              ? replacement &&
+                mode === 'ready' && (
                   <Button
                     size="small"
                     variant="primary"
                     disabled={busy}
-                    data-testid="e2ee-recovery-backup-here"
-                    onClick={createRecommended}
+                    data-testid="e2ee-recovery-replace-here"
+                    onClick={() => setDialog('begin')}
                   >
-                    {t('e2ee.recovery.backup')}
+                    {t('e2ee.recovery.replace')}
                   </Button>
-                )}
+                )
+              : here.ready
+                ? backupButtons('here', [here], t('e2ee.recovery.backup'), 'primary')
+                : createRecommended && (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      disabled={busy}
+                      data-testid="e2ee-recovery-backup-here"
+                      onClick={createRecommended}
+                    >
+                      {t('e2ee.recovery.backup')}
+                    </Button>
+                  )}
           </div>
         </CompactSection>
       )}
@@ -1718,6 +1751,13 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       {restoreOnly && mode !== 'none' && !canRestore && !restoreRows && (
         <p>{t('e2ee.lostAll.result.none')}</p>
       )}
+      {restoreOnly &&
+        canRestore &&
+        !restoreRows &&
+        passkeyKnown &&
+        !passkey &&
+        hasPasskey !== false &&
+        methodRows.length === 0 && <p>{t('e2ee.recovery.passkeyOnlyElsewhere')}</p>}
       {methodRows.length > 0 && (
         <CompactSection
           title={t('e2ee.recovery.ways.title')}
@@ -1838,7 +1878,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                     'all',
                     unfinishedOthers,
                     t('e2ee.recovery.backupAll'),
-                    here?.ready || restoreLeads ? 'secondary' : 'primary'
+                    here?.ready || here?.revoked || restoreLeads ? 'secondary' : 'primary'
                   )}
                 </div>
               )}

@@ -525,6 +525,33 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it('says why the last way to open the backup cannot be removed', async () => {
+    const view = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: true, hasPasskey: false },
+        covered: [],
+        uncovered: [],
+      },
+      {
+        // Another device removed the file in the meantime.
+        'e2ee.removeRecoveryPassword': () => {
+          throw new Error('e2ee_recovery_last-method');
+        },
+      }
+    );
+    try {
+      await view.clickMenuItem('password', 'e2ee.recovery.passwordRemove');
+      await act(async () => dialogButton('e2ee.recovery.passwordRemove')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(view.text).toContain('e2ee.recovery.lastMethod');
+    } finally {
+      view.done();
+    }
+  });
+
   it('leads with the open workspace and calls only a verified backup backed up', async () => {
     const plan = {
       hasVault: true,
@@ -574,6 +601,7 @@ describe('recovery vault settings actions', () => {
       ['saved', 'unconfirmed'],
       ['unknown', 'unconfirmed'],
       ['verified', 'done'],
+      ['revoked', 'missing'],
     ] as const) {
       const open = await mount(
         { ...plan, covered: [workspace('a', { kind, update: 1 })], uncovered: [] },
@@ -583,7 +611,15 @@ describe('recovery vault settings actions', () => {
       );
       try {
         expect(open.statuses).toEqual({ here: state });
-        expect(open.primary).toEqual(kind === 'saved' ? ['e2ee.recovery.backup'] : []);
+        expect(open.primary).toEqual(
+          kind === 'saved'
+            ? ['e2ee.recovery.backup']
+            : kind === 'revoked'
+              ? ['e2ee.recovery.replace']
+              : []
+        );
+        // A revoked recovery device can never be set up again in this backup.
+        expect(open.text.includes('e2ee.recovery.here.revoked')).toBe(kind === 'revoked');
       } finally {
         open.done();
       }
@@ -669,6 +705,19 @@ describe('recovery vault settings actions', () => {
       } finally {
         other.done();
       }
+    }
+    // Only a passkey opens this backup, and this device cannot use one.
+    const passkeyOnly = await mount(
+      { ...plan, methods: { hasFile: false, hasPassword: false, hasPasskey: true } },
+      { 'e2ee.recoveryPasskeyAvailable': () => false },
+      undefined,
+      { restoreOnly: true }
+    );
+    try {
+      expect(passkeyOnly.labels).toEqual([]);
+      expect(passkeyOnly.text).toContain('e2ee.recovery.passkeyOnlyElsewhere');
+    } finally {
+      passkeyOnly.done();
     }
     const nothing = await mount({ ...plan, uncovered: [] }, {}, undefined, { restoreOnly: true });
     try {

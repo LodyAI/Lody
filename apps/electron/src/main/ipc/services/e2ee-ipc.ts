@@ -3219,7 +3219,24 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (!input || typeof input.accountId !== 'string' || typeof input.workspaceId !== 'string')
       throw new Error('e2ee_invalid-input')
     const { accountId, workspaceId } = input
-    const captured = await openWithDrain((drained) =>
+    const captured = await this.readCold(accountId, workspaceId, (host) =>
+      Effect.map(host.open(workspaceId), (status) => ({
+        workspaceId: status.workspaceId,
+        genesisHash: status.genesisHash
+      }))
+    )
+    await Effect.runPromise(captured.cleanup).catch(() => {
+      throw new Error('e2ee_cleanup_failed')
+    })
+    return captured.value
+  }
+  /** One local read of a workspace no window needs to have open. The caller drains `cleanup`. */
+  private readCold<A>(
+    accountId: string,
+    workspaceId: string,
+    read: (host: Owner['host']) => Effect.Effect<A, unknown>
+  ) {
+    return openWithDrain((drained) =>
       withDesktopE2eeAccount(
         (owner) =>
           Effect.gen(function* () {
@@ -3229,26 +3246,16 @@ export class E2eeIpc extends ProductWindowIpcService {
               const closing = yield* owner.host.pendingClose(workspaceId)
               if (closing) return { kind: 'closing' as const, closing }
             }
-            const status = yield* owner.host.open(workspaceId)
+            const value = yield* read(owner.host)
             // The account lock protects this temporary read. Existing window readers
             // keep their host; otherwise detach here and drain outside that lock.
             const cleanup = yield* detachWorkspaceIfEmpty(owner, workspaceId)
-            return {
-              kind: 'done' as const,
-              value: {
-                identity: { workspaceId: status.workspaceId, genesisHash: status.genesisHash },
-                cleanup
-              }
-            }
+            return { kind: 'done' as const, value: { value, cleanup } }
           }),
         workspaceId,
         false
       )
     )
-    await Effect.runPromise(captured.cleanup).catch(() => {
-      throw new Error('e2ee_cleanup_failed')
-    })
-    return captured.identity
   }
   @IpcMethod()
   async managementState(workspaceId: string) {
@@ -3669,7 +3676,15 @@ export class E2eeIpc extends ProductWindowIpcService {
           replacement,
           accountWorkspaces,
           hasIdentity: (workspaceId) =>
-            Effect.tryPromise(() => desktopE2eeHasWorkspaceIdentity(accountId, workspaceId))
+            Effect.tryPromise(() => desktopE2eeHasWorkspaceIdentity(accountId, workspaceId)),
+          ledgerDevices: (workspaceId) =>
+            Effect.gen({ self: this }, function* () {
+              const { value, cleanup } = yield* Effect.tryPromise(() =>
+                this.readCold(accountId, workspaceId, (host) => host.managementState(workspaceId))
+              )
+              yield* Effect.ignore(cleanup)
+              return value.devices
+            })
         })
     )
   }

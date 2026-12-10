@@ -152,6 +152,9 @@ const RestoreSchema = Schema.Struct({
 });
 const isPending = (error: unknown) =>
   error instanceof RecoveryVaultError && error.code === 'pending';
+/** A record arriving during the test revoked R or replaced the key; `current` checks access. */
+const isOvertaken = (error: unknown) =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === 'unauthorized';
 class RecoveryEpochUnavailable extends Data.TaggedError('RecoveryEpochUnavailable') {}
 /** A resumable four-step owner. Only encrypted vault entries, original signed
  * records and non-secret progress reach local storage. Genuine ledger facts and
@@ -759,11 +762,13 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
               const verified = { reference, identity };
               return yield* runTest(verified).pipe(
                 Effect.map((status) => ({ outcome: 'Committed' as const, status })),
-                Effect.catchIf(isPending, () =>
-                  Effect.map(checkedStatus(verified), (status) => ({
-                    outcome: 'Pending' as const,
-                    status,
-                  }))
+                Effect.catchIf(
+                  (error) => isPending(error) || isOvertaken(error),
+                  () =>
+                    Effect.map(checkedStatus(verified), (status) => ({
+                      outcome: 'Pending' as const,
+                      status,
+                    }))
                 )
               );
             }),
@@ -1392,7 +1397,10 @@ export const readWorkspaceRecoveryProgress = Effect.fnUntraced(function* (
     readonly membershipId: string;
     readonly stage: typeof ProgressSchema.Type.stage | 'unknown';
     readonly testedEpoch: number | null;
+    /** R's transport key once this device saw R admitted. The caller checks it is still active. */
+    readonly recoveryDevice: string | null;
   }[] = [];
+  const unreadable = { stage: 'unknown', testedEpoch: null, recoveryDevice: null } as const;
   for (const row of yield* local.list(prefix)) {
     const parts = row.key.slice(prefix.length).split('/');
     if (parts.length !== 2) continue;
@@ -1402,12 +1410,12 @@ export const readWorkspaceRecoveryProgress = Effect.fnUntraced(function* (
     try {
       value = parseCanonical(row.value);
     } catch {
-      progress.push({ genesis, membershipId, stage: 'unknown', testedEpoch: null });
+      progress.push({ genesis, membershipId, ...unreadable });
       continue;
     }
     const decoded = Schema.decodeUnknownResult(ProgressSchema)(value);
     if (Result.isFailure(decoded)) {
-      progress.push({ genesis, membershipId, stage: 'unknown', testedEpoch: null });
+      progress.push({ genesis, membershipId, ...unreadable });
       continue;
     }
     if (decoded.success.skipped) continue;
@@ -1416,6 +1424,7 @@ export const readWorkspaceRecoveryProgress = Effect.fnUntraced(function* (
       membershipId,
       stage: decoded.success.stage,
       testedEpoch: decoded.success.testedEpoch,
+      recoveryDevice: decoded.success.recoveryDevice ?? null,
     });
   }
   return progress;

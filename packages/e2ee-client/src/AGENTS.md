@@ -32,3 +32,10 @@ crash-resumable continuation (unlocking `state.replacing` only), unlock-free
 abandonment, and persistent `methods-summary` reads across desktop, Web and mobile.
 Any unreadable pin/identity or non-access-loss workspace error fails closed before
 calling `finish`.
+
+`recoveryWorkspaceStatus` is the one plan status rule for every host. A workspace is
+`verified` only while the recovery device its journal names is active in the host's
+stored verified ledger; a revoked one is `revoked`, and an unreadable ledger is `unknown`.
+Hosts read that ledger locally, so the plan adds no network round trip. Setup and restore
+retry their own `Conflict` a bounded number of times (`retryDisplacedOriginal`); core keeps
+one submission per call.
