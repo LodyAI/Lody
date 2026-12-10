@@ -21,6 +21,7 @@ import factoryDroidSvg from './registry-assets/factory-droid.svg?raw';
 import fastAgentSvg from './registry-assets/fast-agent.svg?raw';
 import geminiSvg from './registry-assets/gemini.svg?raw';
 import githubCopilotCliSvg from './registry-assets/github-copilot-cli.svg?raw';
+import gitlabDuoSvg from './registry-assets/gitlab-duo.svg?raw';
 import glmAcpAgentSvg from './registry-assets/glm-acp-agent.svg?raw';
 import gooseSvg from './registry-assets/goose.svg?raw';
 import grokBuildSvg from './registry-assets/grok-build.svg?raw';
@@ -67,6 +68,7 @@ export const REGISTRY_AGENT_ICON_SVGS: Partial<Record<string, string>> = {
   'fast-agent': fastAgentSvg,
   gemini: geminiSvg,
   'github-copilot-cli': githubCopilotCliSvg,
+  'gitlab-duo': gitlabDuoSvg,
   'glm-acp-agent': glmAcpAgentSvg,
   goose: gooseSvg,
   'grok-build': grokBuildSvg,
