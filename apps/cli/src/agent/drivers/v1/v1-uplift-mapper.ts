@@ -19,8 +19,9 @@ import {
   type DomainToolCallContentBlock,
   type DomainToolCallLocation,
   type NegotiatedAgentCapabilities,
+  type SessionScope,
 } from '@lody/shared/agent-domain';
-import type { LodyExtensionCapabilities, LodySessionActivityUpdate } from 'acp-extension-core';
+import type { LodyExtensionCapabilities } from 'acp-extension-core';
 import {
   encodeNonSkillContentBlockToWire,
   isPlainRecord,
@@ -102,9 +103,10 @@ const upliftV1ToolLocations = (
 
 /** Uplift a V1 `AcpSessionNotification` into zero or more `AgentDomainEvent`s. */
 export const upliftV1SessionNotification = (
-  notification: AcpSessionNotification
+  notification: AcpSessionNotification,
+  scopeOverride?: SessionScope
 ): readonly AgentDomainEvent[] => {
-  const scope = rootSessionScope(asAgentWireSessionId(notification.sessionId));
+  const scope = scopeOverride ?? rootSessionScope(asAgentWireSessionId(notification.sessionId));
   const update = notification.update;
 
   switch (update.sessionUpdate) {
@@ -337,11 +339,13 @@ export const upliftV1SessionNotification = (
         ];
       }
       if (ev.type === 'output') {
-        const innerEvents = upliftV1SessionNotification({
-          sessionId: childSessionId,
-          update: ev.update,
-        });
-        return innerEvents.map((inner) => ({ ...inner, scope: childScope }));
+        return upliftV1SessionNotification(
+          {
+            sessionId: childSessionId,
+            update: ev.update,
+          },
+          childScope
+        );
       }
       return [];
     }
@@ -349,27 +353,6 @@ export const upliftV1SessionNotification = (
     default:
       return [];
   }
-};
-
-/**
- * Uplift a `_lody/session/activity_update` extension notification into an
- * `activity_changed` domain event. Extension activity notifications update
- * session state only and never settle an active foreground turn.
- */
-export const upliftV1SessionActivityUpdate = (
-  update: LodySessionActivityUpdate
-): Extract<AgentDomainEvent, { readonly kind: 'activity_changed' }> => {
-  const background = Array.from({ length: update.backgroundTaskCount }, (_, idx) => ({
-    kind: 'tool_call' as const,
-    id: `v1-bg-${idx + 1}`,
-  }));
-  return {
-    kind: 'activity_changed',
-    scope: rootSessionScope(asAgentWireSessionId(update.sessionId)),
-    snapshot:
-      update.state === 'idle' ? { state: 'idle', background } : { state: update.state, background },
-    settlesForegroundTurn: false,
-  };
 };
 
 /** Construct `NegotiatedAgentCapabilities` (`protocolVersion: 1`) from V1 `InitializeResponse`. */

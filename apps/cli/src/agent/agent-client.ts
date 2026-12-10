@@ -128,7 +128,6 @@ import {
 import {
   upliftV1ContentBlock,
   upliftV1NegotiatedCapabilities,
-  upliftV1SessionActivityUpdate,
   upliftV1SessionNotification,
 } from './drivers/v1/v1-uplift-mapper';
 import { assembleV2SessionPorts, type V2WireConnection } from './drivers/v2/v2-driver';
@@ -137,7 +136,6 @@ import {
   mapV2AvailableCommands,
   mapV2NegotiatedCapabilities,
   mapV2SessionNotification,
-  mapV2StateUpdateToSnapshot,
 } from './drivers/v2/v2-event-mapper';
 import {
   domainConfigOptionsToLegacy,
@@ -589,6 +587,11 @@ export interface AgentClientOptions {
 /** See {@link AgentClient.getNativeWork}. */
 export type NativeAgentWork = 'running' | 'background' | null;
 
+const deriveNativeWork = (snapshot: SessionActivitySnapshot): NativeAgentWork => {
+  if (snapshot.state === 'running' || snapshot.state === 'requires_action') return 'running';
+  return snapshot.background.length > 0 ? 'background' : null;
+};
+
 export type AcpWriteTextFileEvidence = {
   readonly path: string;
   readonly oldText: string | null;
@@ -597,7 +600,7 @@ export type AcpWriteTextFileEvidence = {
 
 export class AgentClient {
   private transport: ActiveTransport = { kind: 'disconnected' };
-  private activitySnapshot: SessionActivitySnapshot | null = null;
+  private notifiedNativeWork: NativeAgentWork = null;
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private readonly codexRetryTracker: V1CodexRetryTracker;
   private readonly antigravityPlanTracker = new V1AntigravityPlanTracker();
@@ -668,6 +671,7 @@ export class AgentClient {
   }
 
   private disposeActiveTransport(): void {
+    this.notifiedNativeWork = null;
     if (this.transport.kind === 'disconnected') return;
     const prev = this.transport;
     this.transport = { kind: 'disconnected' };
@@ -726,7 +730,6 @@ export class AgentClient {
    */
   handleUnexpectedProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.transport.kind === 'disconnected') return;
-    this.activitySnapshot = null;
     this.markSubagentsDisconnected();
     this.disposeActiveTransport();
     const reason =
@@ -1298,27 +1301,15 @@ export class AgentClient {
     );
 
     const domainEvents = mapV2SessionNotification(params, () => resolvedScope);
-
-    if (isRootSession && update.sessionUpdate === 'state_update') {
-      const previousWork = this.getNativeWork();
-      const nextSnapshot = mapV2StateUpdateToSnapshot(update);
-      this.activitySnapshot = nextSnapshot;
-      if (domainEvents.length > 0) {
-        await this.sessionRuntime.ingestEvents(domainEvents);
-      }
-      if (this.activitySnapshot === nextSnapshot) {
-        const currentWork = this.getNativeWork();
-        if (previousWork !== currentWork) {
-          this.options.onNativeWorkChanged?.(currentWork);
-        }
-      }
-      return;
-    }
-
     const transitions =
       domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
 
     if (isRootSession) {
+      if (update.sessionUpdate === 'state_update') {
+        this.syncNativeWorkNotification();
+        return;
+      }
+
       if (update.sessionUpdate === 'usage_update') {
         this.handleUsageUpdate(update);
         return;
@@ -1801,16 +1792,10 @@ export class AgentClient {
         if (
           this.reportsSessionActivity() &&
           this.acpSessionId !== null &&
-          event.update.sessionId === this.acpSessionId
+          event.event.scope.sessionId === this.acpSessionId
         ) {
-          const previous = this.getNativeWork();
-          const domainEvent = upliftV1SessionActivityUpdate(event.update);
-          this.activitySnapshot = domainEvent.snapshot;
-          await this.sessionRuntime.ingestEvents([domainEvent]);
-          if (this.activitySnapshot === domainEvent.snapshot) {
-            const current = this.getNativeWork();
-            if (previous !== current) this.options.onNativeWorkChanged?.(current);
-          }
+          await this.sessionRuntime.ingestEvents([event.event]);
+          this.syncNativeWorkNotification();
         }
         return;
       case 'rateLimits':
@@ -2078,7 +2063,7 @@ export class AgentClient {
     this.availableCommands = undefined;
     this.antigravitySessionCwd = null;
     this.antigravityPlanTracker.clear();
-    this.activitySnapshot = null;
+    this.notifiedNativeWork = null;
     this.markSubagentsDisconnected();
     this.subagentSnapshots.clear();
     await this.sessionRuntime.resetSessionStartup();
@@ -2619,7 +2604,7 @@ export class AgentClient {
     this.logger.debug(`ACP Session started: ${summarizeNewSessionResponse(sessionResponse)}`);
     this.logger.trace('ACP Session started (full response):', sessionResponse);
 
-    await this.sessionRuntime.setActiveWireSession(established.sessionId);
+    this.sessionRuntime.setActiveWireSessionSync(established.sessionId);
     const startupEvents = [
       ...(established.configOptions !== undefined
         ? [
@@ -2665,6 +2650,7 @@ export class AgentClient {
     });
 
     this.acpSessionId = established.sessionId;
+    this.notifiedNativeWork = this.getNativeWork();
     this.devinSubagentTaskIds.clear();
     this.sessionWorkdir = workdir;
     return sessionResponse;
@@ -2767,24 +2753,19 @@ export class AgentClient {
   }
 
   adoptPreparedSession(sessionResponse: acp.NewSessionResponse): void {
-    const previousWork = this.getNativeWork();
     this.availableCommands = undefined;
-    this.activitySnapshot = null;
-    void this.sessionRuntime
-      .setActiveWireSession(asAgentWireSessionId(sessionResponse.sessionId))
-      .catch(() => {});
+    this.sessionRuntime.setActiveWireSessionSync(asAgentWireSessionId(sessionResponse.sessionId));
     this.applySessionResponseState(sessionResponse);
     this.acpSessionId = sessionResponse.sessionId;
     const mount = this.preparedMcpMounts.get(sessionResponse);
     if (mount) this.options.onExternalMcpServersMounted?.(mount);
-    const currentWork = this.getNativeWork();
-    if (previousWork !== currentWork) this.options.onNativeWorkChanged?.(currentWork);
     this.devinSubagentTaskIds.clear();
     this.antigravityPlanTracker.clear();
     this.authenticationRequired = false;
     this.logger.debug(
       `[${this.options.sessionId}] Adopted replacement ACP session: ${sessionResponse.sessionId}`
     );
+    this.syncNativeWorkNotification();
   }
 
   supportsSessionFork(): boolean {
@@ -3059,6 +3040,13 @@ export class AgentClient {
     });
   }
 
+  private syncNativeWorkNotification(): void {
+    const current = this.getNativeWork();
+    if (current === this.notifiedNativeWork) return;
+    this.notifiedNativeWork = current;
+    this.options.onNativeWorkChanged?.(current);
+  }
+
   /**
    * What the agent does that no Lody turn accounts for, from the Core
    * `sessionActivity` level or V2 `state_update`: `running` while it works by
@@ -3066,10 +3054,8 @@ export class AgentClient {
    * tasks it will be woken by are live. Null when idle or unreported.
    */
   getNativeWork(): NativeAgentWork {
-    const snap = this.activitySnapshot;
-    if (!snap || this.acpSessionId === null) return null;
-    if (snap.state === 'running' || snap.state === 'requires_action') return 'running';
-    return snap.background.length > 0 ? 'background' : null;
+    if (this.transport.kind === 'disconnected' || this.acpSessionId === null) return null;
+    return deriveNativeWork(this.sessionRuntime.getActivitySnapshotSync());
   }
 
   /** True while authoritative native work is active. */
@@ -3174,7 +3160,7 @@ export class AgentClient {
                 options?.onSubmissionOutcome?.(outcome);
               },
             });
-            if (idleSnapshot.state === 'idle' && idleSnapshot.stopReason === 'error') {
+            if (idleSnapshot.stopReason === 'error') {
               const errMessage = idleSnapshot.error?.message ?? 'ACP V2 turn ended with error';
               throw Object.assign(new Error(errMessage), {
                 ...(idleSnapshot.error?.code !== undefined
@@ -3185,9 +3171,7 @@ export class AgentClient {
                   : {}),
               });
             }
-            const stopReason = (
-              idleSnapshot.state === 'idle' ? (idleSnapshot.stopReason ?? 'end_turn') : 'end_turn'
-            ) as acp.StopReason;
+            const stopReason = (idleSnapshot.stopReason ?? 'end_turn') as acp.StopReason;
             return { stopReason };
           } catch (error) {
             if (abortSignal?.aborted) {

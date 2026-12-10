@@ -924,7 +924,7 @@ describe('MessageHandler ACP batching', () => {
       writable: agentToClient.writable,
     };
     const promptAccepted = Promise.withResolvers<void>();
-    const extIdleProcessed = Promise.withResolvers<void>();
+    let extActivityProcessed = Promise.withResolvers<void>();
 
     const fakeV2Agent = v2
       .agent({ name: 'kao-v2-fake', version: '1.0.0' })
@@ -964,7 +964,7 @@ describe('MessageHandler ACP batching', () => {
     realAgentClient.extNotification = async (method, params) => {
       await originalExtNotification?.(method, params);
       if (method === LODY_EXTENSION_METHODS.sessionActivityUpdate) {
-        extIdleProcessed.resolve();
+        extActivityProcessed.resolve();
       }
     };
 
@@ -975,6 +975,7 @@ describe('MessageHandler ACP batching', () => {
       );
       h.originalSession.agentClient = realAgentClient;
       h.originalSession.acpSessionId = 'acp-v2-1' as ACPSessionId;
+      h.originalSession.hasLiveAgentProcess = () => true;
 
       let turn1Settled = false;
       const running = h.service.continueSession(h.message).finally(() => {
@@ -993,13 +994,38 @@ describe('MessageHandler ACP batching', () => {
         state: 'idle',
         backgroundTaskCount: 0,
       });
-      await extIdleProcessed.promise;
+      await extActivityProcessed.promise;
       await Promise.resolve();
       await Promise.resolve();
 
+      expect(realAgentClient.getSessionRuntime().getActivitySnapshotSync()).toEqual({
+        state: 'idle',
+        background: [],
+      });
+      expect(h.handler.getNativeWork(h.sessionId)).toBeNull();
       expect(turn1Settled).toBe(false);
       expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(true);
       expect(h.outcomes).toEqual([]);
+
+      extActivityProcessed = Promise.withResolvers<void>();
+      await (
+        agentConn.client.notify as (
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<void>
+      )(LODY_EXTENSION_METHODS.sessionActivityUpdate, {
+        version: 1,
+        sessionId: 'acp-v2-1',
+        state: 'idle',
+        backgroundTaskCount: 1,
+      });
+      await extActivityProcessed.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(h.handler.getNativeWork(h.sessionId)).toBe('background');
+      expect(turn1Settled).toBe(false);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(true);
 
       await agentConn.client.notify(v2.methods.client.session.update, {
         sessionId: 'acp-v2-1',
@@ -1016,6 +1042,8 @@ describe('MessageHandler ACP batching', () => {
 
       await running;
       await h.service.drainInboxExecutions();
+
+      expect(h.handler.getNativeWork(h.sessionId)).toBeNull();
 
       const history = await h.doc.sessionData.history.readAll();
       expect(history.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');

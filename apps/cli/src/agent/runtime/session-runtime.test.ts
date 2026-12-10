@@ -6,6 +6,7 @@
  */
 
 import {
+  INITIAL_SESSION_ACTIVITY_SNAPSHOT,
   asAgentWireSessionId,
   childSessionScope,
   rootSessionScope,
@@ -206,8 +207,18 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and bounded shutd
           scope: rootSessionScope(wire1),
           commands: [{ kind: 'command', name: 'compact', description: 'Compact context' }],
         });
+        yield* rt.ingestEvent({
+          kind: 'activity_changed',
+          authority: 'advisory',
+          scope: rootSessionScope(wire1),
+          snapshot: { state: 'idle', background: [{ kind: 'tool_call', id: 'v1-bg-startup' }] },
+        });
         yield* rt.setActiveWireSession(wire1);
 
+        expect(rt.activityRef.value).toEqual({
+          state: 'idle',
+          background: [{ kind: 'tool_call', id: 'v1-bg-startup' }],
+        });
         const resolvedCommands = yield* Fiber.join(cmdWaiter);
         expect(resolvedCommands).toEqual([
           { kind: 'command', name: 'compact', description: 'Compact context' },
@@ -215,43 +226,46 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and bounded shutd
 
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'running', background: [] },
-          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'running', background: [] },
-          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope: childSessionScope(rootSessionScope(wire1), child1),
           snapshot: { state: 'idle', background: [] },
-          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope: rootSessionScope(detachedWire),
           snapshot: { state: 'idle', background: [] },
-          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope: rootSessionScope(wire1),
           snapshot: {
             state: 'idle',
             background: [{ kind: 'subagent', id: 'sub-1', title: 'Researcher' }],
           },
-          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'idle', background: [] },
-          settlesForegroundTurn: true,
         });
+        yield* rt.setActiveWireSession(asAgentWireSessionId('wire-2'));
+        expect(rt.activityRef.value).toEqual(INITIAL_SESSION_ACTIVITY_SNAPSHOT);
+        expect(yield* rt.getAvailableCommands).toBeUndefined();
 
         yield* TestClock.adjust(0);
         yield* Fiber.interrupt(collector);
@@ -260,9 +274,11 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and bounded shutd
     );
 
     expect(snapshots).toEqual([
+      { state: 'idle', background: [{ kind: 'tool_call', id: 'v1-bg-startup' }] },
       { state: 'running', background: [] },
       { state: 'idle', background: [{ kind: 'subagent', id: 'sub-1', title: 'Researcher' }] },
       { state: 'idle', background: [] },
+      INITIAL_SESSION_ACTIVITY_SNAPSHOT,
     ]);
   });
 
@@ -412,15 +428,15 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
 
             yield* rt.ingestEvent({
               kind: 'activity_changed',
+              authority: 'protocol',
               scope: subScope,
               snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
-              settlesForegroundTurn: true,
             });
             yield* rt.ingestEvent({
               kind: 'activity_changed',
+              authority: 'protocol',
               scope,
               snapshot: { state: 'idle', stopReason: 'max_tokens', background: [] },
-              settlesForegroundTurn: true,
             });
             return { status: 'inserted' as const, messageId: 'msg-fast-1' };
           }),
@@ -484,7 +500,15 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
         );
 
         yield* Deferred.await(insertedGate);
+        yield* rt.ingestEvent({
+          kind: 'activity_changed',
+          authority: 'protocol',
+          scope,
+          snapshot: { state: 'running', background: [] },
+        });
+        expect(rt.activityRef.value).toEqual({ state: 'running', background: [] });
         yield* rt.abortActiveTurns(new Error('peer stdio closed unexpectedly'));
+        expect(rt.activityRef.value).toEqual(INITIAL_SESSION_ACTIVITY_SNAPSHOT);
         return yield* Fiber.await(turnFiber);
       }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer('lody-turn-abort')))
     );
@@ -530,9 +554,9 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope,
           snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
-          settlesForegroundTurn: true,
         });
         yield* Fiber.await(turnFiber);
 
@@ -631,7 +655,7 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
     });
   });
 
-  it('updates activityRef without settling active submitForegroundTurn when settlesForegroundTurn is false', async () => {
+  it('updates activityRef without settling active submitForegroundTurn on advisory activity_changed', async () => {
     const rootId = asAgentWireSessionId('v2-turn-ext-idle');
     const scope = rootSessionScope(rootId);
 
@@ -652,15 +676,15 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
         yield* Deferred.await(insertedGate);
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope,
           snapshot: { state: 'running', background: [] },
-          settlesForegroundTurn: true,
         });
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'advisory',
           scope,
           snapshot: { state: 'idle', background: [] },
-          settlesForegroundTurn: false,
         });
 
         expect(rt.activityRef.value).toEqual({ state: 'idle', background: [] });
@@ -668,9 +692,9 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
 
         yield* rt.ingestEvent({
           kind: 'activity_changed',
+          authority: 'protocol',
           scope,
           snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
-          settlesForegroundTurn: true,
         });
         return yield* Fiber.join(turnFiber);
       }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer('lody-turn-ext-idle')))
