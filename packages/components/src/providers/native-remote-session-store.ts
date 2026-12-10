@@ -187,6 +187,7 @@ export async function createNativeRemoteSessionStore(options: {
     let sharedObservation: { readonly ready: Promise<void>; close(): void } | undefined;
     let disposed = false;
     let upgradeHalted = false;
+    let terminalHalted = false;
     let needsStructureResync = false;
     let historySync: RoostHistorySyncState | undefined = { source: 'streams', phase: 'ready' };
     const historySyncListeners = new Set<() => void>();
@@ -235,19 +236,9 @@ export async function createNativeRemoteSessionStore(options: {
       for (const listener of [...historySyncListeners]) listener();
     };
 
-    const latchRefusedSyncState = (haltUpgrade: boolean) => {
+    const latchRefusedSyncState = () => {
       syncRefreshGeneration += 1;
       clearSyncRefresh();
-      if (haltUpgrade) {
-        upgradeHalted = true;
-        observeRetryMode = null;
-        clearObserveRetry();
-        if (sharedObservation) {
-          const obs = sharedObservation;
-          sharedObservation = undefined;
-          obs.close();
-        }
-      }
       updateHistorySync({
         source: 'streams',
         phase: 'refused',
@@ -256,20 +247,51 @@ export async function createNativeRemoteSessionStore(options: {
       });
     };
 
+    const haltTerminal = (halt: {
+      readonly upgradeRequired: boolean;
+      readonly refused: boolean;
+    }) => {
+      terminalHalted = true;
+      if (halt.upgradeRequired) upgradeHalted = true;
+      syncRefreshGeneration += 1;
+      clearSyncRefresh();
+      observeRetryMode = null;
+      clearObserveRetry();
+      if (sharedObservation) {
+        const obs = sharedObservation;
+        sharedObservation = undefined;
+        obs.close();
+      }
+      if (halt.refused) {
+        updateHistorySync({
+          source: 'streams',
+          phase: 'refused',
+          httpStatus: 403,
+          writeBlocked: true,
+        });
+      }
+    };
+
     const scheduleSyncRefresh = () => {
-      if (disposed || upgradeHalted || !hasActiveObservers() || syncRefreshTimer !== undefined)
+      if (
+        disposed ||
+        terminalHalted ||
+        upgradeHalted ||
+        !hasActiveObservers() ||
+        syncRefreshTimer !== undefined
+      )
         return;
       const delay = syncRefreshDelayMs;
       syncRefreshDelayMs = Math.min(syncRefreshDelayMs * 2, ROOST_SYNC_REFRESH_MAX_MS);
       syncRefreshTimer = setTimeout(() => {
         syncRefreshTimer = undefined;
-        if (disposed || upgradeHalted || !hasActiveObservers()) return;
+        if (disposed || terminalHalted || upgradeHalted || !hasActiveObservers()) return;
         refreshHistorySync();
       }, delay);
     };
 
     const requestThrottledSyncRefresh = () => {
-      if (disposed || upgradeHalted) return;
+      if (disposed || terminalHalted || upgradeHalted) return;
       const elapsed = Date.now() - lastSyncRefreshAt;
       if (inFlightSyncRefreshes > 0 || elapsed < ROOST_SYNC_CHANGE_THROTTLE_MS) {
         syncRefreshPending = true;
@@ -277,7 +299,7 @@ export async function createNativeRemoteSessionStore(options: {
           const waitMs = Math.max(1, ROOST_SYNC_CHANGE_THROTTLE_MS - elapsed);
           syncRefreshThrottleTimer = setTimeout(() => {
             syncRefreshThrottleTimer = undefined;
-            if (disposed || upgradeHalted || !syncRefreshPending) return;
+            if (disposed || terminalHalted || upgradeHalted || !syncRefreshPending) return;
             refreshHistorySync();
           }, waitMs);
         }
@@ -289,6 +311,7 @@ export async function createNativeRemoteSessionStore(options: {
     const wakeTransportObserveRetry = () => {
       if (
         disposed ||
+        terminalHalted ||
         upgradeHalted ||
         sharedObservation ||
         changeListeners.size === 0 ||
@@ -302,7 +325,7 @@ export async function createNativeRemoteSessionStore(options: {
     };
 
     const refreshHistorySync = () => {
-      if (disposed || upgradeHalted) return;
+      if (disposed || terminalHalted || upgradeHalted) return;
       if (syncRefreshThrottleTimer !== undefined) {
         clearTimeout(syncRefreshThrottleTimer);
         syncRefreshThrottleTimer = undefined;
@@ -314,11 +337,10 @@ export async function createNativeRemoteSessionStore(options: {
       void roost
         .syncState()
         .then((state) => {
-          if (disposed || gen !== syncRefreshGeneration) return;
+          if (disposed || terminalHalted || upgradeHalted || gen !== syncRefreshGeneration) return;
           const prevPhase = historySync?.phase;
           const recovered = state.phase === 'ready' && (prevPhase !== 'ready' || syncStateFailed);
           syncStateFailed = false;
-          if (state.phase !== 'refused') upgradeHalted = false;
           updateHistorySync(state);
           if (state.phase === 'syncing' || state.phase === 'retrying') {
             scheduleSyncRefresh();
@@ -331,23 +353,20 @@ export async function createNativeRemoteSessionStore(options: {
           }
         })
         .catch((error: unknown) => {
-          if (disposed || gen !== syncRefreshGeneration) return;
-          const message = String((error as Error | undefined)?.message ?? error);
-          if (message.includes('e2ee_upgrade_required')) {
-            latchRefusedSyncState(true);
+          if (disposed || terminalHalted || upgradeHalted || gen !== syncRefreshGeneration) return;
+          const classification = classifyRoostObserveError(error);
+          if (classification.kind === 'terminal') {
+            haltTerminal(classification);
             return;
           }
           syncStateFailed = true;
-          if (
-            !upgradeHalted &&
-            (historySync?.phase === 'syncing' || historySync?.phase === 'retrying')
-          ) {
+          if (historySync?.phase === 'syncing' || historySync?.phase === 'retrying') {
             scheduleSyncRefresh();
           }
         })
         .finally(() => {
           inFlightSyncRefreshes = Math.max(0, inFlightSyncRefreshes - 1);
-          if (disposed || upgradeHalted) return;
+          if (disposed || terminalHalted || upgradeHalted) return;
           if (inFlightSyncRefreshes === 0 && syncRefreshPending) {
             requestThrottledSyncRefresh();
           }
@@ -357,6 +376,7 @@ export async function createNativeRemoteSessionStore(options: {
     const scheduleObserveRetry = (mode: 'scope' | 'transport') => {
       if (
         disposed ||
+        terminalHalted ||
         upgradeHalted ||
         changeListeners.size === 0 ||
         observeRetryTimer !== undefined
@@ -366,7 +386,7 @@ export async function createNativeRemoteSessionStore(options: {
       if (mode === 'scope') {
         if (scopeRetryAttempts >= ROOST_OBSERVE_SCOPE_RETRY_MAX_ATTEMPTS) {
           observeRetryMode = null;
-          latchRefusedSyncState(false);
+          latchRefusedSyncState();
           return;
         }
         const delay = Math.min(
@@ -377,7 +397,14 @@ export async function createNativeRemoteSessionStore(options: {
         observeRetryMode = 'scope';
         observeRetryTimer = setTimeout(() => {
           observeRetryTimer = undefined;
-          if (disposed || upgradeHalted || changeListeners.size === 0 || sharedObservation) return;
+          if (
+            disposed ||
+            terminalHalted ||
+            upgradeHalted ||
+            changeListeners.size === 0 ||
+            sharedObservation
+          )
+            return;
           ensureSharedObservation();
         }, delay);
         return;
@@ -394,7 +421,14 @@ export async function createNativeRemoteSessionStore(options: {
       observeRetryMode = 'transport';
       observeRetryTimer = setTimeout(() => {
         observeRetryTimer = undefined;
-        if (disposed || upgradeHalted || changeListeners.size === 0 || sharedObservation) return;
+        if (
+          disposed ||
+          terminalHalted ||
+          upgradeHalted ||
+          changeListeners.size === 0 ||
+          sharedObservation
+        )
+          return;
         ensureSharedObservation();
       }, delay);
     };
@@ -435,14 +469,7 @@ export async function createNativeRemoteSessionStore(options: {
             sharedObservation = undefined;
             const classification = classifyRoostObserveError(error);
             if (classification.kind === 'terminal') {
-              observeRetryMode = null;
-              clearObserveRetry();
-              if (classification.refused) {
-                latchRefusedSyncState(classification.upgradeRequired);
-              } else {
-                syncRefreshGeneration += 1;
-                clearSyncRefresh();
-              }
+              haltTerminal(classification);
               return;
             }
             needsStructureResync = true;
@@ -533,10 +560,12 @@ export async function createNativeRemoteSessionStore(options: {
         if (disposed) {
           const initial = Promise.reject(new Error('Native Roost session store is disposed'));
           void initial.catch(() => {});
-          return { initial, unsubscribe: () => {} };
+          return { initial, initialPage: initial as Promise<never>, unsubscribe: () => {} };
         }
-        if (upgradeHalted) {
-          const initial = Promise.reject(new Error('e2ee_upgrade_required'));
+        if (upgradeHalted || terminalHalted) {
+          const initial = Promise.reject(
+            new Error(upgradeHalted ? 'e2ee_upgrade_required' : 'native_roost_terminal_halted')
+          );
           void initial.catch(() => {});
           return { initial, initialPage: initial as Promise<never>, unsubscribe: () => {} };
         }
@@ -596,14 +625,16 @@ export async function createNativeRemoteSessionStore(options: {
         state = await awaitOrAbort(roost.syncState(), signal);
       } catch (error) {
         if (signal?.aborted) return false;
-        const message = String((error as Error | undefined)?.message ?? error);
-        if (
-          message.includes('e2ee_upgrade_required') ||
-          message.includes('native_access_lost') ||
-          message.includes('native_doc_read_denied') ||
-          message.includes('native_meta_scope_denied')
-        ) {
-          latchRefusedSyncState(message.includes('e2ee_upgrade_required'));
+        const classification = classifyRoostObserveError(error);
+        if (classification.kind === 'terminal') {
+          haltTerminal(classification);
+          if (classification.refused) {
+            throw new RoostCloudHistoryRequestError(403);
+          }
+          return false;
+        }
+        if (classification.kind === 'transient-scope') {
+          latchRefusedSyncState();
           throw new RoostCloudHistoryRequestError(403);
         }
         return false;
@@ -627,7 +658,7 @@ export async function createNativeRemoteSessionStore(options: {
       const accepted = await roost.acceptUserTurn(entry);
       scopeRetryAttempts = 0;
       transportRetryAttempts = 0;
-      if (changeListeners.size > 0 && !sharedObservation && !upgradeHalted) {
+      if (changeListeners.size > 0 && !sharedObservation && !terminalHalted && !upgradeHalted) {
         needsStructureResync = true;
         ensureSharedObservation();
       }
@@ -683,7 +714,7 @@ export async function createNativeRemoteSessionStore(options: {
     getHistorySync = () => historySync;
     subscribeHistorySync = (listener) => {
       historySyncListeners.add(listener);
-      if (!upgradeHalted && historySync?.phase !== 'ready') {
+      if (!terminalHalted && !upgradeHalted && historySync?.phase !== 'ready') {
         refreshHistorySync();
       }
       return () => {

@@ -1322,6 +1322,203 @@ describe('createNativeRemoteSessionStore (roost)', () => {
     expect(fake.syncCalls).toEqual([]);
     store.dispose();
   });
+
+  it('halts refreshHistorySync and subscribeHistorySync permanently on terminal session mismatch, read denial, and E2EE revocation', async () => {
+    vi.useFakeTimers();
+    const cases: Array<{
+      readonly id: string;
+      readonly initialPhase: 'retrying' | 'syncing';
+      readonly terminalError: string;
+      readonly expectRefused: boolean;
+    }> = [
+      {
+        id: 'sess-term-mismatch',
+        initialPhase: 'retrying',
+        terminalError: 'native_roost_session_mismatch',
+        expectRefused: false,
+      },
+      {
+        id: 'sess-term-removed',
+        initialPhase: 'retrying',
+        terminalError: 'e2ee_member_removed',
+        expectRefused: true,
+      },
+      {
+        id: 'sess-term-denied',
+        initialPhase: 'syncing',
+        terminalError: 'native_doc_read_denied',
+        expectRefused: true,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fake = createFakeRoostPort([]);
+      let syncStateCalls = 0;
+      let failTerminal = false;
+      const port: RendererNativeRoostPort = {
+        ...fake.port,
+        syncState: async () => {
+          syncStateCalls += 1;
+          if (failTerminal) throw new Error(testCase.terminalError);
+          return { source: 'streams', phase: testCase.initialPhase };
+        },
+      };
+
+      const store = await createNativeRemoteSessionStore({
+        sessionId: testCase.id as SessionId,
+        roomId: `session-${testCase.id}`,
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-remote' as MachineId,
+        controlPort: createFakeControlPort(),
+        roostPort: port,
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+      await store.history.ready;
+      expect(store.getHistorySync?.()?.phase).toBe(testCase.initialPhase);
+
+      failTerminal = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      const callsAfterTerminal = syncStateCalls;
+
+      if (testCase.expectRefused) {
+        expect(store.getHistorySync?.()).toEqual({
+          source: 'streams',
+          phase: 'refused',
+          httpStatus: 403,
+          writeBlocked: true,
+        });
+      } else {
+        expect(store.getHistorySync?.()?.phase).toBe(testCase.initialPhase);
+      }
+
+      const unsubSync = store.subscribeHistorySync!(() => {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(syncStateCalls).toBe(callsAfterTerminal);
+      expect(fake.getOpenObservations()).toBe(0);
+
+      unsubSync();
+      store.dispose();
+    }
+
+    const fake = createFakeRoostPort([]);
+    let observeMismatchSyncCalls = 0;
+    const mismatchAfterRetryingPort: RendererNativeRoostPort = {
+      ...fake.port,
+      syncState: async () => {
+        observeMismatchSyncCalls += 1;
+        return { source: 'streams', phase: 'retrying' };
+      },
+      observe: () => ({
+        ready: Promise.reject(new Error('native_roost_session_mismatch')),
+        close: () => {},
+      }),
+    };
+    const observeMismatchStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-observe-mismatch-no-poll' as SessionId,
+      roomId: 'session-sess-observe-mismatch-no-poll',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: mismatchAfterRetryingPort,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    await observeMismatchStore.history.ready;
+    const callsAfterObserveMismatch = observeMismatchSyncCalls;
+    const unsubObserveMismatch = observeMismatchStore.subscribeHistorySync!(() => {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(observeMismatchSyncCalls).toBe(callsAfterObserveMismatch);
+    unsubObserveMismatch();
+    observeMismatchStore.dispose();
+  });
+
+  it('latches refused and throws 403 in waitForUploadAck on e2ee_member_removed and e2ee_device_revoked', async () => {
+    vi.useFakeTimers();
+    for (const code of ['e2ee_member_removed', 'e2ee_device_revoked'] as const) {
+      const fake = createFakeRoostPort([]);
+      let syncStateCalls = 0;
+      let revoked = false;
+      const port: RendererNativeRoostPort = {
+        ...fake.port,
+        sync: async () => {
+          if (revoked) throw new Error(code);
+          return false;
+        },
+        syncState: async () => {
+          syncStateCalls += 1;
+          if (revoked) throw new Error(code);
+          return { source: 'streams', phase: 'ready' };
+        },
+      };
+
+      const store = await createNativeRemoteSessionStore({
+        sessionId: `sess-${code}` as SessionId,
+        roomId: `session-sess-${code}`,
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-remote' as MachineId,
+        isLocalTarget: () => false,
+        controlPort: createFakeControlPort(),
+        roostPort: port,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await store.history.ready;
+
+      const receipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!({
+        id: `u-${code}`,
+        role: 'user',
+        timestamp: '2026-12-09T00:00:00.000Z',
+        items: [{ type: 'text', text: code }],
+      } as SessionTurn);
+      expect(receipt.status).toBe('accepted');
+
+      revoked = true;
+      if (receipt.status === 'accepted') {
+        await expect(receipt.waitForUploadAck?.(1_000)).rejects.toMatchObject({
+          name: 'RoostCloudHistoryRequestError',
+          status: 403,
+          retryable: false,
+        });
+      }
+      expect(store.getHistorySync?.()).toEqual({
+        source: 'streams',
+        phase: 'refused',
+        httpStatus: 403,
+        writeBlocked: true,
+      });
+
+      const callsAfterRevoke = syncStateCalls;
+      const unsubSync = store.subscribeHistorySync!(() => {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(syncStateCalls).toBe(callsAfterRevoke);
+
+      unsubSync();
+      store.dispose();
+    }
+  });
+
+  it('returns consistent rejected initial and initialPage when reader.observe is called after dispose', async () => {
+    const fake = createFakeRoostPort([]);
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-disposed-observe' as SessionId,
+      roomId: 'session-sess-disposed-observe',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: fake.port,
+    });
+    await store.history.ready;
+    store.dispose();
+
+    const sub = store.sessionData.history.observe(() => {});
+    expect(sub.initialPage).toBeDefined();
+    await expect(sub.initial).rejects.toThrow('Native Roost session store is disposed');
+    await expect(sub.initialPage).rejects.toThrow('Native Roost session store is disposed');
+    sub.unsubscribe();
+  });
 });
 
 describe('createManagedStoreCache idleCap', () => {
