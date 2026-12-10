@@ -3,6 +3,9 @@
 import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 
 import { act, type ComponentProps } from 'react';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
@@ -19,14 +22,13 @@ import {
   type MachineId,
   type MachineViewMeta,
   type AgentConfigControlOperation,
-  type AgentConfigControlResult,
   type MachineFlockRow,
   type WorkspaceId,
-  toOwnerAgentConfigView,
 } from '@lody/shared';
 import {
   cmdCreateProviderSetupAtom,
   cmdCreateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   getAllProviderSetupsAtom,
   getAllAgentConfigAtom,
 } from '../src/atoms/agents';
@@ -49,6 +51,7 @@ import { initI18n } from '../src/i18n';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
+import { MachineAgentStore } from '../../../apps/cli/src/lib/machine-agent-store';
 
 const machineId = 'machine-test' as MachineId;
 const claudeConfigId = 'claude-config' as AgentConfigId;
@@ -187,6 +190,22 @@ const setNativeInputValue = (element: HTMLInputElement, value: string): void => 
   element.dispatchEvent(new Event('input', { bubbles: true }));
 };
 
+const agentDirectories: string[] = [];
+const createAgentStore = () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lody-dialog-store-'));
+  agentDirectories.push(directory);
+  return new MachineAgentStore({ file: join(directory, 'agents.json'), machineId, now: () => 1 });
+};
+/** What the machine does once the new Agent's runtime answered. */
+const finishSetup = (
+  agents: MachineAgentStore,
+  setup: { id: AgentConfigId; config: AgentConfigMeta }
+) => {
+  agents.flock.set(machineFlockKeys.agentConfig(setup.id), setup.config);
+  agents.flock.delete(machineFlockKeys.providerSetup(setup.id));
+  agents.flock.commit();
+};
+
 describe('AgentConfigDialog', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -233,6 +252,8 @@ describe('AgentConfigDialog', () => {
     container?.remove();
     container = undefined;
     document.body.innerHTML = '';
+    for (const directory of agentDirectories.splice(0))
+      rmSync(directory, { recursive: true, force: true });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -400,6 +421,70 @@ describe('AgentConfigDialog', () => {
         },
       };
     };
+
+    it.each(['unfinished', 'finished'] as const)(
+      'saves a correction made after testing a new builtin whose setup is %s',
+      async (progress) => {
+        const agents = createAgentStore();
+        const workspaceId = 'workspace-owned' as WorkspaceId;
+        store.set(runtimeAtom, {
+          contentMode: 'e2ee',
+          workspaceId,
+          workspaceSlug: 'workspace-owned',
+          requestMachineAgentConfig: async (
+            _machineId: MachineId,
+            operation: AgentConfigControlOperation
+          ) => agents.control(structuredClone(operation)),
+          getMachineAcpBinaryProgress: () => null,
+          subscribeMachineAcpBinaryProgress: () => () => {},
+        } as unknown as WorkspaceRuntime);
+        store.set(currentWorkspaceIdAtom, workspaceId);
+        store.set(currentWorkspaceSlugAtom, 'workspace-owned');
+        const closed: boolean[] = [];
+        await renderDialog(
+          {
+            kind: 'create',
+            initialForm: { name: 'First name', cliType: 'builtin', agentType: 'codex' },
+          },
+          createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
+          ({ backgroundSetup, edit, ...config }) =>
+            store.set(cmdSubmitAgentConfigAtom, {
+              config: { ...config, machineId } as AgentConfigMeta,
+              isNew: true,
+              setup: backgroundSetup,
+              edit,
+            }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (open: boolean) => closed.push(open)
+        );
+        const rename = async (name: string) =>
+          act(async () => {
+            setNativeInputValue(
+              document.querySelector<HTMLInputElement>('#agent-config-name')!,
+              name
+            );
+          });
+        await act(async () => buttonNamed('Test agent capabilities')!.click());
+        const [prepared] = [...agents.flock.scan({ prefix: ['providerSetup'] })];
+        const setup = prepared!.value as { id: AgentConfigId; config: AgentConfigMeta };
+        expect(setup.config.name).toBe('First name');
+        if (progress === 'finished') finishSetup(agents, setup);
+        await rename('Second name');
+        await rename('Corrected name');
+        await act(async () => getPrimaryAction('Create').click());
+        expect(closed).toEqual([false]);
+        const family = progress === 'finished' ? 'agentConfig' : 'providerSetup';
+        const rows = [...agents.flock.scan()].filter((row) => row.value !== undefined);
+        expect(rows.map((row) => row.key)).toEqual([[family, setup.id]]);
+        expect(JSON.stringify(rows[0]!.value)).toContain('Corrected name');
+        expect(store.get(getAllAgentConfigAtom).map((config) => config.name)).toEqual(
+          progress === 'finished' ? ['Corrected name'] : []
+        );
+      }
+    );
 
     it('keeps stored values it cannot show until the owner removes them', async () => {
       const saved: AgentConfigSubmitPayload[] = [];
@@ -1132,25 +1217,14 @@ describe('AgentConfigDialog', () => {
   it.each(['bub', 'dimcode', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
     const workspaceId = 'workspace-bub-test' as WorkspaceId;
     const workspaceSlug = 'workspace-bub-test';
-    const setups = new Set<string>();
-    let published: AgentConfigMeta | undefined;
+    const agents = createAgentStore();
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug,
       requestMachineAgentConfig: async (
         _machineId: MachineId,
         operation: AgentConfigControlOperation
-      ): Promise<AgentConfigControlResult> => {
-        if (operation.action === 'list')
-          return { ok: true, configs: published ? [toOwnerAgentConfigView(published, 1)] : [] };
-        if (operation.action === 'save' && operation.setup) setups.add(operation.config.id);
-        else if (operation.action === 'save' && published && operation.expectedRevision === 1)
-          return { ok: true, id: published.id, revision: 2 };
-        else if (operation.action === 'setup-cancel') setups.delete(operation.id);
-        else if (operation.action !== 'setup-retry' || !setups.has(operation.id))
-          return { ok: false, code: 'invalid', error: operation.action };
-        return { ok: true };
-      },
+      ) => agents.control(structuredClone(operation)),
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
     } as unknown as WorkspaceRuntime);
@@ -1201,7 +1275,7 @@ describe('AgentConfigDialog', () => {
       document.body.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')!.click();
     });
     expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
-    expect(setups.size).toBe(0);
+    expect([...agents.flock.scan({ prefix: ['providerSetup'] })]).toEqual([]);
     expect(getOptionByText('Claude').disabled).toBe(false);
     await act(async () => {
       document.body
@@ -1240,8 +1314,8 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).not.toContain('Install it in one step:');
 
     await act(async () => {
-      published = setup.config;
-      publishRow(machineFlockKeys.agentConfig(setup.id), published);
+      finishSetup(agents, setup);
+      publishRow(machineFlockKeys.agentConfig(setup.id), setup.config);
     });
     expect(getPrimaryAction('Save').disabled).toBe(false);
     expect(document.body.querySelector('#agent-config-name')?.closest('[hidden]')).toBeNull();

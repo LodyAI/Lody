@@ -35,7 +35,9 @@ cancellation that raced a publish still wins. Restart resumes only non-interacti
 states.
 
 A setup is queued, retried or cancelled through `machine/agent-config`. The Machine Flock
-shows its status and cannot start one. See
+shows its status and cannot start one. Saving the same draft again replaces an unfinished
+setup as a new attempt, or changes the Agent if its setup has finished and no other device
+changed it since. See
 [machine-owned Agent configuration](../../specs/machine-owned-agent-config.md).
 
 ## When the queue may start

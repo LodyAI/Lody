@@ -4573,22 +4573,45 @@ export class LoroDocumentManager {
    */
   async migrateMachineAgents(localAgentTypes: readonly string[]): Promise<AgentConfigId[]> {
     const store = this.getMachineAgentStore();
-    if (!store || store.migrated) return [];
+    if (!store) return [];
+    if (store.migrated) {
+      await this.removeImportedAgentRecords();
+      return [];
+    }
     const handle = await this.repo.openFlockDoc(
       getMachineFlockDocId(this.workspaceId, store.machineId)
     );
-    const legacyConfigs = (await listLoroRepoMetaAgentConfigs(this.repo)).filter(
-      (config) => config.machineId === store.machineId
-    );
+    const legacyConfigs = await this.listImportedAgentRecords(store.machineId);
     store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
     await this.publishMachineAgents();
-    // Old metadata held the same keys. It is removed only now that the store has them.
-    for (const config of legacyConfigs)
-      await deleteLoroRepoMetaAgentConfigIfPresent(this.repo, config.id);
+    await this.removeImportedAgentRecords();
     if (store.importsSharedAgents) return [];
     return Object.values(
       await readMachineAgentConfigs(this.repo, this.workspaceId, store.machineId)
     ).map((config) => config.id);
+  }
+
+  private async listImportedAgentRecords(machineId: MachineId): Promise<AgentConfigMeta[]> {
+    return (await listLoroRepoMetaAgentConfigs(this.repo)).filter(
+      (config) => config.machineId === machineId
+    );
+  }
+
+  /**
+   * Removes old workspace metadata that held the same keys, once the store has them. Every
+   * start repeats it, because an earlier one can stop between the import and the removal.
+   */
+  async removeImportedAgentRecords(): Promise<void> {
+    const store = this.getMachineAgentStore();
+    if (!store?.migrated) return;
+    try {
+      for (const config of await this.listImportedAgentRecords(store.machineId))
+        await deleteLoroRepoMetaAgentConfigIfPresent(this.repo, config.id);
+    } catch (error) {
+      this.logger.warn(
+        `[${this.workspaceId}] Could not remove imported Agent records: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   async registerMachine(machineId: MachineId, machine: MachineMetaPatch): Promise<void> {

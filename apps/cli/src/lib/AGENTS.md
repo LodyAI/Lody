@@ -8,8 +8,8 @@
 **Before dispatch/sync read context/message-flow.md; before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
 
 Credential JSON publication creates an exclusive 0600 temporary file and atomically
-replaces its destination on POSIX. New state roots use 0700; existing custom
-directories keep their permissions. Windows retains direct file writes.
+replaces its destination on every platform; never write one in place. New state roots
+use 0700; existing custom directories keep their permissions.
 
 Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identity-restore.ts`, read the [machine identity rules](../../../../.agents/docs/cli-lib-machine-identity.md): resolution precedence, default-dir anchor isolation, probe failure containment, telemetry read-only ordering, and offline/online restore boundaries.
 

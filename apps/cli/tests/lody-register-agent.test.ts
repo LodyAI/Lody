@@ -8,10 +8,12 @@ import { Flock } from '@loro-dev/flock-wasm';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
   writeAgentConfigToFlock,
+  getAgentConfigRoomId,
   type AgentConfigId,
   type MachineFlockWritableFlock,
   type MachineId,
 } from '@lody/shared';
+import { MachineAgentStore } from '../src/lib/machine-agent-store';
 import { getAcpCapabilitySourceVersion } from '../src/agent/setting';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import * as encryptedWorkspace from '../src/lib/e2ee/workspace-legacy';
@@ -614,6 +616,62 @@ describe('Lody workspace cloud-port composition', () => {
       expect(JSON.stringify([...shared.scan()])).not.toContain('synthetic-key');
     } finally {
       docs.mockRestore();
+    }
+  });
+
+  it('finishes removing imported Agent records after an interrupted start', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lody-imported-records-'));
+    const shared = new Flock() as unknown as MachineFlockWritableFlock;
+    const record = (id: string, machineId: string) =>
+      [
+        getAgentConfigRoomId(id as AgentConfigId),
+        { id, machineId, name: id, cliType: 'builtin', agentType: 'codex', env: { KEY: 'x' } },
+      ] as const;
+    const records = new Map<string, unknown>([record('own', 'machine-1'), record('other', 'm-2')]);
+    const manager = Object.assign(Object.create(LoroDocumentManager.prototype), {
+      workspaceId: 'workspace-1',
+      logger: createSilentLogger(),
+      repo: {
+        openFlockDoc: async () => ({ flock: shared }),
+        getMeta: () => ({
+          scan: async () => [...records.keys()].map((id) => ({ key: ['m', id] })),
+        }),
+        getDocMeta: async (id: string) => (records.has(id) ? { meta: records.get(id) } : undefined),
+        deleteDoc: async (id: string) => void records.delete(id),
+        flush: async () => {},
+      },
+      hasCompletedInitialMetaSync: () => true,
+      onMetaRoomSynced: () => () => {},
+      onStreamsOnline: () => () => {},
+      syncMachineFlockDoc: async () => true,
+      markMachineFlockDocDirty: () => {},
+    }) as LoroDocumentManager;
+    const store = new MachineAgentStore({
+      file: join(directory, 'agents.json'),
+      machineId: 'machine-1' as MachineId,
+      now: () => 1,
+    });
+    store.completeMigration(shared, { localAgentTypes: [], legacyConfigs: [] });
+    manager.attachMachineAgentStore(store);
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      const lody = new Lody(
+        {
+          logger: createSilentLogger(),
+          workspaceId: 'workspace-1',
+          token: 'token',
+          userId: 'user-1',
+          machineId: 'machine-1',
+          machineName: 'machine-name',
+        },
+        manager
+      );
+      await lody.registerAgent([]);
+      await vi.waitFor(() =>
+        expect([...records.keys()]).toEqual([getAgentConfigRoomId('other' as AgentConfigId)])
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 

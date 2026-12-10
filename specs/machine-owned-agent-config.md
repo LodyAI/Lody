@@ -45,7 +45,8 @@ machine that belongs to the workspace, as before.
   the shared document for later.
 - Repeating a request whose answer was lost does not apply it twice.
 - An edit names the revision it started from. If another device changed the Agent in
-  the meantime, the edit is refused instead of overwriting it.
+  the meantime, the edit is refused instead of overwriting it. The window that adds an
+  Agent can correct it during and after setup under the same rule.
 - Environment values are write-only. The owner sees that a value is set and can replace
   or remove it. A base URL that cannot carry a credential is shown.
 

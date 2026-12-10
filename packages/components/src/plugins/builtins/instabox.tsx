@@ -12,7 +12,7 @@ import {
   type MachineSettingsProps,
   type SidebarItemProps,
 } from '@lody/plugin-sdk/client';
-import { defineMutation, defineQuery } from '@lody/plugin-sdk';
+import { defineMutation, defineQuery, type MachineSummary } from '@lody/plugin-sdk';
 import { Alert, Badge, Button } from '@lody/ui';
 import {
   InstaboxAdoptInputSchema,
@@ -137,7 +137,42 @@ function describeResultError(result: { status: string; message?: string }): stri
   return result.status === 'error' ? (result.message ?? 'Unavailable') : null;
 }
 
-function InstaboxSettingsPage({ machine }: MachineSettingsProps) {
+function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
+  const { t } = useTranslation();
+  const machines = useLodyQuery(workspace, lodyQueries.machines);
+  const rows = machines.status === 'ready' ? machines.data.items : [];
+  const [chosenMachine, setChosenMachine] = useState<string | null>(null);
+  const target = useMemo(
+    () =>
+      rows.find((row) => row.machine.machineId === chosenMachine)?.machine ??
+      rows.find((row) => row.presence === 'online')?.machine ??
+      rows[0]?.machine ??
+      null,
+    [chosenMachine, rows]
+  );
+  if (machines.status === 'loading') return null;
+  if (!target) {
+    return (
+      <p>{t('extensions.instabox.noMachine', 'Connect a machine before configuring InstaBox.')}</p>
+    );
+  }
+  return <InstaboxMachinePanel machine={target} rows={rows} onChooseMachine={setChosenMachine} />;
+}
+
+/**
+ * The InstaBox settings page is workspace-bound, so it picks the machine that holds the
+ * API key itself: the key, the template and the sandbox all belong to one daemon, and
+ * every call below runs on that machine.
+ */
+function InstaboxMachinePanel({
+  machine,
+  rows,
+  onChooseMachine,
+}: {
+  machine: MachineRef;
+  rows: readonly MachineSummary[];
+  onChooseMachine: (machineId: string) => void;
+}) {
   const { t } = useTranslation();
   const status = useQuery(machine, statusDescriptor, {});
   const templates = useQuery(machine, templatesDescriptor, {});
@@ -176,9 +211,34 @@ function InstaboxSettingsPage({ machine }: MachineSettingsProps) {
     });
   };
 
+  const machineName =
+    rows.find((row) => row.machine.machineId === machine.machineId)?.name ?? machine.machineId;
+
   return (
     <div>
+      {rows.length > 1 && (
+        <label>
+          {t('extensions.instabox.machine', 'Machine')}
+          <select
+            value={machine.machineId}
+            onChange={(event) => onChooseMachine(event.currentTarget.value)}
+          >
+            {rows.map((row) => (
+              <option key={row.machine.machineId} value={row.machine.machineId}>
+                {row.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <PluginConfigForm scope="machine" target={machine} />
+      <p>
+        {t(
+          'extensions.instabox.machineHint',
+          'The API key, template and sandbox settings are stored on {{name}}.',
+          { name: machineName }
+        )}
+      </p>
 
       {status.status === 'error' && (
         <Alert.Root tone="danger">
@@ -330,28 +390,49 @@ function InstaboxStatusChip({
   const sandbox = status.status === 'ready' ? status.data.sandbox : null;
   const state = sandbox?.state;
   useEffect(() => {
-    managerSnapshot = sandbox && state ? { machine, state } : null;
+    if (!sandbox || !state) return;
+    managerSnapshot = { machine, state };
+    return () => {
+      if (managerSnapshot?.machine.machineId === machine.machineId) managerSnapshot = null;
+    };
   }, [machine, sandbox, state]);
+  const sandboxMachine = useMemo(
+    () =>
+      sandbox && machines.status === 'ready'
+        ? sandboxMachineFor(
+            sandbox.name,
+            machines.data.items.map((item) => ({ name: item.name, machine: item.machine }))
+          )
+        : null,
+    [machines, sandbox]
+  );
   useEffect(() => {
-    if (machines.status !== 'ready') return;
-    const match = sandboxMachineFor(
-      sandbox?.name,
-      machines.data.items.map((item) => ({ name: item.name, machine: item.machine }))
-    );
-    sandboxMachineId = match?.machineId ?? null;
-  }, [machines, sandbox?.name]);
+    if (!sandbox) return;
+    sandboxMachineId = sandboxMachine?.machineId ?? null;
+  }, [sandbox, sandboxMachine]);
   if (!sandbox) return null;
   return <Badge tone={STATE_TONE[sandbox.state]}>{'sandbox: ' + sandbox.state}</Badge>;
 }
 
+/**
+ * Every machine that enabled the extension is a candidate: the sandbox belongs to one
+ * daemon, and a chip for a machine that owns none renders nothing.
+ */
 function InstaboxStatusBarItem({ workspace }: SidebarItemProps) {
   const installed = useLodyQuery(workspace, lodyQueries.plugins);
   if (installed.status !== 'ready') return null;
-  const row = installed.data.items.find(
-    (item) => item.pluginId === 'instabox' && item.enabled && item.machine
+  const targets = new Map<string, MachineRef>();
+  for (const item of installed.data.items) {
+    if (item.pluginId !== 'instabox' || !item.enabled || !item.machine) continue;
+    targets.set(item.machine.machineId, item.machine);
+  }
+  return (
+    <>
+      {[...targets.values()].map((machine) => (
+        <InstaboxStatusChip key={machine.machineId} machine={machine} workspace={workspace} />
+      ))}
+    </>
   );
-  if (!row?.machine) return null;
-  return <InstaboxStatusChip machine={row.machine} workspace={workspace} />;
 }
 
 export default defineClientPlugin((lody) => {
@@ -373,7 +454,7 @@ export default defineClientPlugin((lody) => {
   lody.settings.pages.add({
     id: 'instabox',
     title: 'InstaBox sandbox',
-    binding: 'machine',
+    binding: 'workspace',
     Component: InstaboxSettingsPage,
   });
   lody.statusBar.items.add({ id: 'instabox-status', Component: InstaboxStatusBarItem });
