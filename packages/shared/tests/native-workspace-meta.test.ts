@@ -47,10 +47,13 @@ import type { SessionHistory, SessionId } from '../src';
 import {
   connectNativeRepo,
   importLegacyRoom,
+  nativeWriterState,
   pullNativeRooms,
   readLegacyBacklogProgress,
   REQUIRED_NATIVE_ENGINE_CAPABILITIES,
   setNativeNamespaceRemote,
+  setNativeNamespaceWriter,
+  setNativeWriterState,
   settleLegacyBacklogItem,
   syncNativeColdRooms,
   type LegacyFlockBundle,
@@ -801,6 +804,120 @@ describe('native Workspace Meta', () => {
           flockScanPage: typeof connection.client.flockScanPage;
         }
       ).flockScanPage = origScanPage;
+    }
+  });
+
+  it('aborts commit() and importFile() waiting on a pending writer immediately with native_meta_closed when close() is called', async () => {
+    const { connection } = await setup();
+    const pendingNs = 'ws-meta-pending-writer-close';
+    setNativeNamespaceWriter(connection.client, pendingNs, 'pending-writer');
+    expect(nativeWriterState(connection.client, pendingNs)).toBe('pending');
+
+    const origReadMany = connection.client.flockReadMany.bind(connection.client);
+    const origBatch = connection.client.flockBatchConditional.bind(connection.client);
+    const origImport = connection.client.importRoomState.bind(connection.client);
+    let readDone!: () => void;
+    const readFinished = new Promise<void>((resolve) => {
+      readDone = resolve;
+    });
+    let batchCalls = 0;
+    let importCalls = 0;
+
+    try {
+      (
+        connection.client as unknown as {
+          flockReadMany: typeof connection.client.flockReadMany;
+        }
+      ).flockReadMany = async (...args) => {
+        const result = await origReadMany(...args);
+        if (args[0] === pendingNs) readDone();
+        return result;
+      };
+      (
+        connection.client as unknown as {
+          flockBatchConditional: typeof connection.client.flockBatchConditional;
+        }
+      ).flockBatchConditional = async (...args) => {
+        if (args[0] === pendingNs) batchCalls += 1;
+        return origBatch(...args);
+      };
+      (
+        connection.client as unknown as {
+          importRoomState: typeof connection.client.importRoomState;
+        }
+      ).importRoomState = async (...args) => {
+        if (args[0] === pendingNs) importCalls += 1;
+        return origImport(...args);
+      };
+
+      const meta = createNativeWorkspaceMeta(connection.client, pendingNs, notCommitted);
+      await meta.open(() => {});
+      const snapshot = await meta.exportFile();
+
+      let commitSettled = false;
+      let commitError: unknown;
+      const commitPromise = meta
+        .commit({ kind: 'upsert-doc', docId: 'session-pending', patch: { title: 'blocked' } })
+        .catch((error: unknown) => {
+          commitSettled = true;
+          commitError = error;
+        });
+
+      await readFinished;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(commitSettled).toBe(false);
+      expect(batchCalls).toBe(0);
+
+      await meta.close();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(commitSettled).toBe(true);
+      await commitPromise;
+      expect(commitError).toBeInstanceOf(Error);
+      expect(commitError).not.toBeInstanceOf(ExternalMetadataNotCommittedError);
+      expect((commitError as Error).message).toBe('native_meta_closed');
+      expect(batchCalls).toBe(0);
+
+      const metaForImport = createNativeWorkspaceMeta(connection.client, pendingNs, notCommitted);
+      await metaForImport.open(() => {});
+      let importSettled = false;
+      let importError: unknown;
+      const importPromise = metaForImport.importFile(snapshot).catch((error: unknown) => {
+        importSettled = true;
+        importError = error;
+      });
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(importSettled).toBe(false);
+      expect(importCalls).toBe(0);
+
+      await metaForImport.close();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(importSettled).toBe(true);
+      await importPromise;
+      expect(importError).toBeInstanceOf(Error);
+      expect(importError).not.toBeInstanceOf(ExternalMetadataNotCommittedError);
+      expect((importError as Error).message).toBe('native_meta_closed');
+      expect(importCalls).toBe(0);
+
+      setNativeWriterState(connection.client, pendingNs, 'bound');
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(batchCalls).toBe(0);
+      expect(importCalls).toBe(0);
+    } finally {
+      (
+        connection.client as unknown as {
+          flockReadMany: typeof connection.client.flockReadMany;
+        }
+      ).flockReadMany = origReadMany;
+      (
+        connection.client as unknown as {
+          flockBatchConditional: typeof connection.client.flockBatchConditional;
+        }
+      ).flockBatchConditional = origBatch;
+      (
+        connection.client as unknown as {
+          importRoomState: typeof connection.client.importRoomState;
+        }
+      ).importRoomState = origImport;
     }
   });
 });

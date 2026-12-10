@@ -135,28 +135,48 @@ export async function withNativeWriter<A>(
   client: RepoClient,
   namespace: string,
   write: () => Promise<A>,
-  waitMs = NATIVE_WRITER_WAIT_MS
+  waitMsOrOptions: number | { waitMs?: number; signal?: AbortSignal } = NATIVE_WRITER_WAIT_MS
 ): Promise<A> {
+  const waitMs =
+    typeof waitMsOrOptions === 'number'
+      ? waitMsOrOptions
+      : (waitMsOrOptions.waitMs ?? NATIVE_WRITER_WAIT_MS);
+  const signal = typeof waitMsOrOptions === 'number' ? undefined : waitMsOrOptions.signal;
+  const abortError = () => signal?.reason ?? new Error('native_writer_aborted');
+  if (signal?.aborted) throw abortError();
   if (!namespaceWriter.get(client)?.get(namespace)) return write();
   const deadline = Date.now() + waitMs;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const untilChanged = async (entry: ReturnType<typeof writerEntry>) => {
+    if (signal?.aborted) throw abortError();
     const left = deadline - Date.now();
     if (left <= 0) return false;
-    return Promise.race([
-      entry.changed.then(() => true),
-      new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), left))),
-    ]).finally(() => clearTimeout(timer));
+    return new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = () => done(() => reject(abortError()));
+      const timer = setTimeout(() => done(() => resolve(false)), left);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      void entry.changed.then(() => done(() => resolve(true)));
+    });
   };
   for (;;) {
+    if (signal?.aborted) throw abortError();
     const entry = writerEntry(client, namespace);
     if (entry.state === 'pending') {
       if (await untilChanged(entry)) continue;
+      if (signal?.aborted) throw abortError();
       return write();
     }
     try {
       return await write();
     } catch (error) {
+      if (signal?.aborted) throw abortError();
       if (!isWriterNotBound(error) || entry.state !== 'bound') throw error;
       if (writerEntry(client, namespace).state === 'bound')
         setNativeWriterState(client, namespace, 'pending');

@@ -260,6 +260,7 @@ export function createNativeWorkspaceMeta(
   const listeners = new Set<Listener>();
   let revision = 0;
   let closed = false;
+  const closeController = new AbortController();
   let notifyClosed!: (error: Error) => void;
   const closedSignal = new Promise<never>((_resolve, reject) => {
     notifyClosed = reject;
@@ -417,16 +418,21 @@ export function createNativeWorkspaceMeta(
       let txId: number;
       try {
         txId = (
-          await withNativeWriter(client, namespace, () => {
-            assertOpen();
-            return client.flockBatchConditional(
-              namespace,
-              META_ROOM,
-              ops,
-              read.readSet,
-              nativeWriteOptions(client, namespace)
-            );
-          })
+          await withNativeWriter(
+            client,
+            namespace,
+            () => {
+              assertOpen();
+              return client.flockBatchConditional(
+                namespace,
+                META_ROOM,
+                ops,
+                read.readSet,
+                nativeWriteOptions(client, namespace)
+              );
+            },
+            { signal: closeController.signal }
+          )
         ).txId;
       } catch (error) {
         if (closed) throw new Error('native_meta_closed');
@@ -514,13 +520,26 @@ export function createNativeWorkspaceMeta(
       assertOpen();
       await beforeWrite(start);
       assertOpen();
-      const { txId } = await withNativeWriter(client, namespace, () => {
-        assertOpen();
-        return client.importRoomState(namespace, META_ROOM, {
-          snapshot: file,
-          ...nativeLocalImportOptions(client, namespace),
-        });
-      });
+      let txId: number;
+      try {
+        txId = (
+          await withNativeWriter(
+            client,
+            namespace,
+            () => {
+              assertOpen();
+              return client.importRoomState(namespace, META_ROOM, {
+                snapshot: file,
+                ...nativeLocalImportOptions(client, namespace),
+              });
+            },
+            { signal: closeController.signal }
+          )
+        ).txId;
+      } catch (error) {
+        if (closed) throw new Error('native_meta_closed');
+        throw error;
+      }
       assertOpen();
       await whenCommitVisible(txId);
     },
@@ -529,7 +548,9 @@ export function createNativeWorkspaceMeta(
     close() {
       if (!closed) {
         closed = true;
-        notifyClosed(new Error('native_meta_closed'));
+        const error = new Error('native_meta_closed');
+        closeController.abort(error);
+        notifyClosed(error);
       }
       listeners.clear();
       for (const waiter of reloadWaiters) {
