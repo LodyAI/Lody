@@ -160,7 +160,6 @@ describe('useStableSessionInternal', () => {
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(current).toMatchObject({ isOptimistic: true, data: { user: { id: 'user-1' } } });
 
-    // Another tab signed out and a different account signed in on this browser.
     mocks.localToken = 'another-account-token';
     mocks.bootstrap = { user: { id: 'user-2' }, updatedAt: Date.now() };
     await act(async () => mocks.publishSession());
@@ -202,7 +201,6 @@ describe('useStableSessionInternal', () => {
       expect(current?.data?.user).toBeUndefined();
       expect(mocks.localCleanups).toBe(1);
 
-      // An answer to a request sent before the sign-out arrives late.
       mocks.session.data = { ...firstLogin };
       mocks.session.error = null;
       await act(async () => mocks.publishSession());
@@ -219,7 +217,6 @@ describe('useStableSessionInternal', () => {
 
     await act(async () => clearLocalAuthState());
     expect(mocks.localToken).toBeNull();
-    // The sign-out request fails offline and the auth library keeps its cached session.
     mocks.session.error = Object.assign(new Error('Client disconnected'), { status: 0 });
     await act(async () => mocks.publishSession());
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
@@ -243,7 +240,6 @@ describe('useStableSessionInternal', () => {
     expect(current).toMatchObject({ loginReplaced: true, hasLocalToken: true, hasRawUser: false });
     expect(current?.data?.user).toBeUndefined();
 
-    // The check keeps failing. That never confirms a sign-out, which would end the new login.
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(current).toMatchObject({ loginReplaced: true, confirmedUnauthenticated: false });
 
@@ -269,7 +265,6 @@ describe('useStableSessionInternal', () => {
       mocks.session.data = firstLogin;
       await act(async () => root.render(<Consumer />));
 
-      // Frozen meanwhile: another tab signed out and signed a different account in.
       mocks.bootstrap = { user: { id: 'user-2' }, updatedAt: Date.now() };
       mocks.localToken = 'second-token';
       if (wake === 'storage') {
@@ -306,7 +301,6 @@ describe('useStableSessionInternal', () => {
     await act(async () => mocks.publishSession());
     expect(current?.data?.user.id).toBe('user-2');
 
-    // The next check finds no session and the one after it hangs past the grace period.
     mocks.session.data = null;
     mocks.session.isPending = true;
     await act(async () => mocks.publishSession());

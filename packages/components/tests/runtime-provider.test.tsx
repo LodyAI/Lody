@@ -1332,7 +1332,6 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(store.get(runtimeAtom)).toBe(prepared);
     expect(watching).toBe(false);
 
-    // The login service recovers without a browser online edge.
     await act(async () =>
       environment.session.set({ status: 'authenticated', user: { id: 'local:user' } })
     );
@@ -1404,7 +1403,6 @@ describe('RuntimeProvider warm workspace preparation', () => {
         expect(createWorkspaceRuntime).not.toHaveBeenCalled();
         await act(async () => login());
       } else {
-        // The refusal is recorded while the login is loading; it settles in the same batch.
         await act(async () => {
           refuse();
           await vi.waitUntil(() => store.get(workspaceRuntimeInitFailureAtom) !== null);

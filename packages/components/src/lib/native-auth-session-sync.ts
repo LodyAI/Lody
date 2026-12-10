@@ -88,7 +88,6 @@ export function persistNativeAuthSessionResult(result: unknown): boolean {
     return false;
   }
 
-  // The snapshot names the token's account, so it is stored first.
   if (data.user != null) {
     try {
       writeAuthBootstrapSnapshot(normalizeCurrentUserFromSessionUser(data.user));

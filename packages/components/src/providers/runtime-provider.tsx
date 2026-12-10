@@ -546,7 +546,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         !runtimeInitFailure.awaitingLogin)
     )
       return undefined;
-    // The login may have settled between that failure and this subscription.
     let previousStatus = runtimeInitFailure.awaitingLogin
       ? 'loading'
       : platform.identity.session.get().status;
@@ -939,9 +938,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // Hints are optional; ordinary refresh remains available.
       }
     };
-    // A workspace opened from local state has neither ledger hints nor a completed
-    // refresh. Login can recover without a browser `online` event, so this edge is what
-    // applies a revocation or removal that happened meanwhile.
     const resumeNativeNetwork = () => {
       const session = platform.identity.session.get();
       if (
@@ -1313,8 +1309,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
 
     const retryContentAdmission = () => {
-      // Only a provisionally opened ordinary workspace has a verdict to retry. One that
-      // required admission never opened as plaintext: its encrypted evidence is expected.
       if (requiresAdmission) return;
       if (!modeCloud || !accountId || disposed || retired || verifiedOrdinary) return;
       void waitForContentAdmission(initializationAbort.signal).catch(() => {});

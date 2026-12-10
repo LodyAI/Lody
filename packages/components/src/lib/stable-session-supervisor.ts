@@ -200,7 +200,6 @@ export function createStableSessionSupervisor(
         throttleMs: resumeRefetchThrottleMs,
         isDocumentVisible: typeof document === 'undefined' || document.visibilityState !== 'hidden',
         isBrowserOnline: typeof navigator === 'undefined' || navigator.onLine,
-        // A check that hung across a login change must not hold back the new login's.
         isPending: snapshot.isPending && !loginReplaced,
       })
     ) {
@@ -221,7 +220,6 @@ export function createStableSessionSupervisor(
     preserveUntilMs = null;
     hasConsumedInitialBootstrapGrace = true;
     retryCount = 0;
-    // The stored login may already be the next account's, so it is never withheld.
     authSession.withhold(
       tokens.filter((value) => value != null).filter((value) => value !== knownToken)
     );
@@ -274,7 +272,6 @@ export function createStableSessionSupervisor(
       reviewStoredLogin(true);
       reconcile();
     };
-    // A page restored from the back/forward cache received no storage events.
     const handlePageShow = () => {
       reviewStoredLogin();
       reconcile();
@@ -360,7 +357,6 @@ export function createStableSessionSupervisor(
 
   function reconcile() {
     if (!started) return;
-    // Without a token, only a storage change proves that another tab signed out.
     if (readStoredAuthToken() !== null) reviewStoredLogin();
     rawSession = authSession.getSnapshot();
     const { data, error } = rawSession;
@@ -466,7 +462,6 @@ export function createStableSessionSupervisor(
 
     updatePreserveTimer();
     const now = Date.now();
-    // A withheld answer belongs to the previous login and rejects nothing about this one.
     const confirmedUnauthenticated =
       !authSession.isWithholding() &&
       shouldConfirmUnauthenticated({
