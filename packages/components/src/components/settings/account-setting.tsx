@@ -20,7 +20,6 @@ import {
   hasEncryptedContentMode,
 } from '@/lib/workspace-removal-transition';
 import { usePlatform } from '@lody/platform/react';
-import { E2eeTeamSettingsHost } from './e2ee-team-settings';
 import { useCloudQuery, useCloudAction } from '@lody/platform/react';
 import { Invitation } from 'better-auth/plugins';
 import { toast } from '@/lib/toast';
@@ -82,17 +81,24 @@ export async function persistUserAvatar({
   return url;
 }
 
+export interface EncryptedMembersContext {
+  /** The server's account list, for when the ledger cannot be read. */
+  accountList: ReactNode;
+  onOpenBilling?: () => void;
+  onRefreshBilling?: () => Promise<unknown>;
+}
+
 export function AccountSettingsComponent({
   surface = 'account',
-  encryptedTeamManagement = true,
-  onOpenEncryptionConsole,
+  onOpenMembers,
+  encryptedMembers,
   workspaceSecuritySlot,
 }: {
   surface?: AccountSettingsSurface;
-  /** Desktop General leaves encrypted invitations to the encryption console. */
-  encryptedTeamManagement?: boolean;
-  /** Opens the encryption console on its members page, where encrypted ownership moves. */
-  onOpenEncryptionConsole?: () => void;
+  /** Opens the member settings, where encrypted ownership moves. */
+  onOpenMembers?: () => void;
+  /** Draws an encrypted workspace's members from its verified ledger. */
+  encryptedMembers?: (context: EncryptedMembersContext) => ReactNode;
   /** The encrypted workspace's security entry, laid out as the page's first section. */
   workspaceSecuritySlot?: ReactNode;
 }) {
@@ -106,8 +112,8 @@ export function AccountSettingsComponent({
   return (
     <CloudAccountSettings
       surface={surface}
-      encryptedTeamManagement={encryptedTeamManagement}
-      onOpenEncryptionConsole={onOpenEncryptionConsole}
+      onOpenMembers={onOpenMembers}
+      encryptedMembers={encryptedMembers}
       workspaceSecuritySlot={workspaceSecuritySlot}
     />
   );
@@ -115,13 +121,13 @@ export function AccountSettingsComponent({
 
 function CloudAccountSettings({
   surface,
-  encryptedTeamManagement,
-  onOpenEncryptionConsole,
+  onOpenMembers,
+  encryptedMembers,
   workspaceSecuritySlot,
 }: {
   surface: AccountSettingsSurface;
-  encryptedTeamManagement: boolean;
-  onOpenEncryptionConsole: (() => void) | undefined;
+  onOpenMembers: (() => void) | undefined;
+  encryptedMembers: ((context: EncryptedMembersContext) => ReactNode) | undefined;
   workspaceSecuritySlot: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -150,16 +156,12 @@ function CloudAccountSettings({
   const currentUserId = currentUser?.id ?? null;
   const activeOrganizationId = activeOrganization?.id;
   const encrypted = hasEncryptedContentMode(activeOrganization);
-  const recoveryPage = router?.options?.context?.recoveryPage;
   const handleOpenRecovery = useMemo(() => {
-    if (surface !== 'account' || !encrypted || !recoverySection || !recoveryPage) {
+    if (surface !== 'account' || !encrypted || !recoverySection) {
       return undefined;
     }
-    return () => {
-      closeSettings(false);
-      void router.navigate({ to: '/recovery' });
-    };
-  }, [closeSettings, encrypted, recoveryPage, recoverySection, router, surface]);
+    return () => openSettings('encryption', { encryptionSection: 'recovery' });
+  }, [encrypted, openSettings, recoverySection, surface]);
   const platform = usePlatform();
   const memberLimitState = useCloudQuery(
     cloudOperations.billing.getWorkspaceMemberLimitState,
@@ -820,7 +822,7 @@ function CloudAccountSettings({
               toast.success(t('workspace.transfer.success'));
             }}
           />
-        ) : encrypted && role === 'owner' && onOpenEncryptionConsole ? (
+        ) : encrypted && role === 'owner' && onOpenMembers ? (
           <CompactRow
             label={t('workspace.transfer.title')}
             helper={t('workspace.transfer.encryptedHelper')}
@@ -830,7 +832,7 @@ function CloudAccountSettings({
               size="small"
               tone="destructive"
               data-testid="e2ee-danger-transfer"
-              onClick={onOpenEncryptionConsole}
+              onClick={onOpenMembers}
             >
               {t('workspace.transfer.encryptedButton')}
             </Button>
@@ -840,38 +842,18 @@ function CloudAccountSettings({
       encryptedWorkspace={encrypted}
       workspaceSecuritySlot={workspaceSecuritySlot}
       encryptedMembersSlot={
-        encrypted && onOpenEncryptionConsole ? (
-          <CompactLinkRow
-            to="open"
-            label={t(
-              'workspace.members.manageInConsole',
-              'Manage members in the encryption console'
-            )}
-            data-testid="e2ee-members-console"
-            onClick={onOpenEncryptionConsole}
-          />
-        ) : undefined
+        encrypted && encryptedMembers
+          ? (accountList) =>
+              encryptedMembers({
+                accountList,
+                onOpenBilling: openAdmissionBilling,
+                onRefreshBilling: () =>
+                  refreshAdmissionBilling({ workspaceId: activeOrganization.id }),
+              })
+          : undefined
       }
       workspaceJoinRequestsSlot={
-        encrypted &&
-        encryptedTeamManagement &&
-        currentUserId &&
-        (platform.e2eeWorkspaces?.runtime || role === 'owner' || role === 'admin') ? (
-          <E2eeTeamSettingsHost
-            runtime={platform.e2eeWorkspaces?.runtime}
-            workspaceId={activeOrganization.id}
-            accountId={currentUserId}
-            onOpenBilling={openAdmissionBilling}
-            onRefreshBilling={() => refreshAdmissionBilling({ workspaceId: activeOrganization.id })}
-            labels={
-              new Map(
-                activeOrganization.members.map(
-                  (member) => [member.id, member.user.name || member.user.email] as const
-                )
-              )
-            }
-          />
-        ) : role === 'owner' && !encrypted ? (
+        role === 'owner' && !encrypted ? (
           <WorkspaceJoinRequestsSettings
             key={`${currentUserId}:${activeOrganization.id}`}
             workspaceId={activeOrganization.id}

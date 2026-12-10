@@ -50,7 +50,7 @@ export type MobileCreateWorkspaceSheetProps = {
      Caller is expected to navigate the user into the new workspace.
      `workspaceId` is present for an encrypted create so the caller can open
      its device/ledger control page instead of an ordinary chat route. */
-  onCreated?: (slug: string, workspaceId?: string) => void;
+  onCreated?: (slug: string) => void;
 };
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
@@ -231,7 +231,7 @@ export function MobileCreateWorkspaceSheet({
     ).then((created) => {
       if (!created || !active || accountRef.current !== accountId || submitInFlight.current) return;
       handleCloseRef.current(false);
-      onCreatedRef.current?.(created.slug, created.workspaceId);
+      onCreatedRef.current?.(created.slug);
     });
     return () => {
       active = false;
@@ -300,7 +300,7 @@ export function MobileCreateWorkspaceSheet({
         if (isFreshIntent) savePendingE2eeWorkspace(localStorage, intent);
         const created = await createPreparedE2eeWorkspace(port, localStorage, intent);
         handleClose(false);
-        onCreated?.(created.slug, created.workspaceId);
+        onCreated?.(created.slug);
         return;
       }
       const created = await createOrganization(name.trim(), slug);

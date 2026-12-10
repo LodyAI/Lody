@@ -566,10 +566,7 @@ import {
 import { ProjectGroupMemberList } from './project-group-member-list';
 import { MobileProjectEditSection } from '@/components/mobile/mobile-project-edit-section';
 import { useWorkspaceProjects } from '@/hooks/use-workspace-projects';
-import {
-  useGitLabMachineRepos,
-  useGitLabRepoBranches,
-} from '@/hooks/use-gitlab-machine-repos';
+import { useGitLabMachineRepos, useGitLabRepoBranches } from '@/hooks/use-gitlab-machine-repos';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import type { GitLabRepoRef } from '@lody/shared';
 import {
@@ -5511,15 +5508,15 @@ function WorkspaceChatLanding({
       : desktopProjectSelection.kind === 'gitlab'
         ? desktopProjectSelection.remoteRepo.repoPath
         : resolveMobileNewChatTargetLabel({
-          contextType,
-          repoFullName: selectedRepo,
-          projectName: mobileSheetSelectedProjectName,
-          labels: {
-            noProject: String(t('chat.mobileNewChat.noProject', 'No project selected')),
-            project: String(t('chat.validation.missingProject', 'Select a project')),
-            repository: String(t('chat.repoPlaceholder', 'Repository')),
-          },
-        });
+            contextType,
+            repoFullName: selectedRepo,
+            projectName: mobileSheetSelectedProjectName,
+            labels: {
+              noProject: String(t('chat.mobileNewChat.noProject', 'No project selected')),
+              project: String(t('chat.validation.missingProject', 'Select a project')),
+              repository: String(t('chat.repoPlaceholder', 'Repository')),
+            },
+          });
   /* ── Branch ── */
   const mobileSheetBranchOptions = useMemo<MobileNativeSelectOption<string>[]>(
     () =>
@@ -7617,13 +7614,7 @@ function WorkspaceChatLanding({
         key={`recovery:${runtime.accountId}:${runtime.workspaceId}`}
         workspaceId={runtime.workspaceId}
         accountId={runtime.accountId}
-        onSetup={() =>
-          void navigate({
-            to: '/workspace/e2ee/$workspaceId',
-            params: { workspaceId: runtime.workspaceId },
-            search: { tab: 'recovery' },
-          })
-        }
+        onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
       />
     ) : null;
   // Pi migration and the sharing review are page guidance; an embedded
@@ -8480,18 +8471,11 @@ function WorkspaceChatLanding({
             <MobileCreateWorkspaceSheet
               open={mobileCreateWorkspaceOpen}
               onOpenChange={setMobileCreateWorkspaceOpen}
-              onCreated={(createdSlug, createdWorkspaceId) => {
-                void navigate(
-                  createdWorkspaceId
-                    ? {
-                        to: '/workspace/e2ee/$workspaceId',
-                        params: { workspaceId: createdWorkspaceId },
-                      }
-                    : {
-                        to: '/$workspaceName/chat',
-                        params: { workspaceName: createdSlug },
-                      }
-                );
+              onCreated={(createdSlug) => {
+                void navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: createdSlug },
+                });
               }}
             />
           </>

@@ -159,15 +159,12 @@ export const ApprovalQueue: Story = {
     <div style={{ maxWidth: 600, margin: '24px auto', padding: 16 }}>
       <E2eeTeamSettings
         workspaceId={offer.workspaceId}
-        canPromote
-        members={[{ membershipId: '88'.repeat(16), role: 'member', name: 'Riley Chen' }]}
         runtime={{
           createMemberInvitation: async () => offer,
           memberJoinRequests: async () => pending,
           approveMemberJoin: async () => ({ admitted: true, keyPending: true }),
           rejectMemberJoin: async () => ({ state: 'rejected' }),
           revokeMemberInvitation: async () => ({ revoked: true }),
-          setMemberRole: async () => {},
         }}
       />
     </div>

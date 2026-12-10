@@ -61,10 +61,6 @@ export const VerifiedLocalGenesis: Story = {
     }),
   },
 };
-// Right after creation on the creating device: the getting-started list leads the overview.
-export const GettingStarted: Story = {
-  args: { ...VerifiedLocalGenesis.args, workspaceName: 'Cipher Lab', recoveryReady: false },
-};
 export const UnconfirmedGenesis: Story = {
   args: {
     history: appendLedgerHistory(null, page, {
@@ -122,13 +118,15 @@ export const OwnerMemberControls: Story = {
     genesisHash: vectorGenesis,
     history: vectorHistory(6, 'synthetic-workspace'),
     ...teamProfiles,
+    workspaceName: 'Cipher Lab',
+    presentation: 'members',
     memberManagement: { actorRole: 'owner', remove: fn(), setRole: fn() },
   },
 };
 
 // The first key update after a member change fails and the retry succeeds.
 export const RemovalKeyUpdateFailed: Story = {
-  args: { ...OwnerMemberControls.args, workspaceName: 'Cipher Lab', initialTab: 'members' },
+  args: { ...OwnerMemberControls.args },
   render: function Render(args) {
     const [history, setHistory] = useState<VerifiedLedgerHistory>(() =>
       vectorHistory(4, 'synthetic-workspace')
@@ -158,6 +156,7 @@ export const RemovalKeyUpdateFailed: Story = {
 const keyReplacement = (rotate: () => Promise<void>): Story['args'] => ({
   ...TeamHistory.args,
   workspaceName: 'Cipher Lab',
+  presentation: 'members',
   history: vectorHistory(10),
   memberManagement: { actorRole: 'owner', remove: fn(), setRole: fn(), rotate },
 });
@@ -189,29 +188,17 @@ export const CustodyIndeterminate: Story = {
   args: { failure: { kind: 'custody-indeterminate', code: 'indeterminate' } },
 };
 
-// The console as Settings opens it: the same frame inside a 1000×760 dialog.
-export const ConsoleInSettings: Story = {
-  args: { ...TeamHistory.args, workspaceName: 'Cipher Lab', presentation: 'modal' },
-  render: (args) => (
-    <div style={{ width: 1000, height: 760, margin: 24, borderRadius: 16, overflow: 'hidden' }}>
-      <E2eeWorkspaceControlPage {...args} />
-    </div>
-  ),
-};
-// A member without administrator permission: same tabs, one sentence instead of controls.
+// A member without administrator permission: one sentence instead of controls.
 export const MemberView: Story = {
   args: {
     ...TeamHistory.args,
     workspaceName: 'Cipher Lab',
     memberRole: 'member',
-    initialTab: 'members',
+    presentation: 'members',
   },
 };
-export const OwnerMembersTab: Story = {
-  args: { ...OwnerMemberControls.args, workspaceName: 'Cipher Lab', initialTab: 'members' },
-};
 export const MemberRemoveConfirm: Story = {
-  args: { ...OwnerMembersTab.args },
+  args: { ...OwnerMemberControls.args },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByTestId('e2ee-member-manage'));
@@ -222,7 +209,7 @@ export const MemberRemoveConfirm: Story = {
 };
 export const OwnershipTransferConfirm: Story = {
   args: {
-    ...OwnerMembersTab.args,
+    ...OwnerMemberControls.args,
     memberManagement: {
       actorRole: 'owner',
       remove: fn(),
@@ -271,10 +258,4 @@ export const LedgerAuditFailed: Story = {
     await userEvent.click(canvas.getByRole('button'));
     await expect(await canvas.findByRole('alert')).toBeVisible();
   },
-};
-export const SecurityCodeTab: Story = {
-  args: { ...TeamHistory.args, workspaceName: 'Cipher Lab', initialTab: 'security' },
-};
-export const MobileMenu: Story = {
-  args: { ...TeamHistory.args, workspaceName: 'Cipher Lab', initialMobileView: 'menu' },
 };

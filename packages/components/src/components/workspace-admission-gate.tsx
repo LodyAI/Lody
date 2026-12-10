@@ -338,6 +338,7 @@ export function WorkspaceAdmissionGate({
       <BootNavigate
         to="/workspace/e2ee/$workspaceId"
         params={{ workspaceId: mode.workspaceId }}
+        search={{ blocked: true }}
         replace
       />
     );
