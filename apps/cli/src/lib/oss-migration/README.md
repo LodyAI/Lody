@@ -30,6 +30,10 @@ archive mappings. Session import fences include original user turns, queue items
 execution pointers before queue cleanup; schedules retain their original activation
 fence and are disabled. No imported history is signed as a new execution request.
 
+Agents are not uploaded to an encrypted workspace: after the records, the command adds them
+to this computer's own Agent storage through its running daemon. It names each Agent that
+could not be added; running it again adds only those the machine has never had.
+
 Roost, legacy task documents and unsupported named indexes are refused before any
 upload. Existing source attachment restrictions apply equally to encrypted targets.
 Manifest mode and genesis prevent reusing an ordinary-target journal for an encrypted
