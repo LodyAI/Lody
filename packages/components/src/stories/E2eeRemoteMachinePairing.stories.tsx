@@ -8,7 +8,7 @@ const summary = Array(8).fill('12345678').join(' ');
 function runtime(
   protection: 'file' | 'os-keystore',
   location: RemoteMachineStatus['location'],
-  status: 'pending' | 'claimed' = 'claimed'
+  status: 'pending' | 'claimed' | 'expired' = 'claimed'
 ): Pick<
   E2eeWorkspaceRuntime,
   | 'beginRemoteMachinePairing'
@@ -17,14 +17,15 @@ function runtime(
   | 'cancelRemoteMachinePairing'
 > {
   let current: RemoteMachineStatus['status'] = status;
+  const expiresAt = status === 'expired' ? Date.now() - 1_000 : Date.now() + 10 * 60_000;
   const view = (): RemoteMachineStatus & { summary: string | null } => ({
     pairingSessionId: session,
-    expiresAt: 1793131200000,
+    expiresAt,
     status: current,
-    summary: current === 'pending' ? null : summary,
+    summary: current === 'pending' || current === 'expired' ? null : summary,
     location,
     material:
-      current === 'pending'
+      current === 'pending' || current === 'expired'
         ? null
         : {
             ok: true,
@@ -42,7 +43,8 @@ function runtime(
   return {
     beginRemoteMachinePairing: async () => ({
       ...view(),
-      command: 'lody machine pair --offer synthetic-example',
+      // As long as a real offer, so the command's height cap shows.
+      command: `lody machine pair --offer ${'c3ludGhldGljLWV4YW1wbGUt'.repeat(60)}`,
     }),
     inspectRemoteMachinePairing: async () => view(),
     approveRemoteMachinePairing: async (_workspace, requested, displayed) => {
@@ -71,6 +73,10 @@ const connect = async (canvasElement: HTMLElement) => {
 };
 export const WaitingForMachine: Story = {
   args: { runtime: runtime('file', null, 'pending') },
+  play: async ({ canvasElement }) => connect(canvasElement),
+};
+export const CommandExpired: Story = {
+  args: { runtime: runtime('file', null, 'expired') },
   play: async ({ canvasElement }) => connect(canvasElement),
 };
 export const CompareFileProtectedMachine: Story = {
