@@ -9,7 +9,9 @@ import {
 } from '@lody/shared/node/native-encrypted-workspace'
 import type { NativeRepoConnection } from '@lody/shared/node/native-repo'
 import { isNativeLoroStreamsWebSocketEnabled } from '@lody/shared'
+import { getIpcServiceDeps } from '../ipc/ipc-service-deps'
 import {
+  countDesktopE2eeReaders,
   desktopE2eeCloudClient,
   runDesktopE2eeOperation,
   withDesktopE2eeAccount
@@ -17,8 +19,11 @@ import {
 import type { DesktopEngineKeyringSink } from './e2ee-runtime.mjs'
 import {
   attachedNativeWorkspace,
+  beginNativeWorkspaceWipe,
   catchUpNativeWorkspace,
   isNativeWorkspaceHalted,
+  isNativeWorkspaceWiping,
+  nativeWorkspaceEpoch,
   rememberNativeWorkspace,
   setNativeWorkspaceHalted,
   takeNativeWorkspace
@@ -58,6 +63,19 @@ export async function admitNativeEncryptedReader(
   workspaceId: string,
   connection: { client: RepoClient; dataDir: string }
 ): Promise<NativeEncryptedAccess> {
+  if (isNativeWorkspaceWiping(workspaceId)) throw new Error('native_access_lost')
+  const epoch = nativeWorkspaceEpoch(workspaceId)
+  const assertStillAdmitted = (accountId: string) => {
+    if (isNativeWorkspaceWiping(workspaceId) || nativeWorkspaceEpoch(workspaceId) !== epoch) {
+      throw new Error('native_access_lost')
+    }
+    if (getIpcServiceDeps().authService.getCachedSessionIdentity().userId !== accountId) {
+      throw new Error('native_access_lost')
+    }
+    if (countDesktopE2eeReaders(accountId, workspaceId, senderId) <= 0) {
+      throw denied()
+    }
+  }
   const cloud = await desktopE2eeCloudClient()
   const status = await withDesktopE2eeAccount(
     (owner) =>
@@ -69,13 +87,18 @@ export async function admitNativeEncryptedReader(
   )
   const accountId = cloud.accountId
   if (!status.signingPublicKey) throw denied()
-  setNativeWorkspaceHalted(workspaceId, status.upgradeRequiredAt !== undefined)
+  assertStillAdmitted(accountId)
+  if (status.upgradeRequiredAt !== undefined) setNativeWorkspaceHalted(workspaceId, true)
   let handle = attachedNativeWorkspace(workspaceId, accountId)
   if (!handle) {
-    handle = attach(accountId, workspaceId, status, connection)
-    rememberNativeWorkspace(workspaceId, accountId, handle)
+    const abort = new AbortController()
+    handle = attach(accountId, workspaceId, status, connection, abort.signal)
+    if (!rememberNativeWorkspace(workspaceId, accountId, handle, epoch, abort)) {
+      throw new Error('native_access_lost')
+    }
   }
   await handle
+  assertStillAdmitted(accountId)
   return {
     accountId,
     membershipId: status.membershipId ?? null,
@@ -84,6 +107,7 @@ export async function admitNativeEncryptedReader(
       !!status.memberRole &&
       status.memberRole !== 'guest' &&
       status.deviceKind !== 'recovery',
+    upgradeRequired: status.upgradeRequiredAt !== undefined,
     readMachineSharing: async (machineId) => {
       const work = await withDesktopE2eeAccount(
         (owner) =>
@@ -109,7 +133,8 @@ function attach(
   accountId: string,
   workspaceId: string,
   status: { genesisHash: string; signingPublicKey?: string },
-  { client, dataDir }: { client: RepoClient; dataDir: string }
+  { client, dataDir }: { client: RepoClient; dataDir: string },
+  signal?: AbortSignal
 ) {
   const writer = `personal:${status.signingPublicKey}`
   const call = (operation: string, request: () => Promise<unknown>) =>
@@ -153,16 +178,37 @@ function attach(
     genesisHash: status.genesisHash,
     writer,
     contentToken: async (rejectedToken) => {
+      const assertActive = (requireAttached: boolean) => {
+        if (
+          signal?.aborted ||
+          getIpcServiceDeps().authService.getCachedSessionIdentity().userId !== accountId ||
+          isNativeWorkspaceWiping(workspaceId) ||
+          (requireAttached && !attachedNativeWorkspace(workspaceId, accountId))
+        ) {
+          throw new Error('native_access_lost')
+        }
+      }
+      assertActive(false)
       const credential = await leased((owner) => owner.bootstrap.deviceCredential(workspaceId))
       const cloud = await desktopE2eeCloudClient()
       if (cloud.accountId !== accountId) throw new Error('e2ee_account_mismatch')
-      return Effect.runPromise(
-        cloud.client.contentStreamsToken({
-          workspaceId,
-          credential,
-          ...(rejectedToken ? { rejectedToken } : {})
-        })
-      )
+      assertActive(true)
+      let grant
+      try {
+        grant = await Effect.runPromise(
+          cloud.client.contentStreamsToken({
+            workspaceId,
+            credential,
+            ...(rejectedToken ? { rejectedToken } : {})
+          }),
+          signal ? { signal } : undefined
+        )
+      } catch (error) {
+        assertActive(true)
+        throw error
+      }
+      assertActive(true)
+      return grant
     },
     syncKeyring: async () =>
       runDesktopE2eeOperation(
@@ -194,7 +240,8 @@ function attach(
     webSocket: isNativeLoroStreamsWebSocketEnabled(
       import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
     ),
-    isHalted: () => isNativeWorkspaceHalted(workspaceId)
+    isHalted: () => isNativeWorkspaceHalted(workspaceId),
+    ...(signal ? { signal } : {})
   })
 }
 
@@ -216,6 +263,16 @@ export async function removeNativeEncryptedWorkspace(
     stillCurrent: (writers: readonly string[]) => Promise<boolean>
   }
 ) {
-  const handle = await takeNativeWorkspace(workspaceId)
-  await removeNativeLocalIdentity({ workspaceId, reason, ...native, ...(handle ? { handle } : {}) })
+  const finishWipe = beginNativeWorkspaceWipe(workspaceId)
+  try {
+    const handle = await takeNativeWorkspace(workspaceId)
+    await removeNativeLocalIdentity({
+      workspaceId,
+      reason,
+      ...native,
+      ...(handle ? { handle } : {})
+    })
+  } finally {
+    finishWipe()
+  }
 }

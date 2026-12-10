@@ -115,8 +115,10 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   })
   new cli.CliIpc()
   const { EventEmitter } = await import('node:events')
+  let nextSenderId = 1
   const window = () => {
     const sender = new EventEmitter()
+    sender.id = nextSenderId++
     sender.mainFrame = { url: 'file:///app/out/renderer/index.html' }
     sender.isDestroyed = () => false
     sender.send = (channel, value) => sender.emit(channel, value)
@@ -181,6 +183,11 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   )
   const meta = await load('./services/native-workspace-meta-ipc.ts', {
     'electron-ipc-decorator': decoratorExports,
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: { getCachedSessionIdentity: () => ({ userId: null, generation: 0 }) }
+      })
+    },
     '../product-window-ipc-service': service,
     '../../platform': {
       isLocalPlatform: () => true,
@@ -192,6 +199,9 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     },
     '../../services/cli-service': {
       bundledNativeRepoHostLauncher: () => ({ command: process.execPath, args: [hostScript] })
+    },
+    '../../services/e2ee-account-runtime': {
+      desktopE2eeHasWorkspaceIdentity: async () => false
     },
     '@lody/shared': shared,
     '@lody/shared/node/native-repo': {
@@ -215,7 +225,11 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '../../services/native-cloud-access': {},
     '../../services/native-session-read': await import('../services/native-session-read.ts'),
     '../../services/native-views': await import('../services/native-views.ts'),
-    '../../services/native-encrypted-workspaces': { onNativeAccessLost: () => () => {} }
+    '../../services/native-encrypted-workspaces': {
+      isNativeWorkspaceWiping: () => false,
+      onNativeAccessLost: () => () => {},
+      onNativeSenderWorkspaceClosed: () => () => {}
+    }
   })
   const otherIpc = [
     ['app', 'AppIpc', { installNativeThemeWatch: () => {} }],
@@ -978,4 +992,697 @@ void test('Today window targets admit only a workspace, member and date before b
     { workspace: 'acme', member: 'x'.repeat(257) }
   ])
     assert.throws(() => parseTodayWindowTarget(raw), /Invalid Today window target/)
+})
+
+void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, admit fallback allowlist, sessionVersion freshness, sender fences, and backlog claim release', async () => {
+  const { EventEmitter } = await import('node:events')
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const { runInThisContext } = await import('node:vm')
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const ts = require('typescript')
+  const { LoroDoc } = createRequire(
+    new URL('../../../../../packages/shared/package.json', import.meta.url)
+  )('loro-crdt')
+  const nativeRepo = await import('@lody/shared/node/native-repo')
+  const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
+  const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
+  const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
+  const nativeDocs = await import('@lody/shared/node/native-docs')
+  const nativeConversationSearch = await import('@lody/shared/node/native-conversation-search')
+  const shortcutHandoff = await import('@lody/shared/node/native-shortcut-handoff')
+  const nativeEncryptedWorkspace = await import('@lody/shared/node/native-encrypted-workspace')
+
+  const handlers = new Map()
+  const windows = new Map()
+  const productWindows = new Set()
+  const electron = {
+    BrowserWindow: { fromWebContents: (sender) => windows.get(sender) },
+    ipcMain: {
+      on() {},
+      handle: (channel, handler) => handlers.set(channel, handler)
+    }
+  }
+  const load = async (relative, deps) => {
+    const exports = {}
+    const code = ts.transpileModule(await readFile(new URL(relative, import.meta.url), 'utf8'), {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.CommonJS,
+        experimentalDecorators: true
+      }
+    }).outputText
+    runInThisContext(`(function(exports, require, __dirname, process) {\n${code}\n})`)(
+      exports,
+      (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id)),
+      '/app/out/main',
+      { env: {}, platform: 'linux' }
+    )
+    return exports
+  }
+  const decoratorSource = await readFile(require.resolve('electron-ipc-decorator'), 'utf8')
+  const decoratorExports = {}
+  runInThisContext(`(function(exports, require) {\n${decoratorSource}\n})`)(
+    decoratorExports,
+    (id) => (id === 'electron' ? electron : require(id))
+  )
+  const senderGuard = await load('./assert-sender.ts', {
+    electron,
+    '../window-state': { productWindows },
+    './product-renderer-url': { isTrustedProductRendererUrl }
+  })
+  const service = await load('./product-window-ipc-service.ts', {
+    'electron-ipc-decorator': decoratorExports,
+    './assert-sender': senderGuard,
+    electron
+  })
+
+  const fixtureDir = await mkdtemp(join(tmpdir(), 'lody-native-meta-cloud-ipc-'))
+  const nativeDir = join(fixtureDir, 'engine')
+  const hostScript = fileURLToPath(
+    new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+  )
+
+  const accessLostListeners = new Set()
+  const senderClosedListeners = new Set()
+  const wiping = new Set()
+  let hasWorkspaceIdentity = false
+  let encryptedAdmitHandler = async () => currentAccess
+  let cloudAdmitCalls = 0
+  let pullRoomsHandler = async () => false
+
+  const makeEncryptedAccess = (overrides = {}) => ({
+    accountId: 'user-e2ee',
+    membershipId: 'mem-1',
+    mayWrite: true,
+    upgradeRequired: false,
+    readMachineSharing: async (machineId) => ({
+      machineId,
+      ownerMembershipId: 'mem-1',
+      generation: 'g1',
+      head: null,
+      sharedWithTeam: false,
+      projects: [],
+      sessions: [],
+      canManage: true,
+      signer: null,
+      needsResign: false
+    }),
+    ...overrides
+  })
+  let currentAccess = makeEncryptedAccess()
+
+  const metaModule = await load('./services/native-workspace-meta-ipc.ts', {
+    'electron-ipc-decorator': decoratorExports,
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: {
+          getCachedSessionIdentity: () => ({ userId: 'user-e2ee', generation: 1 })
+        }
+      })
+    },
+    '../product-window-ipc-service': service,
+    '../../platform': {
+      isLocalPlatform: () => false,
+      nativeWorkspaceMetaEnabled: true,
+      readLocalPlatformSnapshot: async () => null
+    },
+    '../../services/cli-service': {
+      bundledNativeRepoHostLauncher: () => ({ command: process.execPath, args: [hostScript] })
+    },
+    '../../services/e2ee-account-runtime': {
+      desktopE2eeHasWorkspaceIdentity: async () => hasWorkspaceIdentity
+    },
+    '@lody/shared/node/native-repo': {
+      ...nativeRepo,
+      isNativeEncryptedWorkspaceEnabled: () => true,
+      isNativeWorkspaceMetaEnabled: () => true,
+      nativeRepoDataDir: () => nativeDir,
+      connectNativeRepo: (options) =>
+        nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir }),
+      pullNativeRooms: (client, workspaceId, rooms) => pullRoomsHandler(client, workspaceId, rooms)
+    },
+    '@lody/shared/node/native-workspace-meta': nativeMeta,
+    '@lody/shared/node/native-conversation-search': nativeConversationSearch,
+    '@lody/shared/node/native-flock-docs': nativeFlockDocs,
+    '@lody/shared/node/native-docs': {
+      ...nativeDocs,
+      nativeRoutesTodayPages: async () => true
+    },
+    '@lody/shared/node/native-shortcut-handoff': shortcutHandoff,
+    '@lody/shared/native-workspace-meta-ipc': nativeIpc,
+    '@lody/shared/node/native-encrypted-workspace': nativeEncryptedWorkspace,
+    '../../services/native-encrypted-access': {
+      admitNativeEncryptedReader: (senderId, workspaceId, conn) =>
+        encryptedAdmitHandler(senderId, workspaceId, conn),
+      encryptedReaderAccount: async () => 'user-e2ee',
+      removeNativeEncryptedWorkspace: async () => {}
+    },
+    '../../services/native-cloud-access': {
+      admitNativeCloudReader: async () => {
+        cloudAdmitCalls += 1
+        return {
+          kind: 'cloud',
+          accountId: 'user-e2ee',
+          mayWrite: true,
+          readWorkspaceVisibility: async () => ({
+            visibleMachineIds: new Set(['m-1']),
+            ownedMachineIds: new Set(['m-1']),
+            visibleProjectKeys: new Set(),
+            readSharedSessions: new Map()
+          })
+        }
+      },
+      cloudReaderAccount: async () => 'user-e2ee'
+    },
+    '../../services/native-session-read': await import('../services/native-session-read.ts'),
+    '../../services/native-views': await import('../services/native-views.ts'),
+    '../../services/native-encrypted-workspaces': {
+      isNativeWorkspaceWiping: (workspaceId) => wiping.has(workspaceId),
+      onNativeAccessLost: (listener) => {
+        accessLostListeners.add(listener)
+        return () => accessLostListeners.delete(listener)
+      },
+      onNativeSenderWorkspaceClosed: (listener) => {
+        senderClosedListeners.add(listener)
+        return () => senderClosedListeners.delete(listener)
+      }
+    }
+  })
+
+  new metaModule.NativeWorkspaceMetaIpc()
+
+  let nextId = 10
+  const makeWindow = () => {
+    const sender = new EventEmitter()
+    sender.id = nextId++
+    sender.mainFrame = { url: 'file:///app/out/renderer/index.html' }
+    sender.isDestroyed = () => false
+    sender.send = (channel, value) => sender.emit(channel, value)
+    const owner = { webContents: sender, isDestroyed: () => false }
+    windows.set(sender, owner)
+    productWindows.add(owner)
+    return { sender, senderFrame: sender.mainFrame }
+  }
+  const win1 = makeWindow()
+  const win2 = makeWindow()
+  const ws = 'ws_cloud_e1'
+  const flockPayload = new TextEncoder().encode(
+    JSON.stringify({
+      version: 0,
+      entries: { '["k","1"]': { c: '1,0,renderer', d: { ok: true } } }
+    })
+  )
+  const sampleDoc = new LoroDoc()
+  sampleDoc.getMap('m').set('ok', true)
+  sampleDoc.commit()
+  const docUpdate = sampleDoc.export({ mode: 'update' })
+
+  try {
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-s1',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'S1' }
+      }
+    })
+
+    currentAccess = makeEncryptedAccess({ mayWrite: false, upgradeRequired: true })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commit')(win1, {
+        workspaceId: ws,
+        command: { kind: 'upsert-doc', docId: 'session-s1', patch: { title: 'Blocked' } }
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+    for (const flockDocId of [
+      `${ws}:wf:workspace`,
+      `${ws}:mf:m-1`,
+      `${ws}:sr`,
+      `${ws}:shortcut-index`,
+      `shortcut-local:${ws}:user-e2ee`
+    ]) {
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.commitFlockDoc')(win1, {
+          workspaceId: ws,
+          flockDocId,
+          payloads: [flockPayload]
+        }),
+        { message: 'e2ee_upgrade_required' }
+      )
+    }
+    for (const docId of [
+      'schedule-1',
+      'today-user-e2ee-2026-12-10',
+      'preview-comment-s1',
+      `${ws}:shortcut:sc-1`,
+      'shortcut-working:w-1'
+    ]) {
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.commitDoc')(win1, {
+          workspaceId: ws,
+          docId,
+          updates: [docUpdate]
+        }),
+        { message: 'e2ee_upgrade_required' }
+      )
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.applyDocPatch')(win1, {
+        workspaceId: ws,
+        docId: 'session-s1',
+        ops: [{ op: 'set', path: ['humanInputReceipts', 'u-1'], value: { userId: 'user-e2ee' } }],
+        precondition: { mode: 'rebase', base_room_tx_id: 0 }
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+
+    currentAccess = makeEncryptedAccess({ mayWrite: false, upgradeRequired: false })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commit')(win1, {
+        workspaceId: ws,
+        command: { kind: 'upsert-doc', docId: 'session-s1', patch: { title: 'Guest' } }
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    for (const flockDocId of [
+      `${ws}:wf:workspace`,
+      `${ws}:mf:m-1`,
+      `${ws}:sr`,
+      `${ws}:shortcut-index`
+    ]) {
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.commitFlockDoc')(win1, {
+          workspaceId: ws,
+          flockDocId,
+          payloads: [flockPayload]
+        }),
+        { message: 'native_doc_write_denied' }
+      )
+    }
+    await handlers.get('nativeWorkspaceMeta.commitFlockDoc')(win1, {
+      workspaceId: ws,
+      flockDocId: `shortcut-local:${ws}:user-e2ee`,
+      payloads: [flockPayload]
+    })
+    for (const docId of [
+      'schedule-1',
+      'today-user-e2ee-2026-12-10',
+      'preview-comment-s1',
+      `${ws}:shortcut:sc-1`
+    ]) {
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.commitDoc')(win1, {
+          workspaceId: ws,
+          docId,
+          updates: [docUpdate]
+        }),
+        { message: 'native_doc_write_denied' }
+      )
+    }
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(win1, {
+      workspaceId: ws,
+      docId: 'shortcut-working:w-1',
+      updates: [docUpdate]
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.applyDocPatch')(win1, {
+        workspaceId: ws,
+        docId: 'session-s1',
+        ops: [{ op: 'set', path: ['humanInputReceipts', 'u-1'], value: { userId: 'user-e2ee' } }],
+        precondition: { mode: 'rebase', base_room_tx_id: 0 }
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+
+    cloudAdmitCalls = 0
+    for (const code of [
+      'native_access_lost',
+      'e2ee_device_revoked',
+      'e2ee_member_removed',
+      'e2ee_custody_locked',
+      'e2ee_restart-required: Restart Lody'
+    ]) {
+      encryptedAdmitHandler = async () => {
+        throw new Error(code)
+      }
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.ownsTodayPages')(win1, { workspaceId: ws }),
+        { message: code }
+      )
+    }
+    hasWorkspaceIdentity = true
+    encryptedAdmitHandler = async () => {
+      throw new Error('native_meta_scope_denied')
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.ownsTodayPages')(win1, { workspaceId: ws }),
+      { message: 'native_meta_scope_denied' }
+    )
+    wiping.add(ws)
+    encryptedAdmitHandler = async () => {
+      throw new Error('e2ee_missing-binding')
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.ownsTodayPages')(win1, { workspaceId: ws }),
+      { message: 'native_access_lost' }
+    )
+    wiping.delete(ws)
+    assert.equal(cloudAdmitCalls, 0)
+
+    encryptedAdmitHandler = async () => {
+      throw new Error('e2ee_missing-binding')
+    }
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.ownsTodayPages')(win1, { workspaceId: ws }),
+      true
+    )
+    assert.equal(cloudAdmitCalls, 1)
+
+    hasWorkspaceIdentity = false
+    encryptedAdmitHandler = async () => {
+      throw new Error('native_meta_scope_denied')
+    }
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.ownsTodayPages')(win1, { workspaceId: ws }),
+      true
+    )
+    assert.equal(cloudAdmitCalls, 2)
+
+    currentAccess = makeEncryptedAccess()
+    encryptedAdmitHandler = async () => currentAccess
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: { kind: 'delete-doc', docId: 'session-s1' }
+    })
+
+    pullRoomsHandler = async () => false
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+            workspaceId: ws,
+            docId: 'session-s1'
+          })
+        )
+      ),
+      { pulled: false, version: {}, deleted: false }
+    )
+
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'meta')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-s1'], value: true }
+        ])
+      }
+      return true
+    }
+    const restoredVersion = await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+      workspaceId: ws,
+      docId: 'session-s1'
+    })
+    assert.equal(restoredVersion.pulled, true)
+    assert.equal(restoredVersion.deleted, false)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: { kind: 'delete-doc', docId: 'session-s1' }
+    })
+    pullRoomsHandler = async () => true
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+            workspaceId: ws,
+            docId: 'session-s1'
+          })
+        )
+      ),
+      { pulled: true, version: {}, deleted: true }
+    )
+
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'meta')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-fresh'], value: true },
+          { op: 'put', key: ['m', 'session-fresh', 'machineId'], value: 'm-1' },
+          { op: 'put', key: ['m', 'session-fresh', 'userId'], value: 'user-e2ee' }
+        ])
+      }
+      return true
+    }
+    const freshVersion = await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+      workspaceId: ws,
+      docId: 'session-fresh'
+    })
+    assert.equal(freshVersion.pulled, true)
+    assert.equal(freshVersion.deleted, false)
+
+    let normalPathMetaPulls = 0
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'loro_doc' && r.id === 'session-fresh')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-fresh'], value: false }
+        ])
+        return true
+      }
+      if (rooms.some((r) => r.kind === 'meta')) {
+        normalPathMetaPulls += 1
+        return false
+      }
+      return true
+    }
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+            workspaceId: ws,
+            docId: 'session-fresh'
+          })
+        )
+      ),
+      { pulled: false, version: {}, deleted: false }
+    )
+    assert.equal(normalPathMetaPulls, 1)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-normal-confirmed',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'Normal Confirmed' }
+      }
+    })
+    let normalConfirmedMetaPulls = 0
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'loro_doc' && r.id === 'session-normal-confirmed')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-normal-confirmed'], value: false }
+        ])
+        return true
+      }
+      if (rooms.some((r) => r.kind === 'meta')) {
+        normalConfirmedMetaPulls += 1
+        return true
+      }
+      return true
+    }
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+            workspaceId: ws,
+            docId: 'session-normal-confirmed'
+          })
+        )
+      ),
+      { pulled: true, version: {}, deleted: true }
+    )
+    assert.equal(normalConfirmedMetaPulls, 1)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-normal-restored',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'Normal Restored' }
+      }
+    })
+    let normalRestoredMetaPulls = 0
+    pullRoomsHandler = async (client, workspaceId, rooms) => {
+      if (rooms.some((r) => r.kind === 'loro_doc' && r.id === 'session-normal-restored')) {
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-normal-restored'], value: false }
+        ])
+        return true
+      }
+      if (rooms.some((r) => r.kind === 'meta')) {
+        normalRestoredMetaPulls += 1
+        await client.flockBatch(workspaceId, { kind: 'meta', id: 'meta' }, [
+          { op: 'put', key: ['e', 'session-normal-restored'], value: true }
+        ])
+        return true
+      }
+      return true
+    }
+    const normalRestoredRes = await handlers.get('nativeWorkspaceMeta.sessionVersion')(win1, {
+      workspaceId: ws,
+      docId: 'session-normal-restored'
+    })
+    assert.equal(normalRestoredRes.deleted, false)
+    assert.equal(normalRestoredMetaPulls, 1)
+
+    await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: {
+        kind: 'upsert-doc',
+        docId: 'session-fresh',
+        patch: { machineId: 'm-1', userId: 'user-e2ee', title: 'Restored Fresh' }
+      }
+    })
+
+    const win1Updates = []
+    const win2Updates = []
+    win1.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => win1Updates.push(event))
+    win2.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => win2Updates.push(event))
+    await handlers.get('nativeWorkspaceMeta.open')(win1, {
+      workspaceId: ws,
+      observationId: '00000000-0000-4000-8000-000000000101'
+    })
+    await handlers.get('nativeWorkspaceMeta.open')(win2, {
+      workspaceId: ws,
+      observationId: '00000000-0000-4000-8000-000000000102'
+    })
+
+    const claimed1 = await handlers.get('nativeWorkspaceMeta.beginLegacyBacklog')(win1, {
+      workspaceId: ws,
+      source: 'renderer:win-claim',
+      restart: false
+    })
+    assert.deepEqual([...claimed1], [])
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.beginLegacyBacklog')(win2, {
+        workspaceId: ws,
+        source: 'renderer:win-claim',
+        restart: false
+      }),
+      null
+    )
+
+    const admitGate = Promise.withResolvers()
+    encryptedAdmitHandler = async (senderId) => {
+      if (senderId === win1.sender.id) await admitGate.promise
+      return currentAccess
+    }
+    const inFlightWin1Commit = handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: { kind: 'upsert-doc', docId: 'session-fresh', patch: { title: 'Stale Win1' } }
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    for (const listener of senderClosedListeners) listener(win1.sender.id, ws)
+    admitGate.resolve()
+    await assert.rejects(inFlightWin1Commit, { message: 'native_access_lost' })
+    encryptedAdmitHandler = async () => currentAccess
+
+    const win1CountAfterClose = win1Updates.length
+    const win2CountBeforeCommit = win2Updates.length
+    await handlers.get('nativeWorkspaceMeta.commit')(win2, {
+      workspaceId: ws,
+      command: { kind: 'upsert-doc', docId: 'session-fresh', patch: { title: 'Win2 Live' } }
+    })
+    assert.equal(win1Updates.length, win1CountAfterClose)
+    assert.equal(win2Updates.length, win2CountBeforeCommit + 1)
+
+    assert.deepEqual(
+      [
+        ...(await handlers.get('nativeWorkspaceMeta.beginLegacyBacklog')(win2, {
+          workspaceId: ws,
+          source: 'renderer:win-claim',
+          restart: false
+        }))
+      ],
+      []
+    )
+    win2.sender.emit('did-start-navigation', {}, 'file:///other', false, true)
+    assert.deepEqual(
+      [
+        ...(await handlers.get('nativeWorkspaceMeta.beginLegacyBacklog')(win1, {
+          workspaceId: ws,
+          source: 'renderer:win-claim',
+          restart: false
+        }))
+      ],
+      []
+    )
+    win1.sender.emit('render-process-gone')
+    assert.deepEqual(
+      [
+        ...(await handlers.get('nativeWorkspaceMeta.beginLegacyBacklog')(win2, {
+          workspaceId: ws,
+          source: 'renderer:win-claim',
+          restart: false
+        }))
+      ],
+      []
+    )
+    for (const listener of accessLostListeners) listener(ws)
+    assert.deepEqual(
+      [
+        ...(await handlers.get('nativeWorkspaceMeta.beginLegacyBacklog')(win1, {
+          workspaceId: ws,
+          source: 'renderer:win-claim',
+          restart: false
+        }))
+      ],
+      []
+    )
+    await handlers.get('nativeWorkspaceMeta.endLegacyBacklog')(win1, {
+      workspaceId: ws,
+      source: 'renderer:win-claim'
+    })
+
+    const throwingWin = makeWindow()
+    throwingWin.sender.send = () => {
+      throw new Error('render frame disposed')
+    }
+    await handlers.get('nativeWorkspaceMeta.open')(throwingWin, {
+      workspaceId: ws,
+      observationId: '00000000-0000-4000-8000-000000000103'
+    })
+    const commitAfterThrowSend = await handlers.get('nativeWorkspaceMeta.commit')(win1, {
+      workspaceId: ws,
+      command: { kind: 'upsert-doc', docId: 'session-fresh', patch: { title: 'Safe Send' } }
+    })
+    assert.equal(commitAfterThrowSend.outcome, 'committed')
+  } finally {
+    const raw = await readFile(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (raw) {
+      const connection = await nativeRepo.connectNativeRepo({
+        dataDir: nativeDir,
+        launcher: () => {}
+      })
+      await connection.close()
+      const { pid } = JSON.parse(raw)
+      process.kill(pid, 'SIGTERM')
+      while (
+        (() => {
+          try {
+            process.kill(pid, 0)
+            return true
+          } catch {
+            return false
+          }
+        })()
+      )
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    await rm(fixtureDir, { recursive: true, force: true })
+  }
 })
