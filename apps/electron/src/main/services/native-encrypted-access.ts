@@ -193,13 +193,20 @@ function attach(
       const cloud = await desktopE2eeCloudClient()
       if (cloud.accountId !== accountId) throw new Error('e2ee_account_mismatch')
       assertActive(true)
-      const grant = await Effect.runPromise(
-        cloud.client.contentStreamsToken({
-          workspaceId,
-          credential,
-          ...(rejectedToken ? { rejectedToken } : {})
-        })
-      )
+      let grant
+      try {
+        grant = await Effect.runPromise(
+          cloud.client.contentStreamsToken({
+            workspaceId,
+            credential,
+            ...(rejectedToken ? { rejectedToken } : {})
+          }),
+          signal ? { signal } : undefined
+        )
+      } catch (error) {
+        assertActive(true)
+        throw error
+      }
       assertActive(true)
       return grant
     },

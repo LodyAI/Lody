@@ -988,6 +988,7 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     )
   let convexQueryHandler = async () => []
+  let searchDropMarkerExists = null
   const attachedOptions = []
   const closedHandles = []
   const lostEvents = []
@@ -1011,7 +1012,12 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
         }
       },
       '@lody/shared/node/native-conversation-search': {
-        scheduleConversationSearchDrop: async () => {}
+        scheduleConversationSearchDrop: async (_dir, workspaceId) => {
+          searchDropMarkerExists = await readFile(markerPath('user-1', workspaceId), 'utf8').then(
+            () => true,
+            () => false
+          )
+        }
       },
       '../auth-fetch': {
         createDesktopAuthFetch: ({ fetch }) => fetch
@@ -1083,6 +1089,7 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   await assert.rejects(attachedOptions[0].streamsToken('tok-initial'), {
     message: 'native_cloud_token_refused_403'
   })
+  assert.equal(searchDropMarkerExists, false)
   await assert.rejects(readFile(markerPath('user-1', 'ws-cloud-1'), 'utf8'), { code: 'ENOENT' })
   visGate.resolve()
   await assert.rejects(inFlightVis, { message: 'native_access_lost' })
@@ -1162,12 +1169,14 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   await assert.rejects(lateToken, { message: 'native_access_lost' })
 })
 
-void test('native-encrypted-access fences contentToken after await and wraps removal in wipe with abort', async () => {
+void test('native-encrypted-access interrupts contentToken via Effect AbortSignal on detach/wipe and rejects late tokens', async () => {
   const shared = await import('@lody/shared')
   const nativeWorkspaces = await import('./native-encrypted-workspaces.ts')
   const identity = { userId: 'acct-enc', generation: 1 }
   let readerCount = 1
-  let contentTokenDeferred = Promise.withResolvers()
+  const lateTokenDeferred = Promise.withResolvers()
+  const tokenSignals = new Map()
+  const tokenEntered = new Map()
   const attachCalls = []
   const removeCalls = []
   let wipingDuringRemove = false
@@ -1178,15 +1187,15 @@ void test('native-encrypted-access fences contentToken after await and wraps rem
     '@lody/shared/node/native-encrypted-workspace': {
       attachNativeEncryptedWorkspace: (options) => {
         attachCalls.push(options)
-        return new Promise((resolve) => {
-          if (options.workspaceId === 'ws-enc-wipe') {
-            options.signal?.addEventListener('abort', () =>
-              resolve({ close: () => {}, refresh: () => {}, setHalted: () => {} })
-            )
-            return
-          }
-          resolve({ close: () => {}, refresh: () => {}, setHalted: () => {} })
-        })
+        if (options.workspaceId === 'ws-enc-wipe') {
+          return (async () => {
+            try {
+              await options.contentToken()
+            } catch {}
+            return { close: () => {}, refresh: () => {}, setHalted: () => {} }
+          })()
+        }
+        return Promise.resolve({ close: () => {}, refresh: () => {}, setHalted: () => {} })
       },
       nativeLocalIdentities: () => ({ list: async () => [] }),
       nativePendingWipeMarker: () => ({}),
@@ -1207,7 +1216,33 @@ void test('native-encrypted-access fences contentToken after await and wraps rem
       desktopE2eeCloudClient: async () => ({
         accountId: identity.userId,
         client: {
-          contentStreamsToken: () => Effect.promise(() => contentTokenDeferred.promise),
+          contentStreamsToken: ({ workspaceId }) => {
+            if (workspaceId === 'ws-enc-late') {
+              return Effect.promise(() => {
+                tokenEntered.get(workspaceId)?.resolve()
+                return lateTokenDeferred.promise
+              })
+            }
+            return Effect.tryPromise({
+              try: (effectSignal) =>
+                new Promise((_resolve, reject) => {
+                  tokenSignals.set(workspaceId, effectSignal)
+                  tokenEntered.get(workspaceId)?.resolve()
+                  if (effectSignal.aborted) {
+                    reject(new Error('effect_aborted'))
+                    return
+                  }
+                  effectSignal.addEventListener(
+                    'abort',
+                    () => reject(new Error('effect_aborted')),
+                    {
+                      once: true
+                    }
+                  )
+                }),
+              catch: (cause) => cause
+            })
+          },
           machineSharing: () => ({}),
           history: () => Effect.void
         }
@@ -1255,21 +1290,42 @@ void test('native-encrypted-access fences contentToken after await and wraps rem
   assert.equal(normalAccess.upgradeRequired, false)
   assert.equal(isNativeWorkspaceHalted('ws-enc-token'), true)
 
+  const tokenWait = Promise.withResolvers()
+  tokenEntered.set('ws-enc-token', tokenWait)
   const tokenCall = attachCalls.at(-1).contentToken()
-  await new Promise((resolve) => setImmediate(resolve))
+  await tokenWait.promise
+  assert.equal(tokenSignals.get('ws-enc-token')?.aborted, false)
   detachNativeWorkspace('ws-enc-token')
-  contentTokenDeferred.resolve({ token: 'late-secret-token', expiresIn: 3600 })
   await assert.rejects(tokenCall, { message: 'native_access_lost' })
+  assert.equal(tokenSignals.get('ws-enc-token')?.aborted, true)
 
+  await encMod.admitNativeEncryptedReader(7, 'ws-enc-late', {
+    client: {},
+    dataDir: '/tmp/unused'
+  })
+  const lateWait = Promise.withResolvers()
+  tokenEntered.set('ws-enc-late', lateWait)
+  const lateTokenCall = attachCalls.at(-1).contentToken()
+  await lateWait.promise
+  const finishLateWipe = beginNativeWorkspaceWipe('ws-enc-late')
+  try {
+    lateTokenDeferred.resolve({ token: 'late-secret-token', expiresIn: 3600 })
+    await assert.rejects(lateTokenCall, { message: 'native_access_lost' })
+  } finally {
+    finishLateWipe()
+    detachNativeWorkspace('ws-enc-late')
+  }
+
+  const wipeWait = Promise.withResolvers()
+  tokenEntered.set('ws-enc-wipe', wipeWait)
   const wipeAdmit = encMod.admitNativeEncryptedReader(7, 'ws-enc-wipe', {
     client: {},
     dataDir: '/tmp/unused'
   })
-  while (!attachCalls.some((call) => call.workspaceId === 'ws-enc-wipe')) {
-    await new Promise((resolve) => setImmediate(resolve))
-  }
+  await wipeWait.promise
   const wipeAttach = attachCalls.find((call) => call.workspaceId === 'ws-enc-wipe')
   assert.equal(wipeAttach.signal.aborted, false)
+  assert.equal(tokenSignals.get('ws-enc-wipe')?.aborted, false)
   await encMod.removeNativeEncryptedWorkspace('ws-enc-wipe', 'device_revoked', {
     dataDir: '/tmp/unused',
     connect: async () => ({ client: {}, dataDir: '/tmp/unused' }),
@@ -1277,6 +1333,7 @@ void test('native-encrypted-access fences contentToken after await and wraps rem
     stillCurrent: async () => false
   })
   assert.equal(wipeAttach.signal.aborted, true)
+  assert.equal(tokenSignals.get('ws-enc-wipe')?.aborted, true)
   assert.equal(wipingDuringRemove, true)
   assert.equal(nativeWorkspaces.isNativeWorkspaceWiping('ws-enc-wipe'), false)
   assert.equal(removeCalls.length, 1)

@@ -281,8 +281,10 @@ async function clearAdmittedPlaintextMarker(
 
 async function resolveConvexToken(
   expectedAccountId: string,
-  expectedGeneration?: number
+  expectedGeneration?: number,
+  signal?: AbortSignal
 ): Promise<string> {
+  if (signal?.aborted) throw new Error('native_access_lost')
   const auth = getIpcServiceDeps().authService
   const identity = auth.getCachedSessionIdentity()
   if (
@@ -292,7 +294,10 @@ async function resolveConvexToken(
   ) {
     throw expectedGeneration !== undefined ? new Error('native_access_lost') : denied()
   }
-  const raw = await auth.convexToken(undefined, AbortSignal.timeout(10_000))
+  const timeoutSignal = AbortSignal.timeout(10_000)
+  const tokenSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+  const raw = await auth.convexToken(undefined, tokenSignal)
+  if (signal?.aborted) throw new Error('native_access_lost')
   const parsed = ConvexTokenSchema.safeParse(raw)
   if (!parsed.success) throw new Error('native_cloud_convex_token_unavailable')
   const latest = auth.getCachedSessionIdentity()
@@ -341,7 +346,13 @@ async function requestPlaintextStreamsToken(
     }
   }
   assertCurrent()
-  const convexToken = await resolveConvexToken(accountId, expectedGeneration)
+  let convexToken: string
+  try {
+    convexToken = await resolveConvexToken(accountId, expectedGeneration, signal)
+  } catch (error) {
+    assertCurrent()
+    throw error
+  }
   assertCurrent()
   const timeoutSignal = AbortSignal.timeout(10_000)
   const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
@@ -370,10 +381,10 @@ async function requestPlaintextStreamsToken(
     }
     assertCloudSessionCurrent(workspaceId, accountId, expectedGeneration, expectedEpoch, signal)
     detachCloudWorkspace(workspaceId)
+    await clearAdmittedPlaintextMarker(dataDir, accountId, workspaceId)
     await scheduleConversationSearchDrop(dataDir, workspaceId, async () => ({ client })).catch(
       () => {}
     )
-    await clearAdmittedPlaintextMarker(dataDir, accountId, workspaceId)
     throw Object.assign(new Error(`native_cloud_token_refused_${response.status}`), {
       status: response.status
     })
