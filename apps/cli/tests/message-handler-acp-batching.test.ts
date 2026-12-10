@@ -3386,9 +3386,9 @@ describe('MessageHandler ACP batching', () => {
       });
 
       reportsActivity = true;
-      nativeWork = 'background';
+      nativeWork = 'running';
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
-        listener(sessionId, 'background');
+        listener(sessionId, 'running');
       }
       expect(woken).toEqual([]);
       expect(await authority.settled(sessionId, 'u-1')).toEqual({
@@ -3396,11 +3396,21 @@ describe('MessageHandler ACP batching', () => {
         reason: 'native_work_active',
       });
 
+      // Auxiliary background work (e.g. a dev server terminal) does not keep the session unsettled.
+      nativeWork = 'background';
+      for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
+        listener(sessionId, 'background');
+      }
+      expect(woken).toEqual([sessionId]);
+      expect(await authority.settled(sessionId, 'u-1')).toEqual({
+        value: 'yes',
+        reason: 'group_settled',
+      });
+
       nativeWork = null;
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
         listener(sessionId, null);
       }
-      expect(woken).toEqual([sessionId]);
       expect(await authority.settled(sessionId, 'u-1')).toEqual({
         value: 'yes',
         reason: 'group_settled',

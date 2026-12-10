@@ -787,6 +787,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
     const nativeWorkLog: NativeAgentWork[] = [];
+    const subagentRunningObserved = createDeferred<void>();
     await withTestClient(
       v2StreamingAgent,
       {
@@ -798,7 +799,10 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         },
         onNativeWorkChanged: (w) => {
           nativeWorkLog.push(w);
-          if (w === 'running') runningObserved.resolve();
+          if (w === 'running') {
+            if (nativeWorkLog.length === 1) runningObserved.resolve();
+            else subagentRunningObserved.resolve();
+          }
           if (w === null) idleClearedObserved.resolve();
         },
         onRequestPermission: async () => {
@@ -854,12 +858,28 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(permissionOutcomeObserved).toBe('cancelled');
 
         expect(client.getNativeWork()).toBe('background');
+        // Detached background subagents represent active task work (`running`),
+        // unlike auxiliary background terminals (`background`).
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-live',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [
+              { type: 'terminal', terminalId: 'bg-term-1' },
+              { type: 'subagent', sessionId: 'child-sess-1' },
+            ],
+          },
+        });
+        await subagentRunningObserved.promise;
+        expect(client.getNativeWork()).toBe('running');
+
         await agentConn.client.notify(v2.methods.client.session.update, {
           sessionId: 'v2-live',
           update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
         });
         await idleClearedObserved.promise;
-        expect(nativeWorkLog).toEqual(['running', 'background', null]);
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', null]);
 
         /** Pre-insertion auth refusal (`-32000`) raises `AcpAuthenticationRequiredError` with verdict. */
         promptErrorMode = 'require_auth';
