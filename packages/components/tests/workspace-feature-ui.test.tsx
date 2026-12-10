@@ -241,11 +241,12 @@ it.each([false, true])(
     } as unknown as WorkspaceRuntime);
     store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
     const machine = { id: 'remote', name: 'Remote machine' };
+    const config = { id: 'agent', machineId: 'remote', name: 'Release helper', env: {} };
     await act(async () =>
       root.render(
         <Provider store={store}>
           <MachineDetailPane {...({ machine, isLocal: false } as never)} />
-          <MachineProvidersSection {...({ machine } as never)} />
+          <MachineProvidersSection {...({ machine, configs: [config] } as never)} />
         </Provider>
       )
     );
@@ -254,6 +255,7 @@ it.each([false, true])(
       'Encrypted workspaces do not yet support remote machine operations.',
       'Only the owner of Remote machine can add or change its Agents. Ask them, or use a machine of your own.',
     ]);
+    expect(container.querySelector('li')?.textContent).toBe('Release helper');
     expect(container.querySelector('button')).toBeNull();
   }
 );

@@ -133,6 +133,15 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   wallGlyph: { width: '14px', height: '14px' },
+  readOnlyAgents: { margin: 0, padding: 0, paddingInline: space[3], listStyle: 'none' },
+  readOnlyAgent: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    paddingBlock: space[2],
+    overflowWrap: 'anywhere',
+  },
   icon12: { width: '12px', height: '12px', flexShrink: 0 },
   icon14: { width: '14px', height: '14px', flexShrink: 0 },
   /** A glyph in a box that sizes it — a menu row's leading box, a badge's. */
@@ -1958,10 +1967,28 @@ function AvailableProviders({
 
 export function MachineProvidersSection(props: MachineProvidersSectionProps) {
   const reason = useAgentManagementReason(props.machine, props.ownerName);
-  return reason ? (
-    <WorkspaceFeatureReasonNotice reason={reason} />
-  ) : (
-    <SupportedMachineProvidersSection {...props} />
+  if (!reason) return <SupportedMachineProvidersSection {...props} />;
+  return (
+    <>
+      <WorkspaceFeatureReasonNotice reason={reason} />
+      {props.configs.length > 0 ? (
+        <ul {...stylex.props(styles.readOnlyAgents)}>
+          {props.configs.map((config) => (
+            <li key={config.id} {...stylex.props(styles.readOnlyAgent)}>
+              <span {...stylex.props(styles.wallMark)}>
+                <AgentIcon
+                  cliType={config.cliType}
+                  agentType={config.agentType}
+                  brandId={config.brandId}
+                  className={stylex.props(styles.wallGlyph).className}
+                />
+              </span>
+              {config.name}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
   );
 }
 
