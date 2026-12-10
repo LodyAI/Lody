@@ -2189,10 +2189,10 @@ export class LoroDocumentManager {
 
   /** Encrypted workspaces: one feature request signed as this machine; `null` is no reply. */
   requestEncryptedFeature(
-    request: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>[0]
+    ...args: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>
   ): ReturnType<CliE2eeWorkspaceLegacy['requestFeature']> {
     if (!this.encryptedWorkspace) return Promise.reject(new Error('e2ee_rpc_unavailable'));
-    return this.encryptedWorkspace.requestFeature(request);
+    return this.encryptedWorkspace.requestFeature(...args);
   }
 
   /** Encrypted workspaces: verify a signed `permissionResponse` (`kind = 4`) and authorize its signer. */

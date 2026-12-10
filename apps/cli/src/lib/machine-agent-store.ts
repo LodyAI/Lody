@@ -171,6 +171,10 @@ export class MachineAgentStore {
         ok: true,
         configs: Object.values(this.configs()).map((config) => this.view(config)),
         pendingReview: this.reviewConfigs().map((config) => this.view(config)),
+        preparing: Object.values(this.setups()).map(({ status, config }) => ({
+          status,
+          config: this.view(config),
+        })),
       };
     const earlier = this.state.operations.find((entry) => entry.id === operation.operationId);
     if (earlier) return earlier.result as AgentConfigControlResult;

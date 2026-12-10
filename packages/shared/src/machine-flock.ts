@@ -139,12 +139,14 @@ export type AgentConfigListSummary = Pick<
   'id' | 'machineId' | 'name' | 'description' | 'cliType' | 'agentType' | 'brandId'
 >;
 
-export type ProviderSetupStatus =
-  | 'queued'
-  | 'preparing-runtime'
-  | 'verifying'
-  | 'awaiting-auth'
-  | 'failed';
+export const PROVIDER_SETUP_STATUSES = [
+  'queued',
+  'preparing-runtime',
+  'verifying',
+  'awaiting-auth',
+  'failed',
+] as const;
+export type ProviderSetupStatus = (typeof PROVIDER_SETUP_STATUSES)[number];
 
 export type ProviderSetupFailureCode =
   | 'runtime-unavailable'
@@ -2221,11 +2223,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
 };
 
 const isProviderSetupStatus = (value: unknown): value is ProviderSetupStatus =>
-  value === 'queued' ||
-  value === 'preparing-runtime' ||
-  value === 'verifying' ||
-  value === 'awaiting-auth' ||
-  value === 'failed';
+  (PROVIDER_SETUP_STATUSES as readonly unknown[]).includes(value);
 
 const isProviderSetupFailureCode = (value: unknown): value is ProviderSetupFailureCode =>
   value === 'runtime-unavailable' ||

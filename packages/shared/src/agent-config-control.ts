@@ -7,6 +7,7 @@ import type { AgentConfigId } from './ids';
 import {
   machineFlockKeys,
   parseMachineFlockRow,
+  PROVIDER_SETUP_STATUSES,
   type MachineFlockRow,
   type MachineFlockRowFamily,
   type ProviderSetupTask,
@@ -133,6 +134,17 @@ export const AgentConfigControlResultSchema = z.discriminatedUnion('ok', [
       configs: z.array(OwnerAgentConfigViewSchema).optional(),
       /** Found in the shared document before this machine owned its Agents; cannot run. */
       pendingReview: z.array(OwnerAgentConfigViewSchema).optional(),
+      /** New Agents whose runtime is still being prepared, or whose preparation failed. */
+      preparing: z
+        .array(
+          z
+            .object({
+              status: z.enum(PROVIDER_SETUP_STATUSES),
+              config: OwnerAgentConfigViewSchema,
+            })
+            .strict()
+        )
+        .optional(),
       id: z.string().optional(),
       revision: RevisionSchema.optional(),
     })
@@ -254,6 +266,12 @@ export function toOwnerAgentConfigView(
       })
     ),
   };
+}
+
+/** An edit that starts from `view` and keeps every stored environment value. */
+export function toAgentConfigDraft(view: OwnerAgentConfigView): AgentConfigDraft {
+  const { revision: _revision, env, ...fields } = view;
+  return { ...fields, env: Object.fromEntries(Object.keys(env).map((name) => [name, null])) };
 }
 
 /** Undefined when the draft is not a valid configuration or keeps a value that is not set. */

@@ -12,11 +12,7 @@ import {
 import type { LocalMachineRpcResponse } from '@lody/shared/local-machine-rpc';
 import { createRpcSecretRecipient, encryptRpcSecret } from './rpc-secret';
 
-/**
- * One Agent configuration operation over the encrypted feature channel. A caller that did not
- * get an outcome calls this again with the same operation; its `operationId` makes that safe.
- */
-export async function requestSealedAgentConfig(args: {
+type SealedAgentConfigRequest = {
   workspaceId: string;
   machineId: string;
   operation: AgentConfigControlOperation;
@@ -25,7 +21,34 @@ export async function requestSealedAgentConfig(args: {
     params: AgentConfigExchangeParams,
     expectedDevice?: string
   ): Promise<{ requesterDevice: string; response: LocalMachineRpcResponse }>;
-}): Promise<AgentConfigControlResult> {
+};
+
+/**
+ * One Agent configuration operation over the encrypted feature channel. When the machine may
+ * have applied the change but its answer was lost, the operation is sent once more: its
+ * `operationId` makes the machine return the first outcome instead of changing anything again.
+ */
+export async function requestSealedAgentConfig(
+  args: SealedAgentConfigRequest
+): Promise<AgentConfigControlResult> {
+  let executing = false;
+  const exchange = () =>
+    runExchange({
+      ...args,
+      send: (params, expectedDevice) => {
+        executing ||= params.action === 'execute';
+        return args.send(params, expectedDevice);
+      },
+    });
+  try {
+    return await exchange();
+  } catch (error) {
+    if (!executing) throw error;
+    return await exchange();
+  }
+}
+
+async function runExchange(args: SealedAgentConfigRequest): Promise<AgentConfigControlResult> {
   const exchangeId = crypto.randomUUID();
   const send = async <A extends AgentConfigExchangeParams['action']>(
     params: Extract<AgentConfigExchangeParams, { action: A }>,
