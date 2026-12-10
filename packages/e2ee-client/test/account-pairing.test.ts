@@ -1688,6 +1688,25 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
+  it('withdraws the announcement after a scan was submitted without ending the scanned request', async () => {
+    const harness = setup({ approverHas: ['w1', 'w2'] });
+    const pair = automatic(harness);
+    try {
+      await pair.phone.startAutomaticPairing('w1');
+      const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+      await Effect.runPromise(harness.requester.requestAccountPairing({ pairingString }));
+      expect(await pair.desktop.pendingAutomaticPairing()).toHaveLength(1);
+      await pair.phone.cancelAutomaticPairing('w1');
+      expect(await pair.desktop.pendingAutomaticPairing()).toEqual([]);
+      await harness.allow(pairingString);
+      await Effect.runPromise(harness.requester.accountPairingRequest());
+      expect(harness.installed).toEqual(['w1']);
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
   it('approves only after the shown code, and a code from no request ends nothing', async () => {
     const harness = setup({ approverHas: ['w1', 'w2'] });
     const pair = automatic(harness);
