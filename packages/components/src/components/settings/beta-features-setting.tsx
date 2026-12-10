@@ -14,7 +14,7 @@ import {
 import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
 import { useOpenSettings } from '@/hooks/use-open-settings';
-import { useVisibleSettingsTabs } from './settings-tabs';
+import { useVisibleSettingsTabs } from './use-visible-settings-tabs';
 
 /**
  * Unfinished features the user can opt into. The whole section is hidden unless

@@ -3,6 +3,87 @@ import { OPEN_SOURCE_ATTRIBUTION_BUNDLE } from '../../src/lib/open-source-attrib
 
 const rolesStory = '/iframe.html?id=settings-desktopsettingsmodal--agent-roles-tab&viewMode=story';
 
+test('keeps mouse back and forward in the desktop settings history', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Chromium CDP sends the native navigation buttons.');
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1180, height: 800 });
+  await page.goto(
+    '/iframe.html?id=settings-desktopsettingsmodal--machines-fleet-list&viewMode=story&globals=locale:en',
+    { waitUntil: 'commit' }
+  );
+  const nav = page.getByRole('navigation', { name: 'Settings' });
+  const machine = page.locator('[data-settings-machine-id="linux-build-server"]');
+  const detail = page.getByRole('heading', { name: /Linux/ });
+  await expect(machine).toBeVisible({ timeout: 45_000 });
+  await page.evaluate(() => history.replaceState(history.state, '', '#session-a'));
+  await nav.locator('[data-settings-tab-id="machines"]').click();
+  await page.evaluate(() => {
+    history.pushState(history.state, '', '#session-b');
+    history.pushState(history.state, '', '#session-c');
+    history.back();
+  });
+  await expect(page).toHaveURL(/#session-b$/);
+  await machine.click();
+  await expect(detail).toBeVisible();
+
+  const cdp = await page.context().newCDPSession(page);
+  const sideButton = async (button: 'back' | 'forward') => {
+    const point = { x: 590, y: 400 };
+    await cdp.send('Input.dispatchMouseEvent', {
+      ...point,
+      type: 'mousePressed',
+      button,
+      buttons: button === 'back' ? 8 : 16,
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      ...point,
+      type: 'mouseReleased',
+      button,
+      buttons: 0,
+      clickCount: 1,
+    });
+  };
+
+  await sideButton('back');
+  await expect(detail).toBeHidden();
+  await expect(machine).toBeVisible();
+  await expect(page).toHaveURL(/#session-b$/);
+  await sideButton('back');
+  await expect(machine).toBeVisible();
+  await expect(page).toHaveURL(/#session-b$/);
+
+  await sideButton('forward');
+  await expect(detail).toBeVisible();
+  await expect(page).toHaveURL(/#session-b$/);
+  await sideButton('forward');
+  await expect(detail).toBeVisible();
+  await expect(page).toHaveURL(/#session-b$/);
+
+  await nav.locator('[data-settings-tab-id="about"]').click();
+  await page.getByRole('button', { name: 'Open Source Licenses', exact: true }).click();
+  const notices = page.getByRole('dialog', { name: 'Open Source Licenses', exact: true });
+  await expect(notices).toBeVisible();
+  await sideButton('back');
+  await expect(notices).toBeVisible();
+  await expect(page).toHaveURL(/#session-b$/);
+  await page.keyboard.press('Escape');
+  await expect(notices).toBeHidden();
+  await expect(page.getByRole('dialog', { name: 'About', exact: true })).toBeVisible();
+  await sideButton('back');
+  await expect(detail).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(nav).toBeHidden();
+  await sideButton('back');
+  await expect(page).toHaveURL(/#session-a$/);
+  await sideButton('forward');
+  await expect(page).toHaveURL(/#session-b$/);
+});
+
 async function expectInside(element: Locator, container: Locator) {
   await expect(element).toBeVisible();
   const outer = await container.boundingBox();

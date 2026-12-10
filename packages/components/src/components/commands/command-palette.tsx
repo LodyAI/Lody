@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
@@ -32,10 +33,7 @@ import {
   resolveSessionProjectLabel,
 } from './command-palette-session-result';
 import { fuzzyMatch } from './fuzzy-match';
-import {
-  useConversationSearch,
-  type FlatConversationSearchHit,
-} from './use-conversation-search';
+import { useConversationSearch, type FlatConversationSearchHit } from './use-conversation-search';
 
 // Default ordering for the no-query view (flat list, no group headings).
 const CATEGORY_ORDER: CommandCategory[] = [
@@ -77,7 +75,12 @@ export function CommandPalette() {
 
   const runCommand = useCallback(
     (id: string) => {
-      handleOpenChange(false);
+      if (id === 'nav.back' || id === 'nav.forward') {
+        // Navigation checks the visible overlay after the palette gives up focus.
+        flushSync(() => handleOpenChange(false));
+      } else {
+        handleOpenChange(false);
+      }
       commands.execute(id);
     },
     [handleOpenChange]

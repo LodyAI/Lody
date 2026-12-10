@@ -28,7 +28,7 @@ import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
 import { openExternalUrl } from '@/lib/native-browser';
 import { AlertDialog } from '@/ui/dialog';
-import { useVisibleSettingsTabs } from './settings-tabs';
+import { useVisibleSettingsTabs } from './use-visible-settings-tabs';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 // Relative: the consuming apps only alias a curated set of `@/` prefixes
 // (ui, components, lib, hooks, atoms), and `providers` is not one of them.

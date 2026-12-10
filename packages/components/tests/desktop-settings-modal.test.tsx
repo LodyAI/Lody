@@ -16,10 +16,8 @@ import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-
 import { ProjectSettingsView } from '../src/components/settings/project-settings';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { settingsDialogOpenAtom } from '../src/atoms';
-import {
-  useVisibleSettingsTabs,
-  type SettingsTabId,
-} from '../src/components/settings/settings-tabs';
+import type { SettingsTabId } from '../src/components/settings/settings-tabs';
+import { useVisibleSettingsTabs } from '../src/components/settings/use-visible-settings-tabs';
 import { initI18n } from '../src/i18n';
 import { TestCloudPlatformProvider } from './test-platform';
 

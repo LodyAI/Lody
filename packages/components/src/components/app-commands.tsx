@@ -1,10 +1,19 @@
 import { useRouter } from '@tanstack/react-router';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceSlugAtom, settingsDialogOpenAtom, toggleZenLayoutModeAtom } from '@/atoms';
+import {
+  currentWorkspaceSlugAtom,
+  moveDesktopSettingsHistoryAtom,
+  settingsDialogOpenAtom,
+  toggleZenLayoutModeAtom,
+} from '@/atoms';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
-import { isSettingsPath, resolveSettingsCloseTo } from '@/lib/settings-navigation';
+import {
+  isDesktopSettingsTopmost,
+  isSettingsPath,
+  resolveSettingsCloseTo,
+} from '@/lib/settings-navigation';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { nextCycledTheme, useTheme } from '../theme-provider';
@@ -20,20 +29,29 @@ export function AppCommands() {
   const { t } = useTranslation();
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const store = useStore();
   const isMobile = useIsMobile();
   const settingsModalOpen = useAtomValue(settingsDialogOpenAtom);
   const { openSettings, closeSettings } = useOpenSettings();
   const { theme, setTheme } = useTheme();
   const toggleZenLayoutMode = useSetAtom(toggleZenLayoutModeAtom);
 
-  // window.history.back()/forward() (not router.history — TanStack doesn't expose it);
-  // both are safe no-ops at the history boundaries, so no `when` gating is needed.
+  const moveHistory = (direction: 'back' | 'forward') => {
+    if (!isMobile && store.get(settingsDialogOpenAtom)) {
+      if (isDesktopSettingsTopmost(document)) {
+        store.set(moveDesktopSettingsHistoryAtom, direction);
+      }
+      return;
+    }
+    window.history[direction]();
+  };
+
   useCommand({
     id: 'nav.back',
     title: t('commands.nav.back', 'Back'),
     category: 'Navigation',
     keybindings: getCommandKeybindings('nav.back'),
-    run: () => window.history.back(),
+    run: () => moveHistory('back'),
   });
 
   useCommand({
@@ -41,7 +59,7 @@ export function AppCommands() {
     title: t('commands.nav.forward', 'Forward'),
     category: 'Navigation',
     keybindings: getCommandKeybindings('nav.forward'),
-    run: () => window.history.forward(),
+    run: () => moveHistory('forward'),
   });
 
   useCommand({

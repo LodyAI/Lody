@@ -3,12 +3,7 @@ import { useCallback, useEffect, useMemo } from 'react';
 import { Outlet, createFileRoute, useLocation, useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import { useSetAtom } from 'jotai';
-import {
-  settingsPluginTargetAtom,
-  settingsActiveTabAtom,
-  settingsDialogOpenAtom,
-  settingsContextAtom,
-} from '@/atoms';
+import { navigateDesktopSettingsAtom } from '@/atoms';
 import type { MachineId } from '@lody/shared';
 import { AppThemeShell } from '@/components/app-theme-shell';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -148,29 +143,23 @@ export function SettingsLayoutComponent() {
   // anyway (deep link, Electron "About" menu, an old bookmark), open the modal at the
   // URL's tab and redirect the URL back to where settings was opened from (or chat) so
   // the workspace stays visible behind the dialog instead of a blank settings page.
-  const setSettingsModalOpen = useSetAtom(settingsDialogOpenAtom);
-  const setPluginTarget = useSetAtom(settingsPluginTargetAtom);
-  const setSettingsModalTab = useSetAtom(settingsActiveTabAtom);
-  const setSettingsContext = useSetAtom(settingsContextAtom);
+  const navigateDesktopSettings = useSetAtom(navigateDesktopSettingsAtom);
   useEffect(() => {
     if (isMobile || !isSettingsPath(location.pathname, workspaceName)) return;
     const plugin = location.pathname.match(/\/settings\/plugins\/([^/]+)\/?$/)?.[1];
-    setPluginTarget(
-      plugin
+    navigateDesktopSettings({
+      tab: activeTabId ?? SETTINGS_DEFAULT_TAB,
+      plugin: plugin
         ? {
             pluginId: decodeURIComponent(plugin),
             page: new URLSearchParams(location.searchStr).get('page') ?? undefined,
           }
-        : null
-    );
-    setSettingsModalTab(activeTabId ?? SETTINGS_DEFAULT_TAB);
-    setSettingsContext({
+        : null,
       machineId:
         typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null,
       projectKey: typeof locationSearch.project === 'string' ? locationSearch.project : null,
       machineOwnerUserId: typeof locationSearch.owner === 'string' ? locationSearch.owner : null,
     });
-    setSettingsModalOpen(true);
     // OAuth returns through this route before the desktop GitHub settings modal mounts.
     const hash =
       location.hash?.startsWith('github-personal=') ||
@@ -204,10 +193,7 @@ export function SettingsLayoutComponent() {
     settingsFrom,
     navigate,
     workspaceName,
-    setPluginTarget,
-    setSettingsModalOpen,
-    setSettingsModalTab,
-    setSettingsContext,
+    navigateDesktopSettings,
     locationSearch.machine,
     locationSearch.project,
     locationSearch.owner,

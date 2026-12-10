@@ -6,7 +6,7 @@ import type { MachineId } from '@lody/shared';
 import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
-  settingsActiveTabAtom,
+  navigateDesktopSettingsAtom,
   settingsActionIntentAtom,
   settingsDialogOpenAtom,
   nextSettingsActionIntent,
@@ -39,7 +39,7 @@ export function useOpenSettings() {
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
-  const setActiveTab = useSetAtom(settingsActiveTabAtom);
+  const navigateDesktopSettings = useSetAtom(navigateDesktopSettingsAtom);
   const setContext = useSetAtom(settingsContextAtom);
   const setActionIntent = useSetAtom(settingsActionIntentAtom);
 
@@ -54,18 +54,18 @@ export function useOpenSettings() {
       const machineId =
         options?.machineId ??
         (action && 'machineId' in action ? (action.machineId as MachineId | undefined) : undefined);
-      setContext({
+      const context = {
         machineId: machineId ?? null,
         projectKey: options?.projectKey ?? null,
         machineOwnerUserId: options?.machineOwnerUserId ?? null,
-      });
+      };
+      if (isMobile) setContext(context);
       if (options?.action) {
         setActionIntent(nextSettingsActionIntent(options.action));
       }
 
       if (!isMobile) {
-        setActiveTab(resolvedTab);
-        setOpen(true);
+        navigateDesktopSettings({ tab: resolvedTab, ...context });
         return;
       }
 
@@ -152,7 +152,7 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings', params });
       }
     },
-    [isMobile, router, setActionIntent, setActiveTab, setOpen, setContext, workspaceSlug]
+    [isMobile, router, setActionIntent, navigateDesktopSettings, setContext, workspaceSlug]
   );
 
   const closeSettings = useCallback(() => {

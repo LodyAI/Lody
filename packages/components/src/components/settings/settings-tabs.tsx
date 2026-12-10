@@ -1,14 +1,6 @@
 import type { LucideIcon } from 'lucide-react';
 import { LodyAgentIcon } from '../icons/lody-agent-icon';
 import type { PlatformCapability } from '@lody/platform';
-import { useAtomValue } from 'jotai';
-import {
-  lodyAgentFeatureEnabledAtom,
-  internalExtensionsFeatureEnabledAtom,
-} from '../../atoms/settings';
-import { useAppCapabilityCheck } from '../../lib/app-platform';
-import { getIpcServices } from '../../lib/electron-ipc-client';
-import { useWorkspaceFeature } from '../../hooks/use-workspace-feature';
 import {
   Brain,
   Bot,
@@ -303,23 +295,6 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/about',
   },
 ];
-
-export function useVisibleSettingsTabs(): SettingsTabConfig[] {
-  const internalExtensions = useAtomValue(internalExtensionsFeatureEnabledAtom);
-  const hasCapability = useAppCapabilityCheck();
-  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
-  const shortcutsAllowed = useWorkspaceFeature('shortcuts');
-  const sharingAllowed = useWorkspaceFeature('sharing');
-  return SETTINGS_TAB_CONFIGS.filter(
-    (tab) =>
-      (tab.id !== 'plugins' || internalExtensions) &&
-      (tab.capability === undefined || hasCapability(tab.capability)) &&
-      (!tab.lodyAgent || lodyAgentEnabled) &&
-      (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
-      (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
-      (tab.id !== 'shares' || sharingAllowed)
-  );
-}
 
 /** The nav entry that stands for a tab: a sub-page's parent, else the tab itself. */
 export function getSettingsNavTabId(tab: SettingsTabConfig): SettingsTabId {
