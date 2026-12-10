@@ -1,0 +1,485 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { E2eeAccountPairingRequestState, E2eeWorkspaceRuntime } from '@lody/platform';
+import { E2eeAddPhoneNotice } from '../src/components/e2ee-add-phone-notice';
+import { E2eeAddPhoneDialog } from '../src/components/pages/e2ee-add-phone';
+import { E2eeAutomaticPairingPage } from '../src/components/pages/e2ee-automatic-pairing';
+import { E2eeScanToJoinDialog } from '../src/components/pages/e2ee-scan-to-join';
+import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
+import { offerAddPhonePrompt } from '../src/lib/e2ee-add-phone-prompt';
+import {
+  installWorkspaceTelemetryScope,
+  postHogPrivacy,
+  setTelemetryRouteTarget,
+} from '../src/lib/posthog-privacy';
+import { approverHost, CODE, NOW, preview, TYPO } from './e2ee-account-pairing-test-helpers';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, values?: Record<string, unknown>) =>
+      values ? `${key} ${JSON.stringify(values)}` : key,
+  }),
+}));
+const qr = vi.hoisted(() => ({
+  payload: null as string | null,
+  /** The running camera's decode callback; null while no camera runs. */
+  scan: null as ((text: string) => void) | null,
+}));
+vi.mock('../src/components/pages/e2ee-ledger-verification', () => ({
+  LedgerQrCode: (props: { payload: string }) => {
+    qr.payload = props.payload;
+    return <i data-testid="qr" />;
+  },
+  useQrCamera: (active: boolean, onCode: (text: string) => void) => {
+    qr.scan = active ? onCode : null;
+    return { video: { current: null }, state: active ? 'scanning' : 'idle' };
+  },
+}));
+
+const PAYLOAD = `lody://pair/${CODE.replace(/-/g, '')}`;
+const LOOKUP = 'a1'.repeat(16);
+let root: Root, container: HTMLDivElement;
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(NOW);
+  localStorage.clear();
+  qr.payload = null;
+  qr.scan = null;
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+afterEach(async () => {
+  try {
+    await act(async () => root.unmount());
+    container.remove();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+const find = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+const click = async (id: string) =>
+  act(async () => {
+    const element = find(id);
+    if (!element) throw new Error(`missing ${id}`);
+    element.click();
+  });
+const tick = async (ms = 3000) =>
+  act(async () => {
+    vi.advanceTimersByTime(ms);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  });
+const render = async (node: ReactNode) => act(async () => root.render(node));
+const refusal = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
+
+describe('computer: add a phone', () => {
+  const phase = () => find('e2ee-add-phone-dialog')?.dataset.phase;
+  const show = async (host: ReturnType<typeof approverHost>, open = true, onAdded?: () => void) =>
+    render(
+      <E2eeAddPhoneDialog
+        open={open}
+        onOpenChange={() => {}}
+        runtime={host.runtime}
+        onAdded={onAdded}
+      />
+    );
+
+  it('shows a code, then signs only after Allow and only for the ticked workspaces', async () => {
+    const host = approverHost();
+    host.request = null;
+    await show(host);
+    expect(phase()).toBe('showing');
+    expect(qr.payload).toBe(PAYLOAD);
+    await tick();
+    expect(phase()).toBe('showing');
+    host.request = preview;
+    await tick();
+    expect(phase()).toBe('confirm');
+    expect(find('e2ee-add-phone-device')!.textContent).toBe('Synthetic phone');
+    expect(find('qr')).toBeNull();
+    // However long the request waits, the scan alone signs nothing.
+    await tick(60_000);
+    expect(host.approved).toEqual([]);
+    const beta = document.querySelector<HTMLElement>('[data-workspace-id="w2"]')!;
+    expect(beta.getAttribute('aria-checked')).toBe('true');
+    await act(async () => beta.click());
+    await click('e2ee-add-phone-allow');
+    expect(host.approved).toEqual([['w1']]);
+    expect(phase()).toBe('done');
+    expect(document.body.textContent).toContain('e2ee.addPhone.done.title');
+    // Closing after the answer refuses nothing.
+    await show(host, false);
+    await tick();
+    expect(host.declined).toEqual([]);
+  });
+
+  it('refuses the phone on request and signs nothing', async () => {
+    const host = approverHost();
+    await show(host);
+    await tick();
+    await click('e2ee-add-phone-refuse');
+    expect(phase()).toBe('declined');
+    expect(host.declined).toEqual(['request-1']);
+    expect(host.approved).toEqual([]);
+  });
+
+  it('closing cancels the offer: a phone that answered it is refused, also unseen', async () => {
+    const host = approverHost();
+    await show(host);
+    // The request exists but the dialog has not read it yet.
+    expect(phase()).toBe('showing');
+    await show(host, false);
+    await tick();
+    expect(host.declined).toEqual(['request-1']);
+    const inspected = host.inspected.length;
+    await tick(30_000);
+    expect(host.inspected).toHaveLength(inspected);
+    expect(host.approved).toEqual([]);
+  });
+
+  it('ends at its deadline, on reuse and on an unverifiable request, then offers a new code', async () => {
+    const host = approverHost();
+    host.request = null;
+    host.runtime.accountPairingCode = async () => ({
+      pairingString: CODE,
+      expiresAt: Date.now() + 600_000,
+    });
+    await show(host);
+    await tick(601_000);
+    expect(phase()).toBe('ended');
+    expect(find('qr')).toBeNull();
+    await click('e2ee-add-phone-new-code');
+    expect(phase()).toBe('showing');
+    for (const [code, copy] of [
+      ['pairing-used', 'e2ee.addPhone.ended.expired'],
+      // What the host answers for a request from another account.
+      ['pairing-tampered', 'e2ee.addPhone.ended.tampered'],
+    ] as const) {
+      host.failure = refusal(code);
+      await tick();
+      expect(phase()).toBe('ended');
+      expect(document.body.textContent).toContain(copy);
+      expect(find('e2ee-add-phone-device')).toBeNull();
+      host.failure = null;
+      await click('e2ee-add-phone-new-code');
+      expect(phase()).toBe('showing');
+    }
+    expect(host.approved).toEqual([]);
+  });
+
+  it('keeps the code while a read fails for connection reasons', async () => {
+    const host = approverHost();
+    host.failure = new TypeError('Failed to fetch');
+    await show(host);
+    await tick();
+    expect(phase()).toBe('showing');
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    host.failure = null;
+    await tick();
+    expect(phase()).toBe('confirm');
+  });
+
+  it('pauses telemetry and recording while the code or scanner is on screen', async () => {
+    const uninstall = installWorkspaceTelemetryScope(() => 'workspace');
+    setTelemetryRouteTarget('workspace', true);
+    try {
+      expect(postHogPrivacy.isAllowed()).toBe(true);
+      await show(approverHost());
+      expect(postHogPrivacy.isAllowed()).toBe(false);
+      await render(null);
+      expect(postHogPrivacy.isAllowed()).toBe(true);
+      await render(
+        <E2eeScanToJoinDialog
+          open
+          onOpenChange={() => {}}
+          runtime={phoneHost().runtime}
+          workspaceIds={[]}
+        />
+      );
+      expect(postHogPrivacy.isAllowed()).toBe(false);
+    } finally {
+      setTelemetryRouteTarget(null, false);
+      uninstall();
+    }
+  });
+});
+
+/** A phone's host: one retained request, like the portable host keeps. */
+function phoneHost() {
+  const host = {
+    state: null as E2eeAccountPairingRequestState | null,
+    failure: null as Error | null,
+    submitted: [] as unknown[],
+    cancelled: [] as unknown[],
+    withdrawn: [] as string[],
+    started: 0,
+    set(patch: Partial<E2eeAccountPairingRequestState>) {
+      host.state = { ...host.state!, ...patch };
+    },
+    runtime: {} as E2eeWorkspaceRuntime,
+  };
+  host.runtime = {
+    requestAccountPairing: async (input: unknown) => {
+      host.submitted.push(input);
+      if (host.failure) throw host.failure;
+      host.state = {
+        lookupId: LOOKUP,
+        direction: 'approver-shows',
+        pairingString: null,
+        expiresAt: NOW + 600_000,
+        status: 'waiting',
+        workspaces: [
+          { workspaceId: 'w1', name: 'Alpha', state: 'pending', approval: 'waiting' },
+          { workspaceId: 'w2', name: 'Beta', state: 'pending', approval: 'waiting' },
+        ],
+      };
+      return host.state;
+    },
+    accountPairingRequest: async () => host.state,
+    cancelAccountPairing: async (input: unknown) => {
+      host.cancelled.push(input);
+      host.state = null;
+    },
+    cancelAutomaticPairing: async (id: string) => {
+      host.withdrawn.push(id);
+    },
+    automaticPairingState: async () => null,
+    startAutomaticPairing: async () => {
+      host.started++;
+      return {
+        id: 'own',
+        workspaceId: 'w1',
+        workspaceName: 'Alpha',
+        deviceName: 'Phone',
+        pairingString: CODE,
+        phase: 'waiting',
+        expiresAt: NOW + 600_000,
+      };
+    },
+  } as unknown as E2eeWorkspaceRuntime;
+  return host;
+}
+
+describe('phone: scan to join', () => {
+  const phase = () => find('e2ee-scan-join-dialog')?.dataset.phase;
+  const body = () => document.body.textContent ?? '';
+  const show = async (host: ReturnType<typeof phoneHost>, open = true) =>
+    render(
+      <E2eeScanToJoinDialog
+        open={open}
+        onOpenChange={() => {}}
+        runtime={host.runtime}
+        workspaceIds={['w1', 'w2']}
+      />
+    );
+  const scan = async (value = PAYLOAD) => {
+    await act(async () => qr.scan!(value));
+    await tick(0);
+  };
+
+  it('submits the scanned code once, says to click Allow, and joins only once approved', async () => {
+    const host = phoneHost();
+    await show(host);
+    await scan();
+    expect(host.submitted).toEqual([{ pairingString: PAYLOAD }]);
+    expect(host.withdrawn).toEqual(['w1', 'w2']);
+    expect(phase()).toBe('waiting');
+    expect(body()).toContain('e2ee.scanJoin.waiting.title');
+    expect(qr.scan).toBeNull();
+    await tick(30_000);
+    expect(phase()).toBe('waiting');
+    // Beta was unticked on the computer.
+    host.set({
+      workspaces: [
+        { workspaceId: 'w1', name: 'Alpha', state: 'pending', approval: 'approved' },
+        { workspaceId: 'w2', name: 'Beta', state: 'pending', approval: 'omitted' },
+      ],
+    });
+    await tick();
+    expect(body()).toContain('e2ee.scanJoin.joining.title');
+    host.set({
+      workspaces: [
+        { workspaceId: 'w1', name: 'Alpha', state: 'joined', approval: 'approved' },
+        { workspaceId: 'w2', name: 'Beta', state: 'pending', approval: 'omitted' },
+      ],
+    });
+    await tick();
+    expect(phase()).toBe('joined');
+    expect(body()).toContain('Alpha');
+    expect(body()).not.toContain('Beta');
+    // The unticked workspace no longer holds the request open.
+    expect(host.cancelled).toEqual([{ expectedLookupId: LOOKUP }]);
+  });
+
+  it.each([
+    ['declined', 'e2ee.scanJoin.declined.title'],
+    ['expired', 'e2ee.scanJoin.expired.title'],
+    ['upgrade-required', 'e2ee.scanJoin.upgrade.help'],
+  ] as const)('says when the request is %s and can scan again', async (status, copy) => {
+    const host = phoneHost();
+    await show(host);
+    await scan();
+    host.set({ status });
+    await tick();
+    expect(phase()).toBe('ended');
+    expect(body()).toContain(copy);
+    await click('e2ee-scan-join-again');
+    expect(phase()).toBe('scan');
+    expect(qr.scan).not.toBeNull();
+  });
+
+  it('sends nothing for another QR code or a mistyped one', async () => {
+    const host = phoneHost();
+    await show(host);
+    await scan('https://example.invalid/not-a-pairing-code');
+    expect(body()).toContain('e2ee.scanJoin.unreadable');
+    await click('e2ee-scan-join-again');
+    await scan(`lody://pair/${TYPO.replace(/-/g, '')}`);
+    expect(body()).toContain('e2ee.scanJoin.unreadable');
+    expect(host.submitted).toEqual([]);
+  });
+
+  it('explains a used code for the phone, and resends the same code after an outage', async () => {
+    const host = phoneHost();
+    await show(host);
+    host.failure = refusal('pairing-used');
+    await scan();
+    expect(phase()).toBe('ended');
+    expect(body()).toContain('e2ee.scanJoin.expired.help');
+    await click('e2ee-scan-join-again');
+    host.failure = new TypeError('Failed to fetch');
+    await scan();
+    expect(phase()).toBe('failed');
+    host.failure = null;
+    await click('e2ee-scan-join-retry');
+    await tick(0);
+    expect(phase()).toBe('waiting');
+    expect(host.submitted).toHaveLength(3);
+    expect(host.submitted[2]).toEqual(host.submitted[1]);
+  });
+
+  it('closing withdraws an unanswered request and keeps an approved one', async () => {
+    const host = phoneHost();
+    await show(host);
+    await scan();
+    await show(host, false);
+    await tick(0);
+    expect(host.cancelled).toEqual([{ expectedLookupId: LOOKUP }]);
+    await show(host);
+    await scan();
+    host.set({
+      workspaces: [{ workspaceId: 'w1', name: 'Alpha', state: 'pending', approval: 'approved' }],
+    });
+    await tick();
+    await show(host, false);
+    await tick(0);
+    expect(host.cancelled).toHaveLength(1);
+    // Reopening continues the approved request instead of asking for another scan.
+    await show(host);
+    await tick(0);
+    expect(phase()).toBe('waiting');
+    expect(body()).toContain('e2ee.scanJoin.joining.title');
+  });
+
+  it('asks a browser for consent before the camera starts', async () => {
+    const host = phoneHost();
+    Object.assign(host.runtime, { openBrowserRecovery: async () => true });
+    await show(host);
+    expect(qr.scan).toBeNull();
+    await act(async () => document.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    expect(qr.scan).not.toBeNull();
+  });
+
+  it('on the waiting page replaces the own request while scanning and enters once joined', async () => {
+    const host = phoneHost();
+    let joined = 0;
+    const page = (force: boolean) => (
+      <ForceMobileLayoutProvider force={force}>
+        <E2eeAutomaticPairingPage
+          runtime={host.runtime}
+          workspaceId="w1"
+          onJoined={() => joined++}
+          onBack={() => {}}
+        />
+      </ForceMobileLayoutProvider>
+    );
+    await render(page(true));
+    await tick(0);
+    expect(host.started).toBe(1);
+    await click('e2ee-scan-join');
+    await scan();
+    await tick(30_000);
+    // The page starts no second request over the scanned one.
+    expect(host.started).toBe(1);
+    expect(joined).toBe(0);
+    host.set({
+      status: 'joined',
+      workspaces: [{ workspaceId: 'w1', name: 'Alpha', state: 'joined', approval: 'approved' }],
+    });
+    await tick();
+    expect(joined).toBe(1);
+    expect(body()).toContain('e2ee.auto.syncing.title');
+    await tick(30_000);
+    expect(host.started).toBe(1);
+    expect(joined).toBe(1);
+  });
+
+  it('on the waiting page returns to the own code after the scan is closed', async () => {
+    const host = phoneHost();
+    await render(
+      <ForceMobileLayoutProvider force>
+        <E2eeAutomaticPairingPage
+          runtime={host.runtime}
+          workspaceId="w1"
+          onJoined={() => {}}
+          onBack={() => {}}
+        />
+      </ForceMobileLayoutProvider>
+    );
+    await tick(0);
+    await click('e2ee-scan-join');
+    await scan();
+    await click('e2ee-scan-join-cancel');
+    await tick();
+    expect(host.cancelled).toEqual([{ expectedLookupId: LOOKUP }]);
+    expect(host.started).toBeGreaterThan(1);
+    expect(find('e2ee-auto-pair-code')!.textContent).toBe(CODE);
+  });
+});
+
+describe('prompt inside the workspace', () => {
+  const notice = (host: ReturnType<typeof approverHost>, key: number) => (
+    <ForceDesktopLayoutProvider>
+      <E2eeAddPhoneNotice key={key} workspaceId="w1" accountId="a1" runtime={host.runtime} />
+    </ForceDesktopLayoutProvider>
+  );
+  it('appears only after a creation or first join, opens the dialog, and stays dismissed', async () => {
+    const host = approverHost();
+    await render(notice(host, 0));
+    expect(find('e2ee-add-phone-notice')).toBeNull();
+    offerAddPhonePrompt(localStorage, 'a1', 'w1');
+    await render(notice(host, 1));
+    await click('e2ee-add-phone-notice-open');
+    expect(find('e2ee-add-phone-dialog')).not.toBeNull();
+    await click('e2ee-add-phone-notice-dismiss');
+    expect(find('e2ee-add-phone-notice')).toBeNull();
+    // A completed join reported again does not bring it back.
+    offerAddPhonePrompt(localStorage, 'a1', 'w1');
+    await render(notice(host, 2));
+    expect(find('e2ee-add-phone-notice')).toBeNull();
+  });
+  it('is finished once a phone was added', async () => {
+    const host = approverHost();
+    offerAddPhonePrompt(localStorage, 'a1', 'w1');
+    await render(notice(host, 0));
+    await click('e2ee-add-phone-notice-open');
+    await tick();
+    await click('e2ee-add-phone-allow');
+    expect(find('e2ee-add-phone-dialog')!.dataset.phase).toBe('done');
+    await render(notice(host, 1));
+    expect(find('e2ee-add-phone-notice')).toBeNull();
+  });
+});

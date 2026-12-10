@@ -32,26 +32,19 @@ import {
   localCodeError,
   qrPayload,
 } from './e2ee-account-pairing';
-import { PrivatePairingSurface, usePairingPrivacy } from './e2ee-instant-qr';
+import {
+  clock,
+  PrivatePairingSurface,
+  usePairingPrivacy,
+  useSecondsLeft,
+} from './e2ee-pairing-shared';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { canScanToJoin, E2eeScanToJoinDialog } from './e2ee-scan-to-join';
 import { E2eeDeviceRequestsContext, useE2eeDeviceRequests } from './e2ee-device-requests';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
-
-/** Seconds left until `expiresAt`, ticking once a second; null without a deadline. */
-function useSecondsLeft(expiresAt: number | undefined) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (expiresAt === undefined) return undefined;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [expiresAt]);
-  return expiresAt === undefined ? null : Math.max(0, Math.ceil((expiresAt - now) / 1000));
-}
-const clock = (seconds: number) =>
-  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
 const POLL_MS = 2000;
 /** After 5s of syncing, guide the person to keep Lody open on the approving device. */
@@ -88,7 +81,7 @@ export function automaticPairingErrorKey(cause: unknown): string {
   return 'e2ee.accountPair.error.failed';
 }
 /** The new device's own 128-bit pairing code; another device types or scans it to approve. */
-const PairingCodeDisplay = ({ code }: { code: string }) => {
+const PairingCodeDisplay = ({ code, help }: { code: string; help: string }) => {
   const { t } = useTranslation();
   return (
     <div {...stylex.props(themeStyles.hint)}>
@@ -100,7 +93,7 @@ const PairingCodeDisplay = ({ code }: { code: string }) => {
         {code}
       </p>
       <CopyCodeButton value={code} />
-      <p {...stylex.props(themeStyles.hint2)}>{t('e2ee.auto.showCode')}</p>
+      <p {...stylex.props(themeStyles.hint2)}>{t(help)}</p>
     </div>
   );
 };
@@ -177,7 +170,13 @@ export function E2eeAutomaticPairingPage({
   // This device's exact access loss here ends any earlier approval: it is never shown as
   // authorized again.
   const lost = state?.phase === 'revoked' || state?.phase === 'removed';
-  const receiving = !lost && (state?.phase === 'syncing' || state?.phase === 'joined');
+  // A phone can instead scan the code a computer shows. That request replaces this page's
+  // own, so the page neither reads nor starts one until the scan is over.
+  const [scanOpen, setScanOpen] = useState(false);
+  const [scanHeld, setScanHeld] = useState(false);
+  const [scanJoined, setScanJoined] = useState(false);
+  const receiving =
+    !lost && (scanJoined || state?.phase === 'syncing' || state?.phase === 'joined');
   const [syncSlowHint, setSyncSlowHint] = useState(false);
   const [syncTimedOut, setSyncTimedOut] = useState(false);
   const [syncAttempt, setSyncAttempt] = useState(0);
@@ -197,7 +196,7 @@ export function E2eeAutomaticPairingPage({
     };
   }, [receiving, keyFailure, syncAttempt]);
   useEffect(() => {
-    if (!canStart) return undefined;
+    if (!canStart || scanHeld || scanJoined) return undefined;
     let alive = true,
       running = false,
       queued = false;
@@ -287,7 +286,7 @@ export function E2eeAutomaticPairingPage({
       clearInterval(timer);
       window.removeEventListener('online', onOnline);
     };
-  }, [runtime, workspaceId, generation, canStart]);
+  }, [runtime, workspaceId, generation, canStart, scanHeld, scanJoined]);
   const ownerRef = useRef({ runtime, workspaceId });
   if (ownerRef.current.runtime !== runtime || ownerRef.current.workspaceId !== workspaceId)
     ownerRef.current = { runtime, workspaceId };
@@ -422,12 +421,35 @@ export function E2eeAutomaticPairingPage({
     ['declined', 'expired', 'cancelled', 'revoked', 'removed', 'upgrade-required'].includes(
       state.phase
     );
+  const canScan =
+    mobile &&
+    canScanToJoin(runtime) &&
+    !receiving &&
+    state?.phase !== 'removed' &&
+    state?.phase !== 'upgrade-required';
   return (
     <PairingPage>
       <Button variant="ghost" onClick={onBack}>
         <ChevronLeft size={16} />
         {t('e2ee.control.back')}
       </Button>
+      {mobile && canScanToJoin(runtime) && (
+        <E2eeScanToJoinDialog
+          open={scanOpen}
+          onOpenChange={setScanOpen}
+          onReleased={() => setScanHeld(false)}
+          runtime={runtime}
+          workspaceIds={[workspaceId]}
+          consented
+          primaryWorkspaceId={workspaceId}
+          onPrimaryJoined={() => {
+            if (scanJoined) return;
+            setScanJoined(true);
+            setScanOpen(false);
+            joinedRef.current();
+          }}
+        />
+      )}
       <section {...stylex.props(themeStyles.column, receiving && themeStyles.receivingColumn)}>
         {receiving && (
           <div {...stylex.props(themeStyles.receivingArt)}>
@@ -445,6 +467,22 @@ export function E2eeAutomaticPairingPage({
                   : 'e2ee.auto.waiting.title'
           )}
         </h1>
+        {canScan && (
+          <div {...stylex.props(themeStyles.scanEntry)}>
+            <p {...stylex.props(themeStyles.hint3)}>{t('e2ee.scanJoin.entryHelp')}</p>
+            <Button
+              data-testid="e2ee-scan-join"
+              disabled={busy}
+              onClick={() => {
+                setScanHeld(true);
+                setScanOpen(true);
+              }}
+            >
+              <Camera size={16} aria-hidden="true" />
+              {t('e2ee.scanJoin.action')}
+            </Button>
+          </div>
+        )}
         {terminal ? (
           <>
             <p {...stylex.props(themeStyles.hint3)}>
@@ -519,7 +557,11 @@ export function E2eeAutomaticPairingPage({
             )}
             {state?.pairingString ? (
               <>
-                <PairingCodeDisplay code={state.pairingString} />
+                <PairingCodeDisplay
+                  code={state.pairingString}
+                  // A phone shows no QR code of its own.
+                  help={canScan ? 'e2ee.scanJoin.ownCode' : 'e2ee.auto.showCode'}
+                />
                 {!mobile && (
                   <div data-testid="e2ee-auto-pair-qr" {...stylex.props(themeStyles.column2)}>
                     <div {...stylex.props(themeStyles.panel2)}>
@@ -1306,6 +1348,12 @@ const themeStyles = stylex.create({
     color: uiColors.secondaryLabel,
   },
   spaced: { marginTop: appSpace[6] },
+  scanEntry: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: appSpace[4],
+  },
   hint4: {
     marginTop: appSpace[5],
     fontSize: uiText.subheadlineSize,

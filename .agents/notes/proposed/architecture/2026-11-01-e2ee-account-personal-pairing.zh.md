@@ -202,3 +202,15 @@ owner 已批准后量子提案 `2026-12-03-e2ee-pq-signatures-and-checkpoints`�
 - **批准绑定。** 批准 MAC 已覆盖每一行的 `admissionRecordHash`。`packages/e2ee-client/src/account-pairing.ts` 中的 `pairingApprovalOf` 和 `admissionRecordHash` 是双方选择被绑定值的唯一位置，账本 v2（formats-v1 §17.2：v2 记录哈希、批准方 `deviceId`、去掉邀请摘要）只需改这里。
 
 运行时测试 `packages/e2ee-client/test/account-pairing.test.ts` 与组件测试 `packages/components/tests/e2ee-account-pairing*.test.tsx` 覆盖：码不进中继、输码前拒绝签名、不属于任何请求的码、取消勾选工作区、重试以及多窗口拒绝。真实相机扫码和打包应用未验证。
+
+## 从电脑添加手机（2026-12-10）
+
+提供给 owner 的选项是：（A）扫码后在电脑上再点一次，允许这台手机；（B）扫码本身就让手机加入。owner 回答“ok A”。被接受的提案还写明：扫码在 Lody 内进行，暂不支持系统相机，手机在主屏和等待加入的页面上都有扫码入口。电脑重新显示配对码，但这不是扫码即加入：别人拍到这个码，也只能让同一账号的设备发出请求。
+
+- **电脑**（`e2ee-add-phone.tsx`）。打开对话框时调用 `accountPairingCode`，监听该码的查找键并轮询 `inspectAccountPairing`，直到有请求验证通过，再显示设备和工作区，默认全部勾选。只有点“允许”才会用勾选的集合调用 `approveAccountPairing`。码只存在于对话框中：关闭后即丢弃，并拒绝已经在该码下到达的请求。
+- **手机**（`e2ee-scan-to-join.tsx`）。扫描或输入的码先在本地检查，再用 `requestAccountPairing({ pairingString })` 提交，请求包含手机可申请的全部加密工作区。手机同时撤回自己的自动请求公告，避免电脑之后再索要一个已经没人显示的码。手机轮询 `accountPairingRequest`；只批准了部分工作区时，等已批准的加入后用 `cancelAccountPairing({ expectedLookupId })` 结束请求。扫码窗口打开期间，等待页暂停自己的请求。
+- **提示。** 创建、配对加入或通过邀请加入加密工作区后会留下本地标记，电脑随后在该工作区内显示一张可关闭的卡片。
+
+限制：登录了另一个账号的手机会在那个账号下提交，电脑看不到，手机会一直等到过期；等待文案会提醒核对账号。对话框关闭后才扫码的手机同样会等到过期，因为已经没有批准方持有该码。处理自动请求的批准窗口仍不显示二维码。
+
+`packages/components/tests/e2ee-add-phone.test.tsx` 覆盖：点“允许”前不签名、取消勾选、拒绝、关闭、过期、重复使用、无法验证的请求、暂停录制以及等待页。真实手机相机和打包应用未验证。
