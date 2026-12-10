@@ -2331,58 +2331,118 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let encryptedDispatch:
     | ReturnType<typeof import('./encrypted-dispatch-legacy').createEncryptedDispatchLegacy>
     | undefined;
+  const getOrCreateEncryptedDispatch = (
+    createEncryptedDispatchLegacy: typeof import('./encrypted-dispatch-legacy').createEncryptedDispatchLegacy
+  ) => {
+    const native = deps.e2ee;
+    if (!native?.prepareDispatch || !native.acceptDispatchResponse)
+      throw new Error('e2ee_rpc_unavailable');
+    if (!encryptedDispatch) {
+      let dispatchRpcToken:
+        | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
+        | undefined;
+      encryptedDispatch = createEncryptedDispatchLegacy({
+        workspaceId,
+        prepare: native.prepareDispatch,
+        accept: native.acceptDispatchResponse,
+        prepareFeature: native.prepareFeatureRpc,
+        acceptFeature: native.acceptFeatureRpcResponse,
+        ...(native.admitSend ? { admitSend: native.admitSend } : {}),
+        ...(native.irohReady && native.irohCall
+          ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
+          : {}),
+        closeClient: async () => {
+          await dispatchRpcToken?.close();
+          dispatchRpcToken = undefined;
+        },
+        client: async (signal) => {
+          if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
+          const provider = (dispatchRpcToken ??= native.createRpcTokenProvider(signal));
+          const authCallback = provider.createAuthCallback();
+          await authCallback({ reason: 'request' });
+          const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
+          const bucketId = native.bucketId();
+          if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
+            throw new Error('e2ee_content_configuration');
+          const signingPublicKey = deps.e2eeLocalIdentity?.signingPublicKey;
+          const rpcWsEnabled = streamsWebSocketEnabled && Boolean(signingPublicKey);
+          const rpcWsAuthPoolKey = `${wsAuthPoolKey}:e2ee-rpc:${signingPublicKey}`;
+          return createLoroStreamsJsonStreamClient({
+            bucketId,
+            baseUrl: streamsBaseUrl,
+            getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
+            getToken: () => provider.getToken(),
+            auth: authCallback,
+            ...loroStreamsWebSocketOptions(
+              rpcWsEnabled,
+              streamsBaseUrl,
+              rpcWsAuthPoolKey,
+              rpcWsEnabled ? createLoroStreamsWebSocketAuth(authCallback) : undefined
+            ),
+            shardUrls: getLoroStreamsShardUrls(
+              streamsBaseUrl,
+              getStreamsShardHostSuffixForProvider(provider)
+            ),
+            fetchImpl: (url, init) => {
+              let isWsProbe = false;
+              try {
+                isWsProbe = /\/ds\/ws$/u.test(new URL(url).pathname);
+              } catch {
+                isWsProbe = false;
+              }
+              return fetch(url, {
+                ...init,
+                ...(isWsProbe
+                  ? {}
+                  : { signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }),
+              });
+            },
+          });
+        },
+      });
+    }
+    return encryptedDispatch;
+  };
   const ensureEncryptedRpc = async () => {
     if (disposePromise) throw new Error('Runtime disposed');
     if (!encryptedDispatch) {
       const { createEncryptedDispatchLegacy } = await import('./encrypted-dispatch-legacy');
       if (disposePromise) throw new Error('Runtime disposed');
-      const native = deps.e2ee;
-      if (!native?.prepareDispatch || !native.acceptDispatchResponse)
-        throw new Error('e2ee_rpc_unavailable');
-      if (!encryptedDispatch) {
-        let dispatchRpcToken:
-          | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
-          | undefined;
-        encryptedDispatch = createEncryptedDispatchLegacy({
-          workspaceId,
-          prepare: native.prepareDispatch,
-          accept: native.acceptDispatchResponse,
-          prepareFeature: native.prepareFeatureRpc,
-          acceptFeature: native.acceptFeatureRpcResponse,
-          ...(native.admitSend ? { admitSend: native.admitSend } : {}),
-          ...(native.irohReady && native.irohCall
-            ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
-            : {}),
-          closeClient: async () => {
-            await dispatchRpcToken?.close();
-            dispatchRpcToken = undefined;
-          },
-          client: async (signal) => {
-            if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
-            const provider = (dispatchRpcToken ??= native.createRpcTokenProvider(signal));
-            const authCallback = provider.createAuthCallback();
-            await authCallback({ reason: 'request' });
-            const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
-            const bucketId = native.bucketId();
-            if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
-              throw new Error('e2ee_content_configuration');
-            return createLoroStreamsJsonStreamClient({
-              bucketId,
-              baseUrl: streamsBaseUrl,
-              getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
-              getToken: () => provider.getToken(),
-              auth: authCallback,
-              fetchImpl: (url, init) =>
-                fetch(url, {
-                  ...init,
-                  signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-                }),
-            });
-          },
-        });
-      }
+      return getOrCreateEncryptedDispatch(createEncryptedDispatchLegacy);
     }
     return encryptedDispatch;
+  };
+  const warmEncryptedRpc = (targetGeneration?: number): void => {
+    if (
+      disposePromise ||
+      !protectedDispatchAvailable ||
+      !streamsWebSocketEnabled ||
+      !cloudPlaneEnabled ||
+      !authToken
+    ) {
+      return;
+    }
+    const requesterDevice = deps.e2eeLocalIdentity?.signingPublicKey;
+    if (!requesterDevice || !/^[0-9a-f]{64}$/.test(requesterDevice)) return;
+    const generation = targetGeneration ?? webAttachGeneration;
+    const isCurrent = () =>
+      !disposePromise && Boolean(authToken) && generation === webAttachGeneration;
+    void (async () => {
+      try {
+        const { createEncryptedDispatchLegacy } = await import('./encrypted-dispatch-legacy');
+        if (!isCurrent()) return;
+        const dispatch = getOrCreateEncryptedDispatch(createEncryptedDispatchLegacy);
+        if (!isCurrent()) return;
+        await dispatch.warm(requesterDevice);
+      } catch (error) {
+        if (isCurrent()) {
+          console.warn('Failed to pre-warm encrypted machine RPC channel', {
+            workspaceId,
+            error,
+          });
+        }
+      }
+    })();
   };
   const prepareEncryptedDispatch =
     protectedDispatchAvailable && deps.e2ee?.prepareDispatch && deps.e2ee.acceptDispatchResponse
@@ -4380,6 +4440,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
       if (!protectedContent)
         createMachineRpcJsonStreamClient(activeStreamsTokenProvider, streamsBaseUrl);
+      else if (protectedDispatchAvailable && streamsWebSocketEnabled)
+        warmEncryptedRpc(options.generation);
 
       if (isMetaRemoteCursorBypassActive()) {
         await dropSuspectMetaCheckpointBeforeAttach(streamsBaseUrl);
@@ -4528,6 +4590,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
       startPresenceTransport();
       if (!protectedContent) createMachineRpcJsonStreamClient(provider, streamsBaseUrl);
+      else if (protectedDispatchAvailable && streamsWebSocketEnabled) warmEncryptedRpc();
       cloudAttachDroppedSuspectCheckpoint = false;
       try {
         // addTransport joins routed rooms but does not await their catch-up
@@ -4582,11 +4645,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const previousDetach = cloudTransportDetachPromise;
     const providerToClose = streamsTokenProvider;
     const providerAbortToClose = streamsTokenAbort;
+    const encryptedDispatchToClose = encryptedDispatch;
     streamsTokenProvider = null;
     streamsTokenAbort = null;
     streamsTokenAuthCallback = null;
     streamsWebSocketAuth = null;
     lastStreamsToken = undefined;
+    encryptedDispatch = undefined;
     providerAbortToClose?.abort();
     const pendingDetach = (async () => {
       try {
@@ -4629,9 +4694,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         transportStreamsBaseUrl = null;
         durableStreamsBaseUrl = null;
       } finally {
-        providerAbortToClose?.abort();
-        providerToClose?.invalidate();
-        await providerToClose?.close();
+        try {
+          if (encryptedDispatchToClose) {
+            await encryptedDispatchToClose.close();
+          }
+        } finally {
+          providerAbortToClose?.abort();
+          providerToClose?.invalidate();
+          await providerToClose?.close();
+        }
       }
     })();
     cloudTransportDetachPromise = pendingDetach;
@@ -5017,6 +5088,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       for (const replica of activeRoostReplicas) replica.refresh();
       if (previousAuthToken && cloudTransportAttached) {
         cloudReconnectLoop?.trigger('token-refresh');
+        if (protectedDispatchAvailable && streamsWebSocketEnabled) warmEncryptedRpc();
         return;
       }
       try {
@@ -5044,6 +5116,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       // recover now. The forced run is immediate but remains part of the same
       // recovery episode, so repeated rotations cannot erase its backoff.
       localReconnectLoop?.trigger('token-refresh');
+      if (protectedDispatchAvailable && streamsWebSocketEnabled) warmEncryptedRpc();
       return;
     }
 
@@ -7075,6 +7148,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     notifyBackgroundSyncEnvChange();
     triggerReconnect('network-online', { verifyLive: true });
     machineRpcResponseDispatcher?.wake?.();
+    if (
+      protectedDispatchAvailable &&
+      streamsWebSocketEnabled &&
+      (transportAttached || cloudTransportAttached)
+    ) {
+      warmEncryptedRpc();
+    }
     resumePendingInputs?.();
   };
   const handleOffline = () => {

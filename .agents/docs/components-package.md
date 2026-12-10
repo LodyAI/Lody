@@ -560,10 +560,16 @@ remain available for earlier commands that explicitly requested cleanup. Behavio
 
 Foreground workspace runtimes default to HTTP. An explicit
 `streamsWebSocketEnabled` overrides `VITE_LORO_STREAMS_WS_ENABLED`; the environment
-opts in only with `true` or `1`. Durable, ephemeral, RPC, and shortcut transports
+opts in only with `true` or `1`. Durable, ephemeral, ordinary RPC, and shortcut transports
 then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` where
 `authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
 otherwise) so different accounts never share a pooled connection.
+Encrypted machine RPC (`ensureEncryptedRpc` in `create-workspace-runtime.ts`) uses an
+isolated `${authPoolKey}:e2ee-rpc:${signingPublicKey}` WebSocket pool so its narrowed
+`rpcOnly` token never collides with workspace content streams or a replaced device
+identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms its
+`autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
+`online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
 receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
 and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
