@@ -75,8 +75,7 @@ export interface PersonalCloudHostOptions extends PersonalCloudConnection {
   /** Direct desktop transfer or retained exact original. A directory/describe label is not this pin. */
   readonly offer: PersonalPairingOffer;
   readonly mode: 'create-or-open' | 'open-existing';
-  /** Admits opening this account's local stores while `currentAccount` still waits for the
-   * live login. Absent, stores wait too. Never used for a network call. */
+  /** Admits local stores only, never a network call. Defaults to `currentAccount`. */
   readonly localAccount?: () => Effect.Effect<string | null, unknown>;
   /** App-level owner must drain every other reader of this exact old binding. No no-op default. */
   readonly drainOld: (binding: ClientCustodyBinding) => Effect.Effect<void, unknown>;

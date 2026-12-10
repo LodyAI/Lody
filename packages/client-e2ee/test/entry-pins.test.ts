@@ -136,7 +136,6 @@ it.each(['authenticated', 'unauthenticated', 'switched'] as const)(
   }
 );
 
-/** A device whose login is retained but not confirmed: cold start with the cloud unreachable. */
 const offlineOwner = (name: string) => {
   const session = createStore<PlatformSessionState>({
     status: 'loading',
@@ -228,7 +227,6 @@ it.each([
         runtime.open(offer.workspaceId, undefined, 'account-A', 'again'),
       ].map((work) => expect(work).rejects.toMatchObject({ _tag: 'PersonalHostError' }))
     );
-    // An account this device never paired waits its bounded time for the live login.
     if (next.status === 'loading') {
       await vi.waitUntil(() => vi.getTimerCount() === 2);
       await vi.advanceTimersByTimeAsync(15_000);

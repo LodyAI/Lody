@@ -66,9 +66,7 @@ export interface PersonalEntryOptions {
     accountId: string;
     offer: PersonalPairingOffer;
     drainOld: (binding: ClientCustodyBinding) => Effect.Effect<void, unknown>;
-    /** The live login; waits while it is unconfirmed. Guards every network call. */
     currentAccount: () => Effect.Effect<string | null>;
-    /** The account whose local stores may open, including a retained, unconfirmed login. */
     localAccount: () => Effect.Effect<string | null>;
     mode: 'create-or-open' | 'open-existing';
     remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
@@ -162,7 +160,6 @@ type RecordEntry = {
   failure?: unknown;
   recovery?: Promise<void>;
 };
-/** How long a workspace this device cannot open by itself waits for the live login. */
 const LIVE_ACCOUNT_WAIT_MS = 15_000;
 const key = (accountId: string, workspaceId: string) => JSON.stringify([accountId, workspaceId]);
 const sameOffer = samePersonalOffer;
@@ -333,7 +330,6 @@ export function personalEntry(options: PersonalEntryOptions) {
     };
     // A refresh does not prove logout. Hold the account guard until a definite
     // session result; a retained in-page identity may continue local offline reads.
-    // `local` work also accepts the retained login a cold offline start still has.
     const awaitsLogin = (local: boolean) =>
       session.get().status === 'loading' && !(local && identity());
     const resolveAccount = (live: () => boolean = () => true, local = false) =>
@@ -434,7 +430,6 @@ export function personalEntry(options: PersonalEntryOptions) {
       if (source && typeof source !== 'function' && Result.isFailure(verifyPersonalOffer(source)))
         throw fail('invalid-input');
       observe();
-      // Preparing a new identity needs the live login; reopening a retained one does not.
       const local = !source;
       const accountId =
         live() && !awaitsLogin(local) ? identity() : await execute(resolveAccount(live, local));
@@ -452,8 +447,6 @@ export function personalEntry(options: PersonalEntryOptions) {
       let saved = await execute(options.pins.read(accountId, workspaceId));
       check(accountId);
       if (local && saved?.phase !== 'ready' && session.get().status === 'loading') {
-        // Only a completed pairing opens on a retained login. A device that lost access, or
-        // was never paired or admitted, stays closed until the live login can decide.
         await execute(
           resolveAccount(live).pipe(
             Effect.timeoutOrElse({
@@ -510,8 +503,8 @@ export function personalEntry(options: PersonalEntryOptions) {
             catch: (error) => error,
           });
         const run = <A>(program: Effect.Effect<A, unknown>) => execute(program);
-        const recordAccount = (localOnly: boolean) =>
-          resolveAccount(() => !record.retired, localOnly).pipe(
+        const recordAccount = (local: boolean) =>
+          resolveAccount(() => !record.retired, local).pipe(
             Effect.map((observedAccount) => (record.retired ? null : observedAccount))
           );
         record.ready = executeExit(

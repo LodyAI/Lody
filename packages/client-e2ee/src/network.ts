@@ -346,8 +346,6 @@ export function makePersonalCloudNetwork(
     return /Could not find public function|ArgumentValidationError/.test(message);
   };
   const guard = Effect.fnUntraced(function* () {
-    // An unreachable login never settles. Its waiters end as the same retryable failure as
-    // an unanswered call, so they never hold session work or report access loss.
     const account = yield* currentAccount().pipe(
       Effect.timeoutOrElse({
         duration: requestTimeout,
