@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeAccountPairingRequestState, E2eeWorkspaceRuntime } from '@lody/platform';
 import { E2eeAddPhoneNotice } from '../src/components/e2ee-add-phone-notice';
 import { E2eeAddPhoneDialog } from '../src/components/pages/e2ee-add-phone';
-import { E2eeAutomaticPairingPage } from '../src/components/pages/e2ee-automatic-pairing';
+import {
+  E2eeAutomaticPairingInbox,
+  E2eeAutomaticPairingPage,
+} from '../src/components/pages/e2ee-automatic-pairing';
+import { pairingLookupId } from '../src/components/pages/e2ee-account-pairing';
 import { E2eeScanToJoinDialog } from '../src/components/pages/e2ee-scan-to-join';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { offerAddPhonePrompt } from '../src/lib/e2ee-add-phone-prompt';
@@ -140,6 +144,61 @@ describe('computer: add a phone', () => {
     expect(host.approved).toEqual([]);
   });
 
+  it('an account change ends the offer: the old code is refused and cannot be allowed', async () => {
+    const before = approverHost();
+    await show(before);
+    await tick();
+    expect(phase()).toBe('confirm');
+    const after = approverHost();
+    after.request = null;
+    await show(after);
+    await tick(0);
+    expect(before.declined).toEqual(['request-1']);
+    expect(phase()).toBe('showing');
+    expect(find('e2ee-add-phone-allow')).toBeNull();
+    const inspected = before.inspected.length;
+    await tick(30_000);
+    expect(before.inspected).toHaveLength(inspected);
+    expect([...before.approved, ...after.approved]).toEqual([]);
+  });
+
+  it('stops asking once the phone cancelled, but not while reads fail', async () => {
+    const host = approverHost();
+    await show(host);
+    await tick();
+    host.failure = new TypeError('Failed to fetch');
+    await tick();
+    expect(phase()).toBe('confirm');
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    host.failure = null;
+    host.request = null;
+    await tick();
+    expect(phase()).toBe('ended');
+    expect(document.body.textContent).toContain('e2ee.addPhone.ended.cancelled');
+    expect(host.approved).toEqual([]);
+  });
+
+  it('repeats a refusal that did not get through, and no longer offers Allow', async () => {
+    const host = approverHost();
+    const decline = host.runtime.declineAccountPairing!;
+    host.runtime.declineAccountPairing = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await show(host);
+    await tick();
+    await click('e2ee-add-phone-refuse');
+    expect(phase()).toBe('confirm');
+    expect(find('e2ee-add-phone-allow')!.hasAttribute('disabled')).toBe(true);
+    // The host already counts the code as refused; reading it must not end the screen.
+    host.failure = refusal('pairing-used');
+    await tick();
+    expect(phase()).toBe('confirm');
+    host.runtime.declineAccountPairing = decline;
+    await click('e2ee-add-phone-refuse');
+    expect(phase()).toBe('declined');
+    expect(host.declined).toEqual(['request-1']);
+  });
+
   it('ends at its deadline, on reuse and on an unverifiable request, then offers a new code', async () => {
     const host = approverHost();
     host.request = null;
@@ -155,7 +214,8 @@ describe('computer: add a phone', () => {
     expect(phase()).toBe('showing');
     for (const [code, copy] of [
       ['pairing-used', 'e2ee.addPhone.ended.expired'],
-      // What the host answers for a request from another account.
+      // Bytes that fail verification. Another account's request never gets this far: the
+      // service returns nothing for it, so this screen keeps showing its code.
       ['pairing-tampered', 'e2ee.addPhone.ended.tampered'],
     ] as const) {
       host.failure = refusal(code);
@@ -361,6 +421,45 @@ describe('phone: scan to join', () => {
     expect(host.submitted[2]).toEqual(host.submitted[1]);
   });
 
+  it('closing after a failed send ends it, so reopening scans instead of waiting', async () => {
+    const host = phoneHost();
+    const send = host.runtime.requestAccountPairing!;
+    // Like the real host: the original is retained before it is sent.
+    host.runtime.requestAccountPairing = async (input) => {
+      await send(input);
+      throw new TypeError('Failed to fetch');
+    };
+    await show(host);
+    await scan();
+    expect(phase()).toBe('failed');
+    expect(host.cancelled).toEqual([]);
+    await show(host, false);
+    await tick(0);
+    expect(host.cancelled).toEqual([{ expectedLookupId: pairingLookupId(CODE) }]);
+    await show(host);
+    await tick(0);
+    expect(phase()).toBe('scan');
+  });
+
+  it('names an approved workspace that never finished instead of spinning', async () => {
+    const host = phoneHost();
+    await show(host);
+    await scan();
+    const workspaces = [
+      { workspaceId: 'w1', name: 'Alpha', state: 'joined' as const, approval: 'approved' as const },
+      { workspaceId: 'w2', name: 'Beta', state: 'pending' as const, approval: 'approved' as const },
+    ];
+    host.set({ workspaces });
+    await tick();
+    expect(phase()).toBe('joined');
+    expect(find('e2ee-scan-join-unfinished')).toBeNull();
+    host.set({ status: 'expired' });
+    await tick();
+    expect(body()).toContain('e2ee.scanJoin.unfinished {"name":"Beta"}');
+    expect(body()).toContain('e2ee.scanJoin.unfinished.help');
+    expect(document.querySelector('[data-state="pending"] svg, [role="progressbar"]')).toBeNull();
+  });
+
   it('closing withdraws an unanswered request and keeps an approved one', async () => {
     const host = phoneHost();
     await show(host);
@@ -450,6 +549,85 @@ describe('phone: scan to join', () => {
   });
 });
 
+describe("computer: a phone's own request arrives first", () => {
+  const inboxHost = (deviceName: string) => {
+    const host = Object.assign(approverHost(), {
+      rows: [
+        {
+          id: 'announced',
+          workspaceId: 'w1',
+          workspaceName: 'Alpha',
+          deviceName,
+          expiresAt: NOW + 600_000,
+          phase: 'waiting',
+        },
+      ],
+      refused: [] as string[],
+    });
+    host.request = null;
+    Object.assign(host.runtime, {
+      pendingAutomaticPairing: async () => host.rows,
+      declineAutomaticPairing: async (id: string) => {
+        host.refused.push(id);
+      },
+    });
+    return host;
+  };
+  const show = async (host: ReturnType<typeof inboxHost>, handheld = false) => {
+    const Layout = handheld ? ForceMobileLayoutProvider : ForceDesktopLayoutProvider;
+    await render(
+      <Layout force>
+        <E2eeAutomaticPairingInbox runtime={host.runtime as E2eeWorkspaceRuntime}>
+          <i />
+        </E2eeAutomaticPairingInbox>
+      </Layout>
+    );
+    await tick(0);
+  };
+  const dialog = () => find('e2ee-add-phone-dialog');
+
+  it('shows the code to scan, survives the withdrawn request, and signs only after Allow', async () => {
+    const host = inboxHost('Lody iOS');
+    await show(host);
+    expect(dialog()!.dataset.phase).toBe('showing');
+    expect(find('e2ee-approval-code')).toBeNull();
+    // The scan replaces the phone's own request with one under this code.
+    host.rows = [];
+    await tick();
+    expect(dialog()!.dataset.phase).toBe('showing');
+    expect(find('e2ee-approval-type-code')).toBeNull();
+    host.request = preview;
+    await tick();
+    expect(dialog()!.dataset.phase).toBe('confirm');
+    expect(host.approved).toEqual([]);
+    await click('e2ee-add-phone-allow');
+    expect(host.approved).toEqual([['w1', 'w2']]);
+  });
+
+  it('keeps typing the phone’s code and refusing it one click away', async () => {
+    const host = inboxHost('Lody Android');
+    await show(host);
+    await click('e2ee-approval-type-code');
+    expect(dialog()).toBeNull();
+    expect(find('e2ee-approval-code')).not.toBeNull();
+    await click('e2ee-approval-show-code');
+    expect(dialog()!.dataset.phase).toBe('showing');
+    await click('e2ee-approval-not-mine');
+    expect(host.refused).toEqual(['announced']);
+    expect(dialog()).toBeNull();
+    expect(find('e2ee-approval-code')).toBeNull();
+  });
+
+  it.each([
+    ['another computer asks', 'Studio', false],
+    ['this device is a phone itself', 'Lody iOS', true],
+  ])('asks for the typed code first when %s', async (_, name, handheld) => {
+    await show(inboxHost(name), handheld);
+    expect(dialog()).toBeNull();
+    expect(find('e2ee-approval-code')).not.toBeNull();
+  });
+});
+
 describe('prompt inside the workspace', () => {
   const notice = (host: ReturnType<typeof approverHost>, key: number) => (
     <ForceDesktopLayoutProvider>
@@ -469,6 +647,23 @@ describe('prompt inside the workspace', () => {
     // A completed join reported again does not bring it back.
     offerAddPhonePrompt(localStorage, 'a1', 'w1');
     await render(notice(host, 2));
+    expect(find('e2ee-add-phone-notice')).toBeNull();
+  });
+  it('stays away on a phone and on a computer that cannot approve', async () => {
+    const host = approverHost();
+    offerAddPhonePrompt(localStorage, 'a1', 'w1');
+    await render(
+      <ForceMobileLayoutProvider force>
+        <E2eeAddPhoneNotice workspaceId="w1" accountId="a1" runtime={host.runtime} />
+      </ForceMobileLayoutProvider>
+    );
+    expect(find('e2ee-add-phone-notice')).toBeNull();
+    const { approveAccountPairing: _, ...readOnly } = host.runtime;
+    await render(
+      <ForceDesktopLayoutProvider>
+        <E2eeAddPhoneNotice workspaceId="w1" accountId="a1" runtime={readOnly} />
+      </ForceDesktopLayoutProvider>
+    );
     expect(find('e2ee-add-phone-notice')).toBeNull();
   });
   it('is finished once a phone was added', async () => {

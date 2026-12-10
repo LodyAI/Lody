@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { CircleCheck, Smartphone } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   accountPairingErrorCode,
@@ -79,6 +79,8 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
+  /** Refuse was chosen but may not have reached the phone: only refusing again remains. */
+  const [refused, setRefused] = useState(false);
   const current = useRef<Session | null>(null);
 
   /** Forgets the code. A phone that already answered it is refused, so it stops waiting. */
@@ -108,6 +110,7 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
     setBusy(false);
     setError(null);
     setExcluded(new Set());
+    setRefused(false);
     void runtime.accountPairingCode!().then(
       (offer) => {
         if (!session.live) return;
@@ -135,7 +138,10 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, runtime]);
 
-  const lookupId = phase.kind === 'showing' ? phase.offer.lookupId : undefined;
+  // While asking, keep reading: a phone that cancelled must not be allowed afterwards.
+  const reading = phase.kind === 'showing' || (phase.kind === 'confirm' && !busy && !refused);
+  const lookupId =
+    phase.kind === 'showing' || phase.kind === 'confirm' ? phase.offer.lookupId : undefined;
   const subscribe = useMemo(
     () =>
       lookupId && runtime.subscribeAccountPairingApproval
@@ -144,25 +150,30 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
     [lookupId, runtime]
   );
   usePoll(
-    open && phase.kind === 'showing',
+    open && reading,
     POLL_MS,
     async () => {
       const session = current.current;
-      if (!session?.offer || session.preview) return;
+      if (!session?.offer || session.answered) return;
       const { offer } = session;
       try {
         // The host shows nothing it did not verify under this code and this account.
         const preview = await runtime.inspectAccountPairing!(offer.pairingString);
-        if (!session.live) return;
+        if (!session.live || session.answered) return;
+        if (session.preview) {
+          if (!preview) end('e2ee.addPhone.ended.cancelled');
+          return;
+        }
         setError(null);
         if (!preview) return;
         session.preview = preview;
         setPhase({ kind: 'confirm', offer, preview });
       } catch (failure) {
-        if (!session.live) return;
+        if (!session.live || session.answered) return;
         const reason = endedReason(failure);
         if (reason) end(reason);
-        else setError(failureKey(failure));
+        // The shown request stays answerable while reads fail.
+        else if (!session.preview) setError(failureKey(failure));
       }
     },
     subscribe
@@ -221,6 +232,7 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
   const refuse = () =>
     answer(async (session) => {
       if (phase.kind !== 'confirm') return;
+      setRefused(true);
       await runtime.declineAccountPairing!({
         pairingString: phase.offer.pairingString,
         requestId: phase.preview.requestId,
@@ -234,7 +246,7 @@ function useAddPhone(runtime: AddPhoneRuntime, open: boolean, onAdded?: () => vo
       else next.add(workspaceId);
       return next;
     });
-  return { phase, busy, error, excluded, secondsLeft, begin, allow, refuse, toggle };
+  return { phase, busy, error, excluded, refused, secondsLeft, begin, allow, refuse, toggle };
 }
 
 /**
@@ -248,6 +260,8 @@ export function E2eeAddPhoneDialog(props: {
   runtime: AddPhoneRuntime;
   /** At least one workspace admitted the phone. */
   onAdded?: () => void;
+  /** Other ways to continue, shown under the code until a phone scanned it. */
+  alternatives?: ReactNode;
 }) {
   return (
     <Dialog.Root open={props.open} onOpenChange={(open) => props.onOpenChange(open)}>
@@ -261,13 +275,11 @@ function AddPhoneContent({
   onOpenChange,
   runtime,
   onAdded,
+  alternatives,
 }: Parameters<typeof E2eeAddPhoneDialog>[0]) {
   const { t } = useTranslation();
-  const { phase, busy, error, excluded, secondsLeft, begin, allow, refuse, toggle } = useAddPhone(
-    runtime,
-    open,
-    onAdded
-  );
+  const { phase, busy, error, excluded, refused, secondsLeft, begin, allow, refuse, toggle } =
+    useAddPhone(runtime, open, onAdded);
   const panel = useRef<HTMLDivElement>(null);
   const complete =
     phase.kind === 'done' && phase.result.workspaces.every((item) => item.outcome === 'admitted');
@@ -353,6 +365,7 @@ function AddPhoneContent({
                 <CopyCodeButton value={phase.offer.pairingString} />
               </details>
             )}
+            {alternatives}
           </div>
         )}
         {phase.kind === 'confirm' && (
@@ -455,7 +468,7 @@ function AddPhoneContent({
                 {phase.preview.workspaces.length > 0 && (
                   <Button
                     data-testid="e2ee-add-phone-allow"
-                    disabled={busy || chosen === 0}
+                    disabled={busy || refused || chosen === 0}
                     onClick={() => void allow()}
                   >
                     {busy && <Spinner size="small" />}

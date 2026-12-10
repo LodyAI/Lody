@@ -191,6 +191,11 @@ const isUpgradeRequiredFailure = (error: unknown): boolean => {
       : null;
   return code === 'upgrade-required' || code === 'e2ee_upgrade-required';
 };
+/** The service already holds this code: another account or device used it, or it ended. */
+const isPairingUsed = (error: unknown): boolean =>
+  Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'pairing-used');
+/** How long a cancel waits to tell the approver. */
+const CANCEL_NOTICE_MS = 3_000;
 const isTerminalInstallFailure = (error: unknown): boolean => {
   if (
     error instanceof Error &&
@@ -669,22 +674,29 @@ export function makeAccountPairing(input: {
     Effect.gen(function* () {
       const workspaces =
         knownWorkspaces ?? (yield* requesterWorkspaces(undefined, requestedGeneses(request)));
-      yield* relay.submit({
-        lookupId: row.lookup_id,
-        requestHex: hex(row.request),
-        requestTagHex: row.request_tag,
-        direction: request.direction,
-        deviceName: request.deviceName,
-        expiresAt: request.expiresAt,
-        workspaces: request.rows.flatMap((item) => {
-          const workspace =
-            workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
-            listedByGenesis.get(hex(item.genesis));
-          return workspace
-            ? [{ workspaceId: workspace.workspaceId, genesisHash: hex(item.genesis) }]
-            : [];
-        }),
-      });
+      yield* relay
+        .submit({
+          lookupId: row.lookup_id,
+          requestHex: hex(row.request),
+          requestTagHex: row.request_tag,
+          direction: request.direction,
+          deviceName: request.deviceName,
+          expiresAt: request.expiresAt,
+          workspaces: request.rows.flatMap((item) => {
+            const workspace =
+              workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
+              listedByGenesis.get(hex(item.genesis));
+            return workspace
+              ? [{ workspaceId: workspace.workspaceId, genesisHash: hex(item.genesis) }]
+              : [];
+          }),
+        })
+        .pipe(
+          // The service never takes this code again, so the retained original is over too.
+          Effect.tapError((error) =>
+            isPairingUsed(error) ? settle(row.lookup_id, 'requester', 'cancelled') : Effect.void
+          )
+        );
     });
   /** Ends the latest request locally if it is past its own expiry or its secret is gone. */
   const expireStale = Effect.fnUntraced(function* () {
@@ -990,19 +1002,36 @@ export function makeAccountPairing(input: {
     return yield* stateOf(row, workspaces);
   });
 
-  const cancelAccountPairing = Effect.fnUntraced(function* (options?: {
-    expectedLookupId: string;
-  }) {
+  /** Returns the lookup ID when a code the approver shows still waits for its answer. */
+  const cancelLocally = Effect.fnUntraced(function* (options?: { expectedLookupId: string }) {
     if (options && !/^[0-9a-f]{32}$/.test(options.expectedLookupId))
       return yield* Effect.fail(fail('invalid-input'));
     const row = yield* sql(latestRequest());
     if (
-      row &&
-      (!options || row.lookup_id === options.expectedLookupId) &&
-      !(yield* terminal(row.lookup_id))
-    ) {
-      yield* settle(row.lookup_id, 'requester', 'cancelled');
-    }
+      !row ||
+      (options && row.lookup_id !== options.expectedLookupId) ||
+      (yield* terminal(row.lookup_id))
+    )
+      return null;
+    const { lookup_id: lookupId } = row;
+    const answered = coverage.get(lookupId)?.seen || (yield* sql(joinedSet(lookupId))).size > 0;
+    yield* settle(lookupId, 'requester', 'cancelled');
+    return row.direction === 'approver-shows' && !answered ? lookupId : null;
+  });
+  /** The local cancel is final. Telling the approver is best effort, bounded and holds
+   * no permit, so an outage never delays this device's next request. */
+  const cancelAccountPairing = Effect.fnUntraced(function* (options?: {
+    expectedLookupId: string;
+  }) {
+    const unanswered = yield* serial.withPermit(cancelLocally(options));
+    if (!unanswered) return;
+    yield* Effect.ignore(
+      Effect.gen(function* () {
+        // Read first: a submission whose reply was lost may still have arrived.
+        const request = yield* relay.read(unanswered);
+        if (request) yield* relay.decline(request.requestId);
+      }).pipe(Effect.timeout(CANCEL_NOTICE_MS))
+    );
   });
 
   // ----- Approving device -----
@@ -1010,14 +1039,22 @@ export function makeAccountPairing(input: {
   /** Fetches the request for a code and authenticates it. Journaled bytes are used
    * on resume, and must equal whatever the relay returns. */
   const verifiedRequests = new Map<string, NonNullable<E2eeAccountPairingReplies['read']>>();
-  const authenticate = Effect.fnUntraced(function* (keys: PairingKeys) {
+  const authenticate = Effect.fnUntraced(function* (keys: PairingKeys, fresh = false) {
     const lookupId = hex(keys.lookupId);
     const settled = (yield* terminal(lookupId))?.state;
     if (settled === 'expired') return yield* Effect.fail(fail('pairing-expired'));
     if (settled) return yield* Effect.fail(fail('pairing-used'));
     for (const [id, cached] of verifiedRequests)
       if (cached.expiresAt <= now()) verifiedRequests.delete(id);
-    const relayed = verifiedRequests.get(lookupId) ?? (yield* relay.read(lookupId));
+    const cached = verifiedRequests.get(lookupId);
+    // A fresh read notices a request the new device cancelled; an outage keeps the cached one.
+    const relayed =
+      cached && !fresh
+        ? cached
+        : yield* relay
+            .read(lookupId)
+            .pipe(Effect.catch((error) => (cached ? Effect.succeed(cached) : Effect.fail(error))));
+    if (!relayed) verifiedRequests.delete(lookupId);
     const retained = yield* sql(store.approvedRequest(lookupId));
     const journaled = retained
       ? { request: retained.request, request_tag: retained.requestTag }
@@ -1131,7 +1168,7 @@ export function makeAccountPairing(input: {
       usingCode(pairingString, (secret) =>
         withKeys(secret, (keys) =>
           Effect.gen(function* () {
-            const found = yield* authenticate(keys);
+            const found = yield* authenticate(keys, true);
             if (!found) return null;
             const geneses = new Set(found.request.rows.map((item) => hex(item.genesis)));
             const workspaces = yield* list({ geneses });
@@ -1555,6 +1592,11 @@ export function makeAccountPairing(input: {
     usingCode(options.pairingString, (secret) =>
       withKeys(secret, (keys) =>
         Effect.gen(function* () {
+          // An earlier refusal may not have reached the service: send it again.
+          if ((yield* terminal(hex(keys.lookupId)))?.state === 'declined') {
+            yield* relay.decline(options.requestId);
+            return undefined;
+          }
           const found = yield* authenticate(keys);
           if (!found) return yield* Effect.fail(fail('pairing-expired'));
           const signed = yield* sql(signedFor(found.lookupId));
@@ -1574,7 +1616,7 @@ export function makeAccountPairing(input: {
   return {
     requestAccountPairing: one(requestAccountPairing),
     accountPairingRequest: one(accountPairingRequest),
-    cancelAccountPairing: one(cancelAccountPairing),
+    cancelAccountPairing,
     accountPairingCode,
     inspectAccountPairing: one(inspectAccountPairing),
     approveAccountPairing: one(approveAccountPairing),

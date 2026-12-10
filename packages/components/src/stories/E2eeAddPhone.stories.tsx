@@ -4,6 +4,7 @@ import { expect, userEvent, within } from 'storybook/test';
 import type { E2eeAccountPairingRequestState, E2eeWorkspaceRuntime } from '@lody/platform';
 import { E2eeAddPhoneNotice } from '@/components/e2ee-add-phone-notice';
 import { E2eeAddPhoneDialog } from '@/components/pages/e2ee-add-phone';
+import { E2eeAutomaticPairingInbox } from '@/components/pages/e2ee-automatic-pairing';
 import { E2eeScanToJoinDialog } from '@/components/pages/e2ee-scan-to-join';
 import { ForceDesktopLayoutProvider } from '@/hooks/use-mobile';
 import { offerAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
@@ -19,10 +20,12 @@ type View =
   | 'computer-code'
   | 'computer-request'
   | 'computer-expired'
+  | 'computer-asked-by-phone'
   | 'notice'
   | 'phone-scan'
   | 'phone-waiting'
   | 'phone-joined'
+  | 'phone-unfinished'
   | 'phone-declined'
   | 'phone-expired';
 
@@ -39,12 +42,16 @@ function Preview({ view }: { view: View }) {
           ? 'joined'
           : view === 'phone-declined'
             ? 'declined'
-            : view === 'phone-expired'
+            : view === 'phone-expired' || view === 'phone-unfinished'
               ? 'expired'
               : 'waiting',
-      workspaces: WORKSPACES.map((workspace) => ({
+      workspaces: WORKSPACES.map((workspace, index) => ({
         ...workspace,
-        state: view === 'phone-joined' ? ('joined' as const) : ('pending' as const),
+        state:
+          view === 'phone-joined' || (view === 'phone-unfinished' && index === 0)
+            ? ('joined' as const)
+            : ('pending' as const),
+        ...(view === 'phone-unfinished' ? { approval: 'approved' as const } : {}),
       })),
     };
     return {
@@ -54,7 +61,7 @@ function Preview({ view }: { view: View }) {
         return { pairingString: CODE, expiresAt };
       },
       inspectAccountPairing: async () =>
-        view === 'computer-code'
+        view === 'computer-code' || view === 'computer-asked-by-phone'
           ? null
           : {
               requestId: 'synthetic',
@@ -72,6 +79,17 @@ function Preview({ view }: { view: View }) {
         })),
       }),
       declineAccountPairing: async () => {},
+      pendingAutomaticPairing: async () => [
+        {
+          id: 'synthetic',
+          workspaceId: 'design',
+          workspaceName: 'Lody Design',
+          deviceName: 'Lody iOS',
+          expiresAt,
+          phase: 'waiting' as const,
+        },
+      ],
+      declineAutomaticPairing: async () => {},
       requestAccountPairing: async () => request,
       accountPairingRequest: async () => null,
       cancelAccountPairing: async () => {},
@@ -85,6 +103,12 @@ function Preview({ view }: { view: View }) {
       </ForceDesktopLayoutProvider>
     );
   }
+  if (view === 'computer-asked-by-phone')
+    return (
+      <ForceDesktopLayoutProvider>
+        <E2eeAutomaticPairingInbox runtime={runtime}>{null}</E2eeAutomaticPairingInbox>
+      </ForceDesktopLayoutProvider>
+    );
   return view.startsWith('computer') ? (
     <E2eeAddPhoneDialog open onOpenChange={() => {}} runtime={runtime} />
   ) : (
@@ -114,10 +138,13 @@ const enterCode: Story['play'] = async () => {
 export const ComputerShowsCode: Story = { args: { view: 'computer-code' } };
 /** The request arrives about three seconds after the code. */
 export const ComputerAsksToAllow: Story = { args: { view: 'computer-request' } };
+/** The phone opened the workspace first; the code to scan leads, typing is the fallback. */
+export const ComputerAskedByPhone: Story = { args: { view: 'computer-asked-by-phone' } };
 export const ComputerCodeEnded: Story = { args: { view: 'computer-expired' } };
 export const WorkspacePrompt: Story = { args: { view: 'notice' } };
 export const PhoneScans: Story = { args: { view: 'phone-scan' } };
 export const PhoneWaitsForAllow: Story = { args: { view: 'phone-waiting' }, play: enterCode };
 export const PhoneJoined: Story = { args: { view: 'phone-joined' }, play: enterCode };
+export const PhonePartlyJoined: Story = { args: { view: 'phone-unfinished' }, play: enterCode };
 export const PhoneRefused: Story = { args: { view: 'phone-declined' }, play: enterCode };
 export const PhoneCodeExpired: Story = { args: { view: 'phone-expired' }, play: enterCode };

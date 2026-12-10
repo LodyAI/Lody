@@ -1063,6 +1063,8 @@ describe('approval coverage across workspaces', () => {
     firstKeyDeliveryWaitMs?: number;
     /** How many approver appends fail with an unknown outcome before they succeed. */
     failAppends?: number;
+    /** A relay call that fails with this error instead of arriving. */
+    relayFailure?: (call: 'submit' | 'decline') => unknown;
     /** Wraps each per-workspace invitation and access call. */
     around?: <A>(step: string, work: Effect.Effect<A, unknown>) => Effect.Effect<A, unknown>;
   }) => {
@@ -1070,9 +1072,15 @@ describe('approval coverage across workspaces', () => {
     const requests = new Map<string, Record<string, unknown>>();
     const approvals = new Map<string, unknown[]>();
     let publishes = 0;
+    const declined = new Set<string>();
+    const arrives = (call: 'submit' | 'decline') =>
+      Effect.suspend(() => {
+        const failure = options.relayFailure?.(call);
+        return failure ? Effect.fail(failure) : Effect.void;
+      });
     const relay = {
       submit: (args: { lookupId: string; expiresAt: number; deviceName: string }) =>
-        Effect.sync(() => {
+        Effect.map(arrives('submit'), () => {
           requests.set(args.lookupId, { ...args, requestId: 'request-1' });
           return {
             requestId: 'request-1',
@@ -1086,11 +1094,12 @@ describe('approval coverage across workspaces', () => {
       read: (lookupId: string) =>
         Effect.sync(() => {
           const row = requests.get(lookupId);
-          return row
+          return row && !declined.has('request-1')
             ? { ...row, status: 'pending', approximateLocation: null, requestedAt: 0 }
             : null;
         }) as never,
-      decline: () => Effect.void,
+      decline: (requestId: string) =>
+        Effect.map(arrives('decline'), () => void declined.add(requestId)),
       publish: (args: { lookupId: string }) =>
         Effect.sync(() => {
           publishes += 1;
@@ -1099,7 +1108,7 @@ describe('approval coverage across workspaces', () => {
         }),
       claim: (lookupId: string) =>
         Effect.sync(() => ({
-          status: 'pending' as const,
+          status: declined.size ? ('declined' as const) : ('pending' as const),
           approvals: (approvals.get(lookupId) ?? []) as never,
         })),
     };
@@ -1225,6 +1234,72 @@ describe('approval coverage across workspaces', () => {
       pairingEvidence(0x30, 1),
     ]);
     expect(harness.appended[0]!.record).not.toEqual(harness.appended[1]!.record);
+  });
+
+  it('a phone that cancels under a shown code ends the request on the computer before it signs', async () => {
+    const harness = setup({ approverHas: ['w1'] });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    const state = await Effect.runPromise(
+      harness.requester.requestAccountPairing({ pairingString })
+    );
+    // The computer has the verified request on screen.
+    expect(
+      await Effect.runPromise(harness.approver.inspectAccountPairing(pairingString))
+    ).not.toBeNull();
+    await Effect.runPromise(
+      harness.requester.cancelAccountPairing({ expectedLookupId: state.lookupId! })
+    );
+    expect(
+      await Effect.runPromise(harness.approver.inspectAccountPairing(pairingString))
+    ).toBeNull();
+    await expect(
+      Effect.runPromise(
+        harness.approver.approveAccountPairing({
+          pairingString,
+          requestId: 'request-1',
+          workspaceIds: ['w1'],
+        })
+      )
+    ).rejects.toMatchObject({ code: 'pairing-expired' });
+    expect(harness.signs()).toBe(0);
+  });
+
+  it('a refusal lost in an outage reaches the phone when it is repeated', async () => {
+    let offline = true;
+    const harness = setup({
+      approverHas: ['w1'],
+      relayFailure: (call) => (call === 'decline' && offline ? new Error('offline') : null),
+    });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    await Effect.runPromise(harness.requester.requestAccountPairing({ pairingString }));
+    const refuse = () =>
+      Effect.runPromise(
+        harness.approver.declineAccountPairing({ pairingString, requestId: 'request-1' })
+      );
+    await Effect.runPromise(harness.approver.inspectAccountPairing(pairingString));
+    await expect(refuse()).rejects.toThrow('offline');
+    expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+      'waiting'
+    );
+    offline = false;
+    await refuse();
+    expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+      'declined'
+    );
+  });
+
+  it('a code the service already holds leaves no open request behind', async () => {
+    const harness = setup({
+      approverHas: ['w1'],
+      relayFailure: () => Object.assign(new Error('e2ee_pairing-used'), { code: 'pairing-used' }),
+    });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    await expect(
+      Effect.runPromise(harness.requester.requestAccountPairing({ pairingString }))
+    ).rejects.toMatchObject({ code: 'pairing-used' });
+    expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+      'expired'
+    );
   });
 
   it('keeps an approved workspace installing through transient failures, and names one left out', async () => {

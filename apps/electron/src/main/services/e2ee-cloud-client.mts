@@ -287,7 +287,7 @@ export class E2eeCloudDiagnosticError extends BackendError {
 /** Account pairing relay refusals the new device explains (see `PAIRING_REFUSALS`):
  * the deployment has account pairing switched off, or the account submitted too
  * many new requests this hour. Only the mapped code leaves; the server text does not. */
-type AccountPairingRelayRefusal = 'pairing-unavailable' | 'pairing-rate-limited'
+type AccountPairingRelayRefusal = 'pairing-unavailable' | 'pairing-rate-limited' | 'pairing-used'
 const accountPairingRefusals = new Map<string, AccountPairingRelayRefusal>([
   ['e2ee_account_pairing_disabled', 'pairing-unavailable'],
   ['e2ee_account_pairing_rate_limited', 'pairing-rate-limited']
@@ -1061,6 +1061,15 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       return request(
         (client) => client.mutation(api.e2eeAccountPairing.submit, original),
         pairingSummary
+      ).pipe(
+        // Another account or device used the approver's code, or it ended: only a new one works.
+        Effect.mapError((error) =>
+          original.direction === 'approver-shows' &&
+          error instanceof BackendError &&
+          error.reason === 'conflict'
+            ? new E2eeAccountPairingRefusedError('pairing-used')
+            : error
+        )
       )
     },
     pairingRead: (requestInput: E2eeAccountPairingRequests['read']) => {

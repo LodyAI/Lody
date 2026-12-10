@@ -1201,6 +1201,43 @@ for (const [serverCode, code] of [
     )
   })
 
+void test("an approver's code the service already holds is reported as used", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(async () =>
+          Response.json(
+            {
+              status: 'error',
+              errorMessage: 'synthetic',
+              errorData: { code: 'e2ee_account_pairing_conflict' }
+            },
+            { status: 560 }
+          )
+        )
+        for (const [direction, code] of [
+          ['approver-shows', 'pairing-used'],
+          ['requester-shows', undefined]
+        ]) {
+          const result = yield* Effect.result(
+            client.pairingSubmit({
+              lookupId: '11'.repeat(16),
+              requestHex: '00',
+              requestTagHex: '22'.repeat(32),
+              direction,
+              deviceName: 'Synthetic desktop',
+              expiresAt: 1,
+              workspaces: []
+            })
+          )
+          assert.equal(result._tag, 'Failure')
+          assert.equal(result.failure.code, code)
+        }
+      })
+    )
+  )
+})
+
 const jwtExpiringAt = (seconds, id) =>
   [
     Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url'),

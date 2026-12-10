@@ -16,7 +16,7 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { usePoll } from '@/hooks/use-poll';
 import { requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { Dialog } from '@/ui/dialog';
-import { failureKey, localCodeError } from './e2ee-account-pairing';
+import { failureKey, localCodeError, pairingLookupId } from './e2ee-account-pairing';
 import { useQrCamera } from './e2ee-ledger-verification';
 import { clock, PrivatePairingSurface, useSecondsLeft } from './e2ee-pairing-shared';
 
@@ -54,6 +54,14 @@ const RELEASE_MS = 5000;
 
 const installing = (state: E2eeAccountPairingRequestState) =>
   state.workspaces.some((item) => item.approval === 'approved' && item.state === 'pending');
+/** Approved, but no longer being installed: expired, blocked, or this app is too old. */
+const unfinished = (state: E2eeAccountPairingRequestState) =>
+  state.workspaces.filter(
+    (item) =>
+      item.approval === 'approved' &&
+      item.state !== 'joined' &&
+      (state.status !== 'waiting' || item.state === 'blocked' || item.upgradeRequired)
+  );
 const joinedIds = (state: E2eeAccountPairingRequestState) =>
   state.workspaces.filter((item) => item.state === 'joined').map((item) => item.workspaceId);
 
@@ -106,15 +114,22 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
   const latest = useRef<E2eeAccountPairingRequestState | null>(null);
   const siblingReads = useRef(0);
   const released = useRef<string | null>(null);
+  /** A send that failed leaves this phone's original behind for Retry; leaving ends it. */
+  const unsent = useRef<string | null>(null);
 
   /** The submission still on its way, which withdraws itself if the dialog closed. */
   const inFlight = useRef<Promise<void>>(Promise.resolve());
-  const cancel = (state: E2eeAccountPairingRequestState) =>
-    runtime.cancelAccountPairing!(
-      state.lookupId ? { expectedLookupId: state.lookupId } : undefined
-    ).catch(() => {
-      // Best effort: the request ends at its own deadline.
-    });
+  const cancel = ({ lookupId }: { lookupId?: string }) =>
+    runtime.cancelAccountPairing!(lookupId ? { expectedLookupId: lookupId } : undefined).catch(
+      () => {
+        // Best effort: the request ends at its own deadline.
+      }
+    );
+  const dropUnsent = () => {
+    const lookupId = unsent.current;
+    unsent.current = null;
+    if (lookupId) inFlight.current = cancel({ lookupId });
+  };
   const accept = (state: E2eeAccountPairingRequestState) => {
     latest.current = state;
     setError(null);
@@ -181,6 +196,8 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
     );
     return () => {
       current.live = false;
+      // Also when the page goes away: nothing on the computer waits for this phone.
+      dropUnsent();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, runtime]);
@@ -192,6 +209,7 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
     const local = localCodeError(code);
     if (local) return setError(local);
     current.submitted = true;
+    unsent.current = null;
     setError(null);
     setPhase({ kind: 'submitting' });
     // This phone's own shown code is replaced: withdraw its announcement, so the computer
@@ -203,8 +221,12 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
       if (current.live) accept(state);
       else await cancel(state);
     } catch (failure) {
-      if (!current.live) return;
       const ended = refusal(failure);
+      const lookupId = pairingLookupId(code);
+      // A refused code is never sent again, and nobody can retry a closed dialog.
+      if (!ended && current.live) unsent.current = lookupId;
+      else if (lookupId) await cancel({ lookupId });
+      if (!current.live) return;
       setPhase(
         ended
           ? { kind: 'ended', ...ended }
@@ -292,6 +314,7 @@ function ScanToJoinContent(props: E2eeScanToJoinDialogProps) {
   const secondsLeft = useSecondsLeft(
     phase.kind === 'waiting' && !approved ? phase.state.expiresAt : undefined
   );
+  const stopped = phase.kind === 'joined' ? unfinished(phase.state) : [];
   const close = () => props.onOpenChange(false);
   const closeRef = useRef(leave);
   closeRef.current = leave;
@@ -445,15 +468,28 @@ function ScanToJoinContent(props: E2eeScanToJoinDialogProps) {
               .filter((item) => item.state === 'joined' || item.approval === 'approved')
               .map((item) => (
                 <li key={item.workspaceId} data-state={item.state} {...stylex.props(styles.row)}>
-                  {item.state === 'joined' ? (
+                  {stopped.includes(item) ? null : item.state === 'joined' ? (
                     <CircleCheck size={16} aria-hidden="true" {...stylex.props(styles.success)} />
                   ) : (
                     <Spinner size="small" />
                   )}
-                  <span {...stylex.props(styles.name)}>{item.name}</span>
+                  <span {...stylex.props(styles.name)}>
+                    {stopped.includes(item)
+                      ? t('e2ee.scanJoin.unfinished', { name: item.name })
+                      : item.name}
+                  </span>
                 </li>
               ))}
           </ul>
+        )}
+        {stopped.length > 0 && (
+          <p role="status" data-testid="e2ee-scan-join-unfinished" {...stylex.props(styles.note)}>
+            {t(
+              stopped.some((item) => item.upgradeRequired)
+                ? 'e2ee.scanJoin.upgrade.help'
+                : 'e2ee.scanJoin.unfinished.help'
+            )}
+          </p>
         )}
         {phase.kind !== 'scan' && phase.kind !== 'submitting' && !approved && (
           <Dialog.Footer>

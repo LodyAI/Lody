@@ -87,9 +87,15 @@ const REFUSALS: Readonly<Record<string, string>> = {
   e2ee_account_pairing_disabled: 'pairing-unavailable',
   e2ee_account_pairing_rate_limited: 'pairing-rate-limited',
 };
-const refusal = (cause: unknown) => {
+/** For a code the approver shows. Codes are unique across accounts: another account or
+ * device already used this one, or its request ended. Only a new code can succeed. */
+const SHOWN_CODE_REFUSALS: Readonly<Record<string, string>> = {
+  ...REFUSALS,
+  e2ee_account_pairing_conflict: 'pairing-used',
+};
+const refusal = (refusals: Readonly<Record<string, string>>) => (cause: unknown) => {
   const server = refusalCode(cause);
-  const code = server ? REFUSALS[server] : undefined;
+  const code = server ? refusals[server] : undefined;
   return code ? Object.assign(new Error(`e2ee_${code}`), { code }) : fail();
 };
 
@@ -102,7 +108,7 @@ export function makePersonalCloudAccountPairingRelay(
     readonly retryBackoffMs?: readonly number[];
   }
 ): AccountPairingRelay {
-  const request = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>) =>
+  const request = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>, refusals = REFUSALS) =>
     Effect.gen(function* () {
       const account = yield* input.currentAccount();
       if (!account) return yield* Effect.fail(fail());
@@ -111,7 +117,7 @@ export function makePersonalCloudAccountPairingRelay(
       });
       // An unanswered socket fails as the same retryable relay failure, never a hang.
       const value = yield* gatewayRequest(work, guard, input.retryBackoffMs).pipe(
-        Effect.mapError(refusal),
+        Effect.mapError(refusal(refusals)),
         Effect.timeoutOrElse({
           duration: input.requestTimeoutMs ?? 30_000,
           orElse: () => Effect.fail(fail()),
@@ -125,7 +131,11 @@ export function makePersonalCloudAccountPairingRelay(
     });
   return {
     submit: (value) =>
-      request(() => input.client.mutation(api.e2eeAccountPairing.submit, { ...value }), summary),
+      request(
+        () => input.client.mutation(api.e2eeAccountPairing.submit, { ...value }),
+        summary,
+        value.direction === 'approver-shows' ? SHOWN_CODE_REFUSALS : REFUSALS
+      ),
     read: (lookupId) =>
       request(
         () => input.client.query(api.e2eeAccountPairing.read, { lookupId }),

@@ -8,7 +8,7 @@ import {
 } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Camera, ChevronDown, ChevronLeft, CircleCheck, Smartphone } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -41,6 +41,7 @@ import {
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
 import { canScanToJoin, E2eeScanToJoinDialog } from './e2ee-scan-to-join';
+import { canAddPhone, E2eeAddPhoneDialog } from './e2ee-add-phone';
 import { E2eeDeviceRequestsContext, useE2eeDeviceRequests } from './e2ee-device-requests';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
@@ -715,6 +716,8 @@ export function E2eeDeviceRequestsButton({ className }: { className?: string }) 
     </Button>
   );
 }
+/** The requester's own label, so it only chooses which screen comes first. */
+const namesPhone = (deviceName: string) => /phone|\bios\b|android|\bmobile\b/i.test(deviceName);
 /** One account's application-level inbox, shared by desktop and mobile chrome. */
 const hasVisiblePairingSurface = () =>
   Array.from(document.querySelectorAll('[data-e2ee-pairing-surface], [role="alertdialog"]')).some(
@@ -762,6 +765,23 @@ export function E2eeAutomaticPairingInbox({
   const mobile = useIsHandheldScanner();
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  /** The request this computer answers by showing its own code. Scanning it withdraws that
+   * request, so the code stays open without it, until the person closes it. */
+  const [showing, setShowing] = useState<string | null>(null);
+  const canShowCode = !mobile && canAddPhone(runtime);
+  const canShowCodeRef = useRef(canShowCode);
+  canShowCodeRef.current = canShowCode;
+  /** Opens a request on the code for a phone to scan, otherwise on typing its code. Both
+   * change in one update, so the other window never flashes. */
+  const openRequest = useCallback((row: E2eeAutomaticPairingReview) => {
+    selectedRef.current = row.id;
+    setSelected(row.id);
+    setShowing(
+      canShowCodeRef.current && !row.workspaces?.length && namesPhone(row.deviceName)
+        ? row.id
+        : null
+    );
+  }, []);
   /** Workspaces the person unticked for the open request; every other one is approved. */
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const requestsRef = useRef(requests);
@@ -777,6 +797,7 @@ export function E2eeAutomaticPairingInbox({
     codeOwner.current = null;
     selectedRef.current = null;
     setSelected(null);
+    setShowing(null);
     deferred.current.clear();
     settled.current.clear();
     if (!runtime?.pendingAutomaticPairing) return;
@@ -817,10 +838,7 @@ export function E2eeAutomaticPairingInbox({
                 !deferred.current.has(row.id) &&
                 !settled.current.has(row.id)
             );
-            if (next) {
-              selectedRef.current = next.id;
-              setSelected(next.id);
-            }
+            if (next) openRequest(next);
           }
         } while (queued && alive);
       } catch {
@@ -852,7 +870,7 @@ export function E2eeAutomaticPairingInbox({
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wake);
     };
-  }, [runtime]);
+  }, [openRequest, runtime]);
   const current = requests.find((row) => row.id === selected);
   const currentSecondsLeft = useSecondsLeft(current?.expiresAt);
   // Workspaces are known only once the host verified the request under the entered code.
@@ -874,7 +892,8 @@ export function E2eeAutomaticPairingInbox({
     setExcluded(new Set());
   }, [selected]);
   const later = () => {
-    if (selected) deferred.current.add(selected);
+    for (const id of [selected, showing]) if (id) deferred.current.add(id);
+    setShowing(null);
     setSelected(null);
     setError(null);
   };
@@ -931,6 +950,7 @@ export function E2eeAutomaticPairingInbox({
       if (owner !== actionOwner.current) return;
       deferred.current.add(target.id);
       setSelected(null);
+      setShowing(null);
       if (!approve) {
         settled.current.add(target.id);
         setRequests((rows) => rows.filter((row) => row.id !== target.id));
@@ -959,11 +979,11 @@ export function E2eeAutomaticPairingInbox({
       open: () => setInbox(true),
       review: () => {
         const ready = requestsRef.current.filter((row) => row.phase === 'waiting');
-        if (ready.length === 1) setSelected(ready[0]!.id);
+        if (ready.length === 1) openRequest(ready[0]!);
         else setInbox(true);
       },
     }),
-    [requestCount]
+    [openRequest, requestCount]
   );
   return (
     <E2eeDeviceRequestsContext.Provider value={requestsUi}>
@@ -985,8 +1005,7 @@ export function E2eeAutomaticPairingInbox({
                     onClick={() => {
                       inboxRef.current = false;
                       setInbox(false);
-                      selectedRef.current = row.id;
-                      setSelected(row.id);
+                      openRequest(row);
                     }}
                   >
                     {t(row.phase === 'syncing' ? 'e2ee.auto.confirming' : 'e2ee.auto.review')}
@@ -997,8 +1016,55 @@ export function E2eeAutomaticPairingInbox({
           </PrivatePairingSurface>
         </Drawer.Content>
       </Drawer.Root>
+      {runtime && canShowCode && (
+        <E2eeAddPhoneDialog
+          open={Boolean(showing)}
+          onOpenChange={(open) => {
+            if (!open) later();
+          }}
+          runtime={runtime}
+          alternatives={
+            current && (
+              <div {...stylex.props(themeStyles.codeAlternatives)}>
+                <p {...stylex.props(themeStyles.infoSecondary)}>
+                  {t('e2ee.auto.phoneAsks', {
+                    device: current.deviceName,
+                    workspace: current.workspaceName,
+                  })}
+                </p>
+                <div {...stylex.props(themeStyles.codeAlternativeActions)}>
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    tone="destructive"
+                    data-testid="e2ee-approval-not-mine"
+                    disabled={Boolean(busy)}
+                    onClick={() => void act(false)}
+                  >
+                    {t('e2ee.auto.notMine')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    data-testid="e2ee-approval-type-code"
+                    disabled={Boolean(busy)}
+                    onClick={() => setShowing(null)}
+                  >
+                    {t('e2ee.auto.typePhoneCode')}
+                  </Button>
+                </div>
+                {error && (
+                  <p role="alert" {...stylex.props(themeStyles.infoSecondary)}>
+                    {t(error.key)}
+                  </p>
+                )}
+              </div>
+            )
+          }
+        />
+      )}
       <Dialog.Root
-        open={Boolean(current)}
+        open={Boolean(current) && !(showing && canShowCode)}
         onOpenChange={(open) => {
           if (!open) later();
         }}
@@ -1174,6 +1240,19 @@ export function E2eeAutomaticPairingInbox({
                           {t(error.key)}
                         </p>
                       )}
+                      {canShowCode && (
+                        <Button
+                          variant="link"
+                          size="small"
+                          data-testid="e2ee-approval-show-code"
+                          xstyle={themeStyles.scanShortcut}
+                          disabled={Boolean(busy) || error?.kind === 'refused'}
+                          onClick={() => setShowing(current.id)}
+                        >
+                          <Smartphone size={14} aria-hidden="true" />
+                          {t('e2ee.auto.showCodeForPhone')}
+                        </Button>
+                      )}
                       {mobile && cameraSupported() && (
                         <Button
                           variant="link"
@@ -1300,6 +1379,20 @@ const themeStyles = stylex.create({
     paddingInlineStart: `calc(${field.boxSize} + ${appSpace[2]})`,
   },
   scanShortcut: { alignSelf: 'center' },
+  codeAlternatives: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: appSpace[2],
+    width: '100%',
+    textAlign: 'center',
+  },
+  codeAlternativeActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: appSpace[2],
+  },
   hint: {
     marginBlock: appSpace[6],
     borderRadius: uiRadius.large,
