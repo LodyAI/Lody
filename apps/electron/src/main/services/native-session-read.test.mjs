@@ -1230,11 +1230,68 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
     assert.deepEqual([...auth503FallbackVis.ownedMachineIds], ['m2'])
 
     convexTokenFactory = async () => ({ token: 'convex-jwt' })
+    const realAbortTimeout = AbortSignal.timeout
+    try {
+      const timeoutCtrl = new AbortController()
+      const timeoutFetchEntered = Promise.withResolvers()
+      let observedTimeoutMs = null
+      let observedFetchSignal = null
+      AbortSignal.timeout = (ms) => {
+        observedTimeoutMs = ms
+        return timeoutCtrl.signal
+      }
+      convexFetchFactory = (_body, _input, init) =>
+        new Promise((_resolve, reject) => {
+          observedFetchSignal = init?.signal ?? null
+          timeoutFetchEntered.resolve()
+          if (init?.signal?.aborted) {
+            reject(init.signal.reason)
+            return
+          }
+          init?.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+        })
+      const timedOutVis = access2.readWorkspaceVisibility()
+      await timeoutFetchEntered.promise
+      assert.equal(observedTimeoutMs, 10_000)
+      assert.ok(observedFetchSignal instanceof AbortSignal)
+      assert.equal(observedFetchSignal.aborted, false)
+      timeoutCtrl.abort(
+        new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      )
+      assert.equal(observedFetchSignal.aborted, true)
+      const timeoutFallbackVis = await timedOutVis
+      assert.deepEqual([...timeoutFallbackVis.ownedMachineIds], ['m2'])
+    } finally {
+      AbortSignal.timeout = realAbortTimeout
+    }
+
+    const detachFetchEntered = Promise.withResolvers()
+    let detachedFetchSignal = null
+    convexFetchFactory = (_body, _input, init) =>
+      new Promise((_resolve, reject) => {
+        detachedFetchSignal = init?.signal ?? null
+        detachFetchEntered.resolve()
+        if (init?.signal?.aborted) {
+          reject(init.signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal.reason ?? new DOMException('Aborted', 'AbortError')),
+          { once: true }
+        )
+      })
+    const inFlightDetachedVis = access2.readWorkspaceVisibility()
+    await detachFetchEntered.promise
+    assert.ok(detachedFetchSignal instanceof AbortSignal)
+    assert.equal(detachedFetchSignal.aborted, false)
+    cloudMod.detachCloudWorkspace('ws-cloud-2')
+    assert.equal(detachedFetchSignal.aborted, true)
+    await assert.rejects(inFlightDetachedVis, { message: 'native_access_lost' })
   } finally {
     Date.now = realNow
   }
 
-  cloudMod.detachCloudWorkspace('ws-cloud-2')
   const markerStillPresent = JSON.parse(await readFile(markerPath('user-1', 'ws-cloud-2'), 'utf8'))
   assert.equal(typeof markerStillPresent.admittedAt, 'number')
 

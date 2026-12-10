@@ -493,12 +493,20 @@ async function fetchWorkspaceVisibility(
   accountId: string,
   workspaceId: string,
   expectedGeneration?: number,
-  expectedEpoch?: string
+  expectedEpoch?: string,
+  signal?: AbortSignal
 ): Promise<NativeCloudVisibility> {
   const initialIdentity = getIpcServiceDeps().authService.getCachedSessionIdentity()
   const currentGen = expectedGeneration ?? initialIdentity.generation
   const epoch = expectedEpoch ?? cloudWorkspaceEpoch(workspaceId)
-  const assertCurrent = () => assertCloudSessionCurrent(workspaceId, accountId, currentGen, epoch)
+  const activeEntry = attached.get(workspaceId)
+  const entrySignal =
+    signal ??
+    (activeEntry && activeEntry.accountId === accountId && activeEntry.generation === currentGen
+      ? activeEntry.abort.signal
+      : undefined)
+  const assertCurrent = () =>
+    assertCloudSessionCurrent(workspaceId, accountId, currentGen, epoch, entrySignal)
   assertCurrent()
   const cached = visibilityCache.get(workspaceId)
   if (
@@ -523,14 +531,20 @@ async function fetchWorkspaceVisibility(
   }
   try {
     const [token, { ConvexHttpClient }, { api }] = await Promise.all([
-      resolveConvexToken(accountId, currentGen),
+      resolveConvexToken(accountId, currentGen, entrySignal),
       import('convex/browser'),
       import('@lody/cloud-api')
     ])
     assertCurrent()
     const baseFetch = authFetch()
     const visibilityFetch: typeof fetch = async (input, init) => {
-      const response = await baseFetch(input, init)
+      assertCurrent()
+      const timeoutSignal = AbortSignal.timeout(10_000)
+      const signals: AbortSignal[] = [timeoutSignal]
+      if (init?.signal) signals.push(init.signal)
+      if (entrySignal) signals.push(entrySignal)
+      const requestSignal = AbortSignal.any(signals)
+      const response = await baseFetch(input, { ...init, signal: requestSignal })
       if (!response.ok && response.status !== 560) {
         const body = await response.text().catch(() => '')
         throw Object.assign(
@@ -798,7 +812,8 @@ export async function admitNativeCloudReader(
         accountId,
         workspaceId,
         identityGeneration,
-        activeEpoch
+        activeEpoch,
+        entry.abort.signal
       )
   }
 }
