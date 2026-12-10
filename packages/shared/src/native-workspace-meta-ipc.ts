@@ -237,7 +237,10 @@ export const NativeFileIndexObserveSchema = Workspace.extend({
 export type NativeFileIndexEvent = {
   observationId: string;
   event:
-    | { kind: 'snapshot' | 'changes'; entries: { key: unknown[]; value?: unknown; deleted: boolean }[] }
+    | {
+        kind: 'snapshot' | 'changes';
+        entries: { key: unknown[]; value?: unknown; deleted: boolean }[];
+      }
     | { kind: 'invalidated' };
 };
 export const NATIVE_FILE_INDEX_CHANNEL = 'nativeWorkspaceMeta.fileIndex' as const;
@@ -476,20 +479,32 @@ export const NativeRoostReadTurnOutputSchema = RoostSessionTarget.extend({
 }).strict();
 const MAX_ROOST_PAYLOAD_BYTES = 4 * 1024 * 1024;
 const BoundedRoostRecord = z
-  .unknown()
-  .refine(
+  .custom<Record<string, unknown>>(
     (value): value is Record<string, unknown> =>
       value !== null && typeof value === 'object' && !Array.isArray(value),
     'roost payload must be an object'
   )
-  .refine((value) => {
+  .superRefine((value, ctx) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return;
+    let serialized: unknown;
     try {
-      return new TextEncoder().encode(JSON.stringify(value)).byteLength <= MAX_ROOST_PAYLOAD_BYTES;
+      serialized = JSON.stringify(value);
     } catch {
-      return false;
+      ctx.addIssue({ code: 'custom', message: 'roost payload not serializable' });
+      return;
     }
-  }, 'roost payload too large')
-  .refine((value) => !hasUnsafePrototypeOrProtoKey(value), 'unsafe roost payload');
+    if (typeof serialized !== 'string') {
+      ctx.addIssue({ code: 'custom', message: 'roost payload not serializable' });
+      return;
+    }
+    if (new TextEncoder().encode(serialized).byteLength > MAX_ROOST_PAYLOAD_BYTES) {
+      ctx.addIssue({ code: 'custom', message: 'roost payload too large' });
+      return;
+    }
+    if (hasUnsafePrototypeOrProtoKey(value)) {
+      ctx.addIssue({ code: 'custom', message: 'unsafe roost payload' });
+    }
+  });
 
 export const NativeRoostAcceptUserTurnSchema = RoostSessionTarget.extend({
   entry: BoundedRoostRecord,

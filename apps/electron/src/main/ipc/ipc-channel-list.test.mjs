@@ -745,14 +745,26 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
         ...scope,
         sessionId: 'roost-1',
         entry: protoPayload
-      })
+      }),
+      (error) => error?.name === 'ZodError'
+    )
+    const circularPayload = { id: 'circular' }
+    circularPayload.self = circularPayload
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        entry: circularPayload
+      }),
+      (error) => error?.name === 'ZodError' && /not serializable/.test(error.message)
     )
     await assert.rejects(
       handlers.get('nativeWorkspaceMeta.roostAcceptUserTurn')(primary, {
         ...scope,
         sessionId: 'roost-1',
         entry: { id: 'oversized', pad: 'x'.repeat(4 * 1024 * 1024 + 64) }
-      })
+      }),
+      (error) => error?.name === 'ZodError'
     )
     const roostMetaReceipt = await handlers.get('nativeWorkspaceMeta.commit')(primary, {
       ...scope,
@@ -2018,6 +2030,24 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
         sessionId: 'roost-enc',
         requestId: 'req-1',
         outcome: { outcome: 'cancelled' }
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+    pullRoomsHandler = async () => false
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostReadPage')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-missing-under-upgrade',
+        direction: 'latest',
+        limit: 10
+      }),
+      { message: 'e2ee_upgrade_required' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostObserve')(win1, {
+        workspaceId: ws,
+        sessionId: 'roost-missing-under-upgrade',
+        observationId: '00000000-0000-4000-8000-000000000200'
       }),
       { message: 'e2ee_upgrade_required' }
     )

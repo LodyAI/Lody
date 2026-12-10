@@ -318,6 +318,9 @@ async function admitRoostSession(
   if (!access) {
     throw new Error('native_roost_session_mismatch')
   }
+  if (access.kind !== 'cloud' && access.upgradeRequired) {
+    throw new Error('e2ee_upgrade_required')
+  }
   const { client } = await connect()
   check()
   const metaPulled = await pullNativeRooms(client, workspaceId, [{ kind: 'meta', id: 'meta' }])
@@ -1474,7 +1477,12 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         }
       })
     } catch (error) {
-      if (error instanceof Error && error.name === 'StoreError') check()
+      if (
+        error instanceof Error &&
+        (error.name === 'StoreError' || error.message === 'native_roost_closed')
+      ) {
+        check()
+      }
       translateRoostIpcError(error)
     }
   }

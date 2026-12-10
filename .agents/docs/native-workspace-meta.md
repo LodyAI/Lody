@@ -380,12 +380,12 @@ The owner moved Prompt Shortcuts to the engine on 2026-12-05
 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)). Their rooms keep
 their legacy ids and streams:
 
-| Room | Kind | Remote |
-| --- | --- | --- |
-| `<ws>:shortcut-index` | Flock | its stream, encrypted in an encrypted workspace |
-| `<ws>:shortcut:<body>` | Loro document | its stream |
-| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock | never: a skip route |
-| `shortcut-working:<id>` (working copy) | Loro document | never: a skip route |
+| Room                                         | Kind          | Remote                                          |
+| -------------------------------------------- | ------------- | ----------------------------------------------- |
+| `<ws>:shortcut-index`                        | Flock         | its stream, encrypted in an encrypted workspace |
+| `<ws>:shortcut:<body>`                       | Loro document | its stream                                      |
+| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock         | never: a skip route                             |
+| `shortcut-working:<id>` (working copy)       | Loro document | never: a skip route                             |
 
 `isNativeShortcutFlockDocId` and `isNativeShortcutDocId` add them to the owned
 ids. With the switch on, `PromptShortcutProvider` runs the same
@@ -418,9 +418,13 @@ On write-back the daemon writes one handoff per member that has a ledger,
 `<data dir>/native-repo/shortcut-handoff/<sha256(workspace \0 user)[0..40]>.json`:
 
 ```json
-{ "v": 1, "workspaceId": "…", "userId": "…",
+{
+  "v": 1,
+  "workspaceId": "…",
+  "userId": "…",
   "flocks": [{ "id": "…", "file": "<base64 Flock file>" }],
-  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }] }
+  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }]
+}
 ```
 
 It holds the shared index and bodies, every working copy and that member's
