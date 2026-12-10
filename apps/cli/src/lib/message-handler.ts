@@ -5758,10 +5758,7 @@ export class MessageHandler {
     const config = await resolveSessionWorktreeCleanupConfig({
       token: this.token,
       workspaceId: this.workspaceId,
-      machineId: this.machineId,
-      sessionId,
       sessionMeta: meta,
-      workspaceDocument: this.workspaceDocument,
       logger: this.logger,
     });
     if (!config) {

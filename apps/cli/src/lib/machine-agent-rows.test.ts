@@ -183,10 +183,7 @@ describe("a machine's own Agents ignore shared documents", () => {
         resolveSessionWorktreeCleanupConfig({
           token: '',
           workspaceId,
-          machineId,
-          sessionId,
           sessionMeta: sessionMeta(own, host),
-          workspaceDocument: { repo } as unknown as LoroDocumentManager,
           logger: { debug: () => {} } as unknown as Logger,
         });
       expect(await cleanup()).toBeNull();
