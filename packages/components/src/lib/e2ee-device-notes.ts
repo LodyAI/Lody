@@ -147,7 +147,6 @@ export function startE2eeDeviceNotes(
       // A Guest reads the workspace but cannot write to it; a later role change is retried.
       done = input.mayWrite() && (await flushE2eeDeviceNotes(input));
     } catch {
-      // Offline, locked or closing: notes are optional and retried.
     } finally {
       running = false;
     }

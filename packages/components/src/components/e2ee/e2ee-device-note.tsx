@@ -38,6 +38,11 @@ export function formatE2eeApprovalTime(at: number, language: string | undefined)
   }).format(date);
 }
 
+export function E2eeRequestedAt({ at }: { at: number }) {
+  const { t, i18n } = useTranslation();
+  return t('e2ee.deviceIdentity.requestedAt', { time: formatE2eeApprovalTime(at, i18n?.language) });
+}
+
 /**
  * A device as people recognise it: its note when one is readable, otherwise its ledger
  * type, and always its ID. Shared by every surface that names a device.

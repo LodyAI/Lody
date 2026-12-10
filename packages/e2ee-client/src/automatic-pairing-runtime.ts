@@ -134,6 +134,7 @@ type VerifiedRequest = {
   readonly pairingString: string;
   readonly nativeRequestId: string;
   readonly deviceName: string;
+  readonly requestedAt: number;
   readonly workspaces: readonly ApprovableWorkspace[];
 };
 
@@ -486,6 +487,7 @@ export function makeAutomaticPairingRuntime(options: {
       ...(verified
         ? {
             requestId: verified.nativeRequestId,
+            requestedAt: verified.requestedAt,
             workspaces: verified.workspaces.map((item) => ({ ...item })),
           }
         : {}),
@@ -1141,6 +1143,7 @@ export function makeAutomaticPairingRuntime(options: {
           pairingString,
           nativeRequestId: preview.requestId,
           deviceName: preview.deviceName,
+          requestedAt: preview.requestedAt,
           workspaces: [
             own,
             ...preview.workspaces.filter((w) => w.workspaceId !== own.workspaceId),

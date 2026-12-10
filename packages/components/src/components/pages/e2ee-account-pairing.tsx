@@ -6,7 +6,12 @@ import { Result } from 'effect';
 import { Check, Copy, ScanLine } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PAIRING_URL_PREFIX, parsePairingString } from '@lody/e2ee-core/protocol';
+import {
+  derivePairingKeys,
+  disposePairingKeys,
+  PAIRING_URL_PREFIX,
+  parsePairingString,
+} from '@lody/e2ee-core/protocol';
 import {
   accountPairingErrorCode,
   type E2eeAccountPairingApproval,
@@ -93,6 +98,17 @@ export function localCodeError(input: string): string | null {
     return null;
   }
   return `e2ee.accountPair.code.${parsed.failure.code}`;
+}
+/** The public request identity of a code, for cancelling exactly the request sent under it. */
+export function pairingLookupId(input: string): string | null {
+  const secret = parsePairingString(input);
+  if (Result.isFailure(secret)) return null;
+  const keys = derivePairingKeys(secret.success);
+  secret.success.fill(0);
+  if (Result.isFailure(keys)) return null;
+  const id = Array.from(keys.success.lookupId, (byte) => byte.toString(16).padStart(2, '0'));
+  disposePairingKeys(keys.success);
+  return id.join('');
 }
 /** Host refusals become specific messages; anything else keeps the custody wording. */
 export function failureKey(error: unknown) {

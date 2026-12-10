@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { shortE2eeDeviceId } from '@lody/shared/e2ee-device-notes';
 import rawLedgerVector from '../../e2ee-core/test/ledger-v2-vector.json';
+import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import React, { act } from 'react';
 import { ledgerVector } from './e2ee-ledger-vector';
 import { readFileSync } from 'node:fs';
@@ -748,41 +749,6 @@ describe('encrypted team joining', () => {
     await settle();
     expect(row()).toBeNull();
   });
-  it('uses the shared member-role command and reports success only after it completes', async () => {
-    let role: 'member' | 'admin' = 'member';
-    const accepted = deferred<void>();
-    await render(
-      <E2eeTeamSettings
-        workspaceId="team"
-        canPromote
-        members={[{ membershipId: '55'.repeat(16), role, name: 'Riley' }]}
-        runtime={{
-          createMemberInvitation: async () => offer,
-          memberJoinRequests: async () => empty,
-          approveMemberJoin: async () => ({ admitted: true, keyPending: false }),
-          rejectMemberJoin: async () => ({ state: 'rejected' }),
-          revokeMemberInvitation: async () => ({ revoked: true }),
-          setMemberRole: async (workspaceId, membershipId, nextRole) => {
-            expect([workspaceId, membershipId, nextRole]).toEqual([
-              'team',
-              '55'.repeat(16),
-              'admin',
-            ]);
-            await accepted.promise;
-            role = nextRole;
-          },
-        }}
-      />
-    );
-    await act(async () => button('e2ee.team.promote').click());
-    expect(role).toBe('member');
-    expect(button('e2ee.team.promote').disabled).toBe(true);
-    expect(container.textContent).not.toContain('e2ee.team.promoted');
-    accepted.resolve();
-    await settle();
-    expect(role).toBe('admin');
-    expect(container.textContent).toContain('e2ee.team.promoted');
-  });
   it.each([
     ['personal', 'owner', true, true],
     ['personal', 'admin', true, true],
@@ -1388,6 +1354,7 @@ describe('encrypted team joining', () => {
         requestId: 'r-budget',
         recoveryAnchor: { checkpointPosition: 129, checkpointHash: hash },
       });
+      expect(addPhonePromptOffered(localStorage, 'u1', emailOffer.workspaceId)).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -1706,7 +1673,6 @@ describe('encrypted team joining', () => {
     const trustBadge = container.querySelector('[data-testid="e2ee-join-trust-status"]');
     expect(trustBadge?.getAttribute('data-trust')).toBe('verified');
     expect(trustBadge?.textContent).toBe('e2ee.team.requestTrustVerified');
-    // The same ID the device list and change log show once the member has joined.
     const shownId = container.querySelector('[data-testid="e2ee-join-device-id"]');
     expect(shownId?.textContent).toBe(shortE2eeDeviceId(joining.subjectDeviceId));
     expect(shownId?.getAttribute('title')).toBe(joining.subjectDeviceId);

@@ -86,12 +86,17 @@ pages clean it before showing it.
 | Path                        | Label on the approval page                   | `approved` row |
 | --------------------------- | -------------------------------------------- | -------------- |
 | Account pairing by code     | Yes, authenticated by the pairing code       | Label and time |
+| Phone scans a computer's QR | Yes, authenticated by the scanned code       | Label and time |
 | Automatic request           | Yes, once the pairing code has been verified | Label and time |
 | Agent on the same computer  | Not needed: it is this computer              | Label and time |
 | Remote machine by command   | No: its claim carries no name                | Time only      |
 | New member's first device   | No: a join request names no device           | Time only      |
 | Workspace creator's device  | No approval                                  | None           |
 | Recovery and cloud machines | No device page                               | None           |
+
+Where a page shows a label, it also shows when the request was made, marks the label as
+provided by the requesting device, and does both before the person can approve. Retrying a
+delivery is not a new approval: the time of the approval that signed stays.
 
 A device with a time but no label adds its own name in a `self` row. Showing a name
 before approving a remote machine or a new member needs a format change and is not part

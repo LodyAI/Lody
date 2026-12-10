@@ -173,6 +173,8 @@ export type E2eeAutomaticPairingState = {
 export type E2eeAutomaticPairingReview = Omit<E2eeAutomaticPairingState, 'pairingString'> & {
   /** The host-verified account pairing request, present once a matching code was entered. */
   requestId?: string;
+  /** When that request was made. Display only. */
+  requestedAt?: number;
   /** Requested workspaces this device can approve, the request's own `workspaceId`
    * first. Present only after `verifyAutomaticPairingCode` accepted the entered code. */
   workspaces?: readonly E2eeAccountPairingApprovableWorkspace[];

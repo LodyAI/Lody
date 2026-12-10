@@ -8,7 +8,7 @@ import {
 } from '../../atoms/settings';
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
-import { useWorkspaceFeature } from '../../hooks/use-workspace-feature';
+import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';
 import {
   Brain,
   Bot,
@@ -25,6 +25,7 @@ import {
   FileText,
   SlidersHorizontal,
   Share2,
+  ShieldCheck,
   UserRound,
   UserRoundCog,
   Users,
@@ -66,6 +67,7 @@ export type SettingsTabId =
   | 'workspace'
   | 'shares'
   | 'people'
+  | 'encryption'
   | 'machines'
   | 'agents'
   | 'lody-agent'
@@ -88,6 +90,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/workspace'
   | '/$workspaceName/settings/shares'
   | '/$workspaceName/settings/people'
+  | '/$workspaceName/settings/encryption'
   | '/$workspaceName/settings/machines'
   | '/$workspaceName/settings/agents'
   | '/$workspaceName/settings/lody-agent'
@@ -117,6 +120,8 @@ export type SettingsTabConfig = {
   lodyAgent?: boolean;
   /** Needs the desktop host's workspace bundle service (file dialogs and the local agent). */
   workspaceBundleHost?: boolean;
+  /** Shown only in an end-to-end encrypted workspace. */
+  encryptedWorkspace?: boolean;
   /**
    * A sub-page reached from a row on its parent page. It keeps its own route and
    * tab id, is not a nav entry, and the nav highlights the parent while it is open.
@@ -173,6 +178,16 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     icon: Users,
     capability: 'cloudAccount',
     path: '/$workspaceName/settings/people',
+  },
+  {
+    id: 'encryption',
+    section: 'workspace',
+    labelKey: 'settings.tabs.encryption',
+    descriptionKey: 'settings.categories.encryption.description',
+    icon: ShieldCheck,
+    capability: 'cloudAccount',
+    encryptedWorkspace: true,
+    path: '/$workspaceName/settings/encryption',
   },
   {
     id: 'shares',
@@ -310,12 +325,14 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const shortcutsAllowed = useWorkspaceFeature('shortcuts');
   const sharingAllowed = useWorkspaceFeature('sharing');
+  const encrypted = useIsEncryptedWorkspace();
   return SETTINGS_TAB_CONFIGS.filter(
     (tab) =>
       (tab.id !== 'plugins' || internalExtensions) &&
       (tab.capability === undefined || hasCapability(tab.capability)) &&
       (!tab.lodyAgent || lodyAgentEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
+      (!tab.encryptedWorkspace || encrypted) &&
       (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
       (tab.id !== 'shares' || sharingAllowed)
   );
@@ -338,6 +355,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/workspace', 'workspace'],
     ['/settings/shares', 'shares'],
     ['/settings/people', 'people'],
+    ['/settings/encryption', 'encryption'],
     ['/settings/machines', 'machines'],
     ['/settings/devices', 'machines'],
     ['/settings/agents', 'agents'],

@@ -1320,7 +1320,6 @@ describe('automatic pairing product flow', () => {
       expect(replay()).toBeNull();
       await act(async () => find('e2ee.auto.inbox').click());
       expect(document.body.textContent).toContain('Synthetic team');
-      // The list shows what the relay announced, so it says so there too.
       expect(document.body.textContent).toContain('Phone');
       expect(document.body.textContent).not.toMatch(/\p{Cf}/u);
       expect(document.body.textContent).toContain('e2ee.auto.deviceNameUnverified');
