@@ -229,7 +229,7 @@ it('keeps encrypted Code Collab available while its runtime is starting', async 
 });
 
 it.each([false, true])(
-  'keeps unsupported remote provider controls fenced despite signed RPC support (%s)',
+  "keeps another owner's remote provider controls fenced despite signed RPC support (%s)",
   async (protectedRpcAvailable) => {
     const store = encryptedStore();
     store.set(runtimeAtom, {
@@ -250,9 +250,10 @@ it.each([false, true])(
       )
     );
     const notices = [...container.querySelectorAll('[role="status"]')];
-    expect(notices.map((item) => item.textContent)).toEqual(
-      Array(2).fill('Encrypted workspaces do not yet support remote machine operations.')
-    );
+    expect(notices.map((item) => item.textContent)).toEqual([
+      'Encrypted workspaces do not yet support remote machine operations.',
+      'Only the owner of Remote machine can add or change its Agents. Ask them, or use a machine of your own.',
+    ]);
     expect(container.querySelector('button')).toBeNull();
   }
 );

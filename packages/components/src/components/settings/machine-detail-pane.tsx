@@ -16,8 +16,11 @@ import {
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
-import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
+import {
+  WorkspaceFeatureNotice,
+  WorkspaceFeatureReasonNotice,
+} from '@/components/workspace-feature-notice';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue } from 'jotai';
@@ -329,10 +332,12 @@ const styles = stylex.create({
 
 export type MachineProvidersSectionProps = {
   machine: MachineViewMeta;
+  /** Names who can manage the machine's Agents when this account cannot. */
+  ownerName?: string | null;
   configs: AgentConfigMeta[];
   setups?: ProviderSetupTask[];
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -496,7 +501,7 @@ export type MachineDetailPaneProps = {
   onDelete: (machine: MachineViewMeta) => Promise<void>;
   onSharedWithTeamChange?: (machineId: MachineId, sharedWithTeam: boolean) => Promise<void>;
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -1952,12 +1957,11 @@ function AvailableProviders({
 }
 
 export function MachineProvidersSection(props: MachineProvidersSectionProps) {
-  const allowed = useWorkspaceFeature('rpc');
-  const localMachineId = useAtomValue(localMachineIdAtom);
-  return allowed || props.machine.id === localMachineId ? (
-    <SupportedMachineProvidersSection {...props} />
+  const reason = useAgentManagementReason(props.machine, props.ownerName);
+  return reason ? (
+    <WorkspaceFeatureReasonNotice reason={reason} />
   ) : (
-    <WorkspaceFeatureNotice feature="rpc" />
+    <SupportedMachineProvidersSection {...props} />
   );
 }
 

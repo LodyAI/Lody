@@ -230,7 +230,7 @@ vi.mock('@/atoms/agents', async () => {
   return {
     getAgentConfigsByMachineAtomFamily: () => configs,
     getAllAgentConfigAtom: configs,
-    cmdUpdateAgentConfigAtom: atom(null),
+    cmdPatchAgentConfigAtom: atom(null),
     getAllProviderSetupsAtom: atom([]),
     cmdCreateProviderSetupAtom: atom(null, (_get, _set, config) => mounted.create(config)),
     cmdRetryProviderSetupAtom: atom(null, (_get, _set, id) => mounted.retry(id)),

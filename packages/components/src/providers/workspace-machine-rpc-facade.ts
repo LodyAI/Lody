@@ -28,6 +28,11 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
+  AgentConfigControlOperationSchema,
+  AgentConfigRpcResultSchema,
+  machineOwnsAgentConfig,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
   MachineGitHostControlOperationSchema,
   MachineGitHostControlResultSchema,
   MachineGitHostRequestSecretEnvelopeSchema,
@@ -52,6 +57,7 @@ import {
 import {
   createRpcSecretRecipient,
   encryptRpcSecret,
+  requestSealedAgentConfig,
   selectRpcSecretVersion,
 } from '@lody/loro-streams-rpc';
 import type { PreviewControlOperation } from '@lody/shared';
@@ -191,11 +197,20 @@ type LspRequest = {
   readonly character?: number;
 };
 
+export type EncryptedFeatureRequestOptions = {
+  requestId?: string;
+  signal?: AbortSignal;
+  /** Refuse to sign with any other device. */
+  expectedDevice?: string;
+  /** Names the device that signs, before the request leaves. */
+  onPrepared?: (requesterDevice: string) => void;
+};
+
 export type WorkspaceMachineRpcFacadeDeps = {
   waitForContentAdmission?: () => Promise<void>;
   requestEncryptedFeature?: (
     request: LocalMachineRpcRequest,
-    options?: { requestId?: string; signal?: AbortSignal }
+    options?: EncryptedFeatureRequestOptions
   ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
   getSessionToken?: () => string | null;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
@@ -2789,9 +2804,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       const plane = targetRouter.getPlaneForMachine(machineId);
       if (plane === null) return fail('Machine RPC routing is not available.');
       const directSender =
-        plane === 'local'
-          ? getLocalMachineRpcSender()
-          : (deps.requestEncryptedFeature ?? null);
+        plane === 'local' ? getLocalMachineRpcSender() : (deps.requestEncryptedFeature ?? null);
       if (plane === 'local' && !directSender) return fail('Local Machine RPC is not available.');
       if (directSender) {
         const response = await directSender({
@@ -2817,6 +2830,61 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       });
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  /** Same-computer IPC, or the sealed exchange of an encrypted workspace; never a plain network route. */
+  const requestMachineAgentConfig = async (
+    machineId: MachineId,
+    operation: AgentConfigControlOperation
+  ): Promise<AgentConfigControlResult> => {
+    const unavailable = (error: string): AgentConfigControlResult => ({
+      ok: false,
+      code: 'unavailable',
+      error,
+    });
+    try {
+      const parsed = AgentConfigControlOperationSchema.parse(operation);
+      const local = await canUseLocalMachineRpc(machineId);
+      const protocolCapabilities = await deps.getMachineProtocolCapabilities(machineId);
+      if (!machineOwnsAgentConfig({ protocolCapabilities }))
+        return unavailable('Update Lody on this machine to change its Agents.');
+      const request = {
+        workspaceId,
+        machineId,
+        method: 'machine/agent-config' as const,
+        timeoutMs: 30_000,
+      };
+      if (local) {
+        const response = await getLocalMachineRpcSender()!({ ...request, params: parsed });
+        if (!response.ok) return unavailable(response.error);
+        const result = AgentConfigRpcResultSchema.parse(response.result);
+        return result.action === 'operation'
+          ? result.outcome
+          : unavailable('The machine answered a different Agent request.');
+      }
+      const sendEncrypted = deps.requestEncryptedFeature;
+      if (!sendEncrypted) return unavailable(workspaceFeatureUnavailableMessage('rpc'));
+      return await requestSealedAgentConfig({
+        workspaceId,
+        machineId,
+        operation: parsed,
+        send: async (params, expectedDevice) => {
+          let requesterDevice = '';
+          const response = await sendEncrypted(
+            { ...request, params },
+            {
+              expectedDevice,
+              onPrepared: (device) => {
+                requesterDevice = device;
+              },
+            }
+          );
+          return { requesterDevice, response };
+        },
+      });
+    } catch (error) {
+      return unavailable(error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -3066,6 +3134,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
   };
   return {
     requestPlugin,
+    requestMachineAgentConfig,
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,

@@ -91,6 +91,10 @@ vi.mock('../src/components/harness/sorbet', () => {
   };
 });
 
+type AgentConfigPatchInput = {
+  config: AgentConfigMeta;
+  patch: (current: AgentConfigMeta) => Partial<AgentConfigMeta>;
+};
 vi.mock('../src/atoms/agents', async () => {
   const { atom } = await import('jotai');
   const __agentConfigs = atom<AgentConfigMeta[]>([]);
@@ -131,7 +135,8 @@ vi.mock('../src/atoms/agents', async () => {
       return Promise.resolve();
     }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
-    cmdUpdateAgentConfigAtom: atom(null, (get, set, config: AgentConfigMeta) => {
+    cmdPatchAgentConfigAtom: atom(null, (get, set, input: AgentConfigPatchInput) => {
+      const config = { ...input.config, ...input.patch(input.config) } as AgentConfigMeta;
       set(
         __agentConfigs,
         get(__agentConfigs).map((row) => (row.id === config.id ? config : row))
@@ -627,7 +632,12 @@ describe('harness models page', () => {
       option.click();
     });
     expect(machine.hostPatches).toEqual([
-      { defaultChildModel: { providerId: 'endpoint-uuid', modelId: 'opencode-go/deepseek-v4.1-flash' } },
+      {
+        defaultChildModel: {
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      },
     ]);
   });
   it('says what it can when the agent advertises no models', async () => {

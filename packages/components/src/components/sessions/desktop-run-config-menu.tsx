@@ -28,7 +28,7 @@ import {
   type MachineViewMeta,
 } from '@lody/shared';
 
-import { getAllAgentConfigAtom } from '@/atoms';
+import { getRunnableAgentConfigsAtom } from '@/atoms';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
@@ -749,7 +749,7 @@ export function DesktopRunConfigMenu({
     align: 'start',
     collisionAvoidance: { side: 'flip', align: 'shift', fallbackAxisSide: 'none' },
   } satisfies Pick<ComponentProps<typeof Menu.Content>, 'align' | 'collisionAvoidance'>;
-  const executorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const onlineMachines = useOnlineMachines(allowedMachineIds);
   const selectableAgentConfigs = availableAgentConfigs ?? executorConfigs;
   const {

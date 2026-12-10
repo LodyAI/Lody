@@ -4,7 +4,9 @@ import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
 } from '@/hooks/use-legacy-workspace-query';
-import { useMachineRpcFeatureReason } from '@/hooks/use-workspace-feature';
+import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
+import { machineAgentErrorMessage } from '@/lib/machine-agent-control';
+import { useAgentEditor } from './use-agent-editor';
 import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { resolveMachineAccess } from '@/lib/machine-access';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
@@ -36,10 +38,8 @@ import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
-  cmdCreateAgentConfigAtom,
-  cmdCreateProviderSetupAtom,
   cmdRetryProviderSetupAtom,
-  cmdUpdateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   deleteAgentConfigAtom,
   deleteProviderSetupAtom,
   getAllAgentConfigAtom,
@@ -600,10 +600,8 @@ export function MachineAgentSettings({
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const allSetups = useAtomValue(getAllProviderSetupsAtom);
   useProviderSetupRuntimeProgress(runtime, workspaceId, allSetups);
-  const createConfig = useSetAtom(cmdCreateAgentConfigAtom);
-  const createSetup = useSetAtom(cmdCreateProviderSetupAtom);
+  const submitConfig = useSetAtom(cmdSubmitAgentConfigAtom);
   const retrySetup = useSetAtom(cmdRetryProviderSetupAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
   const deleteConfig = useSetAtom(deleteAgentConfigAtom);
   const deleteSetup = useSetAtom(deleteProviderSetupAtom);
 
@@ -1120,7 +1118,6 @@ export function MachineAgentSettings({
   const sharedWithTeam = resolvedSelectedMachine
     ? (effectiveAccessByMachineId.get(resolvedSelectedMachine.id)?.sharedWithTeam ?? false)
     : false;
-  const providerUnavailableReason = useMachineRpcFeatureReason(resolvedSelectedMachine?.id);
   const isLocal = !!resolvedSelectedMachine && resolvedSelectedMachine.id === localMachineId;
   const isOwn = resolvedSelectedMachine ? isOwnMachine(resolvedSelectedMachine) : false;
   const selectedMachineAccess = resolvedSelectedMachine
@@ -1187,6 +1184,7 @@ export function MachineAgentSettings({
           ''
       )?.name ?? null)
     : null;
+  const providerUnavailableReason = useAgentManagementReason(resolvedSelectedMachine, ownerName);
   const selectedCanDelete =
     !!resolvedSelectedMachine &&
     canDeleteOfflineMachine({
@@ -1557,10 +1555,11 @@ export function MachineAgentSettings({
     []
   );
 
-  const openEditDialog = useCallback((machine: MachineViewMeta, config: AgentConfigMeta) => {
+  const showEditDialog = useCallback((machine: MachineViewMeta, mode: AgentConfigDialogMode) => {
     setDialogMachineId(machine.id);
-    setDialogMode({ kind: 'edit', config });
+    setDialogMode(mode);
   }, []);
+  const { openEditor: openEditDialog, reviewDialog } = useAgentEditor(showEditDialog);
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
   useEffect(() => {
@@ -1607,7 +1606,7 @@ export function MachineAgentSettings({
       }
       setActionIntent(null);
       if (canManageTargetMachine(targetMachine) && !providerUnavailableReason) {
-        openEditDialog(targetMachine, config);
+        void openEditDialog(targetMachine, config);
       }
       return;
     }
@@ -1652,7 +1651,7 @@ export function MachineAgentSettings({
 
   const handleDialogSubmit = useCallback(
     async (payload: AgentConfigSubmitPayload) => {
-      if (!dialogMachineId || !dialogMode) return;
+      if (!dialogMachineId || !dialogMode) return undefined;
       try {
         if (dialogMode.kind === 'create') {
           const config: AgentConfigMeta = {
@@ -1673,13 +1672,15 @@ export function MachineAgentSettings({
             brandId: payload.brandId,
             machineId: dialogMachineId,
           };
-          if (payload.backgroundSetup) {
-            await createSetup(config);
-          } else {
-            await createConfig(config);
-          }
-        } else {
-          await updateConfig({
+          return await submitConfig({
+            config,
+            isNew: true,
+            setup: payload.backgroundSetup,
+            edit: payload.edit,
+          });
+        }
+        return await submitConfig({
+          config: {
             id: dialogMode.config.id as AgentConfigId,
             codexAuth: payload.codexAuth,
             accountProfile: payload.accountProfile,
@@ -1697,19 +1698,22 @@ export function MachineAgentSettings({
             titleGeneration: payload.titleGeneration,
             brandId: payload.brandId,
             sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
-          });
-        }
+          },
+          isNew: false,
+          edit: payload.edit,
+        });
       } catch (error) {
         console.error('Failed to save agent config:', error);
         toast.error(
           dialogMode.kind === 'create'
             ? t('agents.createConfigError', 'Failed to create configuration')
-            : t('agents.updateConfigError', 'Failed to update configuration')
+            : t('agents.updateConfigError', 'Failed to update configuration'),
+          { description: machineAgentErrorMessage(error, t) }
         );
         throw error;
       }
     },
-    [dialogMachineId, dialogMode, createConfig, createSetup, updateConfig, t]
+    [dialogMachineId, dialogMode, submitConfig, t]
   );
 
   const handleRetrySetup = useCallback(
@@ -1782,7 +1786,7 @@ export function MachineAgentSettings({
     </div>
   ) : null;
 
-  const dialog =
+  const configDialog =
     dialogMode && dialogMachine ? (
       <AgentConfigDialog
         open={dialogOpen}
@@ -1812,6 +1816,13 @@ export function MachineAgentSettings({
         onInstallBinary={installBinary}
       />
     ) : null;
+
+  const dialog = (
+    <>
+      {configDialog}
+      {reviewDialog}
+    </>
+  );
 
   const handleInlinePing = useCallback(
     async (machineId: MachineId) => {
@@ -1984,6 +1995,7 @@ export function MachineAgentSettings({
                       key={resolvedSelectedMachine.id}
                       variant="mobile-list"
                       machine={resolvedSelectedMachine}
+                      ownerName={ownerName}
                       configs={configsForMachine}
                       setups={setupsForMachine}
                       onAddConfig={() => openCreateDialog(resolvedSelectedMachine)}
@@ -2589,6 +2601,7 @@ export function MachineAgentSettings({
           }
           flush
           machine={resolvedSelectedMachine}
+          ownerName={ownerName}
           configs={configsForMachine}
           setups={setupsForMachine}
           onAddConfig={() => openCreateDialog(resolvedSelectedMachine)}

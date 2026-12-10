@@ -109,10 +109,12 @@ import {
   type WorkdirMode,
 } from '@/components/shared';
 import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
+import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
-  getAllAgentConfigAtom,
+  cmdPatchAgentConfigAtom,
+  getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
   mobileKeyboardActionAtom,
   runtimeInitializingAtom,
@@ -566,10 +568,7 @@ import {
 import { ProjectGroupMemberList } from './project-group-member-list';
 import { MobileProjectEditSection } from '@/components/mobile/mobile-project-edit-section';
 import { useWorkspaceProjects } from '@/hooks/use-workspace-projects';
-import {
-  useGitLabMachineRepos,
-  useGitLabRepoBranches,
-} from '@/hooks/use-gitlab-machine-repos';
+import { useGitLabMachineRepos, useGitLabRepoBranches } from '@/hooks/use-gitlab-machine-repos';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import type { GitLabRepoRef } from '@lody/shared';
 import {
@@ -1061,7 +1060,7 @@ function WorkspaceChatLanding({
     controlConnectionState === 'idle' ||
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
-  const executorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
   const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
     enabled: machinePairingDialogOpen,
@@ -5511,15 +5510,15 @@ function WorkspaceChatLanding({
       : desktopProjectSelection.kind === 'gitlab'
         ? desktopProjectSelection.remoteRepo.repoPath
         : resolveMobileNewChatTargetLabel({
-          contextType,
-          repoFullName: selectedRepo,
-          projectName: mobileSheetSelectedProjectName,
-          labels: {
-            noProject: String(t('chat.mobileNewChat.noProject', 'No project selected')),
-            project: String(t('chat.validation.missingProject', 'Select a project')),
-            repository: String(t('chat.repoPlaceholder', 'Repository')),
-          },
-        });
+            contextType,
+            repoFullName: selectedRepo,
+            projectName: mobileSheetSelectedProjectName,
+            labels: {
+              noProject: String(t('chat.mobileNewChat.noProject', 'No project selected')),
+              project: String(t('chat.validation.missingProject', 'Select a project')),
+              repository: String(t('chat.repoPlaceholder', 'Repository')),
+            },
+          });
   /* ── Branch ── */
   const mobileSheetBranchOptions = useMemo<MobileNativeSelectOption<string>[]>(
     () =>
@@ -5597,7 +5596,9 @@ function WorkspaceChatLanding({
   };
 
   const handleGoToAgentSettings = () => {
-    openSettings('agents', { machineId: defaultMcpMachineId ?? undefined });
+    // A machine that was just paired has no Agent to select, so name one the reader can set up.
+    const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
+    openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
 
   const linkedSelectedRepo = useMemo(
@@ -7569,6 +7570,7 @@ function WorkspaceChatLanding({
   const legacyPiProviders = executorConfigs.filter(
     (config) => isLegacyPiProvider(config) && isOwnVisibleMachine(config.machineId)
   );
+  const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const [piMigrationBusy, setPiMigrationBusy] = useState(false);
   const [piMigrationError, setPiMigrationError] = useState(false);
   const migratablePiProviders = legacyPiProviders.filter((config) =>
@@ -7584,6 +7586,13 @@ function WorkspaceChatLanding({
     setPiMigrationError(false);
     try {
       for (const config of migratablePiProviders) {
+        if (agentsLiveOnMachine(runtime)) {
+          await patchAgentConfig({
+            config,
+            patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
+          });
+          continue;
+        }
         await runtime.writer.flockRowUpdate(
           getMachineFlockDocId(runtime.workspaceId, config.machineId),
           machineFlockKeys.agentConfig(config.id),

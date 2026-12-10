@@ -6,6 +6,7 @@ import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getLegacyAgentConfigsAtom, writeAgentConfigToMachineFlock } from '@/atoms/agents';
 import { useVisibleMachineMetas } from './use-visible-machine-metas';
+import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 
 const MUTEX_KEY_PREFIX = 'lody-agent-config-migration:';
@@ -42,6 +43,9 @@ export function useAgentConfigMigration(): {
 
   useEffect(() => {
     if (!runtime || !workspaceId) return;
+    // These records are older than encrypted workspaces, and a shared record must not become
+    // an Agent on a machine there.
+    if (agentsLiveOnMachine(runtime)) return;
     if (isLoading) return;
     if (inFlightRef.current) return;
     if (legacyConfigs.length === 0) {

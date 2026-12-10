@@ -2576,6 +2576,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachineGitHostControl,
+    requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestPlugin,
   } = createWorkspaceMachineRpcFacade({
@@ -2598,7 +2599,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       ? {
           requestEncryptedFeature: async (
             request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
-            options?: { requestId?: string; signal?: AbortSignal }
+            options?: import('./workspace-machine-rpc-facade').EncryptedFeatureRequestOptions
           ) => (await ensureEncryptedRpc()).requestFeature(request, options),
         }
       : {}),
@@ -2812,8 +2813,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         ).requestMachineProviderRateLimitsRefresh(configId);
         success = result?.machineId === machineId && result.configId === configId && result.success;
       }
-      if (success && !disposePromise)
-        await resyncMachineFlockRows(machineFlockRuntime, machineId);
+      if (success && !disposePromise) await resyncMachineFlockRows(machineFlockRuntime, machineId);
       return success;
     })()
       .catch(() => false)
@@ -7494,6 +7494,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachineGitHostControl,
+    requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestMachineListForkConflicts,
     requestMachineResolveForkClaim,
