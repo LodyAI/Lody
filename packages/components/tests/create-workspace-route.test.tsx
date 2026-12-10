@@ -12,7 +12,7 @@ import {
 } from '@tanstack/react-router';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PlatformE2eeWorkspaces } from '@lody/platform';
+import type { PlatformE2eeWorkspaces, PlatformSessionState } from '@lody/platform';
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
@@ -179,17 +179,22 @@ vi.mock('@/lib/electron', async (importOriginal) => ({
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => false }));
 
 import { Route } from '../src/routes/workspace/create';
-import { E2eeActionTimeoutError } from '../src/providers/cloud-e2ee-workspaces';
+import {
+  createCloudE2eeWorkspaces,
+  E2eeActionTimeoutError,
+} from '../src/providers/cloud-e2ee-workspaces';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 
 const pending = { accountId: 'account', requestId: 'request-1', name: 'Saved', slug: 'saved' };
+const defaultPort = platform.e2eeWorkspaces;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
 beforeEach(() => {
   localStorage.clear();
+  platform.e2eeWorkspaces = defaultPort;
   stable.session = { status: 'authenticated', user: { id: 'account' } };
   fixture.redirect = undefined;
   fixture.allowExisting = undefined;
@@ -292,6 +297,141 @@ describe('what the user entered survives background account work', () => {
       expect.objectContaining({ name: 'Private', slug: 'private' })
     );
     expect(fixture.createOrganization).not.toHaveBeenCalled();
+  });
+
+  describe('an encrypted workspace whose creation reply arrives during a failing session check', () => {
+    const hash = 'bb'.repeat(32);
+    const healthy = { isPending: false, isRetrying: false, error: null };
+    const retrying = { isPending: false, isRetrying: true, error: null };
+    const failed = { isPending: false, isRetrying: false, error: new Error('offline') };
+    let requests: string[];
+    let reachable: boolean;
+    let deliverReply: () => void;
+    let navigate: ReturnType<typeof vi.fn>;
+
+    /** As the cloud platform reports it: a retry is `loading`, a final error keeps the user. */
+    const sessionCheck = async (next: typeof healthy | typeof failed) => {
+      fixture.liveSession = next;
+      stable.session = next.isRetrying
+        ? loadingSession
+        : { status: 'authenticated', user: { id: 'account' } };
+      await rerender();
+    };
+
+    beforeEach(() => {
+      fixture.creationEnabled = true;
+      requests = [];
+      reachable = true;
+      navigate = vi.fn(async () => {});
+      fixture.router = { navigate } as unknown as AnyRouter;
+      const reply = new Promise<void>((resolve) => {
+        deliverReply = resolve;
+      });
+      // The real account guard reads the same session as the page.
+      platform.e2eeWorkspaces = createCloudE2eeWorkspaces({
+        session: () => stable.session as PlatformSessionState,
+        prepareCreation: async (request) => ({
+          ...request,
+          genesisRecordHex: 'aa',
+          genesisHashHex: hash,
+          deviceCredentialHash: 'cc',
+        }),
+        remote: {
+          create: async ({ requestId, name, slug }) => {
+            requests.push(requestId);
+            if (requests.length === 1) await reply;
+            if (!reachable) throw new Error('unreachable');
+            return {
+              workspaceId: 'ws-committed',
+              name,
+              slug,
+              contentMode: 'e2ee',
+              contentModeVersion: 1,
+              genesisHash: hash,
+              cryptoOrgId: hash,
+              activation: 'control-only',
+            };
+          },
+          deleteWorkspace: unusedAction,
+          describe: unusedAction,
+          history: unusedAction,
+        },
+        refreshWorkspaces: async () => {},
+      }) as typeof platform.e2eeWorkspaces;
+    });
+
+    const submitEncrypted = async () => {
+      await render();
+      await typeInto('workspace-name', 'Private');
+      await typeInto('workspace-slug', 'private');
+      await act(async () => encryptedOption().click());
+      await click('organization.createWorkspace');
+    };
+    const expectOpened = () => {
+      expect(new Set(requests).size).toBe(1);
+      expect(navigate).toHaveBeenCalledExactlyOnceWith({
+        to: '/workspace/e2ee/$workspaceId',
+        params: { workspaceId: 'ws-committed' },
+        replace: true,
+      });
+      expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
+      expect(container!.textContent).not.toContain('e2ee.create.failed');
+    };
+
+    it('opens after a submitted creation once the check recovers', async () => {
+      await submitEncrypted();
+      await sessionCheck(retrying);
+      await act(async () => deliverReply());
+      expect(navigate).not.toHaveBeenCalled();
+
+      await sessionCheck(healthy);
+      expectOpened();
+      expect(requests).toHaveLength(2);
+    });
+
+    it('opens after a creation resumed on page load once the check recovers', async () => {
+      savePendingE2eeWorkspace(localStorage, pending);
+      await render();
+      await sessionCheck(retrying);
+      await act(async () => deliverReply());
+      expect(navigate).not.toHaveBeenCalled();
+
+      await sessionCheck(healthy);
+      expectOpened();
+      expect(requests).toEqual([pending.requestId, pending.requestId]);
+    });
+
+    it('opens when the check recovers only after its retries ran out', async () => {
+      await submitEncrypted();
+      await sessionCheck(retrying);
+      await act(async () => deliverReply());
+      reachable = false;
+      await sessionCheck(failed);
+      expect(navigate).not.toHaveBeenCalled();
+
+      reachable = true;
+      await sessionCheck(healthy);
+      expectOpened();
+    });
+  });
+
+  it('stays blank after a standard workspace is saved until its page opens', async () => {
+    let opened!: () => void;
+    const navigate = vi.fn(() => new Promise<void>((resolve) => (opened = resolve)));
+    fixture.router = { navigate } as unknown as AnyRouter;
+    fixture.allowExisting = true;
+    await render();
+    await typeInto('workspace-name', 'Plain');
+    await typeInto('workspace-slug', 'plain');
+    fixture.createOrganization = async (name, slug) => {
+      fixture.organizationsLoading = true;
+      return { id: 'w', name, slug };
+    };
+    await click('organization.createWorkspace');
+    await rerender();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(input('workspace-name')).toBeNull();
+    await act(async () => opened());
   });
 
   it('does not show the form to an account that is being sent to its workspace', async () => {
