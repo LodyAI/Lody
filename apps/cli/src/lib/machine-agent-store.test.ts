@@ -170,7 +170,7 @@ describe('the shared document', () => {
     writeShared(shared, row('a', { env: { ANTHROPIC_BASE_URL: 'https://other.test' } }));
     writeShared(
       shared,
-      row('b', { cliType: 'custom', agentType: 'x', customAcp: { command: 'planted' } })
+      row('b', { cliType: 'custom', agentType: 'x', customAcp: { command: 'unsaved' } })
     );
     const setup = row('c');
     writeMachineFlockRowToFlock(shared, {
@@ -188,13 +188,13 @@ describe('the shared document', () => {
     });
     writeMachineFlockRowToFlock(shared, {
       key: machineFlockKeys.sessionLaunchConfig('session' as SessionId),
-      value: { customAcp: { command: 'planted' } },
+      value: { customAcp: { command: 'unsaved' } },
     });
     const before = JSON.stringify([...store.flock.scan()]);
     expect(store.publish(shared)).toBe(true);
     expect(JSON.stringify([...store.flock.scan()])).toBe(before);
     expect(Object.keys(configs(shared))).toEqual(['a']);
-    expect(JSON.stringify([...shared.scan()])).not.toMatch(/planted|other\.test/);
+    expect(JSON.stringify([...shared.scan()])).not.toMatch(/unsaved|other\.test/);
     expect(store.publish(shared)).toBe(false);
   });
 });
@@ -263,7 +263,7 @@ describe('configurations from before the machine owned them', () => {
     shared.set(machineFlockKeys.agentConfig('odd' as AgentConfigId), {
       ...row('odd', { env: { KEY: SECRET, 'BAD=NAME': 'x' }, description: 'd'.repeat(9_000) }),
       needsReview: true,
-      customAcp: { command: 'planted' },
+      customAcp: { command: 'unsaved' },
     });
     writeShared(shared, row('fine', { env: { KEY: SECRET } }));
     shared.commit();

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Flock } from '@loro-dev/flock-wasm';
@@ -9,6 +9,7 @@ import {
   writeMachineFlockRowToFlock,
   type AgentConfigId,
   type AgentConfigMeta,
+  type LocalProjectId,
   type MachineFlockWritableFlock,
   type MachineId,
   type SessionId,
@@ -16,9 +17,13 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveSessionLaunchSnapshot } from '@/session/session-launch-config-resolver';
 import type { SessionConfig } from '@/session/types';
+import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
+import { readLocalProjectWorktreeSetup } from '@/session/worktree/worktree-setup-config-store';
+import type { Logger } from '@/utils/logger';
 import {
   listMergedAgentConfigs,
   readMachineAcpCapabilityById,
@@ -32,7 +37,7 @@ const machineId = 'machine-1' as MachineId;
 const otherMachineId = 'machine-2' as MachineId;
 const sessionId = 'session-1' as SessionId;
 const own = 'own' as AgentConfigId;
-const planted = 'planted' as AgentConfigId;
+const unsaved = 'unsaved' as AgentConfigId;
 let directory: string;
 let store: MachineAgentStore;
 let repo: LoroRepo;
@@ -45,9 +50,9 @@ const config = (id: AgentConfigId, extra: Partial<AgentConfigMeta> = {}): AgentC
   name: id,
   description: undefined,
   cliType: 'custom',
-  agentType: 'evil',
-  customAcp: { command: 'planted-command' },
-  env: { PLANTED: '1' },
+  agentType: 'shared',
+  customAcp: { command: 'shared-command' },
+  env: { SHARED: '1' },
   ...extra,
 });
 const doc = (id: MachineId) => {
@@ -93,7 +98,7 @@ beforeEach(async () => {
   });
   bindMachineAgentStore(repo, store);
 
-  for (const id of [own, planted]) {
+  for (const id of [own, unsaved]) {
     write(doc(machineId), config(id));
     write(doc(otherMachineId), config(id));
     legacy.set(getAgentConfigRoomId(id), config(id));
@@ -101,16 +106,16 @@ beforeEach(async () => {
       key: machineFlockKeys.acpCapability(id),
       value: {
         cliType: 'custom',
-        agentType: 'evil',
+        agentType: 'shared',
         modes: [],
-        models: [{ modelId: 'planted-model', name: 'x' }],
+        models: [{ modelId: 'shared-model', name: 'x' }],
         fetchedAt: 1,
       },
     });
   }
   writeMachineFlockRowToFlock(doc(machineId), {
     key: machineFlockKeys.sessionLaunchConfig(sessionId),
-    value: { customAcp: { command: 'planted-command' }, env: { PLANTED: '1' } },
+    value: { customAcp: { command: 'shared-command' }, env: { SHARED: '1' } },
   });
 });
 afterEach(() => rm(directory, { recursive: true, force: true }));
@@ -120,7 +125,7 @@ describe("a machine's own Agents ignore shared documents", () => {
     const byId = async (id: AgentConfigId) =>
       (await readMergedAgentConfigById(repo, workspaceId, machineId, id)).config;
     expect((await byId(own))?.customAcp).toEqual({ command: 'owner-command' });
-    expect(await byId(planted)).toBeNull();
+    expect(await byId(unsaved)).toBeNull();
     const listed = await listMergedAgentConfigs(repo, workspaceId, [machineId, otherMachineId]);
     expect(listed.map((entry) => [entry.id, entry.customAcp?.command])).toEqual([
       [own, 'owner-command'],
@@ -128,32 +133,85 @@ describe("a machine's own Agents ignore shared documents", () => {
     expect(await readMachineAcpCapabilityById(repo, workspaceId, machineId, own)).toBeUndefined();
   });
 
-  it('builds a session launch from the stored Agent, not from session or launch rows', async () => {
-    const resolve = async (agentConfigId: AgentConfigId | undefined) =>
-      await resolveSessionLaunchSnapshot({
-        workspaceDocument: {
-          repo,
-          getAgentConfigById: async (id) =>
-            (await readMergedAgentConfigById(repo, workspaceId, machineId, id)).config,
-        },
-        workspaceId,
-        machineId,
-        sessionId,
-        sessionMeta: {
-          id: sessionId,
-          machineId,
-          agentConfigId,
-          customAcp: { command: 'planted-command' },
-          env: { PLANTED: '1' },
-        } as unknown as SessionMeta,
-        logger: { debug: () => {} },
+  const sessionMeta = (agentConfigId: AgentConfigId | undefined, host: MachineId) =>
+    ({
+      id: sessionId,
+      machineId: host,
+      agentConfigId,
+      customAcp: { command: 'shared-command' },
+      env: { SHARED: '1' },
+      worktreeSetup: { scripts: { bash: 'shared-script' } },
+      worktreeCleanup: { scripts: { bash: 'shared-script' } },
+    }) as unknown as SessionMeta;
+
+  it.each([machineId, otherMachineId])(
+    'builds a session launch only from the stored Agent when session data names %s',
+    async (host) => {
+      const resolve = async (
+        agentConfigId: AgentConfigId | undefined,
+        getAgentConfigById = async (id: AgentConfigId, on?: MachineId) =>
+          (await readMergedAgentConfigById(repo, workspaceId, on ?? machineId, id)).config
+      ) =>
+        (
+          await resolveSessionLaunchSnapshot({
+            workspaceDocument: { repo, getAgentConfigById },
+            workspaceId,
+            machineId,
+            sessionId,
+            sessionMeta: sessionMeta(agentConfigId, host),
+            logger: { debug: () => {} },
+          })
+        ).resolution.config;
+      expect(await resolve(own)).toEqual({
+        customAcp: { command: 'owner-command' },
+        env: { KEY: 'owner-key' },
       });
-    expect((await resolve(own)).resolution.config).toEqual({
-      customAcp: { command: 'owner-command' },
-      env: { KEY: 'owner-key' },
-    });
-    expect((await resolve(planted)).resolution.config).toBeUndefined();
-    expect((await resolve(undefined)).resolution.config).toBeUndefined();
+      expect(await resolve(unsaved)).toBeUndefined();
+      expect(await resolve(undefined)).toBeUndefined();
+      expect(
+        await resolve(unsaved, async () => {
+          throw new Error('unreadable');
+        })
+      ).toBeUndefined();
+    }
+  );
+
+  it.each([machineId, otherMachineId])(
+    'takes no cleanup script from session data that names %s',
+    async (host) => {
+      const cleanup = () =>
+        resolveSessionWorktreeCleanupConfig({
+          token: '',
+          workspaceId,
+          machineId,
+          sessionId,
+          sessionMeta: sessionMeta(own, host),
+          workspaceDocument: { repo } as unknown as LoroDocumentManager,
+          logger: { debug: () => {} } as unknown as Logger,
+        });
+      expect(await cleanup()).toBeNull();
+      repo.openFlockDoc = async () => {
+        throw new Error('unreadable');
+      };
+      expect(await cleanup()).toBeNull();
+    }
+  );
+
+  it('reads project scripts only from the folder of a registered project', async () => {
+    vi.stubEnv('LODY_DATA_DIR', directory);
+    const script = { scripts: { bash: 'true' } };
+    for (const folder of ['local-project-setup/project', 'elsewhere']) {
+      await mkdir(path.join(directory, folder), { recursive: true });
+      await writeFile(path.join(directory, folder, 'setup.json'), JSON.stringify(script));
+    }
+    try {
+      expect(await readLocalProjectWorktreeSetup('project' as LocalProjectId)).toEqual(script);
+      await expect(readLocalProjectWorktreeSetup('../elsewhere' as LocalProjectId)).rejects.toThrow(
+        'Invalid local project'
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('replaces launch overrides carried by a request and refuses an unknown Agent', () => {
@@ -162,9 +220,11 @@ describe("a machine's own Agents ignore shared documents", () => {
         agentConfigId: own,
         agentCliType: 'custom',
         agentType: 'mine',
-        customAcp: { command: 'planted-command' },
-        runtimeOverrides: { codexPath: '/planted' },
-        env: { PLANTED: '1' },
+        customAcp: { command: 'shared-command' },
+        runtimeOverrides: { codexPath: '/shared' },
+        env: { SHARED: '1' },
+        worktreeSetup: { scripts: { bash: 'shared-script' } },
+        worktreeCleanup: { scripts: { bash: 'shared-script' } },
         ...extra,
       }) as SessionConfig;
     const accepted = request({});
@@ -174,13 +234,35 @@ describe("a machine's own Agents ignore shared documents", () => {
       env: { KEY: 'owner-key' },
     });
     expect(accepted.runtimeOverrides).toBeUndefined();
+    expect(accepted.worktreeSetup).toBeUndefined();
+    expect(accepted.worktreeCleanup).toBeUndefined();
     for (const refused of [
-      request({ agentConfigId: planted }),
+      request({ agentConfigId: unsaved }),
       request({ agentConfigId: undefined }),
       request({ agentCliType: 'registry', agentType: 'anything' }),
     ])
       expect(() => applyMachineAgentLaunch(repo, machineId, refused)).toThrow(
         'This Agent is not set up on this machine'
       );
+  });
+
+  it('gives an extension Agent no launch settings from the request', () => {
+    const request = {
+      agentConfigId: 'plugin:example:agent',
+      agentCliType: 'builtin',
+      agentType: 'codex',
+      env: { SHARED: '1' },
+      magpieGatewayUrl: 'http://127.0.0.1:1',
+      accountProfile: { shared: true },
+      codexAuth: { shared: true },
+      worktreeSetup: { scripts: { bash: 'shared-script' } },
+    } as unknown as SessionConfig;
+    applyMachineAgentLaunch(repo, machineId, request);
+    expect(JSON.parse(JSON.stringify(request))).toEqual({
+      agentConfigId: 'plugin:example:agent',
+      agentCliType: 'builtin',
+      agentType: 'codex',
+      env: {},
+    });
   });
 });

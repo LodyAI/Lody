@@ -91,8 +91,11 @@ export function applyMachineAgentLaunch(
   request: SessionConfig
 ): void {
   const store = getMachineAgentStore(repo, machineId);
-  if (!store || request.agentConfigId?.startsWith('plugin:')) return;
-  const config = requireMachineAgent(store, request);
+  if (!store) return;
+  // An extension Agent is resolved from its installed extension, which has no launch settings.
+  const config: Partial<AgentConfigMeta> = request.agentConfigId?.startsWith('plugin:')
+    ? {}
+    : requireMachineAgent(store, request);
   request.customAcp = config.customAcp;
   request.runtimeOverrides = config.runtimeOverrides;
   request.magpieGatewayUrl = config.magpieGatewayUrl;
@@ -100,4 +103,6 @@ export function applyMachineAgentLaunch(
   request.codexAuth = config.codexAuth;
   request.accountProfile = config.accountProfile;
   request.profileSharedAssets = config.profileSharedAssets;
+  request.worktreeSetup = undefined;
+  request.worktreeCleanup = undefined;
 }

@@ -312,7 +312,7 @@ it('refuses another member, an administrator included, even on a fully shared ma
   execute(
     Effect.gen(function* () {
       const { admin, adminDevice, phone, forge, handled } = yield* harness;
-      expect(yield* admin.control(save('planted', 1))).toBe('e2ee_machine_not_owned');
+      expect(yield* admin.control(save('unsaved', 1))).toBe('e2ee_machine_not_owned');
       const prepare = (last: number) => ({
         action: 'prepare',
         exchangeId: `00000000-0000-4000-8000-00000000000${last}`,

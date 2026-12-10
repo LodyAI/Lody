@@ -128,12 +128,8 @@ export function readMachineSessionLaunchSnapshotFromFlock(input: {
   sessionId: SessionId;
   sessionMeta: SessionMeta | undefined;
   agentConfigIdOverride?: AgentConfigId;
-  /** The rows come from the machine's own store; synced session fields may not launch. */
-  machineOwned?: boolean;
 }): MachineSessionLaunchSnapshot {
-  const metaLegacy = input.machineOwned
-    ? undefined
-    : getSessionLaunchConfigLegacyFields(input.sessionMeta);
+  const metaLegacy = getSessionLaunchConfigLegacyFields(input.sessionMeta);
   const agentConfigId = input.agentConfigIdOverride ?? input.sessionMeta?.agentConfigId;
   const rows = readMachineFlockRowsFromFlock(input.flock, {
     prefixes: [
@@ -169,7 +165,6 @@ async function readMachineSessionLaunchSnapshot(input: {
     sessionId: input.sessionId,
     sessionMeta: input.sessionMeta,
     agentConfigIdOverride: input.agentConfigIdOverride,
-    machineOwned: getMachineAgentStore(input.repo, input.machineId) !== undefined,
   });
 }
 
@@ -181,6 +176,7 @@ export async function readLegacySessionLaunchConfig(input: {
   sessionMeta: SessionMeta | undefined;
   logger: LoggerLike;
 }): Promise<SessionLaunchConfig | undefined> {
+  if (getMachineAgentStore(input.repo, input.machineId)) return undefined;
   const machineId = input.sessionMeta?.machineId ?? input.machineId;
   try {
     return (
@@ -202,6 +198,23 @@ export async function readLegacySessionLaunchConfig(input: {
   }
 }
 
+/** Session data only names the Agent; the machine, not that data, says whose store is read. */
+async function resolveMachineOwnedSnapshot(
+  input: Parameters<typeof resolveSessionLaunchSnapshot>[0],
+  agentConfigId: AgentConfigId | undefined
+): Promise<MachineSessionLaunchSnapshot> {
+  if (!agentConfigId) return buildSnapshot(undefined, null, false);
+  const agentConfig = await input.workspaceDocument
+    .getAgentConfigById(agentConfigId, input.machineId)
+    .catch((error: unknown) => {
+      input.logger.debug(
+        `[${input.sessionId}] Failed to read agent config ${agentConfigId}: ${formatErrorMessage(error)}`
+      );
+      return null;
+    });
+  return buildSnapshot(undefined, agentConfig, false);
+}
+
 export async function resolveSessionLaunchSnapshot(input: {
   workspaceDocument: WorkspaceDocumentLike;
   workspaceId: WorkspaceId;
@@ -211,8 +224,10 @@ export async function resolveSessionLaunchSnapshot(input: {
   agentConfigIdOverride?: AgentConfigId;
   logger: LoggerLike;
 }): Promise<MachineSessionLaunchSnapshot> {
-  const machineId = input.sessionMeta?.machineId ?? input.machineId;
   const agentConfigId = input.agentConfigIdOverride ?? input.sessionMeta?.agentConfigId;
+  if (getMachineAgentStore(input.workspaceDocument.repo, input.machineId))
+    return await resolveMachineOwnedSnapshot(input, agentConfigId);
+  const machineId = input.sessionMeta?.machineId ?? input.machineId;
   const preserveLegacyLaunchFields = !isOverridingSessionAgent(
     input.agentConfigIdOverride,
     input.sessionMeta
