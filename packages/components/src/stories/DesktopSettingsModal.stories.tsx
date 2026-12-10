@@ -3,9 +3,7 @@ import { useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { Provider, createStore } from 'jotai';
 import { useHydrateAtoms } from 'jotai/utils';
 import {
-  settingsActiveTabAtom,
-  settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
+  navigateDesktopSettingsAtom,
   userAtom,
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
@@ -59,8 +57,6 @@ import type {
  */
 function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNode }) {
   useHydrateAtoms([
-    [settingsDialogOpenAtom, true],
-    [settingsActiveTabAtom, tab],
     [currentWorkspaceIdAtom, 'settings-story-workspace' as WorkspaceId],
     [currentWorkspaceSlugAtom, 'lody'],
     [userAtom, { id: 'settings-story-user', name: 'Zixuan Chen', email: 'zixuan@example.com' }],
@@ -77,6 +73,7 @@ function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNod
         },
       },
     ],
+    [navigateDesktopSettingsAtom, { tab }],
   ] as const);
   return <>{children}</>;
 }
@@ -502,9 +499,7 @@ function MachinesCatalogFixture({
       },
     });
     next.set(userAtom, { id: previewOwnerId, name: '示例用户', email: 'preview@example.com' });
-    next.set(settingsDialogOpenAtom, true);
-    next.set(settingsActiveTabAtom, tab);
-    next.set(settingsSelectedMachineIdAtom, initialSelectedMachineId);
+    next.set(navigateDesktopSettingsAtom, { tab, machineId: initialSelectedMachineId });
     next.set(
       machineMetaCacheAtom,
       Object.fromEntries(

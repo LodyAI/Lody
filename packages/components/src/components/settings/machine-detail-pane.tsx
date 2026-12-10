@@ -91,7 +91,7 @@ import {
   type WorkspaceMachineAccordionMeta,
 } from './workspace-machine-accordion';
 import { settingsType as type } from './type.stylex';
-import { useVisibleSettingsTabs } from './settings-tabs';
+import { useVisibleSettingsTabs } from './use-visible-settings-tabs';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 

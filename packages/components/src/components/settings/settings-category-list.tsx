@@ -13,11 +13,8 @@ import { bugReportDialogOpenAtom, currentWorkspaceSlugAtom, userAtom } from '@/a
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { useOrganization } from '@/hooks/useOrganization';
-import {
-  useVisibleSettingsTabs,
-  type SettingsTabConfig,
-  SETTINGS_NAV_SECTIONS,
-} from './settings-tabs';
+import { type SettingsTabConfig, SETTINGS_NAV_SECTIONS } from './settings-tabs';
+import { useVisibleSettingsTabs } from './use-visible-settings-tabs';
 import { SettingsAccountEntry } from './settings-account-entry';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { settingsSurface as surface } from './surface';

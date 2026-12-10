@@ -8,7 +8,7 @@ import { useMachineRpcFeatureReason } from '@/hooks/use-workspace-feature';
 import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { resolveMachineAccess } from '@/lib/machine-access';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
@@ -413,6 +413,7 @@ const styles = stylex.create({
 export type MachineAgentSettingsProps = {
   selectedMachineId: MachineId | null;
   onSelectedMachineChange: (next: MachineId | null) => void;
+  onSelectedMachineResolve?: (next: MachineId | null) => void;
   mode?: 'agents' | 'machines';
   ownerFilterUserId?: string | null;
   onOwnerFilterClear?: () => void;
@@ -489,6 +490,7 @@ async function pingMachineWithRuntime(args: {
 export function MachineAgentSettings({
   selectedMachineId,
   onSelectedMachineChange,
+  onSelectedMachineResolve = onSelectedMachineChange,
   mode = 'agents',
   ownerFilterUserId = null,
   onOwnerFilterClear,
@@ -617,63 +619,6 @@ export function MachineAgentSettings({
   const [pingLatencyByMachineId, setPingLatencyByMachineId] = useState<Record<string, number>>({});
   const [pingingMachineIds, setPingingMachineIds] = useState<ReadonlySet<string>>(() => new Set());
   const effectiveFilter = filter;
-  const [desktopExpandedMachineId, setDesktopExpandedMachineId] = useState<MachineId | null>(
-    selectedMachineId
-  );
-  const selectionFramesRef = useRef<{ first: number; second: number | null } | null>(null);
-  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
-  const visibleSelectedMachineId = usesDesktopMachineAccordion
-    ? desktopExpandedMachineId
-    : selectedMachineId;
-
-  useEffect(() => {
-    const frames = selectionFramesRef.current;
-    if (frames && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(frames.first);
-      if (frames.second !== null) cancelAnimationFrame(frames.second);
-      selectionFramesRef.current = null;
-    }
-    if (usesDesktopMachineAccordion) setDesktopExpandedMachineId(selectedMachineId);
-  }, [selectedMachineId, usesDesktopMachineAccordion]);
-
-  useEffect(
-    () => () => {
-      const frames = selectionFramesRef.current;
-      if (!frames || typeof cancelAnimationFrame !== 'function') return;
-      cancelAnimationFrame(frames.first);
-      if (frames.second !== null) cancelAnimationFrame(frames.second);
-    },
-    []
-  );
-
-  const selectDesktopMachine = useCallback(
-    (nextMachineId: MachineId | null) => {
-      setDesktopExpandedMachineId(nextMachineId);
-
-      if (typeof requestAnimationFrame !== 'function') {
-        onSelectedMachineChange(nextMachineId);
-        return;
-      }
-
-      const previousFrames = selectionFramesRef.current;
-      if (previousFrames) {
-        cancelAnimationFrame(previousFrames.first);
-        if (previousFrames.second !== null) cancelAnimationFrame(previousFrames.second);
-      }
-
-      const frames = { first: 0, second: null as number | null };
-      // Keep URL/global selection in sync, but only after the optimistic row has
-      // had a chance to paint. The detail body follows the same two-frame gate.
-      frames.first = requestAnimationFrame(() => {
-        frames.second = requestAnimationFrame(() => {
-          selectionFramesRef.current = null;
-          onSelectedMachineChange(nextMachineId);
-        });
-      });
-      selectionFramesRef.current = frames;
-    },
-    [onSelectedMachineChange]
-  );
 
   const migration = useAgentConfigMigration();
 
@@ -850,9 +795,9 @@ export function MachineAgentSettings({
         });
         return;
       }
-      selectDesktopMachine(machineId);
+      onSelectedMachineChange(machineId);
     },
-    [isMobile, navigate, selectDesktopMachine, workspaceSlug]
+    [isMobile, navigate, onSelectedMachineChange, workspaceSlug]
   );
   const openAgentsForMachine = useCallback(
     (machineId: MachineId) => {
@@ -870,9 +815,9 @@ export function MachineAgentSettings({
       buildWorkspaceMachineSelectionPool({
         filteredItems: filteredModeItems,
         allItems,
-        selectedMachineId: visibleSelectedMachineId,
+        selectedMachineId,
       }),
-    [allItems, filteredModeItems, visibleSelectedMachineId]
+    [allItems, filteredModeItems, selectedMachineId]
   );
   const selectionPool =
     mode === 'agents'
@@ -884,33 +829,27 @@ export function MachineAgentSettings({
     () =>
       resolveDesktopMachineSelection({
         pool: selectionPool,
-        selectedMachineId: visibleSelectedMachineId,
+        selectedMachineId,
         localMachineId,
       }),
-    [selectionPool, visibleSelectedMachineId, localMachineId]
+    [selectionPool, selectedMachineId, localMachineId]
   );
 
   useEffect(() => {
     if (isMobile) return;
     if (effectiveMachines.size === 0) return;
-    if (mode === 'machines' && remoteMachinesAvailable && visibleSelectedMachineId === null) return;
-    if (nextSelectedMachineId !== visibleSelectedMachineId) {
-      if (usesDesktopMachineAccordion) {
-        selectDesktopMachine(nextSelectedMachineId);
-      } else {
-        onSelectedMachineChange(nextSelectedMachineId);
-      }
+    if (mode === 'machines' && remoteMachinesAvailable && selectedMachineId === null) return;
+    if (nextSelectedMachineId !== selectedMachineId) {
+      onSelectedMachineResolve(nextSelectedMachineId);
     }
   }, [
     effectiveMachines,
     isMobile,
     mode,
     nextSelectedMachineId,
-    onSelectedMachineChange,
+    onSelectedMachineResolve,
     remoteMachinesAvailable,
-    selectDesktopMachine,
-    usesDesktopMachineAccordion,
-    visibleSelectedMachineId,
+    selectedMachineId,
   ]);
 
   useEffect(() => {
@@ -947,7 +886,7 @@ export function MachineAgentSettings({
         : selectedMachineId
           ? effectiveMachines.get(selectedMachineId)
           : undefined
-    : mode === 'machines' && remoteMachinesAvailable && visibleSelectedMachineId === null
+    : mode === 'machines' && remoteMachinesAvailable && selectedMachineId === null
       ? undefined
       : resolvedDesktopMachine;
   const credentialState = useLegacyWorkspaceQuery(
@@ -1025,19 +964,13 @@ export function MachineAgentSettings({
       });
       const nextMachineId = result.machine.lodyMachineId as MachineId;
       if (nextMachineId && nextMachineId !== resolvedSelectedMachine?.id) {
-        if (usesDesktopMachineAccordion) {
-          selectDesktopMachine(nextMachineId);
-        } else {
-          onSelectedMachineChange(nextMachineId);
-        }
+        onSelectedMachineChange(nextMachineId);
       }
     },
     [
       onSelectedMachineChange,
       resolvedSelectedMachine?.id,
-      selectDesktopMachine,
       startProvisionCloudMachineAction,
-      usesDesktopMachineAccordion,
       workspaceId,
     ]
   );
@@ -1602,7 +1535,7 @@ export function MachineAgentSettings({
         return;
       }
       if (resolvedSelectedMachine?.id !== targetMachine.id) {
-        onSelectedMachineChange(targetMachine.id);
+        onSelectedMachineResolve(targetMachine.id);
         return;
       }
       setActionIntent(null);
@@ -1620,7 +1553,7 @@ export function MachineAgentSettings({
         return;
       }
       if (resolvedSelectedMachine?.id !== targetMachine.id) {
-        onSelectedMachineChange(targetMachine.id);
+        onSelectedMachineResolve(targetMachine.id);
         return;
       }
       setActionIntent(null);
@@ -1640,7 +1573,7 @@ export function MachineAgentSettings({
     localMachineId,
     machines,
     mode,
-    onSelectedMachineChange,
+    onSelectedMachineResolve,
     openCreateDialog,
     openEditDialog,
     providerUnavailableReason,
@@ -2249,7 +2182,7 @@ export function MachineAgentSettings({
             ? () => void handleInlinePing(item.machine.id)
             : undefined
         }
-        onOpen={() => selectDesktopMachine(item.machine.id)}
+        onOpen={() => onSelectedMachineChange(item.machine.id)}
       />
     );
   };
@@ -2370,7 +2303,7 @@ export function MachineAgentSettings({
                     terminateMonitorSession(resolvedSelectedMachine, monitoredSession)
                 : undefined
             }
-            onBack={() => selectDesktopMachine(null)}
+            onBack={() => onSelectedMachineChange(null)}
             accessContent={
               <MachineConnectedResources
                 machineId={resolvedSelectedMachine.id}

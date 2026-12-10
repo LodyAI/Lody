@@ -75,10 +75,9 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useOptionalAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
 }));
 
-vi.mock('../src/components/settings/settings-tabs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/components/settings/settings-tabs')>();
-  return { ...actual, useVisibleSettingsTabs: () => [] };
-});
+vi.mock('../src/components/settings/use-visible-settings-tabs', () => ({
+  useVisibleSettingsTabs: () => [],
+}));
 
 const machine: MachineViewMeta = {
   id: 'machine-test' as MachineId,

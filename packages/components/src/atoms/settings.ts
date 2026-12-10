@@ -5,7 +5,12 @@ import type { CodeCollabAllChangesScope, MachineId, SupportedLanguage } from '@l
 import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
-import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
+import {
+  SETTINGS_DEFAULT_TAB,
+  SETTINGS_TAB_CONFIGS,
+  type SettingsTabId,
+} from '@/components/settings/settings-tabs';
+import { workspaceSwitchRevisionAtom } from './workspace-context';
 
 /** Automatically load external HTTPS images in GitHub review content on this device. */
 export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
@@ -185,42 +190,164 @@ export const extendedCodeLanguagesEnabledAtom = atom(
   }
 );
 
-// Desktop settings modal open state. On desktop (non-mobile) the settings UI is a
-// modal overlay driven by this atom instead of a full-page route. Mobile keeps the
-// route-based settings page and ignores this atom.
-export const settingsDialogOpenAtom = atom<boolean>(false);
+type SettingsContext = {
+  machineId?: MachineId | null;
+  projectKey?: string | null;
+  machineOwnerUserId?: string | null;
+};
 
-// Which tab the desktop settings modal shows. Mirrors the route-based tab on mobile.
-export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
+type SettingsLocation = SettingsContext & {
+  tab: SettingsTabId;
+  plugin?: { pluginId: string; page?: string } | null;
+};
 
-// Optional resource targets used by Account shortcuts. Routes keep the same
-// values in search params on mobile; the desktop modal keeps them here while
-// switching between its Account, Agents, Projects, and machine-detail views.
-export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string } | null>(null);
-export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
-export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
-export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
+type SettingsNavigation = {
+  open: boolean;
+  location: SettingsLocation;
+  past: SettingsLocation[];
+  future: SettingsLocation[];
+};
 
-/**
- * The ONLY writer for settings navigation context: machine, project key and
- * owner filter are always replaced together (absent means null), so no stale
- * context can leak into the next target. Any new settings context atom must be
- * added here, nowhere else.
- */
-export const settingsContextAtom = atom(
+const closedSettings: SettingsNavigation = {
+  open: false,
+  location: { tab: SETTINGS_DEFAULT_TAB },
+  past: [],
+  future: [],
+};
+
+const storedSettingsNavigationAtom = atom<{
+  workspaceRevision: number;
+  navigation: SettingsNavigation;
+} | null>(null);
+
+const settingsNavigationAtom = atom(
+  (get) => {
+    const stored = get(storedSettingsNavigationAtom);
+    const workspaceRevision = get(workspaceSwitchRevisionAtom);
+    return stored?.workspaceRevision === workspaceRevision ? stored.navigation : closedSettings;
+  },
+  (get, set, navigation: SettingsNavigation) =>
+    set(storedSettingsNavigationAtom, {
+      workspaceRevision: get(workspaceSwitchRevisionAtom),
+      navigation,
+    })
+);
+
+export const settingsDialogOpenAtom = atom(
+  (get) => get(settingsNavigationAtom).open,
+  (get, set, open: boolean) => {
+    const navigation = get(settingsNavigationAtom);
+    set(
+      settingsNavigationAtom,
+      open ? { ...navigation, open } : { ...navigation, open, past: [], future: [] }
+    );
+  }
+);
+
+export const settingsLocationAtom = atom((get) => get(settingsNavigationAtom).location);
+export const settingsActiveTabAtom = atom((get) => get(settingsLocationAtom).tab);
+export const settingsPluginTargetAtom = atom((get) => get(settingsLocationAtom).plugin ?? null);
+export const settingsSelectedMachineIdAtom = atom(
+  (get) => get(settingsLocationAtom).machineId ?? null
+);
+export const settingsSelectedProjectKeyAtom = atom(
+  (get) => get(settingsLocationAtom).projectKey ?? null
+);
+export const settingsMachineOwnerFilterAtom = atom(
+  (get) => get(settingsLocationAtom).machineOwnerUserId ?? null
+);
+
+// Route-based settings can seed resource targets without adding desktop history.
+export const settingsContextAtom = atom(null, (get, set, context: SettingsContext) => {
+  const navigation = get(settingsNavigationAtom);
+  set(settingsNavigationAtom, {
+    ...navigation,
+    location: {
+      tab: navigation.location.tab,
+      plugin: navigation.location.plugin,
+      ...context,
+    },
+  });
+});
+
+export const navigateDesktopSettingsAtom = atom(null, (get, set, next: SettingsLocation) => {
+  if (!get(settingsDialogOpenAtom)) {
+    const parent = getSettingsParent(next);
+    set(settingsNavigationAtom, {
+      open: true,
+      location: next,
+      past: parent ? [parent] : [],
+      future: [],
+    });
+    return;
+  }
+  set(changeDesktopSettingsLocationAtom, next, 'push');
+});
+
+const changeDesktopSettingsLocationAtom = atom(
+  null,
+  (get, set, next: SettingsLocation, mode: 'push' | 'replace') => {
+    const navigation = get(settingsNavigationAtom);
+    const current = navigation.location;
+    if (
+      current.tab === next.tab &&
+      (current.machineId ?? null) === (next.machineId ?? null) &&
+      (current.projectKey ?? null) === (next.projectKey ?? null) &&
+      (current.machineOwnerUserId ?? null) === (next.machineOwnerUserId ?? null) &&
+      current.plugin?.pluginId === next.plugin?.pluginId &&
+      current.plugin?.page === next.plugin?.page
+    ) {
+      return;
+    }
+    set(
+      settingsNavigationAtom,
+      mode === 'push'
+        ? { ...navigation, location: next, past: [...navigation.past, current], future: [] }
+        : { ...navigation, location: next }
+    );
+  }
+);
+
+export const updateDesktopSettingsContextAtom = atom(
   null,
   (
-    _get,
+    get,
     set,
-    next: {
-      machineId?: MachineId | null;
-      projectKey?: string | null;
-      machineOwnerUserId?: string | null;
-    }
+    origin: SettingsLocation,
+    context: SettingsContext,
+    mode: 'push' | 'replace' = 'push'
   ) => {
-    set(settingsSelectedMachineIdAtom, next.machineId ?? null);
-    set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
-    set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+    if (!get(settingsDialogOpenAtom) || get(settingsLocationAtom) !== origin) return;
+    set(changeDesktopSettingsLocationAtom, { ...origin, ...context }, mode);
+  }
+);
+
+function getSettingsParent(location: SettingsLocation): SettingsLocation | undefined {
+  if (location.tab === 'machines' && location.machineId) {
+    return { ...location, machineId: null };
+  }
+  if (location.tab === 'plugins' && location.plugin) return { tab: 'plugins' };
+  const parent = SETTINGS_TAB_CONFIGS.find((tab) => tab.id === location.tab)?.parent;
+  return parent ? { tab: parent } : undefined;
+}
+
+export const moveDesktopSettingsHistoryAtom = atom(
+  null,
+  (get, set, direction: 'back' | 'forward') => {
+    const { open, past, future, location: current } = get(settingsNavigationAtom);
+    if (!open) return;
+    const goingBack = direction === 'back';
+    const destination = (goingBack ? past : future).at(-1);
+    if (!destination) return;
+
+    // A restored destination starts a new visit for pending selection callbacks.
+    set(settingsNavigationAtom, {
+      open,
+      location: { ...destination },
+      ...(goingBack
+        ? { past: past.slice(0, -1), future: [...future, current] }
+        : { past: [...past, current], future: future.slice(0, -1) }),
+    });
   }
 );
 

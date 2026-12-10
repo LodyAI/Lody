@@ -15,7 +15,7 @@ import { MobileAboutSettings } from '../src/components/mobile/mobile-about-setti
 
 import { LOCAL_PLATFORM_CAPABILITIES } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
-import { useVisibleSettingsTabs } from '../src/components/settings/settings-tabs';
+import { useVisibleSettingsTabs } from '../src/components/settings/use-visible-settings-tabs';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 import { initI18n } from '../src/i18n';
 

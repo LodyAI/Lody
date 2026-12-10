@@ -5,7 +5,8 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { CompactLinkRow } from './compact-layout';
 import { preloadSettingsPanel } from './settings-code';
-import { useVisibleSettingsTabs, type SettingsTabId } from './settings-tabs';
+import type { SettingsTabId } from './settings-tabs';
+import { useVisibleSettingsTabs } from './use-visible-settings-tabs';
 
 /** The given sub-pages that can open here, in the given order. */
 export function useAvailableSettingsSubpages(tabIds: SettingsTabId[]): SettingsTabId[] {
