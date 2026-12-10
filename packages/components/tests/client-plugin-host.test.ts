@@ -671,6 +671,57 @@ it('retains machine-only workflow contributions without executing a client regis
   expect(owner.installations()).toEqual([]);
 });
 
+it('routes machine calls to the installation that owns the machine over a workspace one naming it', async () => {
+  const owner = new WorkspaceClientPlugins('w', 'routing');
+  const calls: string[] = [];
+  const base = {
+    workspaceId: 'w',
+    machineId: 'm',
+    pluginId: 'instabox',
+    dev: {
+      workspaceId: 'w',
+      machineId: 'm',
+      owner: true,
+      manifest: { id: 'instabox', title: 'InstaBox sandboxes', version: '0.1.0' },
+    },
+    registry: () => ({}) as never,
+  };
+  const workspaceHalf = {
+    ...base,
+    sourceKey: 'workspace' as const,
+    digest: 'builtin:instabox:1',
+    enabled: true,
+  };
+  const machineHalf = {
+    ...base,
+    sourceKey: 'machine:m' as const,
+    digest: '',
+    enabled: true,
+    machinePort: {
+      call: async (_method: string, descriptorId: string) => {
+        calls.push(descriptorId);
+        return {};
+      },
+    } as never,
+  };
+  owner.setOnlineMachines(['m']);
+  try {
+    await owner.update([workspaceHalf, machineHalf]);
+    expect(owner.resolveMachine('instabox', 'm')).toBe(machineHalf);
+    const port = routedPluginPort('w', (id) => owner.resolveMachine('instabox', id));
+    await port.call(
+      'plugin/query',
+      'status',
+      { workspaceId: 'w', machineId: 'm' },
+      {},
+      new AbortController().signal
+    );
+    expect(calls).toEqual(['status']);
+  } finally {
+    await owner.close();
+  }
+});
+
 it('routes to the requested machine and prefers a usable compiled client over machine metadata', async () => {
   type Entry = import('../src/plugins/client-host-provider').ClientCatalogInstallation;
   const owner = new WorkspaceClientPlugins('w', 'routes');
