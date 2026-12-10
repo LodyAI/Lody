@@ -32,7 +32,7 @@ const meta = {
     state,
     onUpdate: () => {},
     onRetry: () => {},
-    onOpenConsole: () => {},
+    onOpen: () => {},
   },
   parameters: { layout: 'padded' },
 } satisfies Meta<typeof E2eeSecurityPanel>;
@@ -48,9 +48,9 @@ export const StagingRetry: Story = {
 };
 export const NoAdministrator: Story = { args: { state: { ...state, mayRotate: false } } };
 export const IdentityLost: Story = { args: { state: undefined } };
-/** The entry card's failure in the console's card format: one step that helps. */
+/** The entry card's failure: one step that helps. */
 export const IdentityLostError: Story = {
-  args: { state: undefined, error: 'e2ee_missing-binding', onOpenConsole: () => {} },
+  args: { state: undefined, error: 'e2ee_missing-binding' },
 };
 export const RestartRequired: Story = {
   args: { state: { ...state, updatePending: true }, error: 'e2ee_restart-required' },
@@ -71,16 +71,9 @@ export const CandidateRecovery: Story = {
   },
 };
 
-/** The console's Devices tab: every device with revoke, and the key update it leaves. */
-export const ConsoleDevices: Story = {
-  render: (args) => (
-    <E2eeDevicesPanel
-      state={args.state}
-      onUpdate={() => {}}
-      onRetry={() => {}}
-      onRevoke={() => {}}
-    />
-  ),
+/** Settings > Encryption, devices: every device with revoke. */
+export const Devices: Story = {
+  render: (args) => <E2eeDevicesPanel state={args.state} onRetry={() => {}} onRevoke={() => {}} />,
 };
 
 export const SettingsEntryAttention: Story = {
@@ -93,7 +86,7 @@ export const SettingsEntryAttention: Story = {
 
 /** Clicking remove opens the same explicit recovery-credential warning as production. */
 export const LastPersonalDevice: Story = {
-  ...ConsoleDevices,
+  ...Devices,
   args: {
     state: {
       ...state,
@@ -211,7 +204,6 @@ export const ReadableDeviceIdentities: Story = {
         ],
       }}
       onRetry={() => {}}
-      onUpdate={() => {}}
       onRevoke={() => {}}
     />
   ),
@@ -271,7 +263,6 @@ export const DeviceIdentitiesBeforeReports: Story = {
         ])
       }
       onRetry={() => {}}
-      onUpdate={() => {}}
       onRevoke={() => {}}
     />
   ),

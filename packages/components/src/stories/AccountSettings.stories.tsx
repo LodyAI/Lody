@@ -288,7 +288,7 @@ export const OwnershipTransfer: Story = {
   },
 };
 
-/** An encrypted workspace owner: transfer opens the encryption console; delete states
+/** An encrypted workspace owner: transfer opens the member settings; delete states
  * that encrypted content cannot be recovered. Open "删除工作区" for the confirmation. */
 export const EncryptedWorkspaceDangerZone: Story = {
   args: {
@@ -297,7 +297,7 @@ export const EncryptedWorkspaceDangerZone: Story = {
     workspaceOwnershipSlot: (
       <CompactRow
         label="转移所有权"
-        helper="在加密控制台的成员页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
+        helper="在「成员」页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
       >
         <Button variant="secondary" size="small" tone="destructive">
           转移…
@@ -447,13 +447,13 @@ export const DesktopPaneEncryptedWorkspace: Story = {
         }}
         onUpdate={() => {}}
         onRetry={() => {}}
-        onOpenConsole={() => {}}
+        onOpen={() => {}}
       />
     ),
     workspaceOwnershipSlot: (
       <CompactRow
         label="转移所有权"
-        helper="在加密控制台的成员页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
+        helper="在「成员」页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
       >
         <Button variant="secondary" size="small" tone="destructive">
           转移…

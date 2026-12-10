@@ -109,7 +109,7 @@ An account owner closed because the identity became unavailable, switched or cha
 
 ## Live ledger updates
 
-An open console can subscribe to the optional cloud ledger-head hint. It ignores
+An open Encryption or Members settings page can subscribe to the optional cloud ledger-head hint. It ignores
 unchanged heads, coalesces pending notifications and reads only suffixes from its
 current host position. The existing reader verifies and publishes those records;
 notification values never become trusted checkpoints. Successful admission also
@@ -189,6 +189,8 @@ The native member controls sign ordinary `SetRole` and capability-1 `RemoveMembe
 ## Automatic personal-device request
 
 Native hosts with automatic pairing start a current-workspace request when an unapproved device opens that workspace. The new device shows the existing 128-bit pairing code (28 characters, and a QR code on a computer). An existing same-account personal device asks for that code, typed, pasted or scanned, and labels the requester's device name as unverified; it signs only a request its host verified under the code, for the workspaces left ticked. A wrong code ends nothing. Later retains a Device requests count in desktop and mobile chrome and resumes the same request. The dialog initially focuses its container, never the authorization button; another open dialog defers presentation. Manual invitation and recovery remain under help. Approval does not bypass the existing reader, ledger or current-key installation.
+
+An approved computer can also add a phone in the reverse direction: **Add a phone** shows a one-time QR code, the phone scans it from its home screen or waiting page inside Lody, and the person allows it on the computer. Scanning signs nothing, and closing the computer's dialog drops the code. See [the decision and phone sequence](../notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#adding-a-phone-from-a-computer-2026-12-10).
 
 The relay announcement is discovery only and never carries the code; the code moves only out of band, so the account pairing MACs keep their 128-bit authentication. See [the coordinator and limits](../../packages/e2ee-client/README.md#automatic-pairing-by-code). Deploy the private discovery relay before clients and update an approving app too. A running background desktop shows a deduplicated generic OS notification and focuses only after its click. This path adds no APNs/FCM wakeup for suspended mobile apps.
 

@@ -304,7 +304,7 @@ export const DeviceApprovalSeveralWorkspacesOnPhone: Story = {
 };
 /** A phone browser: confirm this is your own device, then request access. */
 export const PhoneBrowserConsent: Story = { args: { mode: 'awaiting', browser: true } };
-/** The console's Devices tab entry. */
+/** The add-device card of Settings > Encryption. */
 export const AddDeviceCard: Story = { args: { mode: 'addDevice', form: 'desktop' } };
 
 const themeStyles = stylex.create({

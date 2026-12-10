@@ -278,7 +278,7 @@ describe('mobile encrypted workspace sheet', () => {
     await renderSheet();
     expect(state.reconcilePending).toHaveBeenCalledTimes(1);
     expect(state.onOpenChange).toHaveBeenCalledWith(false);
-    expect(state.onCreated).toHaveBeenCalledWith('recovered', 'ws-recovered');
+    expect(state.onCreated).toHaveBeenCalledWith('recovered');
   });
 
   it('preserves pending intent on timeout, unlocks the sheet, and reuses the same requestId on retry', async () => {
@@ -312,7 +312,7 @@ describe('mobile encrypted workspace sheet', () => {
       await Promise.resolve();
     });
     expect(seenRequestIds).toEqual([saved[0]!.requestId, saved[0]!.requestId]);
-    expect(state.onCreated).toHaveBeenCalledWith('private', 'ws-mobile-claimed');
+    expect(state.onCreated).toHaveBeenCalledWith('private');
   });
 
   it('waits for Convex auth readiness before reconciling a leftover pending request', async () => {
@@ -335,7 +335,7 @@ describe('mobile encrypted workspace sheet', () => {
     await renderSheet();
     expect(state.reconcilePending).toHaveBeenCalledTimes(1);
     expect(state.onOpenChange).toHaveBeenCalledWith(false);
-    expect(state.onCreated).toHaveBeenCalledWith('recovered', 'ws-recovered-auth');
+    expect(state.onCreated).toHaveBeenCalledWith('recovered');
   });
 
   it('enters a workspace whose creation reply arrived during a failing session check once it recovers', async () => {
@@ -386,7 +386,7 @@ describe('mobile encrypted workspace sheet', () => {
     expect(requestIds).toHaveLength(2);
     expect(new Set(requestIds).size).toBe(1);
     expect(state.onOpenChange).toHaveBeenCalledWith(false);
-    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith('private', 'ws-committed');
+    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith('private');
     // Reopening the sheet starts fresh.
     expect(container.textContent).not.toContain('e2ee.create.failed');
     expect(nameField().value).toBe('');

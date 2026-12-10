@@ -259,6 +259,8 @@ function MobileHomeScreenStory({
     <div {...stylex.props(storyViewport.canvas)}>
       <div {...stylex.props(phoneFrame.frame)}>
         <MobileHomeScreen
+          onScanToJoin={fn()}
+          onTodayOpen={crowdedHeader ? fn() : undefined}
           theme={theme}
           workspace={{ id: 'lody', name: workspaceName }}
           workspaceOptions={[

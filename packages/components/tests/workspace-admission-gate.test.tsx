@@ -184,7 +184,11 @@ describe('WorkspaceAdmissionGate', () => {
     expect(button?.textContent).toBe('Pair this device again');
     await act(async () => button!.click());
     expect(navigation.calls).toEqual([
-      { to: '/workspace/e2ee/$workspaceId', params: { workspaceId: 'workspace-1' } },
+      {
+        to: '/workspace/e2ee/$workspaceId',
+        params: { workspaceId: 'workspace-1' },
+        search: { blocked: true },
+      },
     ]);
   });
 
