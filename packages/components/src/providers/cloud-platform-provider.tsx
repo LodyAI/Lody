@@ -200,7 +200,8 @@ export function CloudPlatformProvider({
 
   useEffect(() => {
     if (session.isPending || session.isRetrying || session.isOptimistic) {
-      sessionStore.set({ status: 'loading' });
+      const localAccountId = session.confirmedUnauthenticated ? undefined : session.data?.user?.id;
+      sessionStore.set({ status: 'loading', ...(localAccountId ? { localAccountId } : {}) });
       return;
     }
     const user = session.data?.user;

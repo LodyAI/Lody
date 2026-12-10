@@ -188,6 +188,19 @@ describe('WorkspaceAdmissionGate', () => {
     ]);
   });
 
+  it('explains an encrypted workspace this device cannot open offline instead of routing to control', async () => {
+    navigation.calls.length = 0;
+    fail({ errorType: 'PersonalHostError', awaitingLogin: true });
+    await render();
+    expect(text()).toContain("can't open offline on this device");
+    expect(text()).toContain('Connect to the internet');
+    expect(text()).not.toContain('workspace content');
+    expect(navigation.calls).toEqual([]);
+    const before = store.get(workspaceModeAdmissionRetryAtom);
+    await act(async () => container.querySelector('button')!.click());
+    expect(store.get(workspaceModeAdmissionRetryAtom)).toBe(before + 1);
+  });
+
   it('renders an ordinary workspace under a provisional verdict without mentioning encryption', async () => {
     store.set(workspaceContentModeAtom, {
       accountId: 'account',

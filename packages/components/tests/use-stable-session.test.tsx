@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => {
   });
   return {
     localToken: 'stored-session-token' as string | null,
+    bootstrap: null as { user: { id: string }; updatedAt: number } | null,
     session,
     getSession,
     authClient: createAuthClient(),
@@ -52,7 +53,7 @@ vi.mock('../src/providers/convex-provider', () => ({
 }));
 
 vi.mock('../src/lib/auth-bootstrap', () => ({
-  readAuthBootstrapSnapshot: () => null,
+  readAuthBootstrapSnapshot: () => mocks.bootstrap,
   readStoredAuthToken: () => mocks.localToken,
 }));
 
@@ -71,6 +72,7 @@ describe('useStableSessionInternal', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     mocks.localToken = 'stored-session-token';
+    mocks.bootstrap = null;
     mocks.session.data = {
       session: { id: 'stale-session' },
       user: { id: 'user-1' },
@@ -129,6 +131,22 @@ describe('useStableSessionInternal', () => {
     await act(async () => vi.advanceTimersByTimeAsync(300));
 
     expect(mocks.session.refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the retained account through transport failures but never under a replaced token', async () => {
+    mocks.bootstrap = { user: { id: 'user-1' }, updatedAt: Date.now() };
+    mocks.session.data = null;
+    mocks.session.error = Object.assign(new Error('Client disconnected'), { status: 0 });
+
+    await act(async () => root.render(<Consumer />));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(current).toMatchObject({ isOptimistic: true, data: { user: { id: 'user-1' } } });
+
+    // Another tab signed out and a different account signed in on this browser.
+    mocks.localToken = 'another-account-token';
+    await act(async () => mocks.publishSession());
+    expect(current?.isOptimistic).toBe(false);
+    expect(current?.data?.user).toBeUndefined();
   });
 
   it('does not sign out while a slow startup session retry is still in flight', async () => {

@@ -82,6 +82,7 @@ export function createStableSessionSupervisor(
   const resumeRefetchThrottleMs =
     options.resumeRefetchThrottleMs ?? DEFAULT_SESSION_RESUME_REFETCH_THROTTLE_MS;
   const bootstrapSnapshot = typeof window === 'undefined' ? null : readAuthBootstrapSnapshot();
+  const bootstrapToken = readStoredAuthToken();
   const rawRefetch = (queryParams?: Parameters<AuthSessionSnapshot['refetch']>[0]) =>
     authSession.refetch(queryParams);
 
@@ -288,7 +289,8 @@ export function createStableSessionSupervisor(
     const { data, error } = rawSession;
     const isPending =
       rawSession.isPending || (rawSession.isRefetching && !hasAuthenticatedUser(data));
-    const hasLocalToken = Boolean(readStoredAuthToken());
+    const localToken = readStoredAuthToken();
+    const hasLocalToken = Boolean(localToken);
     const hasRawUser = hasAuthenticatedUser(data);
     const hasUnauthorizedSessionError = isUnauthorizedSessionError(error);
 
@@ -408,8 +410,10 @@ export function createStableSessionSupervisor(
         preserveUntilMs,
         now,
       });
+    // The snapshot names the account of the token it was stored with. Another tab may
+    // have signed a different account in since.
     const optimisticBootstrapSnapshot: AuthBootstrapSnapshot | null =
-      hasLocalToken && bootstrapSnapshot ? bootstrapSnapshot : null;
+      hasLocalToken && localToken === bootstrapToken ? bootstrapSnapshot : null;
     const shouldUseOptimisticBootstrap =
       !shouldUsePreservedSession &&
       !hasRawUser &&

@@ -7467,6 +7467,8 @@
   "e2ee.pairing.cameraDenied": "L'accès à la caméra a été refusé. Autorisez-la dans les réglages du navigateur ou du système, ou saisissez ou collez le code d'association de 28 caractères.",
   "e2ee.verify.cameraDenied": "L'accès à la caméra a été refusé. Autorisez-la dans les réglages du navigateur ou du système, ou comparez le code de sécurité à la main.",
   "e2ee.mode.verifyingAccess": "Vérification de l'accès chiffré pour cet appareil…",
+  "e2ee.mode.offlineUnavailable": "Cet espace de travail chiffré ne peut pas s'ouvrir hors ligne sur cet appareil",
+  "e2ee.mode.offlineUnavailableHelp": "Cet appareil n'a pas d'accès confirmé. Connectez-vous à Internet et Lody vérifiera à nouveau.",
   "e2ee.auto.syncing.keepOpen": "En attente de l'envoi de la clé de sécurité par votre autre appareil. Gardez Lody ouvert sur cet appareil…",
   "billing.yearlySaveBadge": "−20 %",
   "billing.promoOfferTitle": "Remise promotionnelle",

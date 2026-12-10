@@ -926,7 +926,10 @@ describe('CloudPlatformProvider', () => {
     await act(async () => {
       root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
     });
-    expect(seen.at(-1)!.identity.session.get()).toEqual({ status: 'loading' });
+    expect(seen.at(-1)!.identity.session.get()).toEqual({
+      status: 'loading',
+      localAccountId: 'user-a',
+    });
 
     retainWorkspaceModeProof(localStorage, user.id, 'a', {
       workspaceId: 'workspace-cached',

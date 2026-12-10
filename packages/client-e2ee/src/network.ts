@@ -346,7 +346,15 @@ export function makePersonalCloudNetwork(
     return /Could not find public function|ArgumentValidationError/.test(message);
   };
   const guard = Effect.fnUntraced(function* () {
-    if ((yield* currentAccount()) !== scope.accountId) return yield* failure('unauthorized');
+    // An unreachable login never settles. Its waiters end as the same retryable failure as
+    // an unanswered call, so they never hold session work or report access loss.
+    const account = yield* currentAccount().pipe(
+      Effect.timeoutOrElse({
+        duration: requestTimeout,
+        orElse: () => Effect.fail(failure('unavailable')),
+      })
+    );
+    if (account !== scope.accountId) return yield* failure('unauthorized');
     return undefined;
   });
   const guarded = <A>(effect: Effect.Effect<A, BackendError>): Effect.Effect<A, BackendError> =>
