@@ -16,6 +16,7 @@ import {
   BuiltinRuntimeOverridesSchema,
   CustomAcpLaunchSpecSchema,
 } from './message-schemas';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import type { AgentConfigMeta } from './schema';
 
 /**
@@ -146,6 +147,81 @@ export const AgentConfigControlResultSchema = z.discriminatedUnion('ok', [
 ]);
 export type AgentConfigControlResult = z.infer<typeof AgentConfigControlResultSchema>;
 
+/** Half of the channel's result limit: a list must not fail because old Agents had long prompts. */
+export const AgentConfigSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema.extend({
+  sealed: z
+    .string()
+    .min(1579)
+    .max(8 * 1024 * 1024)
+    .regex(/^[A-Za-z0-9_-]+$/),
+});
+
+const exchange = { exchangeId: z.uuid() };
+/**
+ * The encrypted channel protects a request with the workspace key, which every member holds.
+ * An operation therefore travels sealed to a one-time key of the machine, and its outcome
+ * sealed to a one-time key of the requesting device.
+ */
+export const AgentConfigExchangeParamsSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('prepare'), ...exchange }).strict(),
+  z
+    .object({
+      action: z.literal('execute'),
+      ...exchange,
+      operationEnvelope: AgentConfigSecretEnvelopeSchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
+    })
+    .strict(),
+]);
+export type AgentConfigExchangeParams = z.infer<typeof AgentConfigExchangeParamsSchema>;
+
+/** Plain operations are for same-computer IPC only; the encrypted channel refuses them. */
+export const AgentConfigRpcParamsSchema = z.union([
+  AgentConfigExchangeParamsSchema,
+  AgentConfigControlOperationSchema,
+]);
+
+const rpcResult = { type: z.literal('machine/agent-config') };
+export const AgentConfigRpcResultSchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      ...rpcResult,
+      action: z.literal('operation'),
+      outcome: AgentConfigControlResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ...rpcResult,
+      action: z.literal('prepare'),
+      ...exchange,
+      operationKey: RpcSecretPublicKeyV2Schema,
+    })
+    .strict(),
+  z
+    .object({
+      ...rpcResult,
+      action: z.literal('execute'),
+      ...exchange,
+      outcomeEnvelope: AgentConfigSecretEnvelopeSchema,
+    })
+    .strict(),
+]);
+export type AgentConfigRpcResult = z.infer<typeof AgentConfigRpcResultSchema>;
+
+/** Associated data of both envelopes: they open only for this device, machine and exchange. */
+export const agentConfigExchangeContext = (
+  direction: 'operation' | 'outcome',
+  input: { workspaceId: string; machineId: string; requesterDevice: string; exchangeId: string }
+): string =>
+  JSON.stringify([
+    `lody-e2ee-agent-config-${direction}-v1`,
+    input.workspaceId,
+    input.machineId,
+    input.requesterDevice,
+    input.exchangeId,
+  ]);
+
 /** Base URLs only, and only when they cannot carry a credential. */
 const readableEnvValue = (name: string, value: string): string | undefined => {
   if (!/_BASE_URL$/i.test(name)) return undefined;
@@ -197,6 +273,28 @@ export function applyAgentConfigDraft(
     env,
   });
   return row?.key[0] === 'agentConfig' ? (row.value as AgentConfigMeta) : undefined;
+}
+
+/**
+ * A configuration read from the shared document, reduced to what the owner's device accepts.
+ * Optional fields that do not fit are dropped; undefined when a required one does not.
+ */
+export function acceptSharedAgentConfig(config: AgentConfigMeta): AgentConfigMeta | undefined {
+  const { needsReview: _needsReview, ...rest } = config;
+  const candidate: Record<string, unknown> = { ...rest, env: { ...config.env } };
+  if (config.cliType !== 'custom') delete candidate.customAcp;
+  for (;;) {
+    const parsed = AgentConfigDraftSchema.safeParse(candidate);
+    if (parsed.success) return applyAgentConfigDraft(parsed.data, undefined);
+    let dropped = false;
+    for (const { path } of parsed.error.issues) {
+      const [field, name] = path;
+      const owner = field === 'env' ? (candidate.env as Record<string, unknown>) : candidate;
+      const key = String(field === 'env' ? name : field);
+      dropped = (Object.hasOwn(owner, key) && delete owner[key]) || dropped;
+    }
+    if (!dropped) return undefined;
+  }
 }
 
 const publishedConfig = (config: AgentConfigMeta): AgentConfigMeta => {

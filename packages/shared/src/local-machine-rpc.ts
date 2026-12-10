@@ -20,6 +20,7 @@ import { SessionFileRootIdSchema } from './project-path';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
 import {
   MachineGitHostControlOperationSchema,
   MachineGitHostControlResultSchema,
@@ -428,10 +429,10 @@ export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResult
 
 export const SorbetRemoteResultEnvelopeSchema = createAnyRpcSecretEnvelopeSchema(524_288);
 
-function createSealedControlResponseSchema<
-  TType extends string,
-  TEnvelope extends z.ZodTypeAny,
->(type: TType, resultEnvelope: TEnvelope) {
+function createSealedControlResponseSchema<TType extends string, TEnvelope extends z.ZodTypeAny>(
+  type: TType,
+  resultEnvelope: TEnvelope
+) {
   return z.discriminatedUnion('action', [
     z
       .object({
@@ -567,6 +568,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-interaction'),
     params: E2eeAcpInteractionParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/agent-config'),
+    params: AgentConfigRpcParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/credentials-list'),
@@ -1150,6 +1155,7 @@ export const SessionLiveStatusResponseSchema = z.discriminatedUnion('success', [
 export type SessionLiveStatusResponse = z.infer<typeof SessionLiveStatusResponseSchema>;
 
 export const LocalMachineRpcResultSchema = z.union([
+  AgentConfigRpcResultSchema,
   pluginRpcResultSchema,
   E2eeAcpInteractionResultSchema,
   SorbetProvidersResultSchema,

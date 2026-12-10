@@ -225,6 +225,9 @@ import {
   E2EE_ACP_INTERACTION_PROTOCOL_VERSION,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+  MACHINE_AGENT_CONFIG_PROTOCOL_VERSION,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
   E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
@@ -994,6 +997,7 @@ export class MessageHandler {
     ReturnType<typeof import('./e2ee/acp-interaction-owner').createAcpInteractionOwner>
   >;
   private acpInteractionStopping = false;
+  private agentConfigExchanges?: import('./e2ee/agent-config-exchange').AgentConfigExchanges;
 
   private readonly pluginTurnEvents: PluginTurnEvents;
   private machineId: MachineId;
@@ -5247,6 +5251,9 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
+          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+            ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
+            : {}),
           ...(this.sorbetCredentials
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
@@ -8124,6 +8131,9 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
+          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+            ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
+            : {}),
           ...(this.sorbetCredentials
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
@@ -9119,6 +9129,54 @@ export class MessageHandler {
     );
   }
 
+  /** The one place that changes this machine's Agents, for local and encrypted requests alike. */
+  private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
+    const store = getMachineAgentStore(this.workspaceDocument.repo, this.machineId);
+    if (!store) throw new Error('This machine does not own its Agents in this workspace');
+    const outcome = store.control(operation);
+    if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
+    return outcome;
+  }
+
+  async handleEncryptedAgentConfig(
+    request: Extract<LocalMachineRpcRequestValidated, { method: 'machine/agent-config' }>,
+    context: import('./e2ee/feature-rpc').EncryptedFeatureContext
+  ): Promise<LocalMachineRpcResponse> {
+    return await this.getTonboHold().withWork(
+      `e2ee-rpc:${request.method}:${context.requestId}`,
+      async () => {
+        const { params } = request;
+        const { authority } = context;
+        // A plain operation here would be readable by every holder of the workspace key.
+        if (
+          !this.encryptedAttachments ||
+          this.acpInteractionStopping ||
+          !authority ||
+          (params.action !== 'prepare' && params.action !== 'execute')
+        )
+          return { ok: false, error: 'Agent configuration request refused.' };
+        const { AgentConfigExchanges } = await import('./e2ee/agent-config-exchange');
+        this.agentConfigExchanges ??= new AgentConfigExchanges({
+          workspaceId: this.workspaceId,
+          machineId: this.machineId,
+          now: getServerNow,
+          control: (operation) => this.controlMachineAgents(operation),
+        });
+        try {
+          const result = await this.agentConfigExchanges.handle(params, {
+            requesterDevice: context.requesterDevice,
+            isCurrent: () =>
+              !context.signal.aborted && !authority.signal.aborted && authority.isCurrent(),
+          });
+          return { ok: true, result };
+        } catch {
+          // The cause can quote decrypted content.
+          return { ok: false, error: 'Agent configuration request failed.' };
+        }
+      }
+    );
+  }
+
   private async downloadOwnerLocalAttachment(
     request: import('@lody/shared').FileDownloadRequest
   ): Promise<import('@lody/shared').FileDownloadResponse> {
@@ -9756,6 +9814,14 @@ export class MessageHandler {
     switch (request.method) {
       case 'machine/acp-interaction':
         throw new Error('e2ee_feature_unavailable');
+      case 'machine/agent-config':
+        if (request.params.action === 'prepare' || request.params.action === 'execute')
+          throw new Error('e2ee_feature_unavailable');
+        return {
+          type: 'machine/agent-config',
+          action: 'operation',
+          outcome: this.controlMachineAgents(request.params),
+        };
       case 'machine/status':
         return this.executionService.getMachineStatus({
           type: 'machine/status',
@@ -14641,6 +14707,7 @@ export class MessageHandler {
   /** Flush pending ACP updates and tear down session resources. */
   async prepareForShutdown(): Promise<void> {
     this.acpInteractionStopping = true;
+    this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.sessionDispatchWatcher.stop();
     this.executionService.stopCompletionPublication();
@@ -14652,6 +14719,7 @@ export class MessageHandler {
 
   async cleanup(): Promise<void> {
     this.acpInteractionStopping = true;
+    this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.executionService.stopCompletionPublication();
     const inboxShutdown = this.operationCoordinator.recoverStop();

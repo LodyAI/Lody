@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
+  acceptSharedAgentConfig,
   applyAgentConfigDraft,
   applyProviderSetupCancellationToFlock,
   clearProviderRateLimitsFromFlock,
@@ -214,8 +215,9 @@ export class MachineAgentStore {
     const pendingReview = [...this.state.pendingReview];
     const revisions = { ...this.state.revisions };
     let sequence = this.state.sequence;
-    for (const config of found.values()) {
-      if (revisions[config.id] || this.state.deleted.includes(config.id)) continue;
+    for (const candidate of found.values()) {
+      const config = acceptSharedAgentConfig(candidate);
+      if (!config || revisions[config.id] || this.state.deleted.includes(config.id)) continue;
       const row = parseMachineFlockRow(machineFlockKeys.agentConfig(config.id), config);
       if (!row) continue;
       if (isPlainLocalAgent(config, options.localAgentTypes)) this.flock.set(row.key, row.value);

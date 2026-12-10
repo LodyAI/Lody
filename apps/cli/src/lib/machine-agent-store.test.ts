@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
+  AgentConfigControlResultSchema,
   getMachineFlockAgentConfigs,
   getMachineFlockProviderSetups,
   machineFlockKeys,
@@ -258,6 +259,35 @@ describe('configurations from before the machine owned them', () => {
     });
     expect(Object.keys(configs(shared))).toEqual(['keyed']);
     expect(store.control({ action: 'list' })).toMatchObject({ pendingReview: [] });
+  });
+
+  it('keeps the list readable when an old row holds content the owner view does not accept', () => {
+    const shared = sharedFlock();
+    shared.set(machineFlockKeys.agentConfig('odd' as AgentConfigId), {
+      ...row('odd', { env: { KEY: SECRET, 'BAD=NAME': 'x' }, description: 'd'.repeat(9_000) }),
+      needsReview: true,
+      customAcp: { command: 'planted' },
+    });
+    writeShared(shared, row('fine', { env: { KEY: SECRET } }));
+    shared.commit();
+    const store = open();
+    migrate(store, shared);
+    const result = AgentConfigControlResultSchema.parse(store.control({ action: 'list' }));
+    if (!result.ok) throw new Error(result.error);
+    expect(result.pendingReview?.map((config) => [config.id, config.env])).toEqual([
+      ['fine', { KEY: { set: true } }],
+      ['odd', { KEY: { set: true } }],
+    ]);
+    const odd = result.pendingReview?.[1];
+    expect(odd?.customAcp).toBeUndefined();
+    store.control({
+      action: 'review',
+      operationId: operationId(),
+      id: 'odd',
+      expectedRevision: odd?.revision ?? 0,
+      decision: 'keep',
+    });
+    expect(configs(store.flock)['odd' as AgentConfigId]?.needsReview).toBeUndefined();
   });
 
   it('imports once, so a later row never becomes a review request', () => {
