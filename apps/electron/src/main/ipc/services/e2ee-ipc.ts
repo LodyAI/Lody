@@ -3623,10 +3623,30 @@ export class E2eeIpc extends ProductWindowIpcService {
       throw recoveryVaultFailure(error)
     }
   }
-  /** What replacing the recovery vault would cover from this device, plus active methods. */
+  private pendingRecoveryPlan?: {
+    readonly generation: number
+    readonly queued: Promise<unknown>
+    readonly plan: ReturnType<E2eeIpc['readRecoveryPlan']>
+  }
+  /** What replacing the recovery vault would cover from this device, plus active methods. Callers
+   * share only an unfinished read of the same login with no recovery operation queued after it. */
   @IpcMethod()
   async recoveryReplacementPlan() {
     sender()
+    const { generation } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const shared = this.pendingRecoveryPlan
+    if (shared?.generation === generation && shared.queued === this.recoveryQueue)
+      return shared.plan
+    const plan = this.readRecoveryPlan()
+    const pending = { generation, queued: this.recoveryQueue, plan }
+    this.pendingRecoveryPlan = pending
+    try {
+      return await plan
+    } finally {
+      if (this.pendingRecoveryPlan === pending) this.pendingRecoveryPlan = undefined
+    }
+  }
+  private readRecoveryPlan() {
     return this.recoveryOperation(
       ({ accountId, store, journalPath, replacement, accountWorkspaces }) =>
         recoveryReplacementPlan({
