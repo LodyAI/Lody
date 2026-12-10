@@ -221,7 +221,7 @@ const normalizeStopReason = (raw: string | null | undefined): DomainStopReason |
 };
 
 /** Map a V2 `StateUpdate` into a canonical `SessionActivitySnapshot`. */
-export const mapV2StateUpdateToSnapshot = (rawUpdate: v2.StateUpdate): SessionActivitySnapshot => {
+const mapV2StateUpdateToSnapshot = (rawUpdate: v2.StateUpdate): SessionActivitySnapshot => {
   const update = asKnownV2(rawUpdate);
   const background = mapV2BackgroundList(
     'background' in update
@@ -489,6 +489,7 @@ export const mapV2SessionNotification = (
       return [
         {
           kind: 'activity_changed',
+          authority: 'protocol',
           scope,
           snapshot: mapV2StateUpdateToSnapshot(update),
         },

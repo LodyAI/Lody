@@ -32,19 +32,23 @@ export {
   type DomainToolKind,
   type DomainUsageBreakdown,
   type DomainWorktreeProject,
+  type RootSessionScope,
   type SessionScope,
 } from './types';
 
 export {
   INITIAL_SESSION_ACTIVITY_SNAPSHOT,
   areActivitySnapshotsEqual,
+  type AdvisorySessionActivitySnapshot,
   type AgentDomainEvent,
   type BackgroundEntityRef,
+  type DomainActivityChangedEvent,
   type DomainMessagePhase,
   type DomainMessageRole,
   type DomainMessageUpsertedEvent,
   type DomainRpcErrorInfo,
   type DomainStopReason,
+  type IdleSessionActivitySnapshot,
   type SessionActivitySnapshot,
   type SessionActivityState,
   type SubmissionOutcome,

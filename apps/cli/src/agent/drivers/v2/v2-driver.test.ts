@@ -873,6 +873,60 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
     );
   });
 
+  it('settles V2 prompt and updates getNativeWork even when onNativeWorkChanged throws on root state_update', async () => {
+    const turnInserted = createDeferred<void>();
+    const agent = v2
+      .agent({ name: 'v2-callback-throw', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-callback-throw', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-throw-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-throw-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'lody-v2-callback-throw' as SessionId,
+        onNativeWorkChanged: (work) => {
+          if (work === 'background') {
+            throw new Error('native work listener failure');
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const promptPromise = client.prompt(
+          'v2-throw-sess' as ACPSessionId,
+          [{ type: 'text', text: 'run' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turnInserted.resolve();
+            },
+          }
+        );
+        await turnInserted.promise;
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-throw-sess',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'bg-1' }],
+          },
+        });
+
+        const result = await promptPromise;
+        expect(result?.stopReason).toBe('end_turn');
+        expect(client.getNativeWork()).toBe('background');
+      }
+    );
+  });
+
   it.each([
     { detail: 'Keyed prompts are not supported', retriesWithoutKey: true },
     { detail: 'Invalid prompt content', retriesWithoutKey: false },

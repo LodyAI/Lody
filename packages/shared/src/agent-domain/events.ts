@@ -22,6 +22,7 @@ import type {
   DomainToolCallStatus,
   DomainToolKind,
   DomainUsageBreakdown,
+  RootSessionScope,
   SessionScope,
 } from './types';
 
@@ -76,6 +77,33 @@ export type SessionActivitySnapshot =
   | {
       readonly state: 'running' | 'requires_action' | 'unknown';
       readonly usage?: DomainUsageBreakdown;
+      readonly background: readonly BackgroundEntityRef[];
+    };
+
+/** Settled idle activity snapshot returned when an active foreground turn completes. */
+export type IdleSessionActivitySnapshot = Extract<
+  SessionActivitySnapshot,
+  { readonly state: 'idle' }
+>;
+
+/**
+ * Advisory session activity snapshot carried by out-of-band extension notifications
+ * (such as `_lody/session/activity_update`). Expresses coarse foreground activity and
+ * background task presence only — never protocol turn settlement (`stopReason`, `error`, `usage`).
+ */
+export type AdvisorySessionActivitySnapshot =
+  | {
+      readonly state: 'idle';
+      readonly stopReason?: never;
+      readonly error?: never;
+      readonly usage?: never;
+      readonly background: readonly BackgroundEntityRef[];
+    }
+  | {
+      readonly state: 'running' | 'requires_action' | 'unknown';
+      readonly stopReason?: never;
+      readonly error?: never;
+      readonly usage?: never;
       readonly background: readonly BackgroundEntityRef[];
     };
 
@@ -171,6 +199,28 @@ export interface TerminalOutputChunkPayload {
   readonly dataBase64: string;
 }
 
+/**
+ * Discriminated session activity transition:
+ * - `authority: 'protocol'`: authoritative ACP v2 `state_update` (root or child); root `idle`
+ *   snapshots settle an active foreground turn.
+ * - `authority: 'advisory'`: out-of-band extension notification (such as
+ *   `_lody/session/activity_update`); root-only, carries no turn-settlement metadata, and
+ *   updates session activity state without settling foreground turns.
+ */
+export type DomainActivityChangedEvent =
+  | {
+      readonly kind: 'activity_changed';
+      readonly authority: 'protocol';
+      readonly scope: SessionScope;
+      readonly snapshot: SessionActivitySnapshot;
+    }
+  | {
+      readonly kind: 'activity_changed';
+      readonly authority: 'advisory';
+      readonly scope: RootSessionScope;
+      readonly snapshot: AdvisorySessionActivitySnapshot;
+    };
+
 /** Discriminated message upsert variants enforcing role-specific fields. */
 export type DomainMessageUpsertedEvent =
   | {
@@ -211,11 +261,7 @@ export type DomainMessageUpsertedEvent =
  * - Concrete `T`: overwrite the stored field value.
  */
 export type AgentDomainEvent =
-  | {
-      readonly kind: 'activity_changed';
-      readonly scope: SessionScope;
-      readonly snapshot: SessionActivitySnapshot;
-    }
+  | DomainActivityChangedEvent
   | DomainMessageUpsertedEvent
   | {
       readonly kind: 'message_chunk';
