@@ -2182,6 +2182,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (typeof value.brandId !== 'string') return undefined;
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
+  if (value.needsReview === true) config.needsReview = true;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
     if (sessionDefaults) config.sessionDefaults = sessionDefaults;

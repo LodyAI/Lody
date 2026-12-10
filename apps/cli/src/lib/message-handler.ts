@@ -332,6 +332,8 @@ import type {
 } from '@lody/platform';
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
+import { getMachineAgentStore } from './machine-agent-rows';
+import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
 import {
   EXIT_CODE_REMOTE_RESTART,
@@ -684,11 +686,15 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
   deleteLocalProject: boolean;
   providerSetup: boolean;
   localProject: boolean;
+  machineAgents: boolean;
 } {
   let deleteLocalProject = false;
   let providerSetup = false;
   let localProject = false;
+  let machineAgents = false;
   for (const event of events) {
+    // The raw family: a row this version cannot parse still has to be replaced.
+    if (isMachineOwnedSharedFamily(event.key[0])) machineAgents = true;
     const parsed = parseMachineFlockKey(event.key);
     if (parsed?.kind === 'deleteLocalProjectCommand') {
       deleteLocalProject = true;
@@ -704,7 +710,7 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
       providerSetup = true;
     }
   }
-  return { deleteLocalProject, providerSetup, localProject };
+  return { deleteLocalProject, providerSetup, localProject, machineAgents };
 }
 
 function buildMachineCommandSnapshot(
@@ -5490,6 +5496,7 @@ export class MessageHandler {
     impact?: ReturnType<typeof getMachineCommandEventImpact>,
     authoritative = true
   ): void {
+    if (!impact || impact.machineAgents) void this.workspaceDocument.publishMachineAgents();
     if (!impact || impact.deleteLocalProject) void this.processDeleteLocalProjectRequests();
     if (!impact || impact.localProject) {
       void reconcileMissingLocalProjectGitSummaries(
@@ -12891,6 +12898,15 @@ export class MessageHandler {
     dispatchContext.send(response);
   }
 
+  async refreshMachineAgentCapabilities(configId: AgentConfigId): Promise<void> {
+    await this.executionService.refreshMachineAcpCapabilities({
+      type: 'machine/acp-capabilities-refresh',
+      machineId: this.machineId,
+      workspaceId: this.workspaceId,
+      configId,
+    });
+  }
+
   private async handleMachineAcpAuthenticate(
     message: MachineAcpAuthenticateRequestValidated,
     dispatchContext: MessageDispatchContext = this.createRuntimeDispatchContext()
@@ -13707,6 +13723,12 @@ export class MessageHandler {
         ok: false,
         message: 'The session provider configuration is unavailable on this machine.',
       };
+    }
+
+    if (getMachineAgentStore(this.workspaceDocument.repo)) {
+      // Session metadata and request overrides are synced data; only the stored Agent launches.
+      if (!provider) return { ok: false, message: 'The session has no configured agent provider.' };
+      overrides = { titleConfig: overrides?.titleConfig };
     }
 
     const cliType = overrides?.cliType ?? provider?.cliType ?? meta?.cliType;

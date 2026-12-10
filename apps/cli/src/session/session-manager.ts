@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
@@ -1380,6 +1381,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async freezeProfile(config: SessionConfig): Promise<void> {
+    applyMachineAgentLaunch(this.workspaceDocument.repo, this.machineId, config);
     await freezeSessionProfile(
       { workspaceId: this.workspaceId, machineId: this.machineId },
       config,

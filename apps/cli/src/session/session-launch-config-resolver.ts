@@ -1,7 +1,6 @@
 import {
   buildSessionLaunchConfig,
   getMachineFlockAgentConfigs,
-  getMachineFlockDocId,
   getMachineFlockSessionLaunchConfig,
   getSessionLaunchConfigLegacyFields,
   machineFlockKeys,
@@ -16,6 +15,7 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
+import { getMachineAgentStore, openMachineAgentRows } from '@/lib/machine-agent-rows';
 import { formatErrorMessage } from '@/utils/format-error';
 
 type LoggerLike = {
@@ -128,8 +128,12 @@ export function readMachineSessionLaunchSnapshotFromFlock(input: {
   sessionId: SessionId;
   sessionMeta: SessionMeta | undefined;
   agentConfigIdOverride?: AgentConfigId;
+  /** The rows come from the machine's own store; synced session fields may not launch. */
+  machineOwned?: boolean;
 }): MachineSessionLaunchSnapshot {
-  const metaLegacy = getSessionLaunchConfigLegacyFields(input.sessionMeta);
+  const metaLegacy = input.machineOwned
+    ? undefined
+    : getSessionLaunchConfigLegacyFields(input.sessionMeta);
   const agentConfigId = input.agentConfigIdOverride ?? input.sessionMeta?.agentConfigId;
   const rows = readMachineFlockRowsFromFlock(input.flock, {
     prefixes: [
@@ -159,14 +163,13 @@ async function readMachineSessionLaunchSnapshot(input: {
   sessionMeta: SessionMeta | undefined;
   agentConfigIdOverride?: AgentConfigId;
 }): Promise<MachineSessionLaunchSnapshot> {
-  const handle = await input.repo.openFlockDoc(
-    getMachineFlockDocId(input.workspaceId, input.machineId)
-  );
+  const handle = await openMachineAgentRows(input.repo, input.workspaceId, input.machineId);
   return readMachineSessionLaunchSnapshotFromFlock({
     flock: handle.flock,
     sessionId: input.sessionId,
     sessionMeta: input.sessionMeta,
     agentConfigIdOverride: input.agentConfigIdOverride,
+    machineOwned: getMachineAgentStore(input.repo, input.machineId) !== undefined,
   });
 }
 

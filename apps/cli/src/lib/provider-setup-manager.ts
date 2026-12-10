@@ -3,7 +3,6 @@ import {
   encodeAgentAccountProfileConfig,
   deleteMachineFlockRowFromFlock,
   getMachineFlockAgentConfigs,
-  getMachineFlockDocId,
   getMachineFlockProviderSetups,
   findBuiltinAgentOptOutToRetract,
   getMachineFlockProviderSetupCancellations,
@@ -24,6 +23,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 
 import type { SessionExecutionService } from '@/session/session-execution-service';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -315,9 +315,7 @@ export class ProviderSetupManager {
   }
 
   private async readSetups(): Promise<ProviderSetupTask[]> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     return Object.values(
       getMachineFlockProviderSetups(
         readMachineFlockRowsFromFlock(handle.flock, { families: ['providerSetup'] })
@@ -326,9 +324,7 @@ export class ProviderSetupManager {
   }
 
   private async reconcileCancellations(): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const cancellations = Object.values(
       getMachineFlockProviderSetupCancellations(
         readMachineFlockRowsFromFlock(handle.flock, {
@@ -356,9 +352,7 @@ export class ProviderSetupManager {
       machineId: this.machineId,
       logger: this.logger,
       loadFlockSnapshot: async () => {
-        const handle = await this.repo.openFlockDoc(
-          getMachineFlockDocId(this.workspaceId, this.machineId)
-        );
+        const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
         const rows = readMachineFlockRowsFromFlock(handle.flock, {
           families: ['agentConfig', 'providerSetup'],
         });
@@ -383,9 +377,7 @@ export class ProviderSetupManager {
   }
 
   private async readSetup(setupId: AgentConfigId): Promise<ProviderSetupTask | undefined> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(setupId),
@@ -399,9 +391,7 @@ export class ProviderSetupManager {
   }
 
   private async readAgentConfig(setupId: AgentConfigId) {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     return getMachineFlockAgentConfigs(
       readMachineFlockRowsFromFlock(handle.flock, {
         prefixes: [machineFlockKeys.agentConfig(setupId)],
@@ -442,9 +432,7 @@ export class ProviderSetupManager {
   }
 
   private async writeSetup(setup: ProviderSetupTask): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const changed = writeMachineFlockRowToFlock(
       handle.flock,
       {
@@ -459,9 +447,7 @@ export class ProviderSetupManager {
   }
 
   private async deleteSetup(setupId: AgentConfigId): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const changed = deleteMachineFlockRowFromFlock(
       handle.flock,
       machineFlockKeys.providerSetup(setupId),
@@ -473,9 +459,7 @@ export class ProviderSetupManager {
   }
 
   private async publishVerifiedConfig(setupId: AgentConfigId, attempt: number): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(setupId),

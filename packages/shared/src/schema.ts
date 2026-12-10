@@ -236,6 +236,8 @@ export type AgentConfigMeta = {
    * (see resolveAgentBrandId).
    */
   brandId?: AgentBrandId;
+  /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
+  needsReview?: true;
 };
 
 /**
