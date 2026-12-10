@@ -52,13 +52,17 @@ export const isMachineOwnedSharedFamily = (family: unknown): boolean =>
   (OWNED_SHARED_FAMILIES as readonly unknown[]).includes(family);
 
 /** Where an ordinary workspace's Agents live; an encrypted one keeps them beside its replica. */
-export function ensureOrdinaryAgentFile(workspaceId: WorkspaceId, machineId: MachineId): string {
-  const directory = path.join(ensureLodyDataDir(), 'agent-configs');
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+export function ordinaryAgentFile(dataDir: string, workspaceId: string, machineId: string): string {
   const name = createHash('sha256')
     .update(JSON.stringify([workspaceId, machineId]))
     .digest('hex');
-  return path.join(directory, `${name}.json`);
+  return path.join(dataDir, 'agent-configs', `${name}.json`);
+}
+
+export function ensureOrdinaryAgentFile(workspaceId: WorkspaceId, machineId: MachineId): string {
+  const file = ordinaryAgentFile(ensureLodyDataDir(), workspaceId, machineId);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  return file;
 }
 
 const StoredRowSchema = z.object({ key: z.array(z.unknown()), value: z.unknown() });

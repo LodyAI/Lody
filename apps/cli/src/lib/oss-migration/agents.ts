@@ -6,8 +6,10 @@ import {
   type AgentConfigControlOperation,
   type AgentConfigControlResult,
   type AgentConfigMeta,
+  type MachineId,
 } from '@lody/shared';
-import type { Manifest } from './model';
+import { MachineAgentStore, ordinaryAgentFile } from '../machine-agent-store';
+import { rowSchema, type Manifest, type MigrationRow } from './model';
 
 const AGENT_FAMILIES: readonly unknown[] = [
   'agentConfig',
@@ -15,15 +17,40 @@ const AGENT_FAMILIES: readonly unknown[] = [
   'sessionLaunchConfig',
 ];
 
+export const isAgentRow = (row: { key: readonly unknown[] }): boolean =>
+  AGENT_FAMILIES.includes(row.key[0]);
+
+/** The OSS machine's own Agents; undefined when its document still holds them. */
+export function readSourceAgentRows(
+  source: Pick<Manifest, 'sourcePath' | 'sourceWorkspaceId' | 'sourceMachineId' | 'targetMachineId'>
+): MigrationRow[] | undefined {
+  const store = new MachineAgentStore({
+    file: ordinaryAgentFile(source.sourcePath, source.sourceWorkspaceId, source.sourceMachineId),
+    machineId: source.sourceMachineId as MachineId,
+    now: Date.now,
+    importsSharedAgents: true,
+  });
+  if (store.damaged)
+    throw new Error(
+      'The file that holds the OSS Agents is damaged. Restore or remove it. Nothing has been uploaded.'
+    );
+  if (!store.migrated) return undefined;
+  return [...store.flock.scan({ prefix: ['agentConfig'] })].map((row) =>
+    rowSchema.parse({
+      key: row.key,
+      value: { ...(row.value as AgentConfigMeta), machineId: source.targetMachineId },
+    })
+  );
+}
+
 /**
  * Splits a frozen snapshot into what is uploaded and the Agents that only the target machine
- * may store. Commands and keys of an encrypted workspace never enter its shared document.
+ * may store. Commands and keys never enter the shared document.
  */
 export function takeMachineAgents(manifest: Manifest): {
   manifest: Manifest;
   agents: AgentConfigMeta[];
 } {
-  if (manifest.targetContentMode !== 'protected') return { manifest, agents: [] };
   const rows = manifest.flocks.flatMap((flock) => flock.rows);
   const agents = Object.values(
     getMachineFlockAgentConfigs(readMachineFlockRowsFromFlock({ scan: () => rows }))
@@ -31,7 +58,7 @@ export function takeMachineAgents(manifest: Manifest): {
   const flocks = manifest.flocks
     .map((flock) => ({
       ...flock,
-      rows: flock.rows.filter((row) => !AGENT_FAMILIES.includes(row.key[0])),
+      rows: flock.rows.filter((row) => !isAgentRow(row)),
     }))
     .filter((flock) => flock.rows.length > 0);
   return { manifest: { ...manifest, flocks }, agents };
