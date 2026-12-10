@@ -14,6 +14,8 @@ import {
 } from '@lody/shared';
 import * as machineLifecycle from '../src/lib/machine-lifecycle';
 import type { MachineProcessLifecycleAction } from '../src/lib/machine-lifecycle';
+import { bindMachineAgentStore } from '../src/lib/machine-agent-rows';
+import { MachineAgentStore } from '../src/lib/machine-agent-store';
 import { MessageHandler } from '../src/lib/message-handler';
 import { getHostMachineProtocolCapabilities } from '../src/agent/managed-agent-runtime';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
@@ -135,9 +137,13 @@ describe('MessageHandler machine registration', () => {
     await handler.cleanup();
   });
 
-  it.each([false, true])(
-    'writes machine rpc version and workspace capabilities (encrypted=%s)',
-    async (encryptedWorkspace) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [true, true],
+  ])(
+    'writes machine rpc version and workspace capabilities (encrypted=%s, owns its Agents=%s)',
+    async (encryptedWorkspace, ownsAgents) => {
       const logger = createSilentLogger();
       const machineId = 'machine-rpc' as MachineId;
       let storedMeta: MachineMeta | undefined;
@@ -153,6 +159,16 @@ describe('MessageHandler machine registration', () => {
           getDocMeta: async () => (storedMeta ? { meta: storedMeta } : undefined),
         },
       };
+
+      if (ownsAgents)
+        bindMachineAgentStore(
+          workspaceDocument.repo,
+          new MachineAgentStore({
+            file: path.join(tmpdir(), 'lody-registration-test-absent', 'agents.json'),
+            machineId,
+            now: () => 1,
+          })
+        );
 
       const sessionManager = {
         on: vi.fn(),
@@ -253,6 +269,7 @@ describe('MessageHandler machine registration', () => {
         ...(hostCapabilities.piExtensions ? { piExtensions: 1 } : {}),
         acpAuthenticationInteractions: 2,
         acpAuthenticationMethodSelection: 1,
+        ...(ownsAgents ? { machineAgentConfig: 1 } : {}),
         ...(encryptedWorkspace
           ? {
               e2eeAcpInteraction: 2,

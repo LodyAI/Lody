@@ -765,6 +765,8 @@ LODY_AGENT_CONFIG_ID=<id> lody agent-config show
 
 可以以易读文本或 JSON 的方式查看完整配置。
 
+在[端到端加密工作区](/zh/docs/encrypted-workspaces)中，配置保存在所属机器上。只有机器的所有者能使用 `create`、`update` 和 `delete`，并且机器必须在线。`show` 会列出已设置哪些环境变量，但无法显示它们的值。
+
 ### agent-config create
 
 创建一个内置或 registry 类型的 agent config。

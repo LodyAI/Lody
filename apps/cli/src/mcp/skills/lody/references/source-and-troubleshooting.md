@@ -20,6 +20,7 @@
 | Symptom | Resolution |
 | --- | --- |
 | Newly installed CLI models, modes, or `/` commands missing | Refresh capabilities in **Settings -> Agents** or run `lody agent-config refresh-capabilities <idOrName>` on that online machine. |
+| Encrypted workspace: an Agent shows **Needs your review** | The machine's owner opens it in **Settings -> Agents** and chooses **Keep** or **Remove**; it does not run before that. |
 | Built-in `lody` MCP fails to connect inside an agent | Check `<Lody data dir>/logs/mcp-http-<date>.log`. Lody sets `NO_PROXY`/`no_proxy` for loopback, so if a failure never reached `mcp-http-*.log`, an agent-internal or OS-level proxy intercepted localhost. |
 | Renderer stuck loading or local replica cache corrupted | Use **Clear Cache** (`Settings -> Preferences` or `lody app reset-cache`), which clears rebuildable `lody*` caches on next boot while keeping sign-in, preferences, and E2EE custody. Reserve **Hard Reset** (`lody app reset-cache --hard`) for full wipe + sign-out after user confirmation (check unsynced work and E2EE recovery first). |
 | Daemon crash, slow sync, or pending update | Inspect `lody daemon status` and `lody daemon logs -n 50` (logs live under `<Lody data dir>/logs`, default `~/.lody/logs` or `$LODY_DATA_DIR/logs`). Upgrade cleanly via `lody daemon upgrade` + `lody daemon update-status` (waits for idle unless `--immediate`). |
