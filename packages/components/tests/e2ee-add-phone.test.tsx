@@ -1,9 +1,17 @@
 // @vitest-environment jsdom
+import { createStore, Provider } from 'jotai';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeAccountPairingRequestState, E2eeWorkspaceRuntime } from '@lody/platform';
+import { e2eeRecoveryVaultEnabledAtom } from '../src/atoms/settings';
 import { E2eeAddPhoneNotice } from '../src/components/e2ee-add-phone-notice';
+import { E2eeRecoveryNotice } from '../src/components/e2ee-recovery-notice';
+import {
+  E2eeRecoveryHostContext,
+  type RecoveryPlan,
+  type RecoveryPort,
+} from '../src/components/settings/e2ee/recovery-port';
 import { E2eeAddPhoneDialog } from '../src/components/pages/e2ee-add-phone';
 import {
   E2eeAutomaticPairingInbox,
@@ -700,6 +708,38 @@ describe('prompt inside the workspace', () => {
       </ForceDesktopLayoutProvider>
     );
     expect(find('e2ee-add-phone-notice')).toBeNull();
+  });
+  it.each([
+    ['no backup exists', 'missing'],
+    ['the backup cannot be read', 'unreadable'],
+  ])('never shows beside the recovery reminder when %s', async (_, outcome) => {
+    const host = approverHost();
+    const plan = Promise.withResolvers<RecoveryPlan>();
+    const port = { plan: () => plan.promise } as unknown as RecoveryPort;
+    const store = createStore();
+    store.set(e2eeRecoveryVaultEnabledAtom, true);
+    offerAddPhonePrompt(localStorage, 'a1', 'w1');
+    await render(
+      <Provider store={store}>
+        <E2eeRecoveryHostContext.Provider value={{ port }}>
+          <E2eeRecoveryNotice workspaceId="w1" accountId="a1" onSetup={() => {}}>
+            {notice(host, 0)}
+          </E2eeRecoveryNotice>
+        </E2eeRecoveryHostContext.Provider>
+      </Provider>
+    );
+    const prompts = () =>
+      ['e2ee-chat-recovery-notice', 'e2ee-add-phone-notice'].filter((id) => find(id));
+    expect(prompts()).toEqual([]);
+    await act(async () => {
+      if (outcome === 'unreadable') plan.reject(new Error('offline'));
+      else plan.resolve({ hasVault: false, covered: [], methods: [] } as unknown as RecoveryPlan);
+    });
+    if (outcome === 'missing') {
+      expect(prompts()).toEqual(['e2ee-chat-recovery-notice']);
+      await click('e2ee-chat-recovery-dismiss');
+    }
+    expect(prompts()).toEqual(['e2ee-add-phone-notice']);
   });
   it('is finished once a phone was added', async () => {
     const host = approverHost();

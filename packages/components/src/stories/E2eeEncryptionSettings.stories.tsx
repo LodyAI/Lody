@@ -93,8 +93,11 @@ const vault = (status: Parameters<typeof here>[0]) => ({
   uncovered: [],
 });
 const never = () => new Promise<never>(() => {});
-const port = (plan: object): RecoveryPort => ({
-  plan: async () => plan as RecoveryPlan,
+const port = (plan: object | null): RecoveryPort => ({
+  plan: async () => {
+    if (!plan) throw new Error('offline');
+    return plan as RecoveryPlan;
+  },
   securityEvents: async () => [],
   passkeyAvailable: async () => true,
   create: never,
@@ -123,7 +126,8 @@ const teamRuntime = {
 interface HarnessProps {
   page: 'encryption' | 'members' | 'blocked';
   phone?: boolean;
-  plan: object;
+  /** Null when the backup status cannot be read. */
+  plan: object | null;
   rotationRequired?: boolean;
 }
 
@@ -196,7 +200,12 @@ function Harness(props: HarnessProps) {
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="devices">
         <E2eeAddDeviceCard
-          runtime={{ inspectAccountPairing: never, approveAccountPairing: never }}
+          runtime={{
+            accountPairingCode: never,
+            inspectAccountPairing: never,
+            approveAccountPairing: never,
+            declineAccountPairing: never,
+          }}
         />
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="devices">
@@ -298,6 +307,7 @@ export const CannotOpen: Story = {
     plan: { ...vault('verified'), covered: others, uncovered: [here('verified')] },
   },
 };
+export const CannotOpenBackupUnreadable: Story = { args: { page: 'blocked', plan: null } };
 
 const styles = stylex.create({
   pane: {

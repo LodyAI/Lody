@@ -44,6 +44,9 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   a next step to offer. Give every failure card one next step that does something,
   with diagnostics secondary.
   Authorizing this device always opens pairing, never the device list.
+- The encrypted chat landing shows one setup prompt at a time: the recovery reminder leads,
+  and the next prompt is its child. Nothing shows until the first recovery read answers, so
+  a prompt is never replaced while someone uses it.
 - `RecoveryVaultSection` runs over `RecoveryPort` (`recovery-port.ts`) in Settings, on
   `/recovery` and on the page for a workspace that cannot be opened. The last one passes
   `restoreOnly`: restoring leads in every state, including an unreadable plan, with no backup

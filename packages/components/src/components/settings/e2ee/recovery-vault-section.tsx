@@ -353,15 +353,17 @@ type Result =
   | { kind: 'opened'; vaultId: string; count: number }
   | { kind: 'error'; code: string; method?: RecoveryUnlockMethod };
 
-/** This workspace's recovery readiness for the console's getting-started list: true only
- * when recovery is verified, false when it is not yet, undefined when off or unknown. */
+/** `ready` needs a verified backup. `unknown` covers recovery that is off here or cannot be
+ * read; `loading` only the first read of this account and workspace. */
+export type WorkspaceRecoveryReady = 'loading' | 'ready' | 'missing' | 'unknown';
+
 export function useWorkspaceRecoveryReady(
   workspaceId: string | null | undefined,
   accountId?: string | null
-) {
+): WorkspaceRecoveryReady {
   const enabled = useAtomValue(e2eeRecoveryVaultFeatureEnabledAtom);
   const port = useRecoveryPort();
-  const [ready, setReady] = useState<{ scope: string; value: boolean | undefined }>();
+  const [ready, setReady] = useState<{ scope: string; value: WorkspaceRecoveryReady }>();
   const scope = `${accountId ?? ''}:${workspaceId ?? ''}`;
   useEffect(() => {
     if (!enabled || !port || !workspaceId) return;
@@ -373,21 +375,24 @@ export function useWorkspaceRecoveryReady(
         setReady({
           scope,
           value: !plan.hasVault
-            ? false
+            ? 'missing'
             : status === undefined || status.kind === 'unknown'
-              ? undefined
-              : status.kind === 'verified',
+              ? 'unknown'
+              : status.kind === 'verified'
+                ? 'ready'
+                : 'missing',
         });
       },
       () => {
-        if (live) setReady({ scope, value: undefined });
+        if (live) setReady({ scope, value: 'unknown' });
       }
     );
     return () => {
       live = false;
     };
   }, [enabled, port, workspaceId, scope]);
-  return enabled && ready?.scope === scope ? ready.value : undefined;
+  if (!enabled || !port || !workspaceId) return 'unknown';
+  return ready?.scope === scope ? ready.value : 'loading';
 }
 
 type MethodMetaTone = 'neutral' | 'success' | 'warning';

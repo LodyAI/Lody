@@ -97,7 +97,9 @@ export function E2eeRecoveryNotice({
   const recoveryReady = useWorkspaceRecoveryReady(workspaceId, accountId);
   const [dismissed, setDismissed] = useState(() => readDismissed(accountId, workspaceId));
 
-  if (recoveryReady !== false || dismissed) return children ?? null;
+  // Wait for the answer: the next prompt must not appear and then be replaced by this one.
+  if (recoveryReady === 'loading' && !dismissed) return null;
+  if (recoveryReady !== 'missing' || dismissed) return children ?? null;
 
   return (
     <section
