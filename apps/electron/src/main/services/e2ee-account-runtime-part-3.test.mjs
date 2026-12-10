@@ -643,9 +643,12 @@ void test('account-wide pairing runs from the new device request to an installed
   await assert.rejects(Effect.runPromise(newDevice.host.open(f.workspaceId)))
 
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
-  assert.deepEqual(preview.workspaces, [
-    { workspaceId: f.workspaceId, name: 'Synthetic encrypted workspace' }
-  ])
+  const [{ deviceId: previewedDeviceId, ...previewed }] = preview.workspaces
+  assert.equal(preview.workspaces.length, 1)
+  assert.deepEqual(previewed, {
+    workspaceId: f.workspaceId,
+    name: 'Synthetic encrypted workspace'
+  })
   assert.equal(preview.deviceName, 'Synthetic second desktop')
   const result = await Effect.runPromise(
     approving.approveAccountPairing({
@@ -662,6 +665,7 @@ void test('account-wide pairing runs from the new device request to an installed
   // The installed invitation opens the workspace with the new device's own identity.
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
   assert.equal(opened.deviceKind, 'personal')
+  assert.equal(opened.deviceId, previewedDeviceId)
   const approverStatus = await Effect.runPromise(approver.host.status(f.workspaceId))
   assert.notEqual(opened.signingPublicKey, approverStatus.signingPublicKey)
   assert.equal(opened.genesisHash, genesisHash)
