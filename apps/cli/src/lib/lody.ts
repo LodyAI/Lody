@@ -726,6 +726,7 @@ export class Lody {
           workspaceId: this.workspaceId,
           directory: encrypted.repositoryDirectory,
           repo: this.documentManager.repo,
+          engineOwned: this.documentManager.nativeWorkspaceMeta !== null,
           deviceId: async () => (await encrypted.status()).deviceId,
           ready: () => this.documentManager.waitForInitialMetaSync(),
         });

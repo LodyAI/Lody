@@ -70,6 +70,7 @@ export function clearE2eeDeviceNoteDrafts(workspaceId: string): void {
 export async function flushE2eeDeviceNotes(input: {
   workspaceId: string;
   repo: E2eeDeviceNotesRepo;
+  engineOwned?: boolean;
   managementState: () => Promise<E2eeManagementState>;
   /** This device's own label; undefined while the host is still collecting it. */
   selfLabel: () => string | undefined;
@@ -92,7 +93,7 @@ export async function flushE2eeDeviceNotes(input: {
   const writes: E2eeDeviceNoteWrite[] = [...approvals];
   if (self && label) writes.push({ by: 'device', deviceId: self, label });
   if (writes.length > 0) {
-    if (!(await writeE2eeDeviceNotes(input.repo, workspaceId, writes))) return false;
+    if (!(await writeE2eeDeviceNotes(input.repo, workspaceId, writes, input))) return false;
     for (const draft of approvals) {
       const key = draftKey(workspaceId, draft.deviceId);
       localStorage.removeItem(key);

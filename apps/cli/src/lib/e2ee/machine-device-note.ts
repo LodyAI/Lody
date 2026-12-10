@@ -47,6 +47,7 @@ export function startMachineDeviceNote(input: {
   workspaceId: string;
   directory: string;
   repo: E2eeDeviceNotesRepo;
+  engineOwned: boolean;
   deviceId: () => Promise<string>;
   ready: () => Promise<unknown>;
 }): () => void {
@@ -62,9 +63,12 @@ export function startMachineDeviceNote(input: {
       const label = machineDeviceLabel();
       if (!label) return;
       if (
-        await writeE2eeDeviceNotes(input.repo, input.workspaceId, [
-          { by: 'device', deviceId, label },
-        ])
+        await writeE2eeDeviceNotes(
+          input.repo,
+          input.workspaceId,
+          [{ by: 'device', deviceId, label }],
+          input
+        )
       ) {
         mkdirSync(dirname(marker), { recursive: true });
         writeFileSync(marker, deviceId, { mode: 0o600 });

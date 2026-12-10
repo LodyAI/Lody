@@ -58,6 +58,7 @@ export function useE2eeDeviceNotesWriter(): void {
     return startE2eeDeviceNotes({
       workspaceId: runtime.workspaceId,
       repo: runtime.repo,
+      engineOwned: runtime.nativeEngine === true,
       managementState: () => native.managementState!(runtime.workspaceId),
       selfLabel: currentE2eeDeviceLabel,
       mayWrite: () => runtime.shortcutRole?.get() === 'write',

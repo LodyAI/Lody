@@ -69,7 +69,9 @@ fields. The short form of a device ID is its first 8 digits on every surface.
 again. Write an `approved` row only once the verified ledger contains the device. Write
 a `self` row only for this device and only when neither row has a label. Guests cannot
 write. If the write fails, keep the note locally and retry; an approval may cover
-workspaces that are not open, whose notes wait until each is opened.
+workspaces that are not open, whose notes wait until each is opened. Where the native
+engine owns the document, opening it pulls and the engine delivers the commit. That pull
+is time-limited, so a late approver can then replace an earlier approver's row.
 
 The label also fills the existing authenticated `deviceName` of an account pairing
 request (formats-v1 §17.1), so the approval page, the note and the log show one text.

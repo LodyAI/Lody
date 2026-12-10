@@ -98,17 +98,19 @@ export interface E2eeDeviceNotesRepo {
 }
 
 /**
- * Writes each note once and returns true when the server has the document. It reads the
- * remote document first, so an existing row is never replaced; false or a throw means
- * retry later. The caller has already seen every device in its verified ledger.
+ * Writes each note once, after reading the remote document; false or a throw means retry
+ * later. The caller has seen every device in its verified ledger. `engineOwned`: the native
+ * engine pulls on open and delivers commits itself, so loro-repo reports 'no-route'.
  */
 export async function writeE2eeDeviceNotes(
   repo: E2eeDeviceNotesRepo,
   workspaceId: string,
-  writes: readonly E2eeDeviceNoteWrite[]
+  writes: readonly E2eeDeviceNoteWrite[],
+  options: { engineOwned?: boolean } = {}
 ): Promise<boolean> {
   const handle = await repo.openFlockDoc(getE2eeDeviceNotesFlockDocId(workspaceId));
-  if ((await handle.syncOnce()).outcome !== 'synced') return false;
+  const delivered = options.engineOwned ? 'no-route' : 'synced';
+  if ((await handle.syncOnce()).outcome !== delivered) return false;
   handle.flock.txn(() => {
     const notes = readE2eeDeviceNotes(handle.flock);
     for (const write of writes) {
@@ -128,7 +130,7 @@ export async function writeE2eeDeviceNotes(
       handle.flock.put(key, row as never);
     }
   });
-  return (await handle.syncOnce()).outcome === 'synced';
+  return (await handle.syncOnce()).outcome === delivered;
 }
 
 /** The one text format for a device: "iPhone 16 Pro · iOS 26.1", "Chrome · macOS". */

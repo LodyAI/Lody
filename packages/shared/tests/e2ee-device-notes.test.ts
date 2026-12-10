@@ -64,6 +64,14 @@ describe('encrypted workspace device notes', () => {
     expect(await writeE2eeDeviceNotes(repoOf(flock), 'w', writes)).toBe(true);
   });
 
+  it('leaves delivery to the native engine only when the engine owns the document', async () => {
+    const flock = new Flock();
+    const writes = [{ by: 'approver' as const, deviceId: phone, at }];
+    const engine = () => repoOf(flock, ['no-route', 'no-route']);
+    expect(await writeE2eeDeviceNotes(engine(), 'w', writes, { engineOwned: true })).toBe(true);
+    expect(readE2eeDeviceNotes(flock).get(phone)).toMatchObject({ approvedAt: at });
+  });
+
   it('ignores rows another version or a careless writer left', () => {
     const flock = new Flock();
     flock.put(e2eeDeviceNoteKeys.approved(phone), { v: 2, label: 'future', at } as never);
