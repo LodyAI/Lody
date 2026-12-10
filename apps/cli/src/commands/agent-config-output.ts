@@ -7,13 +7,9 @@ export type AgentConfigOutput = Pick<
   'id' | 'machineId' | 'name' | 'agentType' | 'description' | 'prompt' | 'titleGeneration'
 > & {
   envKeys: string[];
-  env?: Record<string, string>;
 };
 
-export function toAgentConfigOutput(
-  config: AgentConfigMeta,
-  showSecrets = false
-): AgentConfigOutput {
+export function toAgentConfigOutput(config: AgentConfigMeta): AgentConfigOutput {
   return {
     id: config.id,
     machineId: config.machineId,
@@ -25,7 +21,6 @@ export function toAgentConfigOutput(
       ? { configOptionValues: config.titleGeneration.configOptionValues }
       : undefined,
     envKeys: Object.keys(config.env).sort(),
-    ...(showSecrets ? { env: { ...config.env } } : {}),
   };
 }
 
