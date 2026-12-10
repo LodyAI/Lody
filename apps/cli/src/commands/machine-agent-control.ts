@@ -53,6 +53,18 @@ export function openMachineAgentControl(args: {
   };
 }
 
+/** Changes this computer's Agents through its running daemon. */
+export const requestOwnMachineAgents =
+  (workspaceId: string, machineId: string) =>
+  (operation: AgentConfigControlOperation): Promise<AgentConfigControlResult> =>
+    requestLocally({
+      workspaceId,
+      machineId,
+      method: 'machine/agent-config',
+      params: operation,
+      timeoutMs: TIMEOUT_MS,
+    });
+
 async function requestLocally(request: LocalMachineRpcRequest): Promise<AgentConfigControlResult> {
   const result = AgentConfigRpcResultSchema.parse(
     await localMachineRpc(request, { timeoutMs: TIMEOUT_MS })
