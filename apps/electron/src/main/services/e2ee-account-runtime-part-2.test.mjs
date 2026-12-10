@@ -15,6 +15,7 @@ import {
   createAccountWorkspace,
   createRequire,
   deferredMember,
+  e2eeIpcDependencies,
   electronIpc,
   fakeKeyDeliveryTimers,
   identityStorage,
@@ -24,6 +25,7 @@ import {
   load,
   makeE2eeCloudClient,
   memberIpcFixture,
+  mkdtemp,
   nativeAccountFixture,
   personalApprovalFixture,
   personalApprovalRequest,
@@ -32,8 +34,11 @@ import {
   randomUUID,
   readFile,
   readdir,
-  test
+  rm,
+  test,
+  tmpdir
 } from './e2ee-account-runtime-test-helpers.mjs'
+import * as recoveryVault from './e2ee-recovery-vault.mts'
 
 void test('prepareDispatch isolates JWT, transport and parse failures from credential authority through the real cloud client', async (t) => {
   for (const hasReader of [false, true]) {
@@ -1780,4 +1785,87 @@ void test('reset while native admission preparation is pending prevents any late
     await outcome
     await f.ipc.keyDeliveryIdle('A', 'team')
   }
+})
+
+void test('windows reading recovery status together share one read, never across a recovery change or another account', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'desktop-recovery-plan-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const identity = { userId: 'acc1', generation: 1 }
+  const vaults = {
+    acc1: { current: 'a'.repeat(64), replacing: 'b'.repeat(64) },
+    acc2: { current: null, replacing: null }
+  }
+  let reads = 0
+  let held = Promise.withResolvers()
+  let started = Promise.withResolvers()
+  const client = (accountId) => ({
+    history: () => Effect.die('unexpected history read'),
+    recoveryVault: () => ({}),
+    recoveryVaultReplacement: () => ({
+      state: () =>
+        Effect.promise(async () => {
+          reads += 1
+          const value = { ...vaults[accountId] }
+          started.resolve()
+          await held.promise
+          return value
+        })
+    }),
+    recoveryVaultAccountWorkspaces: () => Effect.succeed([]),
+    hasRecoveryVault: () => Effect.succeed(true)
+  })
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    ...e2eeIpcDependencies(
+      {
+        desktopE2eeCloudClient: async () => ({
+          accountId: identity.userId,
+          client: client(identity.userId)
+        }),
+        desktopE2eeRecoveryJournalPath: (accountId) => join(directory, `${accountId}.sqlite`)
+      },
+      Object.assign(new EventEmitter(), { id: 1 })
+    ),
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: { getCachedSessionIdentity: () => ({ ...identity }) }
+      })
+    },
+    '../../services/e2ee-recovery-vault.mjs': {
+      ...recoveryVault,
+      abandonAccountVaultReplacement: () =>
+        Effect.sync(() => {
+          vaults.acc1 = { ...vaults.acc1, replacing: null }
+          return { outcome: 'Committed' }
+        })
+    }
+  })
+  const ipc = new E2eeIpc()
+
+  const together = [ipc.recoveryReplacementPlan(), ipc.recoveryReplacementPlan()]
+  const change = ipc.abandonRecoveryReplacement()
+  const afterChange = ipc.recoveryReplacementPlan()
+  held.resolve()
+  assert.deepEqual(
+    (await Promise.all(together)).map((plan) => plan.replacing),
+    [true, true]
+  )
+  assert.equal((await change).outcome, 'Committed')
+  assert.equal((await afterChange).replacing, false)
+  assert.equal(reads, 2)
+
+  vaults.acc1 = { ...vaults.acc1, replacing: 'c'.repeat(64) }
+  const changedElsewhere = await ipc.recoveryReplacementPlan()
+  assert.equal(changedElsewhere.replacing, true, 'a finished read is never reused')
+
+  held = Promise.withResolvers()
+  started = Promise.withResolvers()
+  const previousAccount = ipc.recoveryReplacementPlan()
+  const refused = assert.rejects(previousAccount, /e2ee_account_mismatch/)
+  await started.promise
+  identity.userId = 'acc2'
+  identity.generation += 1
+  const nextAccount = ipc.recoveryReplacementPlan()
+  held.resolve()
+  await refused
+  assert.equal((await nextAccount).hasVault, false)
 })

@@ -335,22 +335,19 @@ export const recoveryReplacementPlan = (
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const state = yield* io.replacement.state()
-      const workspaces = yield* io.accountWorkspaces
+      const [state, workspaces] = yield* Effect.all(
+        [io.replacement.state(), io.accountWorkspaces],
+        { concurrency: 'unbounded' }
+      )
       const local = yield* RecoveryVaultLocalStore
-      const methods =
-        state.current !== null && typeof io.store?.readEntry === 'function'
-          ? yield* readVaultMethods({ vaultId: state.current, store: io.store, local })
-          : undefined
-      const replacingMethods =
-        state.replacing !== null && typeof io.store?.readEntry === 'function'
-          ? yield* readVaultMethods({
-              vaultId: state.replacing,
-              store: io.store,
-              local,
-              isReplacing: true
-            })
-          : undefined
+      const readMethods = (vaultId: string | null, isReplacing: boolean) =>
+        vaultId !== null && typeof io.store?.readEntry === 'function'
+          ? readVaultMethods({ vaultId, store: io.store, local, isReplacing })
+          : Effect.succeed(undefined)
+      const [methods, replacingMethods] = yield* Effect.all(
+        [readMethods(state.current, false), readMethods(state.replacing, true)],
+        { concurrency: 'unbounded' }
+      )
       // One workspace whose identity cannot be read right now (a removal still erasing, a
       // busy lease, a failed close) is shown as unknown and not acted on; it must not take
       // the whole plan, and with it every other workspace's controls, down with it.
