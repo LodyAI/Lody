@@ -287,7 +287,6 @@ type PlaintextShareConsent = {
   confirmation?: {
     requestId: string;
     sessionIds: string[];
-    deliveryPublicKey: string;
     deliveryXWingPublicKey?: string;
   };
 };
@@ -323,7 +322,6 @@ export function useSessionShareManagement(
   confirmation?: {
     requestId: string;
     sessionIds: string[];
-    deliveryPublicKey: string;
     deliveryXWingPublicKey?: string;
   }
 ) {
@@ -404,7 +402,6 @@ export function useSessionShareManagement(
     userId,
     selectedSetKey(selected),
     confirmation?.requestId,
-    confirmation?.deliveryPublicKey,
     confirmation?.deliveryXWingPublicKey,
   ]);
   const currentPublication = useRef({ scopeKey: '', entry, candidateIds, selected });
@@ -541,7 +538,7 @@ export function useSessionShareManagement(
       const origin = new URL(
         createSessionShareUrl('validation', secret, import.meta.env.VITE_SESSION_SHARE_ORIGIN)
       ).origin;
-      // Version 2 (X-Wing) when the CLI offered its key and this client has WebAssembly.
+      // X-Wing only; a request without it fails here instead of falling back to RSA.
       value.delivery = await encryptShareDeliveryForRequest(
         requestConfirmation,
         requestConfirmation.requestId,
