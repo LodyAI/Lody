@@ -108,12 +108,12 @@ export function createEncryptedDispatchLegacy(options: {
       },
     });
   };
-  const channel = (prepared: E2eePreparedDispatch) =>
+  const channel = (requesterDevice: string) =>
     Effect.gen(function* () {
-      if (closed || (device && device !== prepared.requesterDevice))
+      if (closed || (device && device !== requesterDevice))
         return yield* Effect.fail(new Error('e2ee_rpc_closed'));
       if (!flight) {
-        device = prepared.requesterDevice;
+        device = requesterDevice;
         flight = yield* Effect.forkIn(
           Effect.gen(function* () {
             const client = observeAppends(
@@ -124,7 +124,7 @@ export function createEncryptedDispatchLegacy(options: {
             );
             return yield* makeEncryptedStreamsChannel<Call, Reply>({
               workspaceId: options.workspaceId,
-              requesterDevice: prepared.requesterDevice,
+              requesterDevice,
               client,
               acceptResponse: async (original, call, frame) => {
                 if (call.kind === 'dispatch')
@@ -144,7 +144,10 @@ export function createEncryptedDispatchLegacy(options: {
       return yield* Fiber.join(selected).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
-            if (flight === selected) flight = undefined;
+            if (flight === selected) {
+              flight = undefined;
+              device = undefined;
+            }
           })
         )
       );
@@ -303,7 +306,7 @@ export function createEncryptedDispatchLegacy(options: {
           if (closed) return yield* Effect.fail(new Error('e2ee_rpc_closed'));
           if (signal?.aborted) return yield* Effect.fail(new Error('e2ee_rpc_aborted'));
           entered = true;
-          const client = yield* channel(original);
+          const client = yield* channel(original.requesterDevice);
           if (closed) return yield* Effect.fail(new Error('e2ee_rpc_closed'));
           if (signal?.aborted) return yield* Effect.fail(new Error('e2ee_rpc_aborted'));
           if (options.admitSend)
@@ -466,6 +469,10 @@ export function createEncryptedDispatchLegacy(options: {
         request: requestFeature,
         supportsRemoteControl,
       }),
+    warm: async (requesterDevice: string) => {
+      if (closed || !/^[0-9a-f]{64}$/.test(requesterDevice)) return;
+      await Effect.runPromise(channel(requesterDevice));
+    },
     close: async () => {
       closed = true;
       controller.abort();
