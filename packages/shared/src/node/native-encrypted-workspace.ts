@@ -478,6 +478,16 @@ const ignoreProtectionBlockedRpcError = (cause: unknown): void => {
   throw cause;
 };
 
+async function retireNativeWriter(
+  client: RepoClient,
+  workspaceId: string,
+  writer: string
+): Promise<void> {
+  setNativeWriterState(client, workspaceId, 'retired');
+  await client.keyringHoldSealing(workspaceId, writer).catch(ignoreProtectionBlockedRpcError);
+  await client.keyringRemoveSigner(workspaceId, writer).catch(ignoreProtectionBlockedRpcError);
+}
+
 /**
  * Removes one local identity from the namespace after its durable removal receipt.
  * Member removal drops the namespace. Device revocation retires the identity's
@@ -506,13 +516,7 @@ export async function removeNativeLocalIdentity(options: {
           ? handle.retireWriter()
           : (async () => {
               const { client } = await options.connect();
-              setNativeWriterState(client, workspaceId, 'retired');
-              await client
-                .keyringHoldSealing(workspaceId, options.writer)
-                .catch(ignoreProtectionBlockedRpcError);
-              await client
-                .keyringRemoveSigner(workspaceId, options.writer)
-                .catch(ignoreProtectionBlockedRpcError);
+              await retireNativeWriter(client, workspaceId, options.writer);
             })()
       ).then(
         () => undefined,
@@ -552,11 +556,7 @@ export async function attachNativeEncryptedWorkspace(
       setHalted: () => Promise.resolve(),
       haltSealing: () => Promise.resolve(),
       wipe: () => wipeNativeNamespace(options),
-      retireWriter: async () => {
-        setNativeWriterState(client, workspaceId, 'retired');
-        await client.keyringHoldSealing(workspaceId, options.writer);
-        await client.keyringRemoveSigner(workspaceId, options.writer);
-      },
+      retireWriter: () => retireNativeWriter(client, workspaceId, options.writer),
       decideRevocation: (stillCurrent) =>
         options.identities.decideRevocation(options.writer, stillCurrent),
       close: () => {},
@@ -895,12 +895,7 @@ export async function attachNativeEncryptedWorkspace(
         await wipeNativeNamespace(options);
       });
     },
-    retireWriter: () =>
-      run(async () => {
-        setNativeWriterState(client, workspaceId, 'retired');
-        await client.keyringHoldSealing(workspaceId, options.writer);
-        await client.keyringRemoveSigner(workspaceId, options.writer);
-      }),
+    retireWriter: () => run(() => retireNativeWriter(client, workspaceId, options.writer)),
     decideRevocation: (stillCurrent) =>
       options.identities.decideRevocation(options.writer, stillCurrent),
     close: stopServing,

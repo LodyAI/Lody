@@ -2342,4 +2342,146 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(await pullNativeRooms(b.client, ws, [META_ROOM])).toBe(true);
     expect(await metaB.readDocFresh(docId)).toBeUndefined();
   }, 60_000);
+
+  it('removeNativeLocalIdentity ignores real-host protection_blocked on abortedHandle and unconfigured handle when !wipe, while propagating non-protection_blocked errors', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl, { kind: 'personal' });
+    const unconfiguredWs = 'ws-e2ee-unconfigured-retire';
+    const otherWriter = `machine:${Buffer.from(publicKey(seeds.b)).toString('hex')}`;
+    const identities = nativeLocalIdentities(a.dataDir, unconfiguredWs);
+    await identities.record(otherWriter);
+    await identities.record(a.writer);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const aborted = await attachNativeEncryptedWorkspace({
+      client: a.client,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => ({ mayWrite: true }),
+      pendingWipe: memoryWipe(),
+      identities,
+      signal: preAborted.signal,
+    });
+
+    await removeNativeLocalIdentity({
+      workspaceId: unconfiguredWs,
+      reason: 'device_revoked',
+      handle: aborted,
+      dataDir: a.dataDir,
+      writer: a.writer,
+      stillCurrent: async (writers) => writers.includes(otherWriter),
+      connect: async () => ({ client: a.client }),
+    });
+    expect(await identities.list()).toEqual([otherWriter]);
+
+    await identities.record(a.writer);
+    const failedAttachHandle = await attachNativeEncryptedWorkspace({
+      client: a.client,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => {
+        throw new Error('account_locked');
+      },
+      pendingWipe: memoryWipe(),
+      identities,
+      onInstallFailure: () => {},
+      scheduleRetry: () => () => {},
+      webSocket: false,
+    });
+
+    await removeNativeLocalIdentity({
+      workspaceId: unconfiguredWs,
+      reason: 'device_revoked',
+      handle: failedAttachHandle,
+      dataDir: a.dataDir,
+      writer: a.writer,
+      stillCurrent: async (writers) => writers.includes(otherWriter),
+      connect: async () => ({ client: a.client }),
+    });
+    expect(await identities.list()).toEqual([otherWriter]);
+
+    await identities.record(a.writer);
+    const closedClient = await connectEngine(a.dataDir, { queueWhileReconnecting: false });
+    await closedClient.close();
+    const abortedOnClosed = await attachNativeEncryptedWorkspace({
+      client: closedClient,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => ({ mayWrite: true }),
+      pendingWipe: memoryWipe(),
+      identities,
+      signal: preAborted.signal,
+    });
+    await expect(
+      removeNativeLocalIdentity({
+        workspaceId: unconfiguredWs,
+        reason: 'device_revoked',
+        handle: abortedOnClosed,
+        dataDir: a.dataDir,
+        writer: a.writer,
+        stillCurrent: async (writers) => writers.includes(otherWriter),
+        connect: async () => ({ client: closedClient }),
+      })
+    ).rejects.toThrow();
+
+    await identities.record(a.writer);
+    const storageFailClient = Object.assign(Object.create(a.client), {
+      keyringRemoveSigner: async () => {
+        throw new RepoRpcError('storage', 'retire_storage_error');
+      },
+    }) as RepoClient;
+    const handleWithStorageError = await attachNativeEncryptedWorkspace({
+      client: storageFailClient,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => {
+        throw new Error('account_locked');
+      },
+      pendingWipe: memoryWipe(),
+      identities,
+      onInstallFailure: () => {},
+      scheduleRetry: () => () => {},
+      webSocket: false,
+    });
+    await expect(
+      removeNativeLocalIdentity({
+        workspaceId: unconfiguredWs,
+        reason: 'device_revoked',
+        handle: handleWithStorageError,
+        dataDir: a.dataDir,
+        writer: a.writer,
+        stillCurrent: async (writers) => writers.includes(otherWriter),
+        connect: async () => ({ client: storageFailClient }),
+      })
+    ).rejects.toThrow(/retire_storage_error/);
+  }, 60_000);
 });
