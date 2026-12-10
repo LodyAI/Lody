@@ -1,3 +1,4 @@
+import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import { recoveryHistoryBatcher } from '../../services/e2ee-recovery-history.mjs'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import {
@@ -1867,7 +1868,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       current = Object.assign(holder, {
         pairing: makeDesktopAccountPairingHost({
           accountId,
-          deviceName: hostname().slice(0, 128) || 'Lody desktop',
+          deviceName:
+            formatE2eeDeviceLabel({
+              name: hostname(),
+              os: { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform as string],
+              osVersion: process.getSystemVersion?.()
+            }) ?? 'Lody desktop',
           db: openPairingDatabase(path),
           // Resolve the live client per call: a sign-out, switch or reset closes the
           // client this account had, and a cached one would fail every later call.

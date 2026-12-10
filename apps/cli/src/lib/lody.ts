@@ -151,6 +151,7 @@ export class Lody {
   private startingEncryptedHost?: PluginRuntime;
   private encryptedPlugin?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
+  private stopDeviceNote?: () => void;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
   private startReceipt?: Promise<void>;
   private clientLossReceipt?: ReturnType<typeof daemonLossObserver.register>;
@@ -717,6 +718,18 @@ export class Lody {
       (sessionId) => this.runtime.resolveSessionExecutionScope(sessionId)
     );
     this.documentManager.ensureMachineFlockDocJoined(this.machineId, { reason: 'lody-start' });
+    const encrypted = this.encryptedWorkspace;
+    if (encrypted && !this.cleanedUp) {
+      const { startMachineDeviceNote } = await import('./e2ee/machine-device-note');
+      if (!this.cleanedUp)
+        this.stopDeviceNote = startMachineDeviceNote({
+          workspaceId: this.workspaceId,
+          directory: encrypted.repositoryDirectory,
+          repo: this.documentManager.repo,
+          deviceId: async () => (await encrypted.status()).deviceId,
+          ready: () => this.documentManager.waitForInitialMetaSync(),
+        });
+    }
     this.sorbetStoreMirror.start();
   }
 
@@ -896,6 +909,7 @@ export class Lody {
 
   cleanup = async () => {
     this.cleanedUp = true;
+    this.stopDeviceNote?.();
     this.sorbetStoreMirror.stop();
     if (this.builtinAgentConfigRetryTimer) {
       clearTimeout(this.builtinAgentConfigRetryTimer);

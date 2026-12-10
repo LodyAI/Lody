@@ -25,7 +25,7 @@ import { nativeCustody, type NativeKekBridge } from './native-custody';
 import { nativeKekBridge } from './native-bridge';
 import { nativeIrohPort } from './iroh-bridge';
 
-/** The unverified label an approving device shows for this phone. */
+/** Shown by an approving device until the native shell has reported its model. */
 const mobileDeviceName = () => {
   const platform = Capacitor.getPlatform();
   return platform === 'ios' ? 'Lody iOS' : platform === 'android' ? 'Lody Android' : 'Lody mobile';
@@ -38,8 +38,10 @@ export function mobilePersonalHost(
   client: PersonalCloudConnection['client'],
   run: PersonalEntryOptions['run'],
   plugin: NativeKekBridge | undefined = nativeKekBridge(),
-  /** Owning tests only: inject the account-pairing key-delivery retry clock. */
-  testing: {
+  options: {
+    /** This phone's model and OS, once the native shell has reported them. */
+    deviceLabel?: () => string | undefined;
+    /** Owning tests only: inject the account-pairing key-delivery retry clock. */
     keyDeliveryRetry?: NonNullable<PersonalEntryOptions['accountPairing']>['keyDeliveryRetry'];
     snapshotRoutes?: PersonalCloudConnection['snapshotRoutes'];
   } = {},
@@ -59,7 +61,7 @@ export function mobilePersonalHost(
   const stores = new Map<string, ReturnType<typeof makePersonalAccountPairingStore>>();
   const pairingPorts = makePersonalCloudAccountPairingPorts({
     ...connection,
-    ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+    ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
   });
   const creations = new Map<string, ReturnType<typeof portableCreation>>();
   const pendingNames = new Map<string, string>();
@@ -72,7 +74,7 @@ export function mobilePersonalHost(
         namespace: 'mobile',
         protection: 'os-keystore',
         client,
-        ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+        ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
         custody: (binding, databaseName) => {
           const bridge = plugin;
           if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
@@ -100,7 +102,7 @@ export function mobilePersonalHost(
           ...input,
           platformNamespace: 'mobile',
           client,
-          ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+          ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
         },
         {
           protection: 'os-keystore',
@@ -131,6 +133,7 @@ export function mobilePersonalHost(
       },
       relay: pairingPorts.relay,
       deviceName: mobileDeviceName(),
+      deviceLabel: options.deviceLabel ?? (() => undefined),
       appendRecord: pairingPorts.appendRecord,
       historyBatch: pairingPorts.historyBatch,
       appendRecordsBatch: pairingPorts.appendRecordsBatch,
@@ -148,7 +151,7 @@ export function mobilePersonalHost(
           ? { joinSource: pairingPorts.requester.joinSource }
           : {}),
       },
-      ...(testing.keyDeliveryRetry ? { keyDeliveryRetry: testing.keyDeliveryRetry } : {}),
+      ...(options.keyDeliveryRetry ? { keyDeliveryRetry: options.keyDeliveryRetry } : {}),
     },
     ledgerRecords: (accountId, offer) => (view) =>
       Effect.scoped(

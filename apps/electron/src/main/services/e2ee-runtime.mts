@@ -1964,6 +1964,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             mayRotate,
             devices: [...state.devices.values()].map((entry) => ({
               key: transportKeyHex(entry),
+              deviceId: hex(entry.deviceId.toBytes()),
               kind: entry.kind,
               cryptoUserId: hex(
                 state.members.get(hex(entry.membershipId.toBytes()))!.userId.toBytes()

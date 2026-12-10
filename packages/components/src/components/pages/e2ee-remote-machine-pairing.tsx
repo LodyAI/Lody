@@ -1,3 +1,4 @@
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import {
   isLocalStorageFailure,
   isRequestUnavailable,
@@ -205,6 +206,8 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     if (!session) return;
     const summary = preview?.summary ?? '';
     void run(async (currentGen) => {
+      // The command carries no machine name; the machine adds its own after it joins.
+      rememberE2eeDeviceApproval([{ workspaceId, deviceId: preview?.material?.deviceId }]);
       try {
         await approve(workspaceId, session.pairingSessionId, summary);
       } catch (cause) {

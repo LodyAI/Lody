@@ -1,3 +1,5 @@
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
+import { deviceIdOf } from '@lody/e2ee-core/protocol';
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { seatBillingErrorKey } from './billing-errors';
 import {
@@ -22,7 +24,11 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { getAppShareUrl } from '@/lib/app-location';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { generateMemberLinkSecret, verifyMemberJoinRequestMac } from '@lody/e2ee-client/member';
+import {
+  decodeMemberKeyPackage,
+  generateMemberLinkSecret,
+  verifyMemberJoinRequestMac,
+} from '@lody/e2ee-client/member';
 import {
   deleteMemberInviteLinkSecret,
   memberJoinPath,
@@ -198,6 +204,15 @@ const deviceFingerprint = (key: string) =>
     .slice(0, 16)
     .toUpperCase()
     .replace(/(.{4})(?=.)/g, '$1 ');
+
+/** For the device note only: admission decodes and verifies the package again in the host. */
+const joiningDeviceId = (keyPackageHex: string): string | undefined => {
+  try {
+    return bytesToHex(deviceIdOf(decodeMemberKeyPackage(keyPackageHex).request.keyBundle));
+  } catch {
+    return undefined;
+  }
+};
 
 export const memberInvitationUrl = (offer: E2eeMemberOffer, linkSecret?: string) =>
   getAppShareUrl(memberJoinPath(offer, linkSecret));
@@ -377,7 +392,9 @@ function TeamSession({
               : 'e2ee.team.error.actionNetwork';
       if (current()) {
         const billingKey =
-          error instanceof MemberLimitReached ? 'e2ee.team.memberLimit' : seatBillingErrorKey(error);
+          error instanceof MemberLimitReached
+            ? 'e2ee.team.memberLimit'
+            : seatBillingErrorKey(error);
         setMessage(
           t(
             billingKey ??
@@ -663,6 +680,10 @@ function TeamSession({
                           return;
                         setApproving(request.requestId);
                         let admitted = false;
+                        // A join request names no device; the new device adds its own name.
+                        rememberE2eeDeviceApproval([
+                          { workspaceId, deviceId: joiningDeviceId(request.keyPackageHex) },
+                        ]);
                         try {
                           const result = await runtime.approveMemberJoin!(
                             workspaceId,

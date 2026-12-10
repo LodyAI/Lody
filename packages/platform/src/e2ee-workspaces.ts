@@ -154,7 +154,10 @@ export interface E2eeManagementState {
   readonly updateInProgress?: boolean;
   readonly recoveryIssue?: 'candidate-unavailable';
   readonly devices: readonly {
+    /** Transport public key: the handle revoke commands take. Never shown as the device ID. */
     key: string;
+    /** Ledger deviceId, lowercase hex: what people see and what device notes are keyed by. */
+    deviceId?: string;
     kind: 'personal' | 'machine' | 'recovery';
     /** Account display lookup key derived from this device's verified ledger member. */
     cryptoUserId?: string;
@@ -365,9 +368,13 @@ export interface E2eeWorkspaceRuntime
     pairingSessionId: string
   ): Promise<import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2>;
   /** Prepare public same-user machine evidence; this never admits the device. */
-  prepareLocalAgent?(
-    workspaceId: string
-  ): Promise<{ pairingSessionId: string; protection: 'os-keystore' | 'file'; admitted: boolean }>;
+  prepareLocalAgent?(workspaceId: string): Promise<{
+    pairingSessionId: string;
+    protection: 'os-keystore' | 'file';
+    admitted: boolean;
+    /** The machine's ledger deviceId, lowercase hex. */
+    deviceId?: string;
+  }>;
   /** Explicit approval only; retries reconcile the persisted original ledger record. */
   admitLocalAgent?(
     workspaceId: string,

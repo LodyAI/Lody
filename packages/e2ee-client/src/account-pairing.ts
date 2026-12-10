@@ -456,7 +456,7 @@ export interface AccountPairingPreview {
   approximateLocation: string | null;
   requestedAt: number;
   expiresAt: number;
-  workspaces: { workspaceId: string; name: string }[];
+  workspaces: { workspaceId: string; name: string; deviceId: string }[];
   unavailable: { workspaceId: string; name: string }[];
 }
 export interface AccountPairingApproval {
@@ -1154,6 +1154,7 @@ export function makeAccountPairing(input: {
                 preview.workspaces.push({
                   workspaceId: workspace.workspaceId,
                   name: workspace.name,
+                  deviceId: hex(rowDeviceId(item)),
                 });
               else {
                 const hint = found.relayed?.workspaces.find(

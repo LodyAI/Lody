@@ -194,26 +194,24 @@ The relay announcement is discovery only and never carries the code; the code mo
 
 The [member display directory decision](../notes/implemented/feature/2026-10-26-e2ee-member-profile-directory.md) keeps account/device labels separate from verified ledger authority.
 
-The Devices tab joins each host-verified device's crypto user ID to the optional account
-profile directory and its original signing public key to a display profile. It shows owner avatar/name,
-device name/model, client kind, OS/version and available Lody version; the full public key
-and machine ID remain expandable details. Unknown owners and legacy profiles keep explicit
-fallbacks. Browser compatibility UA versions never establish a real OS version or hardware
-model. Native iPhone identifiers use an explicit known-model lookup; unknown identifiers
-remain unchanged. These self-reported labels grant no authority.
+Device names come from the workspace's encrypted [device notes](../../specs/e2ee/device-notes.md),
+keyed by the ledger deviceId. The Spec owns the format, precedence and approval paths. The
+Devices tab, change log and revoke confirmation show the note and its approval time beside
+the device ID. Without a note, this device's own row uses what this host collects, a machine
+row uses its name and OS from the workspace machine directory (matched by ledger machine ID),
+and any other row shows its ledger type and ID. The account directory supplies only owner
+names and avatars. Browser compatibility UA versions never establish a real OS version or
+hardware model; native iPhone identifiers use an explicit known-model lookup.
 
-Updated personal clients report only their current admitted device when the encrypted
-workspace security state opens, including after native app info arrives. Daemons report their
-own hostname, kernel platform/version and CLI version through the existing cloud adapter.
-The hosted device projection stores the bounded optional display fields, separately from
-ledger originals and Flock metadata. Reopening backfills old records without re-pairing.
-Failed or older endpoints preserve ledger reads and original revoke behavior; an endpoint
-without the report mutation is logged once and not retried until the profile or scope changes.
+Approval surfaces call `rememberE2eeDeviceApproval` with the label they showed. The writer
+mounted with the workspace turns waiting approvals into notes once the verified ledger has
+the device, and adds this device's own name once. The standalone console page has no open
+workspace, so it shows IDs.
 
-The row marked as this device always shows the profile this host collects locally, so it does
-not wait for a report round trip. A machine row without a stored profile uses that machine's
-name, OS and CLI version from the workspace machine directory, matched by its ledger machine ID.
-No other row borrows local or machine data. A row with nothing to show keeps the owner and device
-kind as its title; "details unavailable" and a missing OS version appear only in its expanded
-details. This component
+Clients and daemons still report a display profile to the hosted device projection for older
+clients. It is not read as a device name. Failed or older endpoints preserve ledger reads and
+original revoke behavior; an endpoint without the report mutation is logged once and not
+retried until the profile or scope changes.
+
+This component
 coverage does not establish native hardware/plugin, installed app or deployed backend acceptance.

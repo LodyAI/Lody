@@ -1,3 +1,4 @@
+import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
 import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
@@ -26,7 +27,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { RouteMessage } from '@/components/route-message';
 import { E2eeDevicesPanel } from '@/components/settings/e2ee/security-panel';
-import { useLocalDeviceProfile } from '@/components/settings/e2ee/security-state';
+import { useLocalDeviceLabel } from '@/components/settings/e2ee/security-state';
 import { useE2eeRecoverySection } from '@/components/settings/e2ee/recovery-host';
 import { useRecoveryPort } from '@/components/settings/e2ee/recovery-port';
 import {
@@ -140,8 +141,9 @@ function StandaloneDevicesSection({
   const [state, setState] = useState<E2eeManagementState>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
-  const localProfile = useLocalDeviceProfile();
+  const localLabel = useLocalDeviceLabel();
   const machines = useAtomValue(getMachineMetaMapAtom);
+  const notes = useE2eeDeviceNotes(workspaceId);
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -182,7 +184,8 @@ function StandaloneDevicesSection({
     <E2eeDevicesPanel
       state={state}
       directory={directory}
-      localProfile={localProfile}
+      notes={notes}
+      localLabel={localLabel}
       machines={machines}
       busy={busy}
       error={error}
@@ -228,6 +231,7 @@ export function E2eeWorkspaceConsole({
   const workspaces = usePlatformWorkspaces();
   const accountId = useE2eeAccountId();
   const port = platform.e2eeWorkspaces;
+  const deviceNotes = useE2eeDeviceNotes(workspaceId);
   const navigate = useNavigate();
   const clearWorkspace = useSetAtom(setWorkspaceContextAtom);
   const setRuntimeInitializing = useSetAtom(runtimeInitializingAtom);
@@ -1238,6 +1242,7 @@ export function E2eeWorkspaceConsole({
       failure={current?.failure ?? null}
       unavailable={!port || !accountId}
       memberProfiles={authenticated && directory?.scope === scope ? directory.profiles : undefined}
+      deviceNotes={deviceNotes}
       diagnostics={diagnostics}
       onRepairLocal={() => {
         if (!accountId) return;

@@ -1,3 +1,4 @@
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import * as stylex from '@stylexjs/stylex';
 import { Result } from 'effect';
@@ -699,6 +700,10 @@ export function E2eeAccountPairingApprove(props: {
               disabled={busy || selected.size === 0}
               onClick={() =>
                 void run(async () => {
+                  rememberE2eeDeviceApproval(
+                    phase.preview.workspaces.filter((item) => selected.has(item.workspaceId)),
+                    phase.preview.deviceName
+                  );
                   const result = await runtime.approveAccountPairing!({
                     pairingString: phase.pairingString,
                     requestId: phase.preview.requestId,

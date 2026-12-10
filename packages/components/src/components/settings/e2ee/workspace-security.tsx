@@ -7,7 +7,8 @@ import { useWorkspaceRecoveryReady } from './recovery-vault-section';
 import { useE2eeRecoverySection } from './recovery-host';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { E2eeAttentionRows, E2eeDevicesPanel, E2eeSecurityPanel } from './security-panel';
-import { useMemberJoinAttention, useSecurityState } from './security-state';
+import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
+import { useLocalDeviceLabel, useMemberJoinAttention, useSecurityState } from './security-state';
 import { AccountSettingsComponent } from '../account-setting';
 import { CompactSection } from '../compact-layout';
 import { E2eeWorkspaceConsole } from '@/components/pages/e2ee-workspace-console';
@@ -40,6 +41,8 @@ function SecuritySettings({
   const RecoverySection = useE2eeRecoverySection();
   // Display names only; the verified ledger still decides which machine rows exist.
   const machines = useAtomValue(getMachineMetaMapAtom);
+  const notes = useE2eeDeviceNotes(consoleTab === null ? null : scope.workspaceId);
+  const localLabel = useLocalDeviceLabel();
   const joinRequests = useMemberJoinAttention(
     scope.native,
     scope.workspaceId,
@@ -138,7 +141,8 @@ function SecuritySettings({
                       <E2eeDevicesPanel
                         {...panelState}
                         directory={scope.directory}
-                        localProfile={scope.localProfile}
+                        notes={notes}
+                        localLabel={localLabel}
                         machines={machines}
                         onRetry={retry}
                         onUpdate={update}

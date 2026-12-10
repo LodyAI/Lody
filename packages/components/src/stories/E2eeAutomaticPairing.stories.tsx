@@ -62,7 +62,7 @@ function Preview({
       id: 'synthetic-only',
       workspaceId: 'preview',
       workspaceName: 'Lody Design',
-      deviceName: 'Zixuan 的 iPhone',
+      deviceName: 'iPhone 16 Pro · iOS 26.1',
       requestId: 'synthetic-request',
       pairingString: mode === 'awaiting' ? null : SYNTHETIC_PAIRING,
       phase:

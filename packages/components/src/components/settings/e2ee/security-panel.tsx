@@ -1,10 +1,17 @@
 import {
+  formatE2eeDeviceLabel,
+  shortE2eeDeviceId,
+  type E2eeDeviceNote,
+  type E2eeDeviceNotes,
+} from '@lody/shared/e2ee-device-notes';
+import { E2eeDeviceNoteIdentity, formatE2eeApprovalTime } from '@/components/e2ee/e2ee-device-note';
+import {
   isLocalStorageFailure,
   managementFailureKind,
   requestFailureCode,
 } from '@/lib/e2ee-actionable-failure';
 import { e2eeAccessLoss } from '@/lib/e2ee-member-removal';
-import type { E2eeDeviceProfile, E2eeWorkspaceMemberProfiles } from '@lody/cloud-api';
+import type { E2eeWorkspaceMemberProfiles } from '@lody/cloud-api';
 import type { E2eeManagementState } from '@lody/platform';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -396,28 +403,23 @@ const MACHINE_OS: Readonly<Record<string, string>> = {
 };
 
 /**
- * Display-only profile for one ledger device. This host's own row uses what it
- * collects locally; a machine row falls back to its workspace machine name. No
- * other row ever borrows local or machine data.
+ * The text naming one ledger device, or undefined to show its type and ID. Only workspace
+ * content and this host's own facts count: server-stored device labels never name a device
+ * someone may be about to revoke.
  */
-export function resolveE2eeDeviceProfile(
+export function e2eeDeviceLabel(
   device: E2eeManagementState['devices'][number],
-  reported: E2eeDeviceProfile | undefined,
-  localProfile: E2eeDeviceProfile | undefined,
+  note: E2eeDeviceNote | undefined,
+  localLabel: string | undefined,
   machine: E2eeDeviceMachineLabel | undefined
-): E2eeDeviceProfile | undefined {
-  if (device.self && device.kind === 'personal' && localProfile) return localProfile;
-  if (device.kind !== 'machine' || !machine) return reported;
-  const name = machine.name?.trim() || reported?.name;
-  const os = reported?.os ?? (machine.os ? (MACHINE_OS[machine.os] ?? machine.os) : undefined);
-  const appVersion = reported?.appVersion ?? machine.cliVersion;
-  return {
-    ...reported,
-    client: 'daemon',
-    ...(name ? { name } : {}),
-    ...(os ? { os } : {}),
-    ...(appVersion ? { appVersion } : {}),
-  };
+): string | undefined {
+  if (note?.label) return note.label;
+  if (device.self && device.kind === 'personal') return localLabel;
+  if (device.kind !== 'machine' || !machine?.name?.trim()) return undefined;
+  return formatE2eeDeviceLabel({
+    name: machine.name,
+    os: machine.os && (MACHINE_OS[machine.os] ?? machine.os),
+  });
 }
 
 /** Console Devices tab: every authorized device and machine, with revoke and the
@@ -425,7 +427,8 @@ export function resolveE2eeDeviceProfile(
 export function E2eeDevicesPanel({
   state,
   directory,
-  localProfile,
+  notes,
+  localLabel,
   machines,
   busy,
   error: actionError,
@@ -435,9 +438,12 @@ export function E2eeDevicesPanel({
   onRetry,
 }: PanelState & {
   onUpdate: () => void;
+  /** Account names and avatars of device owners; its device labels are not used. */
   directory?: E2eeWorkspaceMemberProfiles;
-  /** This host's own collected profile, used only for the row marked as this device. */
-  localProfile?: E2eeDeviceProfile;
+  /** Device notes from the open workspace's encrypted content. */
+  notes?: E2eeDeviceNotes;
+  /** This host's own label, used only for the row marked as this device. */
+  localLabel?: string;
   /** Workspace machine directory keyed by machine ID, used only for machine rows. */
   machines?: ReadonlyMap<string, E2eeDeviceMachineLabel>;
   onRevoke: (key: string, confirmation?: { confirmedRecoveryOnly: true }) => void | Promise<void>;
@@ -445,7 +451,7 @@ export function E2eeDevicesPanel({
   onRevokeAndRotate?: (key: string) => void | Promise<void>;
   onRetry: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [revoking, setRevoking] = useState(false);
   const error = effectiveError(state, actionError);
@@ -453,6 +459,15 @@ export function E2eeDevicesPanel({
   const confirmDevice = confirmKey
     ? state?.devices.find((device) => device.key === confirmKey)
     : undefined;
+  const noteOf = (device: E2eeManagementState['devices'][number]) =>
+    device.deviceId ? notes?.get(device.deviceId) : undefined;
+  const labelOf = (device: E2eeManagementState['devices'][number]) =>
+    e2eeDeviceLabel(
+      device,
+      noteOf(device),
+      localLabel,
+      device.machineId ? machines?.get(device.machineId) : undefined
+    );
   const mayRevokeAndRotate =
     !!onRevokeAndRotate && !!confirmDevice?.mayRevokeAndRotate && !confirmDevice.self;
   const run = (action: () => void | Promise<void>) => {
@@ -473,41 +488,27 @@ export function E2eeDevicesPanel({
       {state && state.devices.length > 0 && (
         <CompactSection title={t('e2ee.security.devices')} boxed>
           {state.devices.map((device) => {
-            const profile = resolveE2eeDeviceProfile(
-              device,
-              directory?.devices?.find((entry) => entry.signingPublicKey === device.key)?.profile,
-              localProfile,
-              device.machineId ? machines?.get(device.machineId) : undefined
-            );
             const ownerProfile = directory?.profiles.find(
               (entry) => entry.cryptoUserId === device.cryptoUserId
             );
             const owner = ownerProfile?.name?.trim();
-            const hardwareCode =
-              profile?.client === 'mobile' && profile.model?.match(/^(iPhone|iPad)\d+,\d+$/);
-            const model = hardwareCode
-              ? `${hardwareCode[1]} · ${t('e2ee.deviceIdentity.modelUnknown')}`
-              : profile?.model?.trim();
-            const named = profile?.name?.trim() || model;
-            const name = named || t(`e2ee.deviceIdentity.${profile?.client ?? device.kind}`);
-            const title = [owner || t('e2ee.deviceIdentity.ownerUnknown'), name].join(' · ');
-            // The title already names the device kind when nothing was reported; missing
-            // fields are explained once, inside the expandable details.
-            const info =
-              profile &&
-              [
-                // Without a name or model the title already shows the client kind.
-                named ? t(`e2ee.deviceIdentity.${profile.client}`) : '',
-                [profile.os, profile.osVersion].filter(Boolean).join(' '),
-                profile.appVersion ? `Lody ${profile.appVersion}` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ');
-            const missing = !profile
-              ? t('e2ee.deviceIdentity.detailsUnavailable')
-              : !profile.osVersion
-                ? t('e2ee.deviceIdentity.osVersionUnavailable')
-                : undefined;
+            const label = labelOf(device);
+            const approvedAt = noteOf(device)?.approvedAt;
+            const type = t(`e2ee.deviceIdentity.${device.kind}`);
+            const title = [owner || t('e2ee.deviceIdentity.ownerUnknown'), label ?? type].join(
+              ' · '
+            );
+            const info = [
+              // Without a label the title already shows the device type.
+              label ? type : '',
+              approvedAt
+                ? t('e2ee.deviceIdentity.approvedAt', {
+                    time: formatE2eeApprovalTime(approvedAt, i18n?.language),
+                  })
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
             return (
               <div key={device.key} {...stylex.props(styles.deviceRow)}>
                 <div {...stylex.props(styles.deviceIdentity)}>
@@ -548,19 +549,23 @@ export function E2eeDevicesPanel({
                           }
                         >
                           <span {...stylex.props(styles.identifierTrigger)}>
-                            {t('e2ee.deviceIdentity.identifier')} · {device.key.slice(0, 12)}
+                            {t('e2ee.deviceIdentity.identifier')}
+                            {device.deviceId && ` · ${shortE2eeDeviceId(device.deviceId)}`}
                           </span>
                         </Collapsible.Trigger>
                       </div>
                       <Collapsible.Panel>
                         <div {...stylex.props(styles.identifierDetails)}>
-                          {missing && <span {...stylex.props(styles.detail)}>{missing}</span>}
-                          {hardwareCode && (
-                            <span {...stylex.props(styles.detail, styles.key)}>
-                              {profile?.model}
+                          {!label && (
+                            <span {...stylex.props(styles.detail)}>
+                              {t('e2ee.deviceIdentity.detailsUnavailable')}
                             </span>
                           )}
-                          <span {...stylex.props(styles.detail, styles.key)}>{device.key}</span>
+                          {device.deviceId && (
+                            <span {...stylex.props(styles.detail, styles.key)}>
+                              {device.deviceId}
+                            </span>
+                          )}
                           {device.machineId && (
                             <span {...stylex.props(styles.detail, styles.key)}>
                               {device.machineId}
@@ -623,6 +628,14 @@ export function E2eeDevicesPanel({
               )}
             </Dialog.Description>
           </Dialog.Header>
+          {confirmDevice && (
+            <E2eeDeviceNoteIdentity
+              deviceId={confirmDevice.deviceId}
+              kind={confirmDevice.kind}
+              note={noteOf(confirmDevice)}
+              fallbackLabel={labelOf(confirmDevice)}
+            />
+          )}
           {confirmDevice?.self && (
             <Alert.Root tone="danger" data-testid="e2ee-revoke-self-warning">
               <Alert.Description>{t('e2ee.security.revokeSelfWarning')}</Alert.Description>

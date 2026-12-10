@@ -24,7 +24,11 @@ export const AutomaticPairingContextSchema = z
 export type AutomaticPairingContext = z.infer<typeof AutomaticPairingContextSchema>;
 
 type Hint = { workspaceId: string; name: string; genesisHash: string };
-type ApprovableWorkspace = { readonly workspaceId: string; readonly name: string };
+type ApprovableWorkspace = {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly deviceId?: string;
+};
 /** The relay transports public announcements only. It never receives a pairing code. */
 export interface AutomaticPairingRelay {
   subscribe?(changed: () => void): () => void;
@@ -1137,11 +1141,13 @@ export function makeAutomaticPairingRuntime(options: {
           nativeRequestId: preview.requestId,
           deviceName: preview.deviceName,
           workspaces: [
-            { workspaceId: own.workspaceId, name: own.name },
-            ...preview.workspaces
-              .filter((w) => w.workspaceId !== own.workspaceId)
-              .map((w) => ({ workspaceId: w.workspaceId, name: w.name })),
-          ],
+            own,
+            ...preview.workspaces.filter((w) => w.workspaceId !== own.workspaceId),
+          ].map(({ workspaceId, name, deviceId }) => ({
+            workspaceId,
+            name,
+            ...(deviceId ? { deviceId } : {}),
+          })),
         };
         advanceApprover(value, value.state._tag, { _tag: 'Verified', ...verified });
         return reviewApprover(value);

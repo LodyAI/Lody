@@ -1,3 +1,4 @@
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
 import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
@@ -884,8 +885,13 @@ export function E2eeAutomaticPairingInbox({
     setError(null);
     try {
       // Exactly what the window shows, so a list that changed meanwhile signs nothing unseen.
-      if (approve) await runtime.approveAutomaticPairing!(target.id, chosenIds);
-      else await runtime.declineAutomaticPairing!(target.id);
+      if (approve) {
+        rememberE2eeDeviceApproval(
+          target.workspaces!.filter((item) => chosenIds.includes(item.workspaceId)),
+          target.deviceName
+        );
+        await runtime.approveAutomaticPairing!(target.id, chosenIds);
+      } else await runtime.declineAutomaticPairing!(target.id);
       if (owner !== actionOwner.current) return;
       deferred.current.add(target.id);
       setSelected(null);
