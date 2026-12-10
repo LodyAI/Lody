@@ -504,7 +504,7 @@ describe('remote encrypted machine approval', () => {
       summary,
       material,
       status: state,
-      expiresAt: 2_000_000,
+      expiresAt: Date.now() + 10 * 60_000,
       location: { country: 'CN', city: 'Shanghai' },
     });
     const runtime = {
@@ -588,7 +588,7 @@ describe('remote encrypted machine approval', () => {
             summary,
             material,
             status: state,
-            expiresAt: 2_000_000,
+            expiresAt: Date.now() + 10 * 60_000,
             location: null,
           }
         : {
@@ -597,7 +597,7 @@ describe('remote encrypted machine approval', () => {
             material,
             status: state,
             noAdmissionReserved: true,
-            expiresAt: 2_000_000,
+            expiresAt: Date.now() + 10 * 60_000,
             location: null,
           };
     let admitted = false;
@@ -670,7 +670,7 @@ describe('remote encrypted machine approval', () => {
       beginRemoteMachinePairing: async () => ({
         pairingSessionId,
         status: 'pending' as const,
-        expiresAt: 2_000_000,
+        expiresAt: Date.now() + 10 * 60_000,
         material: null,
         location: null,
         command: 'lody machine pair --offer x',
@@ -678,7 +678,7 @@ describe('remote encrypted machine approval', () => {
       inspectRemoteMachinePairing: async () => ({
         pairingSessionId,
         status: 'claimed' as const,
-        expiresAt: 2_000_000,
+        expiresAt: Date.now() + 10 * 60_000,
         material,
         location: null,
         summary: macVerified ? summary : null,
@@ -688,7 +688,7 @@ describe('remote encrypted machine approval', () => {
       cancelRemoteMachinePairing: async () => ({
         pairingSessionId,
         status: 'cancelled' as const,
-        expiresAt: 2_000_000,
+        expiresAt: Date.now() + 10 * 60_000,
         material: null,
         location: null,
       }),
@@ -724,8 +724,10 @@ describe('remote encrypted machine approval', () => {
   describe('while the pairing view is open', () => {
     const pairingSessionId = '77'.repeat(16);
     const summary = Array(8).fill('cccccccc').join(' ');
-    type Status = 'pending' | 'claimed' | 'admitted' | 'ready';
+    type Status = 'pending' | 'claimed' | 'admitted' | 'ready' | 'expired';
+    const lifetimeMs = 10 * 60_000;
     const refreshMs = 2_000;
+    const pairingI18n = createTestI18n({ keyLabels: true, exposeValues: true });
 
     async function openPairing() {
       const { E2eeRemoteMachinePairingDialog } =
@@ -736,6 +738,9 @@ describe('remote encrypted machine approval', () => {
       document.body.append(container);
       const root = createRoot(container);
       const relay = {
+        commands: 0,
+        retired: 0,
+        expiresAt: 0,
         status: 'pending' as Status,
         failure: null as Error | null,
         approvalFailure: null as Error | null,
@@ -746,12 +751,12 @@ describe('remote encrypted machine approval', () => {
       const view = (status: Status) => ({
         pairingSessionId,
         status,
-        expiresAt: 2_000_000,
+        expiresAt: relay.expiresAt,
         location: null,
-        summary: status === 'pending' ? null : summary,
+        summary: status === 'pending' || status === 'expired' ? null : summary,
         macVerified: status !== 'pending',
         material:
-          status === 'pending'
+          status === 'pending' || status === 'expired'
             ? null
             : {
                 ok: true as const,
@@ -767,10 +772,18 @@ describe('remote encrypted machine approval', () => {
               },
       });
       const runtime = {
-        beginRemoteMachinePairing: async () => ({
-          ...view('pending'),
-          command: 'lody machine pair --offer x',
-        }),
+        // Like the host: an unretired command is returned again, never replaced.
+        beginRemoteMachinePairing: async () => {
+          if (relay.commands === relay.retired) {
+            relay.commands += 1;
+            relay.expiresAt = Date.now() + lifetimeMs;
+            relay.status = 'pending';
+          }
+          return {
+            ...view(relay.status),
+            command: `lody machine pair --offer ${relay.commands}`,
+          };
+        },
         inspectRemoteMachinePairing: async () => {
           relay.reads += 1;
           const { hold, failure } = relay;
@@ -792,6 +805,7 @@ describe('remote encrypted machine approval', () => {
         },
         cancelRemoteMachinePairing: async () => {
           if (relay.cancelFailure) throw relay.cancelFailure;
+          relay.retired = relay.commands;
           return { ...view('pending'), status: 'cancelled' as const };
         },
       };
@@ -805,7 +819,7 @@ describe('remote encrypted machine approval', () => {
                 workspaceId="workspace"
                 runtime={runtime}
               />,
-              testI18n
+              pairingI18n
             )
           )
         );
@@ -818,6 +832,9 @@ describe('remote encrypted machine approval', () => {
         show,
         button,
         status: () => document.querySelector('[role="status"]')?.textContent,
+        countdown: () => document.querySelector('[role="timer"]')?.textContent,
+        command: () =>
+          document.querySelector('[aria-label="e2ee.remoteMachine.command"]')?.textContent,
         alert: () => document.querySelector('[role="alert"]')?.textContent,
         shownSummary: () =>
           document.querySelector('[data-testid="e2ee-remote-machine-summary"]')?.textContent,
@@ -852,6 +869,48 @@ describe('remote encrypted machine approval', () => {
         const reads = page.relay.reads;
         await page.pass(10 * refreshMs);
         expect(page.relay.reads).toBe(reads);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('counts down to expiry, then offers a new command in one click', async () => {
+      const page = await openPairing();
+      try {
+        expect(page.countdown()).toContain('10:00');
+        await page.pass(61_000);
+        expect(page.countdown()).toContain('8:59');
+
+        // Offline at the deadline: this device still knows the command ran out.
+        page.relay.failure = new TypeError('Failed to fetch');
+        await page.pass(lifetimeMs - 61_000);
+        expect(page.status()).toBe('e2ee.remoteMachine.status.expired');
+        expect(page.command()).toBeUndefined();
+        expect(page.button('e2ee.remoteMachine.copyCommand')).toBeUndefined();
+
+        page.relay.failure = null;
+        await act(async () => page.button('e2ee.remoteMachine.renew')!.click());
+        expect(page.command()).toContain('--offer 2');
+        expect(page.status()).toBe('e2ee.remoteMachine.status.pending');
+        expect(page.countdown()).toContain('10:00');
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('leaves a claimed command past its deadline to the relay', async () => {
+      const page = await openPairing();
+      try {
+        page.relay.status = 'claimed';
+        await page.pass(lifetimeMs + refreshMs);
+        expect(page.status()).toBe('e2ee.remoteMachine.status.claimed');
+        expect(page.button('e2ee.remoteMachine.allow')).toBeDefined();
+        expect(page.countdown()).toBeUndefined();
+
+        page.relay.status = 'expired';
+        await page.pass();
+        expect(page.status()).toBe('e2ee.remoteMachine.status.expired');
+        expect(page.button('e2ee.remoteMachine.renew')).toBeDefined();
       } finally {
         await page.close();
       }
