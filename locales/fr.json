@@ -6883,7 +6883,6 @@
   "e2ee.security.error.network.body": "Cette modification de sécurité n’a pas pu être confirmée car la connexion a été interrompue. Les données de votre espace de travail et vos modifications enregistrées sont en sécurité : vérifiez votre connexion Internet et réessayez.",
   "e2ee.security.error.invalid.title": "Impossible de traiter cette requête de sécurité",
   "e2ee.security.error.invalid.body": "Vérifiez l’état de sécurité actuel avant de réessayer cette action.",
-  "e2ee.team.deviceKey": "Empreinte de l’appareil",
   "e2ee.team.member": "Membre de l’équipe",
   "e2ee.team.memberNumber": "Membre {{number}}",
   "e2ee.team.joinUpgrade": "Mettez à jour Lody Desktop pour rejoindre cette équipe chiffrée.",

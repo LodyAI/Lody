@@ -6882,7 +6882,6 @@
   "e2ee.security.error.network.body": "接続が中断されたため、このセキュリティ変更を確認できませんでした。ワークスペースのデータと保存済みの編集内容は安全です。インターネット接続を確認してからもう一度お試しください。",
   "e2ee.security.error.invalid.title": "このセキュリティリクエストを処理できませんでした",
   "e2ee.security.error.invalid.body": "この操作を再試行する前に、現在のセキュリティステータスを確認してください。",
-  "e2ee.team.deviceKey": "デバイスフィンガープリント",
   "e2ee.team.member": "チームメンバー",
   "e2ee.team.memberNumber": "メンバー {{number}}",
   "e2ee.team.joinUpgrade": "この暗号化チームに参加するには、Lody Desktop をアップデートしてください。",

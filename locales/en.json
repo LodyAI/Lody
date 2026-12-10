@@ -7119,7 +7119,6 @@
   "e2ee.security.error.network.body": "This security change couldn't be confirmed because the connection was interrupted. Your workspace data and saved edits are safe—check your internet connection and try again.",
   "e2ee.security.error.invalid.title": "This security request couldn't be processed",
   "e2ee.security.error.invalid.body": "Check the current security status before trying this action again.",
-  "e2ee.team.deviceKey": "Device fingerprint",
   "e2ee.team.member": "Team member",
   "e2ee.team.memberNumber": "Member {{number}}",
   "e2ee.team.joinUpgrade": "Update Lody Desktop to join this encrypted team.",

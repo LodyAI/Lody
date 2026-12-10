@@ -27,21 +27,43 @@ const draftKey = (workspaceId: string, deviceId: string) =>
 
 /**
  * Call when the person approves, with exactly the label the page showed (none when the
- * request carries none). Never throws: a note must not affect the approval.
+ * request carries none). An already admitted device was approved earlier, so this click is
+ * not its approval time. Never throws: a note must not affect the approval.
  */
 export function rememberE2eeDeviceApproval(
-  devices: readonly { workspaceId: string; deviceId?: string | undefined }[],
-  shownLabel?: string
+  devices: readonly {
+    workspaceId: string;
+    deviceId?: string | undefined;
+    admitted?: boolean | undefined;
+  }[],
+  shownLabel?: string,
+  at = Date.now()
 ): void {
   try {
     const label = cleanE2eeDeviceLabel(shownLabel);
-    const draft = JSON.stringify({ ...(label ? { label } : {}), at: Date.now() });
-    for (const { workspaceId, deviceId } of devices)
-      if (deviceId) localStorage.setItem(draftKey(workspaceId, deviceId), draft);
+    const draft = JSON.stringify({ ...(label ? { label } : {}), at });
+    for (const { workspaceId, deviceId, admitted } of devices)
+      if (deviceId && !admitted) localStorage.setItem(draftKey(workspaceId, deviceId), draft);
     window.dispatchEvent(new Event(DRAFT_EVENT));
   } catch {
     // Full or unavailable storage: the device can still add its own name.
   }
+}
+
+/**
+ * For requests that do not say whether the device is already admitted: reads the verified
+ * ledger as of the click. Call it just before the approval and do not await it. Should the
+ * approval win that race, or the read fail, no time is recorded rather than a wrong one.
+ */
+export async function rememberE2eeFirstApproval(
+  runtime: { managementState?(workspaceId: string): Promise<E2eeManagementState> },
+  workspaceId: string,
+  deviceId: string | undefined
+): Promise<void> {
+  const at = Date.now();
+  const state = await runtime.managementState?.(workspaceId).catch(() => undefined);
+  if (state && !state.devices.some((device) => device.deviceId === deviceId))
+    rememberE2eeDeviceApproval([{ workspaceId, deviceId }], undefined, at);
 }
 
 function drafts(workspaceId: string): Approval[] {

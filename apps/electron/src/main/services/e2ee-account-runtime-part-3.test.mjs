@@ -924,8 +924,10 @@ void test('after a failed first delivery, main retries the account-pairing key o
 
 void test('a newer request for keys already admitted receives the admission still in force', async (t) => {
   const { f, newDevice, requester, approving, appended } = await accountPairingFixture(t)
+  const alreadyAdmitted = []
   const approve = async (request) => {
     const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+    alreadyAdmitted.push(preview.workspaces[0].admitted === true)
     return Effect.runPromise(
       approving.approveAccountPairing({
         pairingString: request.pairingString,
@@ -945,6 +947,7 @@ void test('a newer request for keys already admitted receives the admission stil
     { workspaceId: f.workspaceId, outcome: 'admitted' }
   ])
   assert.equal(appended.length, 1)
+  assert.deepEqual(alreadyAdmitted, [false, true])
   const joined = await Effect.runPromise(requester.accountPairingRequest())
   assert.equal(joined.status, 'joined')
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))

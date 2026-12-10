@@ -57,16 +57,20 @@ encrypted workspaces. It is not kept live: a client opens it to show devices or 
   (Unicode `Cf`) and unpaired surrogates are removed, whitespace is collapsed and
   trimmed, and the text is cut without splitting a character. An empty result means no
   label.
-- A label joins its known parts with ` · `: device name, model, browser, then OS and
+- A label joins its known parts with `·`: device name, model, browser, then OS and
   version. Examples: `iPhone 16 Pro · iOS 26.1`, `MacBook-Pro · macOS 26.1`,
   `Chrome · macOS`. Browsers report neither an OS version nor a hardware model.
+- Writers turn a hardware code into its marketing name (`iPhone17,1` is `iPhone 16 Pro`).
+  A code they do not know keeps only its family: `iPhone19,1` becomes `iPhone`, and
+  likewise `iPad` and `iPod`. Any other model text is used as it is.
 
 **Reading.** The name is `approved.label`, otherwise `self.label`. The time is only
 `approved.at`. Ignore unknown key families, other `v` values, malformed rows and unknown
 fields. The short form of a device ID is its first 8 digits on every surface.
 
 **Writing.** Sync the document first, write a row only if its key is absent, then sync
-again. Write an `approved` row only once the verified ledger contains the device. Write
+again. Write an `approved` row only once the verified ledger contains the device, and
+none if the approver's verified ledger already contained it at the approval. Write
 a `self` row only for this device and only when neither row has a label. Guests cannot
 write. If the write fails, keep the note locally and retry; an approval may cover
 workspaces that are not open, whose notes wait until each is opened. Where the native
@@ -74,19 +78,20 @@ engine owns the document, opening it pulls and the engine delivers the commit. T
 is time-limited, so a late approver can then replace an earlier approver's row.
 
 The label also fills the existing authenticated `deviceName` of an account pairing
-request (formats-v1 §17.1), so the approval page, the note and the log show one text.
+request (formats-v1 §17.1), so the approval page, the note and the log show one text. Approval
+pages clean it before showing it.
 
 ## What each approval knows
 
-| Path                        | Label on the approval page                   | `approved` row   |
-| --------------------------- | -------------------------------------------- | ---------------- |
-| Account pairing by code     | Yes, authenticated by the pairing code       | Label and time   |
-| Automatic request           | Yes, once the pairing code has been verified | Label and time   |
-| Agent on the same computer  | Not needed: it is this computer              | Label and time   |
-| Remote machine by command   | No: its claim carries no name                | Time only        |
-| New member's first device   | No: a join request names no device           | Time only        |
-| Workspace creator's device  | No approval                                  | None             |
-| Recovery and cloud machines | No device page                               | None             |
+| Path                        | Label on the approval page                   | `approved` row |
+| --------------------------- | -------------------------------------------- | -------------- |
+| Account pairing by code     | Yes, authenticated by the pairing code       | Label and time |
+| Automatic request           | Yes, once the pairing code has been verified | Label and time |
+| Agent on the same computer  | Not needed: it is this computer              | Label and time |
+| Remote machine by command   | No: its claim carries no name                | Time only      |
+| New member's first device   | No: a join request names no device           | Time only      |
+| Workspace creator's device  | No approval                                  | None           |
+| Recovery and cloud machines | No device page                               | None           |
 
 A device with a time but no label adds its own name in a `self` row. Showing a name
 before approving a remote machine or a new member needs a format change and is not part

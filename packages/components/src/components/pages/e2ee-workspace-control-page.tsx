@@ -1,4 +1,4 @@
-import type { E2eeDeviceNotes } from '@lody/shared/e2ee-device-notes';
+import { cleanE2eeDeviceLabel, type E2eeDeviceNotes } from '@lody/shared/e2ee-device-notes';
 import { formatE2eeApprovalTime } from '../e2ee/e2ee-device-note';
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
@@ -820,7 +820,7 @@ function useMemberNames(
     const name: ResolveMember = (member) =>
       member === null
         ? t('e2ee.summary.unknownSigner')
-        : (merged.get(member.membershipId)?.name ?? fallback(member));
+        : (cleanE2eeDeviceLabel(merged.get(member.membershipId)?.name) ?? fallback(member));
     return { name, profile: (id: string) => merged.get(id), self, fallback };
   }, [history, overview, profiles, you, t]);
 }

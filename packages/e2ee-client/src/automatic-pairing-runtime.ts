@@ -28,6 +28,7 @@ type ApprovableWorkspace = {
   readonly workspaceId: string;
   readonly name: string;
   readonly deviceId?: string;
+  readonly admitted?: true;
 };
 /** The relay transports public announcements only. It never receives a pairing code. */
 export interface AutomaticPairingRelay {
@@ -1143,10 +1144,11 @@ export function makeAutomaticPairingRuntime(options: {
           workspaces: [
             own,
             ...preview.workspaces.filter((w) => w.workspaceId !== own.workspaceId),
-          ].map(({ workspaceId, name, deviceId }) => ({
+          ].map(({ workspaceId, name, deviceId, admitted }) => ({
             workspaceId,
             name,
             ...(deviceId ? { deviceId } : {}),
+            ...(admitted ? { admitted } : {}),
           })),
         };
         advanceApprover(value, value.state._tag, { _tag: 'Verified', ...verified });

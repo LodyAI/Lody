@@ -6883,7 +6883,6 @@
   "e2ee.security.error.network.body": "No se pudo confirmar este cambio de seguridad porque se interrumpió la conexión. Los datos de tu espacio de trabajo y los cambios guardados están seguros; comprueba tu conexión a internet e inténtalo de nuevo.",
   "e2ee.security.error.invalid.title": "No se pudo procesar esta solicitud de seguridad",
   "e2ee.security.error.invalid.body": "Comprueba el estado de seguridad actual antes de volver a intentar esta acción.",
-  "e2ee.team.deviceKey": "Huella del dispositivo",
   "e2ee.team.member": "Miembro del equipo",
   "e2ee.team.memberNumber": "Miembro {{number}}",
   "e2ee.team.joinUpgrade": "Actualiza Lody Desktop para unirte a este equipo cifrado.",

@@ -2,7 +2,11 @@ import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
-import { shortE2eeDeviceId, type E2eeDeviceNote } from '@lody/shared/e2ee-device-notes';
+import {
+  cleanE2eeDeviceLabel,
+  shortE2eeDeviceId,
+  type E2eeDeviceNote,
+} from '@lody/shared/e2ee-device-notes';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 
 const styles = stylex.create({
@@ -14,6 +18,13 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
   },
 });
+
+/** A requested name as every approval surface shows it, which is also what its note keeps. */
+export const useRequestedDeviceName = () => {
+  const { t } = useTranslation();
+  return (deviceName: string) =>
+    cleanE2eeDeviceLabel(deviceName) ?? t('e2ee.deviceIdentity.personal');
+};
 
 /** The approver's recorded time, "Dec 10, 7:47 PM"; the year only when it is not this one. */
 export function formatE2eeApprovalTime(at: number, language: string | undefined): string {

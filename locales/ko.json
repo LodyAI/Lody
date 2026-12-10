@@ -6882,7 +6882,6 @@
   "e2ee.security.error.network.body": "연결이 끊어져 이 보안 변경을 확인할 수 없습니다. 워크스페이스 데이터와 저장된 편집 내용은 안전합니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.",
   "e2ee.security.error.invalid.title": "이 보안 요청을 처리할 수 없습니다",
   "e2ee.security.error.invalid.body": "이 작업을 다시 시도하기 전에 현재 보안 상태를 확인하세요.",
-  "e2ee.team.deviceKey": "기기 지문",
   "e2ee.team.member": "팀 멤버",
   "e2ee.team.memberNumber": "멤버 {{number}}",
   "e2ee.team.joinUpgrade": "이 암호화된 팀에 참여하려면 Lody Desktop을 업데이트하세요.",

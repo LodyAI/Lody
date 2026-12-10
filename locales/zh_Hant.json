@@ -7111,7 +7111,6 @@
   "e2ee.security.error.network.body": "由於網路連線中斷，本次安全變更未能確認。您的工作區資料與已儲存的編輯皆安全無損，請檢查網路後重試。",
   "e2ee.security.error.invalid.title": "無法處理此安全請求",
   "e2ee.security.error.invalid.body": "請先重新檢查目前的安全狀態，再嘗試此操作。",
-  "e2ee.team.deviceKey": "裝置指紋",
   "e2ee.team.member": "團隊成員",
   "e2ee.team.memberNumber": "成員 {{number}}",
   "e2ee.team.joinUpgrade": "請更新 Lody 桌面版以加入此加密團隊。",

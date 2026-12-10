@@ -1,3 +1,4 @@
+import { useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
 import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import * as stylex from '@stylexjs/stylex';
@@ -544,6 +545,7 @@ export function E2eeAccountPairingApprove(props: {
 }) {
   const { runtime } = props;
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const live = useLive();
   const [phase, setPhase] = useState<ApprovePhase>({ kind: 'enter' });
   const [busy, setBusy] = useState(false);
@@ -653,7 +655,7 @@ export function E2eeAccountPairingApprove(props: {
           <dl {...stylex.props(styles.facts)}>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.device')}</dt>
             <dd data-testid="e2ee-account-pairing-device" {...stylex.props(styles.detail)}>
-              {phase.preview.deviceName}
+              {requestedName(phase.preview.deviceName)}
             </dd>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.location')}</dt>
             <dd {...stylex.props(styles.detail)}>
@@ -716,7 +718,9 @@ export function E2eeAccountPairingApprove(props: {
                 })
               }
             >
-              {t('e2ee.accountPair.approve.approve', { device: phase.preview.deviceName })}
+              {t('e2ee.accountPair.approve.approve', {
+                device: requestedName(phase.preview.deviceName),
+              })}
             </Button>
             {runtime.declineAccountPairing && (
               <Button

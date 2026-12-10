@@ -1,4 +1,5 @@
 import {
+  cleanE2eeDeviceLabel,
   formatE2eeDeviceLabel,
   shortE2eeDeviceId,
   type E2eeDeviceNote,
@@ -491,13 +492,10 @@ export function E2eeDevicesPanel({
             const ownerProfile = directory?.profiles.find(
               (entry) => entry.cryptoUserId === device.cryptoUserId
             );
-            const owner = ownerProfile?.name?.trim();
+            const owner = cleanE2eeDeviceLabel(ownerProfile?.name);
             const label = labelOf(device);
             const approvedAt = noteOf(device)?.approvedAt;
             const type = t(`e2ee.deviceIdentity.${device.kind}`);
-            const title = [owner || t('e2ee.deviceIdentity.ownerUnknown'), label ?? type].join(
-              ' · '
-            );
             const info = [
               // Without a label the title already shows the device type.
               label ? type : '',
@@ -526,7 +524,11 @@ export function E2eeDevicesPanel({
                   </span>
                   <div {...stylex.props(styles.deviceBody)}>
                     <div {...stylex.props(styles.deviceTitleRow)}>
-                      <p {...stylex.props(styles.deviceTitle)}>{title}</p>
+                      <p {...stylex.props(styles.deviceTitle)}>
+                        <bdi>{owner ?? t('e2ee.deviceIdentity.ownerUnknown')}</bdi>
+                        {' · '}
+                        <bdi>{label ?? type}</bdi>
+                      </p>
                       {device.self && <Badge tone="success">{t('e2ee.security.thisDevice')}</Badge>}
                     </div>
                     <Collapsible.Root {...stylex.props(styles.identifiers)}>

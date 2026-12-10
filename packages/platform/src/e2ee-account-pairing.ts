@@ -46,9 +46,11 @@ export function accountPairingErrorCode(error: unknown): E2eeAccountPairingError
 
 export type E2eeAccountPairingWorkspace = { workspaceId: string; name: string };
 /** `deviceId`: the ledger identity the new device asks to add in this workspace, lowercase
- * hex, from its authenticated request. Absent on an older host. */
+ * hex, from its authenticated request. Absent on an older host. `admitted`: the approver's
+ * verified ledger already contains it, so approving only delivers the admission again. */
 export type E2eeAccountPairingApprovableWorkspace = E2eeAccountPairingWorkspace & {
   deviceId?: string;
+  admitted?: true;
 };
 
 /** The new device's own retained request. */

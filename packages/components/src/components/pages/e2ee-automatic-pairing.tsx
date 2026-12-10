@@ -1,3 +1,4 @@
+import { useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
 import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
@@ -680,6 +681,11 @@ const hasVisiblePairingSurface = () =>
     (node) => !node.closest('[hidden], [inert], [data-closed], [data-ending-style]')
   );
 
+/** Only a request verified under the entered code carries its workspaces; before that the
+ * name is whatever the relay announced. */
+const nameSource = (request: E2eeAutomaticPairingReview) =>
+  request.workspaces?.length ? 'e2ee.auto.deviceNameProvided' : 'e2ee.auto.deviceNameUnverified';
+
 export function E2eeAutomaticPairingInbox({
   runtime,
   children,
@@ -688,6 +694,7 @@ export function E2eeAutomaticPairingInbox({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const [requests, setRequests] = useState<E2eeAutomaticPairingReview[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [inbox, setInbox] = useState(false);
@@ -940,7 +947,8 @@ export function E2eeAutomaticPairingInbox({
             <div {...stylex.props(themeStyles.spaced4)}>
               {requests.map((row) => (
                 <div key={row.id} {...stylex.props(themeStyles.panel4)}>
-                  <p {...stylex.props(themeStyles.layout)}>{row.deviceName}</p>
+                  <p {...stylex.props(themeStyles.layout)}>{requestedName(row.deviceName)}</p>
+                  <p {...stylex.props(themeStyles.hint17)}>{t(nameSource(row))}</p>
                   <p {...stylex.props(themeStyles.hint17)}>{row.workspaceName}</p>
                   <Button
                     xstyle={themeStyles.glyph4}
@@ -1001,13 +1009,11 @@ export function E2eeAutomaticPairingInbox({
                         {...stylex.props(themeStyles.infoIcon)}
                       />
                       <div {...stylex.props(themeStyles.infoMeta)}>
-                        <span {...stylex.props(themeStyles.infoPrimary)}>{current.deviceName}</span>
+                        <span {...stylex.props(themeStyles.infoPrimary)}>
+                          {requestedName(current.deviceName)}
+                        </span>
                         <span {...stylex.props(themeStyles.infoSecondary)}>
-                          {t(
-                            verified
-                              ? 'e2ee.auto.deviceNameProvided'
-                              : 'e2ee.auto.deviceNameUnverified'
-                          )}
+                          {t(nameSource(current))}
                         </span>
                       </div>
                     </div>

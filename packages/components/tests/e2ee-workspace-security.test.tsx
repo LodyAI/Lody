@@ -1969,7 +1969,7 @@ describe('authorized device identities', () => {
             state={state}
             directory={{
               workspaceId: 'w',
-              profiles: [{ cryptoUserId: 'owner-a', name: 'Alice', image: null }],
+              profiles: [{ cryptoUserId: 'owner-a', name: 'Alice\u2069\u202e', image: null }],
               devices: [
                 { signingPublicKey: device.key, profile: { client: 'mobile', model: 'Spoof' } },
                 { signingPublicKey: unnamed.key, profile: { client: 'desktop', name: 'Spoof' } },
@@ -1990,6 +1990,8 @@ describe('authorized device identities', () => {
         )
       );
       expect(container.textContent).toContain('Alice · Synthetic phone');
+      // An account name comes from the server and must not reorder the device label after it.
+      expect(container.textContent).not.toMatch(/\p{Cf}/u);
       const avatars = container.querySelectorAll('[data-testid="e2ee-device-owner-avatar"]');
       expect(avatars[0]?.textContent).toBe('A');
       expect(avatars[1]?.querySelector('svg')).not.toBeNull();
