@@ -181,11 +181,111 @@ describe('Project group repository ordering', () => {
       planAssociation({
         meta,
         observations: [],
-        discovered: [obs(3, { headRefName: 'feat/current' })],
+        discovered: [obs(3, { headRefName: 'feat/current', headRepository: 'owner/repo' })],
         runtimeBranch: 'feat/current',
         repoFullName: 'owner/repo',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
       })?.prNumber
     ).toBe(3);
+  });
+});
+
+describe('planAssociation discovery eligibility', () => {
+  it('does not associate a terminal branch-discovery candidate to a session', () => {
+    const meta = makeMeta({ pullRequests: [] });
+
+    expect(
+      planAssociation({
+        meta,
+        observations: [],
+        discovered: [
+          obs(39, { status: 'merged', headRefName: 'main', headRepository: 'owner/repo' }),
+        ],
+        runtimeBranch: 'main',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
+      })
+    ).toBeNull();
+  });
+
+  it('does not associate branch-discovery candidates while the session is on the repository default branch', () => {
+    const meta = makeMeta({ pullRequests: [] });
+
+    expect(
+      planAssociation({
+        meta,
+        observations: [],
+        discovered: [
+          obs(39, { status: 'open', headRefName: 'main', headRepository: 'owner/repo' }),
+        ],
+        runtimeBranch: 'main',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
+      })
+    ).toBeNull();
+  });
+
+  it('still associates an open candidate on a non-default runtime branch', () => {
+    const meta = makeMeta({ pullRequests: [] });
+
+    expect(
+      planAssociation({
+        meta,
+        observations: [],
+        discovered: [obs(41, { headRefName: 'feat/x', headRepository: 'owner/repo' })],
+        runtimeBranch: 'feat/x',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
+      })?.prNumber
+    ).toBe(41);
+  });
+
+  it('keeps an already-associated terminal discovery candidate eligible for hosted association retry', () => {
+    const meta = makeMeta({ pullRequests: [{ url: URL_1, status: 'open' }] });
+
+    expect(
+      planAssociation({
+        meta,
+        observations: [],
+        discovered: [obs(1, { status: 'merged' })],
+        runtimeBranch: 'feat/x',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
+        confirmedAssociationUrls: new Set(),
+      })?.prNumber
+    ).toBe(1);
+  });
+
+  it('rejects a discovery candidate whose head repository differs from the polled repository', () => {
+    const meta = makeMeta({ pullRequests: [] });
+
+    expect(
+      planAssociation({
+        meta,
+        observations: [],
+        discovered: [
+          obs(42, {
+            headRefName: 'feat/x',
+            headRepository: 'someone-else/repo',
+          }),
+        ],
+        runtimeBranch: 'feat/x',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
+      })
+    ).toBeNull();
+
+    expect(
+      planAssociation({
+        meta,
+        observations: [],
+        discovered: [obs(43, { headRefName: 'feat/x', headRepository: 'owner/repo' })],
+        runtimeBranch: 'feat/x',
+        discoveryRepoFullName: 'owner/repo',
+        defaultBranch: 'main',
+      })?.prNumber
+    ).toBe(43);
   });
 });
 

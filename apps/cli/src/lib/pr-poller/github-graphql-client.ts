@@ -45,11 +45,13 @@ export type ParsedPrPollBatch = {
    * a target-local failure that must not count as a successful refresh.
    */
   pullRequests: Array<{ prNumber: number; pr: PrObservation | null; ok: boolean }>;
+  /** Repository default branch, or null for an empty repository. */
+  defaultBranch: string | null;
   /**
    * One entry per discovered branch; newest open first, then newest
-   * merged/closed. `ok: false` means one of the branch's aliases was
-   * missing/malformed — candidates are discarded and the branch must not be
-   * treated as a confirmed empty discovery.
+   * merged/closed. `ok: false` means one of the branch's aliases or the
+   * repository default-branch field was missing/malformed — candidates are
+   * discarded and the branch must not be treated as a confirmed empty discovery.
    */
   discoveries: Array<{ branch: string; prs: PrObservation[]; ok: boolean }>;
   rateLimit: { cost: number; remaining: number; limit: number; resetAtMs: number | null } | null;
@@ -335,6 +337,21 @@ export function parsePrPollBatchResponse(
     pullRequests.push({ prNumber, pr, ok: pr !== null });
   }
 
+  const defaultBranchRef = repository['defaultBranchRef'];
+  let defaultBranch: string | null = null;
+  let defaultBranchOk = false;
+  if (defaultBranchRef === null) {
+    defaultBranchOk = true;
+  } else if (
+    typeof defaultBranchRef === 'object' &&
+    defaultBranchRef !== null &&
+    typeof (defaultBranchRef as { name?: unknown }).name === 'string' &&
+    (defaultBranchRef as { name: string }).name.length > 0
+  ) {
+    defaultBranch = (defaultBranchRef as { name: string }).name;
+    defaultBranchOk = true;
+  }
+
   const discoveriesByBranch = new Map<string, { prs: PrObservation[]; ok: boolean }>();
   for (const { alias, branch } of batch.discoveryAliases) {
     let entry = discoveriesByBranch.get(branch);
@@ -365,12 +382,16 @@ export function parsePrPollBatchResponse(
     discoveriesByBranch.entries()
     // A partially-failed branch keeps no candidates: acting on only one of
     // the two buckets could crown the wrong current PR.
-  ).map(([branch, { prs, ok }]) => ({ branch, prs: ok ? prs : [], ok }));
+  ).map(([branch, { prs, ok }]) => {
+    const discoveryOk = ok && defaultBranchOk;
+    return { branch, prs: discoveryOk ? prs : [], ok: discoveryOk };
+  });
 
   const rateLimit = response.data?.rateLimit;
   return {
     kind: 'success',
     batch: {
+      defaultBranch,
       pullRequests,
       discoveries,
       rateLimit: rateLimit
@@ -468,6 +489,7 @@ export class GitHubGraphQlClient {
             return {
               kind: 'success',
               batch: {
+                defaultBranch: null,
                 pullRequests: [],
                 discoveries: [],
                 workflowRuns: result.runs,
