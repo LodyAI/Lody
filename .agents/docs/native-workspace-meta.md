@@ -380,12 +380,12 @@ The owner moved Prompt Shortcuts to the engine on 2026-12-05
 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)). Their rooms keep
 their legacy ids and streams:
 
-| Room | Kind | Remote |
-| --- | --- | --- |
-| `<ws>:shortcut-index` | Flock | its stream, encrypted in an encrypted workspace |
-| `<ws>:shortcut:<body>` | Loro document | its stream |
-| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock | never: a skip route |
-| `shortcut-working:<id>` (working copy) | Loro document | never: a skip route |
+| Room                                         | Kind          | Remote                                          |
+| -------------------------------------------- | ------------- | ----------------------------------------------- |
+| `<ws>:shortcut-index`                        | Flock         | its stream, encrypted in an encrypted workspace |
+| `<ws>:shortcut:<body>`                       | Loro document | its stream                                      |
+| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock         | never: a skip route                             |
+| `shortcut-working:<id>` (working copy)       | Loro document | never: a skip route                             |
 
 `isNativeShortcutFlockDocId` and `isNativeShortcutDocId` add them to the owned
 ids. With the switch on, `PromptShortcutProvider` runs the same
@@ -418,9 +418,13 @@ On write-back the daemon writes one handoff per member that has a ledger,
 `<data dir>/native-repo/shortcut-handoff/<sha256(workspace \0 user)[0..40]>.json`:
 
 ```json
-{ "v": 1, "workspaceId": "…", "userId": "…",
+{
+  "v": 1,
+  "workspaceId": "…",
+  "userId": "…",
   "flocks": [{ "id": "…", "file": "<base64 Flock file>" }],
-  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }] }
+  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }]
+}
 ```
 
 It holds the shared index and bodies, every working copy and that member's
@@ -838,6 +842,60 @@ snapshot for offline restarts, and revoking views on account switch or 401/403),
 enforces the same `session-visibility.ts` rules on Session and Preview comment
 reads and writes, and refuses raw renderer imports so the renderer replays its
 unconfirmed IndexedDB backlog through `replayRendererLegacyBacklog`.
+
+## Desktop native Roost sessions
+
+When the connected native engine host advertises `roost_v04` and `roost_sync`
+(`nativeWorkspaceMeta.roostSupported`), desktop renderers read, write, and observe
+Roost-backed Sessions (`historyBackend === 'roost'`) through Main IPC
+([`native-workspace-meta-ipc.ts`](../../apps/electron/src/main/ipc/services/native-workspace-meta-ipc.ts))
+over the shared [`RepoRoostNativeClient`](../../packages/shared/src/node/native-roost-client.ts)
+and [`NativeRoostSessionHandle`](../../packages/shared/src/node/native-roost-session.ts),
+rather than maintaining a browser IndexedDB Roost replica.
+
+- **Admission and backend verification (`admitRoostSession`)**: validates the
+  `sessionId` against `RoostSessionId` (blocking `:`, `\0`, and `comment-*`),
+  admits the workspace (local, plaintext cloud, or encrypted), enforces
+  `assertNativeWriteAllowed` on all write IPCs (`upgradeRequired` throws
+  `e2ee_upgrade_required` before `!mayWrite` throws `native_doc_write_denied`),
+  and verifies Session visibility/editability via `authorizeNativeSessionAccess`.
+  When local Meta lacks the row, holds a local tombstone, or has an unset
+  `historyBackend`, main first checks authoritative SQLite state via
+  `readDocFresh`. In cloud and encrypted workspaces, if SQLite still cannot
+  confirm the backend, main pulls the `meta` room before deciding: a failed pull
+  throws the retryable `native_roost_meta_unpulled` rather than a permanent
+  mismatch, and only a completed pull whose `readDocFresh` row is missing,
+  deleted, or non-Roost throws `native_roost_session_mismatch`.
+- **Author identity and desktop seeds**: `roostAcceptUserTurn` derives
+  `expectedUserId` strictly in main from the admitted account or local snapshot.
+  Account-scoped 32-byte Ed25519 Roost author seeds stay in main (`0o600` files
+  under the native engine data directory) and are never exposed to renderers.
+- **Bounded caching, view buckets, and teardown**: main caches at most 128
+  `NativeRoostSessionHandle` entries in an LRU map keyed by
+  `(workspaceId, accountScope, sessionId)`, protecting entries with
+  `inFlight > 0` or `activeObserverCount() > 0` from eviction. Live
+  subscriptions (`roostObserve`) run under `NativeViews` bucket `roost` (limit
+  64 per window), isolate all `sender.send` pushes, and emit
+  `{ observationId, invalidated: true }` on `nativeWorkspaceMeta.roost` when
+  invalidated. Workspace access loss (`onNativeAccessLost`) closes all cached
+  Roost handles and `RepoRoostNativeClient` adapters for that workspace and
+  prunes unreferenced in-memory seed entries; single-window detach
+  (`onNativeSenderWorkspaceClosed`) fences and invalidates only that window's
+  views and in-flight calls.
+- **Legacy browser Roost IndexedDB replay**: `replayRendererLegacyBacklog` runs
+  a strict three-phase pass — **Meta / Flocks / non-Session Loro docs → shared
+  browser Roost IndexedDB (`lody-roost-replica-v2:*`) → Loro Session docs (`mq`,
+  receipts, Loro history)** — so offline Roost turns land before Loro `mq`
+  deduplication queries `hasTurn` (`roostSync` + `roostReadTurns`, converting
+  transient scope/unpulled/read errors into retryable `native_roost_pull_incomplete`).
+  Because browser Roost IndexedDB is shared across all windows of a workspace
+  (no `windowId`), Phase 2 claims an independent workspace-level source
+  (`formatRendererRoostSource`: `renderer:roost.<sha256>`) and tracks legacy
+  toggle-backs through `markLegacyRoostUse` separately from per-window Loro
+  `markLegacyReplicaUse`. Multiple unconfirmed `state:` records for the same
+  `businessId` collapse to the latest update without overwriting already-resolved
+  remote system proposals, and only confirmed deleted or non-Roost sessions
+  (`session_deleted` / `native_roost_session_mismatch`) settle `'refused'`.
 
 ## Slices and budgets
 
