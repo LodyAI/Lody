@@ -11,6 +11,7 @@ import type { AgentConfigId, AgentConfigMeta, MachineId } from '../src';
 
 const SECRET = 'synthetic-secret-value';
 const id = 'config-1' as AgentConfigId;
+const profileId = '00000000-0000-4000-8000-000000000001';
 const config: AgentConfigMeta = {
   id,
   machineId: 'machine-1' as MachineId,
@@ -50,6 +51,29 @@ describe('published Agent rows', () => {
       env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic' },
     });
     expect(row && projectMachineAgentRow(row)?.value).toMatchObject({ brandId: 'deepseek' });
+  });
+
+  it.each([
+    [
+      'custom-api',
+      { codexAuth: { mode: 'api-key', profileId, baseUrl: 'https://models.example.test/v1' } },
+    ],
+    ['isolated', { codexAuth: { mode: 'chatgpt', profileId } }],
+    ['isolated-shared', { codexAuth: { mode: 'chatgpt', profileId }, profileSharedAssets: true }],
+    ['gateway', { magpieGatewayUrl: 'http://127.0.0.1:3425' }],
+    [undefined, {}],
+  ] as const)('says which kind of account an Agent uses (%s), not its details', (kind, fields) => {
+    const row = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'codex',
+      customAcp: undefined,
+      env: {},
+      ...fields,
+    });
+    const published = row && projectMachineAgentRow(row);
+    expect((published?.value as AgentConfigMeta).accountKind).toBe(kind);
+    expect(JSON.stringify(published)).not.toMatch(/models\.example|127\.0\.0\.1|codexAuth/);
   });
 
   it('hides the launch command and override path inside capability source versions', () => {
