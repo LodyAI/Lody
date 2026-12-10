@@ -154,7 +154,7 @@ never pushed to renderers as local room health.
   inspect before submission and deletion, never force-delete or backup-commit dirty
   worktrees, record deleted/kept/failed results, and complete with visible results
   even on cleanup failure. Never delete the original project directory.
-- In an encrypted workspace `MachineAgentStore` owns this machine's Agent rows. Open them
+- `MachineAgentStore` owns this machine's Agent rows in every workspace. Open them
   only through `openMachineAgentRows`; never launch, install or sign in from the shared
   Machine Flock, which is a published display copy
   ([Spec](../../../../specs/machine-owned-agent-config.md),
