@@ -206,6 +206,11 @@ resumePendingDeliveries()   outbox original, or encrypt once and save it
 results() / acknowledge()   finished tasks until acknowledged
 ```
 
+By default a sender schedules every device it has not served itself at the current
+revision. `reconcileCurrentEpoch(…, missingOnly)`, or `runWorkspaceKeyRound` with
+`missingOnly`, starts new tasks only where the mailbox reports `NeedsEnvelope`. That
+hint can only narrow the ledger's recipients. Already pending tasks still resume.
+
 The first ciphertext per recipient and epoch is kept forever and re-sent on
 every retry. A revision only triggers a retry, never a new ciphertext. Recovery
 devices receive keys but never send them. `Observed` means the mailbox returned

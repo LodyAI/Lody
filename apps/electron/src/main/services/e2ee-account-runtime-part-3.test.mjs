@@ -1614,6 +1614,143 @@ void test(
   }
 )
 
+/** `desktop` is a joined member's desktop that holds the current key. Two members join after
+ * it: the first got its key from the approver; the second is admitted, but the approver's
+ * sends never arrive and nobody retries them. `desktop` has sent neither of them anything. */
+async function teamWithKeylessDevice(t) {
+  const calls = []
+  let refusing
+  let lagging = false
+  const f = await twoDeviceMemberJoin(t, {
+    reportedStatus: (value) => (lagging ? { ...value, status: 'NeedsEnvelope' } : value),
+    latency: (name, { device, args }) =>
+      Effect.suspend(() => {
+        calls.push({ name, device, frame: name === 'mailbox.put' ? Buffer.from(args[1]) : null })
+        return refusing?.(name, device)
+          ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'unavailable' }))
+          : Effect.void
+      })
+  })
+  f.approver.keyDeliveryTimers = fakeKeyDeliveryTimers().timers
+  await f.approver.open('team')
+  const approve = async (requestId) => {
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+  }
+  const join = async (ipc, { requestId }, accountId) => {
+    await approve(requestId)
+    assert.equal((await ipc.claimMemberJoin('team', requestId)).ready, true)
+    await ipc.memberSettleIdle(accountId, 'team')
+  }
+  await join(f.joiner, await f.submit(), 'member')
+  const served = await f.addMember('m3', 11)
+  await join(served.ipc, served.submitted, 'm3')
+  refusing = (name, device) => name === 'mailbox.put' && device === 'owner'
+  const keyless = await f.addMember('m2', 10)
+  const keylessRequest = keyless.submitted.requestId
+  await approve(keylessRequest)
+  const claim = () => keyless.ipc.claimMemberJoin('team', keylessRequest)
+  assert.equal((await claim()).ready, false)
+  const { device } = f.approver.keyDelivery.slots.get('acc1\nteam').requests.get(keylessRequest)
+  const clock = fakeKeyDeliveryTimers()
+  const time = { now: 1_000_000 }
+  f.joiner.keyDeliveryTimers = clock.timers
+  f.joiner.keyDeliveryNow = () => time.now
+  calls.length = 0
+  return {
+    ...f,
+    desktop: f.joiner,
+    claim,
+    time,
+    waiting: clock.pending,
+    /** Runs the waiting background round to its end and returns this desktop's requests. */
+    async round() {
+      calls.length = 0
+      assert.deepEqual(
+        clock.pending.map((timer) => timer.ms),
+        [30_000]
+      )
+      clock.pending.shift().run()
+      await f.joiner.openKeyRoundIdle('member', 'team')
+      return calls.filter((call) => call.device === 'member').map((call) => call.name)
+    },
+    requests: () => calls.filter((call) => call.device === 'member').map((call) => call.name),
+    /** Whether each envelope this desktop sent names the keyless device as its recipient. */
+    sentToKeyless: () =>
+      calls
+        .filter((call) => call.device === 'member' && call.frame)
+        .map((call) => call.frame.includes(Buffer.from(device, 'hex'))),
+    refuse: (next) => {
+      refusing = next
+    },
+    /** From now on the relay claims that every device still needs its key. */
+    lagMailbox: () => {
+      lagging = true
+    },
+    keylessRequest
+  }
+}
+
+void test(
+  'an open desktop sends the current key to a device whose approver never delivered it',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    await f.desktop.open('team')
+    assert.deepEqual(f.requests(), [])
+    const requests = await f.round()
+    t.diagnostic(`one device missing: ${requests.join(' ')}`)
+    assert.deepEqual(f.sentToKeyless(), [true], 'the member who already has the key gets nothing')
+    assert.equal((await f.claim()).ready, true)
+  }
+)
+
+void test(
+  'an open desktop sends no key to a device removed since its last ledger refresh, even if the relay asks for one',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    await f.desktop.open('team')
+    const listed = await f.desktop.refresh('team', { keyMode: 'none' })
+    await f.approver.removeMember('team', f.keylessRequest)
+    f.lagMailbox()
+    await f.round()
+    assert.ok((await f.desktop.status('team')).length > listed.length)
+    assert.deepEqual(f.sentToKeyless(), [false], 'sends only to the member still in the ledger')
+  }
+)
+
+void test(
+  'an open desktop checks for missing keys at most once per ten minutes, however often it opens or fails',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    const interval = 10 * 60_000
+    await f.desktop.open('team')
+    await f.desktop.close('team')
+    assert.deepEqual(await f.round(), [], 'a closed workspace sends nothing and spends no interval')
+    await f.desktop.open('team')
+    await f.desktop.open('team')
+    f.refuse((name, device) => name === 'history' && device === 'member')
+    assert.deepEqual(await f.round(), ['history'], 'a failed ledger refresh sends nothing')
+    f.refuse(undefined)
+    f.time.now += interval - 1
+    await f.desktop.open('team')
+    assert.deepEqual(f.waiting, [], 'a failed round still spends the interval')
+    f.time.now += 1
+    await f.desktop.open('team')
+    await f.round()
+    assert.deepEqual(f.sentToKeyless(), [true])
+    assert.equal((await f.claim()).ready, true)
+    f.time.now += interval
+    await f.desktop.open('team')
+    const idle = await f.round()
+    t.diagnostic(`nothing missing: ${idle.join(' ')}`)
+    assert.deepEqual(f.sentToKeyless(), [])
+  }
+)
+
 void test(
   'a member accepted before a rotation is ready only with the current epoch key, never the old one',
   { timeout: 30_000 },

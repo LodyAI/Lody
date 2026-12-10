@@ -101,6 +101,7 @@ import { PersonalHostError } from '@lody/e2ee-client'
 import { LedgerJoinSource, LedgerLogError } from '@lody/e2ee-core/services'
 
 import { PersonalPairingOfferSchema } from './e2ee-personal-pairing.mts'
+import { makeDesktopOpenKeyRound } from './e2ee-open-key-round.mts'
 
 import { desktopE2eeFailure, rememberDesktopE2eeFailure } from './e2ee-diagnostics.mts'
 
@@ -289,7 +290,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                                       env,
                                                       globals
                                                     )
-                                                  : requireFromSource(id)
+                                                  : id === '../../services/e2ee-open-key-round.mjs'
+                                                    ? { makeDesktopOpenKeyRound }
+                                                    : requireFromSource(id)
   })
   return exports
 }
@@ -1421,8 +1424,12 @@ class ObservedLedgerStorage {
 }
 
 /** Two real accounts (custody, bootstrap, host and account lock) behind real E2eeIpc,
- * sharing a synthetic relay: one ledger, member requests and a reference key mailbox. */
-async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
+ * sharing a synthetic relay: one ledger, member requests and a reference key mailbox.
+ * `reportedStatus` lets the relay's delivery-state claims lag the ledger. */
+async function twoDeviceMemberJoin(
+  t,
+  { latency = () => Effect.void, reportedStatus = (value) => value } = {}
+) {
   const logs = []
   const capture = { ...console, info: (...entry) => logs.push(entry) }
   const owner = await nativeAccountFixture(t)
@@ -1505,7 +1512,9 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
               recipient: args[0]?.recipient,
               args
             }),
-            Effect.flatMap(service(), (live) => live[name](...args))
+            Effect.flatMap(service(), (live) => live[name](...args)).pipe(
+              Effect.map((value) => (name === 'status' ? reportedStatus(value) : value))
+            )
           )
       ])
     )
