@@ -98,26 +98,20 @@ function CreateWorkspace() {
   const { t } = useTranslation();
   const { data: session, isPending: sessionLoading, isRetrying, error } = useStableSession();
   const { redirect, allowExisting } = Route.useSearch();
-  const [sessionSettled, setSessionSettled] = useState(!sessionLoading);
+  const sessionReady = !sessionLoading && !isRetrying && !error && Boolean(session?.user);
+  /** Stays true: a later session check must not discard what the user entered. */
+  const [sessionSettled, setSessionSettled] = useState(sessionReady);
 
   useEffect(() => {
-    if (!sessionLoading) setSessionSettled(true);
-  }, [sessionLoading]);
+    if (sessionReady) setSessionSettled(true);
+  }, [sessionReady]);
 
   if (!sessionLoading && !session?.user) {
     const currentPath = getAppCurrentPathWithSearch();
     return <Navigate to="/login" search={{ redirect: currentPath }} replace />;
   }
 
-  if (!sessionSettled) {
-    return null;
-  }
-
-  if (sessionLoading || isRetrying) {
-    return null;
-  }
-
-  if (error) {
+  if (!sessionSettled && error) {
     return (
       <RouteMessage
         gate="session_load_error"
@@ -125,6 +119,10 @@ function CreateWorkspace() {
         description={t('workspace.route.sessionLoadErrorDescription')}
       />
     );
+  }
+
+  if (!sessionSettled) {
+    return null;
   }
 
   return <CreateWorkspaceAuthed redirect={redirect} allowExisting={allowExisting} />;
@@ -142,9 +140,12 @@ function CreateWorkspaceAuthed({
   const platform = usePlatform();
   const platformSession = usePlatformSession();
   const { isAuthenticated: isConvexAuthenticated } = useAuthenticatedConvex();
-  const accountId = platformSession.status === 'authenticated' ? platformSession.user.id : null;
-  const accountRef = useRef(accountId);
-  accountRef.current = accountId;
+  const accountConfirmed = platformSession.status === 'authenticated';
+  /** A session being checked again is still this account, so the encrypted choice stays. */
+  const accountRef = useRef<string | null>(null);
+  if (platformSession.status !== 'loading')
+    accountRef.current = accountConfirmed ? platformSession.user.id : null;
+  const accountId = accountRef.current;
   const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
   const [encrypted, setEncrypted] = useState(false);
   const submitInFlight = useRef(false);
@@ -156,11 +157,14 @@ function CreateWorkspaceAuthed({
     loading: organizationsLoading,
     activeOrganization,
   } = useOrganization();
-  const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
+  const hasExistingWorkspaces = Boolean(organizations && organizations.length > 0);
+  const willRenderCreateForm = allowExisting === true || !hasExistingWorkspaces;
+  /** Stays true: `loading` returns whenever the active workspace changes. */
+  const [formReady, setFormReady] = useState(!organizationsLoading && willRenderCreateForm);
 
   useEffect(() => {
-    if (!organizationsLoading) setOrgSettled(true);
-  }, [organizationsLoading]);
+    if (!organizationsLoading && willRenderCreateForm) setFormReady(true);
+  }, [organizationsLoading, willRenderCreateForm]);
   const navigate = useNavigate();
   const navigateRef = useRef(navigate);
   navigateRef.current = navigate;
@@ -231,7 +235,6 @@ function CreateWorkspaceAuthed({
     };
   }, [accountId, isConvexAuthenticated, platform.e2eeWorkspaces]);
 
-  const hasExistingWorkspaces = Boolean(organizations && organizations.length > 0);
   const paidRequired = creationAvailability?.canCreateFree === false;
   const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
   const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
@@ -249,15 +252,12 @@ function CreateWorkspaceAuthed({
     ),
     refreshPromoPolicy
   );
-  // Mirrors the early-return below: the form is only really shown when creating
-  // is allowed for an existing-workspace user, or the user has none.
-  const willRenderCreateForm = allowExisting === true || !hasExistingWorkspaces;
   const pageViewedRef = useRef(false);
   // create_page_viewed: fire once the create form is actually rendered (org
   // list settled, not about to auto-redirect). is_first_workspace distinguishes
   // the activation-gate case from the allowExisting "create another" surface.
   useEffect(() => {
-    if (pageViewedRef.current || !orgSettled || organizationsLoading || !willRenderCreateForm) {
+    if (pageViewedRef.current || !formReady || !willRenderCreateForm) {
       return;
     }
     pageViewedRef.current = true;
@@ -269,8 +269,7 @@ function CreateWorkspaceAuthed({
   }, [
     allowExisting,
     hasExistingWorkspaces,
-    organizationsLoading,
-    orgSettled,
+    formReady,
     postHog,
     redirect,
     followRedirect,
@@ -343,15 +342,12 @@ function CreateWorkspaceAuthed({
     missingSlugMessage,
   ]);
 
-  if (!orgSettled) {
+  if (!formReady || !willRenderCreateForm) {
     return null;
   }
 
-  if (organizationsLoading) return null;
-
-  if (!allowExisting && organizations && organizations.length > 0) {
-    return null;
-  }
+  // Once saved, the new workspace makes its own slug "taken" until navigation.
+  if (creating && organizationsLoading) return null;
 
   if (hidesBillingUi && paidRequired) {
     // This replaces the whole form, including its way back, so it carries both
@@ -392,7 +388,7 @@ function CreateWorkspaceAuthed({
   };
 
   const handleCreateWorkspace = async () => {
-    if (!accountId || submitInFlight.current || creating) return;
+    if (!accountId || !accountConfirmed || submitInFlight.current || creating) return;
     const startMs = getPerformanceNowMs();
     if (!workspaceName.trim()) {
       setError(t('organization.workspaceNameRequired'));
@@ -582,7 +578,7 @@ function CreateWorkspaceAuthed({
       creating={creating}
       creatingLabel={useEncryption ? t('e2ee.create.creating') : undefined}
       submitDisabled={
-        !accountId ||
+        !accountConfirmed ||
         (useEncryption &&
           (!platform.e2eeWorkspaces?.prepareCreation ||
             paidRequired ||

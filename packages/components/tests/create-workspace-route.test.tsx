@@ -36,6 +36,8 @@ const fixture = vi.hoisted(() => ({
   creationEnabled: false,
   cancelPreparation: false,
   convexAuthenticated: true,
+  organizationsLoading: false,
+  liveSession: { isPending: false, isRetrying: false, error: null as Error | null },
   referralLead: false,
   referralListeners: new Set<() => void>(),
   createOrganization: undefined as unknown as (name: string, slug: string) => Promise<unknown>,
@@ -130,9 +132,7 @@ vi.mock('@/hooks/use-authenticated-convex', () => ({
 vi.mock('@/hooks/useStableSession', () => ({
   useStableSession: () => ({
     data: { user: { id: 'account' } },
-    isPending: false,
-    isRetrying: false,
-    error: null,
+    ...fixture.liveSession,
   }),
 }));
 vi.mock('@/hooks/useOrganization', () => ({
@@ -143,7 +143,7 @@ vi.mock('@/hooks/useOrganization', () => ({
       if (!fixture.serverWorkspaces.delete(id)) throw new Error('no such workspace');
     },
     organizations: fixture.organizations,
-    loading: false,
+    loading: fixture.organizationsLoading,
     activeOrganization: fixture.activeOrganization,
   }),
 }));
@@ -201,6 +201,8 @@ beforeEach(() => {
   fixture.creationEnabled = false;
   fixture.cancelPreparation = false;
   fixture.convexAuthenticated = true;
+  fixture.organizationsLoading = false;
+  fixture.liveSession = { isPending: false, isRetrying: false, error: null };
   fixture.referralLead = false;
   fixture.serverWorkspaces = new Set();
   stable.availability.canCreateFree = true;
@@ -219,9 +221,10 @@ afterEach(() => {
   root = undefined;
 });
 
+const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
+  .component;
+const rerender = () => act(async () => root!.render(<Component />));
 async function render() {
-  const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
-    .component;
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -237,6 +240,70 @@ const typeInto = (id: string, value: string) =>
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
+
+describe('what the user entered survives background account work', () => {
+  const encryptedOption = () =>
+    container!.querySelector<HTMLButtonElement>('[data-testid="e2ee-workspace-create"]')!;
+  const loadingSession = { status: 'loading' } as unknown as typeof stable.session;
+
+  it('keeps the field being typed in while the active workspace loads', async () => {
+    fixture.allowExisting = true;
+    fixture.organizations = [{ id: 'w', name: 'First', slug: 'first' }];
+    await render();
+    await typeInto('workspace-name', 'Priv');
+    const field = input('workspace-name');
+    field.focus();
+
+    fixture.organizationsLoading = true;
+    await rerender();
+    expect(document.activeElement).toBe(field);
+    await typeInto('workspace-name', 'Private');
+    fixture.organizationsLoading = false;
+    await rerender();
+    expect(input('workspace-name')).toBe(field);
+    expect(field.value).toBe('Private');
+  });
+
+  it('keeps the name and the encrypted choice through a failing session check, and submits only once it recovers', async () => {
+    fixture.creationEnabled = true;
+    await render();
+    await typeInto('workspace-name', 'Private');
+    await typeInto('workspace-slug', 'private');
+    await act(async () => encryptedOption().click());
+    const authenticated = stable.session;
+
+    for (const failing of [
+      { isPending: false, isRetrying: true, error: null },
+      { isPending: false, isRetrying: false, error: new Error('offline') },
+    ]) {
+      fixture.liveSession = failing;
+      stable.session = failing.isRetrying ? loadingSession : authenticated;
+      await rerender();
+      expect(input('workspace-name').value).toBe('Private');
+      expect(encryptedOption().getAttribute('aria-checked')).toBe('true');
+      expect(button('organization.createWorkspace')!.disabled).toBe(failing.isRetrying);
+    }
+
+    fixture.liveSession = { isPending: false, isRetrying: false, error: null };
+    stable.session = authenticated;
+    await rerender();
+    await click('organization.createWorkspace');
+    expect(fixture.create).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'Private', slug: 'private' })
+    );
+    expect(fixture.createOrganization).not.toHaveBeenCalled();
+  });
+
+  it('does not show the form to an account that is being sent to its workspace', async () => {
+    fixture.organizations = [{ id: 'w', name: 'First', slug: 'first' }];
+    await render();
+    expect(input('workspace-name')).toBeNull();
+    fixture.organizations = [];
+    fixture.organizationsLoading = true;
+    await rerender();
+    expect(input('workspace-name')).toBeNull();
+  });
+});
 
 describe('create workspace route encrypted creation (zero draft UI + silent reconciliation)', () => {
   const hash = 'bb'.repeat(32);
