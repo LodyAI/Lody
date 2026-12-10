@@ -24,3 +24,5 @@ Rejected alternatives:
 This deliberately exempts same-computer project filesystem control from the encrypted write lane's signed ingress and claim. It relies on the local IPC boundary already used by plaintext workspaces, plus the daemon's machine and workspace checks where they apply; it is not a new remote-control grant. `local-project/control` remains a write-lane remote method for other machines. Project registration continues through the workspace CRDT writer.
 
 The facade test covers local browse/create routing through `localProjects.control` and keeps a remote machine on the RPC client. No packaged two-device latency measurement was taken.
+
+PR: [#4106](https://github.com/LodyAI/Lody/pull/4106).

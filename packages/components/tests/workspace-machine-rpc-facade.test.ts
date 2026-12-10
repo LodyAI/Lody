@@ -2575,6 +2575,31 @@ it('keeps encrypted same-machine project directories on local IPC', async () => 
     result: { path: '/remote' },
   });
   expect(remoteMachines).toEqual([remoteMachineId]);
+
+  const plaintextFacade = createWorkspaceMachineRpcFacade({
+    workspaceId,
+    getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    targetRouter: {
+      getPlaneForMachine: () => 'local',
+      resolvePlaneForMachine: async () => 'local',
+    },
+    getMachineRpcClient: async () => {
+      throw Error('plaintext local project control must not use RPC');
+    },
+  });
+  await expect(
+    plaintextFacade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: localMachineId,
+      workspaceId,
+      absolutePath: '/plaintext',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/plaintext' },
+  });
+  expect(controlRequests).toHaveLength(3);
 });
 
 describe('encrypted remote files from a browser or mobile device', () => {

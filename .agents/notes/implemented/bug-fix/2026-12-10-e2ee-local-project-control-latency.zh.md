@@ -24,3 +24,5 @@ Translation: current
 本决定有意让同机项目文件系统控制绕过加密写通道的签名 ingress 和 claim。它依赖明文工作区已在使用的本地 IPC 边界，以及 daemon 在适用场景下的 machine/workspace 检查；这不是新的远程控制授权。对其他机器而言，`local-project/control` 仍是写通道远程方法。项目登记仍经过工作区 CRDT writer。
 
 facade 测试覆盖同机 browse/create 通过 `localProjects.control`，以及远端机器仍走 RPC client。未做打包后的双设备延迟测量。
+
+PR: [#4106](https://github.com/LodyAI/Lody/pull/4106)。
