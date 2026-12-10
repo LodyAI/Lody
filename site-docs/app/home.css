@@ -14,6 +14,72 @@
   -webkit-font-smoothing: antialiased;
 }
 
+.home-main {
+  position: relative;
+  z-index: 1;
+}
+
+/* Full-page architectural outer frame: two 1px vertical rails flanking the
+   content column from navbar to footer, with subtle diagonal hatching in the
+   outer desktop margins. Pure CSS, zero glow/blur, hidden below 960px. */
+@media (min-width: 960px) {
+  .home {
+    --home-frame-w: min(1272px, calc(100% - 48px));
+    --home-hatch-line: hsl(32 14% 72% / 0.36);
+    --home-hatch-rail: hsl(var(--landing-border));
+    --home-hatch-wash: hsl(36 20% 94.8% / 0.5);
+  }
+
+  html.dark .home {
+    --home-hatch-line: hsl(222 14% 25% / 0.44);
+    --home-hatch-rail: hsl(var(--landing-border) / 0.85);
+    --home-hatch-wash: hsl(222 16% 5.2% / 0.65);
+  }
+
+  .home::before,
+  .home::after {
+    position: absolute;
+    top: 64px;
+    bottom: 0;
+    z-index: 0;
+    width: max(0px, calc((100% - var(--home-frame-w)) / 2));
+    pointer-events: none;
+    content: '';
+    background-color: var(--home-hatch-wash);
+    background-image: repeating-linear-gradient(
+      -45deg,
+      transparent 0,
+      transparent 9px,
+      var(--home-hatch-line) 9px,
+      var(--home-hatch-line) 10px
+    );
+  }
+
+  .home::before {
+    left: 0;
+    border-right: 1px solid var(--home-hatch-rail);
+    mask-image: linear-gradient(
+      to left,
+      #000 0,
+      #000 96px,
+      hsl(0 0% 0% / 0.25) 240px,
+      transparent 420px
+    );
+  }
+
+  .home::after {
+    right: 0;
+    border-left: 1px solid var(--home-hatch-rail);
+    mask-image: linear-gradient(
+      to right,
+      #000 0,
+      #000 96px,
+      hsl(0 0% 0% / 0.25) 240px,
+      transparent 420px
+    );
+  }
+}
+
 .home h1,
 .home h2,
 .home h3 {
@@ -301,6 +367,8 @@
   position: absolute;
   inset: 0;
   z-index: 0;
+  max-width: var(--home-frame-w, 100%);
+  margin-inline: auto;
   pointer-events: none;
   background-image:
     radial-gradient(
