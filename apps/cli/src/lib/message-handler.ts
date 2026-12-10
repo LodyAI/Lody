@@ -5390,7 +5390,7 @@ export class MessageHandler {
 
     this.sessionManager.on('onNativeWorkChanged', (sessionId, work) => {
       this.sessionActivePresence.native.setNativeWork(sessionId, work);
-      if (work === null) this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      if (work !== 'running') this.automationSessionAuthority?.notifyNativeIdle(sessionId);
     });
 
     this.sessionManager.on('onSessionTitleUpdate', (sessionId, title) => {
@@ -15170,7 +15170,8 @@ export class MessageHandler {
         this.hasSessionActivePresence(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
-      nativeActivity: (sessionId) => this.getNativeWork(sessionId) ?? 'idle',
+      nativeActivity: (sessionId) =>
+        this.getNativeWork(sessionId) === 'running' ? 'running' : 'idle',
       author: (sessionId) =>
         this.executionService.getActiveInvocationContext(sessionId)?.requesterUserId,
       canEdit: (sessionId, userId) => this.verifyAutomationEditAccess(sessionId, userId),

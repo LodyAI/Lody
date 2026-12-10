@@ -98,18 +98,21 @@ export const readVaultMethods = (input: {
     const slotIds = Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
       passwordWrapEntryId(input.vaultId, generation)
     );
-    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all([
-      input.store.readEntry(input.vaultId, input.vaultId),
-      typeof input.store.readEntries === 'function'
-        ? input.store.readEntries(input.vaultId, slotIds)
-        : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
-            concurrency: 4,
-          }),
-      input.local.read(methodsSummaryKey(input.vaultId)),
-      typeof input.store.readIndex === 'function'
-        ? input.store.readIndex(input.vaultId)
-        : Effect.succeed(null),
-    ]);
+    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all(
+      [
+        input.store.readEntry(input.vaultId, input.vaultId),
+        typeof input.store.readEntries === 'function'
+          ? input.store.readEntries(input.vaultId, slotIds)
+          : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
+              concurrency: 4,
+            }),
+        input.local.read(methodsSummaryKey(input.vaultId)),
+        typeof input.store.readIndex === 'function'
+          ? input.store.readIndex(input.vaultId)
+          : Effect.succeed(null),
+      ],
+      { concurrency: 'unbounded' }
+    );
     const hasFile = fileEntry !== null;
     const summary = parseMethodsSummary(summaryRaw);
     const remoteRevision = remoteIndex?.revision ?? -1;

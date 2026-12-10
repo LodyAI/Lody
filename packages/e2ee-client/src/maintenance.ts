@@ -26,7 +26,8 @@ export const makePersonalKeyMaintenance = Effect.fnUntraced(function* () {
   return Effect.fnUntraced(function* (
     currentEpoch: number,
     beforeReceive?: Effect.Effect<unknown, unknown>,
-    recipients?: readonly string[]
+    recipients?: readonly string[],
+    missingOnly = false
   ) {
     if (epoch !== currentEpoch) {
       cursors = {};
@@ -39,12 +40,10 @@ export const makePersonalKeyMaintenance = Effect.fnUntraced(function* () {
     let refreshRequired = false;
     // A refresh performs finite work even if a server keeps returning hostile pages.
     for (let step = 0; step < 4; step++) {
-      const result = yield* runWorkspaceKeyRound(
-        100,
-        roundCursors,
-        beforeReceive,
-        narrowed ? { recipients } : undefined
-      ).pipe(
+      const result = yield* runWorkspaceKeyRound(100, roundCursors, beforeReceive, {
+        ...(narrowed ? { recipients } : {}),
+        missingOnly,
+      }).pipe(
         Effect.provideService(KeyRepair, repair),
         Effect.provideService(KeyReceiver, receiver),
         Effect.provideService(KeyDistributor, distributor),

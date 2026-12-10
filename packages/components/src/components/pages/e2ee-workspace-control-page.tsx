@@ -1037,6 +1037,8 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
     setTab(next);
     if (isNarrow) setMobileView('detail');
   };
+  // The help explains the security code, so it belongs to that tab alone.
+  const securityCodeShown = tab === 'security' && (!isNarrow || mobileView === 'detail');
   const sections = sectionsByTab(props.children);
   const total = history?.page.checkpoint.length ?? 0;
   const presentation = props.presentation ?? 'page';
@@ -1047,13 +1049,13 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
     props.memberRole === 'owner' ||
     props.memberRole === 'admin';
   const tabLabel = (id: E2eeConsoleTab) => t(`e2ee.console.tabs.${id}`);
-  // A key update that failed after a removal. It lives here, not in the member's row:
-  // the removal reloads the list, which unmounts every row's actions and drops the
+  // A key update that is running or failed. It lives here, not in the member's row:
+  // a removal reloads the list, which unmounts every row's actions and drops the
   // removed member's row for good.
   const [keyUpdate, setKeyUpdate] = useState<{
     readonly workspaceId: string;
     readonly message: string;
-    readonly retrying?: boolean;
+    readonly running?: boolean;
   } | null>(null);
   const keyUpdateState = keyUpdate?.workspaceId === props.workspaceId ? keyUpdate : null;
   const settleRotation = (replaced: boolean) =>
@@ -1061,11 +1063,13 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
       replaced ? null : { workspaceId: props.workspaceId, message: 'e2ee.members.rotateFailed' }
     );
   const rotate = props.memberManagement?.rotate;
-  const retryKeyUpdate = async (update: () => Promise<void>) => {
+  const runKeyUpdate = async (update: () => Promise<void>) => {
     const workspaceId = props.workspaceId;
+    // The first attempt has no record yet, so starting always writes one. Only a result
+    // is dropped when another workspace's update has replaced the record since.
     const settle = (next: typeof keyUpdate) =>
       setKeyUpdate((current) => (current?.workspaceId === workspaceId ? next : current));
-    settle({ workspaceId, message: 'e2ee.members.rotateRetrying', retrying: true });
+    setKeyUpdate({ workspaceId, message: 'e2ee.members.rotateRetrying', running: true });
     try {
       await update();
       settle(null);
@@ -1083,20 +1087,22 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
 
   const statusNotices = (
     <>
-      {helpOpen && (
+      {helpOpen && securityCodeShown && (
         <div {...stylex.props(styles.help)}>
           <p>{t('e2ee.verify.hint')}</p>
-          <p>{t('e2ee.verify.hintCaveat')}</p>
-          <dl {...stylex.props(styles.helpIds)}>
-            <dt>{t('e2ee.control.workspace')}</dt>
-            <dd {...stylex.props(styles.id)}>{props.workspaceId}</dd>
-            {props.genesisHash !== undefined && (
-              <>
-                <dt>{t('e2ee.control.genesis')}</dt>
-                <dd {...stylex.props(styles.id)}>{props.genesisHash}</dd>
-              </>
-            )}
-          </dl>
+          <details>
+            <summary {...stylex.props(styles.rawToggle)}>{t('e2ee.control.supportIds')}</summary>
+            <dl {...stylex.props(styles.helpIds)}>
+              <dt>{t('e2ee.control.workspace')}</dt>
+              <dd {...stylex.props(styles.id)}>{props.workspaceId}</dd>
+              {props.genesisHash !== undefined && (
+                <>
+                  <dt>{t('e2ee.control.genesis')}</dt>
+                  <dd {...stylex.props(styles.id)}>{props.genesisHash}</dd>
+                </>
+              )}
+            </dl>
+          </details>
         </div>
       )}
       {props.unavailable === true && (
@@ -1130,17 +1136,28 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
         </p>
       )}
       {keyUpdateState && (
-        <Alert.Root tone="warning" data-testid="e2ee-member-rotate-failed">
+        <Alert.Root
+          tone={keyUpdateState.running ? 'neutral' : 'warning'}
+          data-testid="e2ee-member-rotate-failed"
+        >
           <Alert.Description role="status">{t(keyUpdateState.message)}</Alert.Description>
           <Alert.Actions>
             <Button
               data-testid="e2ee-member-rotate-retry"
-              disabled={!rotate || keyUpdateState.retrying}
+              size="small"
+              disabled={!rotate || keyUpdateState.running}
               onClick={() => {
-                if (rotate) void retryKeyUpdate(rotate);
+                if (rotate) void runKeyUpdate(rotate);
               }}
             >
-              {t('e2ee.members.rotateRetry')}
+              {keyUpdateState.running ? (
+                <>
+                  <Spinner size="small" />
+                  {t('e2ee.security.complete')}
+                </>
+              ) : (
+                t('e2ee.members.rotateRetry')
+              )}
             </Button>
           </Alert.Actions>
         </Alert.Root>
@@ -1154,7 +1171,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
                 variant="primary"
                 size="small"
                 data-testid="e2ee-rotation-required-rotate"
-                onClick={() => void retryKeyUpdate(rotate)}
+                onClick={() => void runKeyUpdate(rotate)}
               >
                 {t('e2ee.security.complete')}
               </Button>
@@ -1385,17 +1402,19 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
       >
         <RefreshCw size={16} aria-hidden="true" />
       </Button>
-      <Button
-        variant="ghost"
-        size={isNarrow ? 'small' : undefined}
-        icon
-        aria-label={t('e2ee.control.help')}
-        aria-expanded={helpOpen}
-        title={t('e2ee.control.help')}
-        onClick={() => setHelpOpen((open) => !open)}
-      >
-        <CircleHelp size={16} aria-hidden="true" />
-      </Button>
+      {securityCodeShown && (
+        <Button
+          variant="ghost"
+          size={isNarrow ? 'small' : undefined}
+          icon
+          aria-label={t('e2ee.control.help')}
+          aria-expanded={helpOpen}
+          title={t('e2ee.control.help')}
+          onClick={() => setHelpOpen((open) => !open)}
+        >
+          <CircleHelp size={16} aria-hidden="true" />
+        </Button>
+      )}
       {presentation === 'modal' && (
         <Button
           variant="ghost"

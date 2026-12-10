@@ -590,7 +590,13 @@ export interface AgentClientOptions {
 export type NativeAgentWork = 'running' | 'background' | null;
 
 const deriveNativeWork = (snapshot: SessionActivitySnapshot): NativeAgentWork => {
-  if (snapshot.state === 'running' || snapshot.state === 'requires_action') return 'running';
+  if (
+    snapshot.state === 'running' ||
+    snapshot.state === 'requires_action' ||
+    snapshot.background.some((entry) => entry.kind === 'subagent')
+  ) {
+    return 'running';
+  }
   return snapshot.background.length > 0 ? 'background' : null;
 };
 
@@ -3052,8 +3058,10 @@ export class AgentClient {
   /**
    * What the agent does that no Lody turn accounts for, from the Core
    * `sessionActivity` level or V2 `state_update`: `running` while it works by
-   * itself or waits on a permission request, else `background` while background
-   * tasks it will be woken by are live. Null when idle or unreported.
+   * itself, waits on a permission request, or runs a detached background
+   * subagent; else `background` while auxiliary background terminals/tasks
+   * (such as a dev server or monitor) remain live so GC can spare the process
+   * without marking the conversation as running. Null when idle or unreported.
    */
   getNativeWork(): NativeAgentWork {
     if (this.transport.kind === 'disconnected' || this.acpSessionId === null) return null;

@@ -131,6 +131,7 @@ import type {
 } from '@lody/cloud-api'
 import { MemberOfferSchema, decodeMemberKeyPackage } from '../../services/e2ee-member-join.mjs'
 import { logMemberKeys, makeDesktopKeyDelivery } from '../../services/e2ee-key-delivery.mjs'
+import { makeDesktopOpenKeyRound } from '../../services/e2ee-open-key-round.mjs'
 import { makeDesktopAgentPairing } from '../../services/e2ee-agent-pairing-service.mjs'
 
 const irohTargetSchema = z.object({
@@ -543,6 +544,18 @@ export class E2eeIpc extends ProductWindowIpcService {
     cloud: desktopE2eeCloudClient,
     run: runDesktopE2eeOperation
   })
+  private readonly openKeyRound = makeDesktopOpenKeyRound({
+    identity: () => getIpcServiceDeps().authService.getCachedSessionIdentity(),
+    now: () => this.keyDeliveryNow(),
+    timers: () => this.keyDeliveryTimers,
+    scope: (workspaceId, identity) => this.memberScope(workspaceId, identity),
+    cloud: desktopE2eeCloudClient,
+    run: runDesktopE2eeOperation
+  })
+  /** Synchronization point for the owning tests; opens never await the round. */
+  protected openKeyRoundIdle(accountId: string, workspaceId: string) {
+    return this.openKeyRound.idle(accountId, workspaceId)
+  }
   /** Wires E2EE wake recovery to the single power-lifecycle coalescer; caller owns disposal. */
   bindPowerLifecycle(): () => void {
     return (
@@ -2995,6 +3008,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       this.openFor(id, workspaceId, observed, expectedAccountId)
     )
     void this.prewarmMachineSharing(workspaceId, id)
+    this.openKeyRound.start(workspaceId, opened)
     return opened
   }
   /** Warm other members' machine-sharing grants after a reader opens, so its first
@@ -3623,10 +3637,30 @@ export class E2eeIpc extends ProductWindowIpcService {
       throw recoveryVaultFailure(error)
     }
   }
-  /** What replacing the recovery vault would cover from this device, plus active methods. */
+  private pendingRecoveryPlan?: {
+    readonly generation: number
+    readonly queued: Promise<unknown>
+    readonly plan: ReturnType<E2eeIpc['readRecoveryPlan']>
+  }
+  /** What replacing the recovery vault would cover from this device, plus active methods. Callers
+   * share only an unfinished read of the same login with no recovery operation queued after it. */
   @IpcMethod()
   async recoveryReplacementPlan() {
     sender()
+    const { generation } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const shared = this.pendingRecoveryPlan
+    if (shared?.generation === generation && shared.queued === this.recoveryQueue)
+      return shared.plan
+    const plan = this.readRecoveryPlan()
+    const pending = { generation, queued: this.recoveryQueue, plan }
+    this.pendingRecoveryPlan = pending
+    try {
+      return await plan
+    } finally {
+      if (this.pendingRecoveryPlan === pending) this.pendingRecoveryPlan = undefined
+    }
+  }
+  private readRecoveryPlan() {
     return this.recoveryOperation(
       ({ accountId, store, journalPath, replacement, accountWorkspaces }) =>
         recoveryReplacementPlan({
