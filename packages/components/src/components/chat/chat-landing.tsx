@@ -48,7 +48,6 @@ import {
   buildSessionTurnInputConfig,
   evaluateSessionCreateQuota,
   extractPromptPreviewFromInputBlocks,
-  findFreshSessionPresenceState,
   FREE_SESSION_LIMIT_PER_WORKSPACE,
   getServerNow,
   isLegacyPiProvider,
@@ -73,7 +72,6 @@ import {
   type ProjectRef,
   type SessionId,
   type SessionProjectRun,
-  type SessionStatus,
   machineSupportsMultiRepoProject,
   machineSupportsProjectRepositoryMembers,
   buildSessionProjectRun,
@@ -135,10 +133,10 @@ import {
   localProbeResultAtom,
 } from '@/atoms/local-probe';
 import {
-  lodyPresenceNowMsAtom,
-  lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
+  noLiveSessionStatusesAtom,
   onlineMachineResourcesAtom,
+  sessionLiveStatusesAtom,
 } from '@/atoms/presence';
 import { formatMachineResourceText } from '@/components/shared/machine-resource-summary';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
@@ -1150,29 +1148,16 @@ function WorkspaceChatLanding({
     },
     [setLocalProjectSharedWithTeam, workspaceId]
   );
-  const presenceStates = useAtomValue(lodyPresenceStatesAtom);
-  const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
   /* Default cross-feature `visibleSessions` reference stays mapped to
      the *active* list — that's what every existing consumer (desktop
      sidebar, project pickers, analytics, etc.) wants. The mobile
      archive toggle picks the archived list explicitly when needed
      (see `mobileHomeChats` / `mobileProjectConversations`). */
   const visibleSessions = visibleActiveSessions;
-  const liveSessionStatuses = useMemo(() => {
-    const next = new Map<string, SessionStatus>();
-    if (!isMobile) return next;
-    for (const session of visibleAllActiveSessions) {
-      const status = findFreshSessionPresenceState(
-        presenceStates,
-        session.id,
-        presenceNowMs
-      )?.status;
-      if (status) {
-        next.set(session.id, status);
-      }
-    }
-    return next;
-  }, [isMobile, presenceNowMs, presenceStates, visibleAllActiveSessions]);
+  // Only the mobile lists show live status; desktop must not re-render on presence changes.
+  const liveSessionStatuses = useAtomValue(
+    isMobile ? sessionLiveStatusesAtom : noLiveSessionStatusesAtom
+  );
   // Best-effort count of sessions this user has already created (active +
   // archived), used to derive `session_number`/`is_first_session_ever` for the
   // activation anchor (spec §3.1). Client-side CRDT visibility is not an

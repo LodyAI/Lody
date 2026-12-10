@@ -43,7 +43,6 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
-  findFreshSessionPresenceState,
   machineSupportsLocalProjectRemovalProtocol,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
@@ -417,7 +416,7 @@ import { resolveMachineAccess } from '@/lib/machine-access';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { selectAndWriteLocalProject } from '@/lib/local-project-import';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
-import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
+import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import {
   useArchiveSessionWithConfirmation,
   useMoveToFocusWithConfirmation,
@@ -2323,8 +2322,7 @@ export function LoroAppSidebar({
   // A failed read cannot hold rows back forever: they fall back to the default section.
   const pinSectionsLoaded = pinSectionsRead || pinSectionsUnreadable;
   const { removeLocalProject } = useRemoveLocalProject();
-  const presenceStates = useAtomValue(lodyPresenceStatesAtom);
-  const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
+  const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
 
   const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
   const settleSessionWithConfirmation = useSettleSessionWithConfirmation(settleSession);
@@ -2493,38 +2491,6 @@ export function LoroAppSidebar({
     t,
   ]);
 
-  // Rebuilt on every presence tick; keep the previous map while no status
-  // changed, or every sidebar row is rebuilt and re-rendered several times a second.
-  const liveSessionStatusesRef = useRef<Map<string, SessionStatus> | null>(null);
-  const liveSessionStatuses = useMemo(() => {
-    const next = new Map<string, SessionStatus>();
-    const seen = new Set<string>();
-    for (const session of [...allActiveSessions, ...sessions]) {
-      if (seen.has(session.id)) continue;
-      seen.add(session.id);
-      const status = findFreshSessionPresenceState(
-        presenceStates,
-        session.id,
-        presenceNowMs
-      )?.status;
-      if (status) {
-        next.set(session.id, status);
-      }
-    }
-    const previous = liveSessionStatusesRef.current;
-    if (previous && previous.size === next.size) {
-      let unchanged = true;
-      for (const [sessionId, status] of next) {
-        if (!jsonValueEqual(previous.get(sessionId), status)) {
-          unchanged = false;
-          break;
-        }
-      }
-      if (unchanged) return previous;
-    }
-    return next;
-  }, [allActiveSessions, presenceNowMs, presenceStates, sessions]);
-  liveSessionStatusesRef.current = liveSessionStatuses;
   // `allActiveSessions` is the only view that still contains child Tabs, so it
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
   // every list plus the keyboard nav model so they agree on where a Session
