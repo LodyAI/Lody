@@ -20,6 +20,8 @@ import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
+import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
+import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
@@ -968,6 +970,7 @@ function WorkspaceChatLanding({
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
   const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
+  const scanToJoin = useScanToJoinEntry();
   const { state: localCliState } = useElectronCliDaemon();
   const workspaceRuntime = useAtomValue(runtimeAtom);
   const postHog = usePostHog();
@@ -7617,6 +7620,15 @@ function WorkspaceChatLanding({
         onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
       />
     ) : null;
+  const e2eeAddPhoneNoticeNode =
+    !isEmbedded && runtime?.contentMode === 'e2ee' && runtime.accountId ? (
+      <E2eeAddPhoneNotice
+        key={`add-phone:${runtime.accountId}:${runtime.workspaceId}`}
+        workspaceId={runtime.workspaceId}
+        accountId={runtime.accountId}
+        runtime={nativeE2ee}
+      />
+    ) : null;
   // Pi migration and the sharing review are page guidance; an embedded
   // landing keeps only the notices that concern the send itself.
   const landingSharingReviewNoticeNode = isEmbedded ? null : sharingReviewNoticeNode;
@@ -7624,6 +7636,7 @@ function WorkspaceChatLanding({
     mcpSelection.defaultsFailed ||
     e2eeLocalAgentNode ||
     e2eeRecoveryNoticeNode ||
+    e2eeAddPhoneNoticeNode ||
     landingSharingReviewNoticeNode ||
     sessionLimitNoticeNode ||
     (!isEmbedded && canMigratePi) ? (
@@ -7646,6 +7659,7 @@ function WorkspaceChatLanding({
         ) : null}
         {e2eeLocalAgentNode}
         {e2eeRecoveryNoticeNode}
+        {e2eeAddPhoneNoticeNode}
         {landingSharingReviewNoticeNode}
         {sessionLimitNoticeNode}
       </>
@@ -8124,7 +8138,9 @@ function WorkspaceChatLanding({
   if (isMobile) {
     return (
       <>
+        {scanToJoin.dialog}
         <MobileHomeScreen
+          onScanToJoin={scanToJoin.open}
           workspace={mobileHomeWorkspace}
           workspaceOptions={mobileHomeWorkspaceOptions}
           machines={mobileHomeMachines}
@@ -8152,6 +8168,7 @@ function WorkspaceChatLanding({
           onClearChatFilters={handleClearChatFilters}
           labels={{
             switchWorkspace: t('organization.switchWorkspace', 'Switch workspace'),
+            scanToJoin: t('e2ee.scanJoin.action'),
             connectionBanner: {
               loading: t('chat.mobileHome.connectionBanner.loading', '连接中…'),
               reconnecting: t('chat.mobileHome.connectionBanner.reconnecting', '正在重连…'),

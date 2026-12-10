@@ -1,3 +1,4 @@
+import { offerAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
 import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
@@ -948,6 +949,7 @@ export function E2eeWorkspaceConsole({
     if (joinedKey) {
       join.cancel?.();
       accountPairingJoins.delete(identity);
+      if (accountId) offerAddPhonePrompt(localStorage, accountId, workspaceId);
       if (presentation !== 'page') return;
       admitCurrentWorkspace(workspaceSlug);
       void navigate({ to: '/$workspaceName/chat', params: { workspaceName: workspaceSlug } });
