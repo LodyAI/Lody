@@ -1035,6 +1035,12 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     expect(await adapterA.syncStream(healthyStreamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(
       true
     );
+    expect(await adapterA.syncStream(sealBlockedRoom.id, { timeoutMs: 10_000 })).toBe(true);
+
+    await hostA.client.keyringHoldSealing(workspaceId, writerA);
+    await adapterA
+      .stream(sealBlockedRoom.id)
+      .create([], JSON.stringify({ ownWriterSealBlock: true }));
     expect(await adapterA.syncStream(sealBlockedRoom.id, { timeoutMs: 10_000 })).toBe(false);
 
     expect(await adapterB.syncStream(healthyStreamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(
@@ -1788,6 +1794,7 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
 
     setNativeWriterState(host.client, ws, 'pending');
     const queuedWrite = stream.create([], encodeRoostContentText('must-not-resurrect-after-wipe'));
+    const queuedWriteRejected = expect(queuedWrite).rejects.toThrow(/closed|halted/i);
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     adapter.close();
@@ -1800,7 +1807,7 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     expect(existsSync(nsFile)).toBe(false);
 
     setNativeWriterState(host.client, ws, 'bound');
-    await expect(queuedWrite).rejects.toThrow(/closed|halted/i);
+    await queuedWriteRejected;
     expect(existsSync(nsFile)).toBe(false);
   }, 30_000);
 
