@@ -7,7 +7,7 @@ import { useAtomValue } from 'jotai';
 import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
-  hasManagedAccountProfile,
+  resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
@@ -202,15 +202,17 @@ export function ProviderRow({
       : cliType === 'custom'
         ? t('settings.agent.dialog.group.custom', 'Custom')
         : t('settings.agent.dialog.group.registry', 'ACP Provider');
+  const accountKind = resolveAgentAccountKind(config);
+  const isolatedAccount = accountKind !== undefined && accountKind !== 'gateway';
   const accountModeFact =
     cliType === 'builtin' &&
     !config.brandId &&
-    !config.magpieGatewayUrl &&
+    accountKind !== 'gateway' &&
     (agentType === 'codex' || isManagedAccountProfileAgentType(agentType))
-      ? config.codexAuth?.mode === 'api-key'
+      ? accountKind === 'custom-api'
         ? t('settings.agent.codex.customApi', 'Custom API')
-        : hasManagedAccountProfile(config)
-          ? config.profileSharedAssets
+        : isolatedAccount
+          ? accountKind === 'isolated-shared'
             ? t(
                 'settings.agent.provider.isolatedSharedAssets',
                 'Isolated account · Shared host assets'
@@ -409,7 +411,7 @@ export function ProviderRow({
               {t('agents.deleteConfigConfirm', 'Delete Configuration')}
             </AlertDialog.Title>
             <AlertDialog.Description>
-              {hasManagedAccountProfile(config)
+              {isolatedAccount
                 ? t('settings.agent.provider.deleteIsolatedDescription', {
                     name: config.name,
                     defaultValue:

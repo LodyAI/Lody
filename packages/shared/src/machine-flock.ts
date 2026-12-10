@@ -11,6 +11,7 @@ import {
   encodeAgentAccountProfileConfig,
   hasManagedAccountProfile,
   stripManagedProfileLegacyGuards,
+  isAgentAccountKind,
 } from './agent-account-profile';
 import {
   getAcpCapabilityCacheKey,
@@ -2185,6 +2186,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
   if (value.needsReview === true) config.needsReview = true;
+  if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
     if (sessionDefaults) config.sessionDefaults = sessionDefaults;

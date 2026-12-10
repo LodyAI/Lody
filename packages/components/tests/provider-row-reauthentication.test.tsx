@@ -70,6 +70,18 @@ describe('ProviderRow reauthentication', () => {
     });
   };
 
+  it.each([
+    ['custom-api', 'Custom API'],
+    ['isolated', 'Isolated account'],
+    ['isolated-shared', 'Isolated account · Shared host assets'],
+    ['gateway', undefined],
+    [undefined, 'Machine default'],
+  ] as const)('names the account of a published Agent (%s)', async (accountKind, label) => {
+    await renderConfig({ ...makeConfig({ cliType: 'builtin', agentType: 'codex' }), accountKind });
+    if (label) expect(container.textContent).toContain(label);
+    else expect(container.textContent).not.toContain('Machine default');
+  });
+
   it('shows quota only for a Provider that declares the capability, including custom ACP', async () => {
     const config = makeConfig({ cliType: 'custom', agentType: 'example' });
     const quotaMachine: MachineViewMeta = { ...machine };
