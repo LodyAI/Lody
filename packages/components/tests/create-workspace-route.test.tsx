@@ -367,11 +367,11 @@ describe('what the user entered survives background account work', () => {
       await act(async () => encryptedOption().click());
       await click('organization.createWorkspace');
     };
-    const expectOpened = () => {
+    const expectOpened = (workspaceName = 'private') => {
       expect(new Set(requests).size).toBe(1);
       expect(navigate).toHaveBeenCalledExactlyOnceWith({
-        to: '/workspace/e2ee/$workspaceId',
-        params: { workspaceId: 'ws-committed' },
+        to: '/$workspaceName/chat',
+        params: { workspaceName },
         replace: true,
       });
       expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
@@ -397,7 +397,7 @@ describe('what the user entered survives background account work', () => {
       expect(navigate).not.toHaveBeenCalled();
 
       await sessionCheck(healthy);
-      expectOpened();
+      expectOpened(pending.slug);
       expect(requests).toEqual([pending.requestId, pending.requestId]);
     });
 
@@ -492,8 +492,8 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     ]);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
-      to: '/workspace/e2ee/$workspaceId',
-      params: { workspaceId: 'ws-claimed' },
+      to: '/$workspaceName/chat',
+      params: { workspaceName: 'private' },
       replace: true,
     });
   });
@@ -586,8 +586,8 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(readE2eeGenesisPin(localStorage, 'account', 'ws-reconciled')).toBe(hash);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
-      to: '/workspace/e2ee/$workspaceId',
-      params: { workspaceId: 'ws-reconciled' },
+      to: '/$workspaceName/chat',
+      params: { workspaceName: pending.slug },
       replace: true,
     });
   });
@@ -619,8 +619,8 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(fixture.create).toHaveBeenCalledTimes(1);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
-      to: '/workspace/e2ee/$workspaceId',
-      params: { workspaceId: 'ws-reconciled-after-auth' },
+      to: '/$workspaceName/chat',
+      params: { workspaceName: pending.slug },
       replace: true,
     });
   });

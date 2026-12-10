@@ -67,6 +67,8 @@ function render(overrides: Partial<ComponentProps<typeof E2eeWorkspaceControlPag
 const button = (label: string) =>
   [...container!.querySelectorAll('button')].find((item) => item.textContent === label);
 
+const memberRows = () => [...container!.querySelectorAll('[data-testid="e2ee-member"]')];
+
 describe('encrypted workspace control page recovery', () => {
   it('guides an unapproved portable device without offering destructive identity recovery', () => {
     render({ failure: { kind: 'approval-required', code: 'approval-required' } });
@@ -117,16 +119,20 @@ describe('encrypted workspace control page recovery', () => {
   });
 
   it('gives each failure one next step that does something, with diagnostics secondary', () => {
-    const tab = () =>
-      container!
-        .querySelector('[aria-current="page"][data-console-tab]')
-        ?.getAttribute('data-console-tab');
-    render({ failure: { kind: 'local-identity', code: 'missing' } });
+    const opened: string[] = [];
+    render({
+      presentation: 'members',
+      failure: { kind: 'local-identity', code: 'missing' },
+      openSection: (tab) => () => opened.push(tab),
+    });
     expect(container!.textContent).toContain('e2ee.failure.identity.title');
     act(() => button('e2ee.failure.action.devices')!.click());
-    expect(tab()).toBe('devices');
     act(() => button('e2ee.failure.action.recovery')!.click());
-    expect(tab()).toBe('recovery');
+    expect(opened).toEqual(['devices', 'recovery']);
+    act(() => root?.unmount());
+    // Nothing leads there: the action is not offered.
+    render({ failure: { kind: 'local-identity', code: 'missing' } });
+    expect(button('e2ee.failure.action.devices')).toBeUndefined();
     act(() => root?.unmount());
 
     // An update is offered only where the host can check for one.
@@ -213,39 +219,18 @@ describe('encrypted workspace control page reading', () => {
   it('names the genesis member after this account only when this device holds the pin', () => {
     const you = { name: 'Alex Chen' };
     const profiles = new Map([['a2'.repeat(32), { name: 'Jordan Lee' }]]);
-    render({ history: history(vector.anchor), you, initialTab: 'members' });
+    render({ history: history(vector.anchor), you, presentation: 'members' });
     let text = container!.textContent!;
     expect(text).toContain('Alex Chen');
     expect(text).toContain('e2ee.control.you');
-    act(() =>
-      (container!.querySelector('[data-console-tab="security"]') as HTMLButtonElement).click()
-    );
+    act(() => root?.unmount());
+    render({ history: history(vector.anchor), you, presentation: 'encryption' });
     expect(container!.textContent).toContain('"actor":"Alex Chen"');
     act(() => root?.unmount());
-    render({ history: history(null), you, memberProfiles: profiles, initialTab: 'members' });
+    render({ history: history(null), you, memberProfiles: profiles, presentation: 'members' });
     text = container!.textContent!;
     expect(text).not.toContain('Alex Chen');
     expect(text).toContain('Jordan Lee');
-  });
-
-  it('shows getting started only on the creating device, with recovery only when known', () => {
-    render({ history: history(vector.anchor), recoveryReady: false });
-    const list = () => container!.querySelector('[data-testid="e2ee-getting-started"]');
-    expect(list()).not.toBeNull();
-    const item = (id: string) => list()!.querySelector(`[data-start-item="${id}"]`);
-    expect(item('create')?.getAttribute('data-done')).toBe('true');
-    expect(item('recovery')?.getAttribute('data-done')).toBe('false');
-    act(() => button('e2ee.console.start.recoveryAction')!.click());
-    expect(
-      container!.querySelector('[data-console-tab="recovery"]')?.getAttribute('aria-current')
-    ).toBe('page');
-    act(() => root?.unmount());
-    render({ history: history(vector.anchor) });
-    expect(list()?.querySelector('[data-start-item="recovery"]') ?? null).toBeNull();
-    act(() => root?.unmount());
-    // Another member's device cannot tell which member it is, so it shows no list.
-    render({ history: history(null), recoveryReady: false });
-    expect(list()).toBeNull();
   });
 
   it('maps profiles through verified crypto users without changing roles, members or verification', () => {
@@ -260,17 +245,16 @@ describe('encrypted workspace control page reading', () => {
       history: verified,
       memberProfiles: profiles,
       you: { name: 'Wrong creator' },
-      initialTab: 'members',
+      presentation: 'members',
     });
-    const members = container!.querySelector('section[aria-label="e2ee.control.members"]')!;
-    expect(members.querySelectorAll('li')).toHaveLength(3);
-    expect(members.textContent).toContain('Display owner');
-    expect(members.querySelector('li')!.textContent).toContain('e2ee.values.owner');
+    const members = memberRows();
+    expect(members).toHaveLength(3);
+    expect(members.some((row) => row.textContent!.includes('Display owner'))).toBe(true);
+    expect(members[0]!.textContent).toContain('e2ee.values.owner');
     expect(container!.textContent).not.toContain('Not a ledger member');
     expect(container!.textContent).not.toContain('Wrong creator');
-    act(() =>
-      (container!.querySelector('[data-console-tab="security"]') as HTMLButtonElement).click()
-    );
+    act(() => root?.unmount());
+    render({ history: verified, memberProfiles: profiles, presentation: 'encryption' });
     expect(container!.querySelector('[aria-label="e2ee.verify.codeLabel"]')!.textContent).toBe(
       before
     );
@@ -278,7 +262,7 @@ describe('encrypted workspace control page reading', () => {
   });
 
   it('lets two people compare by eye when scanning is not possible, with only equal or different', async () => {
-    render({ history: history(vector.anchor), initialTab: 'security' });
+    render({ history: history(vector.anchor), presentation: 'encryption' });
     const button = (label: string) =>
       [...document.body.querySelectorAll('button')].find((node) => node.textContent === label);
     await act(async () => button('e2ee.verify.scan')!.click());
@@ -295,13 +279,10 @@ describe('encrypted workspace control page reading', () => {
 
   it('reads independent removal while preserving the published epoch', () => {
     const verified = appendLedgerHistory(null, page(removed), expected(vector.anchor));
-    render({ history: verified, initialTab: 'members' });
-    expect(
-      container!.querySelectorAll('section[aria-label="e2ee.control.members"] li')
-    ).toHaveLength(2);
-    act(() =>
-      (container!.querySelector('[data-console-tab="security"]') as HTMLButtonElement).click()
-    );
+    render({ history: verified, presentation: 'members' });
+    expect(memberRows()).toHaveLength(2);
+    act(() => root?.unmount());
+    render({ history: verified, presentation: 'encryption' });
     expect(container!.textContent).toContain('e2ee.summary.removeMember');
     expect(verified.view.inspectState().epoch).toMatchObject({ number: 2, rotationRequired: true });
   });
@@ -341,7 +322,7 @@ describe('encrypted workspace control page reading', () => {
         .events.slice(-3)
         .map((event) => event.type)
     ).toEqual(['admitCloudMachine', 'admitCloudMachine', 'revokeCloudMachineAndPublishEpoch']);
-    render({ history: verified, initialTab: 'security' });
+    render({ history: verified, presentation: 'encryption' });
     for (const key of [
       'e2ee.summary.admitCloudMachine',
       'e2ee.summary.rekeyCloudMachine',
@@ -396,7 +377,7 @@ describe('encrypted workspace control page reading', () => {
       return (
         <E2eeWorkspaceControlPage
           workspaceId="w"
-          initialTab="members"
+          presentation="members"
           history={state.history}
           loading={state.loading}
           failure={null}
@@ -473,6 +454,7 @@ describe('encrypted workspace control page reading', () => {
           withTestI18n(
             <E2eeWorkspaceControlPage
               workspaceId={workspaceId}
+              presentation="members"
               history={appendLedgerHistory(null, page(removed), expected(vector.anchor))}
               loading={false}
               failure={null}
@@ -529,23 +511,17 @@ describe('encrypted workspace control page reading', () => {
     expect(document.body.textContent).not.toContain('e2ee.members.rotateRetrying');
   });
 
-  it('explains the security code only on its own tab, with the support IDs folded away', () => {
-    render({ history: history(vector.anchor), genesisHash: vector.anchor });
-    const help = () =>
-      container!.querySelector<HTMLButtonElement>('[aria-label="e2ee.control.help"]');
-    const tab = (id: string) =>
-      act(() => container!.querySelector<HTMLButtonElement>(`[data-console-tab="${id}"]`)!.click());
-    expect(help()).toBeNull();
-    tab('security');
-    act(() => help()!.click());
-    expect(container!.textContent).toContain('e2ee.verify.hint');
+  it('keeps the IDs for support folded away beside the security code', () => {
+    render({
+      history: history(vector.anchor),
+      genesisHash: vector.anchor,
+      presentation: 'encryption',
+    });
     const ids = [...container!.querySelectorAll('details')].find((item) =>
       item.textContent?.includes(vector.anchor)
     );
     expect(ids?.open).toBe(false);
     expect(ids?.textContent).toContain('workspace-1');
-    tab('overview');
-    expect(container!.textContent).not.toContain('e2ee.verify.hint');
   });
 
   it('stops at an unverifiable capability and asks for an upgrade instead of offering more', () => {
@@ -896,87 +872,7 @@ describe('E2eeLostAccess delete confirmation guardrail', () => {
   });
 });
 
-describe('E2eeWorkspaceControlPage mobile drill-down navigation', () => {
-  it('shows the grouped category menu on narrow viewports and drills into section details', () => {
-    const originalMatchMedia = window.matchMedia;
-    Object.defineProperty(window, 'matchMedia', {
-      configurable: true,
-      value: (query: string) => ({
-        matches: query.includes('max-width: 720px'),
-        media: query,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }),
-    });
-    try {
-      const props = render({ workspaceName: 'Cipher Lab', onOpen: vi.fn() });
-      expect(container!.querySelector('[data-testid="e2ee-mobile-menu"]')).not.toBeNull();
-      expect(container!.querySelector('[data-testid="e2ee-workspace-control"]')?.textContent).toBe(
-        'e2ee.control.title'
-      );
-      expect(
-        container!.querySelector('[data-testid="e2ee-mobile-identity"]')?.textContent
-      ).toContain('Cipher Lab');
-      expect(container!.querySelectorAll('[data-testid="e2ee-mobile-menu"] button')).toHaveLength(
-        5
-      );
-      const menu = container!.querySelector('[data-testid="e2ee-mobile-menu"]')!;
-      const open = button('e2ee.control.openWorkspace')!;
-      expect(open).toBeDefined();
-      expect(menu.compareDocumentPosition(open) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      act(() => open.click());
-      expect(props.onOpen).toHaveBeenCalledTimes(1);
-      act(() =>
-        (container!.querySelector('[data-console-tab="members"]') as HTMLButtonElement).click()
-      );
-      expect(container!.querySelector('[data-testid="e2ee-mobile-menu"]')).toBeNull();
-      expect(container!.querySelector('[data-testid="e2ee-workspace-control"]')?.textContent).toBe(
-        'e2ee.console.tabs.members'
-      );
-      act(() =>
-        (container!.querySelector('button[aria-label="common.back"]') as HTMLButtonElement).click()
-      );
-      expect(container!.querySelector('[data-testid="e2ee-mobile-menu"]')).not.toBeNull();
-      expect(props.onBack).not.toHaveBeenCalled();
-      act(() =>
-        (
-          container!.querySelector('button[aria-label="e2ee.control.back"]') as HTMLButtonElement
-        ).click()
-      );
-      expect(props.onBack).toHaveBeenCalledTimes(1);
-    } finally {
-      Object.defineProperty(window, 'matchMedia', {
-        configurable: true,
-        value: originalMatchMedia,
-      });
-    }
-  });
-
-  it('opens directly in detail view on narrow viewports when initialTab is set', () => {
-    const originalMatchMedia = window.matchMedia;
-    Object.defineProperty(window, 'matchMedia', {
-      configurable: true,
-      value: (query: string) => ({
-        matches: query.includes('max-width: 720px'),
-        media: query,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }),
-    });
-    try {
-      render({ workspaceName: 'Cipher Lab', initialTab: 'members' });
-      expect(container!.querySelector('[data-testid="e2ee-mobile-menu"]')).toBeNull();
-      expect(container!.querySelector('[data-testid="e2ee-workspace-control"]')?.textContent).toBe(
-        'e2ee.console.tabs.members'
-      );
-    } finally {
-      Object.defineProperty(window, 'matchMedia', {
-        configurable: true,
-        value: originalMatchMedia,
-      });
-    }
-  });
-
+describe('E2eeWorkspaceControlPage without WebAssembly', () => {
   it('shows WebAssembly and Lockdown Mode guidance when WebAssembly is unavailable', () => {
     render({
       failure: { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' },

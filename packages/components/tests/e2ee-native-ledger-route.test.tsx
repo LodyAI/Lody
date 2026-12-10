@@ -2060,7 +2060,7 @@ it.each(['same-owner', 'account-change', 'workspace-change'] as const)(
   }
 );
 
-it('opened from Settings keeps the running workspace, closes instead of navigating and releases its reader', async () => {
+it('inside Settings keeps the running workspace, never navigates and releases its reader', async () => {
   const cleared: unknown[] = [];
   const previousClear = fixture.clear;
   fixture.clear = (value: unknown) => {
@@ -2105,26 +2105,15 @@ it('opened from Settings keeps the running workspace, closes instead of navigati
       ingestLedgerRecords: async () => local.status,
     },
   };
-  let closed = 0;
   try {
     await act(async () => {
-      root.render(
-        createElement(E2eeWorkspaceConsole, {
-          workspaceId,
-          presentation: 'modal',
-          onClose: () => {
-            closed += 1;
-          },
-        })
-      );
+      root.render(createElement(E2eeWorkspaceConsole, { workspaceId, presentation: 'encryption' }));
     });
     for (let tick = 0; tick < 10; tick++) await act(async () => {});
     expect(container.textContent).toContain('1');
     expect(leases.has(workspaceId)).toBe(true);
-    // The Settings dialog sits over an open workspace: it must not clear that context.
+    // Settings sits over an open workspace: it must not clear that context.
     expect(cleared).toEqual([]);
-    await act(async () => (container.querySelector('[data-back]') as HTMLButtonElement).click());
-    expect(closed).toBe(1);
     expect(fixture.navigation).toEqual([]);
     await act(async () => root.render(createElement('div')));
     for (let tick = 0; tick < 10; tick++) await act(async () => {});
@@ -2133,6 +2122,56 @@ it('opened from Settings keeps the running workspace, closes instead of navigati
     fixture.clear = previousClear;
   }
 });
+
+it.each([
+  { blocked: false, tab: undefined, target: 'encryption' },
+  { blocked: false, tab: 'recovery', target: 'encryption', section: 'recovery' },
+  { blocked: false, tab: 'members', target: 'people' },
+  // The workspace itself sent the person here: going back would loop.
+  { blocked: true, tab: undefined, target: null },
+] as const)(
+  'sends a workspace that opens from the full-screen page to its settings ($tab, blocked: $blocked)',
+  async ({ blocked, tab, target, ...rest }) => {
+    fixture.workspaces = {
+      status: 'ready',
+      activeWorkspaceId: workspaceId,
+      workspaces: [{ id: workspaceId, slug: 'protected-home', name: 'Protected', role: 'member' }],
+    };
+    fixture.port = displayPort(async () => [] as never);
+    const status = { ...local.status, hasDeviceCredential: true };
+    fixture.port.runtime = {
+      open: async () => status,
+      status: async () => status,
+      ledgerView: async () => ({ ...local, status }),
+      ingestLedgerRecords: async () => status,
+      recordCreated: async () => {},
+      close: async () => {},
+    } as unknown as NonNullable<PlatformE2eeWorkspaces['runtime']>;
+    await act(async () =>
+      root.render(
+        createElement(E2eeWorkspaceConsole, {
+          workspaceId,
+          presentation: 'page',
+          blocked,
+          ...(tab ? { initialTab: tab } : {}),
+        })
+      )
+    );
+    for (let tick = 0; tick < 10; tick++) await act(async () => {});
+    expect(container.querySelector('[data-control-state]')?.textContent).toBe('1');
+    expect(fixture.navigation).toMatchObject(
+      target
+        ? [
+            {
+              to: `/$workspaceName/settings/${target}`,
+              params: { workspaceName: 'protected-home' },
+              ...('section' in rest ? { search: { section: rest.section } } : {}),
+            },
+          ]
+        : []
+    );
+  }
+);
 
 it('renders automatic pairing before public describe/history settle and retries empty mailbox after Instant QR join', async () => {
   vi.useFakeTimers();

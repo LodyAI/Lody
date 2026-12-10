@@ -844,7 +844,8 @@ export function RecoveryVaultSection({
     ...(hasFile ? (['file'] as const) : []),
     ...(hasPassword ? (['password'] as const) : []),
   ];
-  const leadUnlock = preferredUnlock ?? unlockMethods[0];
+  // Without a method list, a passkey may not exist yet; the file always did.
+  const leadUnlock = preferredUnlock ?? (hasFile ? 'file' : unlockMethods[0]);
   const backUp = (
     target: string,
     rows: readonly WorkspaceBackup[],
