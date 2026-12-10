@@ -437,6 +437,67 @@ describe('phone: scan to join', () => {
     expect(phase()).toBe('scan');
   });
 
+  it('keeps its announcement until a request arrived, however late the retry', async () => {
+    const host = phoneHost();
+    await show(host);
+    const send = host.runtime.requestAccountPairing!;
+    let arrive = () => {};
+    host.failure = new TypeError('Failed to fetch');
+    await scan();
+    expect(phase()).toBe('failed');
+    await tick(45_000);
+    expect(host.withdrawn).toEqual([]);
+    host.failure = null;
+    host.runtime.requestAccountPairing = async (input) => {
+      await new Promise<void>((resolve) => (arrive = resolve));
+      return send(input);
+    };
+    await click('e2ee-scan-join-retry');
+    await tick(20_000);
+    expect(phase()).toBe('submitting');
+    expect(host.withdrawn).toEqual([]);
+    await act(async () => arrive());
+    await tick(0);
+    expect(phase()).toBe('waiting');
+    expect(host.withdrawn).toEqual(['w1', 'w2']);
+  });
+
+  it.each(['closes', 'leaves the page'])(
+    'withdraws its announcement once when the person %s before the request arrived',
+    async (how) => {
+      const host = phoneHost();
+      const giveUp = () => (how === 'closes' ? show(host, false) : render(null));
+      await show(host);
+      await giveUp();
+      await tick(0);
+      // Nothing was sent: the phone's own code is still good.
+      expect(host.withdrawn).toEqual([]);
+      await show(host);
+      host.failure = new TypeError('Failed to fetch');
+      await scan();
+      await giveUp();
+      await tick(0);
+      expect(host.withdrawn).toEqual(['w1', 'w2']);
+      host.failure = null;
+      const send = host.runtime.requestAccountPairing!;
+      let arrive = () => {};
+      host.runtime.requestAccountPairing = async (input) => {
+        await new Promise<void>((resolve) => (arrive = resolve));
+        return send(input);
+      };
+      await show(host);
+      await scan();
+      await giveUp();
+      await tick(0);
+      expect(host.withdrawn).toHaveLength(4);
+      // A late arrival is cancelled and must not withdraw what the page announced since.
+      await act(async () => arrive());
+      await tick(0);
+      expect(host.cancelled.at(-1)).toEqual({ expectedLookupId: LOOKUP });
+      expect(host.withdrawn).toHaveLength(4);
+    }
+  );
+
   it('reopening after a cancel scans again instead of reporting the cancelled code', async () => {
     const host = phoneHost();
     await show(host);
@@ -546,8 +607,15 @@ describe('phone: scan to join', () => {
     );
     await tick(0);
     await click('e2ee-scan-join');
+    let withdrawn = () => {};
+    host.runtime.cancelAutomaticPairing = () =>
+      new Promise<void>((resolve) => (withdrawn = resolve));
     await scan();
     await click('e2ee-scan-join-cancel');
+    await tick();
+    // A new announcement never races the withdrawal of the old one.
+    expect(host.started).toBe(1);
+    await act(async () => withdrawn());
     await tick();
     expect(host.cancelled).toEqual([{ expectedLookupId: LOOKUP }]);
     expect(host.started).toBeGreaterThan(1);
@@ -607,6 +675,23 @@ describe("computer: a phone's own request arrives first", () => {
     expect(host.approved).toEqual([]);
     await click('e2ee-add-phone-allow');
     expect(host.approved).toEqual([['w1', 'w2']]);
+  });
+
+  it('takes a late request while the phone is still announced, in one window', async () => {
+    const host = inboxHost('Lody iOS');
+    await show(host);
+    await tick(90_000);
+    host.request = preview;
+    await tick();
+    expect(dialog()!.dataset.phase).toBe('confirm');
+    await click('e2ee-add-phone-allow');
+    expect(dialog()!.dataset.phase).toBe('done');
+    await click('e2ee-add-phone-finish');
+    // The withdrawal may reach this computer later, or never.
+    await tick(30_000);
+    expect(dialog()).toBeNull();
+    expect(find('e2ee-approval-code')).toBeNull();
+    expect(host.approved).toHaveLength(1);
   });
 
   it('closes once the phone stopped asking and nothing arrived under the code', async () => {

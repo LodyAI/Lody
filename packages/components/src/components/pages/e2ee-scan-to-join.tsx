@@ -117,6 +117,14 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
   /** A send that failed leaves this phone's original behind for Retry; leaving ends it. */
   const unsent = useRef<string | null>(null);
 
+  /** Withdraws the announcement of the phone's own code, once this scan replaced it. */
+  const announced = useRef<(() => Promise<unknown>) | null>(null);
+  const withdrawal = useRef<Promise<unknown>>(Promise.resolve());
+  const withdrawAnnouncement = () => {
+    const withdraw = announced.current;
+    announced.current = null;
+    if (withdraw) withdrawal.current = withdraw();
+  };
   /** The submission still on its way, which withdraws itself if the dialog closed. */
   const inFlight = useRef<Promise<void>>(Promise.resolve());
   const cancel = ({ lookupId }: { lookupId?: string }) =>
@@ -198,6 +206,7 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
       current.live = false;
       // Also when the page goes away: nothing on the computer waits for this phone.
       dropUnsent();
+      withdrawAnnouncement();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, runtime]);
@@ -212,14 +221,17 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
     unsent.current = null;
     setError(null);
     setPhase({ kind: 'submitting' });
-    // This phone's own shown code is replaced: withdraw its announcement, so the computer
-    // does not ask for a code nobody shows any more. It cancels only its own request.
-    for (const id of props.workspaceIds)
-      void runtime.cancelAutomaticPairing?.(id).catch(() => undefined);
+    // The computer keeps its code open while this phone is announced, so the announcement
+    // goes only once the request arrived or the person gave up, not while it can be retried.
+    const ids = props.workspaceIds;
+    announced.current = () =>
+      Promise.allSettled(ids.map((id) => runtime.cancelAutomaticPairing?.(id)));
     try {
       const state = await runtime.requestAccountPairing!({ pairingString: code.trim() });
-      if (current.live) accept(state);
-      else await cancel(state);
+      if (current.live) {
+        withdrawAnnouncement();
+        accept(state);
+      } else await cancel(state);
     } catch (failure) {
       const ended = refusal(failure);
       const lookupId = pairingLookupId(code);
@@ -275,7 +287,7 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
         : inFlight.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     void Promise.race([
-      withdrawn,
+      Promise.all([withdrawn, withdrawal.current]),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, RELEASE_MS);
       }),
