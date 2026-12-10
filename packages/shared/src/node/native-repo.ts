@@ -171,15 +171,26 @@ export const nativeWriteOptions = (client: RepoClient, namespace: string) => {
   return writer ? { writer } : {};
 };
 const namespaceCloudSynced = new WeakMap<RepoClient, Set<string>>();
+const namespaceCloudSyncedOwner = new WeakMap<RepoClient, Map<string, symbol>>();
 export function setNativeNamespaceCloudSynced(
   client: RepoClient,
   namespace: string,
-  synced: boolean
+  synced: boolean,
+  owner?: symbol
 ) {
   let byNamespace = namespaceCloudSynced.get(client);
   if (!byNamespace) namespaceCloudSynced.set(client, (byNamespace = new Set()));
-  if (synced) byNamespace.add(namespace);
-  else byNamespace.delete(namespace);
+  let owners = namespaceCloudSyncedOwner.get(client);
+  if (!owners) namespaceCloudSyncedOwner.set(client, (owners = new Map()));
+  if (synced) {
+    byNamespace.add(namespace);
+    if (owner) owners.set(namespace, owner);
+    else owners.delete(namespace);
+    return;
+  }
+  if (owner !== undefined && owners.get(namespace) !== owner) return;
+  byNamespace.delete(namespace);
+  owners.delete(namespace);
 }
 
 /**
@@ -294,18 +305,40 @@ export async function notifyNativeNamespaceWipe(
   );
 }
 const coldSynced = new WeakMap<RepoClient, Set<string>>();
+const coldSyncGeneration = new WeakMap<RepoClient, Map<string, number>>();
+const namespaceRemoteOwner = new WeakMap<RepoClient, Map<string, symbol>>();
+const coldSyncGen = (client: RepoClient, namespace: string) =>
+  coldSyncGeneration.get(client)?.get(namespace) ?? 0;
+/** Clears cached cold-pull completion for `namespace` so subsequent reads re-pull. */
+export function clearNativeColdSynced(client: RepoClient, namespace: string): void {
+  let gens = coldSyncGeneration.get(client);
+  if (!gens) coldSyncGeneration.set(client, (gens = new Map()));
+  gens.set(namespace, (gens.get(namespace) ?? 0) + 1);
+  const synced = coldSynced.get(client);
+  if (!synced) return;
+  const prefix = `${namespace}\0`;
+  for (const key of synced) if (key.startsWith(prefix)) synced.delete(key);
+}
 export function setNativeNamespaceRemote(
   client: RepoClient,
   namespace: string,
-  remoteId: string | undefined
+  remoteId: string | undefined,
+  owner?: symbol
 ) {
   let byNamespace = namespaceRemote.get(client);
   if (!byNamespace) namespaceRemote.set(client, (byNamespace = new Map()));
-  if (remoteId) byNamespace.set(namespace, remoteId);
-  else byNamespace.delete(namespace);
-  const prefix = `${namespace}\0`;
-  const synced = coldSynced.get(client);
-  if (synced) for (const key of synced) if (key.startsWith(prefix)) synced.delete(key);
+  let owners = namespaceRemoteOwner.get(client);
+  if (!owners) namespaceRemoteOwner.set(client, (owners = new Map()));
+  if (remoteId) {
+    byNamespace.set(namespace, remoteId);
+    if (owner) owners.set(namespace, owner);
+    else owners.delete(namespace);
+  } else {
+    if (owner !== undefined && owners.get(namespace) !== owner) return;
+    byNamespace.delete(namespace);
+    owners.delete(namespace);
+  }
+  clearNativeColdSynced(client, namespace);
 }
 
 export const nativeNamespaceRemote = (client: RepoClient, namespace: string): string | undefined =>
@@ -348,7 +381,7 @@ function enqueueColdPull(
         return;
       }
       client.syncRooms(namespace, [...current.rooms.values()], remoteId, { pullOnly: true }).then(
-        () => current.resolve(true),
+        (report) => current.resolve(report.blockedRooms === 0),
         () => current.resolve(false)
       );
     });
@@ -375,6 +408,7 @@ export async function syncNativeColdRooms(
   const key = (room: RoomKey) => `${namespace}\0${room.kind}\0${room.id}`;
   const pending = options.once ? rooms.filter((room) => !synced.has(key(room))) : rooms;
   if (!pending.length) return;
+  const gen = coldSyncGen(client, namespace);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pulled = await Promise.race([
     enqueueColdPull(client, namespace, remoteId, pending),
@@ -384,6 +418,7 @@ export async function syncNativeColdRooms(
   ]).finally(() => clearTimeout(timer));
   if (
     pulled &&
+    coldSyncGen(client, namespace) === gen &&
     !isNativeNamespaceReceiveHalted(client, namespace) &&
     namespaceRemote.get(client)?.get(namespace) === remoteId
   )

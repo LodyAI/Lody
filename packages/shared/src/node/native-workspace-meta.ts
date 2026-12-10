@@ -234,6 +234,8 @@ export type NotCommitted = (reason: string) => Error;
 export interface NativeWorkspaceMeta extends IncrementalExternalMetadataAdapter<JsonObject> {
   /** One document's current row from the live projection (main's per-request read checks). */
   readDoc(docId: string): Promise<RepoDocMeta<JsonObject> | undefined>;
+  /** One document's authoritative row read directly from SQLite with zero async observation lag. */
+  readDocFresh(docId: string): Promise<RepoDocMeta<JsonObject> | undefined>;
   /** All document rows from the live projection (main's workspace search allow-list). */
   listDocs(): Promise<readonly RepoDocMeta<JsonObject>[]>;
   /** The whole Meta room as a Flock file, tombstones and clocks included (workspace bundles). */
@@ -409,6 +411,21 @@ export function createNativeWorkspaceMeta(
       await start();
       await observation!.ready;
       return projection.docRow(docId);
+    },
+    async readDocFresh(docId) {
+      await start();
+      const read = await client.flockReadMany(
+        namespace,
+        META_ROOM,
+        [
+          { kind: 'key', key: ['e', docId] },
+          { kind: 'prefix', prefix: ['m', docId] },
+        ],
+        READ_BUDGET
+      );
+      const single = new Projection();
+      single.apply(read.results.flat(), new Set(), new Set());
+      return single.docRow(docId);
     },
     async listDocs() {
       await start();

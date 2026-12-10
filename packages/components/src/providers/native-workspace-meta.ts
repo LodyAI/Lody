@@ -11,6 +11,7 @@ import {
   type JsonObject,
   type StorageAdapter,
 } from 'loro-repo';
+import { IncrementalSha256 } from '@lody/shared';
 import {
   NATIVE_DOC_PATHS_CHANNEL,
   NATIVE_DOC_CHANNEL,
@@ -39,6 +40,27 @@ import {
 
 /** A receipt's revision normally arrives before the IPC reply; bound the gap. */
 const RECEIPT_VISIBILITY_MS = 10_000;
+const MAX_RENDERER_SOURCE_BODY = 128;
+const RENDERER_SOURCE_HASH_PREFIX = 60;
+
+function sha256Text(value: string): string {
+  const hasher = new IncrementalSha256();
+  hasher.update(new TextEncoder().encode(value));
+  return hasher.digestHex();
+}
+
+/**
+ * Formats a renderer replica identifier into a valid `RendererSource`
+ * (`/^renderer:[\w.-]{1,128}$/`). Names within 128 characters keep their legacy
+ * sanitized form; longer names (such as encrypted `repoDbName`s carrying a
+ * signing key and window id) keep a 60-character prefix plus a full SHA-256
+ * digest of the raw `replicaName` so truncation cannot collide across windows.
+ */
+export function formatRendererSource(replicaName: string): string {
+  const safe = replicaName.replace(/[^\w.-]/g, '_');
+  if (safe.length <= MAX_RENDERER_SOURCE_BODY) return `renderer:${safe}`;
+  return `renderer:${safe.slice(0, RENDERER_SOURCE_HASH_PREFIX)}.${sha256Text(replicaName)}`;
+}
 
 /**
  * Native Workspace Meta for an Electron local renderer, through main's domain
@@ -56,7 +78,7 @@ export async function openRendererNativeWorkspaceMeta(
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api || !(await api.available({ workspaceId }))) return null;
 
-  const source = `renderer:${replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const source = formatRendererSource(replicaName);
   if (!encrypted && (await api.needsLegacy({ workspaceId, source }))) {
     const empty = { version: 0, entries: {} };
     const stored = (await legacyStorage.inventory?.())?.flockDocIds ?? [];
@@ -178,7 +200,7 @@ export async function migrateRendererLegacyDoc(
 ) {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
-  const source = `renderer:${replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const source = formatRendererSource(replicaName);
   if (!(await api.needsLegacyDoc({ workspaceId, docId, source }))) return;
   const legacy = (await legacyStorage.loadDoc(docId)) ?? new LoroDoc();
   await api.importLegacyDoc({
@@ -396,7 +418,7 @@ export async function replayRendererLegacyBacklog(input: {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
   const { workspaceId, storage, signal } = input;
-  const source = `renderer:${input.replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const source = formatRendererSource(input.replicaName);
   const legacyUse = readLegacyUse(input.replicaName);
   let restart = legacyUse !== null;
   const once = async (scope?: LegacyBacklogScope) => {
