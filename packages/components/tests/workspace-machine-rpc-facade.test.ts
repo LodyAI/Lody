@@ -2493,6 +2493,115 @@ it('keeps encrypted same-machine Code Collab on local IPC even when its document
   expect(saved.get('private.ts')).toBe('local edit');
 });
 
+it('keeps encrypted same-machine project directories on local IPC', async () => {
+  const controlRequests: Array<{ type: string; machineId: string; workspaceId: string }> = [];
+  const remoteMachines: string[] = [];
+  vi.stubGlobal('window', {
+    __LODY_ELECTRON__: true,
+    ipc: {
+      invoke: async (channel: string, request: { type: string; absolutePath?: string }) => {
+        expect(channel).toBe('localProjects.control');
+        controlRequests.push(request as { type: string; machineId: string; workspaceId: string });
+        return {
+          ok: true,
+          type: request.type,
+          result:
+            request.type === 'local-project/browse-dir'
+              ? { path: request.absolutePath, parentPath: '/', entries: [], truncated: false }
+              : { path: '/project/new' },
+        };
+      },
+    },
+  });
+  const facade = createWorkspaceMachineRpcFacade({
+    workspaceId,
+    protectedContent: true,
+    getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    targetRouter: cloudTargetRouter,
+    isLocalControlMachine: (machine) => machine === localMachineId,
+    getMachineRpcClient: async (machineId) => {
+      expect(machineId).toBe(remoteMachineId);
+      remoteMachines.push(machineId);
+      return {
+        requestLocalProjectControl: async () => ({
+          ok: true,
+          type: 'local-project/browse-dir',
+          result: { path: '/remote', parentPath: '/', entries: [], truncated: false },
+        }),
+      } as never;
+    },
+  });
+
+  await expect(
+    facade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: localMachineId,
+      workspaceId,
+      absolutePath: '/project',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/project' },
+  });
+  await expect(
+    facade.requestLocalProjectControl({
+      type: 'local-project/create-directory',
+      machineId: localMachineId,
+      workspaceId,
+      parentPath: '/project',
+      name: 'new',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/create-directory',
+    result: { path: '/project/new' },
+  });
+  expect(controlRequests).toMatchObject([
+    { type: 'local-project/browse-dir', machineId: localMachineId, workspaceId },
+    { type: 'local-project/create-directory', machineId: localMachineId, workspaceId },
+  ]);
+
+  await expect(
+    facade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: remoteMachineId,
+      workspaceId,
+      absolutePath: '/remote',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/remote' },
+  });
+  expect(remoteMachines).toEqual([remoteMachineId]);
+
+  const plaintextFacade = createWorkspaceMachineRpcFacade({
+    workspaceId,
+    getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    targetRouter: {
+      getPlaneForMachine: () => 'local',
+      resolvePlaneForMachine: async () => 'local',
+    },
+    getMachineRpcClient: async () => {
+      throw Error('plaintext local project control must not use RPC');
+    },
+  });
+  await expect(
+    plaintextFacade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: localMachineId,
+      workspaceId,
+      absolutePath: '/plaintext',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/plaintext' },
+  });
+  expect(controlRequests).toHaveLength(3);
+});
+
 describe('encrypted remote files from a browser or mobile device', () => {
   const digestOf = (text: string) =>
     `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}` as const;

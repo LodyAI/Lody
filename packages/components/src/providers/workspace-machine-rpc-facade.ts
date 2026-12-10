@@ -2409,12 +2409,14 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       );
       if (!adapted) return unsupportedLocalProjectControlResponse(request.type);
       request = adapted;
+      const ipc = getIpcServices();
       if (
+        ipc &&
         window.__LODY_ELECTRON__ &&
-        getIpcServices() &&
-        targetRouter.getPlaneForMachine(request.machineId) === 'local'
+        (targetRouter.getPlaneForMachine(request.machineId) === 'local' ||
+          deps.isLocalControlMachine?.(request.machineId) === true)
       ) {
-        return await getIpcServices()!.localProjects.control(request);
+        return await ipc.localProjects.control(request);
       }
       const response = await (
         await getMachineRpcClient(request.machineId)
