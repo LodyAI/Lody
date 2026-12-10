@@ -142,6 +142,7 @@ function Preview({
       const { pairingString: _approverNeverSeesIt, ...announced } = state;
       return {
         ...announced,
+        deviceName: verified ? 'iPhone 16 Pro · iOS 26.1' : 'Lody iOS',
         ...(verified
           ? {
               workspaces: severalWorkspaces

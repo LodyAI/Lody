@@ -538,6 +538,7 @@
   "e2ee.auto.approve.title": "核准新裝置？",
   "e2ee.auto.approve.help": "僅在由你本人發起此請求時繼續。",
   "e2ee.auto.deviceNameUnverified": "未驗證的裝置名稱",
+  "e2ee.auto.deviceNameProvided": "由請求裝置提供",
   "e2ee.auto.enterCode": "輸入新裝置上顯示的配對碼",
   "e2ee.auto.codeMismatch": "這組配對碼不屬於此請求，請核對新裝置上的配對碼。",
   "e2ee.auto.codeVerified": "配對碼已核對，請選擇要核准的工作區。",

@@ -309,6 +309,7 @@
   "e2ee.auto.approve.title": "¿Aprobar nuevo dispositivo?",
   "e2ee.auto.approve.help": "Continúa solo si tú iniciaste esta solicitud.",
   "e2ee.auto.deviceNameUnverified": "Nombre de dispositivo sin verificar",
+  "e2ee.auto.deviceNameProvided": "Indicado por el dispositivo solicitante",
   "e2ee.auto.enterCode": "Introduce el código de vinculación que muestra el nuevo dispositivo",
   "e2ee.auto.codeMismatch": "Ese código no corresponde a esta solicitud. Comprueba el código del nuevo dispositivo.",
   "e2ee.auto.codeVerified": "Código comprobado. Elige los espacios de trabajo que quieres aprobar.",

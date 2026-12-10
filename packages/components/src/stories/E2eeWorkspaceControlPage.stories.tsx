@@ -9,7 +9,7 @@ import { ledgerOverview } from '@/lib/e2ee-ledger-overview';
 import { appendLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 
 // Synthetic signed protocol fixture. No user history or private device key.
-const genesisHash = '18cb6fa187326e2f18402cba33ef7f316b8a71b0e1d026da9b79c60f6b7055de';
+const genesisHash = ledgerVector.genesis.recordHash;
 const page = {
   workspaceId: 'synthetic-workspace',
   genesisHash,
@@ -17,9 +17,7 @@ const page = {
   startIndex: 0,
   position: 'p1:synthetic-workspace:1:offset:0',
   nextCursor: null,
-  recordsHex: [
-    '82860158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c58200202020202020202020202020202020202020202020202020202020202020202500303030303030303030303030303030358200404040404040404040404040404040404040404040404040404040404040404582005050505050505050505050505050505050505050505050505050505050505055840116dc6d18360ac4d1020a255f4c4589f2bd533b045db20794f431079f298523ab37223a4d861f55ca506abb41876e2aefada1ee6931e9ca7e89c6a6235901a03',
-  ],
+  recordsHex: [ledgerVector.genesis.recordHex],
 };
 const meta = {
   title: 'Pages/EncryptedWorkspace',

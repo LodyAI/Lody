@@ -309,6 +309,7 @@
   "e2ee.auto.approve.title": "新しいデバイスを承認しますか？",
   "e2ee.auto.approve.help": "ご自身で開始したリクエストの場合のみ続行してください。",
   "e2ee.auto.deviceNameUnverified": "未確認のデバイス名",
+  "e2ee.auto.deviceNameProvided": "リクエスト元のデバイスによる情報",
   "e2ee.auto.enterCode": "新しいデバイスに表示されたペアリングコードを入力",
   "e2ee.auto.codeMismatch": "このコードはこのリクエストのものではありません。新しいデバイスのコードを確認してください。",
   "e2ee.auto.codeVerified": "コードを確認しました。承認するワークスペースを選んでください。",

@@ -427,6 +427,7 @@
   "e2ee.auto.approve.title": "Approve new device?",
   "e2ee.auto.approve.help": "Only continue if you started this request.",
   "e2ee.auto.deviceNameUnverified": "Unverified device name",
+  "e2ee.auto.deviceNameProvided": "Provided by the requesting device",
   "e2ee.auto.enterCode": "Enter the pairing code shown on the new device",
   "e2ee.auto.codeMismatch": "That code isn’t for this request. Check the code on the new device.",
   "e2ee.auto.codeVerified": "Code checked. Choose the workspaces to approve.",

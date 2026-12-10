@@ -309,6 +309,7 @@
   "e2ee.auto.approve.title": "Approuver le nouvel appareil ?",
   "e2ee.auto.approve.help": "Continuez uniquement si vous êtes à l’origine de cette demande.",
   "e2ee.auto.deviceNameUnverified": "Nom d’appareil non vérifié",
+  "e2ee.auto.deviceNameProvided": "Indiqué par l’appareil demandeur",
   "e2ee.auto.enterCode": "Saisissez le code d’appairage affiché sur le nouvel appareil",
   "e2ee.auto.codeMismatch": "Ce code ne correspond pas à cette demande. Vérifiez le code sur le nouvel appareil.",
   "e2ee.auto.codeVerified": "Code vérifié. Choisissez les espaces de travail à approuver.",

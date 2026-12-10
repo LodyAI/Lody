@@ -1003,7 +1003,11 @@ export function E2eeAutomaticPairingInbox({
                       <div {...stylex.props(themeStyles.infoMeta)}>
                         <span {...stylex.props(themeStyles.infoPrimary)}>{current.deviceName}</span>
                         <span {...stylex.props(themeStyles.infoSecondary)}>
-                          {t('e2ee.auto.deviceNameUnverified')}
+                          {t(
+                            verified
+                              ? 'e2ee.auto.deviceNameProvided'
+                              : 'e2ee.auto.deviceNameUnverified'
+                          )}
                         </span>
                       </div>
                     </div>

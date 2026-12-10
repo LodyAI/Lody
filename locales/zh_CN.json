@@ -427,6 +427,7 @@
   "e2ee.auto.approve.title": "批准新设备？",
   "e2ee.auto.approve.help": "仅在是你本人发起的请求时继续。",
   "e2ee.auto.deviceNameUnverified": "未验证的设备名称",
+  "e2ee.auto.deviceNameProvided": "由请求设备提供",
   "e2ee.auto.enterCode": "输入新设备上显示的配对码",
   "e2ee.auto.codeMismatch": "这个配对码不属于此请求，请核对新设备上的配对码。",
   "e2ee.auto.codeVerified": "配对码已核对，请选择要批准的工作区。",

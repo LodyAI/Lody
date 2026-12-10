@@ -114,7 +114,6 @@ export async function writeE2eeDeviceNotes(
     for (const write of writes) {
       if (!DEVICE_ID.test(write.deviceId)) continue;
       const label = cleanE2eeDeviceLabel(write.label);
-      // A device names itself only when nobody has named it yet.
       if (write.by === 'device' && (!label || notes.get(write.deviceId)?.label)) continue;
       const key =
         write.by === 'approver'
@@ -183,5 +182,4 @@ export const browserName = (browser: BrowserIdentity): string | undefined =>
 export const browserDeviceLabel = (browser: BrowserIdentity): string | undefined =>
   formatE2eeDeviceLabel({ browser: browserName(browser), os: browserOs(browser) });
 
-/** The one short form of a ledger deviceId, used on every surface. */
 export const shortE2eeDeviceId = (deviceId: string): string => deviceId.slice(0, 8);

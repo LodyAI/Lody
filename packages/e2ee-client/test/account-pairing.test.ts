@@ -764,7 +764,6 @@ describe('portable account pairing workflow', () => {
             expect((await phone.automaticPairingState('w1'))?.phase).toBe('waiting');
           }
           const verified = await desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown);
-          // The ID a device note is keyed by is the admitted device's own.
           expect(verified.workspaces).toEqual([
             { workspaceId: 'w1', name: 'Alpha', deviceId: evidenceDeviceId(pairingEvidence(0x30)) },
           ]);
