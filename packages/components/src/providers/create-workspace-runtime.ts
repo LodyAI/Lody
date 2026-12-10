@@ -74,6 +74,7 @@ import {
   createRendererNativeFlockDocs,
   isRendererNativeRoostSupported,
   markLegacyReplicaUse,
+  markLegacyRoostUse,
   replayRendererLegacyBacklog,
   openRendererNativeWorkspaceMeta,
 } from './native-workspace-meta';
@@ -246,6 +247,7 @@ import { nativeCodeCollabFileIndexOpener } from '@/lib/code-collab-file-index-na
 import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { createRoostHistoryReplica, type RoostHistoryReplica } from '@/lib/roost-history-replica';
 import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
+import { roostReplicaDbName } from '@/lib/roost-replica/storage';
 import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
 import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
 
@@ -782,6 +784,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     resolveRoomTransports: (room: WorkspaceTransportRoom) =>
       resolveRoomTransportsImpl?.(room) ?? { transportIds: ['cloud' as const] },
   };
+  const legacyRoostDbName = protectedContent
+    ? deps.e2eeLocalIdentity
+      ? encryptedRoostReplicaDbName(encryptedLocalInstance(deps.e2eeLocalIdentity))
+      : undefined
+    : roostReplicaDbName(deps.accountId, deps.workspaceId);
   const nativeMeta =
     protectedContent || deps.syncMode === 'local' || Boolean(getIpcServices()?.nativeWorkspaceMeta)
       ? await openRendererNativeWorkspaceMeta(
@@ -791,8 +798,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           deps.syncMode !== 'local'
         )
       : null;
-  if (!nativeMeta && deps.syncMode !== 'local' && getIpcServices()?.nativeWorkspaceMeta)
+  if (
+    !nativeMeta &&
+    (protectedContent || deps.syncMode !== 'local') &&
+    getIpcServices()?.nativeWorkspaceMeta
+  ) {
     markLegacyReplicaUse(cacheIdentity.repoDbName);
+    if (legacyRoostDbName) markLegacyRoostUse(legacyRoostDbName);
+  }
   const nativeFlockDocs = nativeMeta ? createRendererNativeFlockDocs(deps.workspaceId) : null;
   const nativeOwnsToday =
     nativeMeta !== null &&
@@ -878,6 +891,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     void replayRendererLegacyBacklog({
       workspaceId: deps.workspaceId,
       replicaName: cacheIdentity.repoDbName,
+      ...(legacyRoostDbName ? { roostDbName: legacyRoostDbName } : {}),
       // Read per round: encrypted bucket is known only after the first content token.
       bucketId: () => (e2ee ? (e2ee.bucketId() ?? undefined) : LORO_STREAMS_BUCKET_ID),
       gatewayOrigins: [import.meta.env.VITE_LORO_STREAMS_BASE_URL].filter(

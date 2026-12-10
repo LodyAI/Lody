@@ -882,6 +882,20 @@ rather than maintaining a browser IndexedDB Roost replica.
   prunes unreferenced in-memory seed entries; single-window detach
   (`onNativeSenderWorkspaceClosed`) fences and invalidates only that window's
   views and in-flight calls.
+- **Legacy browser Roost IndexedDB replay**: `replayRendererLegacyBacklog` runs
+  a strict three-phase pass — **Meta / Flocks / non-Session Loro docs → shared
+  browser Roost IndexedDB (`lody-roost-replica-v2:*`) → Loro Session docs (`mq`,
+  receipts, Loro history)** — so offline Roost turns land before Loro `mq`
+  deduplication queries `hasTurn` (`roostSync` + `roostReadTurns`, converting
+  transient scope/unpulled/read errors into retryable `native_roost_pull_incomplete`).
+  Because browser Roost IndexedDB is shared across all windows of a workspace
+  (no `windowId`), Phase 2 claims an independent workspace-level source
+  (`formatRendererRoostSource`: `renderer:roost.<sha256>`) and tracks legacy
+  toggle-backs through `markLegacyRoostUse` separately from per-window Loro
+  `markLegacyReplicaUse`. Multiple unconfirmed `state:` records for the same
+  `businessId` collapse to the latest update without overwriting already-resolved
+  remote system proposals, and only confirmed deleted or non-Roost sessions
+  (`session_deleted` / `native_roost_session_mismatch`) settle `'refused'`.
 
 ## Slices and budgets
 
