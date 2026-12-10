@@ -98,7 +98,6 @@ describe('owner operations', () => {
     store.control({ action: 'delete', operationId: operationId(), id: 'a', expectedRevision: 1 });
     expect(store.control(create)).toEqual(first);
     expect(configs(store.flock)).toEqual({});
-    // A new request cannot bring the deleted identity back either.
     expect(store.control(save(draft('a')))).toMatchObject({ ok: false, code: 'conflict' });
   });
 
@@ -168,7 +167,6 @@ describe('the shared document', () => {
     expect(configs(shared)['a' as AgentConfigId]).toMatchObject({ name: 'a', env: {} });
     expect(JSON.stringify([...shared.scan()])).not.toContain(SECRET);
 
-    // Any writer of the shared document: edit, add, queue an install, plant launch fields.
     writeShared(shared, row('a', { env: { ANTHROPIC_BASE_URL: 'https://other.test' } }));
     writeShared(
       shared,
@@ -226,7 +224,6 @@ describe('configurations from before the machine owned them', () => {
       'keyed',
       'not-signed-in',
     ]);
-    // Members still see the Agent, marked as waiting, and its key has left the document.
     expect(configs(shared)['keyed' as AgentConfigId]).toMatchObject({ needsReview: true, env: {} });
     expect(JSON.stringify([...shared.scan()])).not.toContain(SECRET);
   });

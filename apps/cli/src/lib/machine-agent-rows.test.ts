@@ -93,7 +93,6 @@ beforeEach(async () => {
   });
   bindMachineAgentStore(repo, store);
 
-  // Everything a writer of shared documents can place, under every known row and legacy form.
   for (const id of [own, planted]) {
     write(doc(machineId), config(id));
     write(doc(otherMachineId), config(id));

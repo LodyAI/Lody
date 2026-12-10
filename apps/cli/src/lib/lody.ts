@@ -416,7 +416,6 @@ export class Lody {
     if (e2ee) {
       const { join } = await import('node:path');
       const agentStore = new MachineAgentStore({
-        // Beside the device's other private state, so losing access erases it too.
         file: join(e2ee.repositoryDirectory, 'agent-configs.json'),
         machineId: options.machineId,
         now: getServerNow,
@@ -817,7 +816,6 @@ export class Lody {
 
     if (agentStore && !agentStore.migrated) {
       const kept = await this.documentManager.migrateMachineAgents(cliTypes);
-      // Published models were not imported, so ask each kept Agent for them again.
       void this.refreshMigratedAgents(kept);
     }
 

@@ -696,7 +696,6 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
   let localProject = false;
   let machineAgents = false;
   for (const event of events) {
-    // The raw family: a row this version cannot parse still has to be replaced.
     if (isMachineOwnedSharedFamily(event.key[0])) machineAgents = true;
     const parsed = parseMachineFlockKey(event.key);
     if (parsed?.kind === 'deleteLocalProjectCommand') {
@@ -9170,7 +9169,6 @@ export class MessageHandler {
           });
           return { ok: true, result };
         } catch {
-          // The cause can quote decrypted content.
           return { ok: false, error: 'Agent configuration request failed.' };
         }
       }
@@ -13792,7 +13790,6 @@ export class MessageHandler {
     }
 
     if (getMachineAgentStore(this.workspaceDocument.repo)) {
-      // Session metadata and request overrides are synced data; only the stored Agent launches.
       if (!provider) return { ok: false, message: 'The session has no configured agent provider.' };
       overrides = { titleConfig: overrides?.titleConfig };
     }

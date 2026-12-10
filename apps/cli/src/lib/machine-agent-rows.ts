@@ -91,7 +91,6 @@ export function applyMachineAgentLaunch(
   request: SessionConfig
 ): void {
   const store = getMachineAgentStore(repo, machineId);
-  // Plugin providers are code-owned and resolved by the plugin host, not by stored rows.
   if (!store || request.agentConfigId?.startsWith('plugin:')) return;
   const config = requireMachineAgent(store, request);
   request.customAcp = config.customAcp;

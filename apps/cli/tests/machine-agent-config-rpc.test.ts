@@ -141,7 +141,6 @@ const harness = Effect.gen(function* () {
     },
   });
 
-  // The whole machine is shared with every member: sharing must not include its Agents.
   const gate = yield* makeGate(() => Effect.succeed({ allowed: true, isCurrent: () => true }));
   const binding = (signer: typeof phone) => (resource: string) =>
     makeRealtimeContentBinding({
@@ -291,7 +290,6 @@ it("saves the owner's Agent without exposing its key to the channel, the journal
         revision: 1,
       });
       expect(kicks()).toBe(1);
-      // A client that lost the reply repeats the operation in a new exchange.
       expect(yield* owner.control(save('work', 1))).toMatchObject({ ok: true, revision: 1 });
       const listed = yield* owner.control({ action: 'list' });
       expect(listed).toMatchObject({
@@ -305,7 +303,6 @@ it("saves the owner's Agent without exposing its key to the channel, the journal
           expect(
             (yield* Effect.promise(() => readFile(join(directory, name)))).includes(SECRET)
           ).toBe(false);
-      // The sealed operation is single-use even inside a newly signed request.
       expect(yield* owner.send(sent[1])).toMatchObject({ ok: false });
       expect(store.control({ action: 'list' })).toMatchObject({ configs: [{ revision: 1 }] });
     })
@@ -322,7 +319,6 @@ it('refuses another member, an administrator included, even on a fully shared ma
       });
       expect(yield* forge(adminDevice, prepare(1))).toBe(0);
       expect(handled()).toBe(0);
-      // The same bytes from the owner's phone are answered: the signer is what was refused.
       expect(yield* forge(phone, prepare(2))).toBe(1);
       expect(handled()).toBe(1);
     })

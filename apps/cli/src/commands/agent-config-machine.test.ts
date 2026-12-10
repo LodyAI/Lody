@@ -123,7 +123,6 @@ it('creates, edits and deletes through the machine and keeps values it was not g
 
   await run('delete', 'Renamed');
   expect(stored()).toEqual({});
-  // The command itself never wrote the shared document.
   expect(state.written).toBe(0);
 });
 
