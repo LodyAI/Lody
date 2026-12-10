@@ -738,6 +738,8 @@ describe('remote encrypted machine approval', () => {
       const relay = {
         status: 'pending' as Status,
         failure: null as Error | null,
+        approvalFailure: null as Error | null,
+        cancelFailure: null as Error | null,
         hold: null as Promise<void> | null,
         reads: 0,
       };
@@ -784,13 +786,14 @@ describe('remote encrypted machine approval', () => {
           shown: string
         ) => {
           if (shown !== summary) throw new Error('evidence changed');
+          if (relay.approvalFailure) throw relay.approvalFailure;
           relay.status = 'admitted';
           return { admitted: true, ready: false };
         },
-        cancelRemoteMachinePairing: async () => ({
-          ...view('pending'),
-          status: 'cancelled' as const,
-        }),
+        cancelRemoteMachinePairing: async () => {
+          if (relay.cancelFailure) throw relay.cancelFailure;
+          return { ...view('pending'), status: 'cancelled' as const };
+        },
       };
       const show = (open: boolean) =>
         act(async () =>
@@ -872,6 +875,33 @@ describe('remote encrypted machine approval', () => {
         page.relay.failure = null;
         await page.pass();
         expect(page.alert()).toBeUndefined();
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('drops a failed manual check once a refresh succeeds, but keeps a failed authorization or cancellation', async () => {
+      const page = await openPairing();
+      try {
+        page.relay.status = 'claimed';
+        await page.pass();
+        page.relay.failure = new TypeError('Failed to fetch');
+        await act(async () => page.button('e2ee.remoteMachine.check')!.click());
+        expect(page.alert()).toBe('e2ee.accountPair.error.unavailable');
+        page.relay.failure = null;
+        await page.pass();
+        expect(page.alert()).toBeUndefined();
+
+        page.relay.approvalFailure = new TypeError('Failed to fetch');
+        await act(async () => page.button('e2ee.remoteMachine.allow')!.click());
+        expect(page.alert()).toBe('e2ee.accountPair.error.unavailable');
+        await page.pass(5 * refreshMs);
+        expect(page.alert()).toBe('e2ee.accountPair.error.unavailable');
+
+        page.relay.cancelFailure = new Error('e2ee_pairing_forbidden');
+        await act(async () => page.button('common.cancel')!.click());
+        await page.pass(5 * refreshMs);
+        expect(page.alert()).toBe('e2ee.remoteMachine.forbidden');
       } finally {
         await page.close();
       }
