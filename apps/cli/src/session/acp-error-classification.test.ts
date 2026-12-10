@@ -228,6 +228,35 @@ describe('ACP error classification', () => {
   ] as const;
 
   it.each(acpErrorShapes)(
+    'classifies a missing configured ACP provider as authentication required: $shape',
+    ({ build }) => {
+      const error = build('No configured ACP provider');
+      const parsed = parseACPError(error);
+
+      if (!parsed) {
+        throw new Error('expected ACP error to parse');
+      }
+      expect(isAuthenticationRequiredACPError(error)).toBe(true);
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_auth_required');
+      expect(shouldTerminateOnACPError(parsed, 'acp_auth_required')).toBe(true);
+    }
+  );
+
+  it.each(acpErrorShapes)(
+    'keeps an ordinary provider invalid response as an internal error: $shape',
+    ({ build }) => {
+      const error = build('Provider returned an invalid response');
+      const parsed = parseACPError(error);
+
+      if (!parsed) {
+        throw new Error('expected ACP error to parse');
+      }
+      expect(isAuthenticationRequiredACPError(error)).toBe(false);
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_internal_error');
+    }
+  );
+
+  it.each(acpErrorShapes)(
     'sees an expired credential through the resume wrapper: $shape',
     ({ build }) => {
       expect(
