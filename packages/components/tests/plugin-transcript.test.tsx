@@ -305,6 +305,34 @@ it('keeps the remote Keychain editor outside plugin event ancestry and returns o
   }
 });
 
+it('surfaces a built-in extension settings page on the workspace installation that contributes it', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { installationSettingsSlots } = await import('../src/plugins/shell-surfaces');
+
+  const workspace = 'ws-instabox-settings-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-settings');
+  const reads = new WorkspacePluginReads(workspace);
+  try {
+    await owner.update(
+      builtinClientCatalog(workspace, 'm', (entry) =>
+        createWorkspacePluginRegistry(entry, reads, owner)
+      )
+    );
+    const entry = owner.installations().find((item) => item.pluginId === 'instabox')!;
+    /** A workspace installation only renders workspace-bound pages, so the extension's
+     * configuration has to be reachable through this list. */
+    expect(installationSettingsSlots(entry).map((slot) => slot.id)).toContain('instabox');
+  } finally {
+    await owner.close();
+  }
+});
+
 it('mounts workspace settings without a machine and restricts machine and project settings to their targets', async () => {
   const { scopedSlots, PluginInstallationSettings, ProjectPluginSettings } =
     await import('../src/plugins/shell-surfaces');
