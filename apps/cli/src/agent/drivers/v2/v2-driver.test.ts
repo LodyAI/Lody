@@ -45,7 +45,16 @@ import {
   type AgentClientOptions,
   type NativeAgentWork,
 } from '../../agent-client';
-import { getSubmissionOutcomeFromError } from '../../runtime/session-runtime';
+import {
+  AgentPromptRejectedBeforeInsertError,
+  getSubmissionOutcomeFromError,
+} from '../../runtime/session-runtime';
+import {
+  getACPErrorUserMessage,
+  mapACPErrorToFailureReason,
+  parseACPError,
+} from '../../../session/acp-error-classification';
+import { formatErrorMessage } from '../../../utils/format-error';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
@@ -869,6 +878,24 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(authOutcomes).toEqual([
           expect.objectContaining({ status: 'rejected_before_insert', code: -32000 }),
         ]);
+
+        promptErrorMode = 'refuse_steer';
+        const caughtInvalidRequest = await client
+          .prompt('v2-live' as ACPSessionId, [{ type: 'text', text: 'overlapped prompt' }])
+          .catch((e: unknown) => e);
+        expect(caughtInvalidRequest).toBeInstanceOf(AgentPromptRejectedBeforeInsertError);
+        const parsedInvalidRequest = parseACPError(caughtInvalidRequest);
+        expect(parsedInvalidRequest).toMatchObject({
+          code: -32600,
+          message: 'Turn just closed before steer arrived',
+        });
+        expect(getACPErrorUserMessage(parsedInvalidRequest!)).toBe(
+          'Turn just closed before steer arrived'
+        );
+        expect(mapACPErrorToFailureReason(parsedInvalidRequest!)).toBe('acp_invalid_request');
+        expect(formatErrorMessage(caughtInvalidRequest)).toBe(
+          'Turn just closed before steer arrived'
+        );
       }
     );
   });

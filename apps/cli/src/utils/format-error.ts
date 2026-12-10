@@ -10,21 +10,26 @@ type FormatErrorOptions = {
   includeStack?: boolean;
 };
 
-const readStructuredErrorDetail = (error: Error): string | undefined => {
-  const data = (error as { data?: unknown }).data;
-  if (typeof data === 'string' && data.length > 0) {
-    return data;
+export const readStructuredErrorDataMessages = (data: unknown): string[] => {
+  const messages: string[] = [];
+  if (typeof data === 'string' && data.trim().length > 0) {
+    messages.push(data);
   }
   if (!data || typeof data !== 'object') {
-    return undefined;
+    return messages;
   }
-  const rawDetail = (data as { details?: unknown; message?: unknown }).details;
-  if (typeof rawDetail === 'string' && rawDetail.length > 0) {
-    return rawDetail;
+  const record = data as Record<string, unknown>;
+  for (const field of ['details', 'message'] as const) {
+    const value = record[field];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      messages.push(value);
+    }
   }
-  const rawMessage = (data as { message?: unknown }).message;
-  return typeof rawMessage === 'string' && rawMessage.length > 0 ? rawMessage : undefined;
+  return messages;
 };
+
+const readStructuredErrorDetail = (error: Error): string | undefined =>
+  readStructuredErrorDataMessages((error as { data?: unknown }).data)[0];
 
 /**
  * A tagged error without a message (Effect's `Data.TaggedError` default) still

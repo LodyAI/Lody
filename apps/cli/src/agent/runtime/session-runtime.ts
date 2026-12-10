@@ -91,7 +91,11 @@ export class AgentPromptRejectedBeforeInsertError extends Data.TaggedError(
   readonly code: number;
   readonly reason: string;
   readonly isAuthRequired: boolean;
-}> {}
+}> {
+  override get message(): string {
+    return this.reason;
+  }
+}
 
 /** Tagged error raised when a prompt submission fails with ambiguous transport state. */
 export class AgentPromptTransportAmbiguousError extends Data.TaggedError(

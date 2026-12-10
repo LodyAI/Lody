@@ -4,7 +4,11 @@ import {
 } from '@/agent/acp-startup-monitor';
 import type { ChatFailedReason } from '@lody/shared';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
-import { formatErrorMessage, formatErrorWithCauses } from '@/utils/format-error';
+import {
+  formatErrorMessage,
+  formatErrorWithCauses,
+  readStructuredErrorDataMessages,
+} from '@/utils/format-error';
 
 export const ACP_ERROR_CODES = {
   PARSE_ERROR: -32700,
@@ -31,26 +35,10 @@ const getStringField = (value: unknown, field: string): string | undefined => {
   return typeof fieldValue === 'string' && fieldValue.length > 0 ? fieldValue : undefined;
 };
 
-const getACPErrorDataMessages = (data: unknown): string[] => {
-  const messages: string[] = [];
-  if (typeof data === 'string' && data.length > 0) {
-    messages.push(data);
-  }
-  const details = getStringField(data, 'details');
-  if (details) {
-    messages.push(details);
-  }
-  const message = getStringField(data, 'message');
-  if (message) {
-    messages.push(message);
-  }
-  return messages;
-};
-
 const getACPDiagnosticText = (error: unknown, parsedError?: ParsedACPError | null): string => {
   const parsed = parsedError ?? parseACPError(error);
   if (parsed) {
-    return [parsed.message, ...getACPErrorDataMessages(parsed.data)].join('\n');
+    return [parsed.message, ...readStructuredErrorDataMessages(parsed.data)].join('\n');
   }
   return formatErrorMessage(error);
 };
@@ -88,7 +76,7 @@ export const parseACPError = (error: unknown): ParsedACPError | null => {
 };
 
 export const getACPErrorUserMessage = (error: ParsedACPError): string => {
-  const [firstDataMessage] = getACPErrorDataMessages(error.data);
+  const [firstDataMessage] = readStructuredErrorDataMessages(error.data);
   return firstDataMessage ?? error.message;
 };
 
