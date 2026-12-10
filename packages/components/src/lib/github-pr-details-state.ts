@@ -1,4 +1,4 @@
-import type { GitHubPullRequestDetails, PrStatus } from '@lody/shared';
+import type { GitHubPullRequestDetails, PrDisplayStatus, PrStatus } from '@lody/shared';
 
 /**
  * A PR counts as draft when GitHub reports it via the explicit `draft` flag or
@@ -21,6 +21,18 @@ export function derivePrStatusFromDetails(pullRequest: GitHubPullRequestDetails)
   if (pullRequest.state === 'closed') return 'closed';
   if (isDraftPr(pullRequest)) return 'draft';
   return 'open';
+}
+
+/**
+ * Derive the UI display status from live GitHub PR details, surfacing active
+ * merge-queue membership as `'queued'` while keeping `derivePrStatusFromDetails`
+ * restricted to the 4 persisted `PrStatus` values.
+ */
+export function derivePrDisplayStatusFromDetails(
+  pullRequest: GitHubPullRequestDetails
+): PrDisplayStatus {
+  const status = derivePrStatusFromDetails(pullRequest);
+  return status === 'open' && pullRequest.mergeQueue?.inQueue ? 'queued' : status;
 }
 
 export function isPullRequestMergeabilityPending(

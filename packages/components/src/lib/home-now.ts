@@ -9,10 +9,12 @@
  * of the person, even when its CI is red: it may be fixing exactly that.
  */
 
+import type { PrDisplayStatus } from '@lody/shared';
+
 /** What the page needs of one session's latest pull request. */
 export type HomeNowPr = {
   number: number | null;
-  status: 'open' | 'draft' | 'merged' | 'closed';
+  status: PrDisplayStatus;
   /** CI on the head commit; `null` when unknown. */
   ci: 'pass' | 'fail' | 'pending' | null;
   /** Cleanly mergeable with green (or no) CI. */
@@ -87,11 +89,14 @@ export const EMPTY_HOME_NOW_INPUT: HomeNowInput = { rows: [] };
 export function homeNowReason(row: HomeNowRow, nowMs: number): HomeNowReason | null {
   if (row.waiting) return 'waiting';
   if (row.working) return 'working';
-  const pr = row.pr && (row.pr.status === 'open' || row.pr.status === 'draft') ? row.pr : null;
+  const pr =
+    row.pr && (row.pr.status === 'open' || row.pr.status === 'draft' || row.pr.status === 'queued')
+      ? row.pr
+      : null;
   if (pr?.ci === 'fail') return 'ciFailed';
   if (row.unread) return 'finished';
   if (pr?.status === 'draft') return 'draft';
-  if (pr?.ready) return 'readyToMerge';
+  if (pr?.ready && pr.status !== 'queued') return 'readyToMerge';
   if (pr) return 'openPr';
   // A session whose pull request is merged or closed is done, not something to pick back up.
   if (row.pr) return null;

@@ -29,7 +29,11 @@ import { Separator } from '@lody/ui/separator';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import type { PrStatus, SessionHistoryBackendKind, SessionPullRequestCiState } from '@lody/shared';
+import type {
+  PrDisplayStatus,
+  SessionHistoryBackendKind,
+  SessionPullRequestCiState,
+} from '@lody/shared';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
@@ -234,13 +238,15 @@ const styles = stylex.create({
   prMerged: { color: 'hsl(var(--github-merged))' },
   prClosed: { color: 'hsl(var(--github-closed))' },
   prDraft: { color: 'hsl(var(--github-draft))' },
+  prQueued: { color: 'hsl(var(--github-queued))' },
 });
 
-const PR_TONE: Record<PrStatus, stylex.StyleXStyles> = {
+const PR_TONE: Record<PrDisplayStatus, stylex.StyleXStyles> = {
   open: styles.prOpen,
   merged: styles.prMerged,
   closed: styles.prClosed,
   draft: styles.prDraft,
+  queued: styles.prQueued,
 };
 
 function CopyableBranch({
@@ -367,7 +373,7 @@ export type SessionInfoCardProps = {
   /** Resolved from the session's persisted choice, independently of the experiment switch. */
   historyBackend?: SessionHistoryBackendKind;
   branchName?: string | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   /** Compact CI rollup written by the CLI poller for the selected PR. */
   prCiState?: SessionPullRequestCiState | null;
   prNumber?: number | null;

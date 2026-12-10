@@ -32,6 +32,7 @@ import {
   setSessionPrMergeFailed,
   setSessionPrMergedOptimistic,
   setSessionPrMerging,
+  setSessionPrQueuedOptimistic,
 } from '@/atoms/session-pr-merge-status';
 import {
   isGitHubOperationTokenConnectionLostError,
@@ -1142,6 +1143,12 @@ export function useGitHubPrDetails({
         if (!result.merged) {
           if (target.sessionId) clearSessionPrMergeStatus(store, target.sessionId, 'merging');
           if (!result.queued) return false;
+          if (target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
           const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
             ...pr,
             mergeQueue: {
@@ -1230,6 +1237,12 @@ export function useGitHubPrDetails({
               }),
             target.repositoryId
           );
+          if (result.queued && target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
           const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
             ...pr,
             ...(result.queued
@@ -1270,6 +1283,12 @@ export function useGitHubPrDetails({
             return commitMergedPr(target) ? 'merged' : false;
           }
           if (!mergeResult.queued) return false;
+          if (target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
           const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
             ...pr,
             mergeQueue: {
@@ -1360,9 +1379,16 @@ export function useGitHubPrDetails({
     [runPullRequestNodeMutation]
   );
 
-  const dequeuePullRequest = useCallback(
-    () =>
-      runPullRequestNodeMutation(githubDequeuePullRequest, (pr) => ({
+  const dequeuePullRequest = useCallback(() => {
+    const targetSessionId = sessionId;
+    return runPullRequestNodeMutation(
+      async (token, pullRequestNodeId) => {
+        await githubDequeuePullRequest(token, pullRequestNodeId);
+        if (targetSessionId) {
+          clearSessionPrMergeStatus(store, targetSessionId, 'queued');
+        }
+      },
+      (pr) => ({
         ...pr,
         mergeQueue: {
           ...pr.mergeQueue,
@@ -1370,9 +1396,9 @@ export function useGitHubPrDetails({
           inQueue: false,
           entry: null,
         },
-      })),
-    [runPullRequestNodeMutation]
-  );
+      })
+    );
+  }, [runPullRequestNodeMutation, sessionId, store]);
 
   const setPullRequestState = useCallback(
     async (nextState: 'open' | 'closed') => {

@@ -4,7 +4,7 @@ import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
 import type { ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Copy } from 'lucide-react';
-import type { PrStatus } from '@lody/shared';
+import type { PrDisplayStatus } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
@@ -39,7 +39,7 @@ export type SessionOwnerMenuState = {
 
 export type SessionInfoPullRequest = {
   number: number | null;
-  status: PrStatus;
+  status: PrDisplayStatus;
   onOpen: () => void;
 };
 

@@ -68,6 +68,7 @@ import { ContextMenu } from '@lody/ui/context-menu';
 import type {
   LocalProjectHistoryProvider,
   MachineId,
+  PrDisplayStatus,
   PrStatus,
   SessionHistoryBackendKind,
   SessionId,
@@ -141,7 +142,7 @@ import {
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
-export type { PrStatus };
+export type { PrDisplayStatus, PrStatus };
 
 /**
  * The parts of a session row that were Tailwind. The row's own box, ink and
@@ -630,7 +631,7 @@ export type SessionListRow = {
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   latestMessageAt: Date | number | string;
@@ -1282,7 +1283,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // can't clear that field, and the poller stops observing terminal
   // PRs). Gate the pill on the PR still being live.
   const isMergeable =
-    hasPr && session.prReadiness === 'y' && prStatus !== 'merged' && prStatus !== 'closed';
+    hasPr &&
+    session.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !isSelected;
   const readOnly = session.sharing?.access === 'read';
   const canArchive = !readOnly && typeof onArchiveSession === 'function';
@@ -1706,6 +1711,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={hasPr ? prStatus : null}
             restIcon={
               isChatSession ? (
                 <span

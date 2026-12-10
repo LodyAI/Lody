@@ -118,6 +118,8 @@ describe('session PR views', () => {
         repoFullName: 'example/api',
         number: 7,
         status: 'merged',
+        displayStatus: 'merged',
+        queued: false,
         ci: null,
         merge: null,
         readiness: null,
@@ -128,6 +130,8 @@ describe('session PR views', () => {
         repoFullName: 'example/web',
         number: 9,
         status: 'draft',
+        displayStatus: 'draft',
+        queued: false,
         ci: 'f',
         merge: 'u',
         readiness: null,
@@ -138,10 +142,67 @@ describe('session PR views', () => {
         repoFullName: 'example/api',
         number: 8,
         status: 'open',
+        displayStatus: 'open',
+        queued: false,
         ci: 's',
         merge: 'c',
         readiness: 'y',
         current: true,
+      },
+    ]);
+  });
+
+  it('derives queued displayStatus only for open PRs with m="q" and clears readiness', () => {
+    const queuedOpen = 'https://github.com/example/api/pull/10';
+    const staleMerged = 'https://github.com/example/api/pull/11';
+    const staleDraft = 'https://github.com/example/web/pull/12';
+    const closedWrite = planPullRequestLifecycle(
+      { url: staleMerged, status: 'merged', updatedAt: '2026-01-03T00:00:00Z' },
+      undefined,
+      'webhook'
+    )!;
+    const views = resolveSessionPullRequestViews({
+      pullRequests: [
+        { url: queuedOpen, status: 'open' },
+        { url: staleMerged, status: 'open' },
+        { url: staleDraft, status: 'draft' },
+      ],
+      [closedWrite.field]: closedWrite.value,
+      pullRequestState: {
+        [queuedOpen]: { s: 's', m: 'q', t: 1 },
+        [staleMerged]: { s: 's', m: 'q', t: 1 },
+        [staleDraft]: { m: 'q', t: 1 },
+      },
+    });
+    expect(
+      views.map(({ url: prUrl, status, displayStatus, queued, readiness }) => ({
+        url: prUrl,
+        status,
+        displayStatus,
+        queued,
+        readiness,
+      }))
+    ).toEqual([
+      {
+        url: queuedOpen,
+        status: 'open',
+        displayStatus: 'queued',
+        queued: true,
+        readiness: null,
+      },
+      {
+        url: staleMerged,
+        status: 'merged',
+        displayStatus: 'merged',
+        queued: false,
+        readiness: null,
+      },
+      {
+        url: staleDraft,
+        status: 'draft',
+        displayStatus: 'draft',
+        queued: false,
+        readiness: null,
       },
     ]);
   });

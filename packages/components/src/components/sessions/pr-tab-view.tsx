@@ -30,14 +30,13 @@ import type {
   GitHubPullRequestDetails,
   GitHubReview,
   GitHubReviewThread,
-  SessionPullRequestMeta,
 } from '@lody/shared';
 
 import { withClassName } from '@/lib/stylex';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
-  derivePrStatusFromDetails,
+  derivePrDisplayStatusFromDetails,
   isDraftPr,
   isPullRequestMergeabilityPending,
 } from '@/lib/github-pr-details-state';
@@ -54,7 +53,11 @@ import {
   GitHubCommentThread,
   formatGitHubRelativeTime,
 } from '@/ui/diff-viewer/github-comment-thread';
-import { PR_STATUS_META, PullRequestBadge } from '@/components/sessions/pull-request-badge';
+import {
+  PR_STATUS_META,
+  PullRequestBadge,
+  type PullRequestBadgeMeta,
+} from '@/components/sessions/pull-request-badge';
 import { Menu } from '@/ui/menu';
 import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
@@ -252,6 +255,10 @@ const styles = stylex.create({
   stateDraft: {
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 8%)`,
     color: colors.secondaryLabel,
+  },
+  stateQueued: {
+    backgroundColor: 'hsl(var(--github-queued) / 0.16)',
+    color: 'hsl(var(--github-queued))',
   },
   refs: {
     display: 'flex',
@@ -666,10 +673,10 @@ type RelativeTimeT = (key: string, fallback: string, opts?: Record<string, unkno
 
 const formatRelativeTime = formatGitHubRelativeTime;
 
-function prToBadgeMeta(pr: GitHubPullRequestDetails): SessionPullRequestMeta {
+function prToBadgeMeta(pr: GitHubPullRequestDetails): PullRequestBadgeMeta {
   return {
     url: pr.htmlUrl,
-    status: derivePrStatusFromDetails(pr),
+    status: derivePrDisplayStatusFromDetails(pr),
   };
 }
 
@@ -750,12 +757,13 @@ const STATE_PILL_STYLES = {
   merged: styles.stateMerged,
   closed: styles.stateClosed,
   draft: styles.stateDraft,
+  queued: styles.stateQueued,
 } as const;
 
 /** The one place the PR's state is a word; everywhere else it is a colour. */
 function PrStateLine({ pr }: { pr: GitHubPullRequestDetails }) {
   const { t } = useTranslation();
-  const status = derivePrStatusFromDetails(pr);
+  const status = derivePrDisplayStatusFromDetails(pr);
   const meta = PR_STATUS_META[status] ?? PR_STATUS_META.open;
   const Icon = meta.icon;
   return (
@@ -2191,7 +2199,7 @@ export const PrTabView = memo(function PrTabView({
   const conversation = data
     ? buildConversation(data.issueComments, data.reviewThreads, data.reviews)
     : [];
-  const badgeMeta: SessionPullRequestMeta = pr
+  const badgeMeta: PullRequestBadgeMeta = pr
     ? prToBadgeMeta(pr)
     : {
         url: `https://github.com/${repoFullName}/pull/${prNumber}`,

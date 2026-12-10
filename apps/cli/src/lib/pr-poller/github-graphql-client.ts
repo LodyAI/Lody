@@ -152,6 +152,7 @@ const PullRequestNodeSchema = Schema.Struct({
   headRepository: Schema.optional(Schema.NullOr(Schema.Struct({ nameWithOwner: Schema.String }))),
   mergeable: Schema.NullOr(Schema.String),
   mergeStateStatus: Schema.NullOr(Schema.String),
+  isInMergeQueue: Schema.optional(Schema.Boolean),
   mergeQueueEntry: Schema.optional(Schema.NullOr(Schema.Struct({ id: Schema.String }))),
   commits: Schema.Struct({
     nodes: Schema.Array(
@@ -213,7 +214,9 @@ function projectPullRequestNode(
     headRepository: node.headRepository?.nameWithOwner.toLowerCase(),
     updatedAt: node.updatedAt,
     ciState: mapStatusCheckRollupState(rollupState),
-    ...(status === 'open' && node.mergeQueueEntry ? { queuedForMerge: true as const } : {}),
+    ...(status === 'open' && Boolean(node.isInMergeQueue || node.mergeQueueEntry)
+      ? { queuedForMerge: true as const }
+      : {}),
     mergeState: mapMergeState({
       mergeStateStatus: node.mergeStateStatus,
       mergeable: node.mergeable,

@@ -49,7 +49,7 @@ import {
   type LocalProjectId,
   type LocalProjectMeta,
   type MachineId,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionId,
   type SessionMeta,
   type SessionStatus,
@@ -840,7 +840,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   // identity lives on `session.project`, resolved the same way as the info
   // bar's `getSessionGitHubState`. Surface it like the GitHub rows do.
   const prInfo = getLatestPullRequestInfo(session);
-  const prStatus: PrStatus = prInfo.status ?? 'open';
+  const prStatus: PrDisplayStatus = prInfo.status ?? 'open';
   const showPr = Boolean(prInfo.url);
   const prRepoFullName = resolveProjectGitHubRepo(session.project) ?? null;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -994,6 +994,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             hasFailedTurn={hasFailedTurn}
             hasUnreadMessages={hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={showPr ? prStatus : null}
             restIcon={
               showPr || showWorktreeIcon ? (
                 <span {...stylex.props(appStyles.restMarks)}>

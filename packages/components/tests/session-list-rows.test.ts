@@ -5,11 +5,12 @@ import {
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import { describe, expect, test } from 'vitest';
 
-import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
+import { planPullRequestLifecycle, type MachineId, type SessionId, type SessionMeta, type SessionStatus } from '@lody/shared';
 
 import {
   buildChildSessionsByParent,
   buildSessionListRows,
+  getLatestPullRequestInfo,
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
 } from '../src/components/sessions/session-list-rows';
@@ -383,6 +384,49 @@ describe('buildSessionListRows repo + PR mapping', () => {
     });
 
     expect(tasks[0]?.prReadiness).toBeNull();
+  });
+
+  test('projects m="q" to queued status with null readiness and clears when lifecycle merges', () => {
+    const url = 'https://github.com/loro-dev/lody/pull/42';
+    const queuedSession = makeSession({
+      id: 'queued',
+      title: 'Queued PR',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      pullRequests: [{ url, status: 'open' }],
+      pullRequestState: {
+        [url]: { s: 's', m: 'q', t: 1_752_000_000 },
+      },
+    });
+    expect(getLatestPullRequestInfo(queuedSession)).toMatchObject({
+      url,
+      number: 42,
+      status: 'queued',
+      ciState: 's',
+      readiness: null,
+    });
+    const [row] = buildSessionListRows([queuedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(row).toMatchObject({ prStatus: 'queued', prReadiness: null });
+
+    const mergedWrite = planPullRequestLifecycle(
+      { url, status: 'merged', updatedAt: '2026-07-17T10:05:00Z' },
+      undefined,
+      'webhook'
+    )!;
+    const mergedSession = makeSession({
+      ...queuedSession,
+      [mergedWrite.field]: mergedWrite.value,
+    });
+    expect(getLatestPullRequestInfo(mergedSession).status).toBe('merged');
+    const [mergedRow] = buildSessionListRows([mergedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(mergedRow?.prStatus).toBe('merged');
   });
 });
 

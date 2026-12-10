@@ -27,7 +27,6 @@ import {
   resolveProjectGitHubRepo,
   resolveSessionEffectiveUnreadAt,
   resolveSessionHistoryBackendKind,
-  resolveSessionPullRequests,
   type MachineId,
   type RoostHistorySyncState,
   type SessionId,
@@ -48,7 +47,7 @@ import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { readConversationCopySource } from '@/lib/conversation-copy-source';
 import { describeCopiedConversation } from '@/lib/describe-copied-conversation';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
-import { getPullRequestNumber } from '@/lib/session-github-state';
+import { getPullRequestNumber, getSessionGitHubState } from '@/lib/session-github-state';
 import { formatExplicitSessionTabSearch, isSessionTabClosed } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
 import { toast } from '@/lib/toast';
@@ -333,10 +332,12 @@ export function SessionHistoryView({
     return list;
   }, [resolvedParentSession, resolvedChildSessions, resolvedClosedConversations]);
 
-  const latestPr = useMemo(
-    () => resolveSessionPullRequests(headerSession).at(-1) ?? null,
+  const { latestPrView, latestPr } = useMemo(
+    () => getSessionGitHubState(headerSession),
     [headerSession]
   );
+  const infoBarPr =
+    latestPr && latestPrView ? { ...latestPr, status: latestPrView.displayStatus } : latestPr;
   const infoBarProjectName = useMemo(
     () =>
       resolveProjectGitHubRepo(headerSession.project) ??
@@ -374,7 +375,7 @@ export function SessionHistoryView({
           latestPr?.url
             ? {
                 number: getPullRequestNumber(latestPr) ?? null,
-                status: latestPr.status,
+                status: latestPrView?.displayStatus ?? latestPr.status,
                 onOpen: () => {
                   void openExternalUrl(latestPr.url);
                 },
@@ -502,7 +503,7 @@ export function SessionHistoryView({
         compactMachineInfo={nativeApp || Boolean(onBack)}
         projectName={infoBarProjectName}
         branch={nativeApp || Boolean(onBack) ? null : infoBarBranch}
-        pr={latestPr}
+        pr={infoBarPr}
         onOpenPr={latestPr?.url ? () => void openExternalUrl(latestPr.url) : undefined}
         historySync={historySync}
         protectFromEdgeBackZone={nativeApp}

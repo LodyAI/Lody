@@ -163,6 +163,8 @@ import type {
   MessageContent,
   MessageQueueItemInput,
   MessageQueueItem,
+  PrDisplayStatus,
+  PrStatus,
   ProjectRef,
   SessionHistory,
   SessionHistoryParsed,
@@ -3414,6 +3416,7 @@ export const SessionChatInterface = memo(
     const {
       sourceSessionId: prSessionId,
       repoFullName,
+      latestPrView,
       latestPr,
       latestPrState,
       pullRequestHistory,
@@ -6561,13 +6564,21 @@ export const SessionChatInterface = memo(
 
     const jotaiStore = useStore();
     const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(prSessionId ?? ''));
-    const effectivePrStatus =
+    const effectivePrStatus: PrStatus | null =
       latestPr?.status === 'merged'
         ? 'merged'
         : prMergeStatus?.phase === 'merged' &&
             (!prMergeStatus.prNumber || prMergeStatus.prNumber === latestPrNumber)
           ? 'merged'
           : (latestPr?.status ?? null);
+    const effectivePrDisplayStatus: PrDisplayStatus | null =
+      effectivePrStatus === 'merged'
+        ? 'merged'
+        : effectivePrStatus === 'open' &&
+            prMergeStatus?.phase === 'queued' &&
+            (!prMergeStatus.prNumber || prMergeStatus.prNumber === latestPrNumber)
+          ? 'queued'
+          : (latestPrView?.displayStatus ?? effectivePrStatus);
 
     useEffect(() => {
       if (prSessionId) {
@@ -6580,6 +6591,17 @@ export const SessionChatInterface = memo(
         clearSessionPrMergeStatus(jotaiStore, prSessionId, 'merged');
       }
     }, [jotaiStore, latestPr?.status, prSessionId]);
+
+    useEffect(() => {
+      if (
+        prSessionId &&
+        (latestPrView?.displayStatus === 'queued' ||
+          latestPr?.status === 'merged' ||
+          latestPr?.status === 'closed')
+      ) {
+        clearSessionPrMergeStatus(jotaiStore, prSessionId, 'queued');
+      }
+    }, [jotaiStore, latestPr?.status, latestPrView?.displayStatus, prSessionId]);
 
     const { awaiting: awaitedPrStatus, awaitStatus: awaitPrStatus } = useAwaitedPrStatus(
       latestPr?.url ?? null,
@@ -7124,7 +7146,10 @@ export const SessionChatInterface = memo(
         prMergeState: latestPrState?.m,
         prStatus: effectivePrStatus,
         prMergeQueueEnabled: activePrMergeQueueEnabled,
-        prQueuedForMerge: activePrQueuedForMerge,
+        prQueuedForMerge:
+          activePrQueuedForMerge ||
+          Boolean(latestPrView?.queued) ||
+          effectivePrDisplayStatus === 'queued',
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
         canAutoDeliver,
@@ -7232,12 +7257,14 @@ export const SessionChatInterface = memo(
       handleMergePullRequest,
       handleResolveConflicts,
       hasExistingPr,
+      effectivePrDisplayStatus,
       effectivePrStatus,
       isActivePrUpdatingMergeQueue,
       isAgentBusy,
       isPrActionPending,
       isResolvingConflicts,
       latestPrState,
+      latestPrView?.queued,
       activePrState,
       isReadySettling,
       preferredMergeMethod,
@@ -8363,7 +8390,11 @@ export const SessionChatInterface = memo(
         isLauncherPillVisible={isLauncherPillVisible}
         pullRequest={
           latestPr
-            ? { number: latestPrNumber ?? null, status: latestPr.status, onOpen: openLatestPr }
+            ? {
+                number: latestPrNumber ?? null,
+                status: effectivePrDisplayStatus ?? latestPr.status,
+                onOpen: openLatestPr,
+              }
             : undefined
         }
         openInIde={
@@ -8883,7 +8914,11 @@ export const SessionChatInterface = memo(
                         projectName={infoBarProjectName}
                         branch={isMobile ? null : infoBarBranch}
                         workspaceLocation={infoBarWorkspaceLocation}
-                        pr={latestPr}
+                        pr={
+                          latestPr && effectivePrDisplayStatus
+                            ? { ...latestPr, status: effectivePrDisplayStatus }
+                            : latestPr
+                        }
                         onOpenPr={prLinkHandler}
                         prHistory={pullRequestHistory.length > 0 ? pullRequestHistory : undefined}
                         onOpenHistoryPr={openHistoryPr}

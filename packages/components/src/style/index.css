@@ -644,6 +644,7 @@ pre {
     --github-merged: 261 69% 59%;
     --github-closed: 356 72% 47%;
     --github-draft: 213 8% 47%;
+    --github-queued: 40 100% 30%;
     --github-addition: var(--github-open);
     --github-deletion: var(--github-closed);
     --primary-content: 225 7% 11%;
@@ -834,6 +835,7 @@ pre {
     --github-merged: 262 89% 71%;
     --github-closed: 3 93% 63%;
     --github-draft: 212 8% 58%;
+    --github-queued: 41 72% 52%;
     --github-addition: var(--github-open);
     --github-deletion: var(--github-closed);
     --primary-content: 210 40% 96%;

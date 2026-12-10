@@ -566,4 +566,29 @@ describe('PrTabView merge card', () => {
     );
     expect(merge?.disabled).toBe(true);
   });
+
+  it('renders Queued state pill and badge when the PR is in the merge queue', () => {
+    const queuedPr: GitHubPullRequestDetails = {
+      ...pullRequest,
+      mergeQueue: {
+        enabled: true,
+        inQueue: true,
+        mergeMethod: 'squash',
+        entry: { id: 'mq-1', position: 2, state: 'AWAITING_CHECKS' },
+      },
+    };
+    const { card } = render(queuedPr);
+    const statePill = container?.querySelector<HTMLElement>('[data-pr-state="queued"]');
+    expect(statePill?.textContent).toBe('Queued');
+    expect(statePill?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+    expect(card?.getAttribute('data-pr-merge-card')).toBe('queued');
+
+    flushSync(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+
+    render(queuedPr, { embedded: true });
+    expect(container?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+  });
 });

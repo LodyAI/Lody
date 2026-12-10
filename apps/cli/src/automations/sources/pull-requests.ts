@@ -58,6 +58,7 @@ export function mapGitHubCiState(
 export function mapGitHubMergeState(
   mergeState: SessionPullRequestMergeState | null | undefined
 ): PullRequestMergeability {
+  if (mergeState === 'q') return 'queued';
   if (mergeState === 'c' || mergeState === 'u') return 'clean';
   if (mergeState === 'd') return 'conflicts';
   if (mergeState === 'h') return 'behind';
