@@ -3396,7 +3396,6 @@ describe('MessageHandler ACP batching', () => {
         reason: 'native_work_active',
       });
 
-      // Auxiliary background work (e.g. a dev server terminal) does not keep the session unsettled.
       nativeWork = 'background';
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
         listener(sessionId, 'background');

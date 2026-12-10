@@ -240,9 +240,6 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
   const clock = yield* Clock.Clock;
   const parent = yield* Scope.Scope;
   const active = new Map<SessionId, ActivePresenceState>();
-  // Only active agent work (`running`, including detached subagents) publishes
-  // running presence; auxiliary `background` work (e.g. a dev server terminal)
-  // stays GC-protected without showing the conversation as running.
   const nativeWork = new Map<SessionId, 'running'>();
   const lateActivityUntil = new Map<SessionId, number>();
   const outOfTurnLastOutputAt = new Map<SessionId, number>();

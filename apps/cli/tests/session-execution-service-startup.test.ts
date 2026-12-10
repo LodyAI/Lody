@@ -516,8 +516,6 @@ describe('SessionExecutionService', () => {
     expect(turn.notificationFacts).toEqual([]);
     expect(turn.sessionDoc.setLastMessageAt).not.toHaveBeenCalled();
 
-    // Dropping from active running work to auxiliary background work (e.g. a dev server)
-    // settles the turn immediately without waiting for the background terminal to exit.
     turn.changeNativeWork('background');
     await vi.waitFor(() => expect(turn.notificationFacts).toHaveLength(1));
     await turn.service.drainInboxExecutions();

@@ -858,8 +858,6 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(permissionOutcomeObserved).toBe('cancelled');
 
         expect(client.getNativeWork()).toBe('background');
-        // Detached background subagents represent active task work (`running`),
-        // unlike auxiliary background terminals (`background`).
         await agentConn.client.notify(v2.methods.client.session.update, {
           sessionId: 'v2-live',
           update: {
