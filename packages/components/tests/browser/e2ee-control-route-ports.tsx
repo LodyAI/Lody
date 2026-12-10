@@ -61,6 +61,7 @@ export const usePlatformWorkspaces = () => ({ status: 'ready', workspaces: [] })
 export const getPreferredOrdinaryWorkspaceSlug = () => null;
 export const readPreferredWorkspaceSlug = () => null;
 export const isNavigableWorkspaceSlug = () => false;
+export const offerAddPhonePrompt = noop;
 export const useTranslation = () => ({ t: (key: string) => key });
 export const readWorkspaceModeEvidence = () => ({});
 export const readE2eeGenesisPin = () => fixture.genesisHash;
