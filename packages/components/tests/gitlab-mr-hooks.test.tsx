@@ -266,7 +266,6 @@ describe('GitLab MR review hooks behavioral contracts', () => {
     expect(rebaseResult).toBe(false);
     expect(store.get(sessionPrMergeStatusesAtom)['sess-1']).toBeUndefined();
 
-    // Start a slow refresh, then finish a newer forced refresh first; resolving the slow one must not clobber.
     detailsMode = 'slow-stale';
     let slowPromise!: Promise<unknown>;
     act(() => {
@@ -291,7 +290,6 @@ describe('GitLab MR review hooks behavioral contracts', () => {
     });
     expect(latest!.data?.pullRequest.title).toBe('Fresh Merged Title');
 
-    // Deleting the branch optimistically flips branchExists -> false.
     detailsMode = 'slow-stale';
     let deletePromise!: Promise<void>;
     act(() => {
@@ -314,7 +312,6 @@ describe('GitLab MR review hooks behavioral contracts', () => {
       await deletePromise;
     });
 
-    // Switching workspaces must not serve ws-a's cached MR payload to ws-b.
     detailsMode = 'open';
     await act(async () => {
       store.set(runtimeAtom, makeFakeRuntime('ws-b' as WorkspaceId, handler));

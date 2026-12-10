@@ -358,9 +358,7 @@ export class GitHostStore {
     for (const listener of this.listeners) {
       try {
         listener();
-      } catch {
-        // Isolate subscriber errors.
-      }
+      } catch {}
     }
   }
 

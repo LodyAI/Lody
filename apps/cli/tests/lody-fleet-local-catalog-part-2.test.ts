@@ -1,5 +1,6 @@
 import { createLocalCloudPort, type CloudPort } from '@lody/platform';
 import {
+  githubRemoteRepoRef,
   machineFlockKeys,
   type AgentConfigId,
   type LocalSessionControlRequest,
@@ -977,7 +978,7 @@ describe('Fleet PR observation composition', () => {
         } else {
           expect(
             await runtime?.prPollerWorkspace?.associatePullRequest?.({
-              repoFullName: 'synthetic/repo',
+              repo: githubRemoteRepoRef('synthetic/repo'),
               branch: 'synthetic-branch',
               prNumber: 1,
               prUrl: 'https://github.com/synthetic/repo/pull/1',

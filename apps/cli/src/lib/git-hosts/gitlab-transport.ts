@@ -53,9 +53,7 @@ async function readGitLabHttpErrorMessage(res: Response): Promise<string> {
     if (typeof msg === 'string' && msg.trim()) return msg.trim();
     if (Array.isArray(msg) && msg.length > 0) return msg.map(String).join('; ');
     if (msg && typeof msg === 'object') return JSON.stringify(msg);
-  } catch {
-    // Plain text fallback below.
-  }
+  } catch {}
   const trimmed = text.trim();
   return trimmed
     ? `GitLab HTTP ${res.status}: ${trimmed.slice(0, 300)}`

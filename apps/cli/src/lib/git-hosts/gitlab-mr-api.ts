@@ -585,7 +585,6 @@ async function fetchRawFileAtSha(
   }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.byteLength > MAX_RAW_FILE_BYTES) return { ok: false, reason: 'large' };
-  // Detect binary content via NUL byte in the first 8 KiB.
   const sampleEnd = Math.min(buf.byteLength, 8192);
   for (let i = 0; i < sampleEnd; i += 1) {
     if (buf[i] === 0) return { ok: false, reason: 'binary' };

@@ -893,7 +893,6 @@ Host corp-gl
       ])
     );
 
-    // Appending onto existing GIT_CONFIG_COUNT must preserve prior entries without clobbering.
     const mergedOverlay = appendGitConfigEnvOverlay(
       {
         GIT_CONFIG_COUNT: '1',
@@ -994,7 +993,6 @@ Host corp-gl
       repoPath: 'org/app',
     };
 
-    // 429 on /diffs must NOT fall back to /changes.
     const rateLimited = await handleMachineGitHostControl(
       { action: 'mr-get-changes', remoteRepo, mrNumber: 5 },
       service
@@ -1002,7 +1000,6 @@ Host corp-gl
     expect(rateLimited.ok).toBe(false);
     expect(changesCalled).toBe(false);
 
-    // 404 on /diffs falls back to legacy /changes.
     diffsStatus = 404;
     const legacyFallback = await handleMachineGitHostControl(
       { action: 'mr-get-changes', remoteRepo, mrNumber: 5 },
@@ -1011,7 +1008,6 @@ Host corp-gl
     expect(legacyFallback.ok).toBe(true);
     expect(changesCalled).toBe(true);
 
-    // Merged MR probes real branch existence (200 -> true, 404 -> false).
     const mergedExists = await handleMachineGitHostControl(
       { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
       service
@@ -1024,7 +1020,6 @@ Host corp-gl
     );
     expect(mergedDeleted.ok && mergedDeleted.mrDetails?.branchExists).toBe(false);
 
-    // Binary file returns unavailable/binary rather than corrupt UTF-8.
     const binRes = await handleMachineGitHostControl(
       {
         action: 'mr-get-file-content',

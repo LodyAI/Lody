@@ -365,7 +365,6 @@ export class GitHostService {
     const candidates = options?.instanceId
       ? entries.filter((e) => e.config.id === options.instanceId)
       : entries.filter((e) => e.source === 'manual' || e.source === 'cli' || e.hasToken);
-    // Fall back to built-in gitlab.com if an env/glab token is available even without manual entry.
     const targets = candidates.length > 0 ? candidates : entries;
 
     if (options?.instanceId && targets.length === 0) {
