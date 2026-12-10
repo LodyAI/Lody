@@ -104,7 +104,6 @@ describe('computer: add a phone', () => {
     expect(phase()).toBe('confirm');
     expect(find('e2ee-add-phone-device')!.textContent).toBe('Synthetic phone');
     expect(find('qr')).toBeNull();
-    // However long the request waits, the scan alone signs nothing.
     await tick(60_000);
     expect(host.approved).toEqual([]);
     const beta = document.querySelector<HTMLElement>('[data-workspace-id="w2"]')!;
@@ -114,7 +113,6 @@ describe('computer: add a phone', () => {
     expect(host.approved).toEqual([['w1']]);
     expect(phase()).toBe('done');
     expect(document.body.textContent).toContain('e2ee.addPhone.done.title');
-    // Closing after the answer refuses nothing.
     await show(host, false);
     await tick();
     expect(host.declined).toEqual([]);
@@ -133,7 +131,6 @@ describe('computer: add a phone', () => {
   it('closing cancels the offer: a phone that answered it is refused, also unseen', async () => {
     const host = approverHost();
     await show(host);
-    // The request exists but the dialog has not read it yet.
     expect(phase()).toBe('showing');
     await show(host, false);
     await tick();
@@ -352,7 +349,6 @@ describe('phone: scan to join', () => {
     expect(qr.scan).toBeNull();
     await tick(30_000);
     expect(phase()).toBe('waiting');
-    // Beta was unticked on the computer.
     host.set({
       workspaces: [
         { workspaceId: 'w1', name: 'Alpha', state: 'pending', approval: 'approved' },
@@ -371,7 +367,6 @@ describe('phone: scan to join', () => {
     expect(phase()).toBe('joined');
     expect(body()).toContain('Alpha');
     expect(body()).not.toContain('Beta');
-    // The unticked workspace no longer holds the request open.
     expect(host.cancelled).toEqual([{ expectedLookupId: LOOKUP }]);
   });
 
@@ -489,7 +484,6 @@ describe('phone: scan to join', () => {
     await show(host, false);
     await tick(0);
     expect(host.cancelled).toHaveLength(1);
-    // Reopening continues the approved request instead of asking for another scan.
     await show(host);
     await tick(0);
     expect(phase()).toBe('waiting');
@@ -524,7 +518,6 @@ describe('phone: scan to join', () => {
     await click('e2ee-scan-join');
     await scan();
     await tick(30_000);
-    // The page starts no second request over the scanned one.
     expect(host.started).toBe(1);
     expect(joined).toBe(0);
     host.set({
@@ -604,7 +597,6 @@ describe("computer: a phone's own request arrives first", () => {
     await show(host);
     expect(dialog()!.dataset.phase).toBe('showing');
     expect(find('e2ee-approval-code')).toBeNull();
-    // The scan replaces the phone's own request with one under this code.
     host.rows = [];
     await tick();
     expect(dialog()!.dataset.phase).toBe('showing');
@@ -626,7 +618,6 @@ describe("computer: a phone's own request arrives first", () => {
     await tick();
     await tick(20_000);
     expect(dialog()!.dataset.phase).toBe('showing');
-    // An outage proves nothing about the phone.
     host.failure = new TypeError('Failed to fetch');
     await tick(20_000);
     expect(dialog()!.dataset.phase).toBe('showing');
@@ -689,7 +680,6 @@ describe('prompt inside the workspace', () => {
     expect(find('e2ee-add-phone-dialog')).not.toBeNull();
     await click('e2ee-add-phone-notice-dismiss');
     expect(find('e2ee-add-phone-notice')).toBeNull();
-    // A completed join reported again does not bring it back.
     offerAddPhonePrompt(localStorage, 'a1', 'w1');
     await render(notice(host, 2));
     expect(find('e2ee-add-phone-notice')).toBeNull();

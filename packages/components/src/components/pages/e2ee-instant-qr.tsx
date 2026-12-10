@@ -65,7 +65,6 @@ export function E2eeAddDeviceCard(props: { runtime: AddDeviceRuntime }) {
   const { t } = useTranslation();
   const requests = useE2eeDeviceRequests();
   const [addingPhone, setAddingPhone] = useState(false);
-  // Computers show codes and phones scan them.
   const addPhone = !useIsHandheldScanner() && canAddPhone(props.runtime);
   const manual = Boolean(
     props.runtime.inspectAccountPairing && props.runtime.approveAccountPairing

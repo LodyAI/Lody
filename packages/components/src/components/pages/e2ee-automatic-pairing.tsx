@@ -560,7 +560,6 @@ export function E2eeAutomaticPairingPage({
               <>
                 <PairingCodeDisplay
                   code={state.pairingString}
-                  // A phone shows no QR code of its own.
                   help={canScan ? 'e2ee.scanJoin.ownCode' : 'e2ee.auto.showCode'}
                 />
                 {!mobile && (

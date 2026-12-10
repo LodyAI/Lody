@@ -308,7 +308,6 @@ function ScanToJoinContent(props: E2eeScanToJoinDialogProps) {
   const { video, state: camera } = useQrCamera(
     open && phase.kind === 'scan' && ready && !typing && !error,
     (scanned) => {
-      // Any other QR code is not a wrong entry: nothing is sent.
       if (localCodeError(scanned)) setError('e2ee.scanJoin.unreadable');
       else void submit(scanned);
     }

@@ -146,7 +146,6 @@ function useAddPhone({
     if (!open) return undefined;
     begin();
     return retire;
-    // One code per opening and host.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, runtime]);
 
@@ -189,7 +188,6 @@ function useAddPhone({
         if (!session.live || session.answered) return;
         const reason = endedReason(failure);
         if (reason) end(reason);
-        // The shown request stays answerable while reads fail.
         else if (!session.preview) setError(failureKey(failure));
       }
     },
@@ -236,7 +234,6 @@ function useAddPhone({
       const result = await runtime.approveAccountPairing!({
         pairingString: offer.pairingString,
         requestId: preview.requestId,
-        // Exactly what the dialog shows, in the host's order.
         workspaceIds: preview.workspaces
           .map((workspace) => workspace.workspaceId)
           .filter((id) => !excluded.has(id)),
