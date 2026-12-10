@@ -4,6 +4,8 @@ vi.mock('@/lib/desktop-window', () => ({ desktopWindowId: () => '' }));
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => true }));
 import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
+import { approverHost, NOW } from './e2ee-account-pairing-test-helpers';
+import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -2122,6 +2124,54 @@ it('inside Settings keeps the running workspace, never navigates and releases it
     expect(leases.size).toBe(0);
   } finally {
     fixture.clear = previousClear;
+  }
+});
+
+it('adds a phone from the Encryption page and stays in Settings', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(NOW);
+  try {
+    const host = approverHost();
+    fixture.port = displayPort(async () => [] as never);
+    fixture.port.runtime = {
+      ...host.runtime,
+      account: async () => ({ userId: 'account', source: 'offline' }),
+      recordCreated: async () => {},
+      open: async () => local.status,
+      close: async () => {},
+      readIdentity: async () => ({ workspaceId, genesisHash }),
+      status: async () => local.status,
+      ledgerView: async () => local,
+      ingestLedgerRecords: async () => local.status,
+    };
+    const settle = async () => {
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+    };
+    const click = async (id: string) => {
+      const button = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      if (!button) throw new Error(`missing ${id}`);
+      await act(async () => button.click());
+      await settle();
+    };
+    await act(async () =>
+      root.render(
+        createElement(
+          ForceDesktopLayoutProvider,
+          null,
+          createElement(E2eeWorkspaceConsole, { workspaceId, presentation: 'encryption' })
+        )
+      )
+    );
+    await settle();
+    await click('e2ee-add-phone');
+    await act(async () => vi.advanceTimersByTime(3000));
+    await settle();
+    expect(host.approved).toEqual([]);
+    await click('e2ee-add-phone-allow');
+    expect(host.approved).toEqual([['w1', 'w2']]);
+    expect(fixture.navigation).toEqual([]);
+  } finally {
+    vi.useRealTimers();
   }
 });
 
