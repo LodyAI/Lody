@@ -5603,6 +5603,11 @@ function WorkspaceChatLanding({
     openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
 
+  const handleSetupLodyAgent = () => {
+    const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
+    openSettings('lody-agent', { machineId: defaultMcpMachineId ?? ownMachineId });
+  };
+
   const linkedSelectedRepo = useMemo(
     () => resolveLinkedWorkspaceGitHubRepo(selectedRepo, freshRepositories),
     [freshRepositories, selectedRepo]
@@ -8619,6 +8624,7 @@ function WorkspaceChatLanding({
             hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
             hintReportBugLabel={t('chat.cliHint.reportBug')}
             hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
+            hintSetupLodyAgentLabel={t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
             hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
             hintDiscordMessage={t(
               'chat.cliHint.discordMessage',
@@ -8627,6 +8633,7 @@ function WorkspaceChatLanding({
             hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
             onDownloadClient={handleDownloadClient}
             onReportBug={handleReportBug}
+            onSetupLodyAgent={handleSetupLodyAgent}
             onGoToAgentSettings={handleGoToAgentSettings}
             onOpenMobileDrawer={() => openMobileDrawer(true)}
             leftSidebarExpandSlot={

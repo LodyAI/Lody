@@ -94,7 +94,10 @@ describe('desktop settings navigation', () => {
     expect(navGroups()).toEqual([
       { heading: null, items: ['account', 'preferences'] },
       { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
-      { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
+      {
+        heading: 'Agent',
+        items: ['agents', 'lody-agent', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'],
+      },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
       { heading: null, items: ['about'] },
     ]);
@@ -102,6 +105,7 @@ describe('desktop settings navigation', () => {
       container!.querySelector<HTMLElement>(`[data-settings-tab-id="${id}"]`)?.textContent;
     expect(label('github')).toBe('Git integrations');
     expect(label('agents')).toBe('AI Providers');
+    expect(label('lody-agent')?.trim()).toBe('Lody Agent');
     expect(label('agent-roles')).toBe('Roles');
     expect(label('people')).toBe('Members');
   });

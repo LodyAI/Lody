@@ -423,14 +423,12 @@ export const roostHistoryFeatureEnabledAtom = atom(
 
 export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-agent-beta-enabled',
-  false,
+  true,
   undefined,
   { getOnInit: true }
 );
 
-export const lodyAgentFeatureEnabledAtom = atom(
-  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
-);
+export const lodyAgentFeatureEnabledAtom = atom(() => true);
 
 export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
 

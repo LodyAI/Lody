@@ -202,6 +202,20 @@ describe('in-app settings and schedules action links', () => {
       tab: 'workspace',
       workspaceId: 'ws_2',
     });
+    expect(parseAppActionLink('lody://settings/lody-agent?workspace=ws_2&machine=m_1')).toEqual({
+      kind: 'settings',
+      tab: 'lody-agent',
+      workspaceId: 'ws_2',
+      machineId: 'm_1',
+    });
+    expect(
+      buildAppActionLink({
+        kind: 'settings',
+        tab: 'lody-agent',
+        workspaceId: 'ws_2',
+        machineId: 'm_1',
+      })
+    ).toBe('lody://settings/lody-agent?workspace=ws_2&machine=m_1');
     expect(parseAppActionLink('lody://schedules?create=1')).toEqual({
       kind: 'schedules',
       create: true,
@@ -221,7 +235,7 @@ describe('in-app settings and schedules action links', () => {
     expect(parseAppActionLink('lody://settings/workspace?panel=e2ee')).toBeNull();
     expect(parseAppActionLink('lody://settings/agents?create=codex&config=cfg_1')).toBeNull();
     expect(parseAppActionLink('lody://settings/agents?create=sorbet')).toBeNull();
-    expect(parseAppActionLink('lody://settings/lody-agent')).toBeNull();
+    expect(parseAppActionLink('lody://settings/lody-agent?apiKey=sk-secret')).toBeNull();
     expect(parseAppActionLink('lody://settings/projects?repo=LodyAI/..&page=skills')).toBeNull();
     expect(
       parseAppActionLink('lody://settings/projects?repo=LodyAI%2fLody&page=skills')

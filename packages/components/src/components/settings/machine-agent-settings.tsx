@@ -1559,7 +1559,17 @@ export function MachineAgentSettings({
     setDialogMachineId(machine.id);
     setDialogMode(mode);
   }, []);
-  const { openEditor: openEditDialog, reviewDialog } = useAgentEditor(showEditDialog);
+  const { openEditor: openAgentEditor, reviewDialog } = useAgentEditor(showEditDialog);
+  const openEditDialog = useCallback(
+    async (machine: MachineViewMeta, config: AgentConfigMeta) => {
+      if (config.cliType === 'builtin' && config.agentType === 'sorbet' && !config.needsReview) {
+        openSettings('lody-agent', { machineId: machine.id });
+        return;
+      }
+      await openAgentEditor(machine, config);
+    },
+    [openAgentEditor, openSettings]
+  );
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
   useEffect(() => {

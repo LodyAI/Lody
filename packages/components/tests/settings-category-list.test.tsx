@@ -8,13 +8,13 @@ import { BetaFeaturesSection } from '../src/components/settings/beta-features-se
 import { LodyAgentSpotlightHost } from '../src/components/feature-spotlight/lody-agent-spotlight-host';
 import { ExperimentalFeaturesSection } from '../src/components/settings/experimental-features-setting';
 import {
+  agentConfigMetaCacheAtom,
   currentWorkspaceSlugAtom,
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   e2eeWorkspaceCreationFeatureEnabledAtom,
   experimentalFeaturesEnabledAtom,
   LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
-  lodyAgentBetaEnabledAtom,
   lodyAgentSpotlightSeenAtom,
   roostHistoryExperimentEnabledAtom,
   roostHistoryFeatureEnabledAtom,
@@ -385,7 +385,10 @@ describe('SettingsCategoryList', () => {
     expect(groups).toEqual([
       { heading: null, items: ['preferences'] },
       { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
-      { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
+      {
+        heading: 'Agent',
+        items: ['agents', 'lody-agent', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'],
+      },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
       { heading: null, items: ['about'] },
     ]);
@@ -429,11 +432,10 @@ describe('SettingsCategoryList', () => {
     expect(container?.textContent).not.toContain('Billing');
   });
 
-  it('auto-opens the Lody Agent spotlight once when toggling the beta switch and opens Settings -> Lody Agent on configure', async () => {
+  it('auto-opens the GA Lody Agent spotlight once without developer mode and opens Settings -> Lody Agent on configure', async () => {
     if (!store) throw new Error('Missing test store');
     store.set(currentWorkspaceSlugAtom, 'acme');
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, false);
+    store.set(developerModeEnabledAtom, false);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(settingsDialogOpenAtom, false);
 
@@ -451,18 +453,11 @@ describe('SettingsCategoryList', () => {
         </TestCloudPlatformProvider>
       );
     });
-
-    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
-
-    const lodyAgentSwitch = container.querySelector<HTMLElement>(
-      '[role="switch"][aria-label="Lody Agent"]'
-    );
-    expect(lodyAgentSwitch).not.toBeNull();
-
     await act(async () => {
-      lodyAgentSwitch?.click();
       await vi.dynamicImportSettled();
     });
+
+    expect(container.querySelector('[role="switch"][aria-label="Lody Agent"]')).toBeNull();
 
     const dialog = document.body.querySelector('[data-lody-dialog-content]');
     expect(dialog).not.toBeNull();
@@ -482,22 +477,45 @@ describe('SettingsCategoryList', () => {
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+  });
+
+  it('suppresses the Lody Agent spotlight when a Lody Agent configuration already exists', async () => {
+    if (!store) throw new Error('Missing test store');
+    store.set(currentWorkspaceSlugAtom, 'acme');
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(agentConfigMetaCacheAtom, {
+      'agent-config:sorbet-local': {
+        id: 'sorbet-local' as never,
+        machineId: 'machine-a' as never,
+        name: 'Lody Agent',
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        env: {},
+      },
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
 
     await act(async () => {
-      lodyAgentSwitch?.click();
-    });
-    await act(async () => {
-      lodyAgentSwitch?.click();
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <LodyAgentSpotlightHost />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+      await vi.dynamicImportSettled();
     });
 
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
   });
 
-  it('auto-opens the Lody Agent spotlight when the beta flag is already enabled and dismisses permanently on Later', async () => {
+  it('auto-opens the Lody Agent spotlight and dismisses permanently on Later', async () => {
     if (!store) throw new Error('Missing test store');
     store.set(currentWorkspaceSlugAtom, 'acme');
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(agentConfigMetaCacheAtom, {});
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(settingsDialogOpenAtom, false);
 

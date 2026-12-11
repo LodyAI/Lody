@@ -1172,3 +1172,118 @@ describe('multi-tier Codex speed selector normalization and legacy boolean compa
     expect(resolveConfigOptionValue(astraFast, 'ultrafast')).toBe(false);
   });
 });
+
+describe('Lody Agent (sorbet) human model labels, effort capitalization, and behavior toggles', () => {
+  it('uses human display names for Sorbet models, disambiguates cross-provider collisions, capitalizes effort, and orders behavior toggles', () => {
+    const options = buildAcpSelectorOptions({
+      configId: agentConfigId,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      machine: machineWithCapabilities({
+        [agentConfigId]: {
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          modes: [],
+          models: [],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'xiaomi/mimo-v2.6-flash',
+              options: [
+                {
+                  value: 'xiaomi/mimo-v2.6-flash',
+                  name: 'xiaomi/mimo-v2.6-flash',
+                  description: 'MiMo-V2.6-Flash Free',
+                },
+                {
+                  value: 'anthropic/claude-sonnet-4-6',
+                  name: 'anthropic/claude-sonnet-4-6',
+                  description: 'Claude Sonnet 4.6',
+                },
+                {
+                  value: 'openrouter/anthropic%2Fclaude-sonnet-4-6',
+                  name: 'openrouter/anthropic%2Fclaude-sonnet-4-6',
+                  description: 'Claude Sonnet 4.6',
+                },
+              ],
+            },
+            {
+              id: 'thought_level',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'medium',
+              options: [
+                { value: 'low', name: 'low' },
+                { value: 'medium', name: 'medium' },
+                { value: 'xhigh', name: 'xhigh' },
+              ],
+            },
+            {
+              id: 'behavior:plan',
+              name: 'Plan mode',
+              type: 'select',
+              currentValue: 'off',
+              options: [
+                { value: 'off', name: 'Off' },
+                { value: 'on', name: 'On' },
+              ],
+            },
+            {
+              id: 'behavior:prompt_suggestion',
+              name: 'Prompt suggestions',
+              type: 'select',
+              currentValue: 'on',
+              options: [
+                { value: 'off', name: 'Off' },
+                { value: 'on', name: 'On' },
+              ],
+            },
+          ],
+          fetchedAt: 1,
+        },
+      }),
+    });
+
+    expect(options.modelOptions).toEqual([
+      {
+        value: 'xiaomi/mimo-v2.6-flash',
+        label: 'MiMo-V2.6-Flash Free',
+        description: 'xiaomi/mimo-v2.6-flash',
+      },
+      {
+        value: 'anthropic/claude-sonnet-4-6',
+        label: 'Claude Sonnet 4.6 (Anthropic)',
+        description: 'anthropic/claude-sonnet-4-6',
+      },
+      {
+        value: 'openrouter/anthropic%2Fclaude-sonnet-4-6',
+        label: 'Claude Sonnet 4.6 (OpenRouter)',
+        description: 'openrouter/anthropic/claude-sonnet-4-6',
+      },
+    ]);
+
+    const ordered = orderAcpConfigOptionSelectors(options.configOptionSelectors);
+    expect(ordered.thoughtLevelSelectors[0]?.options.map((opt) => opt.label)).toEqual([
+      'Low',
+      'Medium',
+      'X-High',
+    ]);
+
+    const planSelector = ordered.planModeSelectors[0]!;
+    expect(planSelector.configId).toBe('behavior:plan');
+    expect(resolvePlanModeSelectorEnabled(planSelector, undefined)).toBe(false);
+    expect(togglePlanModeSelectorValue(planSelector, undefined)).toBe('on');
+    expect(resolvePlanModeSelectorEnabled(planSelector, 'on')).toBe(true);
+    expect(togglePlanModeSelectorValue(planSelector, 'on')).toBe('off');
+
+    expect(ordered.toggleSelectors.map((selector) => selector.configId)).toEqual([
+      'behavior:prompt_suggestion',
+    ]);
+  });
+});

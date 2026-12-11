@@ -1908,10 +1908,11 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     );
   });
 
-  it('preserves V2 request_permission toolCall content, locations, and tool name in legacy projection', () => {
+  it('preserves V2 request_permission toolCall content, locations, description, and tool name in legacy projection', () => {
     const legacy = toLegacyRequestPermission('req-perm-1', {
       sessionId: 'v2-sess',
       title: 'Edit file',
+      description: 'Apply schema migration outside workspace root',
       subject: {
         type: 'tool_call',
         toolCall: {
@@ -1951,5 +1952,53 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         lody: { toolName: 'Edit' },
       },
     });
+    expect(legacy._meta).toEqual({
+      permission: { description: 'Apply schema migration outside workspace root' },
+    });
+  });
+
+  it('suppresses duplicate message_snapshot transitions when message_upserted repeats streamed delta text', () => {
+    const store = createAcpEntityStore();
+    const wireId = asAgentWireSessionId('v2-sess-dedup');
+    setRootWireSession(store, wireId);
+    const scope = resolveEntitySessionScope(store, wireId);
+
+    const first = applyDomainEventToEntityStore(store, {
+      kind: 'message_chunk',
+      scope,
+      role: 'assistant',
+      phase: 'message',
+      messageId: 'msg-1',
+      block: { type: 'text', text: 'Hello ' },
+    });
+    const second = applyDomainEventToEntityStore(store, {
+      kind: 'message_chunk',
+      scope,
+      role: 'assistant',
+      phase: 'message',
+      messageId: 'msg-1',
+      block: { type: 'text', text: 'world' },
+    });
+    const duplicateUpsert = applyDomainEventToEntityStore(store, {
+      kind: 'message_upserted',
+      scope,
+      messageId: 'msg-1',
+      role: 'assistant',
+      phase: 'message',
+      content: [{ type: 'text', text: 'Hello world' }],
+    });
+
+    const notifications = projectEntityTransitionsToLegacyNotifications(
+      [first, second, duplicateUpsert],
+      'v2-sess-dedup'
+    );
+    const history = applyNotificationOnHistory([], notifications);
+    expect(duplicateUpsert).toEqual({ kind: 'none' });
+    expect(history).toMatchObject([
+      {
+        role: 'assistant',
+        items: [{ type: 'text', text: 'Hello world' }],
+      },
+    ]);
   });
 });

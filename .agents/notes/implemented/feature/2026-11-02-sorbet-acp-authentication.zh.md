@@ -13,19 +13,19 @@ Translation: current
 
 Sorbet 登录调用 `control.authentication.methods()` 与 `control.authentication.login()`，不再启动 ACP 进程。现有 Machine RPC 交互流承载文本、秘密、单选提示与授权进度。远程回复加密给目标机器并绑定请求与交互；秘密默认值不会进入保留进度。行为测试覆盖协商、表单回复和拒绝过期交互。任意表单与终端认证方法仍不受支持。
 
-凭据描述、登出、自定义 Provider 查询、Provider 刷新与可用模型读取直接使用公开的 `@sorbetai/control` package。每次操作都为 `<LodyDataDir>/sorbet` 打开 control、执行请求并关闭 handle。Lody 保留现有 Machine RPC `configId` 校验和 E2EE 授权，但不在内部再复制一套 control 接口，也不再为这些管理调用启动临时 ACP 进程。
+凭据描述、登出、自定义 Provider 查询、Provider 刷新、可用模型读取以及机器级 Host settings（`sandboxMode`、`network`、`approvalReviewer`、`defaultChildModel`、`harnessFeedback`）直接使用公开的 `@sorbetai/control` package。每次操作都为 `<LodyDataDir>/sorbet` 打开 control、执行请求并关闭 handle。凭据、Provider 或模型变更后，daemon 会将脱敏描述符（`sorbetStore`）镜像到 Machine Flock，供无法直连 RPC 的客户端只读展示。Lody 保留现有 Machine RPC `configId` 校验和 E2EE 授权，但不在内部再复制一套 control 接口，也不再为这些管理调用启动临时 ACP 进程。
 
 `credentials.list()` 只返回 Provider ID 与凭据类型。登录持久化和登出都在 Sorbet 内部完成，因此原始 API key 与 OAuth 凭据不会跨越 Host 边界。Provider 定义和引用检查也由 Sorbet 管理；Lody 不读取或改写 `providers.json`。
 
 每个打开 control 的进程都先执行 `apps/cli/src/agent/sorbet-oauth-flows.ts`，由它调用 pi-ai 的 `registerLazyOAuthFlows()`。pi-ai 通过一个打包器无法静态分析的变量 `import(new URL(spec, import.meta.url))` 懒加载 OAuth flow；不注册时，运行时回退 import 会相对 vite vendor chunk 解析，`chunks/github-copilot.js` 等文件不存在而报 MODULE_NOT_FOUND（pi-ai 1.6.0，桌面打包实测）。`@sorbetai/acp` 不受此影响，因为它的 production composition 注册的是静态导入的 bun flows。发布包 smoke 检查会断言 pi-ai vendor chunk 中注册调用未被 tree-shake 掉。
 
-Lody 将随包 ACP runtime 和 Control 固定在同一发布版本（`0.1.0-alpha.34`）。
+Lody 将随包 ACP runtime（`@sorbetai/acp`）和 Control（`@sorbetai/control`）固定在同一发布版本（`0.1.0-alpha.43`）。
 
-Sorbet 状态目录继续归 Sorbet 所有。Lody 向 ACP 和 control 传入同一个 `<LodyDataDir>/sorbet` 路径；格式、跨进程 mutation lease、原子性、迁移与清理由 Sorbet 负责。Lody 不解析、导出、预览这些文件，也不声称数据重置会覆盖它们。
+Sorbet 状态目录继续归 Sorbet 所有。Lody 向 ACP 和 control 传入同一个 `<LodyDataDir>/sorbet` 路径；格式、跨进程 mutation lease、原子性、迁移与清理由 Sorbet 负责。Lody 的文件预览策略显式拦截 `<LodyDataDir>/sorbet` 与 `~/.sorbet`，且不解析、导出、预览这些文件，也不声称数据重置会覆盖它们。
 
 ## 后果
 
-运行中的 Node Agent 把 Provider 目录保存在内存中。通过独立 Control 进程保存网关后，即使重新建立 ACP 连接，共享 service 也看不到新端点。Lody 通过不创建会话的 ACP 连接，请共享 service 创建、修改或删除自定义 Provider；应答不明时不重放写入。这样同一个 service 也能看到更正或移除的端点。连接以 EOF 关闭；必要时只终止所持进程句柄，不终止共享 service 或它的会话。跨进程引用检查和写入租约仍由 Sorbet 负责。
+运行中的 Node Agent 把 Provider 目录保存在内存中。通过独立 Control 进程保存网关后，若不经过共享服务或重载，旧共享 service 看不到新端点。Lody 通过不创建会话的 ACP 连接，请共享 service 创建、修改或删除自定义 Provider；应答不明时不重放写入。这样同一个 service 也能看到更正或移除的端点。连接以 EOF 关闭并启用单进程清理（`singleProcessOnly`），确保在 Windows 上关闭短生命周期 `stdio-cli.js` 连接器时绝不会误杀已分离的 `acp-service.js` 守护进程或活跃会话。跨进程引用检查和写入租约仍由 Sorbet 负责。
 
 ## 验证
 

@@ -265,6 +265,7 @@ function presetShowcase(presetId: string, label: string, brandId: AgentBrandId):
  * prefill share one source of truth.
  */
 const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
+  builtinShowcase('sorbet', 'Lody Agent'),
   builtinShowcase('antigravity', 'Antigravity'),
   builtinShowcase('kimi', 'Kimi'),
   builtinShowcase('grok', 'Grok'),
@@ -272,7 +273,6 @@ const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   registryShowcase('amp-acp', 'Amp'),
   registryShowcase('cursor', 'Cursor'),
   registryShowcase('opencode', 'OpenCode'),
-  registryShowcase('devin', 'Devin'),
   registryShowcase('dimcode', 'DimCode'),
   registryShowcase('pi-acp', 'Pi'),
   registryShowcase('factory-droid', 'Factory Droid'),
@@ -298,6 +298,7 @@ const MORE_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   ...REGISTRY_ACP_AGENTS.filter(
     (a) =>
       a.id !== 'claude-p' &&
+      a.id !== 'devin' &&
       a.id !== 'kimi' &&
       a.id !== 'kimi-code' &&
       !FEATURED_SHOWCASE_REGISTRY_IDS.has(a.id) &&
@@ -601,6 +602,23 @@ export function ProvidersScreenView({
               </AnimatePresence>
             </div>
           </div>
+        ) : null}
+
+        {configs.length + setups.length === 0 ? (
+          <Button
+            type="button"
+            variant="primary"
+            size="large"
+            disabled={noLocalMachine}
+            onClick={() => onAdd({ kind: 'builtin', agentType: 'sorbet' })}
+          >
+            <AgentIcon
+              cliType="builtin"
+              agentType="sorbet"
+              className={stylex.props(surface.icon16).className}
+            />
+            {t('onboarding.providers.setupLodyAgent', 'Set up Lody Agent')}
+          </Button>
         ) : null}
 
         <Button

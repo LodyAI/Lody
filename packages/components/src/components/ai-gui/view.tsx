@@ -2233,22 +2233,44 @@ const humanizeConfigKey = (key: string): string => {
     'fast-mode': 'Fast mode',
     fast: 'Fast mode',
     collaboration_mode: 'Plan mode',
+    plan_mode: 'Plan mode',
+    'behavior:plan': 'Plan mode',
+    'behavior:prompt_suggestion': 'Prompt suggestions',
+    permission_mode: 'Permission',
     mode: 'Mode',
   };
   if (known[key]) return known[key];
   return key
+    .replace(/^[a-z0-9_-]+:/i, '')
     .replace(/[-_]/g, ' ')
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .replace(/\b\w/g, (c) => c.toUpperCase());
 };
 
-const formatConfigValue = (value: AcpConfigOptionValue): string => {
+const formatReasoningValue = (raw: string): string => {
+  const s = raw.trim();
+  const lower = s.toLowerCase();
+  if (lower === 'xhigh') return 'X-High';
+  if (/^(minimal|low|medium|high|max|ultra)$/.test(lower) && s === lower) {
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }
+  return s;
+};
+
+const formatConfigValue = (value: AcpConfigOptionValue, configId?: string): string => {
   if (typeof value === 'boolean') return value ? 'On' : 'Off';
   const s = String(value).trim();
   if (!s) return '—';
   const lower = s.toLowerCase();
   if (lower === 'on' || lower === 'true') return 'On';
   if (lower === 'off' || lower === 'false') return 'Off';
+  if (configId === 'permission_mode') {
+    if (s === 'agent-full-access' || s === 'full-access') return 'Full access';
+    if (s === 'agent-auto-review' || s === 'auto') return 'Automatic review';
+    if (s === 'ask') return 'Ask first';
+  }
+  if (s === 'agent-full-access') return 'Full access';
+  if (s === 'agent-auto-review') return 'Auto review';
   return s;
 };
 
@@ -2294,7 +2316,7 @@ export const buildAssistantTurnConfigRows = (
 
   const thoughtMeta = modelInfo?._meta?.[MODEL_THOUGHT_LEVEL_META_KEY];
   if (typeof thoughtMeta === 'string') {
-    push('Reasoning', thoughtMeta);
+    push('Reasoning', formatReasoningValue(thoughtMeta));
   }
 
   const cov = inputConfig?.configOptionValues;
@@ -2306,20 +2328,20 @@ export const buildAssistantTurnConfigRows = (
         configId === 'effort' ||
         configId === 'thought_level'
       ) {
-        push('Reasoning', formatConfigValue(raw as AcpConfigOptionValue));
+        push('Reasoning', formatReasoningValue(formatConfigValue(raw as AcpConfigOptionValue)));
         continue;
       }
       if (isAcpFastModeConfigId(configId)) {
-        push('Fast mode', formatConfigValue(raw as AcpConfigOptionValue));
+        push('Fast mode', formatConfigValue(raw as AcpConfigOptionValue, configId));
         continue;
       }
       if (isAcpPlanModeConfigOption({ id: configId, category: configId })) {
-        push('Plan mode', formatConfigValue(raw as AcpConfigOptionValue));
+        push('Plan mode', formatConfigValue(raw as AcpConfigOptionValue, configId));
         continue;
       }
       // Surface every other config so the popover is complete.
       if (configId === 'model' || configId.endsWith('/model')) continue;
-      push(humanizeConfigKey(configId), formatConfigValue(raw as AcpConfigOptionValue));
+      push(humanizeConfigKey(configId), formatConfigValue(raw as AcpConfigOptionValue, configId));
     }
   }
 

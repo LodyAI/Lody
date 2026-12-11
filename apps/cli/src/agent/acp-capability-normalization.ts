@@ -188,12 +188,33 @@ const zLodySessionResponseMeta = z.object({
       'ai.lody/model_reasoning_efforts': zReasoningEffortsMap.nullish(),
       lody: z
         .object({
-          modelReasoningEfforts: zReasoningEffortsMap,
+          modelReasoningEfforts: zReasoningEffortsMap.optional(),
+          modelConfigOptions: z.record(z.string(), z.array(z.unknown())).optional(),
         })
         .nullish(),
     })
     .nullish(),
 });
+
+/**
+ * Per-model config options an adapter published directly on the session response
+ * under `_meta.lody.modelConfigOptions`, avoiding O(N) model-switch probe RPCs.
+ */
+export function readLodyModelConfigOptions(
+  sessionResponse: unknown
+): Record<string, AcpConfigOptionSummary[]> | undefined {
+  const parsed = zLodySessionResponseMeta.safeParse(sessionResponse);
+  const rawMap = parsed.success ? parsed.data._meta?.lody?.modelConfigOptions : undefined;
+  if (!rawMap) return undefined;
+  const normalized: Record<string, AcpConfigOptionSummary[]> = {};
+  for (const [modelId, rawOptions] of Object.entries(rawMap)) {
+    const entry = normalizeConfigOptions(rawOptions as SessionConfigOption[]);
+    if (entry && entry.length > 0) {
+      normalized[modelId] = entry;
+    }
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
 
 /**
  * Per-model reasoning-effort ladders an adapter published under the Lody-owned

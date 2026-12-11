@@ -31,8 +31,12 @@ import { panelStyles as panel } from './panels.styles';
 import { useActiveDevice } from './machines';
 import { useSessionDefaults } from './session-defaults';
 import { useSorbetTarget } from './sorbet';
-import { harness, storeMirrored, useHarness } from './store';
+import { deviceSetupStep, harness, storeMirrored, useHarness } from './store';
 import { setupStyles as s } from './setup.styles';
+
+const isAppleShortcutPlatform = (): boolean =>
+  typeof navigator !== 'undefined' &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
 const STEP_IDS = ['providers', 'models', 'plugins', 'permissions', 'review'] as const;
 type StepId = (typeof STEP_IDS)[number];
@@ -92,15 +96,17 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const state = useHarness();
+  const { device } = useActiveDevice();
+  const activeDeviceId = device?.id ?? state.activeDevice;
   const steps = setupSteps(t);
-  const step = Number.isInteger(state.setupStep)
-    ? Math.max(0, Math.min(state.setupStep, steps.length - 1))
+  const rawStep = deviceSetupStep(state, activeDeviceId);
+  const step = Number.isInteger(rawStep)
+    ? Math.max(0, Math.min(rawStep, steps.length - 1))
     : 0;
   const [dir, setDir] = useState(1);
   const checks = useSetupChecks();
   const [reviewRevealed, setReviewRevealed] = useState(false);
   const checked = reviewRevealed && checks.every((check) => check.required === false || check.ok);
-  const { device } = useActiveDevice();
   const current = steps[step]!;
   const foot = useFootShape();
 
@@ -117,7 +123,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
 
   const go = (next: number) => {
     setDir(next > step ? 1 : -1);
-    harness.step(Math.max(0, Math.min(steps.length - 1, next)));
+    harness.step(Math.max(0, Math.min(steps.length - 1, next)), activeDeviceId);
   };
 
   const opening = useRef(false);
@@ -132,7 +138,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
           machineId: publishedTarget.machineId,
           agentId: publishedTarget.configId,
         });
-        harness.finish();
+        harness.finish(activeDeviceId);
       } catch {
         setOpenError(true);
       } finally {
@@ -278,7 +284,11 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
               {current.id === 'review'
                 ? t('lodyAgentSetting.openChat', 'Open chat')
                 : t('harness.setup.continue', 'Continue')}
-              {current.id === 'review' ? <ArrowRight size={14} /> : <Kbd>⌘↵</Kbd>}
+              {current.id === 'review' ? (
+                <ArrowRight size={14} />
+              ) : (
+                <Kbd>{isAppleShortcutPlatform() ? '⌘↵' : 'Ctrl+↵'}</Kbd>
+              )}
             </Button>
           </footer>
         </div>

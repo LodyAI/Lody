@@ -2,7 +2,7 @@ import { useFoldAwareSheetHeight } from './use-vertical-division';
 import { useMemo, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { ListChecks, Plus, ShieldAlert, Zap } from 'lucide-react';
+import { ListChecks, Plus, ShieldAlert, Sparkles, Zap } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { getAllAgentConfigAtom } from '@/atoms';
@@ -274,6 +274,7 @@ function MobileRunConfigSheetRows({
     speedTierSelectors,
     planModeSelectors,
     fastModeSelectors,
+    toggleSelectors,
     otherSelectors,
   } = useMemo(() => orderAcpConfigOptionSelectors(configOptionSelectors), [configOptionSelectors]);
   const extraSelectSelectors = useMemo(
@@ -389,7 +390,7 @@ function MobileRunConfigSheetRows({
     return source.map((opt) => ({
       value: opt.value,
       label: opt.label,
-      searchText: opt.label,
+      searchText: [opt.label, opt.description, opt.value].filter(Boolean).join(' '),
       description: opt.description,
       disabled: opt.disabled,
     }));
@@ -810,6 +811,34 @@ function MobileRunConfigSheetRows({
           }
         />
       ) : null}
+
+      {toggleSelectors.map((selector) => {
+        const checked = resolveOnOffConfigOptionEnabled(
+          selector,
+          configOptionValues?.[selector.configId]
+        );
+        return (
+          <ToggleRow
+            key={selector.configId}
+            icon={
+              <Sparkles
+                {...stylex.props(composerSurface.glyph16)}
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+            }
+            label={selector.label}
+            checked={checked}
+            ariaLabel={selector.label}
+            onCheckedChange={() =>
+              onConfigOptionChange?.(
+                selector.configId,
+                toggleOnOffConfigOptionValue(selector, configOptionValues?.[selector.configId])
+              )
+            }
+          />
+        );
+      })}
     </div>
   );
 }

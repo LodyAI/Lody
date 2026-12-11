@@ -2278,6 +2278,7 @@ export class AgentClient {
         | null
         | undefined;
       const lodyCapabilities = parseLodyExtensionCapabilities(extensionMeta);
+      const v2AcknowledgedSteer = parseAcknowledgedSteerCapability(extensionMeta);
       const capabilities = mapV2NegotiatedCapabilities({
         initResponse,
         lodyCapabilities,
@@ -2307,7 +2308,7 @@ export class AgentClient {
           transport: 'prompt',
           appliedNotificationMethod: '',
           upstreamTurn: 'same',
-          configPolicy: 'apply',
+          configPolicy: v2AcknowledgedSteer?.configPolicy ?? 'apply',
         },
         mcpBridgeRegistration: null,
         closeListener,

@@ -10,11 +10,12 @@
  * sidebar machine pill follows.
  */
 import { useAtomValue } from 'jotai';
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { getMachineHostType, type MachineId, type MachineViewMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { settingsSelectedMachineIdAtom } from '@/atoms/settings';
 import {
   lodyPresenceSyncStateAtom,
   machineOnlineStatusAtomFamily,
@@ -117,13 +118,34 @@ export function useHarnessDevices(): HarnessDevices {
     [machines, onlineIds, presenceSynced]
   );
   const localMachineId = useAtomValue(localMachineIdAtom);
-  // The selection while it is still listed, else this device, else the first.
+  const requestedMachineId = useAtomValue(settingsSelectedMachineIdAtom);
+  const appliedRequestedRef = useRef<MachineId | null>(null);
+  const pendingRequested =
+    requestedMachineId &&
+    requestedMachineId !== appliedRequestedRef.current &&
+    machines.has(requestedMachineId)
+      ? requestedMachineId
+      : null;
+
+  useLayoutEffect(() => {
+    if (!requestedMachineId) {
+      appliedRequestedRef.current = null;
+      return;
+    }
+    if (requestedMachineId !== appliedRequestedRef.current && machines.has(requestedMachineId)) {
+      appliedRequestedRef.current = requestedMachineId;
+      harness.select(requestedMachineId);
+    }
+  }, [machines, requestedMachineId]);
+
+  // A requested settings target wins once; otherwise keep the selection while listed, else this device, else the first.
   const activeDevice =
-    state.activeDevice && machines.has(state.activeDevice as MachineId)
+    pendingRequested ??
+    (state.activeDevice && machines.has(state.activeDevice as MachineId)
       ? state.activeDevice
       : localMachineId && machines.has(localMachineId)
         ? localMachineId
-        : (devices[0]?.id ?? null);
+        : (devices[0]?.id ?? null));
   return { devices, machines, activeDevice, select: harness.select, isLoading };
 }
 
