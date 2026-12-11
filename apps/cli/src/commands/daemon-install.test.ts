@@ -214,3 +214,24 @@ it('generic non-interactive installation does not bypass required authentication
   await expect(installManagedDaemon({ start: true })).rejects.toThrow(/pairing credential/);
   await expect(fs.access(f.events)).rejects.toThrow();
 });
+
+it.skipIf(process.platform === 'win32')(
+  'reinstalling a paired encrypted machine keeps its workspace without account sign-in; --auth returns it to the account daemon',
+  async () => {
+    const f = await fixture();
+    const mode = path.join(f.data, 'daemon-service.json');
+    await fs.mkdir(f.data, { recursive: true });
+    await fs.writeFile(mode, JSON.stringify({ version: 1, pairedWorkspace: 'acct-1/ws-1' }));
+    ports.preflight.mockResolvedValue({ status: 'failed', message: 'account sign-in required' });
+
+    await installManagedDaemon({ start: true });
+    expect(ports.preflight).not.toHaveBeenCalled();
+    // The runner resolves the recorded workspace itself, so no mode flag is needed here.
+    expect(await fs.readFile(f.events, 'utf8')).toBe('started:daemon start --skip-auth-check\n');
+    await expect(fs.access(mode)).resolves.toBeUndefined();
+
+    ports.login.mockResolvedValue({ success: true });
+    await installManagedDaemon({ auth: 'lody_pair_synthetic', start: true, replace: true });
+    await expect(fs.access(mode)).rejects.toThrow();
+  }
+);

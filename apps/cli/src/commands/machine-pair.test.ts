@@ -1,8 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { LocalCliHostRecord } from '@lody/shared/node/local-cli-host-lease';
+import type { SpawnDaemonRunnerResult } from './daemon-shared';
 
 const state = vi.hoisted(() => ({
-  startError: undefined as Error | undefined,
-  startArgs: [] as string[][],
+  runnerArgs: [] as string[][],
+  runnerResult: { status: 'ready', pid: 4242, instanceId: 'inst-1' } as SpawnDaemonRunnerResult,
+  host: null as LocalCliHostRecord | null,
+  ownDaemon: null as { pid: number; instanceId: string } | null,
+  publishedService: null as string | null,
+  autostart: [] as string[],
   progress: [] as { status: string; location?: { country: string | null; city: string | null } }[],
 }));
 
@@ -33,22 +42,55 @@ vi.mock('@/lib/e2ee/remote-pairing', () => ({
     };
   },
 }));
-vi.mock('./start', () => ({
-  startCommand: {
-    parseAsync: async (args: string[]) => {
-      state.startArgs.push(args);
-      if (state.startError) throw state.startError;
-    },
+// Process and service-manager boundaries; the service mode record is real.
+vi.mock('./daemon-shared', () => ({
+  readPidFileRecord: () =>
+    state.ownDaemon ? { version: 1, controlToken: 't', startedAtMs: 1, ...state.ownDaemon } : null,
+  spawnDaemonRunnerAndAwaitReady: async (args: string[]) => {
+    state.runnerArgs.push(args);
+    return state.runnerResult;
   },
+}));
+vi.mock('@lody/shared/node/local-cli-host-lease', () => ({
+  inspectLocalCliHost: async () => state.host,
+}));
+vi.mock('@/lib/managed-daemon-release', () => ({
+  resolvePublishedManagedService: () => state.publishedService,
+}));
+vi.mock('./daemon-autostart', () => ({
+  registerDaemonAutostart: async (options: { service: string; dataDir: string }) => {
+    state.autostart.push(`${options.service} ${options.dataDir}`);
+    return `Login autostart registered for ${options.service}`;
+  },
+}));
+vi.mock('./daemon-install', () => ({
+  describeHost: (host: LocalCliHostRecord) =>
+    host.mode === 'electron'
+      ? { name: 'Lody desktop app', howToStop: 'quit it' }
+      : { name: 'Lody daemon', howToStop: 'run `lody daemon stop`' },
 }));
 
 describe('machine pair command', () => {
   let errorSpy: ReturnType<typeof vi.spyOn>;
   let logSpy: ReturnType<typeof vi.spyOn>;
 
+  let dataDir: string;
+  const output = () =>
+    [...logSpy.mock.calls, ...errorSpy.mock.calls]
+      .map(([line]: unknown[]) => String(line))
+      .join('\n');
+  const recordedMode = () =>
+    JSON.parse(fs.readFileSync(path.join(dataDir, 'daemon-service.json'), 'utf8')) as unknown;
+
   beforeEach(() => {
-    state.startError = undefined;
-    state.startArgs = [];
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-machine-pair-test-'));
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    state.runnerArgs = [];
+    state.runnerResult = { status: 'ready', pid: 4242, instanceId: 'inst-1' };
+    state.host = null;
+    state.ownDaemon = null;
+    state.publishedService = null;
+    state.autostart = [];
     state.progress = [];
     process.exitCode = undefined;
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -58,18 +100,53 @@ describe('machine pair command', () => {
   afterEach(() => {
     errorSpy.mockRestore();
     logSpy.mockRestore();
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
     process.exitCode = undefined;
   });
 
-  it('propagates startCommand failures instead of swallowing them as pairing errors', async () => {
-    state.startError = new Error('daemon_start_boom');
+  it('runs the paired workspace as the background service and keeps it for login/boot starts', async () => {
+    state.publishedService = '/managed/service';
     const { machinePairCommand } = await import('./machine-pair');
 
-    await expect(
-      machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' })
-    ).rejects.toThrow('daemon_start_boom');
-    expect(state.startArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
-    expect(errorSpy).not.toHaveBeenCalled();
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspace: 'acct-1/ws-1' });
+    expect(state.autostart).toEqual([`/managed/service ${dataDir}`]);
+    expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+    expect(output()).toMatch(/Running in the background \(PID 4242\)/);
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('never stops a running Host: it keeps the pairing and says how to switch', async () => {
+    state.host = { mode: 'daemon', pid: 77, instanceId: 'old' } as LocalCliHostRecord;
+    state.ownDaemon = { pid: 77, instanceId: 'old' };
+    const { machinePairCommand } = await import('./machine-pair');
+
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspace: 'acct-1/ws-1' });
+    expect(state.runnerArgs).toEqual([]);
+    expect(output()).toContain("Run 'lody daemon restart'");
+    expect(output()).toMatch(/does not start automatically after a restart/);
+    expect(process.exitCode).toBe(1);
+
+    state.host = { mode: 'electron', pid: 78, instanceId: 'app' } as LocalCliHostRecord;
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+    expect(state.runnerArgs).toEqual([]);
+    expect(output()).toContain('first quit it, then run: lody daemon start');
+  });
+
+  it('reports a service that did not become ready, with the command that retries it', async () => {
+    state.runnerResult = { status: 'runner_exited', runnerPid: 9 };
+    const { machinePairCommand } = await import('./machine-pair');
+
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(output()).toMatch(/did not start: the service exited before it became ready/);
+    expect(output()).toContain("Check 'lody daemon logs', then run: lody daemon start");
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspace: 'acct-1/ws-1' });
+    expect(process.exitCode).toBe(1);
   });
 
   it('tells the terminal user which step each wait needs, once per change', async () => {

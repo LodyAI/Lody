@@ -111,6 +111,7 @@ import {
   startManagedWorkerReadinessDeadline,
 } from './daemon-runner-startup';
 import { buildDaemonStartPassthroughArgs } from './daemon-start-options';
+import { applyDaemonServiceMode, readDaemonServiceMode } from './daemon-service-mode';
 
 function launchLodyStart(
   passthroughArgs: string[],
@@ -291,6 +292,8 @@ export type DaemonRunnerDeps = {
   hostEndpoint?: LocalCliHostEndpoint;
   workerEndpoint?: LocalCliWorkerEndpoint;
   pidFilePath?: string;
+  /** Test seam for the recorded service mode; defaults to the active data directory. */
+  serviceModePath?: string;
   launchWorker?: typeof launchLodyStart;
   fetchRuntimeState?: SupervisorOptions['fetchRuntimeState'];
   isWorkerAlive?: SupervisorOptions['isWorkerAlive'];
@@ -439,9 +442,15 @@ export async function runDaemonRunner(
     return undefined;
   }
   let hostLease: LocalCliHostLease | null = initialLease.lease;
-  const recordedStartArgs = buildDaemonStartPassthroughArgs({}, rawArgs);
+  let recordedStartArgs: string[];
   let pidRecord: DaemonPidRecord;
   try {
+    // A service manager launches this runner without arguments at login/boot;
+    // a paired encrypted machine must come back in its paired-workspace mode.
+    recordedStartArgs = applyDaemonServiceMode(
+      buildDaemonStartPassthroughArgs({}, rawArgs),
+      readDaemonServiceMode(deps.serviceModePath)
+    );
     pidRecord = writePidFile(
       process.pid,
       supervisorIdentity.instanceId,

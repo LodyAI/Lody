@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const state = vi.hoisted(() => ({
   platformKind: 'cloud' as 'cloud' | 'local',
@@ -86,8 +89,15 @@ describe('daemon start --paired-workspace', () => {
   let errorSpy: ReturnType<typeof vi.spyOn>;
   let logSpy: ReturnType<typeof vi.spyOn>;
 
+  let dataDir: string;
+  const serviceModeFile = () => path.join(dataDir, 'daemon-service.json');
+  const recordPairedWorkspace = (pairedWorkspace: string) =>
+    fs.writeFileSync(serviceModeFile(), JSON.stringify({ version: 1, pairedWorkspace }));
+
   beforeEach(() => {
     vi.resetModules();
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-daemon-start-test-'));
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
     state.platformKind = 'cloud';
     state.preflightCalls = 0;
     state.preflightResult = {
@@ -112,6 +122,8 @@ describe('daemon start --paired-workspace', () => {
     exitSpy.mockRestore();
     errorSpy.mockRestore();
     logSpy.mockRestore();
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
     process.exitCode = undefined;
   });
 
@@ -125,6 +137,73 @@ describe('daemon start --paired-workspace', () => {
     expect(state.preflightCalls).toBe(0);
     expect(state.startedWithArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
     expect(state.exitCodes).toEqual([0]);
+    // Later flag-less starts and login/boot launches keep this workspace.
+    expect(JSON.parse(fs.readFileSync(serviceModeFile(), 'utf8'))).toEqual({
+      version: 1,
+      pairedWorkspace: 'acct-1/ws-1',
+    });
+  });
+
+  it('starts a paired machine flag-less in its recorded workspace without account sign-in', async () => {
+    recordPairedWorkspace('acct-1/ws-1');
+    const { daemonCommand } = await import('./daemon');
+
+    await daemonCommand.parseAsync(['start', '--machine-name', 'box'], { from: 'user' });
+
+    expect(state.preflightCalls).toBe(0);
+    expect(state.startedWithArgs).toEqual([
+      ['--machine-name', 'box', '--paired-workspace', 'acct-1/ws-1'],
+    ]);
+    expect(state.exitCodes).toEqual([0]);
+  });
+
+  it('switches back to the account daemon only after --auth signs in', async () => {
+    recordPairedWorkspace('acct-1/ws-1');
+    state.loginWithAuthSuccess = false;
+    const { daemonCommand } = await import('./daemon');
+
+    await daemonCommand.parseAsync(['start', '--auth', 'BAD'], { from: 'user' });
+    expect(fs.existsSync(serviceModeFile())).toBe(true);
+    expect(state.startedWithArgs).toEqual([]);
+
+    state.loginWithAuthSuccess = true;
+    await daemonCommand.parseAsync(['start', '--auth', 'GOOD'], { from: 'user' });
+    expect(fs.existsSync(serviceModeFile())).toBe(false);
+    expect(state.startedWithArgs).toEqual([[]]);
+    expect(state.exitCodes).toEqual([1, 0]);
+  });
+
+  it('restarts into the recorded workspace even when the previous run served another one', async () => {
+    recordPairedWorkspace('acct-1/ws-new');
+    state.priorPidRecord = {
+      version: 1,
+      pid: 999,
+      instanceId: 'old-inst',
+      controlToken: 'tok',
+      startedAtMs: 1,
+      startArgs: ['--paired-workspace', 'acct-1/ws-old', '--debug'],
+    };
+    const { daemonCommand } = await import('./daemon');
+
+    await daemonCommand.parseAsync(['restart'], { from: 'user' });
+
+    expect(state.preflightCalls).toBe(0);
+    expect(state.startedWithArgs).toEqual([['--debug', '--paired-workspace', 'acct-1/ws-new']]);
+    expect(state.exitCodes).toEqual([0]);
+  });
+
+  it('refuses to start when the service mode record is unreadable', async () => {
+    fs.writeFileSync(serviceModeFile(), 'not json');
+    const { daemonCommand } = await import('./daemon');
+
+    await daemonCommand.parseAsync(['start'], { from: 'user' });
+
+    expect(state.preflightCalls).toBe(0);
+    expect(state.startedWithArgs).toEqual([]);
+    expect(state.exitCodes).toEqual([1]);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('daemon service mode record is invalid')
+    );
   });
 
   it('rejects combining --paired-workspace with --auth before login or spawn', async () => {
