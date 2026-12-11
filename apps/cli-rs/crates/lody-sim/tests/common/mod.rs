@@ -33,7 +33,7 @@ use loro_e2ee::{
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest,
-    ProtectFailureKind, RepoError, RpcResult, ServerMessage, TxId, decode_json_body,
+    ProtectFailureKind, RepoError, RpcResult, ServerMessage, TxId, WireValue, decode_json_body,
     decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
@@ -341,6 +341,8 @@ pub fn make_backend(user_id: &str) -> Arc<SimControlBackend> {
 #[derive(Default)]
 pub struct SimRepoNodeLog {
     pub tx: u64,
+    pub next_sub_id: u64,
+    pub data_partitioned: bool,
     pub keyring_ops: Vec<String>,
     pub dropped_namespaces: Vec<String>,
     pub keyring: ContentKeyring,
@@ -713,6 +715,9 @@ fn handle_client_request(
             bytes_b64,
             ..
         } => {
+            if g.data_partitioned {
+                return Err(RepoError::Cancelled("simulated network partition".into()));
+            }
             let plaintext = BASE64_STANDARD
                 .decode(&bytes_b64)
                 .map_err(|e| RepoError::InvalidPatch(e.to_string()))?;
@@ -790,6 +795,17 @@ fn handle_client_request(
                 bytes_b64: BASE64_STANDARD.encode(merged),
             })
         }
+        ClientRequest::DocSubscribeUpdates { .. }
+        | ClientRequest::DocSubscribePaths { .. }
+        | ClientRequest::DocSubscribe { .. } => {
+            g.next_sub_id += 1;
+            Ok(RpcResult::Subscribed {
+                sub_id: g.next_sub_id,
+                tx_id: tx,
+                room_tx_id: tx,
+                snapshot: WireValue::default(),
+            })
+        }
         _ => Ok(RpcResult::Ack {
             tx_id: tx,
             room_tx_id: tx,
@@ -824,6 +840,7 @@ pub struct SimClientNode {
     pub today: TodayManager,
     pub clock: Arc<SimClock>,
     pub cloud: Arc<SimControlCloud>,
+    pub blind_backend: Arc<dyn loro_e2ee::E2eeBackend>,
     pub user_id: String,
     pub use_native_wrap: bool,
 }
@@ -840,18 +857,46 @@ impl SimClientNode {
         use_native_wrap: bool,
         supported_capabilities: Option<Vec<u32>>,
     ) -> Self {
+        let blind_backend = Arc::clone(&cloud) as Arc<dyn loro_e2ee::E2eeBackend>;
+        Self::create_with_backend(
+            name,
+            dir,
+            user_id,
+            cloud,
+            blind_backend,
+            repo,
+            clock,
+            use_native_wrap,
+            supported_capabilities,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_with_backend(
+        name: &str,
+        dir: &Path,
+        user_id: &str,
+        cloud: Arc<SimControlCloud>,
+        blind_backend: Arc<dyn loro_e2ee::E2eeBackend>,
+        repo: &Arc<SharedBlindRepo>,
+        clock: Arc<SimClock>,
+        use_native_wrap: bool,
+        supported_capabilities: Option<Vec<u32>>,
+    ) -> Self {
         let store_path = dir.join(format!("e2ee_{name}.sqlite"));
         let data_dir = dir.join(format!("data_{name}"));
         let kek = Arc::new(InMemoryKekCustody {
             use_native_wrap,
             ..Default::default()
         });
-        Self::open_with_parts(
+        Self::open_with_backend(
             name.to_string(),
             data_dir,
             store_path,
             user_id.to_string(),
             cloud,
+            blind_backend,
             repo,
             clock,
             kek,
@@ -874,6 +919,37 @@ impl SimClientNode {
         use_native_wrap: bool,
         supported_capabilities: Option<Vec<u32>>,
     ) -> Self {
+        let blind_backend = Arc::clone(&cloud) as Arc<dyn loro_e2ee::E2eeBackend>;
+        Self::open_with_backend(
+            name,
+            data_dir,
+            store_path,
+            user_id,
+            cloud,
+            blind_backend,
+            repo,
+            clock,
+            kek,
+            use_native_wrap,
+            supported_capabilities,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_backend(
+        name: String,
+        data_dir: PathBuf,
+        store_path: PathBuf,
+        user_id: String,
+        cloud: Arc<SimControlCloud>,
+        blind_backend: Arc<dyn loro_e2ee::E2eeBackend>,
+        repo: &Arc<SharedBlindRepo>,
+        clock: Arc<SimClock>,
+        kek: Arc<InMemoryKekCustody>,
+        use_native_wrap: bool,
+        supported_capabilities: Option<Vec<u32>>,
+    ) -> Self {
         let (repo_client, repo_log) = repo.spawn_node();
         let backend = make_backend(&user_id);
         let host_bridge = Arc::new(SimHostBridge {
@@ -889,7 +965,7 @@ impl SimClientNode {
             Arc::clone(&store) as Arc<dyn E2eeStore>,
             Arc::clone(&clock) as Arc<dyn ClockPort>,
         )
-        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn loro_e2ee::E2eeBackend>);
+        .with_blind_backend(Arc::clone(&blind_backend));
         if let Some(caps) = supported_capabilities {
             engine_builder = engine_builder.with_verifier(Arc::new(CoreLedgerVerifier {
                 supported_capabilities: Some(caps),
@@ -925,6 +1001,7 @@ impl SimClientNode {
             today,
             clock,
             cloud,
+            blind_backend,
             user_id,
             use_native_wrap,
         }
@@ -941,12 +1018,13 @@ impl SimClientNode {
             .stop()
             .await
             .expect("stop SimClientNode runtime");
-        Self::open_with_parts(
+        Self::open_with_backend(
             self.name.clone(),
             self.data_dir.clone(),
             self.store_path.clone(),
             self.user_id.clone(),
             Arc::clone(&self.cloud),
+            Arc::clone(&self.blind_backend),
             repo,
             Arc::clone(&self.clock),
             Arc::clone(&self.kek),
