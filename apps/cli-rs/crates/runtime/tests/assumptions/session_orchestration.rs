@@ -519,21 +519,19 @@ impl DataPlaneSyncPort for StubDataPlane {
                 timestamp,
                 started_at,
                 ..
-            } => {
-                if !list
-                    .iter()
-                    .any(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
-                {
-                    list.push(json!({
-                        "id": assistant_id,
-                        "role": "assistant",
-                        "userMessageId": user_turn_id,
-                        "timestamp": timestamp,
-                        "startedAt": started_at,
-                        "finished": false,
-                        "items": [],
-                    }));
-                }
+            } if !list
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str())) =>
+            {
+                list.push(json!({
+                    "id": assistant_id,
+                    "role": "assistant",
+                    "userMessageId": user_turn_id,
+                    "timestamp": timestamp,
+                    "startedAt": started_at,
+                    "finished": false,
+                    "items": [],
+                }));
             }
             LoroSessionDocMutation::AppendAssistantText { assistant_id, text } => {
                 for entry in list.iter_mut() {
