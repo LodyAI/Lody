@@ -165,7 +165,3 @@ apps/electron/resources/roost/
 
 # Rust workspace build artifacts
 /apps/cli-rs/target/
-
-# Local canvas and ryugi scratch state
-.ryugi/
-.lody-canvas/
