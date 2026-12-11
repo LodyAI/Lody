@@ -5803,3 +5803,164 @@ async fn daemon_debug_snapshot_all_roles_and_redaction_e2e() {
         .await
         .expect("server exits cleanly");
 }
+
+#[tokio::test]
+async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
+    use lody_app::{AppCommand, AppQuery, AppResponse, ApplicationService, MachineId};
+    use lody_app_server::lock::DataDirLock;
+    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_remote_sync};
+
+    struct StubDaemonService {
+        ready_tx: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl ApplicationService for StubDaemonService {
+        fn execute(
+            &self,
+            _caller: &lody_app::VerifiedPrincipal,
+            _cmd: AppCommand,
+        ) -> lody_ports::PortResult<AppResponse> {
+            Err(lody_ports::PortError::new(
+                lody_ports::PortErrorKind::Unavailable,
+                "unused in lock test",
+            ))
+        }
+
+        fn query(
+            &self,
+            _caller: &lody_app::VerifiedPrincipal,
+            query: AppQuery,
+        ) -> lody_ports::PortResult<AppResponse> {
+            match query {
+                AppQuery::MachineIdentity => {
+                    self.ready_tx.send_replace(true);
+                    Ok(AppResponse::MachineIdentity {
+                        machine_id: MachineId("m-lock-e2e".to_string()),
+                    })
+                }
+                _ => Err(lody_ports::PortError::new(
+                    lody_ports::PortErrorKind::Unavailable,
+                    "unused",
+                )),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = tempfile::tempdir().expect("home");
+
+    // Direction 1: lody-app-server (DataDirLock) owns data_dir -> lody daemon fails with Conflict.
+    let guard = DataDirLock::acquire(dir.path(), APP_SERVER_VERSION, APP_PROTOCOL_VERSION)
+        .expect("app-server acquires DataDirLock");
+    let (unused_tx, _) = tokio::sync::watch::channel(false);
+    let stub_svc1: Arc<dyn ApplicationService> = Arc::new(StubDaemonService {
+        ready_tx: unused_tx,
+    });
+    let daemon_err = serve_local_daemon_with_remote_sync(
+        dir.path(),
+        home.path(),
+        "lock-test",
+        APP_SERVER_VERSION,
+        false,
+        stub_svc1,
+        None,
+        None,
+    )
+    .await
+    .expect_err("lody daemon must fail with Conflict when DataDirLock is held");
+    assert_eq!(daemon_err.kind, PortErrorKind::Conflict);
+    drop(guard);
+
+    // Direction 2: lody daemon holds data_dir -> DataDirLock & app-server subprocess fail with Conflict.
+    let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+    let stub_svc2: Arc<dyn ApplicationService> = Arc::new(StubDaemonService { ready_tx });
+    let dd = dir.path().to_path_buf();
+    let hh = home.path().to_path_buf();
+    let daemon_task = tokio::spawn(async move {
+        serve_local_daemon_with_remote_sync(
+            &dd,
+            &hh,
+            "lock-test",
+            APP_SERVER_VERSION,
+            false,
+            stub_svc2,
+            None,
+            None,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), ready_rx.wait_for(|v| *v))
+        .await
+        .expect("daemon acquires data_dir lock")
+        .expect("watch ok");
+
+    let lock_err = DataDirLock::acquire(dir.path(), APP_SERVER_VERSION, APP_PROTOCOL_VERSION)
+        .err()
+        .expect("DataDirLock must return Conflict while lody daemon owns data_dir")
+        .into_port_error();
+    assert_eq!(lock_err.kind, PortErrorKind::Conflict);
+
+    // Also verify real lody-app-server subprocess fails immediately on Conflict.
+    let bin = env!("CARGO_BIN_EXE_lody-app-server");
+    let conflict_sock = dir.path().join("run").join("conflict.sock");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--listen",
+            &format!("unix://{}", conflict_sock.display()),
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .arg("--host-secret-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn conflicting lody-app-server");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "conflict-secret").expect("write secret");
+    stdin.flush().expect("flush");
+    drop(stdin);
+    let child_out = child.wait_with_output().expect("wait child");
+    assert!(
+        !child_out.status.success(),
+        "lody-app-server must reject shared data_dir held by lody daemon"
+    );
+
+    // Wait for daemon.json control socket and cleanly shut down the daemon.
+    let mut meta_opt = None;
+    for _ in 0..500 {
+        if let Some(m) = DaemonRunMetadata::read(dir.path()) {
+            meta_opt = Some(m);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let meta = meta_opt.expect("daemon run metadata written");
+    let ctrl_sock = std::path::PathBuf::from(&meta.control_socket_path);
+    let token = meta.token.clone();
+    let (status_code, _resp) = tokio::task::spawn_blocking(move || {
+        send_unix_http(
+            &ctrl_sock,
+            "POST",
+            "/daemon-shutdown",
+            token.as_deref(),
+            Some(&json!({})),
+        )
+    })
+    .await
+    .expect("spawn_blocking join")
+    .expect("send /daemon-shutdown");
+    assert_eq!(status_code, 200);
+    tokio::time::timeout(Duration::from_secs(3), daemon_task)
+        .await
+        .expect("daemon exits cleanly")
+        .expect("daemon join")
+        .expect("daemon ok");
+
+    // Once daemon exited, DataDirLock acquires cleanly again.
+    let reacquired = DataDirLock::acquire(dir.path(), APP_SERVER_VERSION, APP_PROTOCOL_VERSION)
+        .expect("DataDirLock must succeed after daemon exits");
+    drop(reacquired);
+}

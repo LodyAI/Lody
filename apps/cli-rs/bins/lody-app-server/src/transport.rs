@@ -385,7 +385,7 @@ pub fn start_uds_server(
                     manual_shutdown = true;
                     break;
                 }
-                _ = accept_state.shutdown.wait_stop_accepting() => {
+                _ = accept_state.shutdown.wait_draining_or_stopped() => {
                     listener = None;
                     break;
                 }
@@ -415,8 +415,8 @@ pub fn start_uds_server(
                             }
                             let st = Arc::clone(&state);
                             let conn_id = st.ports.ids.next_prefixed("pipe");
-                            tokio::spawn(async move {
-                                if let Err(err) = serve_raw_pipe_stream(stream, st, conn_id).await {
+                            accept_state.shutdown.spawner().spawn(async move {
+                                if let Err(err) = Box::pin(serve_raw_pipe_stream(stream, st, conn_id)).await {
                                     lody_telemetry::tracing::debug!(error = %err, "UDS pipe connection ended");
                                 }
                             });
@@ -432,7 +432,7 @@ pub fn start_uds_server(
                                     manual_shutdown = true;
                                     break;
                                 }
-                                _ = accept_state.shutdown.wait_stop_accepting() => {
+                                _ = accept_state.shutdown.wait_draining_or_stopped() => {
                                     listener = None;
                                     break;
                                 }
@@ -470,7 +470,10 @@ pub fn start_uds_server(
         if !manual_shutdown {
             tokio::select! {
                 _ = &mut shutdown_rx => {}
-                _ = accept_state.shutdown.wait_for_shutdown() => {}
+                _ = accept_state.shutdown.drive_drain_to_stopped(
+                    &accept_state.diagnostics,
+                    accept_state.ports.clock.as_ref(),
+                ) => {}
             }
         }
         if fs::symlink_metadata(&owned_path).is_ok()
@@ -557,7 +560,7 @@ pub fn start_named_pipe_server(
                     manual_shutdown = true;
                     break;
                 }
-                _ = accept_state.shutdown.wait_stop_accepting() => {
+                _ = accept_state.shutdown.wait_draining_or_stopped() => {
                     current = None;
                     break;
                 }
@@ -576,8 +579,8 @@ pub fn start_named_pipe_server(
                             if let Some(connected) = current.replace(next) {
                                 let st = Arc::clone(&state);
                                 let conn_id = st.ports.ids.next_prefixed("pipe");
-                                tokio::spawn(async move {
-                                    if let Err(err) = serve_raw_pipe_stream(connected, st, conn_id).await {
+                                accept_state.shutdown.spawner().spawn(async move {
+                                    if let Err(err) = Box::pin(serve_raw_pipe_stream(connected, st, conn_id)).await {
                                         lody_telemetry::tracing::debug!(error = %err, "Named Pipe connection ended");
                                     }
                                 });
@@ -603,7 +606,7 @@ pub fn start_named_pipe_server(
                                     manual_shutdown = true;
                                     break;
                                 }
-                                _ = accept_state.shutdown.wait_stop_accepting() => {
+                                _ = accept_state.shutdown.wait_draining_or_stopped() => {
                                     current = None;
                                     break;
                                 }
@@ -632,7 +635,10 @@ pub fn start_named_pipe_server(
         if !manual_shutdown {
             tokio::select! {
                 _ = &mut shutdown_rx => {}
-                _ = accept_state.shutdown.wait_for_shutdown() => {}
+                _ = accept_state.shutdown.drive_drain_to_stopped(
+                    &accept_state.diagnostics,
+                    accept_state.ports.clock.as_ref(),
+                ) => {}
             }
         }
         drop(fatal_tx);
@@ -681,7 +687,7 @@ where
 
     let writer_outbound = Arc::clone(&outbound);
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
-    let mut writer_task = tokio::spawn(async move {
+    let mut writer_task = state.shutdown.spawner().spawn_tracked(async move {
         while let Some((action, latest_ack_id, has_more)) = writer_outbound.next_action().await {
             match action {
                 QueuedOutboundAction::Wire(mut frame) => {
@@ -776,7 +782,7 @@ where
 
     'read_loop: loop {
         tokio::select! {
-            _ = state.shutdown.wait_for_shutdown() => {
+            _ = state.shutdown.wait_stopped() => {
                 outbound.close_now();
                 break 'read_loop;
             }
@@ -924,7 +930,7 @@ where
 
     loop {
         tokio::select! {
-            _ = shutdown_state.shutdown.wait_for_shutdown() => {
+            _ = shutdown_state.shutdown.wait_stopped() => {
                 outbound.close_now();
                 break;
             }

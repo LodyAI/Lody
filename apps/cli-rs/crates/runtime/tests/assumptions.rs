@@ -1317,6 +1317,468 @@ fn pty_cap_never_exceeds_max_per_session() {
     assert!(pty.list_session_terminals(&sid).is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_second_detach_completes_without_hanging() {
+    struct BlockingEraseInbox {
+        inner: MemoryInbox,
+        block_next_erase: std::sync::atomic::AtomicBool,
+        entered_tx: tokio::sync::watch::Sender<bool>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl InboxStorePort for BlockingEraseInbox {
+        fn store_name(&self) -> &'static str {
+            self.inner.store_name()
+        }
+        fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+            self.inner.admit_turn(input)
+        }
+        fn claim_next_runnable(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            self.inner.claim_next_runnable(ws, sid)
+        }
+        fn update_submission_stage(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            stage: SubmissionStage,
+        ) -> PortResult<()> {
+            self.inner.update_submission_stage(ws, sid, tid, stage)
+        }
+        fn is_input_ended(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<bool> {
+            self.inner.is_input_ended(ws, sid, tid)
+        }
+        fn set_inbox_paused(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            paused: bool,
+        ) -> PortResult<()> {
+            self.inner.set_inbox_paused(ws, sid, paused)
+        }
+        fn erase_workspace_inbox(&self, ws: &WorkspaceId) -> PortResult<()> {
+            if self
+                .block_next_erase
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered_tx.send_replace(true);
+                let mut rx = self.release_rx.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        drop(rx.wait_for(|v| *v).await);
+                    });
+                });
+            }
+            self.inner.erase_workspace_inbox(ws)
+        }
+    }
+
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let inbox = Arc::new(BlockingEraseInbox {
+        inner: MemoryInbox::default(),
+        block_next_erase: std::sync::atomic::AtomicBool::new(true),
+        entered_tx,
+        release_rx,
+    });
+    let mid = MachineId("m_detach_concurrent".to_string());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(TestEngine::default()),
+            history: Arc::new(MemoryHistory::default()),
+            inbox,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let ws = WorkspaceId("ws_concurrent_detach".to_string());
+    runtime
+        .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .expect("attach");
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("s_det".to_string()),
+                turn_id: TurnId("t_det".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "hello".to_string(),
+            },
+        )
+        .await
+        .expect("create session");
+
+    let rt1 = runtime.clone();
+    let ws1 = ws.clone();
+    let d1 = tokio::spawn(async move { rt1.detach_workspace(&ws1, true).await });
+    entered_rx.wait_for(|v| *v).await.expect("entered erase");
+
+    let rt2 = runtime.clone();
+    let ws2 = ws.clone();
+    let d2 = tokio::spawn(async move { rt2.detach_workspace(&ws2, true).await });
+    tokio::task::yield_now().await;
+
+    let listed = runtime
+        .query_async(&caller, AppQuery::ListAttachedWorkspaces)
+        .await
+        .expect("list");
+    let AppResponse::AttachedWorkspacesListed { workspaces } = listed else {
+        panic!("unexpected response");
+    };
+    assert!(workspaces.is_empty(), "detaching mount must not be listed");
+
+    release_tx.send_replace(true);
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(d1, d2) })
+        .await
+        .expect("both concurrent detaches must complete without hanging");
+    assert_eq!(r1.expect("d1 join").expect("d1 ok"), 1);
+    assert_eq!(r2.expect("d2 join").expect("d2 ok"), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
+    struct PanicPromptSession {
+        panic_on_prompt: bool,
+        dropped_tx: tokio::sync::watch::Sender<bool>,
+    }
+    impl Drop for PanicPromptSession {
+        fn drop(&mut self) {
+            if self.panic_on_prompt {
+                self.dropped_tx.send_replace(true);
+            }
+        }
+    }
+    impl AcpSessionPort for PanicPromptSession {
+        fn acp_session_id(&self) -> &str {
+            "acp_panic"
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            if self.panic_on_prompt {
+                panic!("simulated actor panic inside prompt");
+            }
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    struct PanicAcpLauncher {
+        dropped_tx: tokio::sync::watch::Sender<bool>,
+    }
+    impl AcpLauncherPort for PanicAcpLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            4
+        }
+        fn launch_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Ok(Box::new(PanicPromptSession {
+                panic_on_prompt: spec.adapter_id == "panic",
+                dropped_tx: self.dropped_tx.clone(),
+            }))
+        }
+    }
+
+    let (dropped_tx, mut dropped_rx) = tokio::sync::watch::channel(false);
+    let mid = MachineId("m_actor_panic".to_string());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(TestEngine::default()),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(PanicAcpLauncher { dropped_tx }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let ws = WorkspaceId("ws_panic".to_string());
+    let sid = SessionId("s_panic".to_string());
+
+    // First turn panics the actor task cleanly.
+    drop(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::CreateSession {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId("t_panic_1".to_string()),
+                    local_project_id: None,
+                    base_branch: None,
+                    use_worktree: false,
+                    adapter_id: "panic".to_string(),
+                    custom_acp: None,
+                    prompt: "trigger panic".to_string(),
+                },
+            )
+            .await,
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), dropped_rx.wait_for(|v| *v))
+        .await
+        .expect("panicked actor must unwind and drop session")
+        .expect("watch ok");
+    // Yield once so control_rx drop finishes settling.
+    tokio::task::yield_now().await;
+    assert!(
+        runtime.session_handle(&ws, &sid).is_none(),
+        "zombie closed actor must be evicted by session_handle"
+    );
+
+    // Next dispatch automatically spawns a fresh healthy actor.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_ok_2".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "recover cleanly".to_string(),
+            },
+        )
+        .await
+        .expect("respawn succeeds");
+    let fresh = runtime
+        .session_handle(&ws, &sid)
+        .expect("fresh handle present");
+    assert!(!fresh.is_closed());
+    wait_for_running_or_idle(&fresh, true).await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling() {
+    use lody_ports::{
+        ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState,
+    };
+
+    struct StuckWorkspaceScheduleLedger {
+        stuck_ws: WorkspaceId,
+        entered_tx: tokio::sync::watch::Sender<bool>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
+    }
+    impl ScheduleLedgerPort for StuckWorkspaceScheduleLedger {
+        fn read_planning_cursor(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: &str,
+        ) -> PortResult<Option<ScheduleCursorRecord>> {
+            Ok(None)
+        }
+        fn commit_planned_slot(
+            &self,
+            _: &ScheduleCursorRecord,
+            _: Option<&ScheduleLedgerRunRecord>,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn get_run(&self, _: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
+            Ok(None)
+        }
+        fn unfinished_runs(&self, ws: &WorkspaceId) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+            if ws == &self.stuck_ws {
+                self.entered_tx.send_replace(true);
+                let mut rx = self.release_rx.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        drop(rx.wait_for(|v| *v).await);
+                    });
+                });
+            }
+            Ok(Vec::new())
+        }
+        fn transition_run(
+            &self,
+            _: &str,
+            _: &[ScheduleRunState],
+            _: ScheduleRunState,
+            _: &str,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn has_consumed_complete_message(&self, _: &WorkspaceId, _: &str) -> PortResult<bool> {
+            Ok(false)
+        }
+    }
+
+    let ws_stuck = WorkspaceId("ws_stuck_sup".to_string());
+    let ws_ok = WorkspaceId("ws_healthy_sibling".to_string());
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    let mid = MachineId("m_stuck_sup".to_string());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(TestEngine::default()),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(StuckWorkspaceScheduleLedger {
+                stuck_ws: ws_stuck.clone(),
+                entered_tx,
+                release_rx,
+            }),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let sid_ok = SessionId("s_ok".to_string());
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws_ok.clone(),
+                session_id: sid_ok.clone(),
+                turn_id: TurnId("t_ok_1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "sibling work".to_string(),
+            },
+        )
+        .await
+        .expect("create sibling session");
+    let handle_ok = runtime
+        .session_handle(&ws_ok, &sid_ok)
+        .expect("sibling handle");
+    wait_for_running_or_idle(&handle_ok, true).await;
+
+    runtime
+        .attach_workspace(&ws_stuck, Some(WorkspaceSecurityMode::Plaintext))
+        .expect("attach stuck ws");
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("ws_stuck supervisor entered stuck schedule call")
+        .expect("watch ok");
+
+    // Even with ws_stuck supervisor blocked forever, shutdown_with_budget finishes within budget
+    // and cleanly closes sibling ws_ok sessions.
+    let budget = Duration::from_millis(60);
+    tokio::time::timeout(Duration::from_secs(1), runtime.shutdown_with_budget(budget))
+        .await
+        .expect("shutdown_with_budget must return within bounded timeout despite stuck workspace");
+    assert!(
+        handle_ok.is_closed() && handle_ok.inspect_phase().await.is_err(),
+        "sibling workspace session actor must be closed"
+    );
+
+    release_tx.send_replace(true);
+}
+
 #[path = "assumptions/e2ee_sorbet.rs"]
 mod e2ee_sorbet;
 #[path = "assumptions/schedulers.rs"]

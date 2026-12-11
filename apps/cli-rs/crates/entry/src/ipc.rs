@@ -32,7 +32,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 pub const IPC_TOKEN_HEADER: &str = "x-lody-local-token";
 pub const LOCAL_CONTROL_HEADER: &str = "x-lody-local-control";
@@ -93,7 +95,8 @@ pub(crate) struct ServerState {
     pub(crate) home_dir: String,
     version: String,
     pub(crate) token: String,
-    pub(crate) shutdown: Arc<Notify>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) task_tracker: TaskTracker,
 }
 
 pub(crate) fn check_token(
@@ -322,7 +325,7 @@ async fn handle_daemon_shutdown(
 ) -> Result<Json<lody_wire::DaemonShutdownResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     lody_telemetry::tracing::info!("received /daemon-shutdown request; shutting down daemon");
-    st.shutdown.notify_waiters();
+    st.shutdown.cancel();
     Ok(Json(lody_wire::DaemonShutdownResponse { ok: true }))
 }
 
@@ -827,50 +830,56 @@ async fn handle_session_control(
             };
             if wants_ndjson(&headers) {
                 let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
-                tokio::spawn(async move {
-                    let tx_progress = tx.clone();
-                    let mid_progress = machine_id.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let progress_cb = move |prog: AcpBinaryProgress| {
-                            let val = format_acp_binary_progress_response(&mid_progress, &prog);
-                            send_ndjson_response_frame(&tx_progress, &val);
-                        };
-                        service.refresh_acp_capabilities(&caller, &req, &progress_cb)
-                    })
-                    .await;
-                    let final_val = match res {
-                        Ok(Ok(outcome)) => {
-                            if let Some(dp) = dp_broadcaster {
-                                let room = DataPlaneRoom::FlockDoc {
-                                    flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                let shutdown = st.shutdown.clone();
+                drop(st.task_tracker.spawn(async move {
+                    shutdown
+                        .run_until_cancelled(async move {
+                            let tx_progress = tx.clone();
+                            let mid_progress = machine_id.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                let progress_cb = move |prog: AcpBinaryProgress| {
+                                    let val =
+                                        format_acp_binary_progress_response(&mid_progress, &prog);
+                                    send_ndjson_response_frame(&tx_progress, &val);
                                 };
-                                dp.notify_room_updated(&ws_str, room).await;
-                            }
-                            format_acp_capabilities_refresh_response(&machine_id, &outcome)
-                        }
-                        Ok(Err(err)) => json!({
-                            "type": "machine/acp-capabilities-refresh_response",
-                            "machineId": machine_id,
-                            "configId": config_id,
-                            "cliType": "builtin",
-                            "agentType": "custom",
-                            "success": false,
-                            "error": err.to_string(),
-                        }),
-                        Err(err) => json!({
-                            "type": "machine/acp-capabilities-refresh_response",
-                            "machineId": machine_id,
-                            "configId": config_id,
-                            "cliType": "builtin",
-                            "agentType": "custom",
-                            "success": false,
-                            "error": err.to_string(),
-                        }),
-                    };
-                    send_ndjson_response_frame(&tx, &final_val);
-                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                        .log_trace_if_err("ipc.ndjson_complete_send");
-                });
+                                service.refresh_acp_capabilities(&caller, &req, &progress_cb)
+                            })
+                            .await;
+                            let final_val = match res {
+                                Ok(Ok(outcome)) => {
+                                    if let Some(dp) = dp_broadcaster {
+                                        let room = DataPlaneRoom::FlockDoc {
+                                            flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                                        };
+                                        dp.notify_room_updated(&ws_str, room).await;
+                                    }
+                                    format_acp_capabilities_refresh_response(&machine_id, &outcome)
+                                }
+                                Ok(Err(err)) => json!({
+                                    "type": "machine/acp-capabilities-refresh_response",
+                                    "machineId": machine_id,
+                                    "configId": config_id,
+                                    "cliType": "builtin",
+                                    "agentType": "custom",
+                                    "success": false,
+                                    "error": err.to_string(),
+                                }),
+                                Err(err) => json!({
+                                    "type": "machine/acp-capabilities-refresh_response",
+                                    "machineId": machine_id,
+                                    "configId": config_id,
+                                    "cliType": "builtin",
+                                    "agentType": "custom",
+                                    "success": false,
+                                    "error": err.to_string(),
+                                }),
+                            };
+                            send_ndjson_response_frame(&tx, &final_val);
+                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                                .log_trace_if_err("ipc.ndjson_complete_send");
+                        })
+                        .await;
+                }));
                 (
                     StatusCode::OK,
                     [
@@ -1044,52 +1053,58 @@ async fn handle_session_control(
             };
             if wants_ndjson(&headers) {
                 let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
-                tokio::spawn(async move {
-                    let tx_progress = tx.clone();
-                    let mid_progress = machine_id.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let progress_cb = move |prog: AcpAuthenticationProgress| {
-                            let val = format_acp_authentication_progress(&mid_progress, &prog);
-                            send_ndjson_response_frame(&tx_progress, &val);
-                        };
-                        service.authenticate_acp(&caller, &req, &progress_cb)
-                    })
-                    .await;
-                    let final_val = match res {
-                        Ok(Ok(outcome)) => {
-                            if outcome.capabilities_refreshed == Some(true)
-                                && let Some(dp) = dp_broadcaster
-                            {
-                                let room = DataPlaneRoom::FlockDoc {
-                                    flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                let shutdown = st.shutdown.clone();
+                drop(st.task_tracker.spawn(async move {
+                    shutdown
+                        .run_until_cancelled(async move {
+                            let tx_progress = tx.clone();
+                            let mid_progress = machine_id.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                let progress_cb = move |prog: AcpAuthenticationProgress| {
+                                    let val =
+                                        format_acp_authentication_progress(&mid_progress, &prog);
+                                    send_ndjson_response_frame(&tx_progress, &val);
                                 };
-                                dp.notify_room_updated(&ws_str, room).await;
-                            }
-                            format_acp_authenticate_response(&machine_id, &outcome)
-                        }
-                        Ok(Err(err)) => json!({
-                            "type": "machine/acp-authenticate_response",
-                            "machineId": machine_id,
-                            "requestId": request_id,
-                            "agentType": "custom",
-                            "success": false,
-                            "disposition": "error",
-                            "error": err.to_string(),
-                        }),
-                        Err(err) => json!({
-                            "type": "machine/acp-authenticate_response",
-                            "machineId": machine_id,
-                            "requestId": request_id,
-                            "agentType": "custom",
-                            "success": false,
-                            "disposition": "error",
-                            "error": err.to_string(),
-                        }),
-                    };
-                    send_ndjson_response_frame(&tx, &final_val);
-                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                        .log_trace_if_err("ipc.ndjson_complete_send");
-                });
+                                service.authenticate_acp(&caller, &req, &progress_cb)
+                            })
+                            .await;
+                            let final_val = match res {
+                                Ok(Ok(outcome)) => {
+                                    if outcome.capabilities_refreshed == Some(true)
+                                        && let Some(dp) = dp_broadcaster
+                                    {
+                                        let room = DataPlaneRoom::FlockDoc {
+                                            flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                                        };
+                                        dp.notify_room_updated(&ws_str, room).await;
+                                    }
+                                    format_acp_authenticate_response(&machine_id, &outcome)
+                                }
+                                Ok(Err(err)) => json!({
+                                    "type": "machine/acp-authenticate_response",
+                                    "machineId": machine_id,
+                                    "requestId": request_id,
+                                    "agentType": "custom",
+                                    "success": false,
+                                    "disposition": "error",
+                                    "error": err.to_string(),
+                                }),
+                                Err(err) => json!({
+                                    "type": "machine/acp-authenticate_response",
+                                    "machineId": machine_id,
+                                    "requestId": request_id,
+                                    "agentType": "custom",
+                                    "success": false,
+                                    "disposition": "error",
+                                    "error": err.to_string(),
+                                }),
+                            };
+                            send_ndjson_response_frame(&tx, &final_val);
+                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                                .log_trace_if_err("ipc.ndjson_complete_send");
+                        })
+                        .await;
+                }));
                 (
                     StatusCode::OK,
                     [
@@ -1407,6 +1422,245 @@ pub async fn serve_local_daemon_with_data_plane(
 }
 
 #[cfg(unix)]
+struct DaemonDataDirLock {
+    release_tx: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl DaemonDataDirLock {
+    fn acquire(data_dir: &Path) -> PortResult<Self> {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        fs::create_dir_all(data_dir).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("failed to create data_dir {}: {e}", data_dir.display()),
+            )
+        })?;
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("failed to chmod 0700 {}: {e}", data_dir.display()),
+            )
+        })?;
+
+        let lock_path = data_dir.join("app-server.lock");
+        let path_owned = lock_path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<bool, String>>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let holder = std::thread::spawn(move || {
+            let file = match OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path_owned)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Err(send_err) = ready_tx.send(Err(e.to_string())) {
+                        lody_telemetry::tracing::debug!(error = %send_err, "daemon lock ready send failed");
+                    }
+                    return;
+                }
+            };
+            let mut lock = fd_lock::RwLock::new(file);
+            match lock.try_write() {
+                Ok(_guard) => {
+                    if ready_tx.send(Ok(true)).is_ok()
+                        && let Err(recv_err) = release_rx.recv()
+                    {
+                        lody_telemetry::tracing::debug!(error = %recv_err, "daemon data_dir lock released");
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if let Err(send_err) = ready_tx.send(Ok(false)) {
+                        lody_telemetry::tracing::debug!(error = %send_err, "daemon lock busy send failed");
+                    }
+                }
+                Err(err) => {
+                    if let Err(send_err) = ready_tx.send(Err(err.to_string())) {
+                        lody_telemetry::tracing::debug!(error = %send_err, "daemon lock err send failed");
+                    }
+                }
+            }
+        });
+
+        match ready_rx.recv() {
+            Ok(Ok(true)) => Ok(Self {
+                release_tx: Some(release_tx),
+                holder: Some(holder),
+            }),
+            Ok(Ok(false)) => {
+                if holder.join().is_err() {
+                    lody_telemetry::tracing::warn!("daemon lock holder thread panicked");
+                }
+                Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!(
+                        "refusing to start lody daemon: data_dir lock {} is already held by another active instance",
+                        lock_path.display()
+                    ),
+                ))
+            }
+            Ok(Err(msg)) => {
+                if holder.join().is_err() {
+                    lody_telemetry::tracing::warn!("daemon lock holder thread panicked");
+                }
+                Err(PortError::new(PortErrorKind::Internal, msg))
+            }
+            Err(err) => {
+                if holder.join().is_err() {
+                    lody_telemetry::tracing::warn!("daemon lock holder thread panicked");
+                }
+                Err(PortError::new(PortErrorKind::Internal, err.to_string()))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DaemonDataDirLock {
+    fn drop(&mut self) {
+        drop(self.release_tx.take());
+        if let Some(handle) = self.holder.take()
+            && handle.join().is_err()
+        {
+            lody_telemetry::tracing::warn!("daemon lock holder thread panicked during drop");
+        }
+    }
+}
+
+#[cfg(unix)]
+struct EntryTaskScope {
+    cancel: CancellationToken,
+    tracker: TaskTracker,
+}
+
+#[cfg(unix)]
+impl EntryTaskScope {
+    fn new() -> Self {
+        Self {
+            cancel: CancellationToken::new(),
+            tracker: TaskTracker::new(),
+        }
+    }
+
+    async fn shutdown(self, budget: Duration) {
+        self.cancel.cancel();
+        self.tracker.close();
+        if tokio::time::timeout(budget, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            lody_telemetry::tracing::warn!(
+                budget_ms = budget.as_millis() as u64,
+                "entry task scope shutdown timed out"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EntryTaskScope {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[cfg(unix)]
+struct DaemonCleanupState {
+    data_dir: PathBuf,
+    my_pid: u32,
+    service: Arc<dyn ApplicationService>,
+    machine_id: Option<String>,
+    probe_path: Option<PathBuf>,
+    control_path: Option<PathBuf>,
+    dp_path: Option<PathBuf>,
+    run_file: Option<PathBuf>,
+    run_file_written: bool,
+    mcp_task: Option<tokio::task::JoinHandle<()>>,
+    term_task: Option<tokio::task::JoinHandle<()>>,
+    dp_task: Option<tokio::task::JoinHandle<()>>,
+    remote_handle: Option<Arc<dyn lody_app::RemoteSyncHandle>>,
+}
+
+#[cfg(unix)]
+impl DaemonCleanupState {
+    fn new(data_dir: &Path, my_pid: u32, service: Arc<dyn ApplicationService>) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            my_pid,
+            service,
+            machine_id: None,
+            probe_path: None,
+            control_path: None,
+            dp_path: None,
+            run_file: None,
+            run_file_written: false,
+            mcp_task: None,
+            term_task: None,
+            dp_task: None,
+            remote_handle: None,
+        }
+    }
+
+    async fn shutdown(mut self, entry_scope: EntryTaskScope, budget: Duration) {
+        entry_scope.cancel.cancel();
+        if let Some(task) = self.term_task.take() {
+            task.await.log_warn_if_err("ipc.terminal_task_join");
+        }
+        if let Some(rh) = self.remote_handle.take() {
+            rh.shutdown();
+        }
+        if let Some(task) = self.dp_task.take() {
+            task.await.log_warn_if_err("ipc.data_plane_task_join");
+        }
+        if let Some(task) = self.mcp_task.take() {
+            task.await.log_warn_if_err("ipc.mcp_task_join");
+        }
+        entry_scope.shutdown(budget).await;
+
+        let svc_for_drain = Arc::clone(&self.service);
+        tokio::task::spawn_blocking(move || svc_for_drain.drain_for_shutdown())
+            .await
+            .log_warn_if_err("ipc.drain_shutdown_join");
+
+        let owns_run_file = DaemonRunMetadata::read(&self.data_dir)
+            .is_some_and(|m| m.pid == self.my_pid)
+            || !self.run_file_written;
+        if owns_run_file {
+            if self.run_file_written
+                && let Some(ref run_file) = self.run_file
+            {
+                fs::remove_file(run_file).log_trace_if_err("ipc.rm_run_file");
+            }
+            if let Some(ref probe_path) = self.probe_path {
+                fs::remove_file(probe_path).log_trace_if_err("ipc.rm_probe_file");
+            }
+            if let Some(ref control_path) = self.control_path {
+                fs::remove_file(control_path).log_trace_if_err("ipc.rm_control_file");
+            }
+            if let Some(ref dp_path) = self.dp_path {
+                fs::remove_file(dp_path).log_trace_if_err("ipc.rm_dp_file");
+            }
+        }
+        if self.run_file_written
+            && let Some(machine_id) = self.machine_id.take()
+        {
+            emit_parity_event(&ParityTraceEvent::DaemonStopped {
+                machine_id,
+                pid: self.my_pid,
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_local_daemon_with_remote_sync(
     data_dir: &Path,
@@ -1418,9 +1672,6 @@ pub async fn serve_local_daemon_with_remote_sync(
     data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 ) -> PortResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::net::UnixListener;
-
     if probe_live_daemon(data_dir).is_some() {
         return Err(PortError::new(
             PortErrorKind::Conflict,
@@ -1428,7 +1679,49 @@ pub async fn serve_local_daemon_with_remote_sync(
         ));
     }
 
+    let _data_dir_lock = DaemonDataDirLock::acquire(data_dir)?;
     let my_pid = std::process::id();
+    let entry_scope = EntryTaskScope::new();
+    let mut cleanup = DaemonCleanupState::new(data_dir, my_pid, Arc::clone(&service));
+
+    let res = serve_local_daemon_inner(
+        data_dir,
+        home_dir,
+        namespace,
+        version,
+        enable_mcp_http,
+        service,
+        data_plane,
+        remote_sync,
+        my_pid,
+        &entry_scope,
+        &mut cleanup,
+    )
+    .await;
+
+    cleanup.shutdown(entry_scope, Duration::from_secs(5)).await;
+    drop(_data_dir_lock);
+    res
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn serve_local_daemon_inner(
+    data_dir: &Path,
+    home_dir: &Path,
+    namespace: &str,
+    version: &str,
+    enable_mcp_http: bool,
+    service: Arc<dyn ApplicationService>,
+    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
+    my_pid: u32,
+    entry_scope: &EntryTaskScope,
+    cleanup: &mut DaemonCleanupState,
+) -> PortResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixListener;
+
     let host_caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(my_pid),
         account_id: None,
@@ -1443,6 +1736,7 @@ pub async fn serve_local_daemon_with_remote_sync(
         AppResponse::MachineIdentity { machine_id } => machine_id.0,
         _ => "local".to_string(),
     };
+    cleanup.machine_id = Some(machine_id.clone());
 
     let (probe_path, control_path) = resolve_socket_paths(data_dir)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -1451,36 +1745,36 @@ pub async fn serve_local_daemon_with_remote_sync(
 
     let probe_listener = UnixListener::bind(&probe_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    cleanup.probe_path = Some(probe_path.clone());
     let control_listener = UnixListener::bind(&control_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    cleanup.control_path = Some(control_path.clone());
     fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600))
         .log_debug_if_err("ipc.chmod_probe");
     fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600))
         .log_debug_if_err("ipc.chmod_control");
 
-    let shutdown = Arc::new(Notify::new());
     let token = service.ids().next_secret_hex();
 
-    let mcp_task = if enable_mcp_http {
+    if enable_mcp_http {
         let (_mcp_ep, task) = crate::mcp_http::start_mcp_http_server(
             Arc::clone(&service),
             &machine_id,
             version,
-            Arc::clone(&shutdown),
+            entry_scope.cancel.clone(),
         )
         .await?;
-        Some(task)
-    } else {
-        None
-    };
+        cleanup.mcp_task = Some(task);
+    }
 
     let (_term_sock, term_task) = crate::terminal::start_local_terminal_server(
         data_dir,
         namespace,
         Arc::clone(&service),
-        Arc::clone(&shutdown),
+        entry_scope.cancel.clone(),
     )
     .await?;
+    cleanup.term_task = Some(term_task);
 
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
@@ -1539,7 +1833,7 @@ pub async fn serve_local_daemon_with_remote_sync(
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
     local_machine_cfg.defer_initial_registration = remote_bootstrap.is_some();
 
-    let (dp_path, dp_broadcaster, dp_task, remote_handle) = if let Some(sync_port) = data_plane {
+    let (dp_path, dp_broadcaster) = if let Some(sync_port) = data_plane {
         let initial_workspaces: Vec<String> =
             local_machine_cfg.workspace_owners.keys().cloned().collect();
         let effective_machine_name = local_machine_cfg.registration.machine_name.clone();
@@ -1551,9 +1845,11 @@ pub async fn serve_local_daemon_with_remote_sync(
                 token.clone(),
                 sync_port,
                 Some(local_machine_cfg),
-                Arc::clone(&shutdown),
+                entry_scope.cancel.clone(),
             )
             .await?;
+        cleanup.dp_path = Some(path.clone());
+        cleanup.dp_task = Some(task);
 
         let started_remote = if let (Some(bridge), Some(boot)) = (remote_sync, remote_bootstrap) {
             let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
@@ -1580,6 +1876,7 @@ pub async fn serve_local_daemon_with_remote_sync(
             })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            cleanup.remote_handle = Some(Arc::clone(&handle));
             Some(handle)
         } else {
             None
@@ -1605,9 +1902,9 @@ pub async fn serve_local_daemon_with_remote_sync(
         for ws in initial_workspaces {
             service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
         }
-        (Some(path), Some(broadcaster), Some(task), started_remote)
+        (Some(path), Some(broadcaster))
     } else {
-        (None, None, None, None)
+        (None, None)
     };
 
     let meta = DaemonRunMetadata {
@@ -1629,6 +1926,8 @@ pub async fn serve_local_daemon_with_remote_sync(
         .log_debug_if_err("ipc.chmod_meta");
     fs::rename(&tmp_file, &run_file)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    cleanup.run_file = Some(run_file);
+    cleanup.run_file_written = true;
     ipc_span("daemon_started", &machine_id).in_scope(|| {
         emit_parity_event(&ParityTraceEvent::DaemonStarted {
             machine_id: machine_id.clone(),
@@ -1651,7 +1950,8 @@ pub async fn serve_local_daemon_with_remote_sync(
         home_dir: home_dir.to_string_lossy().into_owned(),
         version: version.to_string(),
         token,
-        shutdown: Arc::clone(&shutdown),
+        shutdown: entry_scope.cancel.clone(),
+        task_tracker: entry_scope.tracker.clone(),
     });
 
     let probe_app = Router::new()
@@ -1689,17 +1989,19 @@ pub async fn serve_local_daemon_with_remote_sync(
         )
         .with_state(Arc::clone(&shared));
 
-    let probe_shutdown = Arc::clone(&shutdown);
-    let control_shutdown = Arc::clone(&shutdown);
-    let signal_shutdown = Arc::clone(&shutdown);
+    let probe_shutdown = entry_scope.cancel.clone();
+    let control_shutdown = entry_scope.cancel.clone();
+    let signal_shutdown = entry_scope.cancel.clone();
+    let signal_cancel = entry_scope.cancel.clone();
 
-    tokio::spawn(async move {
+    drop(entry_scope.tracker.spawn(async move {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
+            _ = signal_cancel.cancelled() => {}
             _ = tokio::signal::ctrl_c() => {
                 lody_telemetry::tracing::info!("received SIGINT; shutting down daemon");
-                signal_shutdown.notify_waiters();
+                signal_shutdown.cancel();
             }
             _ = async {
                 if let Some(ref mut s) = sigterm {
@@ -1709,50 +2011,22 @@ pub async fn serve_local_daemon_with_remote_sync(
                 }
             } => {
                 lody_telemetry::tracing::info!("received SIGTERM; shutting down daemon");
-                signal_shutdown.notify_waiters();
+                signal_shutdown.cancel();
             }
         }
-    });
+    }));
 
     let probe_srv = axum::serve(probe_listener, probe_app).with_graceful_shutdown(async move {
-        probe_shutdown.notified().await;
+        probe_shutdown.cancelled().await;
     });
     let control_srv =
         axum::serve(control_listener, control_app).with_graceful_shutdown(async move {
-            control_shutdown.notified().await;
+            control_shutdown.cancelled().await;
         });
 
-    let (probe_res, control_res, term_res) = tokio::join!(probe_srv, control_srv, term_task);
+    let (probe_res, control_res) = tokio::join!(probe_srv, control_srv);
     probe_res.log_warn_if_err("ipc.probe_serve");
     control_res.log_warn_if_err("ipc.control_serve");
-    term_res.log_warn_if_err("ipc.terminal_task_join");
-    if let Some(rh) = remote_handle {
-        rh.shutdown();
-    }
-    if let Some(task) = dp_task {
-        task.await.log_warn_if_err("ipc.data_plane_task_join");
-    }
-    if let Some(task) = mcp_task {
-        task.await.log_warn_if_err("ipc.mcp_task_join");
-    }
-
-    let svc_for_drain = Arc::clone(&shared.service);
-    tokio::task::spawn_blocking(move || svc_for_drain.drain_for_shutdown())
-        .await
-        .log_warn_if_err("ipc.drain_shutdown_join");
-
-    if DaemonRunMetadata::read(data_dir).is_some_and(|m| m.pid == my_pid) {
-        fs::remove_file(&run_file).log_trace_if_err("ipc.rm_run_file");
-        fs::remove_file(&probe_path).log_trace_if_err("ipc.rm_probe_file");
-        fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control_file");
-        if let Some(p) = dp_path {
-            fs::remove_file(&p).log_trace_if_err("ipc.rm_dp_file");
-        }
-    }
-    emit_parity_event(&ParityTraceEvent::DaemonStopped {
-        machine_id: shared.machine_id.clone(),
-        pid: my_pid,
-    });
     Ok(())
 }
 

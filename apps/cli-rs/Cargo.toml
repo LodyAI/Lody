@@ -39,8 +39,12 @@ unsafe_code = "forbid"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
+large_futures = "warn"
 let_underscore_must_use = "deny"
+result_large_err = "warn"
 todo = "deny"
 unimplemented = "deny"
 
@@ -98,6 +102,7 @@ sysinfo = "0.33"
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "signal", "process"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
 tokio-tungstenite = "=0.28.0"
 tracing = "=0.1.44"
 tracing-appender = "0.2"

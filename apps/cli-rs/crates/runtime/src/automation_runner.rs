@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::task_scope::TaskSpawner;
 use crate::{DaemonDependencies, DaemonRuntime, ignore_unwired};
 use lody_app::{
     HistoryTurnRecord, PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, TurnId,
@@ -26,6 +27,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -38,9 +40,15 @@ const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
 const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
 
+struct ManagedRunEntry {
+    gen_id: u64,
+    cancel_tx: watch::Sender<bool>,
+}
+
 #[derive(Default)]
 pub struct ManagedRunRegistry {
-    active: Mutex<HashMap<String, watch::Sender<bool>>>,
+    next_gen: AtomicU64,
+    active: Mutex<HashMap<String, ManagedRunEntry>>,
 }
 
 pub struct ManagedRunLaunchSpec {
@@ -87,16 +95,21 @@ impl ManagedRunRegistry {
     }
 
     pub fn stop(&self, wait_id: &str) {
-        if let Some(cancel_tx) = self.active.lock().remove(wait_id) {
-            cancel_tx
+        if let Some(entry) = self.active.lock().remove(wait_id) {
+            entry
+                .cancel_tx
                 .send(true)
                 .log_trace_if_err("automation.stop_send");
         }
     }
 
     pub fn stop_all(&self) {
-        let handles: Vec<watch::Sender<bool>> =
-            self.active.lock().drain().map(|(_, tx)| tx).collect();
+        let handles: Vec<watch::Sender<bool>> = self
+            .active
+            .lock()
+            .drain()
+            .map(|(_, entry)| entry.cancel_tx)
+            .collect();
         for cancel_tx in handles {
             cancel_tx
                 .send(true)
@@ -104,23 +117,34 @@ impl ManagedRunRegistry {
         }
     }
 
+    fn remove_if_gen(&self, wait_id: &str, gen_id: u64) {
+        let mut guard = self.active.lock();
+        if guard.get(wait_id).is_some_and(|e| e.gen_id == gen_id) {
+            guard.remove(wait_id);
+        }
+    }
+
     pub fn spawn_managed_run(
         self: &Arc<Self>,
+        spawner: &TaskSpawner,
         deps: Arc<DaemonDependencies>,
         wake_notify: Arc<Notify>,
         spec: ManagedRunLaunchSpec,
     ) {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        {
+        let run_gen = {
             let mut guard = self.active.lock();
             if guard.contains_key(&spec.wait_id) {
                 return;
             }
-            guard.insert(spec.wait_id.clone(), cancel_tx);
-        }
+            let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            guard.insert(spec.wait_id.clone(), ManagedRunEntry { gen_id, cancel_tx });
+            gen_id
+        };
 
         let registry = Arc::clone(self);
-        tokio::spawn(async move {
+        let spawner_inner = spawner.clone();
+        spawner.spawn(async move {
             let wait_id = spec.wait_id.clone();
             let scope = spec.scope.clone();
             let now_start = deps.clock.now_epoch_ms().as_i64();
@@ -136,7 +160,7 @@ impl ManagedRunRegistry {
                 .ok();
 
             if *cancel_rx.borrow_and_update() {
-                registry.active.lock().remove(&wait_id);
+                registry.remove_if_gen(&wait_id, run_gen);
                 return;
             }
 
@@ -164,7 +188,7 @@ impl ManagedRunRegistry {
                         error = %err,
                         "automation managed run spawn failed"
                     );
-                    registry.active.lock().remove(&wait_id);
+                    registry.remove_if_gen(&wait_id, run_gen);
                     deps.automation_store
                         .record_run_exit(
                             &scope,
@@ -199,7 +223,7 @@ impl ManagedRunRegistry {
 
             let out_buf = Arc::clone(&shared_buf);
             let log_clone_a = spec.log_path.clone();
-            let mut stdout_task = tokio::spawn(async move {
+            let mut stdout_task = spawner_inner.spawn_tracked(async move {
                 if let Some(mut r) = stdout.take() {
                     let mut chunk = [0u8; 4096];
                     while let Ok(n) = r.read(&mut chunk).await {
@@ -213,7 +237,7 @@ impl ManagedRunRegistry {
 
             let err_buf = Arc::clone(&shared_buf);
             let log_clone_b = spec.log_path.clone();
-            let mut stderr_task = tokio::spawn(async move {
+            let mut stderr_task = spawner_inner.spawn_tracked(async move {
                 if let Some(mut r) = stderr.take() {
                     let mut chunk = [0u8; 4096];
                     while let Ok(n) = r.read(&mut chunk).await {
@@ -258,7 +282,7 @@ impl ManagedRunRegistry {
                     if let Some(ref mut f) = log_file {
                         f.flush().log_trace_if_err("automation.log_flush");
                     }
-                    registry.active.lock().remove(&wait_id);
+                    registry.remove_if_gen(&wait_id, run_gen);
                     let ended_at = deps.clock.now_epoch_ms().as_i64();
                     let (tail_bytes, _, truncated) = shared_buf.lock().clone();
                     let tail = String::from_utf8_lossy(&tail_bytes)
@@ -301,7 +325,7 @@ impl ManagedRunRegistry {
                         .log_trace_if_err("automation.cancel_wait");
                     stdout_task.abort();
                     stderr_task.abort();
-                    registry.active.lock().remove(&wait_id);
+                    registry.remove_if_gen(&wait_id, run_gen);
                 }
             }
         });
@@ -999,6 +1023,7 @@ async fn build_session_read_views(
 pub async fn tick_workspace_automations(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
+    spawner: &TaskSpawner,
     managed_runs: &Arc<ManagedRunRegistry>,
     active_checks: &Arc<Mutex<HashSet<String>>>,
     wake_notify: &Arc<Notify>,
@@ -1064,6 +1089,7 @@ pub async fn tick_workspace_automations(
                 runtime,
                 &scope,
                 &claimed,
+                spawner,
                 managed_runs,
                 wake_notify,
                 now_ms,
@@ -1209,6 +1235,7 @@ async fn evaluate_claimed_managed_run(
     runtime: &DaemonRuntime,
     scope: &AutomationWorkspaceScope,
     claimed: &AutomationWaitRecord,
+    spawner: &TaskSpawner,
     managed_runs: &Arc<ManagedRunRegistry>,
     wake_notify: &Arc<Notify>,
     now_ms: i64,
@@ -1356,6 +1383,7 @@ async fn evaluate_claimed_managed_run(
                 run.env.as_ref(),
             );
             managed_runs.spawn_managed_run(
+                spawner,
                 Arc::clone(&runtime.deps),
                 Arc::clone(wake_notify),
                 ManagedRunLaunchSpec {
@@ -1707,4 +1735,43 @@ async fn inspect_target_session_gate(
     }
 
     TargetSessionGate::Ready
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_run_registry_uses_generation_to_prevent_stale_cleanup() {
+        let registry = ManagedRunRegistry::default();
+        let (tx1, _rx1) = watch::channel(false);
+        let gen1 = registry.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        registry.active.lock().insert(
+            "wait-1".to_string(),
+            ManagedRunEntry {
+                gen_id: gen1,
+                cancel_tx: tx1,
+            },
+        );
+        let (tx2, _rx2) = watch::channel(false);
+        let gen2 = registry.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        registry.active.lock().insert(
+            "wait-1".to_string(),
+            ManagedRunEntry {
+                gen_id: gen2,
+                cancel_tx: tx2,
+            },
+        );
+        assert_ne!(gen1, gen2);
+        registry.remove_if_gen("wait-1", gen1);
+        assert!(
+            registry.is_live("wait-1"),
+            "stale generation cleanup must not evict replacement run"
+        );
+        registry.remove_if_gen("wait-1", gen2);
+        assert!(
+            !registry.is_live("wait-1"),
+            "matching generation cleanup must remove finished run"
+        );
+    }
 }

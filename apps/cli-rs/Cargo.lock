@@ -2470,6 +2470,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
  "zeroize",
 ]
@@ -2606,6 +2607,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "fd-lock",
  "futures-core",
  "hex",
  "lody-app",
@@ -2621,6 +2623,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2678,7 +2681,9 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "fd-lock",
  "flock-rs",
+ "futures-util",
  "hex",
  "lody-agent",
  "lody-app",
@@ -2697,6 +2702,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
  "zeroize",
 ]
@@ -5014,6 +5020,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

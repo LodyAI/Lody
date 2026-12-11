@@ -1,3 +1,5 @@
+future-size-threshold = 18432
+
 disallowed-methods = [
   { path = "std::env::var", reason = "Read environment variables exclusively through lody_env" },
   { path = "std::env::var_os", reason = "Read environment variables exclusively through lody_env" },

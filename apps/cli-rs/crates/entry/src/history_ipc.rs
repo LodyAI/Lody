@@ -366,17 +366,17 @@ pub(crate) async fn handle_session_history_subscription(
                     return session_control_err(headers, &err.to_string());
                 }
 
-                let shutdown = Arc::clone(&st.shutdown);
+                let shutdown = st.shutdown.clone();
                 let rpc_shutdown = Arc::clone(&rpc);
                 let sid_shutdown = session_id.clone();
                 let sub_id_shutdown = sub_id.clone();
-                tokio::spawn(async move {
-                    shutdown.notified().await;
+                drop(st.task_tracker.spawn(async move {
+                    shutdown.cancelled().await;
                     lody_telemetry::ResultObserveExt::log_debug_if_err(
                         rpc_shutdown.close_subscription(&sid_shutdown, &sub_id_shutdown),
                         "history_ipc.close_sub_on_shutdown",
                     );
-                });
+                }));
 
                 (
                     StatusCode::OK,

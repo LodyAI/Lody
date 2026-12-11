@@ -6,6 +6,7 @@ use crate::session_history_sink::{
     BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
     ToolCallDetailInput,
 };
+use crate::task_scope::TaskSpawner;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -37,6 +38,7 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const PRESENCE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
@@ -118,6 +120,11 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Returns `true` if the actor's control channel has closed (e.g. exited or panicked).
+    pub fn is_closed(&self) -> bool {
+        self.control_tx.is_closed()
+    }
+
     pub async fn wake_inbox(&self) -> PortResult<()> {
         self.event_tx
             .send(ActorEvent::WakeInbox)
@@ -286,6 +293,7 @@ struct ActorAcpSink {
     active_generation: Arc<AtomicU64>,
     clock: Arc<dyn ClockPort>,
     prompt_in_flight: Arc<AtomicBool>,
+    spawner: TaskSpawner,
 }
 
 impl AcpEventSink for ActorAcpSink {
@@ -402,12 +410,12 @@ impl AcpEventSink for ActorAcpSink {
             }
         };
         if let Some(ev) = mapped {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 match self.event_tx.try_send(ActorEvent::Kernel(ev)) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
                         let tx = self.event_tx.clone();
-                        handle.spawn(async move {
+                        self.spawner.spawn(async move {
                             tx.send(msg)
                                 .await
                                 .log_debug_if_err("actor.acp_event_send_async");
@@ -430,6 +438,7 @@ pub struct SessionSpawnOptions {
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
     pub workspace_encrypted: bool,
+    pub initial_inbox_paused: bool,
     pub depth: u8,
     pub local_project_id: Option<LocalProjectId>,
     pub project_root: Option<PathBuf>,
@@ -458,6 +467,7 @@ struct PendingNativeWork {
 struct SessionActor {
     opts: SessionSpawnOptions,
     deps: Arc<DaemonDependencies>,
+    spawner: TaskSpawner,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
@@ -481,6 +491,7 @@ struct SessionActor {
 pub fn spawn_session_actor(
     opts: SessionSpawnOptions,
     deps: Arc<DaemonDependencies>,
+    spawner: &TaskSpawner,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
@@ -492,6 +503,7 @@ pub fn spawn_session_actor(
         opts.workspace_encrypted,
         opts.depth,
     );
+    state.inbox.paused = opts.initial_inbox_paused;
     let perm_ms =
         u64::try_from(opts.permission_timeout.as_millis()).unwrap_or(DEFAULT_PERMISSION_TIMEOUT_MS);
     state.permission_timeout_ms = perm_ms;
@@ -507,6 +519,7 @@ pub fn spawn_session_actor(
     let actor = SessionActor {
         opts,
         deps,
+        spawner: spawner.clone(),
         mcp_endpoint,
         mcp_stdio_mount_builder,
         acp_start_semaphore,
@@ -527,7 +540,7 @@ pub fn spawn_session_actor(
         next_agent_seq: 0,
     };
 
-    tokio::spawn(actor.run());
+    drop(spawner.spawn_cooperative(move |cancel| actor.run(cancel)));
     SessionHandle {
         control_tx,
         event_tx,
@@ -631,7 +644,7 @@ impl SessionActor {
         }
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, cancel: CancellationToken) {
         let mut flush_interval = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         flush_interval.tick().await;
@@ -641,6 +654,16 @@ impl SessionActor {
         presence_interval.tick().await;
 
         loop {
+            if cancel.is_cancelled() {
+                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.abort_pending_prepare();
+                self.process_event_loop(KernelEvent::ShutdownRequested)
+                    .await;
+                for r in self.pending_cancel_replies.drain(..) {
+                    r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                }
+                break;
+            }
             let dirty = self.has_dirty_turn();
             let late_timer = self.has_pending_late_activity_timer();
             let deadline = self.next_deadline_sleep();
@@ -651,6 +674,15 @@ impl SessionActor {
 
             tokio::select! {
                 biased;
+                _ = cancel.cancelled() => {
+                    self.cancel_signal.store(true, Ordering::SeqCst);
+                    self.abort_pending_prepare();
+                    self.process_event_loop(KernelEvent::ShutdownRequested).await;
+                    for r in self.pending_cancel_replies.drain(..) {
+                        r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                    }
+                    break;
+                }
                 ctrl = self.control_rx.recv() => {
                     match ctrl {
                         Some(cmd) => {
@@ -781,6 +813,18 @@ impl SessionActor {
         }
 
         if !matches!(self.state.phase, SessionPhase::Idle { .. }) || self.has_dirty_turn() {
+            return;
+        }
+        if self.deps.engine.is_connected()
+            && self
+                .deps
+                .engine
+                .read_session_meta(&self.opts.workspace_id, &self.opts.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.deleted || m.status == lody_ports::SessionRunStatus::Archived)
+        {
+            self.process_event_loop(KernelEvent::ArchiveRequested).await;
             return;
         }
         let Ok(Some(admitted)) = self
@@ -1329,11 +1373,12 @@ impl SessionActor {
                     active_generation: Arc::clone(&active_generation),
                     clock: Arc::clone(&self.deps.clock),
                     prompt_in_flight,
+                    spawner: self.spawner.clone(),
                 });
                 let sem = Arc::clone(&self.acp_start_semaphore);
                 let deps = Arc::clone(&self.deps);
                 let tx = self.event_tx.clone();
-                let task = tokio::spawn(async move {
+                let task = self.spawner.spawn_tracked(async move {
                     let permit = sem.acquire_owned().await;
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
@@ -1785,7 +1830,7 @@ impl SessionActor {
         if recorded {
             let parent_handle = target.parent_handle.clone();
             let outbound: DelegatedReceipt = receipt;
-            tokio::spawn(async move {
+            self.spawner.spawn(async move {
                 parent_handle
                     .send_event(KernelEvent::EnqueueDelegationReceipt { receipt: outbound })
                     .await

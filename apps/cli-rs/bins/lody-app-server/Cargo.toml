@@ -39,12 +39,14 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
+tokio-util.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 flock-rs.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
