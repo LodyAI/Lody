@@ -328,6 +328,7 @@ import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentio
 import {
   applyQuoteSourceHighlight,
   findQuoteSourceInMessages,
+  resolveQuoteSourceFromView,
   type QuoteSourceCandidate,
   type QuoteSourceMatch,
 } from './message-quote-navigation';
@@ -3219,7 +3220,6 @@ export const SessionChatStreamView = forwardRef<
     const quoteJumpCounterRef = useRef(0);
     const quoteNavRequestRef = useRef(0);
     const quoteMountedRef = useRef(true);
-    const quoteJumpSuppressAutoScrollRef = useRef(false);
     const quoteHighlightCleanupRef = useRef<(() => void) | null>(null);
     const quoteHydrationLeaseRef = useRef<{ release: () => void } | null>(null);
     const itemsRef = useRef(items);
@@ -3239,7 +3239,6 @@ export const SessionChatStreamView = forwardRef<
           return (
             nativeTextSelectionActiveRef.current ||
             messageSelection !== null ||
-            quoteJumpSuppressAutoScrollRef.current ||
             Boolean(suppressStickyAutoScrollRef?.current)
           );
         },
@@ -3520,6 +3519,8 @@ export const SessionChatStreamView = forwardRef<
       isSticky,
       revealed: initialScrollRestored,
     } = listState;
+    const scrollViewportElementRef = useRef<HTMLDivElement | null>(null);
+    scrollViewportElementRef.current = scrollViewportElement;
     const scrollStreamToBottom = useCallback(() => listRef.current?.scrollToBottom(), []);
     const anchorToRow = useCallback((index: number) => listRef.current?.anchorToRow(index), []);
     const retargetAnchor = useCallback(
@@ -4134,18 +4135,6 @@ export const SessionChatStreamView = forwardRef<
       ({ snapshot, fromMessageId }: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
         const requestToken = ++quoteNavRequestRef.current;
         const requestSessionId = sessionIdRef.current;
-        const hydratedCandidates: QuoteSourceCandidate[] = [];
-        const hydratedById = new Map<string, SessionHistoryParsed>();
-        for (const item of itemsRef.current) {
-          if (item.type !== 'message') continue;
-          hydratedById.set(item.message.id, item.message);
-          hydratedCandidates.push({
-            id: item.message.id,
-            turnIndex: item.turnIndex,
-            role: item.message.role,
-            items: item.message.items,
-          });
-        }
 
         const commitMatch = (
           match: QuoteSourceMatch,
@@ -4167,69 +4156,55 @@ export const SessionChatStreamView = forwardRef<
           return true;
         };
 
-        const immediate = findQuoteSourceInMessages(hydratedCandidates, snapshot, fromMessageId);
-        if (immediate) {
-          return commitMatch(immediate, hydratedById.get(immediate.messageId));
-        }
-
         const view = conversationViewRef.current;
-        if (!view || view.turnCount === 0) return false;
-        const resolvedBeforeIndex = fromMessageId ? view.indexOf(fromMessageId) : view.turnCount;
-        const beforeIndex = resolvedBeforeIndex >= 0 ? resolvedBeforeIndex : view.turnCount;
-        if (beforeIndex <= 0) return false;
-
-        let hasUnhydrated = false;
-        for (let i = 0; i < beforeIndex; i += 1) {
-          if (!view.turn(i)) {
-            hasUnhydrated = true;
-            break;
+        if (!view || view.turnCount === 0) {
+          const hydratedCandidates: QuoteSourceCandidate[] = [];
+          const hydratedById = new Map<string, SessionHistoryParsed>();
+          for (const item of itemsRef.current) {
+            if (item.type !== 'message') continue;
+            hydratedById.set(item.message.id, item.message);
+            hydratedCandidates.push({
+              id: item.message.id,
+              turnIndex: item.turnIndex,
+              role: item.message.role,
+              items: item.message.items,
+            });
           }
+          const immediate = findQuoteSourceInMessages(hydratedCandidates, snapshot, fromMessageId);
+          return immediate ? commitMatch(immediate, hydratedById.get(immediate.messageId)) : false;
         }
-        if (!hasUnhydrated) return false;
 
-        return (async () => {
-          const scanLease = view.acquireRange(0, beforeIndex);
-          try {
-            await scanLease.ready;
-            if (
-              !quoteMountedRef.current ||
-              sessionIdRef.current !== requestSessionId ||
-              quoteNavRequestRef.current !== requestToken ||
-              conversationViewRef.current !== view
-            ) {
-              return true;
-            }
-            const fullCandidates: QuoteSourceCandidate[] = [];
-            const fullById = new Map<string, SessionHistoryParsed>();
-            for (let i = 0; i < beforeIndex; i += 1) {
-              const turn = view.turn(i);
-              if (!turn) continue;
-              const parsed = {
-                ...turn,
-                items: Array.isArray(turn.items) ? turn.items : [],
-                read: turn.read ?? false,
-              } as SessionHistoryParsed;
-              fullById.set(parsed.id, parsed);
-              fullCandidates.push({
-                id: parsed.id,
-                turnIndex: i,
-                role: parsed.role,
-                items: parsed.items,
-              });
-            }
-            const match = findQuoteSourceInMessages(fullCandidates, snapshot, fromMessageId);
-            if (!match) return false;
-            const keepLease = view.acquireRange(
-              Math.max(0, match.turnIndex - 1),
-              Math.min(view.turnCount, match.turnIndex + 2)
-            );
-            return commitMatch(match, fullById.get(match.messageId), keepLease);
-          } catch {
-            return false;
-          } finally {
-            scanLease.release();
+        const isCancelled = () =>
+          !quoteMountedRef.current ||
+          sessionIdRef.current !== requestSessionId ||
+          quoteNavRequestRef.current !== requestToken ||
+          conversationViewRef.current !== view;
+
+        const applyResolution = (
+          resolution: Awaited<ReturnType<typeof resolveQuoteSourceFromView>>
+        ): boolean => {
+          if (resolution.status === 'cancelled') return true;
+          if (resolution.status === 'not-found') return false;
+          if (isCancelled()) {
+            resolution.lease?.release();
+            return true;
           }
-        })();
+          const parsed = {
+            ...resolution.turn,
+            items: Array.isArray(resolution.turn.items) ? resolution.turn.items : [],
+            read: resolution.turn.read ?? false,
+          } as SessionHistoryParsed;
+          return commitMatch(resolution.match, parsed, resolution.lease);
+        };
+
+        const resolved = resolveQuoteSourceFromView(view, snapshot, {
+          fromMessageId,
+          isCancelled,
+        });
+        if (resolved && typeof resolved === 'object' && 'then' in resolved) {
+          return resolved.then(applyResolution);
+        }
+        return applyResolution(resolved);
       },
       [ensureAssistantQuoteTargetExpanded]
     );
@@ -4242,7 +4217,8 @@ export const SessionChatStreamView = forwardRef<
       const maxAttempts = 16;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
       let rafId: number | undefined;
-      let scrolledToRow = false;
+      let lastScrolledRowKey: string | null = null;
+      let highlighted = false;
 
       const findTargetRoots = (root: HTMLElement): HTMLElement[] => {
         const wantedIds = new Set(
@@ -4265,7 +4241,7 @@ export const SessionChatStreamView = forwardRef<
           .filter((node): node is HTMLElement => node !== null);
       };
 
-      const resolveVirtualIndex = (): number => {
+      const resolveTargetRow = (): { index: number; key: string } | null => {
         const rows = virtualRowsRef.current;
         const firstItemIndex = activeQuoteJump.itemIndices[0];
         if (firstItemIndex !== undefined) {
@@ -4275,18 +4251,21 @@ export const SessionChatStreamView = forwardRef<
               row.messageIndex === activeQuoteJump.turnIndex &&
               row.itemIndex === firstItemIndex
           );
-          if (exact >= 0) return exact;
+          if (exact >= 0) return { index: exact, key: rows[exact]!.key };
         }
-        return rows.findIndex(
+        const fallback = rows.findIndex(
           (row) =>
             row.messageIndex === activeQuoteJump.turnIndex ||
             (row.type === 'standard' &&
               row.groupedItems?.some((entry) => entry.turnIndex === activeQuoteJump.turnIndex))
         );
+        return fallback >= 0 ? { index: fallback, key: rows[fallback]!.key } : null;
       };
 
       const isVisibleInViewport = (el: HTMLElement): boolean => {
-        const viewport = scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
+        const viewport =
+          scrollViewportElementRef.current ??
+          scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
         if (!viewport) return true;
         const viewportRect = viewport.getBoundingClientRect();
         const rect = el.getBoundingClientRect();
@@ -4294,54 +4273,23 @@ export const SessionChatStreamView = forwardRef<
         return rect.top >= viewportRect.top + 16 && rect.bottom <= viewportRect.bottom - 16;
       };
 
-      const revealAndHighlight = (roots: HTMLElement[], smooth: boolean) => {
+      const highlightTargets = (roots: HTMLElement[]) => {
+        if (highlighted) return;
+        highlighted = true;
         quoteHighlightCleanupRef.current?.();
         const jumpId = activeQuoteJump.jumpId;
-        const { matchedRange, clear } = applyQuoteSourceHighlight(roots, activeQuoteJump.snapshot, {
+        const { clear } = applyQuoteSourceHighlight(roots, activeQuoteJump.snapshot, {
           onClear: () => {
-            quoteHydrationLeaseRef.current?.release();
-            quoteHydrationLeaseRef.current = null;
-            setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
+            if (quoteJumpCounterRef.current === jumpId) {
+              quoteHydrationLeaseRef.current?.release();
+              quoteHydrationLeaseRef.current = null;
+            }
+            if (quoteMountedRef.current) {
+              setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
+            }
           },
         });
         quoteHighlightCleanupRef.current = clear;
-
-        const focusElement =
-          matchedRange?.startContainer.nodeType === Node.ELEMENT_NODE
-            ? (matchedRange.startContainer as HTMLElement)
-            : (matchedRange?.startContainer.parentElement ?? roots[0]);
-        if (focusElement) {
-          const viewport = scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
-          const targetRect =
-            matchedRange?.getBoundingClientRect() ?? focusElement.getBoundingClientRect();
-          const viewportRect = viewport?.getBoundingClientRect();
-          const prefersReducedMotion =
-            typeof window !== 'undefined' &&
-            typeof window.matchMedia === 'function' &&
-            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-          const behavior: ScrollBehavior = smooth && !prefersReducedMotion ? 'smooth' : 'auto';
-          if (viewport && viewportRect && viewportRect.height > 0) {
-            const needsCenter =
-              targetRect.height === 0 ||
-              targetRect.top < viewportRect.top + 32 ||
-              targetRect.bottom > viewportRect.bottom - 32;
-            if (needsCenter) {
-              const targetTopInViewport = viewport.scrollTop + (targetRect.top - viewportRect.top);
-              const centeredTop = Math.max(
-                0,
-                targetTopInViewport - Math.max(0, (viewportRect.height - targetRect.height) / 2)
-              );
-              if (typeof viewport.scrollTo === 'function') {
-                viewport.scrollTo({ top: centeredTop, behavior });
-              } else {
-                viewport.scrollTop = centeredTop;
-              }
-            }
-          } else if (typeof focusElement.scrollIntoView === 'function') {
-            focusElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
-          }
-        }
-        quoteJumpSuppressAutoScrollRef.current = false;
       };
 
       const tryReveal = () => {
@@ -4350,26 +4298,27 @@ export const SessionChatStreamView = forwardRef<
         if (!root) return;
         const targets = findTargetRoots(root);
         const allTargetsMounted = targets.length >= activeQuoteJump.itemIndices.length;
-        // Overscanned targets still need scrollRowToTop so the scroll engine leaves bottom-follow.
-        if (allTargetsMounted && (scrolledToRow || isVisibleInViewport(targets[0]!))) {
-          revealAndHighlight(targets, !scrolledToRow);
+
+        if (allTargetsMounted) {
+          const targetRow = resolveTargetRow();
+          if (lastScrolledRowKey === null && !isVisibleInViewport(targets[0]!) && targetRow) {
+            lastScrolledRowKey = targetRow.key;
+            scrollRowToTopRef.current(targetRow.index, true);
+          }
+          highlightTargets(targets);
           return;
         }
-        if (!scrolledToRow) {
-          const virtualIndex = resolveVirtualIndex();
-          if (virtualIndex >= 0) {
-            scrolledToRow = true;
-            quoteJumpSuppressAutoScrollRef.current = true;
-            scrollRowToTopRef.current(virtualIndex, false);
-          } else if (allTargetsMounted) {
-            revealAndHighlight(targets, true);
-            return;
-          }
+
+        const targetRow = resolveTargetRow();
+        if (targetRow && targetRow.key !== lastScrolledRowKey) {
+          lastScrolledRowKey = targetRow.key;
+          scrollRowToTopRef.current(targetRow.index, false);
         }
+
         if (attempts >= maxAttempts) {
-          if (targets.length > 0) revealAndHighlight(targets, false);
-          else {
-            quoteJumpSuppressAutoScrollRef.current = false;
+          if (targets.length > 0) {
+            highlightTargets(targets);
+          } else {
             quoteHydrationLeaseRef.current?.release();
             quoteHydrationLeaseRef.current = null;
             setActiveQuoteJump((current) =>
@@ -4384,14 +4333,12 @@ export const SessionChatStreamView = forwardRef<
         }, 50);
       };
 
-      quoteJumpSuppressAutoScrollRef.current = true;
-      rafId = requestAnimationFrame(tryReveal);
+      tryReveal();
 
       return () => {
         cancelled = true;
         if (retryTimer !== undefined) clearTimeout(retryTimer);
         if (rafId !== undefined) cancelAnimationFrame(rafId);
-        quoteJumpSuppressAutoScrollRef.current = false;
       };
     }, [activeQuoteJump]);
 

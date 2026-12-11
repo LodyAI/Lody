@@ -1,4 +1,10 @@
-import { sanitizeMessageTextSpans, type MessageContent, type MessageTextSpan } from '@lody/shared';
+import {
+  sanitizeMessageTextSpans,
+  type MessageContent,
+  type MessageTextSpan,
+  type SessionHistory,
+} from '@lody/shared';
+import type { ConversationRange, ConversationView } from '@/lib/conversation-view';
 import { getTextSearchBlockId } from '@/lib/session-chat-search';
 import { extractMarkdownPlainText } from './message-quote-markdown';
 
@@ -148,6 +154,185 @@ export function findQuoteSourceInMessages(
   }
 
   return null;
+}
+
+export type QuoteSourceResolution =
+  | { status: 'found'; match: QuoteSourceMatch; turn: SessionHistory; lease?: ConversationRange }
+  | { status: 'not-found' }
+  | { status: 'cancelled' };
+
+const QUOTE_SOURCE_SCAN_BATCH = 40;
+
+function toQuoteSourceCandidate(turn: SessionHistory, turnIndex: number): QuoteSourceCandidate {
+  return {
+    id: turn.id,
+    turnIndex,
+    role: turn.role,
+    items: Array.isArray(turn.items) ? (turn.items as readonly MessageContent[]) : [],
+  };
+}
+
+export function resolveQuoteSourceFromView(
+  view: ConversationView,
+  snapshot: string,
+  options?: {
+    fromMessageId?: string;
+    isCancelled?: () => boolean;
+    batchSize?: number;
+  }
+): QuoteSourceResolution | Promise<QuoteSourceResolution> {
+  if (view.turnCount <= 0) return { status: 'not-found' };
+  const fromMessageId = options?.fromMessageId;
+  const isCancelled = options?.isCancelled ?? (() => false);
+  const batchSize = Math.max(1, options?.batchSize ?? QUOTE_SOURCE_SCAN_BATCH);
+  const floor = Math.max(0, Math.min(view.loadedFrom ?? 0, view.turnCount));
+  const resolvedBefore = fromMessageId ? view.indexOf(fromMessageId) : view.turnCount;
+  const beforeIndex = resolvedBefore >= 0 ? resolvedBefore : view.turnCount;
+  if (beforeIndex <= floor) return { status: 'not-found' };
+
+  let gapEnd = -1;
+  for (let i = beforeIndex - 1; i >= floor; i -= 1) {
+    const row = view.index(i);
+    if (row && row.role !== 'assistant' && row.role !== 'user') continue;
+    const turn = view.turn(i);
+    if (!turn) {
+      gapEnd = i + 1;
+      break;
+    }
+    const match = findQuoteSourceInMessages(
+      [toQuoteSourceCandidate(turn, i)],
+      snapshot,
+      fromMessageId
+    );
+    if (match) return { status: 'found', match, turn };
+  }
+  if (gapEnd === -1) return { status: 'not-found' };
+
+  const hydrateMatch = async (
+    messageId: string,
+    hintIndex: number
+  ): Promise<QuoteSourceResolution> => {
+    const liveIndex = view.indexOf(messageId);
+    const targetIndex = liveIndex >= 0 ? liveIndex : hintIndex;
+    const currentFloor = Math.max(0, Math.min(view.loadedFrom ?? 0, view.turnCount));
+    const keepLease = view.acquireRange(
+      Math.max(currentFloor, targetIndex - 1),
+      Math.min(view.turnCount, targetIndex + 2)
+    );
+    try {
+      await keepLease.ready;
+    } catch {
+      keepLease.release();
+      return { status: 'not-found' };
+    }
+    if (isCancelled()) {
+      keepLease.release();
+      return { status: 'cancelled' };
+    }
+    const finalIndex = view.indexOf(messageId);
+    const fullIndex = finalIndex >= 0 ? finalIndex : targetIndex;
+    const fullTurn = view.turn(fullIndex);
+    if (!fullTurn) {
+      keepLease.release();
+      return { status: 'not-found' };
+    }
+    const exactMatch = findQuoteSourceInMessages(
+      [toQuoteSourceCandidate(fullTurn, fullIndex)],
+      snapshot,
+      fromMessageId
+    );
+    if (!exactMatch) {
+      keepLease.release();
+      return { status: 'not-found' };
+    }
+    return { status: 'found', match: exactMatch, turn: fullTurn, lease: keepLease };
+  };
+
+  const scanBatchWithAcquire = async (
+    batchStart: number,
+    batchEnd: number
+  ): Promise<QuoteSourceResolution> => {
+    const batchLease = view.acquireRange(batchStart, batchEnd);
+    try {
+      await batchLease.ready;
+      if (isCancelled()) return { status: 'cancelled' };
+      const candidates: QuoteSourceCandidate[] = [];
+      for (let i = batchStart; i < batchEnd; i += 1) {
+        const turn = view.turn(i);
+        if (!turn) continue;
+        candidates.push(toQuoteSourceCandidate(turn, i));
+      }
+      const match = findQuoteSourceInMessages(candidates, snapshot, fromMessageId);
+      if (!match) return { status: 'not-found' };
+      return await hydrateMatch(match.messageId, match.turnIndex);
+    } finally {
+      batchLease.release();
+    }
+  };
+
+  return (async (): Promise<QuoteSourceResolution> => {
+    try {
+      let currentBefore = beforeIndex;
+      for (let batchEnd = gapEnd; ;) {
+        if (isCancelled()) return { status: 'cancelled' };
+        const currentFloor = Math.max(0, Math.min(view.loadedFrom ?? 0, view.turnCount));
+        if (batchEnd <= currentFloor) break;
+        let batchStart = Math.max(currentFloor, batchEnd - batchSize);
+        const positions: number[] = [];
+        for (let i = batchStart; i < batchEnd; i += 1) {
+          const row = view.index(i);
+          if (row && row.role !== 'assistant' && row.role !== 'user') continue;
+          positions.push(i);
+        }
+        if (positions.length === 0) {
+          batchEnd = batchStart;
+          continue;
+        }
+
+        if (view.readDetached) {
+          const { bodies, stale } = await view.readDetached(positions, {
+            itemTypes: ['text'],
+            isCancelled,
+          });
+          if (isCancelled()) return { status: 'cancelled' };
+          if (stale && fromMessageId) {
+            const movedBefore = view.indexOf(fromMessageId);
+            if (movedBefore > currentBefore) {
+              const shift = movedBefore - currentBefore;
+              currentBefore = movedBefore;
+              batchStart += shift;
+              batchEnd += shift;
+            }
+          }
+          const candidates: QuoteSourceCandidate[] = [];
+          for (const position of positions) {
+            const id = view.index(position)?.id;
+            const turn = (id ? bodies.get(id) : undefined) ?? view.turn(position);
+            if (!turn) continue;
+            candidates.push(toQuoteSourceCandidate(turn, position));
+          }
+          const coarseMatch = findQuoteSourceInMessages(candidates, snapshot, fromMessageId);
+          if (coarseMatch) {
+            const hydrated = await hydrateMatch(coarseMatch.messageId, coarseMatch.turnIndex);
+            if (hydrated.status !== 'not-found') return hydrated;
+          }
+          if (stale) {
+            const retry = await scanBatchWithAcquire(batchStart, batchEnd);
+            if (retry.status !== 'not-found') return retry;
+          }
+          batchEnd = batchStart;
+          continue;
+        }
+
+        const result = await scanBatchWithAcquire(batchStart, batchEnd);
+        if (result.status !== 'not-found') return result;
+        batchEnd = batchStart;
+      }
+      return { status: 'not-found' };
+    } catch {
+      return isCancelled() ? { status: 'cancelled' } : { status: 'not-found' };
+    }
+  })();
 }
 
 const BLOCK_TAGS = new Set([
@@ -423,6 +608,7 @@ const QUOTE_HIGHLIGHT_NAME = 'lody-quote-target';
 const QUOTE_HIGHLIGHT_FADE_NAME = 'lody-quote-target-fade';
 
 let activeHighlightToken = 0;
+const rootHighlightTokens = new WeakMap<HTMLElement, number>();
 
 function supportsCssHighlights(): boolean {
   return (
@@ -454,11 +640,13 @@ export function applyQuoteSourceHighlight(
     CSS.highlights.delete(QUOTE_HIGHLIGHT_FADE_NAME);
     CSS.highlights.set(QUOTE_HIGHLIGHT_NAME, new Highlight(...ranges));
     for (const root of roots) {
+      rootHighlightTokens.set(root, token);
       root.dataset.quoteSourceHighlight = 'range';
     }
   } else {
     clearCssHighlight();
     for (const root of roots) {
+      rootHighlightTokens.set(root, token);
       root.dataset.quoteSourceHighlight = 'block';
     }
   }
@@ -474,7 +662,7 @@ export function applyQuoteSourceHighlight(
     if (clearTimer !== undefined) clearTimeout(clearTimer);
     clearCssHighlight();
     for (const root of roots) {
-      if (root.dataset.quoteSourceHighlight) {
+      if (rootHighlightTokens.get(root) === token && root.dataset.quoteSourceHighlight) {
         delete root.dataset.quoteSourceHighlight;
       }
     }
@@ -488,7 +676,7 @@ export function applyQuoteSourceHighlight(
       CSS.highlights.set(QUOTE_HIGHLIGHT_FADE_NAME, new Highlight(...ranges));
     }
     for (const root of roots) {
-      if (root.dataset.quoteSourceHighlight) {
+      if (rootHighlightTokens.get(root) === token && root.dataset.quoteSourceHighlight) {
         root.dataset.quoteSourceHighlight = useRangeHighlight ? 'range-fade' : 'block-fade';
       }
     }

@@ -1,4 +1,4 @@
-import { formatMessageQuote, type MessageTextSpan } from '@lody/shared';
+import { formatMessageQuote, type MessageTextSpan, type SessionHistory } from '@lody/shared';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 // @vitest-environment jsdom
 import { act, useRef, useState } from 'react';
@@ -14,6 +14,7 @@ import {
   applyQuoteSourceHighlight,
   findQuoteRangesInRoots,
   findQuoteSourceInMessages,
+  resolveQuoteSourceFromView,
 } from '../src/components/ai-gui/message-quote-navigation';
 import { QuoteSourceNavigatorProvider } from '../src/components/ai-gui/quote-source-context';
 import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
@@ -996,4 +997,173 @@ it('renders quoted markdown blocks and static mention labels in ChatShareCard wi
   expect(fileChip?.textContent).toContain('@src/router.ts');
   expect(viewport.textContent).toContain(pastedBlob);
   expect(viewport.querySelector('[data-message-quote-chip]')).toBeNull();
+});
+
+it('resolves evicted quote sources in bounded reverse batches respecting loadedFrom and full-turn item indices', async () => {
+  const turns = Array.from({ length: 100 }, (_, i) => ({
+    id: `t-${i}`,
+    role: (i % 2 === 0 ? 'assistant' : 'user') as 'assistant' | 'user',
+    items:
+      i === 25
+        ? [{ type: 'text' as const, text: 'Repeated guidance phrase' }]
+        : i === 55
+          ? [
+              { type: 'thought' as const, text: 'Internal reasoning' },
+              { type: 'tool_call' as const, toolCallId: 'tc-1', title: 'Read file' },
+              { type: 'text' as const, text: 'Repeated guidance phrase' },
+            ]
+          : [{ type: 'text' as const, text: `Turn ${i} body` }],
+    timestamp: String(i),
+    read: true,
+  }));
+
+  const hydrated = new Set<number>([25, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99]);
+  const detachedBatches: number[][] = [];
+  const detachedItemTypes: Array<readonly string[] | undefined> = [];
+  const acquiredRanges: Array<[number, number]> = [];
+  let releasedLeases = 0;
+
+  const makeView = (withDetached: boolean): ConversationView => ({
+    sessionId: 'sess-paged' as ConversationView['sessionId'],
+    turnCount: turns.length,
+    version: 1,
+    structureVersion: 1,
+    lastUpdateAt: null,
+    ready: Promise.resolve(),
+    loadedFrom: 20,
+    index: (i) =>
+      i >= 20 && i < turns.length
+        ? {
+            id: turns[i]!.id,
+            role: turns[i]!.role,
+            timestamp: String(i),
+            itemCount: turns[i]!.items.length,
+          }
+        : undefined,
+    indexOf: (id) => turns.findIndex((t, idx) => idx >= 20 && t.id === id),
+    readAll: async () => turns as unknown as SessionHistory[],
+    readMetadata: async () => [],
+    turn: (i) => (i >= 20 && hydrated.has(i) ? (turns[i] as unknown as SessionHistory) : undefined),
+    isHydrated: (i) => i >= 20 && hydrated.has(i),
+    acquireRange: (from, to) => {
+      acquiredRanges.push([from, to]);
+      for (let i = from; i < to; i += 1) hydrated.add(i);
+      return {
+        ready: Promise.resolve(),
+        release: () => {
+          releasedLeases += 1;
+        },
+      };
+    },
+    ...(withDetached
+      ? {
+          readDetached: async (positions, opts) => {
+            detachedBatches.push([...positions]);
+            detachedItemTypes.push(opts?.itemTypes);
+            const bodies = new Map<string, SessionHistory>();
+            for (const pos of positions) {
+              const turn = turns[pos]!;
+              const filtered = opts?.itemTypes
+                ? {
+                    ...turn,
+                    items: turn.items.filter((item) => opts.itemTypes!.includes(item.type)),
+                  }
+                : turn;
+              bodies.set(turn.id, filtered as unknown as SessionHistory);
+            }
+            return { bodies, stale: false };
+          },
+        }
+      : {}),
+    subscribe: () => () => {},
+    dispose: () => {},
+  });
+
+  const view = makeView(true);
+  const found = await resolveQuoteSourceFromView(view, 'Repeated guidance phrase', {
+    fromMessageId: 't-99',
+    batchSize: 20,
+  });
+  expect(found.status).toBe('found');
+  if (found.status === 'found') {
+    expect(found.match).toEqual({
+      messageId: 't-55',
+      turnIndex: 55,
+      itemIndices: [2],
+      blockId: 'message:t-55:item:2:text',
+    });
+    found.lease?.release();
+  }
+  expect(detachedBatches.every((batch) => batch.length <= 20)).toBe(true);
+  expect(detachedBatches.flat().every((pos) => pos >= 20)).toBe(true);
+  expect(detachedItemTypes).toEqual([['text'], ['text']]);
+  expect(acquiredRanges).toEqual([[54, 57]]);
+  expect(releasedLeases).toBe(1);
+
+  const syncFound = resolveQuoteSourceFromView(view, 'Turn 94 body', {
+    fromMessageId: 't-99',
+  });
+  expect('then' in syncFound).toBe(false);
+  expect(syncFound).toMatchObject({
+    status: 'found',
+    match: { messageId: 't-94', turnIndex: 94, itemIndices: [0] },
+  });
+
+  for (let i = 20; i < 100; i += 1) hydrated.add(i);
+  const syncMissing = resolveQuoteSourceFromView(view, 'Never existed anywhere', {
+    fromMessageId: 't-99',
+  });
+  expect('then' in syncMissing).toBe(false);
+  expect(syncMissing).toEqual({ status: 'not-found' });
+
+  hydrated.clear();
+  for (let i = 90; i < 100; i += 1) hydrated.add(i);
+  acquiredRanges.length = 0;
+  releasedLeases = 0;
+  let cancelled = false;
+  const fallbackView = makeView(false);
+  const origAcquire = fallbackView.acquireRange;
+  fallbackView.acquireRange = (from, to) => {
+    const lease = origAcquire(from, to);
+    if (from === 54 && to === 57) cancelled = true;
+    return lease;
+  };
+  const cancelledResult = await resolveQuoteSourceFromView(
+    fallbackView,
+    'Repeated guidance phrase',
+    {
+      fromMessageId: 't-99',
+      batchSize: 20,
+      isCancelled: () => cancelled,
+    }
+  );
+  expect(cancelledResult).toEqual({ status: 'cancelled' });
+  expect(acquiredRanges.every(([from, to]) => to - from <= 20 && from >= 20)).toBe(true);
+  expect(releasedLeases).toBe(acquiredRanges.length);
+});
+
+it('prevents an older quote highlight timer from clearing a newer highlight on the same root', () => {
+  const rootEl = document.createElement('div');
+  rootEl.innerHTML = '<p>Alpha passage and Beta passage</p>';
+  host.append(rootEl);
+
+  applyQuoteSourceHighlight([rootEl], 'Alpha passage', { holdMs: 500, fadeMs: 200 });
+  expect(rootEl.dataset.quoteSourceHighlight).toBe('block');
+
+  act(() => {
+    vi.advanceTimersByTime(300);
+  });
+  const second = applyQuoteSourceHighlight([rootEl], 'Beta passage', {
+    holdMs: 1_000,
+    fadeMs: 200,
+  });
+  expect(rootEl.dataset.quoteSourceHighlight).toBe('block');
+
+  act(() => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(rootEl.dataset.quoteSourceHighlight).toBe('block');
+
+  second.clear();
+  expect(rootEl.dataset.quoteSourceHighlight).toBeUndefined();
 });
