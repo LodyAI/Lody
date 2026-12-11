@@ -228,6 +228,7 @@ void test('nativeWorkspaceMetaEnabled evaluates dynamically after initNativeEngi
       env
     )
     return {
+      env,
       platformMod,
       switchMod,
       restore: () => {
@@ -323,6 +324,83 @@ void test('nativeWorkspaceMetaEnabled evaluates dynamically after initNativeEngi
       assert.equal(nightlyStale.platformMod.nativeWorkspaceMetaEnabled(), true)
     } finally {
       nightlyStale.restore()
+    }
+
+    const beforeRelaunch = await loadDesktopSwitch('cloud', 'nightly')
+    let relaunchedEnv
+    try {
+      eq(beforeRelaunch.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: true,
+        encrypted: true,
+        source: 'default'
+      })
+      assert.equal(beforeRelaunch.env.LODY_NATIVE_ENGINE_SOURCE, 'default')
+      eq(beforeRelaunch.switchMod.setNativeEngineSetting(false), {
+        enabled: true,
+        source: 'default',
+        setting: false,
+        settingAvailable: true,
+        nextSource: 'setting',
+        restartRequired: true
+      })
+      beforeRelaunch.switchMod.restoreNativeEngineLaunchEnv()
+      assert.equal(beforeRelaunch.env.LODY_NATIVE_WORKSPACE_META, undefined)
+      assert.equal(beforeRelaunch.env.LODY_NATIVE_E2EE, undefined)
+      assert.equal(beforeRelaunch.env.LODY_NATIVE_ENGINE_SOURCE, undefined)
+      relaunchedEnv = { ...beforeRelaunch.env }
+    } finally {
+      beforeRelaunch.restore()
+    }
+
+    const afterRelaunch = await loadDesktopSwitch('cloud', 'nightly', relaunchedEnv)
+    try {
+      eq(afterRelaunch.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: false,
+        encrypted: false,
+        source: 'setting'
+      })
+      assert.equal(afterRelaunch.platformMod.nativeWorkspaceMetaEnabled(), false)
+      eq(afterRelaunch.switchMod.nativeEngineSwitchView(), {
+        enabled: false,
+        source: 'setting',
+        setting: false,
+        settingAvailable: true,
+        nextSource: 'setting',
+        restartRequired: false
+      })
+    } finally {
+      afterRelaunch.restore()
+    }
+
+    const envOverride = await loadDesktopSwitch('cloud', 'nightly', {
+      LODY_NATIVE_WORKSPACE_META: '1',
+      LODY_NATIVE_E2EE: '1'
+    })
+    let envOverrideNext
+    try {
+      eq(envOverride.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: true,
+        encrypted: true,
+        source: 'environment'
+      })
+      envOverride.switchMod.restoreNativeEngineLaunchEnv()
+      assert.equal(envOverride.env.LODY_NATIVE_WORKSPACE_META, '1')
+      assert.equal(envOverride.env.LODY_NATIVE_E2EE, '1')
+      assert.equal(envOverride.env.LODY_NATIVE_ENGINE_SOURCE, undefined)
+      envOverrideNext = { ...envOverride.env }
+    } finally {
+      envOverride.restore()
+    }
+
+    const afterEnvOverrideRelaunch = await loadDesktopSwitch('cloud', 'nightly', envOverrideNext)
+    try {
+      eq(afterEnvOverrideRelaunch.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: true,
+        encrypted: true,
+        source: 'environment'
+      })
+    } finally {
+      afterEnvOverrideRelaunch.restore()
     }
   } finally {
     await rm(dataDir, { recursive: true, force: true })
