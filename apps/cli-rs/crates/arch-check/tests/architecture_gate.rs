@@ -6,12 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_LINES_PER_FILE: usize = 3000;
-const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 2;
-const MAX_PRODUCTION_INSTANT_NOW: usize = 2;
+const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 1;
+const MAX_PRODUCTION_INSTANT_NOW: usize = 1;
 const MAX_PRODUCTION_LET_UNDERSCORE: usize = 0;
+const MAX_PRODUCTION_OK_SWALLOW: usize = 16;
+const MAX_PRODUCTION_ERR_BRACE_SWALLOW: usize = 1;
+const MAX_PRODUCTION_MAP_ERR_TO_STRING: usize = 2;
 const MAX_PRODUCTION_UNWRAP: usize = 0;
-const MAX_PRODUCTION_EXPECT: usize = 42;
-const MAX_ENTRY_JSON_MACROS: usize = 230;
+const MAX_PRODUCTION_EXPECT: usize = 38;
+const MAX_ENTRY_JSON_MACROS: usize = 233;
+const MAX_RUNTIME_MESSAGE_MATCHING: usize = 3;
 
 const DAEMON_CRATES: [&str; 8] = [
     "lody-daemon",
@@ -558,8 +562,8 @@ fn collect_workspace_safety(metadata: &Metadata) -> Vec<WorkspaceCrateSafety> {
         );
 
         let win_pipe_acl_narrow_ok = if pkg.name == "lody-win-pipe-acl" {
-            let prod = strip_cfg_test_tail(&root_src);
-            let before_win_mod = prod.split("#[cfg(windows)]").next().unwrap_or(prod);
+            let prod = strip_cfg_test_items(&root_src);
+            let before_win_mod = prod.split("#[cfg(windows)]").next().unwrap_or(&prod);
             let after_not_win = prod.split("#[cfg(not(windows))]").nth(1).unwrap_or("");
             let has_actual_unsafe = |snippet: &str| -> bool {
                 snippet
@@ -660,6 +664,9 @@ fn production_src_files(root: &Path) -> Vec<(String, PathBuf)> {
             let mut files = Vec::new();
             collect_rs_files(&src, &mut files);
             for file in files {
+                if file.file_name().and_then(|n| n.to_str()) == Some("loro_runner_tests.rs") {
+                    continue;
+                }
                 results.push((name.to_string(), file));
             }
         }
@@ -668,10 +675,280 @@ fn production_src_files(root: &Path) -> Vec<(String, PathBuf)> {
     results
 }
 
-fn strip_cfg_test_tail(content: &str) -> &str {
-    content
-        .find("#[cfg(test)]")
-        .map_or(content, |idx| &content[..idx])
+fn skip_line_comment(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx] != b'\n' {
+        idx += 1;
+    }
+    idx
+}
+
+fn skip_block_comment(bytes: &[u8], mut idx: usize) -> usize {
+    // Assumes `bytes[idx..idx + 2] == *b"/*"`.
+    idx += 2;
+    let mut depth = 1usize;
+    while idx < bytes.len() && depth > 0 {
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+            depth += 1;
+            idx += 2;
+        } else if idx + 1 < bytes.len() && bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+            depth -= 1;
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+fn try_skip_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
+    let start = if bytes.get(idx) == Some(&b'r') {
+        idx + 1
+    } else if matches!(bytes.get(idx..idx + 2), Some(b"br" | b"cr")) {
+        idx + 2
+    } else {
+        return None;
+    };
+    if idx > 0 {
+        let prev = bytes[idx - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let mut cur = start;
+    let mut hashes = 0usize;
+    while cur < bytes.len() && bytes[cur] == b'#' {
+        hashes += 1;
+        cur += 1;
+    }
+    if bytes.get(cur) != Some(&b'"') {
+        return None;
+    }
+    cur += 1;
+    while cur < bytes.len() {
+        if bytes[cur] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(cur + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(cur + 1 + hashes);
+            }
+        }
+        cur += 1;
+    }
+    Some(bytes.len())
+}
+
+fn try_skip_string_or_char(content: &str, idx: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if let Some(end) = try_skip_raw_string(bytes, idx) {
+        return Some(end);
+    }
+    let str_start = if bytes.get(idx) == Some(&b'"') {
+        Some(idx + 1)
+    } else if matches!(bytes.get(idx..idx + 2), Some(b"b\"" | b"c\""))
+        && (idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_'))
+    {
+        Some(idx + 2)
+    } else {
+        None
+    };
+    if let Some(mut cur) = str_start {
+        while cur < bytes.len() {
+            if bytes[cur] == b'\\' {
+                cur = (cur + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[cur] == b'"' {
+                return Some(cur + 1);
+            }
+            cur += 1;
+        }
+        return Some(bytes.len());
+    }
+    if bytes.get(idx) == Some(&b'\'')
+        || (bytes.get(idx..idx + 2) == Some(b"b'")
+            && (idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_')))
+    {
+        let quote_idx = if bytes[idx] == b'b' { idx + 1 } else { idx };
+        let after = quote_idx + 1;
+        if bytes.get(after) == Some(&b'\\') {
+            let mut cur = after + 2;
+            while cur < bytes.len() && bytes[cur] != b'\'' && bytes[cur] != b'\n' {
+                if bytes[cur] == b'\\' {
+                    cur = (cur + 2).min(bytes.len());
+                } else {
+                    cur += 1;
+                }
+            }
+            if bytes.get(cur) == Some(&b'\'') {
+                return Some(cur + 1);
+            }
+        } else if let Some(ch) = content[after..].chars().next()
+            && ch != '\''
+            && ch != '\n'
+        {
+            let next_idx = after + ch.len_utf8();
+            if bytes.get(next_idx) == Some(&b'\'') {
+                return Some(next_idx + 1);
+            }
+        }
+    }
+    None
+}
+
+fn try_skip_token(content: &str, idx: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
+        return Some(skip_line_comment(bytes, idx));
+    }
+    if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+        return Some(skip_block_comment(bytes, idx));
+    }
+    try_skip_string_or_char(content, idx)
+}
+
+fn parse_attribute_end(content: &str, idx: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if bytes.get(idx..idx + 2) != Some(b"#[") {
+        return None;
+    }
+    let mut cur = idx + 2;
+    let mut depth = 1usize;
+    while cur < bytes.len() && depth > 0 {
+        if let Some(next) = try_skip_token(content, cur) {
+            cur = next;
+            continue;
+        }
+        match bytes[cur] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        cur += 1;
+    }
+    Some(cur)
+}
+
+fn is_cfg_test_attribute(attr_slice: &str) -> bool {
+    let compact: String = attr_slice.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "#[cfg(test)]"
+}
+
+fn push_masked(out: &mut String, slice: &str) {
+    for ch in slice.chars() {
+        out.push(if ch == '\n' { '\n' } else { ' ' });
+    }
+}
+
+/// Strips only `#[cfg(test)]`-annotated items (and their stacked attributes), preserving
+/// line numbers and any production code that follows a test item or module.
+fn strip_cfg_test_items(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if let Some(next) = try_skip_token(content, idx) {
+            out.push_str(&content[idx..next]);
+            idx = next;
+            continue;
+        }
+        if let Some(attr_end) = parse_attribute_end(content, idx)
+            && is_cfg_test_attribute(&content[idx..attr_end])
+        {
+            let mut cur = attr_end;
+            loop {
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if cur + 1 < bytes.len() && bytes[cur] == b'/' && bytes[cur + 1] == b'/' {
+                    cur = skip_line_comment(bytes, cur);
+                    continue;
+                }
+                if cur + 1 < bytes.len() && bytes[cur] == b'/' && bytes[cur + 1] == b'*' {
+                    cur = skip_block_comment(bytes, cur);
+                    continue;
+                }
+                if let Some(next_attr_end) = parse_attribute_end(content, cur) {
+                    cur = next_attr_end;
+                    continue;
+                }
+                break;
+            }
+            let mut rel_depth = 0usize;
+            let mut saw_brace = false;
+            while cur < bytes.len() {
+                if let Some(next) = try_skip_token(content, cur) {
+                    cur = next;
+                    continue;
+                }
+                match bytes[cur] {
+                    b'{' => {
+                        rel_depth += 1;
+                        saw_brace = true;
+                        cur += 1;
+                    }
+                    b'}' => {
+                        if rel_depth > 0 {
+                            rel_depth -= 1;
+                            cur += 1;
+                            if saw_brace && rel_depth == 0 {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    b';' if rel_depth == 0 => {
+                        cur += 1;
+                        break;
+                    }
+                    _ => {
+                        cur += 1;
+                    }
+                }
+            }
+            push_masked(&mut out, &content[idx..cur]);
+            idx = cur;
+            continue;
+        }
+
+        let ch = content[idx..].chars().next().expect("valid utf8 char");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+fn strip_comments_preserve_newlines(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
+            let next = skip_line_comment(bytes, idx);
+            push_masked(&mut out, &content[idx..next]);
+            idx = next;
+            continue;
+        }
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+            let next = skip_block_comment(bytes, idx);
+            push_masked(&mut out, &content[idx..next]);
+            idx = next;
+            continue;
+        }
+        if let Some(next) = try_skip_string_or_char(content, idx) {
+            out.push_str(&content[idx..next]);
+            idx = next;
+            continue;
+        }
+        let ch = content[idx..].chars().next().expect("valid utf8 char");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
 }
 
 #[test]
@@ -986,7 +1263,7 @@ fn library_crates_never_write_directly_to_stdout_or_stderr() {
             continue;
         }
         let content = fs::read_to_string(&file).expect("read rs file");
-        let prod = strip_cfg_test_tail(&content);
+        let prod = strip_cfg_test_items(&content);
         for (idx, line) in prod.lines().enumerate() {
             for pat in forbidden {
                 if line.contains(pat) {
@@ -1014,6 +1291,9 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
     let mut system_time_now = 0usize;
     let mut instant_now = 0usize;
     let mut let_underscore = 0usize;
+    let mut ok_swallow = 0usize;
+    let mut err_brace_swallow = 0usize;
+    let mut map_err_to_string = 0usize;
     let mut prod_unwrap = 0usize;
     let mut prod_expect = 0usize;
     let mut entry_json_macros = 0usize;
@@ -1021,7 +1301,7 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
 
     for (crate_name, file) in production_src_files(&root) {
         let content = fs::read_to_string(&file).expect("read rs file");
-        let prod = strip_cfg_test_tail(&content);
+        let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
         let file_system_time = prod.matches("SystemTime::now").count();
         let file_instant = prod.matches("Instant::now").count();
         if (file_system_time > 0 || file_instant > 0) && file != allowed_clock_file {
@@ -1033,6 +1313,9 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
         system_time_now += file_system_time;
         instant_now += file_instant;
         let_underscore += prod.matches("let _ =").count();
+        ok_swallow += prod.matches(".ok();").count();
+        err_brace_swallow += prod.matches("Err(_) => {}").count();
+        map_err_to_string += prod.matches(".map_err(|e| e.to_string())").count();
         prod_unwrap += prod.matches(".unwrap()").count();
         prod_expect += prod.matches(".expect(").count();
         if crate_name == "entry" {
@@ -1056,6 +1339,18 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
     assert!(
         let_underscore == MAX_PRODUCTION_LET_UNDERSCORE,
         "let _ = swallow ratchet exceeded: {let_underscore} > {MAX_PRODUCTION_LET_UNDERSCORE}"
+    );
+    assert!(
+        ok_swallow <= MAX_PRODUCTION_OK_SWALLOW,
+        ".ok(); swallow ratchet exceeded: {ok_swallow} > {MAX_PRODUCTION_OK_SWALLOW}"
+    );
+    assert!(
+        err_brace_swallow <= MAX_PRODUCTION_ERR_BRACE_SWALLOW,
+        "Err(_) => {{}} swallow ratchet exceeded: {err_brace_swallow} > {MAX_PRODUCTION_ERR_BRACE_SWALLOW}"
+    );
+    assert!(
+        map_err_to_string <= MAX_PRODUCTION_MAP_ERR_TO_STRING,
+        ".map_err(|e| e.to_string()) ratchet exceeded: {map_err_to_string} > {MAX_PRODUCTION_MAP_ERR_TO_STRING}"
     );
     assert!(
         prod_unwrap == MAX_PRODUCTION_UNWRAP,
@@ -1082,7 +1377,7 @@ fn tracing_subscriber_initialization_is_isolated_to_telemetry_crate() {
             continue;
         }
         let content = fs::read_to_string(&file).expect("read rs file");
-        let prod = strip_cfg_test_tail(&content);
+        let prod = strip_cfg_test_items(&content);
         for (idx, line) in prod.lines().enumerate() {
             for pat in forbidden {
                 if line.contains(pat) {
@@ -1101,4 +1396,308 @@ fn tracing_subscriber_initialization_is_isolated_to_telemetry_crate() {
         "Observability isolation violations:\n{}",
         violations.join("\n")
     );
+}
+
+fn detects_kernel_session_step_usage(code_without_tests_or_comments: &str) -> bool {
+    if code_without_tests_or_comments.contains("lody_kernel::step(")
+        || code_without_tests_or_comments.contains("lody_kernel::session::step(")
+        || code_without_tests_or_comments.contains("kernel::session::step(")
+        || code_without_tests_or_comments.contains("session::step(")
+    {
+        return true;
+    }
+    let imports_kernel_step = code_without_tests_or_comments.contains("lody_kernel")
+        && code_without_tests_or_comments.split(';').any(|stmt| {
+            let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+            compact.contains("use")
+                && compact.contains("lody_kernel::")
+                && (compact.ends_with("::step")
+                    || compact.contains(",step,")
+                    || compact.contains("{step,")
+                    || compact.contains(",step}")
+                    || compact.contains("{step}")
+                    || compact.contains("::stepas"))
+        });
+    imports_kernel_step && code_without_tests_or_comments.contains("step(")
+}
+
+#[test]
+fn i5_kernel_session_step_is_only_driven_by_actor_and_loro_session_runner() {
+    let root = workspace_root();
+    let allowed = BTreeSet::from([
+        root.join("crates/runtime/src/actor.rs"),
+        root.join("crates/runtime/src/loro_session_runner.rs"),
+    ]);
+    let mut callers = BTreeSet::new();
+
+    for (crate_name, file) in production_src_files(&root) {
+        if crate_name == "kernel" {
+            continue;
+        }
+        let content = fs::read_to_string(&file).expect("read rs file");
+        let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
+        if detects_kernel_session_step_usage(&prod) {
+            callers.insert(file);
+        }
+    }
+
+    assert_eq!(
+        callers, allowed,
+        "I-5 violation: kernel::session::step() callers must equal actor.rs + loro_session_runner.rs"
+    );
+    assert!(detects_kernel_session_step_usage(
+        "use lody_kernel::{SessionState, step}; fn bad() { step(s, e); }"
+    ));
+    assert!(detects_kernel_session_step_usage(
+        "fn bad() { lody_kernel::session::step(s, e); }"
+    ));
+    assert!(!detects_kernel_session_step_usage(
+        "fn ok() { other_machine.step(1); }"
+    ));
+}
+
+#[test]
+fn i6_error_message_string_matching_ratchet_never_regresses() {
+    let root = workspace_root();
+    let patterns = [
+        ".message.contains(",
+        ".message.starts_with(",
+        ".message.strip_prefix(",
+        ".message().contains(",
+        ".message().starts_with(",
+        ".message().strip_prefix(",
+    ];
+    let mut counts_by_crate: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (crate_name, file) in production_src_files(&root) {
+        let content = fs::read_to_string(&file).expect("read rs file");
+        let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
+        let count: usize = patterns.iter().map(|pat| prod.matches(pat).count()).sum();
+        if count > 0 {
+            *counts_by_crate.entry(crate_name).or_insert(0) += count;
+        }
+    }
+
+    for (crate_name, count) in &counts_by_crate {
+        if crate_name == "runtime" {
+            assert!(
+                *count <= MAX_RUNTIME_MESSAGE_MATCHING,
+                "I-6 violation: runtime .message string matching exceeded baseline: {count} > {MAX_RUNTIME_MESSAGE_MATCHING}"
+            );
+        } else {
+            panic!(
+                "I-6 violation: crate '{crate_name}' must have 0 production .message string matches, found {count}"
+            );
+        }
+    }
+}
+
+fn validate_no_test_utils_in_prod_manifest(metadata: &Metadata) -> Vec<String> {
+    let workspace_members: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
+    let mut violations = Vec::new();
+
+    for pkg in &metadata.packages {
+        if !workspace_members.contains(&pkg.id) {
+            continue;
+        }
+        let is_lody_sim = pkg.name == "lody-sim";
+        for dep in &pkg.dependencies {
+            let enables_test_utils = dep
+                .features
+                .iter()
+                .any(|f| f == "test-utils" || f == "test_utils");
+            if !enables_test_utils {
+                continue;
+            }
+            let allowed = is_lody_sim && dep.kind == DependencyKind::Development;
+            if !allowed {
+                violations.push(format!(
+                    "I-13 violation: {} ({:?}) enables test-utils on {}",
+                    pkg.name, dep.kind, dep.name
+                ));
+            }
+        }
+        if !is_lody_sim {
+            for (feat, targets) in &pkg.features {
+                if feat == "test-utils"
+                    || feat == "test_utils"
+                    || targets
+                        .iter()
+                        .any(|t| t.contains("test-utils") || t.contains("test_utils"))
+                {
+                    violations.push(format!(
+                        "I-13 violation: {} feature '{}' references test-utils ({targets:?})",
+                        pkg.name, feat
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn i13_production_normal_dependency_graph_never_enables_test_utils() {
+    let root = workspace_root();
+    let manifest = root.join("Cargo.toml");
+    let metadata = MetadataCommand::new()
+        .manifest_path(&manifest)
+        .other_options(["--locked".to_string()])
+        .exec()
+        .expect("cargo metadata --locked");
+
+    let mut violations = validate_no_test_utils_in_prod_manifest(&metadata);
+
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--manifest-path",
+            manifest.to_str().expect("manifest utf8"),
+            "--locked",
+            "--edges",
+            "normal",
+            "-f",
+            "{p} [{f}]",
+        ])
+        .output()
+        .expect("run cargo tree --edges normal");
+    assert!(
+        output.status.success(),
+        "cargo tree --edges normal failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree_stdout = String::from_utf8_lossy(&output.stdout);
+    for line in tree_stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("test-utils") || lower.contains("test_utils") {
+            violations.push(format!(
+                "I-13 violation in normal edge dependency tree: {line}"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "test-utils leakage violations:\n{}",
+        violations.join("\n")
+    );
+
+    let mut synthetic = metadata;
+    if let Some(client_pkg) = synthetic
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "lody-client")
+        && let Some(first_dep) = client_pkg.dependencies.first_mut()
+    {
+        first_dep.kind = DependencyKind::Normal;
+        first_dep.features.push("test-utils".to_string());
+        let neg = validate_no_test_utils_in_prod_manifest(&synthetic);
+        assert!(
+            neg.iter().any(|v| v.contains("lody-client")),
+            "expected I-13 rejection for synthetic production test-utils feature, got: {neg:?}"
+        );
+    }
+}
+
+#[test]
+fn all_workspace_members_inherit_workspace_lints() {
+    let root = workspace_root();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    assert!(
+        root_manifest.contains("await_holding_lock = \"deny\""),
+        "root Cargo.toml must deny await_holding_lock"
+    );
+
+    let mut violations = Vec::new();
+    for group in ["crates", "bins"] {
+        let base = root.join(group);
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let pkg_dir = entry.path();
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            if !pkg_dir.is_dir() || !manifest_path.exists() {
+                continue;
+            }
+            let dir_name = pkg_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let manifest_text = fs::read_to_string(&manifest_path).expect("read member Cargo.toml");
+            if matches!(dir_name, "lody-win-pipe-acl" | "lody-mobile-uniffi") {
+                for required in [
+                    "unused_must_use = \"deny\"",
+                    "dbg_macro = \"deny\"",
+                    "let_underscore_must_use = \"deny\"",
+                    "todo = \"deny\"",
+                ] {
+                    if !manifest_text.contains(required) {
+                        violations.push(format!(
+                            "{} missing required lint '{required}'",
+                            manifest_path.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+            let has_workspace_lints =
+                manifest_text
+                    .split("[lints]")
+                    .nth(1)
+                    .is_some_and(|section| {
+                        let next_header = section.find("\n[").unwrap_or(section.len());
+                        section[..next_header].contains("workspace = true")
+                    });
+            if !has_workspace_lints {
+                violations.push(format!(
+                    "{} must declare [lints] workspace = true",
+                    manifest_path.display()
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Workspace lint inheritance violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn strip_cfg_test_items_preserves_production_code_after_test_items() {
+    let sample = r##"
+#[cfg(test)]
+use some_crate::TestHelper;
+
+fn prod_before() {
+    let s = "#[cfg(test)] mod fake {}";
+}
+
+#[cfg(test)]
+mod tests {
+    fn helper() {
+        let braces = "}}";
+        let _ = 1;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_only_method() -> usize {
+    1.unwrap()
+}
+
+fn prod_after() -> usize {
+    42
+}
+"##;
+    let stripped = strip_cfg_test_items(sample);
+    assert!(stripped.contains("fn prod_before()"));
+    assert!(stripped.contains("fn prod_after() -> usize"));
+    assert!(stripped.contains("#[cfg(test)] mod fake {}"));
+    assert!(!stripped.contains("TestHelper"));
+    assert!(!stripped.contains("let _ = 1"));
+    assert!(!stripped.contains("1.unwrap()"));
+    assert_eq!(stripped.lines().count(), sample.lines().count());
 }

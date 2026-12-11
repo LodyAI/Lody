@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ProtocolCapabilitiesWire {
     pub local_project_file_search: bool,
     pub local_project_branch_pagination: bool,
@@ -20,7 +20,7 @@ impl Default for ProtocolCapabilitiesWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct HealthzResponse {
     pub ok: bool,
     pub machine_id: String,
@@ -31,7 +31,7 @@ pub struct HealthzResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonStateResponse {
     pub schema_version: u32,
     pub phase: String,
@@ -45,7 +45,7 @@ pub struct DaemonStateResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonShutdownResponse {
     pub ok: bool,
 }

@@ -27,7 +27,7 @@ impl SessionLiveStateWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionLiveActivityWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_started_at: Option<u64>,
@@ -50,7 +50,7 @@ impl From<SessionLiveActivity> for SessionLiveActivityWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionLiveStatusOkResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -88,7 +88,7 @@ impl SessionLiveStatusOkResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionLiveStatusErrResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -124,7 +124,7 @@ pub enum SessionLiveStatusResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionLiveStatusParams {
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,13 +132,13 @@ pub struct SessionLiveStatusParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachinePingParams {
     pub request_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineStatusParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_disk: Option<bool>,
@@ -147,13 +147,13 @@ pub struct MachineStatusParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryStatusParams {
     pub agent_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "method", deny_unknown_fields)]
+#[serde(tag = "method")]
 pub enum LocalMachineRpcRequest {
     #[serde(rename = "session/live-status", rename_all = "camelCase")]
     SessionLiveStatus {
@@ -198,7 +198,7 @@ pub enum LocalMachineRpcRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalMachineRpcOkResponse<T> {
     pub ok: bool,
     pub result: T,
@@ -211,7 +211,7 @@ impl<T> LocalMachineRpcOkResponse<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalMachineRpcErrResponse {
     pub ok: bool,
     pub error: String,
@@ -222,7 +222,7 @@ pub struct LocalMachineRpcErrResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionDispatchTurnResponse {
     #[serde(rename = "type")]
     pub kind: String,

@@ -231,17 +231,6 @@ pub fn decide_schedule_retry(input: ScheduleRetryInput) -> ScheduleRetryVerdict 
     if input.now_ms.saturating_sub(input.planned_at_ms) >= input.dispatch_max_age_ms {
         return ScheduleRetryVerdict::ExpireDispatch;
     }
-    if input.is_capacity_exhausted {
-        if input.other_run_already_deferred_for_capacity {
-            return ScheduleRetryVerdict::SkipDuplicateCapacityDeferral;
-        }
-        let fallback = input.now_ms.saturating_add(SCHEDULE_RETRY_DELAYS_MS[2]);
-        let next_attempt_at_ms = input
-            .capacity_reset_at_ms
-            .filter(|reset| *reset > input.now_ms)
-            .unwrap_or(fallback);
-        return ScheduleRetryVerdict::DeferForCapacity { next_attempt_at_ms };
-    }
     if input.attempts < input.max_attempts {
         let idx =
             (input.attempts.saturating_sub(1) as usize).min(SCHEDULE_RETRY_DELAYS_MS.len() - 1);

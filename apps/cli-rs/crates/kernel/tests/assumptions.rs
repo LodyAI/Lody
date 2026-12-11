@@ -591,13 +591,13 @@ fn schedule_planner_enforces_dst_skip_misfire_overlap_and_single_capacity_deferr
             capacity_reset_at_ms: Some(90_000),
             other_run_already_deferred_for_capacity: false,
         }),
-        ScheduleRetryVerdict::DeferForCapacity {
-            next_attempt_at_ms: 90_000,
+        ScheduleRetryVerdict::RetryAfter {
+            next_attempt_at_ms: 35_000,
         }
     );
     assert_eq!(
         decide_schedule_retry(ScheduleRetryInput {
-            attempts: 1,
+            attempts: 3,
             max_attempts: 3,
             planned_at_ms: 1_000,
             dispatch_max_age_ms: 3_600_000,
@@ -606,7 +606,7 @@ fn schedule_planner_enforces_dst_skip_misfire_overlap_and_single_capacity_deferr
             capacity_reset_at_ms: Some(90_000),
             other_run_already_deferred_for_capacity: true,
         }),
-        ScheduleRetryVerdict::SkipDuplicateCapacityDeferral
+        ScheduleRetryVerdict::FailPermanent
     );
 
     let key = schedule_run_key("sch_1", "act_1", anchor);

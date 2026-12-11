@@ -5,7 +5,10 @@ use crate::ipc::{
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use lody_app::{AppQuery, AppResponse, SessionId, VerifiedPrincipal, WorkspaceId};
+use lody_app::{
+    AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, SessionId, VerifiedPrincipal,
+    WorkspaceId,
+};
 use lody_wire::{
     SessionHistoryReadResponse, SessionHistorySubscriptionResponse, SessionHistoryWriteResponse,
 };
@@ -16,6 +19,10 @@ use tokio::sync::mpsc;
 
 fn wire_value<T: serde::Serialize>(dto: &T) -> Value {
     serde_json::to_value(dto).unwrap_or(Value::Null)
+}
+
+fn blocking_join_err(op: &str, err: tokio::task::JoinError) -> String {
+    PortError::from_source(PortErrorKind::Internal, format!("{op}: {err}"), err).to_string()
 }
 
 pub(crate) async fn execute_history_read_value(
@@ -30,10 +37,14 @@ pub(crate) async fn execute_history_read_value(
         let ws_rpc = workspace_id.clone();
         let sid_rpc = session_id.clone();
         let query_rpc = query_obj.clone();
-        let res =
-            tokio::task::spawn_blocking(move || rpc.read_history(&ws_rpc, &sid_rpc, &query_rpc))
-                .await
-                .map_err(|e| e.to_string())?;
+        let res = match tokio::task::spawn_blocking(move || {
+            rpc.read_history(&ws_rpc, &sid_rpc, &query_rpc)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(blocking_join_err("history_read", err)),
+        };
         match res {
             Ok(out) => {
                 return Ok(wire_value(&SessionHistoryReadResponse {
@@ -67,9 +78,10 @@ pub(crate) async fn execute_history_read_value(
         workspace_id,
         session_id,
     };
-    let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = match tokio::task::spawn_blocking(move || service.query(&caller_owned, q)).await {
+        Ok(res) => res,
+        Err(err) => return Err(blocking_join_err("history_query", err)),
+    };
     match res {
         Ok(AppResponse::SessionHistory { turns }) => {
             if turns.is_empty() && st.service.session_history_rpc().is_some() {
@@ -82,7 +94,7 @@ pub(crate) async fn execute_history_read_value(
                     history_count: None,
                     history_change: None,
                     page_turns: None,
-                    code: None,
+                    code: Some(ErrorCode::SessionNotFound),
                     error: Some(format!("session '{session_id_str}' not found")),
                 }));
             }
@@ -181,21 +193,24 @@ pub(crate) async fn execute_history_read_value(
             history_count: None,
             history_change: None,
             page_turns: None,
-            code: None,
+            code: Some(ErrorCode::Internal),
             error: Some("unexpected query response".to_string()),
         })),
-        Err(e) => Ok(wire_value(&SessionHistoryReadResponse {
-            kind: "session/history-read_response".to_string(),
-            session_id: session_id_str,
-            success: false,
-            result: None,
-            history_revision: None,
-            history_count: None,
-            history_change: None,
-            page_turns: None,
-            code: None,
-            error: Some(e.to_string()),
-        })),
+        Err(e) => {
+            crate::error_map::log_if_server_error(&e);
+            Ok(wire_value(&SessionHistoryReadResponse {
+                kind: "session/history-read_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                result: None,
+                history_revision: None,
+                history_count: None,
+                history_change: None,
+                page_turns: None,
+                code: Some(e.code()),
+                error: Some(e.message().to_string()),
+            }))
+        }
     }
 }
 
@@ -217,16 +232,19 @@ pub(crate) async fn execute_history_write_value(
             history_revision: None,
             history_count: None,
             history_change: None,
-            code: None,
+            code: Some(ErrorCode::CapabilityUnavailable),
             error: Some("session history write unavailable".to_string()),
         }));
     };
     let op_owned = operation.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = match tokio::task::spawn_blocking(move || {
         rpc.write_history(&workspace_id, &session_id, &op_owned, &payload)
     })
     .await
-    .map_err(|e| e.to_string())?;
+    {
+        Ok(res) => res,
+        Err(err) => return Err(blocking_join_err("history_write", err)),
+    };
     match res {
         Ok(out) => Ok(wire_value(&SessionHistoryWriteResponse {
             kind: "session/history-write_response".to_string(),
@@ -251,8 +269,8 @@ pub(crate) async fn execute_history_write_value(
                 history_revision: None,
                 history_count: None,
                 history_change: None,
-                code: None,
-                error: Some(err.message),
+                code: Some(err.code()),
+                error: Some(err.message().to_string()),
             }))
         }
     }

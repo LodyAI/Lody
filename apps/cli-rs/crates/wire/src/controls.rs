@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", deny_unknown_fields)]
+#[serde(tag = "action")]
 pub enum ScheduleCommandWire {
     #[serde(rename = "list", rename_all = "camelCase")]
     List {
@@ -59,7 +59,7 @@ fn default_schedule_list_limit() -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ScheduleControlRequest {
     pub machine_id: String,
     pub workspace_id: String,
@@ -69,7 +69,7 @@ pub struct ScheduleControlRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", deny_unknown_fields)]
+#[serde(tag = "operation")]
 pub enum WorkspaceBundleControlRequest {
     #[serde(rename = "export", rename_all = "camelCase")]
     Export {
@@ -88,7 +88,7 @@ pub enum WorkspaceBundleControlRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ControlOkResponse<T> {
     pub ok: bool,
     pub result: T,
@@ -101,7 +101,7 @@ impl<T> ControlOkResponse<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ControlErrResponse {
     pub ok: bool,
     pub error: String,

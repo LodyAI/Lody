@@ -34,7 +34,7 @@ pub use ipc::{
     serve_local_daemon_with_data_plane, serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort,
+    AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
     MachineIdentityRestoreOutcome, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     VerifiedPrincipal, WorkspaceId,
 };
@@ -213,12 +213,13 @@ pub enum OneShotAction {
     },
 }
 
-pub fn parse_cli_args(args: &[String]) -> Result<DispatchPlan, String> {
+pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
     let mut full = Vec::with_capacity(args.len() + 1);
     full.push("lody".to_string());
     full.extend(args.iter().cloned());
 
-    let parsed = CliRoot::try_parse_from(full).map_err(|e| e.to_string())?;
+    let parsed = CliRoot::try_parse_from(full)
+        .map_err(|e| PortError::from_source(PortErrorKind::InvalidInput, e.to_string(), e))?;
     if parsed.version {
         return Ok(DispatchPlan::PrintVersion);
     }
@@ -298,7 +299,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<DispatchPlan, String> {
 pub fn format_restore_machine_id_output(
     outcome: &MachineIdentityRestoreOutcome,
     json_mode: bool,
-) -> Result<String, String> {
+) -> PortResult<String> {
     if json_mode {
         return serde_json::to_string_pretty(&json!({
             "ok": true,
@@ -310,7 +311,7 @@ pub fn format_restore_machine_id_output(
             "anchorUpdated": outcome.anchor_updated,
             "backupDir": outcome.backup_dir,
         }))
-        .map_err(|e| e.to_string());
+        .map_err(|e| PortError::from_source(PortErrorKind::Internal, e.to_string(), e));
     }
 
     if !outcome.changed {
@@ -535,10 +536,28 @@ pub fn run_mcp_stdio_bridge(
     Ok(())
 }
 
+fn unix_http_body(res: std::io::Result<(u16, String)>) -> PortResult<String> {
+    res.map(|(_, body)| body)
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, e.to_string(), e))
+}
+
+fn ipc_json_err(err: serde_json::Error) -> PortError {
+    PortError::from_source(PortErrorKind::Internal, err.to_string(), err)
+}
+
+fn daemon_control_port_err(code: Option<&str>, message: &str) -> PortError {
+    let parsed = code
+        .and_then(|raw| serde_json::from_value::<ErrorCode>(Value::String(raw.to_string())).ok());
+    match parsed {
+        Some(err_code) => PortError::with_code(err_code, message),
+        None => PortError::new(PortErrorKind::Internal, message),
+    }
+}
+
 pub fn try_execute_via_live_daemon(
     data_dir: &Path,
     action: &OneShotAction,
-) -> Option<Result<String, String>> {
+) -> Option<PortResult<String>> {
     if matches!(action, OneShotAction::MachineRestoreId { .. }) {
         return None;
     }
@@ -550,7 +569,7 @@ pub fn try_execute_via_live_daemon(
     match action {
         OneShotAction::Status => {
             let res = send_unix_http(Path::new(&meta.socket_path), "GET", "/healthz", None, None);
-            Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))
+            Some(unix_http_body(res))
         }
         OneShotAction::ProjectAdd { path, .. } => {
             let machine_id =
@@ -566,7 +585,7 @@ pub fn try_execute_via_live_daemon(
                     "rootPath": path,
                 })),
             );
-            Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))
+            Some(unix_http_body(res))
         }
         OneShotAction::ProjectList { .. } => {
             let machine_id =
@@ -581,7 +600,7 @@ pub fn try_execute_via_live_daemon(
                     "machineId": machine_id,
                 })),
             );
-            Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))
+            Some(unix_http_body(res))
         }
         OneShotAction::ProjectScan { path, .. } => {
             let machine_id =
@@ -597,7 +616,7 @@ pub fn try_execute_via_live_daemon(
                     "rootPath": path,
                 })),
             );
-            Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))
+            Some(unix_http_body(res))
         }
         OneShotAction::SessionHistory { session_id, .. } => {
             let res = send_unix_http(
@@ -610,10 +629,7 @@ pub fn try_execute_via_live_daemon(
                     "sessionId": session_id,
                 })),
             );
-            Some(match res {
-                Ok((_, body)) => extract_first_ndjson_response(&body),
-                Err(e) => Err(e.to_string()),
-            })
+            Some(unix_http_body(res).and_then(|body| extract_first_ndjson_response(&body)))
         }
         OneShotAction::SessionDiff {
             session_id,
@@ -631,10 +647,7 @@ pub fn try_execute_via_live_daemon(
                     "turnId": turn_id,
                 })),
             );
-            Some(match res {
-                Ok((_, body)) => extract_first_ndjson_response(&body),
-                Err(e) => Err(e.to_string()),
-            })
+            Some(unix_http_body(res).and_then(|body| extract_first_ndjson_response(&body)))
         }
         OneShotAction::SessionArchive { session_id, .. } => {
             let res = send_unix_http(
@@ -647,30 +660,28 @@ pub fn try_execute_via_live_daemon(
                     "sessionId": session_id,
                 })),
             );
-            Some(match res {
-                Ok((_, body)) => extract_first_ndjson_response(&body),
-                Err(e) => Err(e.to_string()),
-            })
+            Some(unix_http_body(res).and_then(|body| extract_first_ndjson_response(&body)))
         }
         _ => None,
     }
 }
 
-fn extract_first_ndjson_response(body: &str) -> Result<String, String> {
+fn extract_first_ndjson_response(body: &str) -> PortResult<String> {
     if let Ok(envelope) = serde_json::from_str::<Value>(body) {
         if envelope.get("ok").and_then(Value::as_bool) == Some(false) {
             let err = envelope
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("ipc error");
-            return Err(err.to_string());
+            let code = envelope.get("code").and_then(Value::as_str);
+            return Err(daemon_control_port_err(code, err));
         }
         if let Some(first) = envelope
             .get("responses")
             .and_then(Value::as_array)
             .and_then(|arr| arr.first())
         {
-            return serde_json::to_string(first).map_err(|e| e.to_string());
+            return serde_json::to_string(first).map_err(ipc_json_err);
         }
     }
     for line in body.lines() {
@@ -678,11 +689,11 @@ fn extract_first_ndjson_response(body: &str) -> Result<String, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let frame: Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+        let frame: Value = serde_json::from_str(trimmed).map_err(ipc_json_err)?;
         match frame.get("kind").and_then(Value::as_str) {
             Some("response") => {
                 if let Some(resp) = frame.get("response") {
-                    return serde_json::to_string(resp).map_err(|e| e.to_string());
+                    return serde_json::to_string(resp).map_err(ipc_json_err);
                 }
             }
             Some("error") => {
@@ -690,12 +701,16 @@ fn extract_first_ndjson_response(body: &str) -> Result<String, String> {
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("ipc error");
-                return Err(err.to_string());
+                let code = frame.get("code").and_then(Value::as_str);
+                return Err(daemon_control_port_err(code, err));
             }
             _ => {}
         }
     }
-    Err("missing response frame from daemon".to_string())
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "missing response frame from daemon",
+    ))
 }
 
 pub fn execute_offline_oneshot(
@@ -721,7 +736,6 @@ pub fn execute_offline_oneshot(
             )?;
             if let AppResponse::MachineIdRestored(outcome) = resp {
                 format_restore_machine_id_output(&outcome, json)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e))
             } else {
                 Err(PortError::new(
                     PortErrorKind::Internal,

@@ -5,7 +5,10 @@ use crate::assembly::{
 };
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
-use crate::diagnostics::{DiagnosticTracker, classify_jsonrpc_error, collect_recent_sync_logs};
+use crate::diagnostics::{
+    DiagnosticTracker, collect_recent_sync_logs, emit_rpc_error_diagnostic, port_error_class,
+    port_error_data, rpc_protocol_error_class,
+};
 use crate::ports::{
     AppServerPorts, from_lody_client_event, from_lody_client_reply, to_lody_client_command,
 };
@@ -601,12 +604,7 @@ impl ConnectionSession {
 
         if let Err(err) = authorize_wire_frame(role, msg.kind) {
             if !correlation_id.is_empty() {
-                self.send_response(JsonRpcResponse::err(
-                    RequestId::String(correlation_id),
-                    error_codes::FORBIDDEN,
-                    err.message,
-                    None,
-                ));
+                self.send_port_err(RequestId::String(correlation_id), &err);
             }
             return ConnectionDirective::Continue;
         }
@@ -2609,15 +2607,18 @@ impl ConnectionSession {
         start_ms: i64,
         err: &PortError,
     ) {
-        let code = map_port_error_code(err.kind);
-        self.record_rpc_error(
+        emit_rpc_error_diagnostic(
+            &self.server.diagnostics,
+            self.server.ports.clock.as_ref(),
+            &self.connection_id,
             role,
             req_id,
             method,
             workspace_id,
             start_ms,
-            code,
-            &err.message,
+            port_error_class(err),
+            err.code().app_rpc_code(),
+            err.message(),
         );
     }
 
@@ -2632,31 +2633,18 @@ impl ConnectionSession {
         error_code: i64,
         summary: &str,
     ) {
-        let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
-        let duration_ms = elapsed_ms(start_ms, now_ms);
-        let error_class = classify_jsonrpc_error(error_code);
-        let role_str = role.map_or("unknown", ClientRole::as_str);
-        lody_telemetry::tracing::warn!(
-            conn_id = %self.connection_id,
-            role = role_str,
-            req_id = %req_id,
-            method = %method,
-            workspace_id = workspace_id.unwrap_or(""),
-            duration_ms,
-            error_class = error_class.as_str(),
-            error_code,
-            error = %lody_telemetry::redact_log_text(summary),
-            "rpc failed"
-        );
-        self.server.diagnostics.record_event(
-            now_ms,
-            "rpc",
-            "rpc_error",
+        emit_rpc_error_diagnostic(
+            &self.server.diagnostics,
+            self.server.ports.clock.as_ref(),
+            &self.connection_id,
+            role,
+            req_id,
+            method,
             workspace_id,
-            Some(&self.connection_id),
-            Some(error_class),
-            Some(error_code),
-            &format!("{method}: {summary}"),
+            start_ms,
+            rpc_protocol_error_class(error_code),
+            error_code,
+            summary,
         );
     }
 
@@ -2682,9 +2670,9 @@ impl ConnectionSession {
     fn send_port_err(&self, id: RequestId, err: &PortError) {
         self.send_response(JsonRpcResponse::err(
             id,
-            map_port_error_code(err.kind),
-            err.message.clone(),
-            Some(json!({ "code": err.code.as_str() })),
+            err.code().app_rpc_code(),
+            err.message(),
+            Some(port_error_data(err)),
         ));
     }
 
@@ -2692,9 +2680,9 @@ impl ConnectionSession {
         self.outbound
             .enqueue_emergency_p0_json_response(&JsonRpcResponse::err(
                 id,
-                map_port_error_code(err.kind),
-                err.message.clone(),
-                Some(json!({ "code": err.code.as_str() })),
+                err.code().app_rpc_code(),
+                err.message(),
+                Some(port_error_data(err)),
             ));
     }
 
@@ -2938,21 +2926,6 @@ fn extract_workspace_id(params: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn map_port_error_code(kind: PortErrorKind) -> i64 {
-    match kind {
-        PortErrorKind::InvalidInput => error_codes::INVALID_PARAMS,
-        PortErrorKind::Unauthorized => error_codes::UNAUTHORIZED,
-        PortErrorKind::Forbidden | PortErrorKind::EntitlementReadOnly => error_codes::FORBIDDEN,
-        PortErrorKind::NotFound => error_codes::METHOD_NOT_FOUND,
-        PortErrorKind::Conflict => error_codes::CONFLICT,
-        PortErrorKind::CapabilityUnavailable | PortErrorKind::Unavailable => {
-            error_codes::UNAVAILABLE
-        }
-        PortErrorKind::Timeout => error_codes::TIMEOUT,
-        PortErrorKind::Internal => error_codes::INTERNAL_ERROR,
-    }
 }
 
 #[cfg(test)]
