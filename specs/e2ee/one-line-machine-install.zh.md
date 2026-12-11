@@ -11,7 +11,7 @@ Translation: current
 
 1. 安装 Lody。
 2. 在 10 分钟内运行 `lody machine pair --offer …`。
-3. 在应用里批准这台机器，之后由已批准的桌面端投递工作区密钥。
+3. 在应用里批准这台机器，随后由批准设备自己投递工作区密钥。
 
 即便完成了，服务器也只在那个终端开着时工作，而且只能服务一个加密工作区。
 
@@ -19,9 +19,26 @@ Translation: current
 `curl -fsSL '<artifacts>/install.sh' | sh -s -- --auth 'lody_pair_…'`。它的一次性
 token 会安装受管服务，"连接机器"对话框实时跟踪进度。本 Spec 定义加密工作区的
 对应流程，遵循 owner 已批准的方向（方案 A）：一条命令完成安装和配对；批准一次后
-服务器作为受管后台服务运行；生成命令的设备就是批准者，并由它投递工作区密钥。
+服务器作为受管后台服务运行；与现在一样，生成命令的设备负责批准并投递工作区密钥。
 不经批准就能加入的命令不在本流程范围内。owner 对评审问题的答复（2026-12-11）已
 写入下文，并列在 [owner 的决定](#owner-的决定)中。
+
+## 与现状相比的变化
+
+刻意保持不变的部分：`RemoteMachineOffer` v2 格式及批准者设备签名、带外 `claimSecret`
+与 claim MAC v1、把 `kind = 1` 机器设备纳入的 tag 4 接纳记录，以及批准后由批准设备
+自己立即执行的密钥轮。所以下面的协议时序图和现在一样；变化在于服务器如何安装和运行，
+以及用户看到什么。
+
+| #   | 现在                                                                   | 本 Spec 之后                                                                     |
+| --- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 1   | 两条命令：先安装 Lody，再运行 `lody machine pair --offer …`            | 一条带 `--e2ee-offer` 的安装器命令                                               |
+| 2   | 配对后 CLI 在同一终端前台运行 `lody start --paired-workspace`          | 受管后台服务，登录/开机自启（[#4191](https://github.com/LodyAI/Lody/pull/4191)） |
+| 3   | 终端最多等密钥 10 分钟，然后以非零状态退出；机器已被接纳却什么也没运行 | 接纳时就启动服务，在后台等待；应用显示"等待密钥"                                 |
+| 4   | 命令有效期 10 分钟                                                     | 30 分钟                                                                          |
+| 5   | 批准界面显示城市和国家                                                 | 增加地区，以及机器上报的主机名和操作系统（未验证）                               |
+| 6   | claim 之前终端只打印工作区 ID                                          | 写明账号和工作区                                                                 |
+| 7   | 每台机器一个加密工作区                                                 | 多个，都属于机器所有者的账号                                                     |
 
 ## 决定
 
@@ -37,7 +54,7 @@ token 会安装受管服务，"连接机器"对话框实时跟踪进度。本 Sp
    登记登录/开机自启，再启动受管 daemon，由它在后台等待密钥。机器上报密钥已安装之前，
    应用把它显示为"等待密钥"。受管服务部分由 [#4191](https://github.com/LodyAI/Lody/pull/4191)
    实现；在密钥到达前启动是新增工作（见[交付顺序](#交付顺序)）。
-4. **生成设备负责批准并投递密钥**，就在显示命令的那个对话框里。批准仍是一次明确点击。
+4. **生成设备负责批准并投递密钥**，与现在一样，就在显示命令的那个对话框里。批准仍是一次明确点击。
 5. **一台机器通过一个受管 daemon 服务多个加密工作区**（见
    [一台机器上的多个加密工作区](#一台机器上的多个加密工作区)）。
 
@@ -242,13 +259,14 @@ daemon 的租约规定每个系统用户只有一个 Host，这一点不变。�
 
 - **预期行为。** 本草案。
 - **已检查的实现：**
-  - offer 签名、仅存内存的 `claimSecret`、当前 10 分钟的 `expiresAt` 与 MAC 门禁：
-    `packages/e2ee-client/src/remote-machine.ts`；
+  - offer 签名、仅存内存的 `claimSecret`、当前 10 分钟的 `expiresAt` 与 MAC 门禁，
+    以及接纳后批准设备自己立即执行的密钥轮：`packages/e2ee-client/src/remote-machine.ts`；
   - 载荷与 claim MAC v1（`lody-e2ee/remote-machine-claim-mac/v1\0`）：
     `packages/shared/src/e2ee-remote-pairing.ts`，由 #3986 引入，包括状态中的
     `location` 字段（国家和城市）；
-  - CLI 的 claim、10 分钟密钥等待，以及激活后才保留引导记录：
-    `apps/cli/src/lib/e2ee/remote-pairing.ts` 和 `apps/cli/src/commands/machine-pair.ts`；
+  - CLI 的 claim、10 分钟密钥等待（`KEY_WAIT_MS`），以及激活后才保留引导记录：
+    `apps/cli/src/lib/e2ee/remote-pairing.ts`；claim 前只打印工作区 ID，以及 `main` 上
+    配对后前台运行 `lody start --paired-workspace`：`apps/cli/src/commands/machine-pair.ts`；
   - 单工作区机器端口和 Fleet 范围：`apps/cli/src/lib/cloud-cli-port.ts` 中的
     `createCloudE2eeMachinePort`，`apps/cli/src/lib/lody-fleet.ts` 和
     `apps/cli/src/lib/remote-bridge.ts` 中的 `e2eeMachineScope`；

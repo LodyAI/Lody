@@ -12,7 +12,7 @@ steps:
 
 1. Install Lody.
 2. Run `lody machine pair --offer …` within the command's 10 minutes.
-3. Approve the machine in the app, after which an approved desktop delivers the workspace key.
+3. Approve the machine in the app; the approving device then delivers the workspace key itself.
 
 Even then the server keeps serving only while that terminal stays open, and it can
 serve only one encrypted workspace.
@@ -22,10 +22,28 @@ Ordinary workspaces already use one line:
 token installs the managed service, and the Connect machine dialog follows it live.
 This Spec defines the encrypted equivalent. It follows the owner-approved direction
 (option A): one command installs and pairs; after one approval the server runs as the
-managed background service; the device that generated the command is the approver and
-delivers the workspace key. A command that joins without any approval is out of scope.
+managed background service; as today, the device that generated the command approves
+it and delivers the workspace key. A command that joins without any approval is out of scope.
 The owner's answers to the review questions (2026-12-11) are folded in below and
 listed under [Owner decisions](#owner-decisions).
+
+## What changes vs. today
+
+Deliberately unchanged: the `RemoteMachineOffer` v2 format and its approver-device
+signature, the out-of-band `claimSecret` and claim MAC v1, the tag 4 admission of a
+`kind = 1` machine device, and the key round that the approving device runs itself
+right after approval. The protocol diagram below therefore matches today's; what
+changes is how the server is installed and run, and what people see.
+
+| #   | Today                                                                                                             | With this Spec                                                                                           |
+| --- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 1   | Two commands: install Lody, then `lody machine pair --offer …`                                                    | One installer command with `--e2ee-offer`                                                                |
+| 2   | After pairing, the CLI runs `lody start --paired-workspace` in the foreground of the same terminal                | Managed background service with login/boot autostart ([#4191](https://github.com/LodyAI/Lody/pull/4191)) |
+| 3   | The terminal waits up to 10 minutes for the key, then exits non-zero; the machine stays admitted but runs nothing | The service starts at admission and waits in the background; the app shows _waiting for key_             |
+| 4   | Command lifetime 10 minutes                                                                                       | 30 minutes                                                                                               |
+| 5   | Approval shows city and country                                                                                   | Adds region, plus hostname and OS reported by the machine (unverified)                                   |
+| 6   | Before claiming, the terminal prints only the workspace ID                                                        | It names the account and the workspace                                                                   |
+| 7   | One encrypted workspace per machine                                                                               | Several, all of the machine owner's account                                                              |
 
 ## Decision
 
@@ -45,8 +63,8 @@ listed under [Owner decisions](#owner-decisions).
    app shows the machine as _waiting for key_ until the machine reports the key installed.
    [#4191](https://github.com/LodyAI/Lody/pull/4191) implements the managed-service part;
    starting before key arrival is new work (see [Delivery](#delivery)).
-4. **The generating device approves and delivers the key** in the dialog that showed
-   the command. Approval stays an explicit click.
+4. **The generating device approves and delivers the key**, as today, in the dialog
+   that showed the command. Approval stays an explicit click.
 5. **One machine serves several encrypted workspaces** through one managed daemon
    (see [Several encrypted workspaces on one machine](#several-encrypted-workspaces-on-one-machine)).
 
@@ -290,12 +308,15 @@ Non-normative order:
 - **Intended behaviour.** This draft.
 - **Inspected implementation:**
   - offer signing, in-memory `claimSecret`, the current 10-minute `expiresAt` and MAC
-    gating: `packages/e2ee-client/src/remote-machine.ts`;
+    gating, and the approving device's own key round right after admission:
+    `packages/e2ee-client/src/remote-machine.ts`;
   - payload and claim MAC v1 (`lody-e2ee/remote-machine-claim-mac/v1\0`):
     `packages/shared/src/e2ee-remote-pairing.ts`, introduced in #3986, including the
     status `location` fields (country and city);
-  - CLI claim, the 10-minute key wait and bootstrap retention after activation:
-    `apps/cli/src/lib/e2ee/remote-pairing.ts`, `apps/cli/src/commands/machine-pair.ts`;
+  - CLI claim, the 10-minute key wait (`KEY_WAIT_MS`) and bootstrap retention after
+    activation: `apps/cli/src/lib/e2ee/remote-pairing.ts`; the workspace-ID-only
+    output before claiming and, on `main`, the foreground `lody start --paired-workspace`
+    after pairing: `apps/cli/src/commands/machine-pair.ts`;
   - single-workspace machine port and Fleet scope: `createCloudE2eeMachinePort` in
     `apps/cli/src/lib/cloud-cli-port.ts`, `e2eeMachineScope` in
     `apps/cli/src/lib/lody-fleet.ts` and `apps/cli/src/lib/remote-bridge.ts`;
