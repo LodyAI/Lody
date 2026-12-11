@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Single-process deterministic simulation harness skeleton for multi-client,
-//! sync, and lifecycle testing under `tokio::time::pause()`.
+//! Single-process deterministic simulation harness for multi-client E2EE,
+//! daemon RPC gateway, and Today CRDT interoperability testing under `tokio::time::pause()`.
 
 use lody_client::PlaintextStubE2eeEngine;
 use lody_core::{
@@ -11,19 +11,25 @@ use lody_ports::{
     AuthMethodDescriptor, ClockPort, EpochMs, MonotonicMs, SequentialIdGenerator, VirtualClock,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Deterministic simulation clock implementing [`ClockPort`] without touching
 /// OS wall-clock or monotonic primitives.
+///
+/// Supports advancing both logical time and Tokio virtual timers as well as
+/// injecting deterministic wall-clock or monotonic clock rollbacks for
+/// fail-closed clock-skew tests.
 pub struct SimClock {
     inner: VirtualClock,
+    monotonic_rewind_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for SimClock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimClock")
-            .field("epoch_ms", &self.inner.now_epoch_ms())
-            .field("monotonic_ms", &self.inner.now_monotonic_ms())
+            .field("epoch_ms", &self.now_epoch_ms())
+            .field("monotonic_ms", &self.now_monotonic_ms())
             .finish()
     }
 }
@@ -39,6 +45,7 @@ impl SimClock {
     pub fn new(initial_epoch_ms: u64) -> Self {
         Self {
             inner: VirtualClock::new(initial_epoch_ms),
+            monotonic_rewind_ms: AtomicU64::new(0),
         }
     }
 
@@ -53,6 +60,16 @@ impl SimClock {
     pub fn advance_sync_ms(&self, delta_ms: u64) {
         self.inner.advance_ms(delta_ms);
     }
+
+    /// Overrides the wall-clock epoch timestamp (for simulating NTP/wall-clock rollback).
+    pub fn set_epoch_ms(&self, epoch_ms: u64) {
+        self.inner.set_epoch_ms(epoch_ms);
+    }
+
+    /// Rewinds the reported monotonic clock by `rewind_ms` (for simulating monotonic rollback).
+    pub fn set_monotonic_rewind_ms(&self, rewind_ms: u64) {
+        self.monotonic_rewind_ms.store(rewind_ms, Ordering::SeqCst);
+    }
 }
 
 impl ClockPort for SimClock {
@@ -61,7 +78,9 @@ impl ClockPort for SimClock {
     }
 
     fn now_monotonic_ms(&self) -> MonotonicMs {
-        self.inner.now_monotonic_ms()
+        let raw = self.inner.now_monotonic_ms().as_u64();
+        let rewind = self.monotonic_rewind_ms.load(Ordering::SeqCst);
+        MonotonicMs(raw.saturating_sub(rewind))
     }
 
     fn now_iso_utc(&self) -> String {
@@ -69,8 +88,8 @@ impl ClockPort for SimClock {
     }
 }
 
-/// Minimal deterministic simulation world tying together `SimClock`,
-/// `SequentialIdGenerator`, a `ServerProfile`, and the `PlaintextStubE2eeEngine`.
+/// Minimal deterministic simulation world tying together [`SimClock`],
+/// [`SequentialIdGenerator`], a [`ServerProfile`], and [`PlaintextStubE2eeEngine`].
 pub struct SimWorld {
     pub clock: Arc<SimClock>,
     pub ids: SequentialIdGenerator,

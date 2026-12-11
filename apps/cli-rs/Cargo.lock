@@ -2692,11 +2692,28 @@ name = "lody-sim"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "flock-rs",
+ "getrandom 0.3.4",
+ "hex",
+ "lody-agent",
+ "lody-app",
  "lody-client",
  "lody-core",
+ "lody-engine",
  "lody-ports",
+ "lody-runtime",
+ "loro",
+ "loro-e2ee",
+ "loro-e2ee-core",
+ "loro-repo-client",
+ "parking_lot",
+ "rusqlite",
  "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
