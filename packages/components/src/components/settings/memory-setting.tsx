@@ -513,6 +513,56 @@ export function MemoryAssociationList({
   );
 }
 
+/** Empty state showcasing supported memory providers behind Add memory. */
+export function MemoryEmptyState({
+  probing = false,
+  canAdd = true,
+  onSelectProvider,
+  onAdd,
+}: {
+  probing?: boolean;
+  canAdd?: boolean;
+  onSelectProvider: (providerId: string) => void;
+  onAdd: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(settingsRecordsCard)}>
+      <div {...stylex.props(surface.emptyState)}>
+        <div
+          {...stylex.props(styles.emptyProviders)}
+          aria-label={t('settings.memory.supportedProviders')}
+        >
+          {MEMORY_PROVIDERS.map((provider) => (
+            <button
+              key={provider.id}
+              type="button"
+              disabled={!canAdd}
+              onClick={() => onSelectProvider(provider.id)}
+              {...stylex.props(styles.providerChip, !canAdd && styles.providerChipDisabled)}
+            >
+              <MemoryProviderLogo providerId={provider.id} brandColor decorative size="small" />
+              <span>{provider.name}</span>
+            </button>
+          ))}
+        </div>
+        <p {...stylex.props(surface.emptyStateTitle)}>{t('settings.memory.emptyState.title')}</p>
+        <p {...stylex.props(surface.emptyStateDescription)}>
+          {probing
+            ? t('settings.memory.everme.checking')
+            : t('settings.memory.emptyState.description')}
+        </p>
+        <div {...stylex.props(surface.emptyStateAction)}>
+          <Button type="button" size="small" variant="secondary" disabled={!canAdd} onClick={onAdd}>
+            <Plus {...stylex.props(catalog.icon)} />
+            {t('settings.memory.add')}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Unified list of configured memories on a machine (Global items + Role-scoped items). */
 export function MemoryConfiguredList({
   machineId,
@@ -912,37 +962,12 @@ function MachineMemories({
       {searchable ? <MemorySearch value={query} onChange={setQuery} /> : null}
 
       {items.length === 0 ? (
-        <div {...stylex.props(settingsRecordsCard)}>
-          <div {...stylex.props(surface.emptyState)}>
-            <div
-              {...stylex.props(styles.emptyProviders)}
-              aria-label={t('settings.memory.supportedProviders')}
-            >
-              {MEMORY_PROVIDERS.map((provider) => (
-                <button
-                  key={provider.id}
-                  type="button"
-                  disabled={!canOpenDialog}
-                  onClick={() => setDialog({ kind: 'add', providerId: provider.id })}
-                  {...stylex.props(
-                    styles.providerChip,
-                    !canOpenDialog && styles.providerChipDisabled
-                  )}
-                >
-                  <MemoryProviderLogo providerId={provider.id} brandColor decorative size="small" />
-                  <span>{provider.name}</span>
-                </button>
-              ))}
-            </div>
-            <p {...stylex.props(surface.emptyStateTitle)}>{t('settings.memory.emptyState.title')}</p>
-            <p {...stylex.props(surface.emptyStateDescription)}>
-              {probing
-                ? t('settings.memory.everme.checking')
-                : t('settings.memory.emptyState.description')}
-            </p>
-            <div {...stylex.props(surface.emptyStateAction)}>{addButton}</div>
-          </div>
-        </div>
+        <MemoryEmptyState
+          probing={probing}
+          canAdd={canOpenDialog}
+          onSelectProvider={(providerId) => setDialog({ kind: 'add', providerId })}
+          onAdd={() => setDialog({ kind: 'add' })}
+        />
       ) : shownItems.length === 0 ? (
         <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
       ) : (
@@ -969,9 +994,7 @@ function MachineMemories({
           controllers={controllers}
           associations={associations.entries}
           agentConfigs={agentConfigs}
-          initialProviderId={
-            dialog.kind === 'edit' ? dialog.entry.providerId : dialog.providerId
-          }
+          initialProviderId={dialog.kind === 'edit' ? dialog.entry.providerId : dialog.providerId}
           entry={dialog.kind === 'edit' ? dialog.entry : undefined}
           onClose={() => setDialog(null)}
           onRefresh={() => setRefreshToken((value) => value + 1)}

@@ -160,6 +160,12 @@ const styles = stylex.create({
     gap: space[1.5],
     minWidth: 0,
   },
+  railName: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.label,
+  },
   railMeta: {
     fontSize: '11px',
     lineHeight: 1.3,
@@ -491,9 +497,7 @@ export function MemoryProviderDialog({
                       </span>
                       <span {...stylex.props(styles.railText)}>
                         <span {...stylex.props(styles.railNameRow)}>
-                          <span {...stylex.props(surface.listRowLabel)}>
-                            {controller.provider.name}
-                          </span>
+                          <span {...stylex.props(styles.railName)}>{controller.provider.name}</span>
                           {active ? (
                             <span
                               aria-hidden="true"
