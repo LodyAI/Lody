@@ -178,6 +178,8 @@
   "e2ee.deviceIdentity.requestedAt": "请求时间：{{time}}",
   "e2ee.deviceIdentity.approvedAt": "批准于 {{time}}",
   "e2ee.deviceIdentity.note": "设备备注",
+  "e2ee.deviceIdentity.noteMarker": "备注",
+  "e2ee.deviceIdentity.noteHelp": "来自此工作区的备注，可能由其他成员或设备写入。",
   "e2ee.security.lastPersonalNoRecovery": "尚未设置恢复备份，移除此设备将导致该成员无法访问。",
   "e2ee.security.lastPersonalTitle": "移除最后一台个人设备？",
   "e2ee.security.lastPersonalWarning": "这是你最后一台个人设备，移除后需要通过恢复备份才能重新进入。",

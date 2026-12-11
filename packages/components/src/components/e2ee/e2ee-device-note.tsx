@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
+import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import {
@@ -17,7 +18,29 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
   },
+  marker: {
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+    marginInlineStart: '0.4em',
+    cursor: 'help',
+  },
 });
+
+export function E2eeNoteMarker() {
+  const { t } = useTranslation();
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <span data-testid="e2ee-note-marker" {...stylex.props(styles.marker)}>
+            {t('e2ee.deviceIdentity.noteMarker')}
+          </span>
+        }
+      />
+      <Tooltip.Content>{t('e2ee.deviceIdentity.noteHelp')}</Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
 
 /** A requested name as every approval surface shows it, which is also what its note keeps. */
 export const useRequestedDeviceName = () => {
@@ -62,6 +85,7 @@ export function E2eeDeviceNoteIdentity(props: {
     <div data-testid="e2ee-device-note-identity" {...stylex.props(styles.identity)}>
       <span dir="auto" {...stylex.props(styles.name)}>
         {label ?? type}
+        {note?.label && label === note.label && <E2eeNoteMarker />}
       </span>
       <span {...stylex.props(styles.detail)}>
         {[

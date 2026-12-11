@@ -2407,6 +2407,44 @@ describe('authorized device identities', () => {
     }
   });
 
+  it('marks a name read from a workspace note as unverified and never marks local facts', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const base = { cryptoUserId: 'owner-a', mayRevoke: true, kind: 'personal' as const };
+    const noted = { ...base, key: 'bb'.repeat(32), deviceId: 'bb'.repeat(16), self: false };
+    const own = { ...base, key: 'aa'.repeat(32), deviceId: 'aa'.repeat(16), self: true };
+    try {
+      await act(async () =>
+        root.render(
+          <E2eeDevicesPanel
+            state={{
+              epoch: 1,
+              rotationRequired: false,
+              updatePending: false,
+              mayRotate: true,
+              devices: [own, noted],
+            }}
+            notes={new Map([[noted.deviceId, { label: 'Forged name' }]])}
+            localLabel="Synthetic laptop"
+            onRevoke={() => {}}
+            onRetry={() => {}}
+          />
+        )
+      );
+      const rows = Array.from(container.querySelectorAll('p')).filter((row) =>
+        /Forged name|Synthetic laptop/.test(row.textContent ?? '')
+      );
+      expect(rows.map((row) => row.textContent)).toEqual([
+        expect.stringContaining('Synthetic laptop'),
+        expect.stringContaining('Forged name'),
+      ]);
+      expect(rows[0]?.querySelector('[data-testid="e2ee-note-marker"]')).toBeNull();
+      expect(rows[1]?.querySelector('[data-testid="e2ee-note-marker"]')).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('fills this device from local facts and machine rows from the machine directory only', async () => {
     const container = document.createElement('div');
     const root = createRoot(container);

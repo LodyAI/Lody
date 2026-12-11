@@ -55,6 +55,8 @@
   "e2ee.deviceIdentity.requestedAt": "Solicitado: {{time}}",
   "e2ee.deviceIdentity.approvedAt": "Aprobado: {{time}}",
   "e2ee.deviceIdentity.note": "Nota del dispositivo",
+  "e2ee.deviceIdentity.noteMarker": "nota",
+  "e2ee.deviceIdentity.noteHelp": "Leído de una nota de este espacio de trabajo. Otro miembro o dispositivo pudo escribirla.",
   "e2ee.security.lastPersonalNoRecovery": "No hay copia de recuperación. Eliminar este dispositivo bloqueará a este miembro.",
   "e2ee.security.lastPersonalTitle": "¿Eliminar tu último dispositivo personal?",
   "e2ee.security.lastPersonalWarning": "Es tu último dispositivo personal. Necesitarás una copia de recuperación para volver a entrar.",

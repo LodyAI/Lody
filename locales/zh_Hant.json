@@ -289,6 +289,8 @@
   "e2ee.deviceIdentity.requestedAt": "請求時間：{{time}}",
   "e2ee.deviceIdentity.approvedAt": "批准於 {{time}}",
   "e2ee.deviceIdentity.note": "裝置備註",
+  "e2ee.deviceIdentity.noteMarker": "備註",
+  "e2ee.deviceIdentity.noteHelp": "來自此工作區的備註，可能由其他成員或裝置寫入。",
   "e2ee.security.lastPersonalNoRecovery": "尚未設定還原備份，移除此裝置將導致該成員無法存取。",
   "e2ee.security.lastPersonalTitle": "要移除最後一台個人裝置嗎？",
   "e2ee.security.lastPersonalWarning": "這是您最後一部個人裝置，移除後需透過還原備份才能重新進入。",
