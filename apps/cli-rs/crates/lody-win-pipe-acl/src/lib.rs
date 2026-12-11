@@ -123,11 +123,14 @@ mod win32_acl {
         // SAFETY: Querying required buffer length with null buffer and zero length.
         let probe_ok =
             unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
-        if probe_ok != 0 || needed == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
-                return Err(err);
-            }
+        if probe_ok != 0 {
+            return Err(io::Error::other(
+                "GetTokenInformation zero-byte probe succeeded unexpectedly",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+            return Err(err);
         }
 
         let word_len = (needed as usize).div_ceil(size_of::<usize>());
@@ -164,15 +167,22 @@ mod win32_acl {
         while len < 512 && unsafe { *sid_wstr.add(len) } != 0 {
             len += 1;
         }
+        if len == 512 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SID returned by ConvertSidToStringSidW exceeds 512 UTF-16 code units without NUL terminator",
+            ));
+        }
         // SAFETY: `sid_wstr` is valid for `len` `u16` code units while `sid_guard` is alive.
         let wide_slice = unsafe { core::slice::from_raw_parts(sid_wstr, len) };
-        drop(sid_guard);
-        String::from_utf16(wide_slice).map_err(|e| {
+        let result = String::from_utf16(wide_slice).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid UTF-16 SID returned by ConvertSidToStringSidW: {e}"),
             )
-        })
+        });
+        drop(sid_guard);
+        result
     }
 
     pub fn create_owner_only_named_pipe_impl(
