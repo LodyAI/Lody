@@ -1312,7 +1312,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2888,7 +2888,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2908,7 +2908,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee-core"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2973,7 +2973,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -2985,7 +2985,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch-loro"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "loro",
  "loro-json-patch",
@@ -3012,7 +3012,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-client"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3028,7 +3028,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-engine"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "base64 0.22.1",
  "fast2s",
@@ -3061,7 +3061,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-ports"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3071,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-storage"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "getrandom 0.3.4",
  "loro-repo-types",
@@ -3083,7 +3083,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-types"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=9e550bb3674f6cd88d90e52b6d283d11c0716818#9e550bb3674f6cd88d90e52b6d283d11c0716818"
+source = "git+https://github.com/loro-dev/loro-repo?rev=0ef813681d2119416be2cd7d9da948caaa5c2de3#0ef813681d2119416be2cd7d9da948caaa5c2de3"
 dependencies = [
  "loro-json-patch",
  "loro-repo-ports",
@@ -3361,7 +3361,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3775,7 +3775,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4159,7 +4159,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4217,7 +4217,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4238,7 +4238,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4836,7 +4836,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5665,7 +5665,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -309,6 +309,7 @@ impl LoroE2eeRuntimeEngine {
 
         let (genesis_hash, device_id, member_id, installed_epochs, ledger_snap, checkpoint, safety) =
             if let Some(rt) = runtime {
+                let ledger_res = rt.inspect_verified_ledger().await;
                 let scope = rt.scope().await;
                 let dev_id = rt.device_id().await;
                 let mem_id = rt.member_id().await;
@@ -331,11 +332,16 @@ impl LoroE2eeRuntimeEngine {
                     }
                 }
 
-                let ledger_res = rt.inspect_verified_ledger().await;
                 let ledger_snap = match ledger_res {
                     Ok(snap) => Some(snap),
                     Err(RuntimeError::PendingWipe { reason }) => {
-                        flags.pending_wipe = Some(reason);
+                        if let Some(wiped) = safety.wiped_reason {
+                            flags.revoked_reason = Some(wiped);
+                        } else if safety.pending_wipe.is_some() {
+                            flags.pending_wipe = Some(reason);
+                        } else {
+                            flags.revoked_reason = Some(reason);
+                        }
                         None
                     }
                     Err(RuntimeError::UpgradeRequired {
@@ -357,7 +363,10 @@ impl LoroE2eeRuntimeEngine {
                     && (!is_locked || dev_id.is_some() || persisted_ckpt.is_some()))
                     || has_stored_row;
                 flags.locked = is_locked;
-                if let Some(ref wipe) = safety.pending_wipe {
+                if let Some(reason) = safety.wiped_reason {
+                    flags.revoked_reason = Some(reason);
+                    flags.pending_wipe = None;
+                } else if let Some(ref wipe) = safety.pending_wipe {
                     flags.pending_wipe = Some(wipe.reason);
                 }
                 if let Some(halt) = safety.upgrade_halts.first() {
@@ -369,7 +378,7 @@ impl LoroE2eeRuntimeEngine {
                         halt.detail
                     ));
                 }
-                flags.revoked_reason = revoked_reason;
+                flags.revoked_reason = flags.revoked_reason.or(revoked_reason);
                 flags.awaiting_approval_channel = pending_channel.clone();
 
                 if let Some(ref snap) = ledger_snap {
@@ -385,7 +394,7 @@ impl LoroE2eeRuntimeEngine {
                         flags.awaiting_keys = true;
                         let rt_grace_deadline_ms = if rt_grace_deadline_ms.is_none()
                             && !is_locked
-                            && safety.pending_wipe.is_none()
+                            && safety.effective_wipe_reason().is_none()
                             && safety.upgrade_halts.is_empty()
                         {
                             drop(rt.sync_keyring().await);
@@ -445,8 +454,10 @@ impl LoroE2eeRuntimeEngine {
                     flags.sealing_held = true;
                     flags.write_grace_deadline_ms = None;
                 }
-                flags.receiving_held =
-                    flags.upgrade_required || flags.pending_wipe.is_some() || flags.locked;
+                flags.receiving_held = flags.upgrade_required
+                    || flags.pending_wipe.is_some()
+                    || flags.revoked_reason.is_some()
+                    || flags.locked;
 
                 (
                     scope.map(|s| hex::encode(s.group_id)),
@@ -1492,12 +1503,12 @@ impl LoroE2eeRuntimeEngine {
 
     async fn handle_complete_pending_wipe(&self, workspace_id: &WorkspaceId) -> PortResult<Value> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let mut pending_reason = rt.safety_flags().await.pending_wipe.map(|w| w.reason);
+        let mut pending_reason = rt.safety_flags().await.effective_wipe_reason();
         if pending_reason.is_none()
             && let Some(scope) = rt.scope().await
             && let Ok(Some(stored)) = self.store.load(&scope).await
         {
-            pending_reason = stored.safety_flags.pending_wipe.map(|w| w.reason);
+            pending_reason = stored.safety_flags.effective_wipe_reason();
         }
         rt.complete_pending_wipe()
             .await
@@ -1692,7 +1703,23 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
                 let rt = self
                     .resolve_runtime_for_command(workspace_id, Some(gid))
                     .await?;
-                let safety = rt.safety_flags().await;
+                let mut safety = rt.safety_flags().await;
+                if let Some(scope) = rt.scope().await
+                    && let Ok(Some(stored)) = self.store.load(&scope).await
+                {
+                    safety.merge_from_persisted(stored.safety_flags);
+                }
+                if let Some(reason) = safety.wiped_reason {
+                    drop(rt.complete_pending_wipe().await);
+                    let mut guard = self.workspaces.lock().await;
+                    if let Some(entry) = guard.get_mut(workspace_id) {
+                        entry.revoked_reason.get_or_insert(reason);
+                    }
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        format!("{E2EE_REASON_REVOKED}{}", reason.as_str()),
+                    ));
+                }
                 if let Some(wipe) = &safety.pending_wipe {
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
@@ -1726,8 +1753,21 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
                         "e2ee workspace is locked or uninitialized",
                     )),
                     Err(RuntimeError::PendingWipe { reason }) => {
-                        self.mark_pending_wipe(workspace_id, reason).await;
-                        Err(map_runtime_err(&RuntimeError::PendingWipe { reason }))
+                        if let Some(wiped) = rt.safety_flags().await.wiped_reason {
+                            let mut guard = self.workspaces.lock().await;
+                            if let Some(entry) = guard.get_mut(workspace_id) {
+                                entry.revoked_reason.get_or_insert(wiped);
+                            }
+                            let msg = format!("{E2EE_REASON_REVOKED}{}", wiped.as_str());
+                            self.emit_state(E2eeState::PinRejected {
+                                workspace_id: workspace_id.clone(),
+                                reason: msg.clone(),
+                            });
+                            Err(PortError::new(PortErrorKind::Forbidden, msg))
+                        } else {
+                            self.mark_pending_wipe(workspace_id, reason).await;
+                            Err(map_runtime_err(&RuntimeError::PendingWipe { reason }))
+                        }
                     }
                     Err(err) => Err(self.handle_runtime_err(workspace_id, err)),
                 }

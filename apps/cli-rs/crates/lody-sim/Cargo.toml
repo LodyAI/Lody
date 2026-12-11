@@ -24,7 +24,7 @@ lody-app.workspace = true
 lody-engine.workspace = true
 lody-runtime.workspace = true
 loro.workspace = true
-loro-e2ee = { workspace = true, features = ["sqlite"] }
+loro-e2ee = { workspace = true, features = ["sqlite", "test-utils"] }
 loro-e2ee-core.workspace = true
 loro-repo-client.workspace = true
 parking_lot.workspace = true

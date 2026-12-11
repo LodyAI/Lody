@@ -649,7 +649,11 @@ fn handle_client_request(
             })
         }
         ClientRequest::KeyringClear { namespace } => {
-            g.keyring.clear_namespace(&namespace);
+            if g.keyring.is_receiving_held(&namespace) {
+                g.keyring.clear_namespace_keys(&namespace);
+            } else {
+                g.keyring.clear_namespace(&namespace);
+            }
             g.active_writer.remove(&namespace);
             g.keyring_ops.push(format!("clear:{namespace}"));
             Ok(RpcResult::Ack {

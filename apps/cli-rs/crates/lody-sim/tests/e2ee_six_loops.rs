@@ -1441,12 +1441,14 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .exec_e2ee(&ws, "unlock", json!({}))
         .await
         .expect_err("B unlock after wipe fails");
-    assert_eq!(b_unlock_after.kind, PortErrorKind::NotFound);
+    assert_eq!(b_unlock_after.kind, PortErrorKind::Forbidden);
+    assert!(b_unlock_after.message.starts_with(E2EE_REASON_PENDING_WIPE));
     let c_unlock_after = member_c
         .exec_e2ee(&ws, "unlock", json!({}))
         .await
         .expect_err("C unlock after wipe fails");
-    assert_eq!(c_unlock_after.kind, PortErrorKind::NotFound);
+    assert_eq!(c_unlock_after.kind, PortErrorKind::Forbidden);
+    assert!(c_unlock_after.message.starts_with(E2EE_REASON_PENDING_WIPE));
     let wiped_b_row = peer_b
         .store
         .load(&CustodyScope {
@@ -1459,6 +1461,14 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     assert!(wiped_b_row.custody_blob.is_empty());
     assert!(wiped_b_row.ledger_checkpoint_cbor.is_empty());
     assert!(wiped_b_row.safety_flags.pending_wipe.is_none());
+    assert_eq!(
+        wiped_b_row.safety_flags.wiped_reason,
+        Some(loro_e2ee::WipeReason::DeviceRevoked)
+    );
+    assert_eq!(
+        wiped_b_row.safety_flags.effective_wipe_reason(),
+        Some(loro_e2ee::WipeReason::DeviceRevoked)
+    );
 
     // 2. Red Line 3: Append signed DeclareCapabilities([1, 2, 99]) record at exact (pos, head) -> physical upgrade_required halt!
     let page = cloud
