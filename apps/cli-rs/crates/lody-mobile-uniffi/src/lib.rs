@@ -3,6 +3,7 @@
 
 pub mod callbacks;
 pub mod command_json;
+pub mod today;
 pub mod types;
 
 pub use callbacks::{
@@ -10,6 +11,14 @@ pub use callbacks::{
 };
 pub use command_json::{
     MOBILE_JSON_SCHEMA_VERSION, MobileJsonCommandEnvelope, MobileJsonReplyEnvelope,
+};
+pub use today::{
+    MobileTodayAppendSessionResult, MobileTodayBreadcrumb, MobileTodayCommand,
+    MobileTodayCommandResult, MobileTodayDatesChangedEvent, MobileTodayEvent,
+    MobileTodayEventListener, MobileTodayExtractResult, MobileTodayFocusIntent,
+    MobileTodayListDatesResult, MobileTodayMention, MobileTodayPageSnapshotPayload,
+    MobileTodayPasteKind, MobileTodayRow, MobileTodaySetTodoState, MobileTodaySubtreePayload,
+    MobileTodaySyncState, MobileTodayTodoState,
 };
 pub use types::{
     MobileCatalogEvent, MobileClientConfig, MobileClientError, MobileClientEvent,
@@ -94,6 +103,7 @@ pub struct MobileLodyClient {
     client_port: RwLock<Option<Arc<dyn LodyClientPort>>>,
     tokio_runtime: tokio::runtime::Runtime,
     state: Mutex<ClientLifecycleState>,
+    today: Arc<today::MobileTodayState>,
 }
 
 /// Constructs a [`MobileLodyClient`] facade instance for the configured server profile.
@@ -129,15 +139,19 @@ pub fn create_mobile_lody_client(
             MobileClientError::internal(format!("failed to initialize tokio runtime: {err}"))
         })?;
 
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::default());
+    let today = Arc::new(today::MobileTodayState::new(Arc::clone(&clock)));
+
     Ok(Arc::new(MobileLodyClient {
         server_id,
         base_data_dir: PathBuf::from(config.base_data_dir),
         read_only_offline: config.read_only_offline,
-        clock: Arc::new(VirtualClock::default()),
+        clock,
         e2ee_stub: Arc::new(PlaintextStubE2eeEngine::new()),
         client_port: RwLock::new(None),
         tokio_runtime,
         state: Mutex::new(ClientLifecycleState::new(initial_workspace_id)),
+        today,
     }))
 }
 
@@ -539,6 +553,7 @@ impl MobileLodyClient {
         if let Some(port) = attached_port {
             self.tokio_runtime.block_on(port.stop())?;
         }
+        self.today.close_all();
         if let Some(listener) = listener {
             listener.on_client_event(MobileClientEvent {
                 seq,
