@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ShieldAlert } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -8,7 +8,11 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { E2eeManagementState } from '@lody/platform';
 import { shortE2eeDeviceId } from '@lody/shared/e2ee-device-notes';
 import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
-import { dismissE2eeDeviceAlerts, newE2eeDeviceAlerts } from '@/lib/e2ee-new-device-alert';
+import {
+  dismissE2eeDeviceAlerts,
+  newE2eeDeviceAlerts,
+  type NewDeviceAlert,
+} from '@/lib/e2ee-new-device-alert';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { subscribeE2eeLedgerChanges } from '../providers/e2ee-runtime-notifications';
 
@@ -47,12 +51,11 @@ export function E2eeNewDeviceNotice({
       stop();
     };
   }, [read, runtime, accountId, workspaceId]);
-  const alerts = useMemo(
-    () => (devices ? newE2eeDeviceAlerts(localStorage, accountId, workspaceId, devices) : []),
-    // `revision` re-reads storage after a dismissal.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [devices, accountId, workspaceId, revision]
-  );
+  const [alerts, setAlerts] = useState<NewDeviceAlert[]>([]);
+  // The first look writes the baseline, so this is an effect rather than a render read.
+  useEffect(() => {
+    setAlerts(devices ? newE2eeDeviceAlerts(localStorage, accountId, workspaceId, devices) : []);
+  }, [devices, accountId, workspaceId, revision]);
   const dismiss = useCallback(() => {
     dismissE2eeDeviceAlerts(
       localStorage,

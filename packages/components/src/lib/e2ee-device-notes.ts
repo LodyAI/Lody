@@ -65,6 +65,8 @@ export async function rememberE2eeFirstApproval(
   deviceId: string | undefined
 ): Promise<void> {
   const at = Date.now();
+  // Synchronously, so the admission can never be seen before this approval is known.
+  if (deviceId) markE2eeDeviceSelfApproved(localStorage, workspaceId, deviceId);
   const state = await runtime.managementState?.(workspaceId).catch(() => undefined);
   if (state && !state.devices.some((device) => device.deviceId === deviceId))
     rememberE2eeDeviceApproval([{ workspaceId, deviceId }], undefined, at);
