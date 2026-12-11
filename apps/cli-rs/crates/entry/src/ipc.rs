@@ -225,11 +225,17 @@ pub(crate) fn send_ndjson_response_frame(
     }
 }
 
-pub(crate) fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> axum::response::Response {
+pub(crate) fn session_control_ok(
+    headers: &HeaderMap,
+    responses: &[Value],
+) -> axum::response::Response {
     if wants_ndjson(headers) {
         ndjson_frames(responses).into_response()
     } else {
-        Json(lody_wire::SessionControlHttpResponse::new(responses.to_vec())).into_response()
+        Json(lody_wire::SessionControlHttpResponse::new(
+            responses.to_vec(),
+        ))
+        .into_response()
     }
 }
 
@@ -780,7 +786,8 @@ async fn handle_session_control(
                         Ok(outcome) => {
                             let val = format_acp_binary_install_response(&machine_id, &outcome);
                             send_ndjson_response_frame(&tx, &val);
-                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
+                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                                .log_trace_if_err("ipc.ndjson_complete_send");
                         }
                         Err(err) => {
                             let val = json!({
@@ -791,7 +798,8 @@ async fn handle_session_control(
                                 "error": err.to_string(),
                             });
                             send_ndjson_response_frame(&tx, &val);
-                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
+                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                                .log_trace_if_err("ipc.ndjson_complete_send");
                         }
                     }
                 });
@@ -907,7 +915,8 @@ async fn handle_session_control(
                         }),
                     };
                     send_ndjson_response_frame(&tx, &final_val);
-                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
+                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                        .log_trace_if_err("ipc.ndjson_complete_send");
                 });
                 (
                     StatusCode::OK,
@@ -1125,7 +1134,8 @@ async fn handle_session_control(
                         }),
                     };
                     send_ndjson_response_frame(&tx, &final_val);
-                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
+                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                        .log_trace_if_err("ipc.ndjson_complete_send");
                 });
                 (
                     StatusCode::OK,
@@ -1490,8 +1500,10 @@ pub async fn serve_local_daemon_with_remote_sync(
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     let control_listener = UnixListener::bind(&control_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600)).log_debug_if_err("ipc.chmod_probe");
-    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600)).log_debug_if_err("ipc.chmod_control");
+    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600))
+        .log_debug_if_err("ipc.chmod_probe");
+    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600))
+        .log_debug_if_err("ipc.chmod_control");
 
     let shutdown = Arc::new(Notify::new());
     let token = service.ids().next_secret_hex();
@@ -1660,7 +1672,8 @@ pub async fn serve_local_daemon_with_remote_sync(
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     fs::write(&tmp_file, raw_meta)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    fs::set_permissions(&tmp_file, fs::Permissions::from_mode(0o600)).log_debug_if_err("ipc.chmod_meta");
+    fs::set_permissions(&tmp_file, fs::Permissions::from_mode(0o600))
+        .log_debug_if_err("ipc.chmod_meta");
     fs::rename(&tmp_file, &run_file)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     ipc_span("daemon_started", &machine_id).in_scope(|| {
@@ -1702,6 +1715,10 @@ pub async fn serve_local_daemon_with_remote_sync(
         .route(
             "/machine-rpc",
             post(crate::machine_rpc_ipc::handle_machine_rpc),
+        )
+        .route(
+            "/e2ee-remote-rpc",
+            post(crate::machine_rpc_ipc::handle_e2ee_remote_rpc),
         )
         .route("/session-control", post(handle_session_control))
         .route("/mcp-control", post(handle_mcp_control))
@@ -1938,7 +1955,9 @@ pub fn send_unix_http_with_headers(
             reader.read_exact(&mut buf)?;
             acc.extend_from_slice(&buf);
             let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).log_trace_if_err("ipc.chunked_crlf");
+            reader
+                .read_exact(&mut crlf)
+                .log_trace_if_err("ipc.chunked_crlf");
         }
         acc
     } else if let Some(n) = content_len {

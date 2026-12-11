@@ -237,7 +237,8 @@ fn compose_runtime(
         ids,
     })
     .with_data_dir(effective_data_dir.clone())
-    .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>);
+    .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>)
+    .with_sorbet_control(Arc::new(lody_agent::UnavailableSorbetControl));
 
     if let Some(exe) = exe_for_mcp {
         runtime = runtime.with_mcp_stdio_mount_builder(Arc::new(move |sid, ws, mid, cwd| {
@@ -513,6 +514,14 @@ fn main() -> ExitCode {
                     .clone()
                     .unwrap_or_else(|| effective_data_dir.clone());
                 let remote_sync = build_remote_sync_bridge(&host_env, &effective_data_dir);
+                if let Err(err) = runtime.start_sorbet_store_mirror().await
+                    && err.kind != PortErrorKind::CapabilityUnavailable
+                {
+                    lody_telemetry::tracing::warn!(
+                        error = %err.message,
+                        "failed to start sorbet store mirror subscription"
+                    );
+                }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
                 serve_local_daemon_with_remote_sync(
                     &effective_data_dir,

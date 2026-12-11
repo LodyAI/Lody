@@ -10,25 +10,23 @@ pub use lody_ports::{
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary, AcpPromptBlock,
     AcpProtocolVersion, AcpSessionMonitorSnapshot, AgentConfigRecord, AnchorSyncStatus,
-    AutomationActivityCursor,
-    AutomationActivityPage, AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord,
-    BackendProfile, BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
-    BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
-    ClockPort, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
-    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition,
-    FileSearchResult,
-    HistoryBlock, HistoryTurnRecord, IdGeneratorPort, InboxCategory, LocalImageSource,
-    LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
-    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo,
-    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    LODY_MACHINE_MONITOR_STATE_TTL_MS, MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand,
-    MachineId, MachineIdentityRestoreOutcome, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar,
-    McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine,
-    MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
-    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
-    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    AutomationActivityCursor, AutomationActivityPage, AutomationRegistrationInput,
+    AutomationRunInput, AutomationWaitRecord, BackendProfile, BranchListPage, BranchListQuery,
+    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
+    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, ClockPort, CustomCommandSpec,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
+    EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
+    HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
+    LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
+    LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
+    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineId,
+    MachineIdentityRestoreOutcome, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
+    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
+    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
+    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
@@ -807,6 +805,20 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteE2eeRpcEnvelope {
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub request_id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+    pub requester_device_id_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_intent: Option<String>,
+}
+
 pub trait ApplicationService: Send + Sync {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse>;
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse>;
@@ -904,5 +916,8 @@ pub trait ApplicationService: Send + Sync {
     }
     fn ids(&self) -> Arc<dyn IdGeneratorPort> {
         Arc::new(SequentialIdGenerator::default())
+    }
+    fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("e2eeRemoteRpc"))
     }
 }

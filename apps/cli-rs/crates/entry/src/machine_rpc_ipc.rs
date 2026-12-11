@@ -7,8 +7,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use lody_app::{
-    AppCommand, ErrorCode, LoroPendingUserTurn, PortError, PortErrorKind, SessionId,
-    VerifiedPrincipal, WorkspaceId,
+    AppCommand, ErrorCode, LoroPendingUserTurn, PortError, PortErrorKind, RemoteE2eeRpcEnvelope,
+    SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_wire::{
     LocalMachineRpcOkResponse, MachineAcpBinaryStatusResponse, MachinePingResponse,
@@ -21,7 +21,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(crate) fn parse_dispatch_turn_payload(payload: &Value) -> Result<(String, LoroPendingUserTurn), (String, String, String)> {
+pub(crate) fn parse_dispatch_turn_payload(
+    payload: &Value,
+) -> Result<(String, LoroPendingUserTurn), (String, String, String)> {
     let sid_str = payload
         .get("sessionId")
         .and_then(Value::as_str)
@@ -274,11 +276,7 @@ pub(crate) async fn handle_machine_rpc(
                 .to_string();
             rpc_ok(MachinePingResponse::pong(st.machine_id.clone(), request_id))
         }
-        "machine/status" => rpc_ok(MachineStatusResponse::ok(
-            st.machine_id.clone(),
-            None,
-            None,
-        )),
+        "machine/status" => rpc_ok(MachineStatusResponse::ok(st.machine_id.clone(), None, None)),
         "machine/acp-binary-status" => {
             let agent_type = params
                 .get("agentType")
@@ -299,7 +297,9 @@ pub(crate) async fn handle_machine_rpc(
             })
             .await;
             match res {
-                Ok(Ok(status)) => rpc_ok(format_acp_binary_status_response(&st.machine_id, &status)),
+                Ok(Ok(status)) => {
+                    rpc_ok(format_acp_binary_status_response(&st.machine_id, &status))
+                }
                 Ok(Err(err)) => rpc_ok(MachineAcpBinaryStatusResponse {
                     kind: "machine/acp-binary-status_response".to_string(),
                     machine_id: st.machine_id.clone(),
@@ -387,6 +387,23 @@ pub(crate) async fn handle_machine_rpc(
             PortErrorKind::InvalidInput,
             format!("unsupported machine-rpc method '{other}'"),
         )),
+    }
+}
+
+pub(crate) async fn handle_e2ee_remote_rpc(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(envelope): Json<RemoteE2eeRpcEnvelope>,
+) -> impl IntoResponse {
+    if let Err(err) = check_token(&headers, &st.token) {
+        return err.into_response();
+    }
+    let service = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || service.execute_remote_e2ee_rpc(envelope)).await;
+    match res {
+        Ok(Ok(val)) => rpc_ok(val),
+        Ok(Err(err)) => rpc_port_err(&err),
+        Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
     }
 }
 

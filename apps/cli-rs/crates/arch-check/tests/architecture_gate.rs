@@ -245,7 +245,14 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     );
     allowed_internal.insert(
         "lody-runtime",
-        BTreeSet::from(["lody-app", "lody-kernel", "lody-ports", "lody-telemetry"]),
+        BTreeSet::from([
+            "lody-agent",
+            "lody-app",
+            "lody-core",
+            "lody-kernel",
+            "lody-ports",
+            "lody-telemetry",
+        ]),
     );
     allowed_internal.insert(
         "lody-entry",
