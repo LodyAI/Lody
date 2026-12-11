@@ -50,8 +50,8 @@ export function scriptApprovalItem(
 export const needsOwnerApproval = (item: ExecutionApprovalItem): string =>
   `${item.kind === 'mcp-stdio' ? `MCP server ${item.id}` : `The ${item.kind.slice(9)} script of ${item.id}`} was not run on ${hostname()}. Its owner approves the exact content in Settings > Machines.`;
 
-/** True when the machine may run `item`. A machine that does not own its Agents is not gated. */
+/** True when the machine may run `item`. Ordinary workspaces (`importsSharedAgents`) are not gated. */
 export const mayRunShared = (
   store: MachineAgentStore | undefined,
   item: ExecutionApprovalItem
-): boolean => !store || store.isExecutionApproved(item);
+): boolean => !store || store.importsSharedAgents || store.isExecutionApproved(item);
