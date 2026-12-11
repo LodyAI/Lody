@@ -1219,4 +1219,250 @@ mod tests {
         client.stop().expect("stop succeeds");
         assert!(*port.stopped.lock().expect("stopped lock"));
     }
+
+    struct SmokeAuthAccess;
+
+    #[async_trait::async_trait]
+    impl lody_core::AuthAndAccessPort for SmokeAuthAccess {
+        async fn verify_machine_access(
+            &self,
+            _check: &lody_ports::MachineAccessCheck,
+        ) -> lody_ports::PortResult<lody_ports::MachineAccessDecision> {
+            Ok(lody_ports::MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &lody_ports::MachineId,
+        ) -> lody_ports::PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> lody_ports::PortResult<Option<lody_ports::UserId>> {
+            Ok(Some(lody_ports::UserId("mobile-u1".to_string())))
+        }
+    }
+
+    struct SmokeStreamsTokens;
+
+    #[async_trait::async_trait]
+    impl lody_core::StreamsTokenPort for SmokeStreamsTokens {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> lody_ports::PortResult<lody_ports::StreamsSyncToken> {
+            Ok(lody_ports::StreamsSyncToken {
+                token: "tok".to_string(),
+                sync_url: "https://streams.invalid".to_string(),
+                expires_at_epoch_ms: 1_760_000_060_000,
+            })
+        }
+    }
+
+    struct SmokeBackend {
+        profile: lody_core::ServerProfile,
+        auth: SmokeAuthAccess,
+        streams: SmokeStreamsTokens,
+    }
+
+    impl lody_core::LodyControlBackend for SmokeBackend {
+        fn profile(&self) -> &lody_core::ServerProfile {
+            &self.profile
+        }
+
+        fn auth_and_access(&self) -> &dyn lody_core::AuthAndAccessPort {
+            &self.auth
+        }
+
+        fn streams_tokens(&self) -> &dyn lody_core::StreamsTokenPort {
+            &self.streams
+        }
+    }
+
+    #[test]
+    fn attach_client_port_wires_real_lody_client_runtime_smoke() {
+        use lody_client::{ClientStartConfig, LodyClientRuntime};
+        use lody_core::{
+            BackendCapabilities, BackendNetworkPolicy, ServerProfile, WellKnownDiscoveryDoc,
+        };
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RpcResult, ServerMessage, TxId, decode_json_body,
+            encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        let (repo_client, server_task) = rt.block_on(async {
+            let (client_io, server_io) = duplex(64 * 1024);
+            let task = tokio::spawn(async move {
+                let (mut reader, mut writer) = tokio::io::split(server_io);
+                let mut len_buf = [0u8; 4];
+                let mut tx = 1u64;
+                while reader.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; len];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                        continue;
+                    };
+                    tx += 1;
+                    let data = match env.request {
+                        ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(1),
+                            // Base64 encoding of [0x00, 0xFF, 0x42].
+                            bytes_b64: "AP9C".to_string(),
+                        },
+                        ClientRequest::FlockSubscribeChanges { .. }
+                        | ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                            sub_id: tx,
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(0),
+                            snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
+                        },
+                        ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(0),
+                            entries: Vec::new(),
+                        },
+                        ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(0),
+                            page: loro_repo_client::loro_repo_types::FlockReadPage {
+                                entries: Vec::new(),
+                                cursor: None,
+                                eof: true,
+                                examined_rows: 0,
+                                examined_bytes: 0,
+                            },
+                        },
+                        _ => RpcResult::Ack {
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(1),
+                        },
+                    };
+                    let msg = ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data,
+                    };
+                    if let Ok(frame) = encode_length_prefixed(&msg)
+                        && (writer.write_all(&frame).await.is_err()
+                            || writer.flush().await.is_err())
+                    {
+                        break;
+                    }
+                }
+            });
+            let client = RepoClient::new(
+                Box::new(FramedStreamTransport::new(client_io)),
+                ClientOptions::default(),
+            );
+            (client, task)
+        });
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-mobile-smoke".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+
+        let mobile_client = create_mobile_lody_client(test_config()).expect("create mobile client");
+        mobile_client
+            .start(
+                Box::new(MockAuthBridge {
+                    token: Some("mobile-token".to_string()),
+                }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .expect("mobile start");
+
+        let host_bridge = mobile_client
+            .host_bridge_adapter()
+            .expect("lock")
+            .expect("host bridge");
+        let runtime = Arc::new(LodyClientRuntime::with_plaintext_stub(
+            repo_client,
+            Arc::new(SmokeBackend {
+                profile: profile.clone(),
+                auth: SmokeAuthAccess,
+                streams: SmokeStreamsTokens,
+            }),
+            host_bridge,
+            Arc::new(VirtualClock::default()),
+        ));
+
+        rt.block_on(runtime.start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: PathBuf::from("/tmp/lody-mobile-smoke"),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        }))
+        .expect("runtime start");
+
+        mobile_client
+            .attach_client_port(Arc::clone(&runtime) as Arc<dyn LodyClientPort>)
+            .expect("attach LodyClientRuntime");
+
+        mobile_client
+            .verify_plaintext_workspace("ws-smoke".to_string())
+            .expect("pin mobile stub");
+        let _pin_reply = mobile_client
+            .execute_json(
+                r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"pin_security_mode","workspace_id":"ws-smoke","payload":{"mode":"plaintext"}}}"#
+                    .to_string(),
+            )
+            .expect("pin runtime");
+        let _active_reply = mobile_client
+            .execute_json(
+                r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"set_active","workspace_id":"ws-smoke","payload":{}}}"#
+                    .to_string(),
+            )
+            .expect("set active");
+        let reply = mobile_client
+            .execute_json(
+                r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"list_sessions","workspace_id":"ws-smoke","payload":{}}}"#
+                    .to_string(),
+            )
+            .expect("list sessions");
+        assert!(reply.contains("ws-smoke"));
+
+        let opened = mobile_client
+            .open_external_doc("ws-smoke".to_string(), "today-u1-2026-12-11".to_string())
+            .expect("open external doc via LodyClientRuntime");
+        assert_eq!(opened.snapshot_bytes, vec![0x00, 0xFF, 0x42]);
+
+        mobile_client
+            .apply_external_doc_update(opened.handle_id.clone(), vec![0x11, 0x22])
+            .expect("apply external doc update");
+        mobile_client
+            .close_external_doc(opened.handle_id)
+            .expect("close external doc");
+        mobile_client.stop().expect("stop mobile client");
+        server_task.abort();
+    }
 }

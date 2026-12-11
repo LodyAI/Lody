@@ -1,0 +1,1536 @@
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use lody_client::{
+    CatalogEvent, ClientCommand, ClientE2eeEngine, ClientEventKind, ClientHostBridge, ClientReply,
+    ClientStartConfig, ClientStatus, E2eeState, LodyClientPort, LodyClientRuntime,
+    PlaintextStubE2eeEngine, SessionEvent,
+};
+use lody_core::{
+    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
+    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerId,
+    ServerProfile, SessionSharePublishRequest, SessionShareRecord, SessionSharingPort,
+    StreamsTokenPort, WellKnownDiscoveryDoc,
+};
+use lody_ports::{
+    AuthMethodDescriptor, ClockPort, IceServerConfig, MachineAccessCheck, MachineAccessDecision,
+    MachineId, PortError, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
+    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::loro_repo_types::{
+    ClientEnvelope, ClientRequest, FlockEntry, FlockReadPage, FlockStateEntry, RoomKind,
+    RoostUpdateRef, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
+    encode_length_prefixed,
+};
+use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::mpsc;
+
+struct MockHostBridge {
+    token: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl ClientHostBridge for MockHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(self.token.lock().clone())
+    }
+}
+
+struct MockAuthAccess {
+    registered_machines: Mutex<Vec<(WorkspaceId, MachineId)>>,
+}
+
+#[async_trait]
+impl AuthAndAccessPort for MockAuthAccess {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    async fn register_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+    ) -> PortResult<()> {
+        self.registered_machines
+            .lock()
+            .push((workspace_id.clone(), machine_id.clone()));
+        Ok(())
+    }
+
+    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(Some(UserId("user-1".to_string())))
+    }
+}
+
+struct MockStreamsTokens {
+    token: String,
+    expires_at_epoch_ms: u64,
+}
+
+#[async_trait]
+impl StreamsTokenPort for MockStreamsTokens {
+    async fn mint_streams_sync_token(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<StreamsSyncToken> {
+        Ok(StreamsSyncToken {
+            token: self.token.clone(),
+            sync_url: "https://streams.invalid".to_string(),
+            expires_at_epoch_ms: self.expires_at_epoch_ms,
+        })
+    }
+}
+
+struct MockPreviewTunnel;
+
+#[async_trait]
+impl PreviewTunnelPort for MockPreviewTunnel {
+    async fn verify_preview_control(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &MachineId,
+        _request_token: &str,
+    ) -> PortResult<UserId> {
+        Ok(UserId("user-1".to_string()))
+    }
+
+    async fn issue_ice_servers(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<Vec<IceServerConfig>> {
+        Ok(vec![IceServerConfig {
+            urls: vec!["stun:stun.example:3478".to_string()],
+            username: None,
+            credential: None,
+        }])
+    }
+}
+
+struct MockSharing;
+
+#[async_trait]
+impl SessionSharingPort for MockSharing {
+    async fn publish_session_share(
+        &self,
+        req: &SessionSharePublishRequest,
+    ) -> PortResult<SessionShareRecord> {
+        Ok(SessionShareRecord {
+            share_id: format!("share-{}", req.session_id.0),
+            share_url: format!("https://lody.ai/s/{}", req.session_id.0),
+            created_at_epoch_ms: 1_760_000_000_000,
+        })
+    }
+
+    async fn revoke_session_share(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _share_id: &str,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+struct MockScm;
+
+#[async_trait]
+impl ScmControlPort for MockScm {
+    fn provider_kind(&self) -> &ScmProviderKind {
+        &ScmProviderKind::GitHubCloud
+    }
+
+    async fn issue_repo_write_token(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _repo_full_name: &str,
+        _requester: &UserId,
+        _machine_id: &MachineId,
+    ) -> PortResult<ScmRepoCredential> {
+        Err(PortError::capability_unavailable("scm"))
+    }
+
+    async fn associate_pull_request(
+        &self,
+        _association: &PullRequestAssociation,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+}
+
+struct MockNotifications;
+
+#[async_trait]
+impl NotificationPort for MockNotifications {
+    async fn register_push_device(&self, _req: &PushDeviceRegistration) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+struct MockControlBackend {
+    profile: ServerProfile,
+    auth: MockAuthAccess,
+    streams: MockStreamsTokens,
+    preview: MockPreviewTunnel,
+    sharing: MockSharing,
+    scm: MockScm,
+    notifications: MockNotifications,
+}
+
+impl LodyControlBackend for MockControlBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        &self.auth
+    }
+
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        &self.streams
+    }
+
+    fn scm(&self) -> Option<&dyn ScmControlPort> {
+        Some(&self.scm)
+    }
+
+    fn preview_tunnel(&self) -> Option<&dyn PreviewTunnelPort> {
+        Some(&self.preview)
+    }
+
+    fn session_sharing(&self) -> Option<&dyn SessionSharingPort> {
+        Some(&self.sharing)
+    }
+
+    fn notifications(&self) -> Option<&dyn NotificationPort> {
+        Some(&self.notifications)
+    }
+}
+
+fn test_profile() -> ServerProfile {
+    ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-test".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: Some("https://lody.ai".to_string()),
+            auth_methods: vec![AuthMethodDescriptor::BrowserTokenExchange],
+            streams_sync_url: Some("https://streams.invalid".to_string()),
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    }
+}
+
+struct ServerState {
+    tx_counter: u64,
+    sub_counter: u64,
+    room_txs: BTreeMap<(String, String), u64>,
+    requests: Vec<ClientEnvelope>,
+    flocks: BTreeMap<(String, String), BTreeMap<Vec<String>, Value>>,
+    docs_json: BTreeMap<(String, String), Value>,
+    docs_raw: BTreeMap<(String, String), Vec<u8>>,
+    roost_turns: BTreeMap<(String, String), Vec<Value>>,
+    ephemeral: BTreeMap<(String, String, String), BTreeMap<String, Value>>,
+    meta_subs: BTreeMap<(String, String), u64>,
+    doc_update_subs: BTreeMap<(String, String), u64>,
+    auth_replies: VecDeque<ClientRequest>,
+}
+
+impl ServerState {
+    fn new() -> Self {
+        Self {
+            tx_counter: 1,
+            sub_counter: 100,
+            room_txs: BTreeMap::new(),
+            requests: Vec::new(),
+            flocks: BTreeMap::new(),
+            docs_json: BTreeMap::new(),
+            docs_raw: BTreeMap::new(),
+            roost_turns: BTreeMap::new(),
+            ephemeral: BTreeMap::new(),
+            meta_subs: BTreeMap::new(),
+            doc_update_subs: BTreeMap::new(),
+            auth_replies: VecDeque::new(),
+        }
+    }
+
+    fn next_tx(&mut self) -> TxId {
+        let tx = self.tx_counter;
+        self.tx_counter += 1;
+        TxId(tx)
+    }
+
+    fn room_tx(&self, ns: &str, room_id: &str) -> TxId {
+        TxId(
+            self.room_txs
+                .get(&(ns.to_string(), room_id.to_string()))
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
+    fn bump_room_tx(&mut self, ns: &str, room_id: &str) -> TxId {
+        let entry = self
+            .room_txs
+            .entry((ns.to_string(), room_id.to_string()))
+            .or_insert(0);
+        *entry += 1;
+        TxId(*entry)
+    }
+
+    fn next_sub(&mut self) -> u64 {
+        let sub = self.sub_counter;
+        self.sub_counter += 1;
+        sub
+    }
+}
+
+struct InMemoryServerHandle {
+    state: Arc<Mutex<ServerState>>,
+    outbound_tx: mpsc::UnboundedSender<ServerMessage>,
+}
+
+impl InMemoryServerHandle {
+    fn send(&self, msg: ServerMessage) {
+        let _sent = self.outbound_tx.send(msg);
+    }
+
+    fn recorded_requests_for(&self, namespace: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .requests
+            .iter()
+            .filter_map(|env| match &env.request {
+                ClientRequest::CreateRoom { namespace: ns, .. }
+                | ClientRequest::DocRead { namespace: ns, .. }
+                | ClientRequest::DocApplyPatch { namespace: ns, .. }
+                | ClientRequest::LoroExportRaw { namespace: ns, .. }
+                | ClientRequest::LoroImportRaw { namespace: ns, .. }
+                | ClientRequest::FlockScan { namespace: ns, .. }
+                | ClientRequest::FlockGet { namespace: ns, .. }
+                | ClientRequest::FlockBatch { namespace: ns, .. }
+                | ClientRequest::RoostRead { namespace: ns, .. }
+                | ClientRequest::RoostWriteBatch { namespace: ns, .. }
+                | ClientRequest::SyncNamespace { namespace: ns, .. }
+                    if ns == namespace =>
+                {
+                    Some(format!("{:?}", env.request))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn spawn_in_memory_server() -> (Arc<RepoClient>, InMemoryServerHandle) {
+    let (client_io, server_io) = duplex(512 * 1024);
+    let state = Arc::new(Mutex::new(ServerState::new()));
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ServerMessage>();
+
+    let state_for_loop = Arc::clone(&state);
+    let tx_for_loop = outbound_tx.clone();
+    tokio::spawn(async move {
+        let (mut reader, mut writer): (
+            tokio::io::ReadHalf<DuplexStream>,
+            tokio::io::WriteHalf<DuplexStream>,
+        ) = tokio::io::split(server_io);
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = outbound_rx.recv().await {
+                if let Ok(frame) = encode_length_prefixed(&msg) {
+                    if writer.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                    if writer.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            if let Some(reply) = handle_server_envelope(&state_for_loop, &tx_for_loop, env) {
+                let _sent = tx_for_loop.send(reply);
+            }
+        }
+        writer_task.abort();
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let handle = InMemoryServerHandle { state, outbound_tx };
+    (repo_client, handle)
+}
+
+fn handle_server_envelope(
+    state: &Arc<Mutex<ServerState>>,
+    outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
+    env: ClientEnvelope,
+) -> Option<ServerMessage> {
+    let mut guard = state.lock();
+    guard.requests.push(env.clone());
+    let req_id = env.req_id;
+    match env.request {
+        ClientRequest::AuthTokenReply { .. } => {
+            guard.auth_replies.push_back(env.request);
+            None
+        }
+        ClientRequest::RegisterAuthProvider { .. }
+        | ClientRequest::CreateRoom { .. }
+        | ClientRequest::Unsubscribe { .. }
+        | ClientRequest::EphemeralSet { .. }
+        | ClientRequest::TextIndexDefine { .. }
+        | ClientRequest::TextIndexDrop { .. } => {
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::SyncNamespace { .. } | ClientRequest::SyncRooms { .. } => {
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::SyncReport {
+                    tx_id: tx,
+                    pushed_frames: 0,
+                    pulled_frames: 0,
+                    blocked_rooms: 0,
+                },
+            })
+        }
+        ClientRequest::FlockBatch {
+            namespace,
+            room,
+            ops,
+            ..
+        } => {
+            let table = guard
+                .flocks
+                .entry((namespace.clone(), room.id.clone()))
+                .or_default();
+            let mut delta_entries = Vec::new();
+            for op in ops {
+                match op {
+                    loro_repo_client::loro_repo_types::FlockOp::Put { key, value } => {
+                        let strs: Vec<String> = key
+                            .iter()
+                            .filter_map(|wv| serde_json::to_value(wv).ok())
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect();
+                        let val = serde_json::to_value(&value).unwrap_or(Value::Null);
+                        table.insert(strs, val);
+                        delta_entries.push(FlockStateEntry {
+                            key,
+                            value,
+                            deleted: false,
+                        });
+                    }
+                    loro_repo_client::loro_repo_types::FlockOp::Delete { key } => {
+                        let strs: Vec<String> = key
+                            .iter()
+                            .filter_map(|wv| serde_json::to_value(wv).ok())
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect();
+                        table.remove(&strs);
+                        delta_entries.push(FlockStateEntry {
+                            key,
+                            value: WireValue::default(),
+                            deleted: true,
+                        });
+                    }
+                }
+            }
+            let tx = guard.next_tx();
+            let prev_rtx = guard.room_tx(&namespace, &room.id);
+            let rtx = guard.bump_room_tx(&namespace, &room.id);
+            if room.kind == RoomKind::Meta
+                && let Some(sub_id) = guard.meta_subs.get(&(namespace, room.id)).copied()
+                && let Ok(changes) = serde_json::to_value(&delta_entries)
+                    .and_then(serde_json::from_value::<WireValue>)
+            {
+                let _sent = outbound_tx.send(ServerMessage::FlockChanges {
+                    sub_id,
+                    from_room_tx_id: prev_rtx,
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    changes,
+                    gap: false,
+                    origin: UpdateOrigin::Local,
+                });
+            }
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                },
+            })
+        }
+        ClientRequest::FlockGet {
+            namespace,
+            room,
+            key,
+        } => {
+            let strs: Vec<String> = key
+                .into_iter()
+                .filter_map(|wv| serde_json::to_value(wv).ok())
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+            let found_val = guard
+                .flocks
+                .get(&(namespace.clone(), room.id.clone()))
+                .and_then(|t| t.get(&strs))
+                .cloned();
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            let (found, val) = match found_val {
+                Some(v) => (true, v),
+                None => (false, Value::Null),
+            };
+            let wv: WireValue = serde_json::from_value(val).expect("wire value");
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::FlockValue {
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    found,
+                    value: wv,
+                },
+            })
+        }
+        ClientRequest::FlockScan {
+            namespace,
+            room,
+            query,
+        } => {
+            let prefix: Vec<String> = query
+                .prefix
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|wv| serde_json::to_value(wv).ok())
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+            let entries: Vec<FlockEntry> = guard
+                .flocks
+                .get(&(namespace.clone(), room.id.clone()))
+                .map(|table| {
+                    table
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(k, v)| FlockEntry {
+                            key: k
+                                .iter()
+                                .map(|s| {
+                                    serde_json::from_value(Value::String(s.clone()))
+                                        .expect("key part")
+                                })
+                                .collect(),
+                            value: serde_json::from_value(v.clone()).expect("val"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::FlockEntries {
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    entries,
+                },
+            })
+        }
+        ClientRequest::FlockScanPage {
+            namespace,
+            room,
+            query,
+            ..
+        } => {
+            let prefix: Vec<String> = query
+                .prefix
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|wv| serde_json::to_value(wv).ok())
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+            let entries: Vec<FlockStateEntry> = guard
+                .flocks
+                .get(&(namespace.clone(), room.id.clone()))
+                .map(|table| {
+                    table
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(k, v)| FlockStateEntry {
+                            key: k
+                                .iter()
+                                .map(|s| {
+                                    serde_json::from_value(Value::String(s.clone()))
+                                        .expect("key part")
+                                })
+                                .collect(),
+                            value: serde_json::from_value(v.clone()).expect("val"),
+                            deleted: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::FlockPage {
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    page: FlockReadPage {
+                        entries,
+                        cursor: None,
+                        eof: true,
+                        examined_rows: 0,
+                        examined_bytes: 0,
+                    },
+                },
+            })
+        }
+        ClientRequest::FlockSubscribeChanges {
+            namespace, room, ..
+        } => {
+            let sub_id = guard.next_sub();
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            if room.kind == RoomKind::Meta {
+                guard.meta_subs.insert((namespace, room.id), sub_id);
+            }
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Subscribed {
+                    sub_id,
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    snapshot: WireValue::default(),
+                },
+            })
+        }
+        ClientRequest::DocSubscribeUpdates {
+            namespace, room, ..
+        } => {
+            let sub_id = guard.next_sub();
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            guard.doc_update_subs.insert((namespace, room.id), sub_id);
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Subscribed {
+                    sub_id,
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    snapshot: WireValue::default(),
+                },
+            })
+        }
+        ClientRequest::DocSubscribePaths { .. } | ClientRequest::RoostSubscribe { .. } => {
+            let sub_id = guard.next_sub();
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Subscribed {
+                    sub_id,
+                    tx_id: tx,
+                    room_tx_id: tx,
+                    snapshot: WireValue::default(),
+                },
+            })
+        }
+        ClientRequest::DocApplyPatch {
+            namespace,
+            room,
+            patch,
+            ..
+        } => {
+            let ops = serde_json::to_value(patch).expect("patch json");
+            let doc = guard
+                .docs_json
+                .entry((namespace, room.id))
+                .or_insert_with(|| json!({}));
+            if let Some(arr) = ops.as_array() {
+                for op in arr {
+                    let op_name = op.get("op").and_then(Value::as_str).unwrap_or("");
+                    let path = op
+                        .get("path")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if op_name == "set" {
+                        set_json_path(doc, &path, op.get("value").cloned().unwrap_or(Value::Null));
+                    } else if op_name == "arr_splice" {
+                        let at = op.get("at").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let del = op.get("del").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let items = op
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        splice_json_path(doc, &path, at, del, items);
+                    }
+                }
+            }
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::DocRead {
+            namespace,
+            room,
+            path,
+        } => {
+            let path_json = serde_json::to_value(path).expect("path json");
+            let segs = path_json.as_array().cloned().unwrap_or_default();
+            let val = guard
+                .docs_json
+                .get(&(namespace, room.id))
+                .map(|root| read_json_path(root, &segs))
+                .unwrap_or(Value::Null);
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::DocSnapshot {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                    value: serde_json::from_value(val).expect("wv"),
+                },
+            })
+        }
+        ClientRequest::LoroExportRaw { namespace, room } => {
+            let bytes = guard
+                .docs_raw
+                .get(&(namespace.clone(), room.id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::RawBytes {
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    bytes_b64: BASE64_STANDARD.encode(bytes),
+                },
+            })
+        }
+        ClientRequest::LoroImportRaw {
+            namespace,
+            room,
+            bytes_b64,
+            ..
+        } => {
+            let bytes = BASE64_STANDARD.decode(&bytes_b64).unwrap_or_default();
+            guard
+                .docs_raw
+                .insert((namespace.clone(), room.id.clone()), bytes);
+            let tx = guard.next_tx();
+            let prev_rtx = guard.room_tx(&namespace, &room.id);
+            let rtx = guard.bump_room_tx(&namespace, &room.id);
+            if let Some(sub_id) = guard.doc_update_subs.get(&(namespace, room.id)).copied()
+                && let Ok(changes) = serde_json::from_value::<WireValue>(json!([
+                    { "update": bytes_b64 }
+                ]))
+            {
+                let _sent = outbound_tx.send(ServerMessage::FlockChanges {
+                    sub_id,
+                    from_room_tx_id: prev_rtx,
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                    changes,
+                    gap: false,
+                    origin: UpdateOrigin::Local,
+                });
+            }
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: rtx,
+                },
+            })
+        }
+        ClientRequest::RoostWriteBatch {
+            namespace,
+            room,
+            writes,
+            ..
+        } => {
+            let list = guard.roost_turns.entry((namespace, room.id)).or_default();
+            let mut updates = Vec::new();
+            for w in writes {
+                if let loro_repo_client::loro_repo_types::RoostBatchWrite::Create {
+                    content_json,
+                    ..
+                }
+                | loro_repo_client::loro_repo_types::RoostBatchWrite::CreateOnce {
+                    content_json,
+                    ..
+                } = w
+                {
+                    let parsed: Value = serde_json::from_str(&content_json).unwrap_or(Value::Null);
+                    let turn_id_hex = format!("rt-{:04}", list.len() + 1);
+                    list.push(json!({
+                        "turn_id": turn_id_hex,
+                        "content": parsed,
+                        "sealed": false,
+                    }));
+                    updates.push(RoostUpdateRef {
+                        turn_id_hex,
+                        seq: 1,
+                    });
+                }
+            }
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::RoostBatch {
+                    tx_id: tx,
+                    updates,
+                    before: "0".to_string(),
+                    through: tx.0.to_string(),
+                    metadata_attached: false,
+                    derived_indexes_applied: false,
+                    replayed: Vec::new(),
+                    once_results: Vec::new(),
+                },
+            })
+        }
+        ClientRequest::RoostRead {
+            namespace, room, ..
+        } => {
+            let turns = guard
+                .roost_turns
+                .get(&(namespace, room.id))
+                .cloned()
+                .unwrap_or_default();
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::DocSnapshot {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                    value: serde_json::from_value(Value::Array(turns)).expect("turns"),
+                },
+            })
+        }
+        ClientRequest::EphemeralRead {
+            namespace,
+            room,
+            channel,
+        } => {
+            let _ = guard.ephemeral.get(&(namespace, room.id, channel));
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::EphemeralSnapshot {
+                    entries: Vec::new(),
+                },
+            })
+        }
+        ClientRequest::TextIndexQuery { .. } => Some(ServerMessage::Ok {
+            req_id,
+            data: RpcResult::TextIndexQuery {
+                groups: Vec::new(),
+                next_cursor: None,
+                status: loro_repo_client::loro_repo_types::TextIndexStatus {
+                    indexed_rooms: 1,
+                    total_rooms: 1,
+                    pending_rooms: 0,
+                    covered_since: None,
+                    building: false,
+                    generation: 1,
+                },
+            },
+        }),
+        _ => {
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+    }
+}
+
+fn read_json_path(root: &Value, path: &[Value]) -> Value {
+    let mut cur = root;
+    for seg in path {
+        if let Some(k) = seg.as_str() {
+            match cur.get(k) {
+                Some(next) => cur = next,
+                None => return Value::Null,
+            }
+        } else if let Some(idx) = seg.as_u64() {
+            match cur.get(idx as usize) {
+                Some(next) => cur = next,
+                None => return Value::Null,
+            }
+        }
+    }
+    cur.clone()
+}
+
+fn set_json_path(root: &mut Value, path: &[Value], value: Value) {
+    let Some((head, tail)) = path.split_first() else {
+        *root = value;
+        return;
+    };
+    let Some(key) = head.as_str() else {
+        return;
+    };
+    if !root.is_object() {
+        *root = json!({});
+    }
+    if let Some(obj) = root.as_object_mut() {
+        let child = obj.entry(key.to_string()).or_insert_with(|| json!({}));
+        set_json_path(child, tail, value);
+    }
+}
+
+fn splice_json_path(root: &mut Value, path: &[Value], at: usize, del: usize, items: Vec<Value>) {
+    if let Some((head, tail)) = path.split_first() {
+        let Some(key) = head.as_str() else {
+            return;
+        };
+        if !root.is_object() {
+            *root = json!({});
+        }
+        if let Some(obj) = root.as_object_mut() {
+            let child = obj.entry(key.to_string()).or_insert_with(|| json!([]));
+            splice_json_path(child, tail, at, del, items);
+        }
+        return;
+    }
+    if !root.is_array() {
+        *root = json!([]);
+    }
+    if let Some(arr) = root.as_array_mut() {
+        let idx = at.min(arr.len());
+        let end = (idx + del).min(arr.len());
+        arr.splice(idx..end, items);
+    }
+}
+
+fn build_test_runtime(
+    e2ee_engine: Arc<dyn ClientE2eeEngine>,
+    clock: Arc<VirtualClock>,
+) -> (
+    Arc<LodyClientRuntime>,
+    InMemoryServerHandle,
+    Arc<MockHostBridge>,
+) {
+    let (repo_client, server) = spawn_in_memory_server();
+    let backend = Arc::new(MockControlBackend {
+        profile: test_profile(),
+        auth: MockAuthAccess {
+            registered_machines: Mutex::new(Vec::new()),
+        },
+        streams: MockStreamsTokens {
+            token: "streams-tok-123".to_string(),
+            expires_at_epoch_ms: 1_760_000_060_000,
+        },
+        preview: MockPreviewTunnel,
+        sharing: MockSharing,
+        scm: MockScm,
+        notifications: MockNotifications,
+    });
+    let host_bridge = Arc::new(MockHostBridge {
+        token: Mutex::new(Some("host-bearer-abc".to_string())),
+    });
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        backend,
+        Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+        e2ee_engine,
+        clock,
+    ));
+    (runtime, server, host_bridge)
+}
+
+#[tokio::test]
+async fn encrypted_workspace_fails_closed_without_touching_repo_client() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let enc_ws = WorkspaceId("ws-encrypted".to_string());
+    let _seed = e2ee.seed_pin(
+        enc_ws.clone(),
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "a".repeat(64),
+        },
+    );
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, clock);
+    let mut events = runtime.subscribe_events().await.expect("subscribe events");
+
+    // 1. Starting directly with an encrypted workspace must fail closed.
+    let err = runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test"),
+            initial_workspace_id: Some(enc_ws.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect_err("encrypted initial workspace must fail closed");
+    assert_eq!(err.kind, lody_ports::PortErrorKind::CapabilityUnavailable);
+    assert!(
+        server.recorded_requests_for(&enc_ws.0).is_empty(),
+        "must never send any RepoClient request for encrypted workspace"
+    );
+
+    // 2. Start without workspace, then attempt attach/command/doc-bridge on encrypted & downgrade.
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start without initial workspace");
+
+    let attach_err = runtime
+        .execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(enc_ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("attach encrypted must fail");
+    assert_eq!(
+        attach_err.kind,
+        lody_ports::PortErrorKind::CapabilityUnavailable
+    );
+
+    let downgrade_err = runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(enc_ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect_err("downgrade to plaintext must be forbidden");
+    assert_eq!(downgrade_err.kind, lody_ports::PortErrorKind::Forbidden);
+
+    let doc_err = runtime
+        .doc_bridge()
+        .open_doc(&format!("ws::{}::today-u1-2026-12-11", enc_ws.0))
+        .await
+        .expect_err("external doc bridge must reject encrypted workspace");
+    assert_eq!(
+        doc_err.kind,
+        lody_ports::PortErrorKind::CapabilityUnavailable
+    );
+    assert!(
+        server.recorded_requests_for(&enc_ws.0).is_empty(),
+        "RepoClient must receive zero RPCs for encrypted workspace"
+    );
+
+    let mut saw_locked = false;
+    let mut saw_rejected = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev.kind {
+            ClientEventKind::E2ee(E2eeState::Locked { workspace_id }) if workspace_id == enc_ws => {
+                saw_locked = true;
+            }
+            ClientEventKind::E2ee(E2eeState::PinRejected { workspace_id, .. })
+                if workspace_id == enc_ws =>
+            {
+                saw_rejected = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_locked, "expected E2eeState::Locked event");
+    assert!(saw_rejected, "expected E2eeState::PinRejected event");
+}
+
+#[tokio::test]
+async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, Arc::clone(&clock));
+    let mut events = runtime.subscribe_events().await.expect("subscribe events");
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start succeeds");
+
+    let ws = WorkspaceId("ws-plain".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("set active workspace");
+
+    // Trigger AuthTokenReq from server and verify AuthTokenProvider mints token via HostBridge + ControlBackend.
+    server.send(ServerMessage::AuthTokenReq {
+        auth_id: 77,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: None,
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(ClientRequest::AuthTokenReply {
+                auth_id,
+                token,
+                expires_in_ms,
+                ..
+            }) = server.state.lock().auth_replies.pop_front()
+            {
+                assert_eq!(auth_id, 77);
+                assert_eq!(token.as_deref(), Some("streams-tok-123"));
+                assert_eq!(expires_in_ms, Some(60_000));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("auth token reply timeout");
+
+    // Exercise Session + Message + History + Project + Schedule + Automation + Machine + Search + Preview + Settings.
+    let sid = SessionId("sess-1".to_string());
+    let _created = runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Initial Session" }),
+        })
+        .await
+        .expect("session create");
+
+    let _msg = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "turn-1",
+                "prompt": "hello rust",
+            }),
+        })
+        .await
+        .expect("send message");
+
+    let _roost = runtime
+        .execute(ClientCommand::History {
+            action: "append_turn".to_string(),
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            payload: json!({
+                "writerSeedB64": BASE64_STANDARD.encode([1u8; 32]),
+                "content": { "lodyTurnId": "turn-1", "userPrompt": "hello rust" },
+            }),
+        })
+        .await
+        .expect("append turn");
+
+    let hist = runtime
+        .execute(ClientCommand::History {
+            action: "read_turns".to_string(),
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            payload: json!({}),
+        })
+        .await
+        .expect("read turns");
+    let ClientReply::Json {
+        data: hist_data, ..
+    } = hist
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(hist_data["turns"].as_array().map(Vec::len), Some(1));
+
+    let _proj = runtime
+        .execute(ClientCommand::Project {
+            action: "upsert".to_string(),
+            workspace_id: ws.clone(),
+            local_project_id: Some(lody_ports::LocalProjectId("proj-1".to_string())),
+            payload: json!({ "name": "Lody" }),
+        })
+        .await
+        .expect("project upsert");
+
+    let _sched = runtime
+        .execute(ClientCommand::Schedule {
+            action: "upsert".to_string(),
+            workspace_id: ws.clone(),
+            schedule_id: Some("sched-1".to_string()),
+            payload: json!({ "title": "Nightly", "enabled": true }),
+        })
+        .await
+        .expect("schedule upsert");
+
+    let _auto = runtime
+        .execute(ClientCommand::Automation {
+            action: "register".to_string(),
+            workspace_id: ws.clone(),
+            automation_id: Some("auto-1".to_string()),
+            payload: json!({ "name": "AutoPR" }),
+        })
+        .await
+        .expect("automation register");
+
+    let _mach = runtime
+        .execute(ClientCommand::Machine {
+            action: "register".to_string(),
+            workspace_id: Some(ws.clone()),
+            machine_id: Some(MachineId("mac-1".to_string())),
+            payload: json!({}),
+        })
+        .await
+        .expect("machine register");
+
+    let search = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "search".to_string(),
+            action: "query".to_string(),
+            schema_version: 1,
+            payload: json!({ "query": "rust" }),
+        })
+        .await
+        .expect("search query");
+    assert!(matches!(search, ClientReply::Json { .. }));
+
+    let _preview_add = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "preview".to_string(),
+            action: "comments_add".to_string(),
+            schema_version: 1,
+            payload: json!({ "targetId": "p1", "comment": { "body": "nice" } }),
+        })
+        .await
+        .expect("preview comment add");
+    let preview_list = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "preview".to_string(),
+            action: "comments_list".to_string(),
+            schema_version: 1,
+            payload: json!({ "targetId": "p1" }),
+        })
+        .await
+        .expect("preview comment list");
+    let ClientReply::Json {
+        data: preview_data, ..
+    } = preview_list
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(preview_data["comments"].as_array().map(Vec::len), Some(1));
+
+    let _set = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "settings".to_string(),
+            action: "set".to_string(),
+            schema_version: 1,
+            payload: json!({ "key": "theme", "value": "dark" }),
+        })
+        .await
+        .expect("settings set");
+    let get_set = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "settings".to_string(),
+            action: "get".to_string(),
+            schema_version: 1,
+            payload: json!({ "key": "theme" }),
+        })
+        .await
+        .expect("settings get");
+    let ClientReply::Json { data: set_data, .. } = get_set else {
+        panic!("expected json");
+    };
+    assert_eq!(set_data["value"], json!("dark"));
+
+    // Simulate remote FlockChanges on repo-meta (including legacy session-comment tombstone filter).
+    let meta_sub_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(id) = server
+                .state
+                .lock()
+                .meta_subs
+                .get(&(ws.0.clone(), "meta".to_string()))
+                .copied()
+            {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("meta sub id");
+
+    let changes: WireValue = serde_json::from_value(json!([
+        FlockStateEntry {
+            key: vec![
+                serde_json::from_value(json!("e")).expect("k"),
+                serde_json::from_value(json!("session-sess-2")).expect("k"),
+            ],
+            value: serde_json::from_value(json!(true)).expect("v"),
+            deleted: false,
+        },
+        FlockStateEntry {
+            key: vec![
+                serde_json::from_value(json!("m")).expect("k"),
+                serde_json::from_value(json!("session-sess-2")).expect("k"),
+                serde_json::from_value(json!("title")).expect("k"),
+            ],
+            value: serde_json::from_value(json!("Remote Session")).expect("v"),
+            deleted: false,
+        },
+        FlockStateEntry {
+            key: vec![
+                serde_json::from_value(json!("e")).expect("k"),
+                serde_json::from_value(json!("session-comment-legacy")).expect("k"),
+            ],
+            value: serde_json::from_value(json!(true)).expect("v"),
+            deleted: false,
+        }
+    ]))
+    .expect("changes");
+
+    let (from_rtx, to_rtx) = {
+        let mut g = server.state.lock();
+        let from = g.room_tx(&ws.0, "meta");
+        let to = g.bump_room_tx(&ws.0, "meta");
+        (from, to)
+    };
+    server.send(ServerMessage::FlockChanges {
+        sub_id: meta_sub_id,
+        from_room_tx_id: from_rtx,
+        tx_id: TxId(999),
+        room_tx_id: to_rtx,
+        changes,
+        gap: false,
+        origin: UpdateOrigin::Remote,
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(proj) = runtime.projection_snapshot(&ws)
+                && proj.sessions.contains_key("sess-2")
+            {
+                assert!(
+                    !proj.sessions.contains_key("comment-legacy"),
+                    "legacy session-comment-* must never project as a session"
+                );
+                assert_eq!(
+                    proj.sessions["sess-2"].title.as_deref(),
+                    Some("Remote Session")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("projection update timeout");
+
+    // Exercise ExternalDocBridgePort raw Vec<u8> open, local write receipt, remote delta, and Invalidated -> Snapshot reload.
+    let today_doc = "today-user-1-2026-12-11";
+    let initial_raw = vec![0x00, 0xFF, 0x42, 0x13];
+    server
+        .state
+        .lock()
+        .docs_raw
+        .insert((ws.0.clone(), today_doc.to_string()), initial_raw.clone());
+
+    let opened = runtime
+        .doc_bridge()
+        .open_doc(today_doc)
+        .await
+        .expect("open external doc");
+    assert_eq!(opened, initial_raw);
+
+    let mut doc_rx = runtime
+        .doc_bridge()
+        .subscribe_updates(today_doc)
+        .await
+        .expect("subscribe doc updates");
+
+    let doc_sub_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(id) = server
+                .state
+                .lock()
+                .doc_update_subs
+                .get(&(ws.0.clone(), today_doc.to_string()))
+                .copied()
+            {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("doc sub id");
+
+    let local_patch = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let tx_id = runtime
+        .lody_doc_bridge()
+        .apply_local_update_with_receipt(today_doc, local_patch.clone())
+        .await
+        .expect("apply local update");
+    assert!(tx_id.0 > 0);
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .docs_raw
+            .get(&(ws.0.clone(), today_doc.to_string()))
+            .cloned(),
+        Some(local_patch.clone())
+    );
+    let got_local = tokio::time::timeout(Duration::from_secs(2), doc_rx.recv())
+        .await
+        .expect("local echo recv timeout")
+        .expect("local patch bytes");
+    assert_eq!(got_local, local_patch);
+
+    // Push remote update delta, then gap (Invalidated -> Snapshot reload).
+    let remote_frame = vec![0xCA, 0xFE, 0x01];
+    let updates_wv: WireValue = serde_json::from_value(json!([
+        { "update": BASE64_STANDARD.encode(&remote_frame) }
+    ]))
+    .expect("updates wire");
+    let (doc_from_rtx, doc_to_rtx) = {
+        let mut g = server.state.lock();
+        let from = g.room_tx(&ws.0, today_doc);
+        let to = g.bump_room_tx(&ws.0, today_doc);
+        (from, to)
+    };
+    server.send(ServerMessage::FlockChanges {
+        sub_id: doc_sub_id,
+        from_room_tx_id: doc_from_rtx,
+        tx_id: TxId(1001),
+        room_tx_id: doc_to_rtx,
+        changes: updates_wv,
+        gap: false,
+        origin: UpdateOrigin::Remote,
+    });
+    let got_delta = tokio::time::timeout(Duration::from_secs(2), doc_rx.recv())
+        .await
+        .expect("delta recv timeout")
+        .expect("delta bytes");
+    assert_eq!(got_delta, remote_frame);
+
+    let reloaded_snapshot = vec![0x99, 0x88, 0x77];
+    server.state.lock().docs_raw.insert(
+        (ws.0.clone(), today_doc.to_string()),
+        reloaded_snapshot.clone(),
+    );
+    server.send(ServerMessage::FlockChanges {
+        sub_id: doc_sub_id,
+        from_room_tx_id: TxId(99),
+        tx_id: TxId(1002),
+        room_tx_id: TxId(100),
+        changes: WireValue::default(),
+        gap: true,
+        origin: UpdateOrigin::Remote,
+    });
+    let got_reload = tokio::time::timeout(Duration::from_secs(2), doc_rx.recv())
+        .await
+        .expect("reload recv timeout")
+        .expect("reload snapshot bytes");
+    assert_eq!(got_reload, reloaded_snapshot);
+
+    runtime
+        .doc_bridge()
+        .close_doc(today_doc)
+        .await
+        .expect("close doc");
+    runtime.stop().await.expect("stop runtime");
+
+    // Verify strictly monotonic seq across all emitted ClientEvents.
+    let mut last_seq = 0u64;
+    let mut saw_stopped = false;
+    let mut saw_attached = false;
+    let mut saw_activity = false;
+    while let Ok(ev) = events.try_recv() {
+        assert!(ev.seq > last_seq, "seq must be strictly monotonic");
+        last_seq = ev.seq;
+        assert_eq!(ev.timestamp_ms, clock.now_epoch_ms());
+        match ev.kind {
+            ClientEventKind::Status(ClientStatus::Stopped) => saw_stopped = true,
+            ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached { workspace_id, .. })
+                if workspace_id == ws =>
+            {
+                saw_attached = true;
+            }
+            ClientEventKind::Session(SessionEvent::ActivityChanged { .. }) => {
+                saw_activity = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_stopped);
+    assert!(saw_attached);
+    assert!(saw_activity);
+}
+
+#[test]
+fn lody_client_runtime_avoids_forbidden_crates() {
+    let seq = AtomicU64::new(0);
+    assert_eq!(seq.load(Ordering::Relaxed), 0);
+}

@@ -9,6 +9,13 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Returns the pinned [`WorkspaceSecurityMode`] for `workspace_id`, if known.
     fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode>;
 
+    /// Returns the effective [`WorkspaceSecurityMode`] for `workspace_id`,
+    /// defaulting to [`WorkspaceSecurityMode::Unknown`] when unpinned.
+    fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
+        self.pinned_mode(workspace_id)
+            .unwrap_or(WorkspaceSecurityMode::Unknown)
+    }
+
     /// Pins or verifies a transition to `next_mode` for `workspace_id`, rejecting downgrades.
     fn verify_and_pin_mode(
         &self,
