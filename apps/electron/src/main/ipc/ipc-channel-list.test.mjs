@@ -1449,12 +1449,16 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
   })
   let currentAccess = makeEncryptedAccess()
 
+  let cachedIdentity = { userId: 'user-e2ee', generation: 1 }
+  let getSessionHandler = async () => null
+
   const metaModule = await load('./services/native-workspace-meta-ipc.ts', {
     'electron-ipc-decorator': decoratorExports,
     '../ipc-service-deps': {
       getIpcServiceDeps: () => ({
         authService: {
-          getCachedSessionIdentity: () => ({ userId: 'user-e2ee', generation: 1 })
+          getCachedSessionIdentity: () => cachedIdentity,
+          getSession: () => getSessionHandler()
         }
       })
     },
@@ -2522,6 +2526,34 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     )
     for (const listener of accessLostListeners) listener(cloudWs)
     assert.ok(cloudEvents.some((event) => event.invalidated === true))
+
+    let getSessionCalls = 0
+    cachedIdentity = { userId: null, generation: 1 }
+    encryptedAdmitHandler = async () => {
+      if (!cachedIdentity.userId) throw new Error('e2ee_account_unavailable')
+      throw new Error('e2ee_missing-binding')
+    }
+    getSessionHandler = async () => {
+      getSessionCalls += 1
+      cachedIdentity = { userId: 'user-cloud', generation: 1 }
+      return { data: { user: { id: 'user-cloud' } } }
+    }
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.available')(win1, { workspaceId: cloudWs }),
+      true
+    )
+    assert.equal(getSessionCalls, 1)
+
+    cachedIdentity = { userId: null, generation: 1 }
+    getSessionHandler = async () => {
+      getSessionCalls += 1
+      return null
+    }
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.available')(win1, { workspaceId: cloudWs }),
+      false
+    )
+    assert.equal(getSessionCalls, 2)
   } finally {
     const raw = await readFile(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
       if (error.code !== 'ENOENT') throw error

@@ -7,8 +7,11 @@ import Conf from 'conf'
 import {
   backupAuthStorageFile,
   createRecoveringAuthStorage,
+  mergeAuthCookieHeaders,
   openAuthStorageBackend,
-  makeOfflineAuthIdentityCache
+  makeOfflineAuthIdentityCache,
+  readStoredCrossDomainCookieHeader,
+  wrapAuthClientCookieFallback
 } from './auth-storage.ts'
 
 // Synthetic stand-in for safeStorage: only ciphertext produced under the
@@ -166,4 +169,63 @@ void test('offline E2EE identity survives reopening without an expiry and only m
   assert.equal(reopened.read(null), null)
   reopened.clear()
   assert.equal(cache(open().store).read('synthetic-device-session'), null)
+})
+
+void test('cross-domain cookie fallback surfaces session_token when electronClient cookie is empty', (t) => {
+  const { open, storage } = fixture(t)
+  const store = open().store
+  const auth = storage(store)
+  const now = Date.parse('2026-12-12T00:00:00.000Z')
+  const future = '2026-12-19T00:00:00.000Z'
+  const past = '2026-12-11T00:00:00.000Z'
+  auth.setItem(
+    'better-auth_cookie',
+    JSON.stringify({
+      '__Secure-better-auth.session_token': {
+        value: 'raw-session-token.signature-part',
+        expires: future
+      },
+      '__Secure-better-auth.expired': {
+        value: 'stale-token',
+        expires: past
+      },
+      '__Secure-better-auth.dont_remember': {
+        value: '',
+        expires: null
+      }
+    })
+  )
+
+  assert.equal(
+    readStoredCrossDomainCookieHeader(auth, 'better-auth_cookie', now),
+    '__Secure-better-auth.session_token=raw-session-token.signature-part'
+  )
+
+  assert.equal(
+    mergeAuthCookieHeaders(
+      '__Secure-better-auth.session_token=electron-fresh; other=1',
+      '__Secure-better-auth.session_token=cross-old; __Secure-better-auth.convex_jwt=jwt-1'
+    ),
+    '__Secure-better-auth.session_token=electron-fresh; other=1; __Secure-better-auth.convex_jwt=jwt-1'
+  )
+
+  let electronCookie = ''
+  const wrapped = wrapAuthClientCookieFallback(
+    {
+      getCookie: () => electronCookie,
+      marker: 'ok'
+    },
+    auth
+  )
+  assert.equal(wrapped.marker, 'ok')
+  assert.equal(
+    wrapped.getCookie(),
+    '__Secure-better-auth.session_token=raw-session-token.signature-part'
+  )
+
+  auth.setItem('better-auth_cookie', '{}')
+  assert.equal(wrapped.getCookie(), '')
+
+  electronCookie = '__Secure-better-auth.session_token=electron-cookie'
+  assert.equal(wrapped.getCookie(), '__Secure-better-auth.session_token=electron-cookie')
 })
