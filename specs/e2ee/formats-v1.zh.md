@@ -791,11 +791,11 @@ ClientCustodyAad = encodeDagCbor([
   ```text
   C = D || purposeCode(u8)
   ```
-  用途码：`1=doc-update`、`2=doc-snapshot`、`3=flock-update`、`4=flock-snapshot`、`5=blob`、`6=epoch-history`、`7=presence`*（保留，MVP 不用）*、`8=rpc-request`、`9=rpc-response`、`10=roost-update`。
+  用途码：`1=doc-update`、`2=doc-snapshot`、`3=flock-update`、`4=flock-snapshot`、`5=blob`、`6=epoch-history`、`7=presence`*（保留，MVP 不用）*、`8=rpc-request`、`9=rpc-response`、`10=roost-update`、`11=notification`。
 - **密钥派生**（HKDF-SHA-256，32 字节 XChaCha20-Poly1305 密钥）：
   - Salt：`lody-content-hkdf/v1\0`
   - 文档用途（`1, 2, 3, 4, 10`）：`info = "lody-document-key/v1\0" || D`
-  - 其他用途（`5, 6, 7, 8, 9`）：`info = "lody-content-key/v1\0" || C`
+  - 其他用途（`5, 6, 7, 8, 9, 11`）：`info = "lody-content-key/v1\0" || C`
 - **AEAD AAD**（`additionalData` 为可选外部绑定，`0..1024 B`）：
   - 无 `additionalData`：`lody-content-aad/v1\0 || C || headerPrefix`
   - 非空 `additionalData`：`lody-content-aad-bound/v1\0 || C || u16be(len(additionalData)) || additionalData || headerPrefix`
@@ -818,6 +818,16 @@ ClientCustodyAad = encodeDagCbor([
   - **错误载荷（`kind == 2`）**：`u16be(len(code)) || code(1..64 字节，[A-Za-z0-9_-]) || u32be(len(detail)) || detail`（长度 `6 + len(code) + len(detail) <= 1,048,343`）。
 
 ---
+
+### 12.1 通知帧（用途 `11`）
+
+加密工作区的推送通知携带一个 Content Frame v1，推送中继和平台推送服务只能看到密文与通用兜底文案。帧与其他实时用途一样由设备签名；只持有下述通知子密钥的接收方可仅用 AEAD 打开。
+
+- 范围：`docEpoch = 0`，资源 `notification`，用途 `11`，`genesis` 与 `epoch` 取封装所用的工作区纪元。密钥为普通非文档叶子密钥，`info = "lody-content-key/v1\0" || C`。这 32 字节即**通知子密钥**；客户端（如通知扩展）可只保存它而不保存纪元密钥，它无法打开其他用途或其他纪元的内容。
+- `additionalData`（必选绑定）：`"lody-notification/v1\0" || u16be(len) || recipientUserId || u16be(len) || eventId`，UTF-8，每个 id `1..256 B`。`eventId` 与中继随帧下发的值相同。
+- 明文：UTF-8 JSON `{"v":1,"title":string,"body":string}`；`title <= 240 B`、`body <= 600 B`（UTF-8）。接收方拒绝其他版本或超长文本。整帧 base64url 小于 1.5 KB，APNs/FCM 总载荷在 4096 B 以内。
+- 信任：仅 AEAD 只能证明持有纪元（或子密钥）者生成了文本，不能证明是哪台设备；宿主能验证时应对照账本签名者验签。通知文本仅用于展示，不授予任何权限。
+- 参考向量：`packages/e2ee-core/test/notification-v1-vector.json`，由独立 Python 实现生成。
 
 ## 13. 纪元密钥信封（`epoch-env/v3`）
 
