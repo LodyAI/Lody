@@ -44,6 +44,7 @@ export type E2eBridgeState = {
 
 export type LodyE2eBridge = {
   getState: () => E2eBridgeState;
+  isAgentStoreReady: () => Promise<boolean>;
   seedCustomAgent: (
     input: SeedCustomAgentInput
   ) => Promise<{ id: string; machineId: string; name: string }>;
@@ -127,6 +128,14 @@ export function E2eBridgeMount() {
           })),
           localProjects,
         };
+      },
+
+      async isAgentStoreReady() {
+        const runtime = store.get(activeWorkspaceRuntimeAtom);
+        const machineId = store.get(localMachineIdAtom);
+        if (!runtime || !machineId) return false;
+        const outcome = await runtime.requestMachineAgentConfig(machineId, { action: 'list' });
+        return outcome.ok;
       },
 
       async seedCustomAgent(input) {
