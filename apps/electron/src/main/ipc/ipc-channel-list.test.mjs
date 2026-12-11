@@ -195,7 +195,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '../product-window-ipc-service': service,
     '../../platform': {
       isLocalPlatform: () => true,
-      nativeWorkspaceMetaEnabled: true,
+      nativeWorkspaceMetaEnabled: () => true,
       readLocalPlatformSnapshot: async () => ({
         userId: 'local:me',
         workspace: { workspaceId: 'lw_test' }
@@ -267,7 +267,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       'electron-ipc-decorator': decoratorExports,
       '../product-window-ipc-service': service,
       '../../platform': {
-        nativeWorkspaceMetaEnabled,
+        nativeWorkspaceMetaEnabled: () => nativeWorkspaceMetaEnabled,
         isLocalPlatform: () => true,
         readLocalPlatformSnapshot: async () => localSnapshot
       },
@@ -276,7 +276,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     })
     const registry = await load('./register-services.ts', {
       'electron-ipc-decorator': decoratorExports,
-      '../platform': { nativeWorkspaceMetaEnabled },
+      '../platform': { nativeWorkspaceMetaEnabled: () => nativeWorkspaceMetaEnabled },
       '../services/e2ee-client-loss-probe': { registerClientLossProbe: () => {} },
       './ipc-service-deps': { setIpcServiceDeps: () => {} },
       './product-window-ipc-service': service,
@@ -1402,7 +1402,7 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     '../product-window-ipc-service': service,
     '../../platform': {
       isLocalPlatform: () => false,
-      nativeWorkspaceMetaEnabled: true,
+      nativeWorkspaceMetaEnabled: () => true,
       readLocalPlatformSnapshot: async () => null
     },
     '../../services/cli-service': {

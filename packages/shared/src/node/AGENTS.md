@@ -138,27 +138,22 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 ## Native engine switch and the legacy path
 
 - Keep both Workspace Meta and named local Flock paths usable. Test with the switch off and on.
-  Only `LODY_NATIVE_WORKSPACE_META=1` enables the engine, for a local unencrypted workspace.
-  Keep settings and encrypted workspaces out of this switch.
-- Off is the default. Never-enabled installations do not launch a host, create its
-  data directory, or register native IPC. A previous native run can launch the host
-  once to write back if the workspace's durable marker still exists. If write-back
-  fails, retain the marker. Neither the daemon nor the renderer opens the old
-  workspace for use before the write-back completes.
+- Nightly (`releaseChannel === 'nightly'`) defaults the native engine (`workspaceMeta` + `encrypted`)
+  to on and exposes the local Settings toggle (`settingEnables = true`, `defaultEnabled = true`).
+  Stable, Staging, and Local default to off, hide the Settings toggle, and ignore the stored
+  setting (`NATIVE_ENGINE_SETTING_ENABLES = false`) so Nightly's choice in shared
+  `~/.lody/native-engine.json` never affects Stable.
+- Never-enabled installations do not launch a host, create its data directory, or register native
+  IPC. A previous native run can launch the host once to write back if the workspace's durable
+  marker still exists. If write-back fails, retain the marker. Neither the daemon nor the
+  renderer opens the old workspace for use before the write-back completes.
 - Browser code reaches the engine only through the desktop main IPC adapter.
   Keep runtime engine/client and shared Node imports out of browser sources
   (`scripts/check-native-engine-boundary.mjs`).
-- The switch is resolved once per start, in this order: a remote "disabled",
-  then either environment variable (`LODY_NATIVE_WORKSPACE_META`,
-  `LODY_NATIVE_E2EE`), then off. The stored device setting does not turn the
-  engine on (`NATIVE_ENGINE_SETTING_ENABLES`), and Settings does not show it. The
-  remote switch is one global flag that only cloud builds read; the desktop caches
-  it for offline starts. A remote "disabled" takes the engine out of use on the
-  next start through the same write-back path as any other switch-off, so it is a
-  rollback for every desktop at once. Local builds have no remote switch.
-- Any user-facing way to turn the engine on, including showing the Settings
-  switch again or honoring its stored value, needs the owner's approval before it
-  ships.
+- The switch is resolved once per start, in this order: environment variables
+  (`LODY_NATIVE_WORKSPACE_META`, `LODY_NATIVE_E2EE`), then the local setting (when enabled for
+  the channel), then the channel default. Any stale `remote` field in existing
+  `native-engine.json` is ignored.
 - The legacy desktop and daemon path is removed only in phase 3 of the
   [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md), after the
   default-on soak and full release verification. Web and mobile remain unchanged.

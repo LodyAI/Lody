@@ -9,13 +9,11 @@ import type { PlatformKind } from '../platform-kind';
  * builds encrypted workspaces. Desktop main resolves it once at startup and hands
  * the result to every daemon it launches, so both processes agree until restart.
  */
-export type NativeEngineSwitchSource = 'remote' | 'environment' | 'setting' | 'default';
+export type NativeEngineSwitchSource = 'environment' | 'setting' | 'default';
 
 export interface NativeEngineSwitchState {
   /** The desktop setting; absent until the user chooses. */
   readonly setting?: boolean;
-  /** The last remote switch value a cloud build received (cached for offline starts). */
-  readonly remote?: { readonly disabled: boolean; readonly receivedAt: number };
 }
 
 export interface NativeEngineSwitch {
@@ -24,30 +22,31 @@ export interface NativeEngineSwitch {
   readonly source: NativeEngineSwitchSource;
 }
 
+export interface NativeEngineSwitchOptions {
+  /** Whether the persisted local setting is honored for this channel (Nightly only). */
+  readonly settingEnables?: boolean;
+  /** Default engine state when neither environment variables nor an active setting applies. */
+  readonly defaultEnabled?: boolean;
+}
+
 export const NATIVE_ENGINE_SWITCH_FILE = 'native-engine.json';
 /** Set by desktop main on its own and its daemons' environment: the switch is already resolved. */
 export const NATIVE_ENGINE_SOURCE_ENV = 'LODY_NATIVE_ENGINE_SOURCE';
 const META_ENV = 'LODY_NATIVE_WORKSPACE_META';
 const E2EE_ENV = 'LODY_NATIVE_E2EE';
-const SOURCES: readonly NativeEngineSwitchSource[] = [
-  'remote',
-  'environment',
-  'setting',
-  'default',
-];
+const SOURCES: readonly NativeEngineSwitchSource[] = ['environment', 'setting', 'default'];
 
 /**
- * Whether the stored desktop setting turns the engine on. Off by the owner's
- * decision (2026-12-04): the setting is hidden from everyone, so a value saved
- * earlier must not keep the engine on where nobody can see it. Only the
- * environment variables enable it; a remote "disabled" still wins.
+ * Whether non-Nightly channels honor the stored desktop setting. Off so a
+ * Nightly choice in shared `~/.lody/native-engine.json` never turns the engine
+ * on in Stable/Staging/Local.
  */
 export const NATIVE_ENGINE_SETTING_ENABLES = false;
 
 export const nativeEngineSwitchPath = (platform: PlatformKind) =>
   join(getLodyDataDir(platform), NATIVE_ENGINE_SWITCH_FILE);
 
-/** A missing or malformed file reads as no setting and no remote value. */
+/** A missing or malformed file reads as no setting; stale fields (e.g. `remote`) are ignored. */
 export function readNativeEngineSwitchState(path: string): NativeEngineSwitchState {
   let parsed: unknown;
   try {
@@ -56,14 +55,8 @@ export function readNativeEngineSwitchState(path: string): NativeEngineSwitchSta
     return {};
   }
   if (!parsed || typeof parsed !== 'object') return {};
-  const { setting, remote } = parsed as Record<string, unknown>;
-  const cached = remote as { disabled?: unknown; receivedAt?: unknown } | undefined;
-  return {
-    ...(typeof setting === 'boolean' ? { setting } : {}),
-    ...(cached && typeof cached.disabled === 'boolean' && typeof cached.receivedAt === 'number'
-      ? { remote: { disabled: cached.disabled, receivedAt: cached.receivedAt } }
-      : {}),
-  };
+  const { setting } = parsed as Record<string, unknown>;
+  return typeof setting === 'boolean' ? { setting } : {};
 }
 
 function update(path: string, change: (state: NativeEngineSwitchState) => NativeEngineSwitchState) {
@@ -78,21 +71,17 @@ function update(path: string, change: (state: NativeEngineSwitchState) => Native
 export const writeNativeEngineSetting = (path: string, enabled: boolean) =>
   update(path, (state) => ({ ...state, setting: enabled }));
 
-export const writeNativeEngineRemote = (path: string, disabled: boolean, receivedAt = Date.now()) =>
-  update(path, (state) => ({ ...state, remote: { disabled, receivedAt } }));
-
 /**
- * Precedence: a remote "disabled" overrides everything; then either environment
- * variable (tests and development); then the setting, only while
- * `settingEnables`; otherwise off. A remote value that does not disable leaves
- * the rest unchanged.
+ * Precedence: environment variables (`LODY_NATIVE_WORKSPACE_META`,
+ * `LODY_NATIVE_E2EE`); then the local setting, only while `settingEnables`;
+ * otherwise `defaultEnabled`.
  */
 export function resolveNativeEngineSwitch(
   env: NodeJS.ProcessEnv,
   state: NativeEngineSwitchState,
-  settingEnables = NATIVE_ENGINE_SETTING_ENABLES
+  options: NativeEngineSwitchOptions = {}
 ): NativeEngineSwitch {
-  if (state.remote?.disabled) return { workspaceMeta: false, encrypted: false, source: 'remote' };
+  const { settingEnables = NATIVE_ENGINE_SETTING_ENABLES, defaultEnabled = false } = options;
   if (env[META_ENV] !== undefined || env[E2EE_ENV] !== undefined)
     return {
       workspaceMeta: env[META_ENV] === '1',
@@ -101,7 +90,7 @@ export function resolveNativeEngineSwitch(
     };
   if (settingEnables && state.setting !== undefined)
     return { workspaceMeta: state.setting, encrypted: state.setting, source: 'setting' };
-  return { workspaceMeta: false, encrypted: false, source: 'default' };
+  return { workspaceMeta: defaultEnabled, encrypted: defaultEnabled, source: 'default' };
 }
 
 /** The switch this process runs with, as the environment carries it. */
@@ -132,14 +121,10 @@ export const nativeEngineSwitchEnv = (resolved: NativeEngineSwitch): NodeJS.Proc
 export function applyNativeEngineSwitch(
   env: NodeJS.ProcessEnv,
   statePath: string,
-  settingEnables = NATIVE_ENGINE_SETTING_ENABLES
+  options: NativeEngineSwitchOptions = {}
 ) {
   if (env[NATIVE_ENGINE_SOURCE_ENV]) return nativeEngineSwitchFromEnv(env);
-  const resolved = resolveNativeEngineSwitch(
-    env,
-    readNativeEngineSwitchState(statePath),
-    settingEnables
-  );
+  const resolved = resolveNativeEngineSwitch(env, readNativeEngineSwitchState(statePath), options);
   Object.assign(env, nativeEngineSwitchEnv(resolved));
   return resolved;
 }

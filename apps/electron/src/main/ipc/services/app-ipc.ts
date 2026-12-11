@@ -87,7 +87,6 @@ import { writeStartupThemeSource } from '../../theme-settings'
 import {
   collectDesktopNativeDiagnostics,
   nativeEngineSwitchView,
-  recordNativeEngineRemote,
   setNativeEngineSetting
 } from '../../native-engine-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
@@ -796,13 +795,6 @@ export class AppIpc extends ProductWindowIpcService {
   async setNativeEngineEnabled(enabledRaw: boolean) {
     if (typeof enabledRaw !== 'boolean') return nativeEngineSwitchView()
     return setNativeEngineSetting(enabledRaw)
-  }
-
-  /** The remote switch a signed-in cloud window received; ignored by local builds. */
-  @IpcMethod()
-  async reportNativeEngineRemote(disabledRaw: boolean) {
-    if (typeof disabledRaw !== 'boolean') return nativeEngineSwitchView()
-    return recordNativeEngineRemote(disabledRaw)
   }
 
   /** Counts-only native engine diagnostics for an encrypted workspace's bug report. */
