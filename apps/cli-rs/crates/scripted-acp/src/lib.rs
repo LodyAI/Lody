@@ -11,6 +11,37 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BehaveMode {
+    #[default]
+    Default,
+    V1Only32022,
+    CrashAfterInit,
+    StringRpcId,
+    UnknownInboundRequest,
+    UnregisteredMcpServer,
+    LoadOnlyV1,
+    AuthRequired32000,
+    CancelWithPendingPermission,
+}
+
+impl BehaveMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "default" => Some(Self::Default),
+            "v1-only-32022" => Some(Self::V1Only32022),
+            "crash-after-init" => Some(Self::CrashAfterInit),
+            "string-rpc-id" => Some(Self::StringRpcId),
+            "unknown-inbound-request" => Some(Self::UnknownInboundRequest),
+            "unregistered-mcp-server" => Some(Self::UnregisteredMcpServer),
+            "load-only-v1" => Some(Self::LoadOnlyV1),
+            "auth-required-32000" => Some(Self::AuthRequired32000),
+            "cancel-with-pending-permission" => Some(Self::CancelWithPendingPermission),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordedAcpEvent {
     pub pid: u32,
@@ -232,6 +263,19 @@ where
     R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
+    run_stdio_loop_with_behave(reader, writer, event_log_path, BehaveMode::Default)
+}
+
+pub fn run_stdio_loop_with_behave<R, W>(
+    reader: R,
+    writer: W,
+    event_log_path: Option<PathBuf>,
+    behave: BehaveMode,
+) -> io::Result<i32>
+where
+    R: BufRead + Send + 'static,
+    W: Write + Send + 'static,
+{
     let pid = std::process::id();
     let recorder = Arc::new(EventRecorder {
         path: event_log_path,
@@ -327,11 +371,19 @@ where
         &pending_client_replies,
         &cancel_flags,
         &recorder,
+        behave,
         pid,
         &mut session_seq,
         &mut outbound_req_seq,
     )?;
     Ok(exit_code)
+}
+
+fn wire_reply_id(id: &Value, behave: BehaveMode) -> Value {
+    if behave == BehaveMode::StringRpcId && !id.is_string() {
+        return Value::String(id.to_string());
+    }
+    id.clone()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,6 +395,7 @@ fn process_requests<W: Write>(
     pending_client_replies: &Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>,
     cancel_flags: &Arc<Mutex<HashMap<String, bool>>>,
     recorder: &Arc<EventRecorder>,
+    behave: BehaveMode,
     pid: u32,
     session_seq: &mut usize,
     outbound_req_seq: &mut usize,
@@ -368,49 +421,104 @@ fn process_requests<W: Write>(
 
         match method {
             "initialize" => {
+                let pv = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
                 recorder.record(RecordedAcpEvent {
                     pid,
                     event: "initialize".to_string(),
                     session_id: None,
-                    mode: None,
+                    mode: Some(format!("v{pv}")),
                     marker: None,
                     outcome: None,
                     stop_reason: None,
                 });
-                let protocol_version = params
-                    .get("protocolVersion")
-                    .cloned()
-                    .unwrap_or_else(|| json!(1));
+                let reply_id = wire_reply_id(&id, behave);
+
+                if matches!(
+                    behave,
+                    BehaveMode::V1Only32022
+                        | BehaveMode::LoadOnlyV1
+                        | BehaveMode::AuthRequired32000
+                ) && pv != 1
+                {
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": reply_id,
+                            "error": {
+                                "code": -32022,
+                                "message": "unsupported protocolVersion",
+                                "data": { "supported": [1] }
+                            }
+                        }),
+                    )?;
+                    continue;
+                }
+
+                let protocol_version = match behave {
+                    BehaveMode::V1Only32022
+                    | BehaveMode::LoadOnlyV1
+                    | BehaveMode::AuthRequired32000 => json!(1),
+                    _ => params
+                        .get("protocolVersion")
+                        .cloned()
+                        .unwrap_or_else(|| json!(1)),
+                };
+                let agent_caps = match behave {
+                    BehaveMode::LoadOnlyV1 => json!({ "loadSession": true }),
+                    BehaveMode::AuthRequired32000 => json!({
+                        "loadSession": true,
+                        "sessionCapabilities": { "resume": {} }
+                    }),
+                    _ => json!({
+                        "loadSession": true,
+                        "mcpCapabilities": { "http": true },
+                        "_meta": {
+                            "lody": {
+                                "sessionArchive": { "version": 1, "mode": "native" },
+                                "sessionActivity": { "version": 1 },
+                                "steering": {
+                                    "version": 1,
+                                    "transport": "request",
+                                    "upstreamTurn": "same",
+                                    "configPolicy": "active"
+                                }
+                            }
+                        }
+                    }),
+                };
+                let mut result = json!({
+                    "protocolVersion": protocol_version,
+                    "agentCapabilities": agent_caps,
+                    "agentInfo": {
+                        "name": "lody-scripted-acp",
+                        "version": "0.1.0"
+                    }
+                });
+                if behave == BehaveMode::AuthRequired32000
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert(
+                        "authMethods".to_string(),
+                        json!([{ "id": "oauth-test", "name": "OAuth Test", "type": "agent" }]),
+                    );
+                }
                 send_json(
                     writer,
                     &json!({
                         "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "protocolVersion": protocol_version,
-                            "agentCapabilities": {
-                                "loadSession": true,
-                                "mcpCapabilities": { "http": true },
-                                "_meta": {
-                                    "lody": {
-                                        "sessionArchive": { "version": 1, "mode": "native" },
-                                        "sessionActivity": { "version": 1 },
-                                        "steering": {
-                                            "version": 1,
-                                            "transport": "request",
-                                            "upstreamTurn": "same",
-                                            "configPolicy": "active"
-                                        }
-                                    }
-                                }
-                            },
-                            "agentInfo": {
-                                "name": "lody-scripted-acp",
-                                "version": "0.1.0"
-                            }
-                        }
+                        "id": reply_id,
+                        "result": result,
                     }),
                 )?;
+                if behave == BehaveMode::CrashAfterInit {
+                    eprintln!("fatal: crash-after-init stderr");
+                    let _ = io::stderr().flush();
+                    return Ok(17);
+                }
             }
             "_lody/session/archive" | "_lody/session/unarchive" => {
                 let target_sid = params
@@ -430,9 +538,36 @@ fn process_requests<W: Write>(
                     outcome: Some("ok".to_string()),
                     stop_reason: None,
                 });
-                send_json(writer, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))?;
+                send_json(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": {} }),
+                )?;
             }
             "session/new" => {
+                if behave == BehaveMode::AuthRequired32000 {
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "session-new-auth-err".to_string(),
+                        session_id: None,
+                        mode: None,
+                        marker: None,
+                        outcome: Some("-32000".to_string()),
+                        stop_reason: None,
+                    });
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": wire_reply_id(&id, behave),
+                            "error": {
+                                "code": -32000,
+                                "message": "Authentication required",
+                                "data": { "methodId": "oauth-test" }
+                            }
+                        }),
+                    )?;
+                    continue;
+                }
                 *session_seq += 1;
                 let session_id = format!("scripted-session-{pid}-{}", *session_seq);
                 let cwd = params
@@ -465,7 +600,73 @@ fn process_requests<W: Write>(
                     writer,
                     &json!({
                         "jsonrpc": "2.0",
-                        "id": id,
+                        "id": wire_reply_id(&id, behave),
+                        "result": { "sessionId": session_id }
+                    }),
+                )?;
+            }
+            "session/resume" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("scripted-resumed")
+                    .to_string();
+                if behave == BehaveMode::LoadOnlyV1 {
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "session-resume-unexpected".to_string(),
+                        session_id: Some(session_id),
+                        mode: None,
+                        marker: None,
+                        outcome: Some("-32601".to_string()),
+                        stop_reason: None,
+                    });
+                    send_error(
+                        writer,
+                        &wire_reply_id(&id, behave),
+                        -32601,
+                        "session/resume unsupported",
+                    )?;
+                    continue;
+                }
+                if behave == BehaveMode::AuthRequired32000 {
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "session-resume-auth-err".to_string(),
+                        session_id: Some(session_id),
+                        mode: None,
+                        marker: None,
+                        outcome: Some("-32000".to_string()),
+                        stop_reason: None,
+                    });
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": wire_reply_id(&id, behave),
+                            "error": {
+                                "code": -32000,
+                                "message": "Authentication required",
+                                "data": { "methodId": "oauth-test" }
+                            }
+                        }),
+                    )?;
+                    continue;
+                }
+                recorder.record(RecordedAcpEvent {
+                    pid,
+                    event: "session-resume".to_string(),
+                    session_id: Some(session_id.clone()),
+                    mode: None,
+                    marker: None,
+                    outcome: None,
+                    stop_reason: None,
+                });
+                send_json(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": wire_reply_id(&id, behave),
                         "result": { "sessionId": session_id }
                     }),
                 )?;
@@ -476,6 +677,30 @@ fn process_requests<W: Write>(
                     .and_then(Value::as_str)
                     .unwrap_or("scripted-loaded")
                     .to_string();
+                if behave == BehaveMode::AuthRequired32000 {
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "session-load-auth-err".to_string(),
+                        session_id: Some(session_id),
+                        mode: None,
+                        marker: None,
+                        outcome: Some("-32000".to_string()),
+                        stop_reason: None,
+                    });
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": wire_reply_id(&id, behave),
+                            "error": {
+                                "code": -32000,
+                                "message": "Authentication required",
+                                "data": { "methodId": "oauth-test" }
+                            }
+                        }),
+                    )?;
+                    continue;
+                }
                 let cwd = params
                     .get("cwd")
                     .and_then(Value::as_str)
@@ -503,10 +728,16 @@ fn process_requests<W: Write>(
                     outcome: None,
                     stop_reason: None,
                 });
-                send_json(writer, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))?;
+                send_json(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": {} }),
+                )?;
             }
             "session/set_mode" | "session/set_model" | "session/set_config_option" => {
-                send_json(writer, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))?;
+                send_json(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": {} }),
+                )?;
             }
             "session/prompt" => {
                 let session_id = params
@@ -541,6 +772,197 @@ fn process_requests<W: Write>(
                     outcome: None,
                     stop_reason: None,
                 });
+
+                let reply_id = wire_reply_id(&id, behave);
+                if behave == BehaveMode::StringRpcId {
+                    let (rtx, rrx) = mpsc::channel();
+                    let req_id = "str-elicit-1";
+                    let req_key = json!(req_id).to_string();
+                    pending_client_replies
+                        .lock()
+                        .unwrap()
+                        .insert(req_key.clone(), rtx);
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "elicitation/create",
+                            "params": { "mode": "form", "message": "string id check" }
+                        }),
+                    )?;
+                    let action = rrx
+                        .recv()
+                        .ok()
+                        .and_then(|v| {
+                            v.pointer("/result/action")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_else(|| "missing".to_string());
+                    pending_client_replies.lock().unwrap().remove(&req_key);
+                    emit_text_chunk(writer, &session_id, &format!("STR_ELICIT_ACTION:{action}"))?;
+                    finish_prompt(
+                        writer,
+                        recorder,
+                        pid,
+                        &reply_id,
+                        &session_id,
+                        "string-rpc-id",
+                        marker,
+                        "end_turn",
+                    )?;
+                    continue;
+                }
+                if behave == BehaveMode::UnknownInboundRequest {
+                    let (rtx, rrx) = mpsc::channel();
+                    let req_id = "unknown-req-1";
+                    let req_key = json!(req_id).to_string();
+                    pending_client_replies
+                        .lock()
+                        .unwrap()
+                        .insert(req_key.clone(), rtx);
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "lody_adversarial/unknown_method",
+                            "params": {}
+                        }),
+                    )?;
+                    let code = rrx
+                        .recv()
+                        .ok()
+                        .and_then(|v| v.pointer("/error/code").and_then(Value::as_i64))
+                        .unwrap_or(0);
+                    pending_client_replies.lock().unwrap().remove(&req_key);
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "unknown-inbound-reply".to_string(),
+                        session_id: Some(session_id.clone()),
+                        mode: None,
+                        marker: marker.clone(),
+                        outcome: Some(code.to_string()),
+                        stop_reason: None,
+                    });
+                    emit_text_chunk(writer, &session_id, &format!("UNKNOWN_REPLY_CODE:{code}"))?;
+                    finish_prompt(
+                        writer,
+                        recorder,
+                        pid,
+                        &reply_id,
+                        &session_id,
+                        "unknown-inbound",
+                        marker,
+                        "end_turn",
+                    )?;
+                    continue;
+                }
+                if behave == BehaveMode::UnregisteredMcpServer {
+                    let (rtx, rrx) = mpsc::channel();
+                    let req_id = "unreg-mcp-1";
+                    let req_key = json!(req_id).to_string();
+                    pending_client_replies
+                        .lock()
+                        .unwrap()
+                        .insert(req_key.clone(), rtx);
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "mcp/message",
+                            "params": {
+                                "serverId": "unregistered-mcp-server",
+                                "requestId": 1,
+                                "method": "tools/list",
+                                "params": {}
+                            }
+                        }),
+                    )?;
+                    let code = rrx
+                        .recv()
+                        .ok()
+                        .and_then(|v| v.pointer("/error/code").and_then(Value::as_i64))
+                        .unwrap_or(0);
+                    pending_client_replies.lock().unwrap().remove(&req_key);
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "unregistered-mcp-reply".to_string(),
+                        session_id: Some(session_id.clone()),
+                        mode: None,
+                        marker: marker.clone(),
+                        outcome: Some(code.to_string()),
+                        stop_reason: None,
+                    });
+                    emit_text_chunk(
+                        writer,
+                        &session_id,
+                        &format!("UNREGISTERED_MCP_CODE:{code}"),
+                    )?;
+                    finish_prompt(
+                        writer,
+                        recorder,
+                        pid,
+                        &reply_id,
+                        &session_id,
+                        "unregistered-mcp",
+                        marker,
+                        "end_turn",
+                    )?;
+                    continue;
+                }
+                if behave == BehaveMode::CancelWithPendingPermission {
+                    let (rtx, rrx) = mpsc::channel();
+                    let req_id = "perm-cancel-1";
+                    let req_key = json!(req_id).to_string();
+                    pending_client_replies
+                        .lock()
+                        .unwrap()
+                        .insert(req_key.clone(), rtx);
+                    send_json(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": session_id,
+                                "toolCall": { "toolCallId": "tc-cancel-1", "title": "Await cancel", "kind": "edit", "status": "pending" },
+                                "options": [{ "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }]
+                            }
+                        }),
+                    )?;
+                    let reply = rrx.recv().unwrap_or_else(|_| json!({}));
+                    pending_client_replies.lock().unwrap().remove(&req_key);
+                    let outcome = reply
+                        .pointer("/result/outcome/outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("missing")
+                        .to_string();
+                    recorder.record(RecordedAcpEvent {
+                        pid,
+                        event: "permission-outcome".to_string(),
+                        session_id: Some(session_id.clone()),
+                        mode: Some("cancel-with-pending-permission".to_string()),
+                        marker: marker.clone(),
+                        outcome: Some(outcome.clone()),
+                        stop_reason: None,
+                    });
+                    emit_text_chunk(writer, &session_id, &format!("PERM_REPLY:{outcome}"))?;
+                    finish_prompt(
+                        writer,
+                        recorder,
+                        pid,
+                        &reply_id,
+                        &session_id,
+                        "cancel-with-pending-permission",
+                        marker,
+                        "cancelled",
+                    )?;
+                    continue;
+                }
 
                 match directive {
                     PromptDirective::Activity {

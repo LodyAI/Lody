@@ -162,10 +162,10 @@ pub struct StdioAgentRuntime {
 }
 
 impl StdioAgentRuntime {
-    /// Creates a runtime combining `launcher` and `installer`.
+    /// Creates a runtime combining `launcher` and `installer`, sharing the protocol version cache.
     pub fn new(launcher: StdioAcpLauncher, installer: ManagedArtifactInstaller) -> Self {
         Self {
-            launcher,
+            launcher: launcher.with_version_cache(installer.version_cache()),
             installer,
         }
     }
@@ -191,7 +191,14 @@ impl AgentRuntimePort for StdioAgentRuntime {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AgentSessionHandle>> {
-        let session = StdioAcpSession::spawn(spec, sink, self.launcher.handshake_timeout)?;
+        let timeout = self.launcher.effective_handshake_timeout(spec);
+        let session = StdioAcpSession::spawn_with_cache(
+            spec,
+            sink,
+            timeout,
+            Some(self.launcher.version_cache()),
+        )
+        .map_err(PortError::from)?;
         Ok(Box::new(session))
     }
 

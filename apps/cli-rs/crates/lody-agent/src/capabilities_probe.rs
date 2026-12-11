@@ -1,20 +1,22 @@
+use crate::NoopAcpEventSink;
 use crate::launch::{LaunchRequest, resolve as resolve_acp_launch};
 use crate::managed_runtime::InFlightRegistry;
-use crate::protocol::{
-    ProtocolVersionCache, graceful_shutdown_child, negotiate_initialize_sync,
-    read_rpc_response_sync, reply_method_not_found, write_jsonrpc_line,
-};
+use crate::protocol::ProtocolVersionCache;
+use crate::session::handshake::{NegotiateOptions, negotiate};
+use crate::session::process::ProcessSupervisor;
+use crate::session::reader::{ReaderCallbacks, spawn_stdout_reader};
+use crate::session::rpc::RpcChannel;
+use crate::session::{ConnEvent, ConnState};
 use lody_ports::{
     AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpCommandSummary, AcpConfigOptionChoice,
-    AcpConfigOptionSummary, AcpFailure, AcpModeSummary, AcpModelSummary, AcpPhase,
-    AcpProtocolVersion, AgentConfigRecord, ManagedArtifactSource,
+    AcpConfigOptionSummary, AcpFailure, AcpModeSummary, AcpModelSummary, AcpProtocolVersion,
+    AgentConfigRecord, ManagedArtifactSource,
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::BufReader;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
 
 fn normalize_config_options(raw: Option<&Value>) -> Vec<AcpConfigOptionSummary> {
     let Some(arr) = raw.and_then(Value::as_array) else {
@@ -264,59 +266,28 @@ pub(crate) fn probe_acp_capabilities(
             detail: e.to_string(),
         })?;
 
-    let mut cmd = Command::new(&launch.command);
-    cmd.args(&launch.args)
-        .current_dir(probe_workdir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in &launch.env {
-        cmd.env(k, v);
-    }
+    let (supervisor, stdout) = ProcessSupervisor::spawn(
+        &launch.command,
+        &launch.args,
+        Some(probe_workdir.path()),
+        &launch.env,
+        &launch.agent_identity_key,
+    )?;
+    let state = Arc::new(Mutex::new(ConnState::new(&launch.agent_identity_key)));
+    let rpc = RpcChannel::new(supervisor, state, Arc::new(NoopAcpEventSink));
+    drop(spawn_stdout_reader(
+        stdout,
+        Arc::clone(&rpc),
+        ReaderCallbacks::default(),
+    ));
 
-    let mut child = cmd.spawn().map_err(|e| {
-        lody_telemetry::tracing::warn!(
-            adapter_id = %launch.agent_identity_key,
-            command = %launch.command.display(),
-            error = %e,
-            "acp capabilities probe spawn failed"
-        );
-        AcpFailure::ProcessSpawn {
-            command: launch.command.to_string_lossy().into_owned(),
-            detail: format!("Failed to spawn ACP probe: {e}"),
-        }
-    })?;
-    let probe_stderr = child.stderr.take();
-    let stderr_handle = probe_stderr.map(|err_pipe| {
-        std::thread::spawn(move || {
-            use std::io::BufRead as _;
-            let mut collected = Vec::new();
-            for line in BufReader::new(err_pipe).lines().take(12).flatten() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    collected.push(trimmed.chars().take(256).collect::<String>());
-                }
-            }
-            collected.join(" | ")
-        })
-    });
-
-    let mut stdin = child.stdin.take().ok_or_else(|| AcpFailure::TransportIo {
-        operation: "acp_probe_stdin".to_string(),
-        detail: "acp probe stdin missing".to_string(),
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| AcpFailure::TransportIo {
-        operation: "acp_probe_stdout".to_string(),
-        detail: "acp probe stdout missing".to_string(),
-    })?;
-    let mut reader = BufReader::new(stdout);
-    let mut next_id = 1u64;
-
-    let negotiated = match negotiate_initialize_sync(
-        &mut stdin,
-        &mut reader,
-        &mut next_id,
-        true,
+    let negotiated = match negotiate(
+        &rpc,
+        &NegotiateOptions {
+            include_auth_elicitation: true,
+            session_hint: None,
+            timeout: launch.handshake_timeout,
+        },
         Some((
             version_cache,
             &launch.agent_identity_key,
@@ -325,10 +296,8 @@ pub(crate) fn probe_acp_capabilities(
     ) {
         Ok(n) => n,
         Err(err) => {
-            graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
-            let stderr_tail = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+            rpc.shutdown();
+            let stderr_tail = rpc.supervisor.finish_stderr_and_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
                 error = %err,
@@ -343,111 +312,78 @@ pub(crate) fn probe_acp_capabilities(
         && negotiated.options_probe
         && !read_model_options;
 
-    let probe_id = next_id;
-    next_id += 1;
     let cwd_str = probe_workdir.path().to_string_lossy().into_owned();
-    let probe_req = if use_options_probe {
-        json!({
-            "jsonrpc": "2.0",
-            "id": probe_id,
-            "method": "session/options",
-            "params": { "cwd": cwd_str },
-        })
+    let probe_res = if use_options_probe {
+        rpc.call_blocking(
+            "session/options",
+            json!({ "cwd": cwd_str }),
+            launch.handshake_timeout,
+        )
     } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": probe_id,
-            "method": "session/new",
-            "params": { "cwd": cwd_str, "mcpServers": [] },
-        })
+        rpc.call_blocking(
+            "session/new",
+            json!({ "cwd": cwd_str, "mcpServers": [] }),
+            launch.handshake_timeout,
+        )
     };
-
-    if let Err(err) = write_jsonrpc_line(&mut stdin, &probe_req) {
-        graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
-        let stderr_tail = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        lody_telemetry::tracing::warn!(
-            adapter_id = %launch.agent_identity_key,
-            error = %err,
-            stderr_tail = %stderr_tail,
-            "acp capabilities probe write failed"
-        );
-        return Err(err);
-    }
-
-    let mut advertised_commands = Vec::new();
-    let probe_res = read_rpc_response_sync(
-        &mut reader,
-        probe_id,
-        AcpPhase::CapabilitiesProbe,
-        |inbound| {
-            if inbound.get("method").and_then(Value::as_str) == Some("session/update")
-                && let Some(update) = inbound.pointer("/params/update")
-            {
-                let kind = update
-                    .get("sessionUpdate")
-                    .or_else(|| update.get("type"))
-                    .and_then(Value::as_str);
-                if kind == Some("available_commands_update") {
-                    let cmds = normalize_commands(update.get("availableCommands"));
-                    if !cmds.is_empty() {
-                        advertised_commands = cmds;
-                    }
-                }
-            } else if inbound.get("method").is_some() && inbound.get("id").is_some() {
-                reply_method_not_found(&mut stdin, inbound);
-            }
-        },
-    );
 
     let session_resp = match probe_res {
         Ok(val) => val,
-        Err(Ok(rpc_err)) => {
-            let probe_method = if use_options_probe {
-                "session/options"
-            } else {
-                "session/new"
-            };
-            let failure = AcpFailure::from_rpc_error(
-                probe_method,
-                rpc_err.code,
-                rpc_err.message.clone(),
-                rpc_err.data,
-            );
-            let is_auth = matches!(
-                failure,
-                AcpFailure::AuthRequired { .. } | AcpFailure::AgentRpc { code: -32000, .. }
-            );
-            graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
-            if is_auth {
-                return Ok(AcpCapabilityRefreshOutcome {
-                    config_id: config.id.clone(),
-                    cli_type: config.cli_type.clone(),
-                    agent_type: config.agent_type.clone(),
-                    success: false,
-                    modes: Vec::new(),
-                    models: Vec::new(),
-                    config_options: Vec::new(),
-                    observed_model_config_options: BTreeMap::new(),
-                    available_commands: Vec::new(),
-                    session_fork: negotiated.session_fork,
-                    acknowledged_steer: negotiated.acknowledged_steer,
-                    session_title: negotiated.session_set_title,
-                    goal_actions: negotiated.goal_actions,
-                    source_version: launch.source_version,
-                    auth_required: true,
-                    auth_methods: negotiated.auth_methods,
-                    error: Some(rpc_err.message),
-                });
-            }
-            let stderr_tail = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+        Err(AcpFailure::AuthRequired { detail, .. }) => {
+            rpc.shutdown();
+            return Ok(AcpCapabilityRefreshOutcome {
+                config_id: config.id.clone(),
+                cli_type: config.cli_type.clone(),
+                agent_type: config.agent_type.clone(),
+                success: false,
+                modes: Vec::new(),
+                models: Vec::new(),
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: negotiated.session_fork,
+                acknowledged_steer: negotiated.acknowledged_steer,
+                session_title: negotiated.session_set_title,
+                goal_actions: negotiated.goal_actions,
+                source_version: launch.source_version,
+                auth_required: true,
+                auth_methods: negotiated.auth_methods,
+                error: Some(detail),
+            });
+        }
+        Err(AcpFailure::AgentRpc {
+            code: -32000,
+            message,
+            ..
+        }) => {
+            rpc.shutdown();
+            return Ok(AcpCapabilityRefreshOutcome {
+                config_id: config.id.clone(),
+                cli_type: config.cli_type.clone(),
+                agent_type: config.agent_type.clone(),
+                success: false,
+                modes: Vec::new(),
+                models: Vec::new(),
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: negotiated.session_fork,
+                acknowledged_steer: negotiated.acknowledged_steer,
+                session_title: negotiated.session_set_title,
+                goal_actions: negotiated.goal_actions,
+                source_version: launch.source_version,
+                auth_required: true,
+                auth_methods: negotiated.auth_methods,
+                error: Some(message),
+            });
+        }
+        Err(AcpFailure::AgentRpc { code, message, .. }) => {
+            rpc.shutdown();
+            let stderr_tail = rpc.supervisor.finish_stderr_and_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
-                code = rpc_err.code,
-                message = %rpc_err.message,
+                code = code,
+                message = %message,
                 stderr_tail = %stderr_tail,
                 "acp capabilities probe rpc failed"
             );
@@ -468,17 +404,12 @@ pub(crate) fn probe_acp_capabilities(
                 source_version: launch.source_version,
                 auth_required: false,
                 auth_methods: negotiated.auth_methods,
-                error: Some(format!(
-                    "ACP probe failed ({}): {}",
-                    rpc_err.code, rpc_err.message
-                )),
+                error: Some(format!("ACP probe failed ({code}): {message}")),
             });
         }
-        Err(Err(err)) => {
-            graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
-            let stderr_tail = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+        Err(err) => {
+            rpc.shutdown();
+            let stderr_tail = rpc.supervisor.finish_stderr_and_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
                 error = %err,
@@ -489,12 +420,26 @@ pub(crate) fn probe_acp_capabilities(
         }
     };
 
+    if !use_options_probe
+        && let Some(sid) = session_resp
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        drop(rpc.apply_and_run(ConnEvent::SessionOpened {
+            session_id: sid.to_string(),
+        }));
+    }
+
     let config_options = normalize_config_options(session_resp.get("configOptions"));
     let modes = normalize_modes(&session_resp, &config_options);
     let models = normalize_models(&session_resp, &config_options);
     let mut available_commands = normalize_commands(session_resp.get("availableCommands"));
-    if available_commands.is_empty() && !advertised_commands.is_empty() {
-        available_commands = advertised_commands;
+    if available_commands.is_empty() {
+        let obs_cmds = rpc.state.lock().router_obs.available_commands.clone();
+        if !obs_cmds.is_empty() {
+            available_commands = normalize_commands(Some(&Value::Array(obs_cmds)));
+        }
     }
 
     let strip_model_selector = |opts: &[AcpConfigOptionSummary]| -> Vec<AcpConfigOptionSummary> {
@@ -532,8 +477,6 @@ pub(crate) fn probe_acp_capabilities(
             if choice.value == current_model {
                 continue;
             }
-            let sw_id = next_id;
-            next_id += 1;
             let sw_params = if negotiated.protocol_version == AcpProtocolVersion::V2 {
                 json!({
                     "sessionId": acp_session_id,
@@ -548,16 +491,11 @@ pub(crate) fn probe_acp_capabilities(
                     "value": choice.value,
                 })
             };
-            let sw_req = json!({
-                "jsonrpc": "2.0",
-                "id": sw_id,
-                "method": "session/set_config_option",
-                "params": sw_params,
-            });
-            if write_jsonrpc_line(&mut stdin, &sw_req).is_err() {
-                break;
-            }
-            match read_rpc_response_sync(&mut reader, sw_id, AcpPhase::ConfigOption, |_| {}) {
+            match rpc.call_blocking(
+                "session/set_config_option",
+                sw_params,
+                launch.handshake_timeout,
+            ) {
                 Ok(sw_resp) => {
                     let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
                     if !sw_opts.is_empty() {
@@ -570,26 +508,7 @@ pub(crate) fn probe_acp_capabilities(
         }
     }
 
-    if !use_options_probe
-        && negotiated.protocol_version == AcpProtocolVersion::V2
-        && let Some(acp_session_id) = session_resp.get("sessionId").and_then(Value::as_str)
-    {
-        let close_id = next_id;
-        lody_telemetry::ResultObserveExt::log_debug_if_err(
-            write_jsonrpc_line(
-                &mut stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": close_id,
-                    "method": "session/close",
-                    "params": { "sessionId": acp_session_id },
-                }),
-            ),
-            "acp.capabilities_probe_close_session",
-        );
-    }
-
-    graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(500));
+    rpc.shutdown();
 
     Ok(AcpCapabilityRefreshOutcome {
         config_id: config.id.clone(),

@@ -276,7 +276,7 @@ rl.on('line', (line) => {
         protocolVersion: 2,
         info: { name: 'mock-v2', version: '2.3.4' },
         capabilities: {
-          session: { options: {}, fork: {}, title: {}, archive: {}, mcp: { acp: {}, http: {}, stdio: {} } },
+          session: { options: {}, fork: {}, title: {}, archive: {}, mcp: { acp: {}, stdio: {} } },
           _meta: { 'ai.lody/sessionSteer': { version: 1 } },
         },
         authMethods: [{ methodId: 'oauth-v2', name: 'OAuth V2', type: 'agent' }],
@@ -1069,4 +1069,571 @@ rl.on("line", (line) => {
     assert_eq!(bad_perm.kind, PortErrorKind::InvalidInput);
 
     session.terminate().expect("terminate");
+}
+
+#[derive(serde::Deserialize)]
+struct RecordedEvent {
+    event: String,
+    mode: Option<String>,
+}
+
+fn read_recorded_events(path: &std::path::Path) -> Vec<RecordedEvent> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid RecordedEvent"))
+        .collect()
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
+    use lody_ports::AcpFailure;
+
+    let bin = scripted_acp_binary();
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. v1-only-32022: downgrades on -32022 (supported: [1]), caches V1 on second launch.
+    {
+        let log_path = temp.path().join("v1-only-32022.jsonl");
+        let launcher = StdioAcpLauncher::default();
+        let spec = AcpSpawnSpec {
+            adapter_id: "custom:v1-only-32022".to_string(),
+            command: bin.clone(),
+            args: vec![
+                "--behave".to_string(),
+                "v1-only-32022".to_string(),
+                "--event-log".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        };
+        let (tx1, _rx1) = mpsc::channel();
+        let s1 = launcher
+            .launch_session(&spec, Arc::new(ChannelSink(tx1)))
+            .expect("launch 1 after -32022 downgrade");
+        s1.terminate().expect("terminate 1");
+
+        let (tx2, _rx2) = mpsc::channel();
+        let s2 = launcher
+            .launch_session(&spec, Arc::new(ChannelSink(tx2)))
+            .expect("launch 2 hits V1 version cache");
+        s2.terminate().expect("terminate 2");
+
+        let init_modes: Vec<String> = read_recorded_events(&log_path)
+            .into_iter()
+            .filter(|e| e.event == "initialize")
+            .filter_map(|e| e.mode)
+            .collect();
+        assert_eq!(init_modes, vec!["v2", "v1", "v1"]);
+    }
+
+    // 2. crash-after-init: exits immediately with stderr; fails in seconds, not 120s.
+    {
+        let launcher = StdioAcpLauncher::default();
+        let spec = AcpSpawnSpec {
+            adapter_id: "custom:crash-after-init".to_string(),
+            command: bin.clone(),
+            args: vec!["--behave".to_string(), "crash-after-init".to_string()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        };
+        let (tx, _rx) = mpsc::channel();
+        let started = Instant::now();
+        let err = match launcher.launch_session(&spec, Arc::new(ChannelSink(tx))) {
+            Ok(_) => panic!("expected crash-after-init to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "crash-after-init took too long: {:?}",
+            started.elapsed()
+        );
+        let failure = err.acp_failure().expect("structured AcpFailure");
+        match failure {
+            AcpFailure::ProcessCrashed {
+                exit, stderr_tail, ..
+            } => {
+                assert_eq!(*exit, Some(17));
+                assert!(
+                    stderr_tail.contains("fatal: crash-after-init stderr"),
+                    "stderr_tail was: {stderr_tail}"
+                );
+            }
+            other => panic!("expected ProcessCrashed, got {other:?}"),
+        }
+    }
+
+    // 3. string-rpc-id, 4. unknown-inbound-request, 5. unregistered-mcp-server
+    for (behave, expected_substr) in [
+        ("string-rpc-id", "STR_ELICIT_ACTION:decline"),
+        ("unknown-inbound-request", "UNKNOWN_REPLY_CODE:-32601"),
+        ("unregistered-mcp-server", "UNREGISTERED_MCP_CODE:-32602"),
+    ] {
+        let launcher = StdioAcpLauncher::default();
+        let spec = AcpSpawnSpec {
+            adapter_id: format!("custom:{behave}"),
+            command: bin.clone(),
+            args: vec!["--behave".to_string(), behave.to_string()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts: vec![McpServerMount {
+                name: "lody".to_string(),
+                transport: McpServerTransport::Http {
+                    url: "http://127.0.0.1:9/mcp".to_string(),
+                    bearer_token: None,
+                    headers: Vec::new(),
+                },
+            }],
+            resume_session_id: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        let session = launcher
+            .launch_session(&spec, Arc::new(ChannelSink(tx)))
+            .unwrap_or_else(|e| panic!("launch {behave} failed: {e}"));
+        session.send_prompt("probe").expect("send prompt");
+
+        let mut chunks = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    AcpInboundEvent::MessageChunk { text } => chunks.push_str(&text),
+                    AcpInboundEvent::PromptFinished { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            chunks.contains(expected_substr),
+            "{behave} expected '{expected_substr}', got '{chunks}'"
+        );
+        session.terminate().expect("terminate");
+    }
+
+    // 6. load-only-v1: selects session/load and never calls session/resume.
+    {
+        let log_path = temp.path().join("load-only-v1.jsonl");
+        let launcher = StdioAcpLauncher::default();
+        let spec = AcpSpawnSpec {
+            adapter_id: "custom:load-only-v1".to_string(),
+            command: bin.clone(),
+            args: vec![
+                "--behave".to_string(),
+                "load-only-v1".to_string(),
+                "--event-log".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: Some("prev-load-sess".to_string()),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let session = launcher
+            .launch_session(&spec, Arc::new(ChannelSink(tx)))
+            .expect("load-only-v1 launch");
+        assert_eq!(session.acp_session_id(), "prev-load-sess");
+        session.terminate().expect("terminate");
+
+        let events: Vec<String> = read_recorded_events(&log_path)
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        assert!(events.iter().any(|e| e == "session-load"), "{events:?}");
+        assert!(
+            !events.iter().any(|e| e == "session-resume-unexpected"),
+            "{events:?}"
+        );
+    }
+
+    // 7. auth-required-32000: AuthRequired on session/resume must NEVER silently fallback to session/new!
+    {
+        let log_path = temp.path().join("auth-required-32000.jsonl");
+        let launcher = StdioAcpLauncher::default();
+        let spec = AcpSpawnSpec {
+            adapter_id: "custom:auth-required-32000".to_string(),
+            command: bin.clone(),
+            args: vec![
+                "--behave".to_string(),
+                "auth-required-32000".to_string(),
+                "--event-log".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: Some("auth-sess-1".to_string()),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let err = match launcher.launch_session(&spec, Arc::new(ChannelSink(tx))) {
+            Ok(_) => panic!("expected AuthRequired failure"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+        assert!(
+            matches!(err.acp_failure(), Some(AcpFailure::AuthRequired { .. })),
+            "expected AuthRequired, got {:?}",
+            err.acp_failure()
+        );
+        let events: Vec<String> = read_recorded_events(&log_path)
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        assert!(
+            !events.iter().any(|e| e == "session-new-auth-err"),
+            "AuthRequired must never fall back to session/new: {events:?}"
+        );
+    }
+
+    // 8. cancel-with-pending-permission: invariant I3 auto-cancels pending permission on cancel_turn().
+    {
+        let launcher = StdioAcpLauncher::default();
+        let spec = AcpSpawnSpec {
+            adapter_id: "custom:cancel-with-pending-permission".to_string(),
+            command: bin,
+            args: vec![
+                "--behave".to_string(),
+                "cancel-with-pending-permission".to_string(),
+            ],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        let session = launcher
+            .launch_session(&spec, Arc::new(ChannelSink(tx)))
+            .expect("launch cancel-with-pending-permission");
+        session.send_prompt("run").expect("send prompt");
+
+        // Block on channel until PermissionRequest arrives (zero sleeps).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_perm = false;
+        while Instant::now() < deadline {
+            if let Ok(AcpInboundEvent::PermissionRequest { request_id, .. }) =
+                rx.recv_timeout(Duration::from_millis(200))
+            {
+                assert_eq!(request_id, "perm-cancel-1");
+                got_perm = true;
+                break;
+            }
+        }
+        assert!(got_perm, "did not observe pending PermissionRequest");
+
+        // Cancel without answering permission -> I3 auto-replies cancelled and unblocks agent.
+        session.cancel_turn().expect("cancel_turn");
+        let mut saw_perm_cancelled = false;
+        let mut stop_reason = None;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    AcpInboundEvent::MessageChunk { text }
+                        if text.contains("PERM_REPLY:cancelled") =>
+                    {
+                        saw_perm_cancelled = true;
+                    }
+                    AcpInboundEvent::PromptFinished { stop_reason: sr } => {
+                        stop_reason = Some(sr);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_perm_cancelled, "agent did not receive cancelled reply");
+        assert_eq!(stop_reason.as_deref(), Some("cancelled"));
+        session.terminate().expect("terminate");
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn v2_resume_replay_from_start_http_gating_and_codex_kimi_quirks() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("quirks-and-v2-check.mjs");
+    fs::write(
+        &script_path,
+        r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const mode = process.env.TEST_MODE;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    if (mode === "v2-http-and-resume") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 2,
+          info: { name: "mock-v2-http", version: "2.0.0" },
+          capabilities: { session: { mcp: { acp: {}, http: {}, stdio: {} } } }
+        }
+      });
+    } else if (mode === "kimi-prefer-resume") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } }
+        }
+      });
+    } else if (mode === "codex-set-mode") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: 1, agentCapabilities: {} }
+      });
+    }
+    return;
+  }
+  if (msg.method === "session/resume") {
+    const hasReplayFrom = msg.params?.replayFrom?.type === "start";
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, hasReplayFrom } });
+    return;
+  }
+  if (msg.method === "session/load") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unexpected load" } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const mcpTypes = (msg.params?.mcpServers ?? []).map((m) => m.type);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1", mcpTypes } });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "codex must use set_mode" } });
+    return;
+  }
+  if (msg.method === "session/set_mode") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { modeId: msg.params.modeId } });
+    return;
+  }
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      id: "unreg-mcp",
+      method: "mcp/message",
+      params: { serverId: "lody", requestId: 1, method: "tools/list", params: {} }
+    });
+    return;
+  }
+  if (msg.id === "unreg-mcp") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `BRIDGE_CODE:${msg.error?.code ?? "ok"}` }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s-1",
+        update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }
+      }
+    });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let launcher = StdioAcpLauncher::default();
+
+    // V2 with BOTH http & acp must mount http (not acp bridge) and reject mcp/message with -32602.
+    {
+        let mut env = BTreeMap::new();
+        env.insert("TEST_MODE".to_string(), "v2-http-and-resume".to_string());
+        let (tx, rx) = mpsc::channel();
+        let session = launcher
+            .launch_session(
+                &AcpSpawnSpec {
+                    adapter_id: "custom:v2-http".to_string(),
+                    command: PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    env: env.clone(),
+                    mcp_mounts: vec![McpServerMount {
+                        name: "lody".to_string(),
+                        transport: McpServerTransport::Http {
+                            url: "http://127.0.0.1:9/mcp".to_string(),
+                            bearer_token: None,
+                            headers: Vec::new(),
+                        },
+                    }],
+                    resume_session_id: None,
+                },
+                Arc::new(ChannelSink(tx)),
+            )
+            .expect("launch v2 http");
+        session.send_prompt("check").unwrap();
+        let mut got_code = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    AcpInboundEvent::MessageChunk { text } => got_code.push_str(&text),
+                    AcpInboundEvent::PromptFinished { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(got_code, "BRIDGE_CODE:-32602");
+        session.terminate().unwrap();
+
+        // V2 resume succeeds on session/resume.
+        let (tx_r, _rx_r) = mpsc::channel();
+        let resumed = launcher
+            .launch_session(
+                &AcpSpawnSpec {
+                    adapter_id: "custom:v2-http".to_string(),
+                    command: PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    env,
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: Some("v2-res-1".to_string()),
+                },
+                Arc::new(ChannelSink(tx_r)),
+            )
+            .expect("v2 resume");
+        assert_eq!(resumed.acp_session_id(), "v2-res-1");
+        resumed.terminate().unwrap();
+    }
+
+    // Kimi builtin prefers session/resume over session/load.
+    {
+        let mut env = BTreeMap::new();
+        env.insert("TEST_MODE".to_string(), "kimi-prefer-resume".to_string());
+        let (tx, _rx) = mpsc::channel();
+        let kimi = launcher
+            .launch_session(
+                &AcpSpawnSpec {
+                    adapter_id: "builtin:kimi".to_string(),
+                    command: PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    env,
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: Some("kimi-res-1".to_string()),
+                },
+                Arc::new(ChannelSink(tx)),
+            )
+            .expect("kimi prefer resume");
+        assert_eq!(kimi.acp_session_id(), "kimi-res-1");
+        kimi.terminate().unwrap();
+    }
+
+    // Codex builtin routes both `mode` and `permission` directly to session/set_mode.
+    {
+        let mut env = BTreeMap::new();
+        env.insert("TEST_MODE".to_string(), "codex-set-mode".to_string());
+        let (tx, _rx) = mpsc::channel();
+        let codex = launcher
+            .launch_session(
+                &AcpSpawnSpec {
+                    adapter_id: "builtin:codex".to_string(),
+                    command: PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    env,
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: None,
+                },
+                Arc::new(ChannelSink(tx)),
+            )
+            .expect("codex session");
+        codex
+            .set_config_option("mode", &serde_json::json!("plan"))
+            .expect("codex mode via set_mode");
+        codex
+            .set_config_option("permission", &serde_json::json!("auto-edit"))
+            .expect("codex permission via set_mode");
+        codex.terminate().unwrap();
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn offline_local_cli_binaries_version_and_launch_resolve_smoke() {
+    let temp = tempfile::tempdir().unwrap();
+    let iso_home = temp.path().join("home");
+    let iso_data = temp.path().join("data");
+    fs::create_dir_all(&iso_home).unwrap();
+    fs::create_dir_all(&iso_data).unwrap();
+
+    let installer = ManagedArtifactInstaller::with_install_root(
+        ManagedArtifactSource::Disabled,
+        iso_data.join("agent-binaries"),
+    );
+
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let find_in_path = |bin: &str| -> Option<PathBuf> {
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(bin))
+            .find(|p| p.is_file())
+    };
+
+    for bin in ["claude", "codex", "grok", "pi", "node", "npx", "uvx"] {
+        if let Some(resolved_bin) = find_in_path(bin) {
+            let out = Command::new(&resolved_bin)
+                .arg("--version")
+                .env("HOME", &iso_home)
+                .env("LODY_DATA_DIR", &iso_data)
+                .output()
+                .unwrap_or_else(|e| panic!("failed running {bin} --version: {e}"));
+            assert!(
+                out.status.success(),
+                "{bin} --version failed: status={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(!stdout.trim().is_empty(), "{bin} --version empty stdout");
+
+            let cfg = AgentConfigRecord {
+                id: format!("smoke-{bin}"),
+                cli_type: "custom".to_string(),
+                agent_type: bin.to_string(),
+                name: bin.to_string(),
+                env: BTreeMap::from([
+                    ("HOME".to_string(), iso_home.to_string_lossy().into_owned()),
+                    (
+                        "LODY_DATA_DIR".to_string(),
+                        iso_data.to_string_lossy().into_owned(),
+                    ),
+                ]),
+                custom_acp: Some(CustomCommandSpec {
+                    command: resolved_bin.clone(),
+                    args: vec!["--version".to_string()],
+                }),
+                runtime_overrides: None,
+            };
+            let spec = installer
+                .resolve_acp_launch_spec(&cfg, temp.path(), Vec::new())
+                .expect("resolve custom launch spec offline");
+            assert_eq!(spec.command, resolved_bin);
+        }
+    }
 }
