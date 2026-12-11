@@ -1,0 +1,1030 @@
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
+import { ArrowLeft, Check, ChevronRight, RefreshCw, X } from 'lucide-react';
+import { Badge } from '@lody/ui/badge';
+import { Button } from '@lody/ui/button';
+import { Checkbox } from '@lody/ui/checkbox';
+import { Input } from '@lody/ui/input';
+import { Spinner } from '@lody/ui/spinner';
+import { Tabs } from '@lody/ui/tabs';
+import { Textarea } from '@lody/ui/textarea';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import {
+  MemoryCreateInputSchema,
+  type MachineId,
+  type MemoryAssociation,
+  type MemoryIdentity,
+} from '@lody/shared';
+import { Dialog } from '@/ui/dialog';
+import {
+  resolveConnectedMemoryAgents,
+  type MemoryAgentConfigSummary,
+} from '@/lib/memory-agent-rows';
+import { Field, FormMessage } from './form-primitives';
+import { MachineSettingsLink } from './machine-settings-link';
+import { MemoryAgentConnectList } from './memory-agent-connect';
+import { MemoryInstallCard } from './memory-install';
+import { MemoryProviderLogo } from './memory-provider-logo';
+import type { MemoryProviderController } from './memory-provider-model';
+import { MemorySignInCard } from './memory-sign-in';
+import { useMemoryUninstall } from './memory-uninstall';
+import { SettingsEmptyList } from './compact-layout';
+import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { settingsType as type } from './type.stylex';
+
+const REGION = `color-mix(in oklab, transparent, ${colors.label} 3%)`;
+
+const PANEL_STYLE: CSSProperties = {
+  width: 'min(900px, 96dvw)',
+  maxWidth: 'none',
+  height: 'min(640px, 92dvh)',
+  padding: 0,
+  gap: 0,
+  overflow: 'hidden',
+};
+
+const PANEL_STYLE_NARROW: CSSProperties = {
+  insetBlockStart: 0,
+  insetInlineStart: 0,
+  transform: 'none',
+  width: '100vw',
+  maxWidth: 'none',
+  height: 'calc(100dvh - var(--native-keyboard-height, 0px))',
+  maxHeight: 'none',
+  paddingTop: 'var(--safe-area-top)',
+  paddingBottom: 'max(0px, var(--safe-area-bottom, 0px) - var(--native-keyboard-height, 0px))',
+  paddingLeft: 'var(--safe-area-left)',
+  paddingRight: 'var(--safe-area-right)',
+  gap: 0,
+  borderRadius: 0,
+  overflow: 'hidden',
+};
+
+const styles = stylex.create({
+  layout: {
+    display: 'flex',
+    flexGrow: 1,
+    height: '100%',
+    minHeight: 0,
+    minWidth: 0,
+  },
+  rail: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    flexShrink: 0,
+    width: '264px',
+    height: '100%',
+    minHeight: 0,
+    paddingTop: space[4],
+    backgroundColor: REGION,
+    borderInlineEndWidth: '1px',
+    borderInlineEndStyle: 'solid',
+    borderInlineEndColor: colors.separator,
+  },
+  railNarrow: {
+    flexShrink: 1,
+    width: '100%',
+    paddingTop: 0,
+    backgroundColor: 'transparent',
+    borderInlineEndWidth: 0,
+  },
+  railHeader: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: space[2],
+    minHeight: control.large,
+    paddingInline: space[4],
+  },
+  railHeaderNarrow: {
+    minHeight: '56px',
+    paddingInlineStart: space[2],
+    paddingInlineEnd: space[4],
+  },
+  railTitle: {
+    flexGrow: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '14px',
+    lineHeight: type.leading,
+    color: colors.label,
+  },
+  railSectionLabel: {
+    paddingInline: space[4],
+    paddingBottom: space[1.5],
+    fontSize: '11px',
+    lineHeight: type.leading,
+    color: colors.tertiaryLabel,
+  },
+  railList: {
+    flexGrow: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    paddingInline: space[2],
+    paddingBottom: space[3],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+  },
+  railItem: { gap: '10px', fontSize: '13px', alignItems: 'center' },
+  railItemNarrow: { paddingBlock: '10px', fontSize: '15px' },
+  railItemDisabled: {
+    opacity: control.disabledOpacity,
+    cursor: 'not-allowed',
+    backgroundColor: { default: 'transparent', ':hover': 'transparent' },
+  },
+  railIcon: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '24px',
+    height: '24px',
+  },
+  railText: {
+    display: 'flex',
+    flexDirection: 'column',
+    flexGrow: 1,
+    minWidth: 0,
+    textAlign: 'start',
+    gap: '1px',
+  },
+  railNameRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  railName: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.label,
+  },
+  railMeta: {
+    fontSize: '11px',
+    lineHeight: 1.3,
+    color: colors.tertiaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  railCheck: { flexShrink: 0, width: '12px', height: '12px', color: colors.accent },
+  railChevron: { flexShrink: 0, width: '16px', height: '16px', color: colors.tertiaryLabel },
+  pane: {
+    display: 'flex',
+    flexDirection: 'column',
+    flexGrow: 1,
+    minWidth: 0,
+    minHeight: 0,
+    padding: space[4],
+    gap: space[4],
+  },
+  paneNarrow: { gap: 0, padding: 0 },
+  header: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+    minHeight: control.large,
+  },
+  headerNarrow: {
+    minHeight: '56px',
+    paddingInlineStart: space[2],
+    paddingInlineEnd: space[4],
+  },
+  headerMain: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
+  headerGlyph: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: control.large,
+    height: control.large,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 5%)`,
+  },
+  headerText: { minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' },
+  titleRow: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
+  title: {
+    margin: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '14px',
+    fontWeight: type.headingWeight,
+    lineHeight: type.leading,
+    color: colors.label,
+  },
+  subtitle: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: 1.375,
+    color: colors.secondaryLabel,
+  },
+  headerActions: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: space[1],
+  },
+  body: {
+    display: 'flex',
+    flexDirection: 'column',
+    flexGrow: 1,
+    minHeight: 0,
+    gap: space[4],
+  },
+  bodyNarrow: {
+    paddingInline: space[4],
+    paddingBlock: space[4],
+  },
+  scroll: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    overflowY: 'auto',
+    flexGrow: 1,
+    minHeight: 0,
+    padding: space[1],
+  },
+  form: { display: 'flex', flexDirection: 'column', flexGrow: 1, minHeight: 0, gap: space[4] },
+  fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: space[4] },
+  fullField: { gridColumn: '1 / -1' },
+  statusBox: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    alignItems: 'flex-start',
+  },
+  loadingRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingBlock: space[2],
+  },
+  row: { display: 'flex', alignItems: 'center', gap: space[2] },
+  identityRow: {
+    minHeight: '52px',
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  description: {
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 1,
+    overflow: 'hidden',
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+    whiteSpace: 'pre-wrap',
+  },
+  importedTag: { flexShrink: 0, whiteSpace: 'nowrap' },
+  glyphFill: { width: '16px', height: '16px' },
+});
+
+function useNarrowDialogLayout() {
+  const [narrow, setNarrow] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(max-width: 767px)').matches;
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mql = window.matchMedia('(max-width: 767px)');
+    const handler = (event: MediaQueryListEvent) => setNarrow(event.matches);
+    setNarrow(mql.matches);
+    mql.addEventListener('change', handler);
+    return () => mql.removeEventListener('change', handler);
+  }, []);
+  return narrow;
+}
+
+/** Multiple selection of provider identities in the Import tab. */
+export function MemoryIdentityList({
+  memories,
+  linkedIds = [],
+  selected = [],
+  onSelect,
+  disabled = false,
+}: {
+  memories: MemoryIdentity[];
+  linkedIds?: string[];
+  selected?: string[];
+  onSelect?: (ids: string[]) => void;
+  disabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  if (!memories.length) return <SettingsEmptyList>{t('settings.memory.empty')}</SettingsEmptyList>;
+  return (
+    <div role="group" aria-label={t('settings.memory.identities')}>
+      {memories.map((memory) => (
+        <label
+          key={memory.id}
+          {...stylex.props(
+            surface.listRow,
+            selected.includes(memory.id) && surface.listRowSelected,
+            styles.row,
+            styles.identityRow
+          )}
+        >
+          <Checkbox
+            checked={selected.includes(memory.id) && !linkedIds.includes(memory.id)}
+            onCheckedChange={(checked) =>
+              onSelect?.(
+                checked ? [...selected, memory.id] : selected.filter((id) => id !== memory.id)
+              )
+            }
+            aria-label={memory.name}
+            disabled={disabled || linkedIds.includes(memory.id)}
+          />
+          <div {...stylex.props(catalog.body)}>
+            <span {...stylex.props(catalog.name)}>{memory.name}</span>
+            {memory.description ? (
+              <span {...stylex.props(styles.description)} title={memory.description}>
+                {memory.description}
+              </span>
+            ) : null}
+          </div>
+          {linkedIds.includes(memory.id) ? (
+            <span {...stylex.props(catalog.meta, styles.importedTag)}>
+              {t('settings.memory.imported')}
+            </span>
+          ) : null}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Two-column dialog for adding and configuring any memory provider,
+ * modeled after Agent Provider configuration: providers in the left rail,
+ * unified stage/configuration pane on the right.
+ */
+export function MemoryProviderDialog({
+  machineId,
+  controllers,
+  associations,
+  agentConfigs,
+  initialProviderId,
+  entry,
+  onClose,
+  onRefresh,
+  save,
+  centerOn,
+}: {
+  machineId: MachineId;
+  controllers: readonly MemoryProviderController[];
+  associations: readonly MemoryAssociation[];
+  agentConfigs: readonly MemoryAgentConfigSummary[];
+  initialProviderId?: string;
+  entry?: MemoryAssociation;
+  onClose: () => void;
+  onRefresh: () => void;
+  save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
+  centerOn?: HTMLElement | null;
+}) {
+  const { t } = useTranslation();
+  const isNarrow = useNarrowDialogLayout();
+  const defaultId = entry?.providerId ?? initialProviderId ?? controllers[0]?.provider.id ?? '';
+  const [selectedId, setSelectedId] = useState(defaultId);
+  const [mobileView, setMobileView] = useState<'picker' | 'form'>(
+    entry || initialProviderId ? 'form' : 'picker'
+  );
+  const [paneBusy, setPaneBusy] = useState(false);
+
+  const selected =
+    controllers.find((controller) => controller.provider.id === selectedId) ?? controllers[0];
+  if (!selected) return null;
+
+  const isEditing = Boolean(entry);
+  const showPicker = !isNarrow || mobileView === 'picker';
+  const showForm = !isNarrow || mobileView === 'form';
+  const canGoBack = isNarrow && !isEditing && mobileView === 'form';
+
+  const selectProvider = (providerId: string) => {
+    if (isEditing || paneBusy) return;
+    setSelectedId(providerId);
+    if (isNarrow) setMobileView('form');
+  };
+
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open && !paneBusy) onClose();
+      }}
+    >
+      <Dialog.Content
+        data-testid="memory-provider-dialog"
+        data-machine-id={machineId}
+        centerOn={centerOn}
+        closeButton={false}
+        style={isNarrow ? PANEL_STYLE_NARROW : PANEL_STYLE}
+      >
+        <Dialog.Title className={stylex.props(catalog.srOnly).className}>
+          {t(isEditing ? 'settings.memory.edit' : 'settings.memory.add')}
+        </Dialog.Title>
+        <Dialog.Description className={stylex.props(catalog.srOnly).className}>
+          {t('settings.memory.dialog.a11yDescription')}
+        </Dialog.Description>
+        <div {...stylex.props(styles.layout)}>
+          {showPicker ? (
+            <aside
+              aria-label={t('settings.memory.dialog.providers')}
+              {...stylex.props(styles.rail, isNarrow && styles.railNarrow)}
+            >
+              {isNarrow ? (
+                <div {...stylex.props(styles.railHeader, styles.railHeaderNarrow)}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="medium"
+                    icon
+                    onClick={() => {
+                      if (!paneBusy) onClose();
+                    }}
+                    aria-label={t('common.close')}
+                  >
+                    <ArrowLeft {...stylex.props(styles.glyphFill)} />
+                  </Button>
+                  <div {...stylex.props(styles.railTitle)}>
+                    {t('settings.memory.dialog.chooseProvider')}
+                  </div>
+                </div>
+              ) : (
+                <div {...stylex.props(styles.railSectionLabel)}>
+                  {t('settings.memory.dialog.providers')}
+                </div>
+              )}
+              <nav role="listbox" {...stylex.props(styles.railList)}>
+                {controllers.map((controller) => {
+                  const isSelected = controller.provider.id === selected.provider.id;
+                  const unavailable = (isEditing || paneBusy) && !isSelected;
+                  const active =
+                    controller.provider.scope === 'global'
+                      ? resolveConnectedMemoryAgents(agentConfigs, controller.agents).length > 0
+                      : associations.some((item) => item.providerId === controller.provider.id);
+                  return (
+                    <button
+                      key={controller.provider.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      disabled={unavailable}
+                      onClick={() => selectProvider(controller.provider.id)}
+                      {...stylex.props(
+                        surface.listRow,
+                        isSelected && surface.listRowSelected,
+                        styles.railItem,
+                        isNarrow && styles.railItemNarrow,
+                        unavailable && styles.railItemDisabled
+                      )}
+                    >
+                      <span {...stylex.props(styles.railIcon)} aria-hidden="true">
+                        <MemoryProviderLogo
+                          providerId={controller.provider.id}
+                          brandColor
+                          decorative
+                        />
+                      </span>
+                      <span {...stylex.props(styles.railText)}>
+                        <span {...stylex.props(styles.railNameRow)}>
+                          <span {...stylex.props(styles.railName)}>{controller.provider.name}</span>
+                          {active ? (
+                            <span
+                              aria-hidden="true"
+                              {...stylex.props(catalog.statusDot, catalog.statusDotOnline)}
+                            />
+                          ) : null}
+                        </span>
+                        <span {...stylex.props(styles.railMeta)}>
+                          {t(`settings.memory.scope.${controller.provider.scope}`)}
+                        </span>
+                      </span>
+                      {isSelected && !isNarrow ? (
+                        <Check aria-hidden="true" {...stylex.props(styles.railCheck)} />
+                      ) : null}
+                      {isNarrow ? (
+                        <ChevronRight aria-hidden="true" {...stylex.props(styles.railChevron)} />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </nav>
+            </aside>
+          ) : null}
+
+          {showForm ? (
+            <MemoryProviderPane
+              key={`${selected.provider.id}:${entry?.memoryId ?? 'new'}`}
+              machineId={machineId}
+              controller={selected}
+              entries={associations.filter((item) => item.providerId === selected.provider.id)}
+              agentConfigs={agentConfigs}
+              entry={entry}
+              isNarrow={isNarrow}
+              canGoBack={canGoBack}
+              onBack={() => setMobileView('picker')}
+              onClose={onClose}
+              onRefresh={onRefresh}
+              onBusyChange={setPaneBusy}
+              save={save}
+            />
+          ) : null}
+        </div>
+      </Dialog.Content>
+    </Dialog.Root>
+  );
+}
+
+function MemoryProviderPane({
+  machineId,
+  controller,
+  entries,
+  agentConfigs,
+  entry,
+  isNarrow,
+  canGoBack,
+  onBack,
+  onClose,
+  onRefresh,
+  onBusyChange,
+  save,
+}: {
+  machineId: MachineId;
+  controller: MemoryProviderController;
+  entries: readonly MemoryAssociation[];
+  agentConfigs: readonly MemoryAgentConfigSummary[];
+  entry?: MemoryAssociation;
+  isNarrow: boolean;
+  canGoBack: boolean;
+  onBack: () => void;
+  onClose: () => void;
+  onRefresh: () => void;
+  onBusyChange: (busy: boolean) => void;
+  save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const { provider, stage, state } = controller;
+  const uninstall = useMemoryUninstall({
+    name: provider.name,
+    providerKey: provider.id,
+    state,
+    onUninstalled: controller.clearInstalled,
+  });
+  const [roleSaving, setRoleSaving] = useState(false);
+  const busy = roleSaving || uninstall.busy;
+  useEffect(() => {
+    onBusyChange(busy);
+    return () => onBusyChange(false);
+  }, [busy, onBusyChange]);
+
+  const scopeBadge = <Badge>{t(`settings.memory.scope.${provider.scope}`)}</Badge>;
+
+  const canRefresh =
+    stage.kind !== 'local_only' &&
+    stage.kind !== 'outdated' &&
+    stage.kind !== 'offline' &&
+    stage.kind !== 'unsupported';
+
+  return (
+    <section {...stylex.props(styles.pane, isNarrow && styles.paneNarrow)}>
+      <header {...stylex.props(styles.header, isNarrow && styles.headerNarrow)}>
+        <div {...stylex.props(styles.headerMain)}>
+          {isNarrow ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="medium"
+              icon
+              disabled={busy}
+              onClick={() => (canGoBack ? onBack() : onClose())}
+              aria-label={canGoBack ? t('settings.memory.dialog.back') : t('common.close')}
+            >
+              <ArrowLeft {...stylex.props(styles.glyphFill)} />
+            </Button>
+          ) : null}
+          <span {...stylex.props(styles.headerGlyph)} aria-hidden="true">
+            <MemoryProviderLogo providerId={provider.id} brandColor decorative />
+          </span>
+          <div {...stylex.props(styles.headerText)}>
+            <div {...stylex.props(styles.titleRow)}>
+              <h2 {...stylex.props(styles.title)}>
+                {entry ? t('settings.memory.edit') : provider.name}
+              </h2>
+              {scopeBadge}
+            </div>
+            <p {...stylex.props(styles.subtitle)}>
+              {entry
+                ? t('settings.memory.editHint')
+                : t(`settings.memory.about.${provider.id}`, { defaultValue: '' })}
+            </p>
+          </div>
+        </div>
+        <div {...stylex.props(styles.headerActions)}>
+          {canRefresh ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              icon
+              disabled={busy}
+              aria-label={t('settings.memory.refresh')}
+              onClick={onRefresh}
+            >
+              <RefreshCw size={14} />
+            </Button>
+          ) : null}
+          {!isNarrow ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              icon
+              disabled={busy}
+              aria-label={t('common.close')}
+              onClick={onClose}
+            >
+              <X {...stylex.props(styles.glyphFill)} />
+            </Button>
+          ) : null}
+        </div>
+      </header>
+
+      <div {...stylex.props(styles.body, isNarrow && styles.bodyNarrow)}>
+        {stage.kind === 'loading' ? (
+          <div {...stylex.props(styles.loadingRow)}>
+            <Spinner size="small" label={null} />
+            <span {...stylex.props(catalog.meta)}>{t('settings.memory.everme.checking')}</span>
+          </div>
+        ) : stage.kind === 'local_only' || stage.kind === 'outdated' ? (
+          <div {...stylex.props(styles.statusBox)}>
+            <span {...stylex.props(catalog.meta)}>
+              {t(
+                stage.kind === 'local_only'
+                  ? 'settings.memory.everme.otherMachine'
+                  : 'settings.memory.everme.updateLody',
+                { provider: provider.name }
+              )}
+            </span>
+            <MachineSettingsLink machineId={machineId} />
+          </div>
+        ) : stage.kind === 'offline' || stage.kind === 'unsupported' ? (
+          <div {...stylex.props(styles.statusBox)}>
+            <span {...stylex.props(catalog.meta)}>
+              {t(
+                stage.kind === 'offline' ? 'settings.memory.offline' : 'settings.memory.unsupported'
+              )}
+            </span>
+            <MachineSettingsLink machineId={machineId} />
+          </div>
+        ) : stage.kind === 'install' ? (
+          <div {...stylex.props(styles.scroll)}>
+            <MemoryInstallCard
+              embedded
+              name={provider.name}
+              providerKey={provider.id}
+              installUrl={provider.installUrl}
+              reason={stage.reason}
+              onInstalled={controller.markInstalled}
+              state={state}
+            />
+            {uninstall.message}
+          </div>
+        ) : stage.kind === 'sign_in' ? (
+          <div {...stylex.props(styles.scroll)}>
+            <MemorySignInCard
+              embedded
+              name={provider.name}
+              providerKey={provider.id}
+              autoStart={controller.justInstalled}
+              onPendingChange={controller.setSignInPending}
+              state={state}
+              secondaryAction={
+                controller.uninstallable ? uninstall.action(controller.signInPending) : undefined
+              }
+            />
+            {uninstall.message}
+          </div>
+        ) : provider.scope === 'role' ? (
+          <RoleMemoryConfigForm
+            machineId={machineId}
+            controller={controller}
+            entries={entries}
+            entry={entry}
+            onSavingChange={setRoleSaving}
+            onClose={onClose}
+            save={save}
+          />
+        ) : stage.kind === 'ready' || controller.agents.length > 0 ? (
+          <>
+            <div {...stylex.props(styles.scroll)}>
+              <MemoryAgentConnectList
+                embedded
+                name={provider.name}
+                providerKey={provider.id}
+                machineId={machineId}
+                configs={agentConfigs}
+                agents={controller.agents}
+                state={state}
+                disabled={stage.kind !== 'ready' || uninstall.busy}
+                notice={
+                  stage.kind !== 'ready' || uninstall.message ? (
+                    <>
+                      {stage.kind !== 'ready' ? (
+                        <span {...stylex.props(catalog.meta)}>
+                          {t(
+                            [
+                              `settings.memory.status.${provider.id}.${stage.kind}`,
+                              `settings.memory.status.${stage.kind}`,
+                            ],
+                            { provider: provider.name }
+                          )}
+                        </span>
+                      ) : null}
+                      {uninstall.message}
+                    </>
+                  ) : null
+                }
+                secondaryAction={controller.uninstallable ? uninstall.action(false) : undefined}
+              />
+            </div>
+            <Dialog.Footer>
+              <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
+                {t('common.done')}
+              </Button>
+            </Dialog.Footer>
+          </>
+        ) : (
+          <div {...stylex.props(styles.statusBox)}>
+            <span {...stylex.props(catalog.meta)}>
+              {t(
+                [
+                  `settings.memory.status.${provider.id}.${stage.kind}`,
+                  `settings.memory.status.${stage.kind}`,
+                ],
+                { provider: provider.name }
+              )}
+            </span>
+            <Button type="button" size="small" variant="secondary" onClick={onRefresh}>
+              <RefreshCw size={14} {...stylex.props(catalog.icon)} />
+              {t('settings.memory.refresh')}
+            </Button>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function RoleMemoryConfigForm({
+  machineId,
+  controller,
+  entries,
+  entry,
+  onSavingChange,
+  onClose,
+  save,
+}: {
+  machineId: MachineId;
+  controller: MemoryProviderController;
+  entries: readonly MemoryAssociation[];
+  entry?: MemoryAssociation;
+  onSavingChange: (saving: boolean) => void;
+  onClose: () => void;
+  save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const { provider, stage, state } = controller;
+  const [tab, setTab] = useState('create');
+  const identity = entry
+    ? state.result?.memories.find((memory) => memory.id === entry.memoryId)
+    : undefined;
+  const hydrated = useRef(false);
+  const [values, setValues] = useState<Record<string, string>>({
+    id: entry?.memoryId ?? '',
+    role: identity?.role ?? '',
+    name: identity?.name ?? entry?.name ?? '',
+    description: identity?.description ?? entry?.description ?? '',
+  });
+  useEffect(() => {
+    if (identity && !hydrated.current) {
+      hydrated.current = true;
+      setValues({
+        id: identity.id,
+        name: identity.name,
+        description: identity.description ?? '',
+        role: identity.role ?? '',
+      });
+    }
+  }, [identity]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [idEdited, setIdEdited] = useState(false);
+  const [created, setCreated] = useState<MemoryIdentity>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    onSavingChange(saving);
+    return () => onSavingChange(false);
+  }, [saving, onSavingChange]);
+
+  const busy = saving || state.busy;
+  const available = stage.kind === 'ready';
+  const candidates =
+    state.result?.memories.filter(
+      (memory) => !entries.some((saved) => saved.memoryId === memory.id)
+    ) ?? [];
+
+  const submit = async () => {
+    if (busy || !available) return;
+    setError(false);
+    setSaving(true);
+    try {
+      const saveIdentity = (memory: MemoryIdentity) =>
+        save(
+          {
+            machineId,
+            providerId: provider.id,
+            memoryId: memory.id,
+            name: memory.name,
+            description: memory.description,
+          },
+          Boolean(entry)
+        );
+      if (!entry && tab === 'link') {
+        const pending = candidates.filter((memory) => selected.includes(memory.id));
+        if (!pending.length) return;
+        for (const memory of pending) {
+          await saveIdentity(memory);
+          setSelected((ids) => ids.filter((id) => id !== memory.id));
+        }
+        onClose();
+        return;
+      }
+      let savedIdentity: MemoryIdentity | undefined;
+      if (entry) {
+        const result = await state.update(
+          MemoryCreateInputSchema.parse({ ...values, id: entry.memoryId })
+        );
+        savedIdentity =
+          result?.status === 'ready'
+            ? result.memories.find((memory) => memory.id === entry.memoryId)
+            : undefined;
+      } else {
+        savedIdentity = created;
+        if (!savedIdentity) {
+          const input = MemoryCreateInputSchema.parse(values);
+          const result = await state.create(input);
+          savedIdentity =
+            result?.status === 'ready'
+              ? result.memories.find((memory) => memory.id === input.id)
+              : undefined;
+          if (savedIdentity) setCreated(savedIdentity);
+        }
+      }
+      if (!savedIdentity) throw new Error('Memory identity unavailable');
+      await saveIdentity(savedIdentity);
+      onClose();
+    } catch {
+      setError(true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      {!entry ? (
+        <Tabs.Root
+          value={tab}
+          onValueChange={(value) => {
+            setTab(String(value));
+            setError(false);
+          }}
+        >
+          <Tabs.List>
+            <Tabs.Tab value="create" disabled={busy}>
+              {t('settings.memory.createTab')}
+            </Tabs.Tab>
+            <Tabs.Tab value="link" disabled={busy}>
+              {t('settings.memory.linkTab')}
+            </Tabs.Tab>
+          </Tabs.List>
+        </Tabs.Root>
+      ) : null}
+      <form
+        {...stylex.props(styles.form)}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+      >
+        <div {...stylex.props(styles.scroll)}>
+          {!available ? (
+            <span {...stylex.props(catalog.meta)}>
+              {t(
+                [
+                  `settings.memory.status.${provider.id}.${stage.kind}`,
+                  `settings.memory.status.${stage.kind}`,
+                ],
+                { provider: provider.name }
+              )}
+            </span>
+          ) : null}
+          {entry || (available && tab === 'create') ? (
+            <div {...stylex.props(styles.fields)}>
+              {provider.createFields.map((key) => (
+                <div
+                  key={key}
+                  {...stylex.props(key !== 'name' && key !== 'id' && styles.fullField)}
+                >
+                  <Field
+                    label={t(
+                      key === 'name' ? 'settings.memory.name' : `settings.memory.fields.${key}`
+                    )}
+                  >
+                    {key === 'description' ? (
+                      <Textarea
+                        aria-label={t(`settings.memory.fields.${key}`)}
+                        value={values[key] ?? ''}
+                        disabled={saving || Boolean(created) || (Boolean(entry) && !identity)}
+                        onChange={(event) => setValues({ ...values, [key]: event.target.value })}
+                      />
+                    ) : (
+                      <Input
+                        aria-label={t(
+                          key === 'name' ? 'settings.memory.name' : `settings.memory.fields.${key}`
+                        )}
+                        required={key === 'id' || key === 'name'}
+                        readOnly={Boolean(entry) && key === 'id'}
+                        value={values[key] ?? ''}
+                        disabled={saving || Boolean(created) || (Boolean(entry) && !identity)}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          if (key === 'id') setIdEdited(value !== '');
+                          setValues((previous) => ({
+                            ...previous,
+                            [key]: value,
+                            ...(key === 'name' && !idEdited && !entry
+                              ? { id: value.toLowerCase() }
+                              : {}),
+                          }));
+                        }}
+                      />
+                    )}
+                  </Field>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {!entry && available && tab === 'link' ? (
+            <MemoryIdentityList
+              memories={state.result?.memories ?? []}
+              linkedIds={entries.map((saved) => saved.memoryId)}
+              selected={selected}
+              onSelect={setSelected}
+              disabled={busy}
+            />
+          ) : null}
+          {error ? (
+            <FormMessage tone="error">
+              {t(created ? 'settings.memory.createdSaveError' : 'settings.memory.saveError')}
+            </FormMessage>
+          ) : null}
+        </div>
+        <Dialog.Footer>
+          <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            type="submit"
+            disabled={
+              busy ||
+              (Boolean(entry) && (!available || !identity)) ||
+              (!entry &&
+                (!available ||
+                  (tab === 'link' && !candidates.some((memory) => selected.includes(memory.id)))))
+            }
+          >
+            {saving ? <Spinner size="small" /> : null}
+            {t(
+              entry
+                ? 'common.save'
+                : tab === 'create' && !created
+                  ? 'settings.memory.createAndLink'
+                  : 'settings.memory.import'
+            )}
+          </Button>
+        </Dialog.Footer>
+      </form>
+    </>
+  );
+}

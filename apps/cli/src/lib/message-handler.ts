@@ -112,7 +112,9 @@ import {
 import {
   handleMemoryProviderRequest,
   handleRelayedMemoryProviderRequest,
+  type MemoryProviderHost,
 } from './memory-providers';
+import { readPiExtensionSelections, unselectPiExtensions } from './agent-config-machine-flock';
 import { formatAgentSenderHeader, formatHumanSenderHeader, readMessageAuthor } from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
@@ -336,6 +338,7 @@ import type {
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
 import { getBoundMachineAgentStore, getMachineAgentStore } from './machine-agent-rows';
+import { mayRunShared, needsOwnerApproval, stdioApprovalItem } from './execution-approval';
 import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
 import {
@@ -832,7 +835,7 @@ export interface MessageHandlerConfig {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
+      responseKey: import('@lody/shared').RpcSecretPublicKeyV2;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   encryptedWorkspace?: boolean;
@@ -2233,6 +2236,20 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** This workspace's settings for this machine, as a memory provider's job sees them. */
+  private memoryProviderHost(): MemoryProviderHost {
+    const { repo } = this.workspaceDocument;
+    return {
+      piExtensionSelections: () =>
+        readPiExtensionSelections(repo, this.workspaceId, this.machineId),
+      unselectPiExtensions: (paths) =>
+        unselectPiExtensions(repo, this.workspaceId, this.machineId, paths, {
+          sync: this.workspaceDocument,
+          reason: 'memory-provider-disconnect',
+        }),
+    };
   }
 
   private validateSessionImageUploadPath(filePath: string) {
@@ -4766,7 +4783,8 @@ export class MessageHandler {
               workspaceId: this.workspaceId,
               agentType,
             }),
-          memoryProvider: handleRelayedMemoryProviderRequest,
+          memoryProvider: (request) =>
+            handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),
           listMachinePiExtensions: async ({ configId }) =>
             await this.executionService.listMachinePiExtensions(configId),
           installMachineAcpBinary: async ({ agentType, onAcpBinaryProgress }) =>
@@ -5760,6 +5778,8 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       sessionMeta: meta,
       logger: this.logger,
+      mayRun: (item) =>
+        mayRunShared(getMachineAgentStore(this.workspaceDocument.repo, this.machineId), item),
     });
     if (!config) {
       return;
@@ -9013,7 +9033,7 @@ export class MessageHandler {
                 machineId: this.machineId,
                 // Encrypted workspaces refuse rpc-secret v1 on both sides.
                 createRecipient: async () => {
-                  const recipient = await createRpcSecretRecipient(2);
+                  const recipient = await createRpcSecretRecipient();
                   return {
                     publicKey: shared.RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
                     decrypt: (envelope, context) =>
@@ -10033,6 +10053,11 @@ export class MessageHandler {
           request.ownerSessionId
         )
           throw new Error('MCP local authentication scope mismatch.');
+        if (request.method === 'mcp/list-tools') {
+          const item = stdioApprovalItem(request.params.server);
+          if (item && !mayRunShared(getMachineAgentStore(this.workspaceDocument.repo), item))
+            throw new Error(needsOwnerApproval(item));
+        }
         return request.method === 'mcp/list-tools'
           ? await this.sessionManager.mcpAuthentication.listTools(
               request.params.server,
@@ -10285,7 +10310,11 @@ export class MessageHandler {
       case 'session/terminate':
         return await this.terminateAcpSession(request.params.sessionId as SessionId);
       case 'machine/memory':
-        return await handleMemoryProviderRequest(request.params);
+        return await handleMemoryProviderRequest(
+          request.params,
+          undefined,
+          this.memoryProviderHost()
+        );
       case 'machine/git-host-control':
         return await handleMachineGitHostControl(request.params, undefined, {
           listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),

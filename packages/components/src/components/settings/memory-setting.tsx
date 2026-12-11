@@ -1,75 +1,80 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Check, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
-import { Tooltip } from '@lody/ui/tooltip';
-import { Popover } from '@lody/ui/popover';
-import { useIsMobile } from '@/hooks/use-mobile';
+import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
-import { Textarea } from '@lody/ui/textarea';
-import { Tabs } from '@lody/ui/tabs';
-import { Checkbox } from '@lody/ui/checkbox';
+import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
+import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { Dialog } from '@/ui/dialog';
+import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   MEMORY_PROVIDERS,
   getAgentRoleEmoji,
   getAgentRoleTarget,
-  type AgentRole,
-  MemoryCreateInputSchema,
-  isAgentConnectProvider,
-  isLocalOnlyMemoryProvider,
+  isMemoryAgentReminder,
+  isMemoryIdentityMissing,
+  isRoleScopedMemoryProvider,
   machineSupportsAccountMemoryProviders,
   machineSupportsMemoryProviderUninstall,
-  providerInstalls,
-  providerSignsIn,
-  isMemoryIdentityMissing,
   machineSupportsMemoryProviders,
+  type AgentRole,
   type MachineId,
   type MemoryAssociation,
   type MemoryBinding,
-  type MemoryCreateInput,
-  type MemoryIdentity,
+  type MemoryProviderDescriptor,
   type MemoryProviderResponse,
 } from '@lody/shared';
-import evermeLogo from '@/assets/everme.png';
-import nowledgeLogo from '@/assets/nowledge-mem.png';
-import { localMachineIdAtom } from '@/atoms/local-probe';
-import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
-import { useMemoryProvider } from '@/hooks/use-memory-provider';
-import { useOpenSettings } from '@/hooks/use-open-settings';
-import { MachineSettingsLink } from './machine-settings-link';
-import { useRequestedMachineSelection } from './machine-selection-request';
-import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
-import { useMemoryAssociations } from '@/hooks/use-memory-associations';
-import { useAppCapability } from '@/lib/app-platform';
-import { openExternalUrl } from '@/lib/native-browser';
-import { MachinePills } from './machine-pills';
-import { MemoryAgentConnectList } from './memory-agent-connect';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { AgentIcon } from '@/components/icons/agent-icon';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
-import { MemoryInstallCard } from './memory-install';
-import { useMemoryUninstall } from './memory-uninstall';
-import { MemorySignInCard } from './memory-sign-in';
-import { Field, FormMessage } from './form-primitives';
-import { MemoryProviderHeading, memoryProviderActions } from './memory-provider-heading';
-import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useMemoryAssociations } from '@/hooks/use-memory-associations';
+import { useMemoryProvider } from '@/hooks/use-memory-provider';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { useAppCapability } from '@/lib/app-platform';
+import type { MemoryConnectedAgent } from '@/lib/memory-agent-rows';
+import { openExternalUrl } from '@/lib/native-browser';
+import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 import { SettingsEmptyList, settingsRecordsCard } from './compact-layout';
+import { FormMessage } from './form-primitives';
+import { MachinePills } from './machine-pills';
+import { useRequestedMachineSelection } from './machine-selection-request';
+import { MachineSettingsLink } from './machine-settings-link';
+import { MemoryIdentityList, MemoryProviderDialog } from './memory-provider-dialog';
+import { MemoryProviderLogo } from './memory-provider-logo';
+import {
+  buildMemoryListItems,
+  filterMemoryListItems,
+  resolveDisplayedMemory,
+  useMemoryProviderController,
+  type MemoryListItem,
+  type MemoryProviderController,
+} from './memory-provider-model';
 import { SettingsLineTabs } from './settings-line-tabs';
-import { SettingsPageActions, SettingsPageLead, useInSettingsPane } from './settings-page-header';
+import {
+  SettingsPageActions,
+  SettingsPageLead,
+  useInSettingsPane,
+  useSettingsPane,
+} from './settings-page-header';
+import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { settingsType as type } from './type.stylex';
 
-type ProviderDefinition = {
-  id: string;
-  name: string;
-  installUrl?: string;
-  createFields: readonly (keyof MemoryCreateInput)[];
-};
+export { MemoryIdentityList, MemoryProviderDialog, MemoryProviderLogo };
+
+type ProviderDefinition = Pick<
+  MemoryProviderDescriptor,
+  'id' | 'name' | 'installUrl' | 'createFields'
+>;
+
 const styles = stylex.create({
   stack: { display: 'flex', flexDirection: 'column', gap: space[4], minWidth: 0 },
   statusWithAction: {
@@ -79,7 +84,6 @@ const styles = stylex.create({
     columnGap: space[2],
     rowGap: space[1],
   },
-  row: { display: 'flex', alignItems: 'center', gap: space[2] },
   machineDot: {
     flexShrink: 0,
     width: '6px',
@@ -91,30 +95,82 @@ const styles = stylex.create({
   assignedRoles: {
     display: 'flex',
     alignItems: 'center',
-    // One line, centred in the row. Wrapping put the label above the avatars
-    // and made that record taller than the ones around it.
     flexWrap: 'nowrap',
     flexShrink: 0,
     gap: space[1],
   },
-  /** Only the edit and delete pair hides; the row's own step does not. */
   hoverPair: { display: 'flex', alignItems: 'center', gap: space[1] },
   assignedLabel: { whiteSpace: 'nowrap' },
-  /** Stands in for the roles past the second, and carries their names. */
   assignedMore: { whiteSpace: 'nowrap' },
-  /**
-   * A fixed slot for everything that trails a record. It is what makes the
-   * rows a table: the step starts at the same place on every one of them, and
-   * the body gets whatever is left, so a long note is cut rather than left to
-   * decide where this row's controls sit.
-   */
   recordActions: { minWidth: '208px', justifyContent: 'flex-end' },
-  /** Centres a record's own step in what the slot leaves it. */
-  recordStep: { display: 'flex', flexGrow: 1, alignItems: 'center', justifyContent: 'center' },
+  recordStep: { display: 'flex', flexGrow: 1, alignItems: 'center', justifyContent: 'flex-end' },
   unlinkRow: { display: 'flex', justifyContent: 'flex-end' },
-  // Every record stands the same height, with or without a note. A list whose
-  // rows each pick their own height has no rhythm to scan down.
-  record: { position: 'relative', minHeight: '52px' },
+  record: { position: 'relative', minHeight: '56px' },
+  itemRowBody: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexGrow: 1,
+    alignItems: 'center',
+    gap: space[3],
+    minWidth: 0,
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  itemLogoBox: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '32px',
+    height: '32px',
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+  },
+  itemName: { fontWeight: type.headingWeight },
+  itemProviderTag: {
+    fontSize: text.captionSize,
+    color: colors.tertiaryLabel,
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+  },
+  connectedAgents: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'nowrap',
+    gap: space[1],
+    flexShrink: 0,
+  },
+  connectedAgentBadge: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '26px',
+    height: '26px',
+    padding: 0,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, transparent, ${colors.label} 10%)`,
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+    color: colors.label,
+    cursor: 'default',
+  },
+  connectedAgentBadgeWarning: {
+    borderColor: `color-mix(in oklab, transparent, ${colors.warning} 45%)`,
+  },
+  connectedAgentGlyph: { width: '14px', height: '14px' },
+  connectedAgentWarnDot: {
+    position: 'absolute',
+    top: '-2px',
+    right: '-2px',
+    width: '6px',
+    height: '6px',
+    borderRadius: '999px',
+    backgroundColor: colors.warning,
+  },
   actions: {
     opacity: {
       default: 0,
@@ -129,20 +185,9 @@ const styles = stylex.create({
       '@media (hover: none)': 'auto',
     },
   },
-  logo: {
-    width: '20px',
-    height: '20px',
-    flexShrink: 0,
-    objectFit: 'contain',
-    filter: 'grayscale(1)',
-  },
-  logoBrandColor: { filter: 'none' },
   description: {
     display: '-webkit-box',
     WebkitBoxOrient: 'vertical',
-    // One line, so every record is the same height however long its note is.
-    // A list whose rows each pick their own height has no rhythm to scan by,
-    // and the note is a reminder rather than something read in place.
     WebkitLineClamp: 1,
     overflow: 'hidden',
     fontSize: text.footnoteSize,
@@ -150,74 +195,51 @@ const styles = stylex.create({
     overflowWrap: 'anywhere',
     whiteSpace: 'pre-wrap',
   },
-  /** Sits at the end of its row, so the column of them lines up. */
-  importedTag: { flexShrink: 0, whiteSpace: 'nowrap' },
-  /** The import rows are the same records, so they keep the same measurements. */
-  identityRow: {
-    minHeight: '52px',
-    paddingInline: space[4],
-    paddingBlock: space[2],
-  },
-  // Full width, the way it read before: the one thing to do about a missing
-  // provider, not a link tucked beside the sentence explaining it. A column
-  // flex so the button stretches; the padding keeps it its own step.
   installAction: { display: 'flex', flexDirection: 'column', paddingBlock: space[1] },
-  layout: {
+  emptyProviders: {
     display: 'flex',
-    height: '100%',
-    minHeight: 0,
-    '@media (max-width: 600px)': { flexDirection: 'column' },
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[2],
+    marginBottom: space[2],
   },
-  detail: {
-    display: 'flex',
-    flexDirection: 'column',
-    flex: 1,
-    minWidth: 0,
-    minHeight: 0,
-    padding: space[6],
-    gap: space[4],
+  providerChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[1.5],
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, transparent, ${colors.label} 10%)`,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 7%)`,
+    },
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    color: colors.label,
+    cursor: 'pointer',
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
-  form: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, gap: space[4] },
-  scroll: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[4],
-    overflowY: 'auto',
-    flex: 1,
-    minHeight: 0,
-    padding: space[1],
+  providerChipDisabled: {
+    cursor: 'default',
+    opacity: 0.7,
+    backgroundColor: {
+      default: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+    },
   },
-  fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: space[4] },
-  fullField: { gridColumn: '1 / -1' },
 });
 
-const PROVIDER_LOGOS: Record<string, { src: string; alt: string }> = {
-  'nowledge-mem': { src: nowledgeLogo, alt: 'Nowledge Mem' },
-  everme: { src: evermeLogo, alt: 'EverMe' },
-};
-export function MemoryProviderLogo({
-  providerId,
-  brandColor,
-  decorative,
-}: {
-  providerId: string;
-  /** Section headings keep the mark in colour; list rows stay desaturated. */
-  brandColor?: boolean;
-  /**
-   * The provider's name is already beside it. Naming the mark too makes a
-   * screen reader say it twice.
-   */
-  decorative?: boolean;
-}) {
-  const logo = PROVIDER_LOGOS[providerId];
-  return logo ? (
-    <img
-      src={logo.src}
-      alt={decorative ? '' : logo.alt}
-      {...stylex.props(styles.logo, brandColor && styles.logoBrandColor)}
-    />
-  ) : null;
-}
+const SHOWN_ROLES = 2;
+const SHOWN_AGENTS = 5;
+const SETTINGS_MEMORY_SEARCH_THRESHOLD = 7;
 
 function MemoryRoleAvatar({ role, machineId }: { role: AgentRole; machineId: MachineId }) {
   const mobile = useIsMobile();
@@ -251,45 +273,61 @@ function MemoryRoleAvatar({ role, machineId }: { role: AgentRole; machineId: Mac
   );
 }
 
-/**
- * Failed replies in a row before a provider is called broken. Two, because one
- * is routine — a timed-out runner, a machine mid-reconnect — and the cost of
- * believing it is a working panel replaced by an offer to reinstall.
- */
-const UNREADABLE_AFTER = 2;
-
-/** Faces a record shows before it stops counting them one by one. */
-const SHOWN_ROLES = 2;
-
-/**
- * A ready inventory is the provider's current record; the saved association is a
- * snapshot from import or the last Lody edit, used while the provider is unreadable.
- */
-function displayedMemory(entry: MemoryAssociation, inventory?: MemoryProviderResponse) {
-  const identity =
-    inventory?.status === 'ready'
-      ? inventory.memories.find((memory) => memory.id === entry.memoryId)
-      : undefined;
-  return {
-    name: identity?.name || entry.name,
-    description: identity ? identity.description : entry.description,
-  };
-}
-
-/** Matches the displayed name and description plus the Agent ID; an empty query keeps all. */
-function filterMemories(
-  entries: MemoryAssociation[],
-  inventory: MemoryProviderResponse | undefined,
-  query: string
-) {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return entries;
-  return entries.filter((entry) => {
-    const { name, description } = displayedMemory(entry, inventory);
-    return [name, entry.memoryId, description ?? ''].some((text) =>
-      text.toLowerCase().includes(needle)
+function ConnectedAgentLogo({
+  agent,
+  providerId,
+  providerName,
+}: {
+  agent: MemoryConnectedAgent;
+  providerId: string;
+  providerName: string;
+}) {
+  const { t } = useTranslation();
+  const mobile = useIsMobile();
+  const warning = Boolean(agent.notice && !isMemoryAgentReminder(agent.notice));
+  const detailParts = [
+    agent.displayName,
+    t(`settings.memory.everme.integration.${agent.integration}`),
+  ];
+  if (agent.notice) {
+    detailParts.push(
+      t(
+        [
+          `settings.memory.everme.notice.${agent.notice}.${providerId}`,
+          `settings.memory.everme.notice.${agent.notice}`,
+        ],
+        { provider: providerName }
+      )
     );
-  });
+  }
+  const label = detailParts.join(' · ');
+  const badge = (
+    <button
+      type="button"
+      aria-label={label}
+      {...stylex.props(styles.connectedAgentBadge, warning && styles.connectedAgentBadgeWarning)}
+    >
+      <AgentIcon
+        cliType={agent.cliType}
+        agentType={agent.agentType}
+        brandId={agent.brandId}
+        env={agent.env}
+        className={stylex.props(styles.connectedAgentGlyph).className}
+      />
+      {warning ? <span aria-hidden="true" {...stylex.props(styles.connectedAgentWarnDot)} /> : null}
+    </button>
+  );
+  return mobile ? (
+    <Popover.Root>
+      <Popover.Trigger render={badge} />
+      <Popover.Content>{label}</Popover.Content>
+    </Popover.Root>
+  ) : (
+    <Tooltip.Root>
+      <Tooltip.Trigger render={badge} />
+      <Tooltip.Content>{label}</Tooltip.Content>
+    </Tooltip.Root>
+  );
 }
 
 function MemorySearch({ value, onChange }: { value: string; onChange: (value: string) => void }) {
@@ -307,7 +345,24 @@ function MemorySearch({ value, onChange }: { value: string; onChange: (value: st
   );
 }
 
-/** The list is Lody's saved associations, never the complete external inventory. */
+function filterMemories(
+  entries: MemoryAssociation[],
+  inventory: MemoryProviderResponse | undefined,
+  query: string
+) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return entries;
+  return entries.filter((entry) => {
+    const { name, description } = resolveDisplayedMemory(entry, inventory);
+    return [name, entry.memoryId, description ?? ''].some((value) =>
+      value.toLowerCase().includes(needle)
+    );
+  });
+}
+
+/**
+ * Saved role-scoped memory associations list (used by RoleMemoryPicker and stories).
+ */
 export function MemoryAssociationList({
   machineId,
   entries,
@@ -338,7 +393,7 @@ export function MemoryAssociationList({
         const assignedRoles = getAssignedRoles?.(entry) ?? [];
         const Main = onSelect ? 'button' : 'div';
         const missing = isMemoryIdentityMissing(entry, inventory);
-        const shown = displayedMemory(entry, inventory);
+        const shown = resolveDisplayedMemory(entry, inventory);
         const linked =
           selected?.providerId === entry.providerId && selected.memoryId === entry.memoryId;
         return (
@@ -360,18 +415,9 @@ export function MemoryAssociationList({
               aria-pressed={onSelect ? linked : undefined}
               {...stylex.props(catalog.rowMain)}
             >
+              <MemoryProviderLogo providerId={entry.providerId} brandColor decorative />
               <div {...stylex.props(catalog.body)}>
                 <div {...stylex.props(catalog.titleLine)}>
-                  {/* The provider's mark is on the block heading above, so
-                      repeating it on every row said nothing. What the row has
-                      no other way to say is whether anything uses it yet. */}
-                  <span
-                    aria-hidden="true"
-                    {...stylex.props(
-                      catalog.statusDot,
-                      assignedRoles.length > 0 && catalog.statusDotOnline
-                    )}
-                  />
                   <span {...stylex.props(catalog.name)}>{shown.name}</span>
                 </div>
                 {shown.description ? (
@@ -391,9 +437,6 @@ export function MemoryAssociationList({
                     <span {...stylex.props(catalog.meta, styles.assignedLabel)}>
                       {t('settings.memory.assignedRoles')}
                     </span>
-                    {/* Two faces, then a count. A role list long enough to wrap
-                        decides the row's height, and the row is not where that
-                        list is read — the roles page is. */}
                     {assignedRoles.slice(0, SHOWN_ROLES).map((role) => (
                       <MemoryRoleAvatar
                         key={role.id}
@@ -439,9 +482,6 @@ export function MemoryAssociationList({
                   {t(linked ? 'settings.memory.linked' : 'settings.memory.link')}
                 </Button>
               ) : (
-                // Only this pair waits for a hover. The row's own step stays
-                // on screen, so the cluster never changes width and nothing
-                // beside it shifts when the pointer arrives.
                 <div {...stylex.props(styles.hoverPair, styles.actions)}>
                   <Button
                     type="button"
@@ -473,68 +513,282 @@ export function MemoryAssociationList({
   );
 }
 
-/** Multiple selection of provider identities in the Import tab. */
-export function MemoryIdentityList({
-  memories,
-  linkedIds = [],
-  selected = [],
-  onSelect,
-  disabled = false,
+/** Empty state showcasing supported memory providers behind Add memory. */
+export function MemoryEmptyState({
+  probing = false,
+  canAdd = true,
+  onSelectProvider,
+  onAdd,
 }: {
-  memories: MemoryIdentity[];
-  linkedIds?: string[];
-  selected?: string[];
-  onSelect?: (ids: string[]) => void;
-  disabled?: boolean;
+  probing?: boolean;
+  canAdd?: boolean;
+  onSelectProvider: (providerId: string) => void;
+  onAdd: () => void;
 }) {
   const { t } = useTranslation();
-  if (!memories.length) return <SettingsEmptyList>{t('settings.memory.empty')}</SettingsEmptyList>;
   return (
-    <div role="group" aria-label={t('settings.memory.identities')}>
-      {memories.map((memory) => (
-        <label
-          key={memory.id}
-          {...stylex.props(
-            surface.listRow,
-            selected.includes(memory.id) && surface.listRowSelected,
-            styles.row,
-            styles.identityRow
-          )}
+    <div {...stylex.props(settingsRecordsCard)}>
+      <div {...stylex.props(surface.emptyState)}>
+        <div
+          {...stylex.props(styles.emptyProviders)}
+          aria-label={t('settings.memory.supportedProviders')}
         >
-          <Checkbox
-            checked={selected.includes(memory.id) && !linkedIds.includes(memory.id)}
-            onCheckedChange={(checked) =>
-              onSelect?.(
-                checked ? [...selected, memory.id] : selected.filter((id) => id !== memory.id)
-              )
-            }
-            aria-label={memory.name}
-            disabled={disabled || linkedIds.includes(memory.id)}
-          />
-          <div {...stylex.props(catalog.body)}>
-            <span {...stylex.props(catalog.name)}>{memory.name}</span>
-            {memory.description ? (
-              <span {...stylex.props(styles.description)} title={memory.description}>
-                {memory.description}
-              </span>
-            ) : null}
-          </div>
-          {linkedIds.includes(memory.id) ? (
-            <span {...stylex.props(catalog.meta, styles.importedTag)}>
-              {t('settings.memory.imported')}
-            </span>
-          ) : null}
-        </label>
-      ))}
+          {MEMORY_PROVIDERS.map((provider) => (
+            <button
+              key={provider.id}
+              type="button"
+              disabled={!canAdd}
+              onClick={() => onSelectProvider(provider.id)}
+              {...stylex.props(styles.providerChip, !canAdd && styles.providerChipDisabled)}
+            >
+              <MemoryProviderLogo providerId={provider.id} brandColor decorative size="small" />
+              <span>{provider.name}</span>
+            </button>
+          ))}
+        </div>
+        <p {...stylex.props(surface.emptyStateTitle)}>{t('settings.memory.emptyState.title')}</p>
+        <p {...stylex.props(surface.emptyStateDescription)}>
+          {probing
+            ? t('settings.memory.everme.checking')
+            : t('settings.memory.emptyState.description')}
+        </p>
+        <div {...stylex.props(surface.emptyStateAction)}>
+          <Button type="button" size="small" variant="secondary" disabled={!canAdd} onClick={onAdd}>
+            <Plus {...stylex.props(catalog.icon)} />
+            {t('settings.memory.add')}
+          </Button>
+        </div>
+      </div>
     </div>
   );
+}
+
+/** Unified list of configured memories on a machine (Global items + Role-scoped items). */
+export function MemoryConfiguredList({
+  machineId,
+  items,
+  onManageGlobal,
+  onEditRole,
+  onRemoveRole,
+  onAssociateRole,
+}: {
+  machineId: MachineId;
+  items: readonly MemoryListItem[];
+  onManageGlobal: (providerId: string) => void;
+  onEditRole: (entry: MemoryAssociation) => void;
+  onRemoveRole: (entry: MemoryAssociation) => void;
+  onAssociateRole?: (entry: MemoryAssociation) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Tooltip.Provider delay={200}>
+      <div {...stylex.props(settingsRecordsCard)}>
+        {items.map((item, index) => (
+          <div
+            key={item.key}
+            {...stylex.props(
+              stylex.defaultMarker(),
+              catalog.row,
+              styles.record,
+              surface.line,
+              index > 0 && surface.lineRuled
+            )}
+          >
+            <div {...stylex.props(styles.itemRowBody)}>
+              <span {...stylex.props(styles.itemLogoBox)} aria-hidden="true">
+                <MemoryProviderLogo providerId={item.provider.id} brandColor decorative />
+              </span>
+              <div {...stylex.props(catalog.body)}>
+                <div {...stylex.props(catalog.titleLine)}>
+                  <span {...stylex.props(catalog.name, styles.itemName)}>{item.name}</span>
+                  {item.kind === 'global' ? (
+                    <Badge>{t('settings.memory.scope.global')}</Badge>
+                  ) : (
+                    <span {...stylex.props(styles.itemProviderTag)}>{item.provider.name}</span>
+                  )}
+                </div>
+                {item.kind === 'global' ? (
+                  <>
+                    <span {...stylex.props(styles.description)}>
+                      {item.account
+                        ? `${item.account} · ${t('settings.memory.connectedAgentsCount', {
+                            count: item.connectedAgents.length,
+                          })}`
+                        : t('settings.memory.connectedAgentsCount', {
+                            count: item.connectedAgents.length,
+                          })}
+                    </span>
+                    {!item.ready ? (
+                      <FormMessage tone="warning">
+                        {t(
+                          [
+                            `settings.memory.status.${item.provider.id}.${item.stage.kind}`,
+                            `settings.memory.status.${item.stage.kind}`,
+                          ],
+                          { provider: item.provider.name }
+                        )}
+                      </FormMessage>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    {item.description ? (
+                      <span {...stylex.props(styles.description)} title={item.description}>
+                        {item.description}
+                      </span>
+                    ) : null}
+                    {item.missing ? (
+                      <FormMessage tone="warning">{t('settings.memory.missing')}</FormMessage>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div {...stylex.props(catalog.actions, styles.recordActions)}>
+              {item.kind === 'global' ? (
+                <>
+                  <div
+                    {...stylex.props(styles.connectedAgents)}
+                    aria-label={t('settings.memory.connectedAgents')}
+                  >
+                    {item.connectedAgents.slice(0, SHOWN_AGENTS).map((agent) => (
+                      <ConnectedAgentLogo
+                        key={agent.agentType}
+                        agent={agent}
+                        providerId={item.provider.id}
+                        providerName={item.provider.name}
+                      />
+                    ))}
+                    {item.connectedAgents.length > SHOWN_AGENTS ? (
+                      <span
+                        {...stylex.props(catalog.meta, styles.assignedMore)}
+                        title={item.connectedAgents
+                          .slice(SHOWN_AGENTS)
+                          .map((agent) => agent.displayName)
+                          .join(t('settings.memory.assignedSeparator'))}
+                      >
+                        {t('settings.memory.assignedMore', {
+                          count: item.connectedAgents.length - SHOWN_AGENTS,
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="secondary"
+                    aria-label={t('settings.memory.manageName', { name: item.name })}
+                    onClick={() => onManageGlobal(item.provider.id)}
+                  >
+                    {t('settings.memory.manage')}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <div {...stylex.props(styles.recordStep)}>
+                    {item.assignedRoles.length > 0 ? (
+                      <div {...stylex.props(styles.assignedRoles)}>
+                        <span {...stylex.props(catalog.meta, styles.assignedLabel)}>
+                          {t('settings.memory.assignedRoles')}
+                        </span>
+                        {item.assignedRoles.slice(0, SHOWN_ROLES).map((role) => (
+                          <MemoryRoleAvatar
+                            key={role.id}
+                            role={role}
+                            machineId={machineId ?? role.machineId}
+                          />
+                        ))}
+                        {item.assignedRoles.length > SHOWN_ROLES ? (
+                          <span
+                            {...stylex.props(catalog.meta, styles.assignedMore)}
+                            title={item.assignedRoles
+                              .slice(SHOWN_ROLES)
+                              .map((role) => role.name)
+                              .join(t('settings.memory.assignedSeparator'))}
+                          >
+                            {t('settings.memory.assignedMore', {
+                              count: item.assignedRoles.length - SHOWN_ROLES,
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : onAssociateRole ? (
+                      <Button
+                        type="button"
+                        size="small"
+                        variant="secondary"
+                        onClick={() => onAssociateRole(item.association)}
+                      >
+                        {t('settings.memory.associateRole')}
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div {...stylex.props(styles.hoverPair, styles.actions)}>
+                    {item.provider.createFields.length > 0 ? (
+                      <Button
+                        type="button"
+                        size="small"
+                        variant="ghost"
+                        icon
+                        aria-label={t('settings.memory.editName', { name: item.name })}
+                        onClick={() => onEditRole(item.association)}
+                      >
+                        <Pencil size={14} />
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="small"
+                      variant="ghost"
+                      icon
+                      aria-label={t('settings.memory.deleteName', { name: item.name })}
+                      onClick={() => onRemoveRole(item.association)}
+                    >
+                      <Trash2 size={14} />
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </Tooltip.Provider>
+  );
+}
+
+/**
+ * Mounts one controller per registered provider in a fixed hook order so every
+ * provider shares the same runtime interface.
+ */
+function useRegisteredMemoryProviderControllers(options: {
+  machineId: MachineId;
+  online: boolean;
+  supported: boolean;
+  accountSupported: boolean;
+  uninstallSupported: boolean;
+  isLocalMachine: boolean;
+  refreshToken: number;
+}): readonly MemoryProviderController[] {
+  const [nowledge, everme, powercontext]: readonly [
+    MemoryProviderDescriptor,
+    MemoryProviderDescriptor,
+    MemoryProviderDescriptor,
+  ] = MEMORY_PROVIDERS;
+  const nowledgeController = useMemoryProviderController({ ...options, provider: nowledge });
+  const evermeController = useMemoryProviderController({ ...options, provider: everme });
+  const powercontextController = useMemoryProviderController({
+    ...options,
+    provider: powercontext,
+  });
+  return [nowledgeController, evermeController, powercontextController];
 }
 
 export function MemorySetting() {
   const { t } = useTranslation();
   const visibleMachineIndex = useVisibleMachineMetas();
   const { accessByMachineId } = visibleMachineIndex;
-  // Memory provider configuration uses machine RPC, fenced for encrypted shared machines.
   const machines = useMemo(
     () => withoutEncryptedSharedMachines(visibleMachineIndex.machines, visibleMachineIndex),
     [visibleMachineIndex]
@@ -606,9 +860,10 @@ export function MemorySetting() {
   );
 }
 
-type Editor = { providerId: string; entry?: MemoryAssociation };
+type DialogState =
+  | { readonly kind: 'add'; readonly providerId?: string }
+  | { readonly kind: 'edit'; readonly entry: MemoryAssociation };
 
-const SETTINGS_MEMORY_SEARCH_THRESHOLD = 7;
 function MachineMemories({
   machineId,
   supported,
@@ -617,69 +872,111 @@ function MachineMemories({
 }: {
   machineId: MachineId;
   supported: boolean;
-  /** The daemon also speaks the account providers' requests (protocol v2). */
   accountSupported: boolean;
-  /** The daemon can also uninstall an installable provider (protocol v3). */
   uninstallSupported: boolean;
 }) {
   const { t } = useTranslation();
+  const settingsPane = useSettingsPane();
   const localId = useAtomValue(localMachineIdAtom);
   const associations = useMemoryAssociations(machineId);
   const { roles, synced } = useWorkspaceAgentRoles();
   const { openSettings } = useOpenSettings();
+  const online = useMachineOnlineStatus(machineId) === 'online';
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [error, setError] = useState(false);
+  const [refreshToken, setRefreshToken] = useState(0);
+  const [query, setQuery] = useState('');
+
+  const machineIds = useMemo(() => [machineId], [machineId]);
+  useMachineFlockAgentConfigsForMachineIds(machineIds);
+  const agentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId));
+
+  const controllers = useRegisteredMemoryProviderControllers({
+    machineId,
+    online,
+    supported,
+    accountSupported,
+    uninstallSupported,
+    isLocalMachine: machineId === localId,
+    refreshToken,
+  });
+
   const getAssignedRoles = (entry: MemoryAssociation) =>
     roles.filter((role) => {
       const memory = getAgentRoleTarget(role, machineId)?.runConfig.memory;
       return memory?.providerId === entry.providerId && memory.memoryId === entry.memoryId;
     });
 
-  const [editor, setEditor] = useState<Editor | null>(null);
-  const [error, setError] = useState(false);
-  const [refreshToken, setRefreshToken] = useState(0);
-  const [query, setQuery] = useState('');
-  const searchable = associations.entries.length > SETTINGS_MEMORY_SEARCH_THRESHOLD;
-  const online = useMachineOnlineStatus(machineId) === 'online';
-  const providers: ProviderDefinition[] = [...MEMORY_PROVIDERS];
-  for (const entry of associations.entries)
-    if (!providers.some((p) => p.id === entry.providerId))
-      providers.push({ id: entry.providerId, name: entry.providerId, createFields: [] });
+  const items = buildMemoryListItems({
+    controllers,
+    associations: associations.entries,
+    agentConfigs,
+    getAssignedRoles,
+  });
+  const searchable = items.length > SETTINGS_MEMORY_SEARCH_THRESHOLD;
+  const shownItems = searchable ? filterMemoryListItems(items, query) : items;
+  const probing = controllers.some((controller) => controller.stage.kind === 'loading');
+  const canOpenDialog = online && supported;
+
+  const addButton = (
+    <Button
+      type="button"
+      size="small"
+      variant="secondary"
+      disabled={!canOpenDialog}
+      onClick={() => setDialog({ kind: 'add' })}
+    >
+      <Plus {...stylex.props(catalog.icon)} />
+      {t('settings.memory.add')}
+    </Button>
+  );
+
   return (
     <>
       <SettingsPageActions>
+        {items.length > 0 ? addButton : null}
         <Button
           type="button"
           size="small"
           variant="ghost"
           icon
-          disabled={!online || !supported}
+          disabled={!canOpenDialog}
           aria-label={t('settings.memory.refresh')}
           onClick={() => setRefreshToken((value) => value + 1)}
         >
           <RefreshCw size={14} />
         </Button>
       </SettingsPageActions>
+
+      {!online || !supported ? (
+        <div {...stylex.props(styles.statusWithAction)}>
+          <span {...stylex.props(catalog.meta)}>
+            {t(!online ? 'settings.memory.offline' : 'settings.memory.unsupported')}
+          </span>
+          <MachineSettingsLink machineId={machineId} />
+        </div>
+      ) : null}
+
       {error ? <FormMessage tone="error">{t('settings.memory.saveError')}</FormMessage> : null}
+
       {searchable ? <MemorySearch value={query} onChange={setQuery} /> : null}
-      {providers.map((provider) => (
-        <ProviderRecords
-          key={provider.id}
+
+      {items.length === 0 ? (
+        <MemoryEmptyState
+          probing={probing}
+          canAdd={canOpenDialog}
+          onSelectProvider={(providerId) => setDialog({ kind: 'add', providerId })}
+          onAdd={() => setDialog({ kind: 'add' })}
+        />
+      ) : shownItems.length === 0 ? (
+        <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+      ) : (
+        <MemoryConfiguredList
           machineId={machineId}
-          isLocalMachine={machineId === localId}
-          provider={provider}
-          refreshToken={refreshToken}
-          query={searchable ? query : ''}
-          getAssignedRoles={getAssignedRoles}
-          onAssociateRole={synced ? () => openSettings('agent-roles', { machineId }) : undefined}
-          supported={supported}
-          accountSupported={accountSupported}
-          uninstallSupported={uninstallSupported}
-          entries={associations.entries.filter((entry) => entry.providerId === provider.id)}
-          editor={editor?.providerId === provider.id ? editor : null}
-          setEditor={setEditor}
-          save={async (entry, edit) => {
-            await (edit ? associations.edit : associations.link)(entry);
-          }}
-          remove={async (entry) => {
+          items={shownItems}
+          onManageGlobal={(providerId) => setDialog({ kind: 'add', providerId })}
+          onEditRole={(entry) => setDialog({ kind: 'edit', entry })}
+          onRemoveRole={async (entry) => {
             setError(false);
             try {
               await associations.remove(entry);
@@ -687,301 +984,27 @@ function MachineMemories({
               setError(true);
             }
           }}
+          onAssociateRole={synced ? () => openSettings('agent-roles', { machineId }) : undefined}
         />
-      ))}
-    </>
-  );
-}
-
-function ProviderRecords({
-  machineId,
-  isLocalMachine,
-  provider,
-  supported,
-  accountSupported,
-  uninstallSupported,
-  refreshToken,
-  query,
-  entries,
-  editor,
-  setEditor,
-  save,
-  remove,
-  getAssignedRoles,
-  onAssociateRole,
-}: {
-  getAssignedRoles: (entry: MemoryAssociation) => readonly AgentRole[];
-  onAssociateRole?: (entry: MemoryAssociation) => void;
-  machineId: MachineId;
-  /**
-   * Whether the page is pointed at the machine it is running on. An account
-   * provider reaches a person's own memory, so only the person sitting at
-   * that machine may set it up — or see what it is connected to.
-   */
-  isLocalMachine: boolean;
-  provider: ProviderDefinition;
-  supported: boolean;
-  /** The daemon also speaks the account providers' requests (protocol v2). */
-  accountSupported: boolean;
-  uninstallSupported: boolean;
-  refreshToken: number;
-  query: string;
-  entries: MemoryAssociation[];
-  editor: Editor | null;
-  setEditor: (editor: Editor | null) => void;
-  save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
-  remove: (entry: MemoryAssociation) => Promise<void>;
-}) {
-  const { t } = useTranslation();
-  const online = useMachineOnlineStatus(machineId) === 'online';
-  // One account holds one memory, so an account provider is only ever set up
-  // by the person at that machine. Asking a machine that is not this one would
-  // report whose account it reaches, and offer buttons that would sign that
-  // machine into the account of whoever happened to click.
-  const personal = isLocalOnlyMemoryProvider(provider.id) && !isLocalMachine;
-  // A daemon older than these requests would refuse every one of them, and the
-  // page would read that as EverMe being broken. What is out of date is Lody.
-  const outdated = isLocalOnlyMemoryProvider(provider.id) && !accountSupported;
-  const state = useMemoryProvider(
-    machineId,
-    provider.id,
-    online && supported && !personal && !outdated,
-    refreshToken
-  );
-  const shown = filterMemories(entries, state.result, query);
-  // The panel lists this machine's own agents, so it reads Lody's configs
-  // rather than the provider's catalogue. The subscription has to be mounted
-  // for the rows to arrive; without it the atom stays empty.
-  const machineIds = useMemo(() => [machineId], [machineId]);
-  useMachineFlockAgentConfigsForMachineIds(machineIds);
-  const agentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId));
-  // A fetch the user asked for carries on into signing in: the button said it
-  // would set the provider up, and stopping half-way would be a promise kept
-  // only in part.
-  const [justInstalled, setJustInstalled] = useState(false);
-  const [signInPending, setSignInPending] = useState(false);
-  const uninstall = useMemoryUninstall({
-    name: provider.name,
-    providerKey: provider.id,
-    state,
-    onUninstalled: () => setJustInstalled(false),
-  });
-  const ready = online && supported && state.result?.status === 'ready';
-  const missing = state.result?.status === 'not_installed';
-  // One failed reply is not evidence the provider broke: the runner times
-  // out, a machine drops mid-refresh, and tearing the card down mid sign-in
-  // abandons a device flow the daemon still holds. But a provider that really
-  // did break has to reach the repair card, so this counts rather than
-  // latches: a reply that worked resets it, and only failures that keep
-  // coming are taken at their word.
-  // Counted per reply, not per render: each reply arrives as a new object,
-  // while the renders in between — a request starting, an unrelated atom —
-  // keep showing the one before.
-  const [failures, setFailures] = useState(0);
-  const latest = state.result;
-  useEffect(() => {
-    setFailures((count) => (latest?.status === 'error' ? count + 1 : 0));
-  }, [latest]);
-
-  // Installed and reachable, with nobody signed in — the one unready state a
-  // provider can settle itself, so it offers a sign-in, not a line of advice.
-  const signedOut =
-    !ready &&
-    !missing &&
-    providerSignsIn(provider.id) &&
-    (signInPending || (online && supported && state.result?.status === 'not_running'));
-  // Something is installed but will not answer. For a provider Lody can fetch
-  // this is actionable rather than just bad news, so it gets the same card the
-  // missing case gets — pointed at repair instead of first install.
-  const unreadable =
-    !signInPending &&
-    online &&
-    supported &&
-    state.result?.status === 'error' &&
-    providerInstalls(provider.id) &&
-    failures >= UNREADABLE_AFTER;
-  // Until its own machine answers, a block that asked shows only its heading
-  // and a spinner. Every state it can settle into opens with this heading, so
-  // holding it alone moves nothing when the rest arrives.
-  if (!state.result && online && supported && !personal && !outdated)
-    return (
-      <div {...stylex.props(styles.stack)}>
-        <MemoryProviderHeading
-          logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
-          name={provider.name}
-          providerKey={provider.id}
-          action={<Spinner size="small" label={null} />}
-        />
-      </div>
-    );
-  if (personal || outdated)
-    return (
-      <div {...stylex.props(styles.stack)}>
-        {/* The product still introduces itself — that much is the same on any
-            machine — but nothing past the sentence belongs to this viewer. */}
-        <MemoryProviderHeading
-          logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
-          name={provider.name}
-          providerKey={provider.id}
-        />
-        <span {...stylex.props(catalog.meta)}>
-          {t(
-            personal ? 'settings.memory.everme.otherMachine' : 'settings.memory.everme.updateLody',
-            {
-              provider: provider.name,
-            }
-          )}
-        </span>
-        <MachineSettingsLink machineId={machineId} />
-      </div>
-    );
-  // Each card below answers one unready state itself, naming the provider and
-  // saying what it is for, so a sentence there would only repeat it. Whatever
-  // none of them claims — installed but will not start, an error after a list
-  // was already working — still has to be said out loud, or the page simply
-  // goes quiet about it.
-  // The install card replaces a block that has nothing saved. A provider with
-  // saved memories keeps its block instead: removing the provider from the
-  // machine does not remove what Lody saved, and the list is the only place
-  // those can be seen, edited or removed.
-  const installCard =
-    (missing || unreadable) && (isAgentConnectProvider(provider.id) || entries.length === 0);
-  const status =
-    !online || !supported || (state.result && !ready && !installCard && !signedOut) ? (
-      <MemoryProviderStatus
-        provider={provider}
-        online={online}
-        supported={supported}
-        busy={false}
-        result={state.result}
-        machineId={machineId}
-      />
-    ) : null;
-  // Only a provider this machine is known to have can be removed from it.
-  const uninstallable =
-    uninstallSupported && providerInstalls(provider.id) && !installCard && (ready || signedOut);
-  return (
-    <div {...stylex.props(styles.stack)}>
-      {installCard || signedOut ? status : null}
-      {installCard ? (
-        // Every provider that cannot be used yet gets the same card, so the
-        // page presents them as two choices rather than one product and one
-        // loose sentence. Only the action differs.
-        <MemoryInstallCard
-          logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
-          name={provider.name}
-          providerKey={provider.id}
-          installUrl={provider.installUrl}
-          reason={providerInstalls(provider.id) ? (missing ? 'missing' : 'unreadable') : undefined}
-          onInstalled={() => setJustInstalled(true)}
-          state={state}
-        />
-      ) : signedOut ? (
-        <MemorySignInCard
-          logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
-          name={provider.name}
-          providerKey={provider.id}
-          autoStart={justInstalled}
-          onPendingChange={setSignInPending}
-          state={state}
-          secondaryAction={uninstallable ? uninstall.action(signInPending) : undefined}
-        />
-      ) : isAgentConnectProvider(provider.id) ? (
-        <MemoryAgentConnectList
-          logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
-          name={provider.name}
-          providerKey={provider.id}
-          machineId={machineId}
-          configs={agentConfigs}
-          agents={state.result?.agents ?? []}
-          state={state}
-          disabled={!ready || uninstall.busy}
-          notice={
-            status || uninstall.message ? (
-              <>
-                {status}
-                {uninstall.message}
-              </>
-            ) : null
-          }
-          secondaryAction={uninstallable ? uninstall.action(false) : undefined}
-        />
-      ) : (
-        // An identity provider wears the same block as the agent-connect one:
-        // logo, name, the one line saying how it divides a memory up, and its
-        // own action. The block stays while the provider is stopped, offline
-        // or unanswered: with nothing saved yet it was the only thing naming
-        // the provider, and without it the page showed a bare sentence.
-        <>
-          <MemoryProviderHeading
-            logo={<MemoryProviderLogo providerId={provider.id} brandColor decorative />}
-            name={provider.name}
-            providerKey={provider.id}
-            action={
-              // Offered whatever the provider says, as it was before this
-              // block existed: a provider that is stopped or offline cannot
-              // create a memory, and the editor is where that is said.
-              entries.length ? (
-                <Button
-                  type="button"
-                  size="small"
-                  variant="secondary"
-                  onClick={() => setEditor({ providerId: provider.id })}
-                >
-                  {t('settings.memory.add')}
-                  <Plus {...stylex.props(catalog.icon)} />
-                </Button>
-              ) : null
-            }
-          />
-          {status}
-          {entries.length && !shown.length ? (
-            <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
-          ) : entries.length ? (
-            <MemoryAssociationList
-              machineId={machineId}
-              entries={shown}
-              inventory={state.result}
-              getAssignedRoles={getAssignedRoles}
-              onAssociateRole={onAssociateRole}
-              onEdit={(entry) => setEditor({ providerId: provider.id, entry })}
-              onRemove={(entry) => void remove(entry)}
-            />
-          ) : (
-            // Nothing to list yet, so the block offers the step instead — the
-            // same full-width control the other provider offers when it has
-            // nothing to show either.
-            <span {...stylex.props(memoryProviderActions)}>
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={() => setEditor({ providerId: provider.id })}
-              >
-                {t('settings.memory.add')}
-                <Plus {...stylex.props(catalog.icon)} />
-              </Button>
-            </span>
-          )}
-        </>
       )}
-      {/* The agent list says it under its own heading; every other card here
-          is short enough for the line to sit after it. */}
-      {installCard || signedOut ? uninstall.message : null}
-      {editor && !isAgentConnectProvider(provider.id) ? (
-        <MemoryEditor
-          key={editor.entry?.memoryId ?? 'new'}
+
+      {dialog ? (
+        <MemoryProviderDialog
           machineId={machineId}
-          provider={provider}
-          entry={editor.entry}
-          entries={entries}
-          online={online}
-          supported={supported}
-          state={state}
-          onClose={() => setEditor(null)}
-          save={save}
+          controllers={controllers}
+          associations={associations.entries}
+          agentConfigs={agentConfigs}
+          initialProviderId={dialog.kind === 'edit' ? dialog.entry.providerId : dialog.providerId}
+          entry={dialog.kind === 'edit' ? dialog.entry : undefined}
+          onClose={() => setDialog(null)}
+          onRefresh={() => setRefreshToken((value) => value + 1)}
+          save={async (entry, edit) => {
+            await (edit ? associations.edit : associations.link)(entry);
+          }}
+          centerOn={settingsPane}
         />
       ) : null}
-    </div>
+    </>
   );
 }
 
@@ -1020,7 +1043,6 @@ export function MemoryProviderStatus({
   return (
     <div {...stylex.props(styles.stack)}>
       <span {...stylex.props(catalog.meta)}>
-        {/* Each provider names its own CLI, so fall back only when it has no copy. */}
         {t(
           [
             `settings.memory.status.${provider.id}.${result?.status ?? 'error'}`,
@@ -1030,8 +1052,6 @@ export function MemoryProviderStatus({
         )}
       </span>
       {result?.status === 'not_installed' && provider.installUrl ? (
-        // The one thing to do when a provider is missing, so it looks like a
-        // control rather than the hover state a ghost button reads as.
         <span {...stylex.props(styles.installAction)}>
           <Button
             type="button"
@@ -1043,283 +1063,6 @@ export function MemoryProviderStatus({
         </span>
       ) : null}
     </div>
-  );
-}
-
-export function MemoryEditor({
-  machineId,
-  provider,
-  entry,
-  entries,
-  online,
-  supported,
-  state,
-  onClose,
-  save,
-}: {
-  machineId: MachineId;
-  provider: ProviderDefinition;
-  entry?: MemoryAssociation;
-  entries: MemoryAssociation[];
-  online: boolean;
-  supported: boolean;
-  state: ReturnType<typeof useMemoryProvider>;
-  onClose: () => void;
-  save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
-}) {
-  const { t } = useTranslation();
-  const [tab, setTab] = useState('create');
-  const identity = entry
-    ? state.result?.memories.find((memory) => memory.id === entry.memoryId)
-    : undefined;
-  const hydrated = useRef(false);
-  const [values, setValues] = useState<Record<string, string>>({
-    id: entry?.memoryId ?? '',
-    role: identity?.role ?? '',
-    name: identity?.name ?? entry?.name ?? '',
-    description: identity?.description ?? entry?.description ?? '',
-  });
-  useEffect(() => {
-    if (identity && !hydrated.current) {
-      hydrated.current = true;
-      setValues({
-        id: identity.id,
-        name: identity.name,
-        description: identity.description ?? '',
-        role: identity.role ?? '',
-      });
-    }
-  }, [identity]);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [idEdited, setIdEdited] = useState(false);
-  const [created, setCreated] = useState<MemoryIdentity>();
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(false);
-  const busy = saving || state.busy;
-  const available = online && supported && state.result?.status === 'ready';
-  const candidates =
-    state.result?.memories.filter(
-      (memory) => !entries.some((saved) => saved.memoryId === memory.id)
-    ) ?? [];
-  const submit = async () => {
-    if (busy || !available) return;
-    setError(false);
-    setSaving(true);
-    try {
-      const saveIdentity = (memory: MemoryIdentity) =>
-        save(
-          {
-            machineId,
-            providerId: provider.id,
-            memoryId: memory.id,
-            name: memory.name,
-            description: memory.description,
-          },
-          !!entry
-        );
-      if (!entry && tab === 'link') {
-        const pending = candidates.filter((memory) => selected.includes(memory.id));
-        if (!pending.length) return;
-        for (const memory of pending) {
-          await saveIdentity(memory);
-          setSelected((ids) => ids.filter((id) => id !== memory.id));
-        }
-        onClose();
-        return;
-      }
-      let savedIdentity: MemoryIdentity | undefined;
-      if (entry) {
-        const result = await state.update(
-          MemoryCreateInputSchema.parse({ ...values, id: entry.memoryId })
-        );
-        savedIdentity =
-          result?.status === 'ready'
-            ? result.memories.find((memory) => memory.id === entry.memoryId)
-            : undefined;
-      } else {
-        savedIdentity = created;
-        if (!savedIdentity) {
-          const input = MemoryCreateInputSchema.parse(values);
-          const result = await state.create(input);
-          savedIdentity =
-            result?.status === 'ready'
-              ? result.memories.find((memory) => memory.id === input.id)
-              : undefined;
-          if (savedIdentity) setCreated(savedIdentity);
-        }
-      }
-      if (!savedIdentity) throw new Error('Memory identity unavailable');
-      await saveIdentity(savedIdentity);
-      onClose();
-    } catch {
-      setError(true);
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <Dialog.Root
-      open
-      onOpenChange={(open) => {
-        if (!open && !saving) onClose();
-      }}
-    >
-      <Dialog.Content
-        style={{
-          // One column since the provider rail went: 900px was sized to carry
-          // it, and the form left alone in that width reads as a half-empty
-          // sheet rather than a dialog.
-          width: 'min(620px, 96dvw)',
-          maxWidth: 'none',
-          height: 'min(600px, 92dvh)',
-          padding: 0,
-          gap: 0,
-          overflow: 'hidden',
-        }}
-      >
-        <div {...stylex.props(styles.layout)}>
-          <section {...stylex.props(styles.detail)}>
-            <Dialog.Header>
-              <Dialog.Title>
-                {t(entry ? 'settings.memory.edit' : 'settings.memory.add')}
-              </Dialog.Title>
-              {entry ? (
-                <Dialog.Description>{t('settings.memory.editHint')}</Dialog.Description>
-              ) : null}
-            </Dialog.Header>
-            {!entry ? (
-              <Tabs.Root
-                value={tab}
-                onValueChange={(value) => {
-                  setTab(String(value));
-                  setError(false);
-                }}
-              >
-                <Tabs.List>
-                  <Tabs.Tab value="create" disabled={busy}>
-                    {t('settings.memory.createTab')}
-                  </Tabs.Tab>
-                  <Tabs.Tab value="link" disabled={busy}>
-                    {t('settings.memory.linkTab')}
-                  </Tabs.Tab>
-                </Tabs.List>
-              </Tabs.Root>
-            ) : null}
-            <form
-              {...stylex.props(styles.form)}
-              onSubmit={(event) => {
-                event.preventDefault();
-                void submit();
-              }}
-            >
-              <div {...stylex.props(styles.scroll)}>
-                {!entry || !available ? (
-                  <MemoryProviderStatus
-                    provider={provider}
-                    online={online}
-                    supported={supported}
-                    busy={state.busy}
-                    result={state.result}
-                    machineId={machineId}
-                  />
-                ) : null}
-                {entry || (available && tab === 'create') ? (
-                  <div {...stylex.props(styles.fields)}>
-                    {provider.createFields.map((key) => (
-                      <div
-                        key={key}
-                        {...stylex.props(key !== 'name' && key !== 'id' && styles.fullField)}
-                      >
-                        <Field
-                          label={t(
-                            key === 'name'
-                              ? 'settings.memory.name'
-                              : `settings.memory.fields.${key}`
-                          )}
-                        >
-                          {key === 'description' ? (
-                            <Textarea
-                              aria-label={t(`settings.memory.fields.${key}`)}
-                              value={values[key] ?? ''}
-                              disabled={saving || !!created || (!!entry && !identity)}
-                              onChange={(event) =>
-                                setValues({ ...values, [key]: event.target.value })
-                              }
-                            />
-                          ) : (
-                            <Input
-                              aria-label={t(
-                                key === 'name'
-                                  ? 'settings.memory.name'
-                                  : `settings.memory.fields.${key}`
-                              )}
-                              required={key === 'id' || key === 'name'}
-                              readOnly={!!entry && key === 'id'}
-                              value={values[key] ?? ''}
-                              disabled={saving || !!created || (!!entry && !identity)}
-                              onChange={(event) => {
-                                const value = event.target.value;
-                                if (key === 'id') setIdEdited(value !== '');
-                                setValues((previous) => ({
-                                  ...previous,
-                                  [key]: value,
-                                  ...(key === 'name' && !idEdited && !entry
-                                    ? { id: value.toLowerCase() }
-                                    : {}),
-                                }));
-                              }}
-                            />
-                          )}
-                        </Field>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-                {!entry && available && tab === 'link' ? (
-                  <MemoryIdentityList
-                    memories={state.result?.memories ?? []}
-                    linkedIds={entries.map((saved) => saved.memoryId)}
-                    selected={selected}
-                    onSelect={setSelected}
-                    disabled={busy}
-                  />
-                ) : null}
-                {error ? (
-                  <FormMessage tone="error">
-                    {t(created ? 'settings.memory.createdSaveError' : 'settings.memory.saveError')}
-                  </FormMessage>
-                ) : null}
-              </div>
-              <Dialog.Footer>
-                <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
-                  {t('common.cancel')}
-                </Button>
-                <Button
-                  type="submit"
-                  disabled={
-                    busy ||
-                    (!!entry && (!available || !identity)) ||
-                    (!entry &&
-                      (!available ||
-                        (tab === 'link' &&
-                          !candidates.some((memory) => selected.includes(memory.id)))))
-                  }
-                >
-                  {saving ? <Spinner size="small" /> : null}
-                  {t(
-                    entry
-                      ? 'common.save'
-                      : tab === 'create' && !created
-                        ? 'settings.memory.createAndLink'
-                        : 'settings.memory.import'
-                  )}
-                </Button>
-              </Dialog.Footer>
-            </form>
-          </section>
-        </div>
-      </Dialog.Content>
-    </Dialog.Root>
   );
 }
 
@@ -1344,7 +1087,6 @@ export function RoleMemoryPicker({
   const { machines } = useVisibleMachineMetas();
   const supported = machineSupportsMemoryProviders(machines.get(machineId));
   const [query, setQuery] = useState('');
-  // The binding open when the editor appears is listed first; later clicks never reorder rows.
   const [pinned] = useState(value);
   const entries = useMemo(
     () =>
@@ -1379,7 +1121,7 @@ export function RoleMemoryPicker({
           ) : null}
         </div>
       ) : (
-        MEMORY_PROVIDERS.filter((provider) => !isAgentConnectProvider(provider.id)).map(
+        MEMORY_PROVIDERS.filter((provider) => isRoleScopedMemoryProvider(provider.id)).map(
           (provider) => (
             <RoleProviderMemories
               key={provider.id}
@@ -1397,6 +1139,7 @@ export function RoleMemoryPicker({
     </div>
   );
 }
+
 function RoleProviderMemories({
   machineId,
   provider,
@@ -1436,7 +1179,6 @@ function RoleProviderMemories({
           entries={shown}
           inventory={state.result}
           selected={value}
-          // Pressing the linked row again unlinks it, so no trip back to the top is needed.
           onSelect={(entry) =>
             onChange(
               value && isSameMemory(entry, value)

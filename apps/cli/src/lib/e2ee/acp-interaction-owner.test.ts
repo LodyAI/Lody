@@ -49,7 +49,7 @@ const identity = {
 
 // Encrypted workspaces use rpc-secret v2 only, exactly as the CLI composes the owner.
 const createV2Recipient = async () => {
-  const recipient = await createRpcSecretRecipient(2);
+  const recipient = await createRpcSecretRecipient();
   return {
     publicKey: RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
     decrypt: (envelope: RpcSecretEnvelopeV2, context: string) =>
@@ -62,7 +62,14 @@ const encryptV2 = async (key: RpcSecretPublicKeyV2, plaintext: string, context: 
 
 describe('encrypted ACP interaction owner', () => {
   it('refuses rpc-secret v1 keys and envelopes at the encrypted request and result boundary', async () => {
-    const v1 = await createRpcSecretRecipient();
+    const v1 = {
+      publicKey: {
+        type: 'rpc-secret-public-key-v1',
+        algorithm: 'ECDH-P256-AES-256-GCM',
+        keyId: 'key',
+        publicKey: { kty: 'EC', crv: 'P-256', x: 'AA', y: 'AA' },
+      } as never,
+    };
     const v2 = await createV2Recipient();
     const start = { action: 'start', kind: 'probe', configId: 'config' } as const;
     expect(
@@ -75,7 +82,7 @@ describe('encrypted ACP interaction owner', () => {
     expect(
       E2eeAcpInteractionParamsSchema.safeParse({
         ...submit,
-        inputEnvelope: await encryptRpcSecret(v1.publicKey, '{}', 'context'),
+        inputEnvelope: { type: 'rpc-secret-envelope-v1', keyId: 'key' },
       }).success
     ).toBe(false);
     expect(

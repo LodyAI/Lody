@@ -441,6 +441,9 @@ function useMemberNames(
   }, [history, overview, profiles, you, t]);
 }
 
+const noteLabel = (label: string | undefined, t: TFunction) =>
+  label && `${label} (${t('e2ee.deviceIdentity.noteMarker')})`;
+
 function eventSentence(
   t: TFunction,
   name: ResolveMember,
@@ -448,7 +451,10 @@ function eventSentence(
   event: LedgerEventSummary
 ): string {
   const actor = name(event.actor);
-  const device = (id: string) => notes?.get(id)?.label ?? shortId(id);
+  const device = (id: string) => {
+    const label = notes?.get(id)?.label;
+    return label ? `${label} · ${shortId(id)}` : shortId(id);
+  };
   switch (event.type) {
     case 'genesis':
       return t('e2ee.summary.genesis', { actor });
@@ -582,7 +588,7 @@ function MembersSection(props: {
                   title={member.devices
                     .map((device) =>
                       [
-                        props.deviceNotes?.get(device.key)?.label,
+                        noteLabel(props.deviceNotes?.get(device.key)?.label, t),
                         shortId(device.key),
                         t(`e2ee.values.${device.kind}`),
                       ]

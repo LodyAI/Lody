@@ -670,8 +670,11 @@ export function E2eeAccountPairingApprove(props: {
           </Alert.Root>
           <dl {...stylex.props(styles.facts)}>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.device')}</dt>
-            <dd data-testid="e2ee-account-pairing-device" {...stylex.props(styles.detail)}>
-              {requestedName(phase.preview.deviceName)}
+            <dd {...stylex.props(styles.detail)}>
+              <span data-testid="e2ee-account-pairing-device">
+                {requestedName(phase.preview.deviceName)}
+              </span>
+              <p {...stylex.props(styles.muted)}>{t('e2ee.addPhone.confirm.device')}</p>
             </dd>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.location')}</dt>
             <dd {...stylex.props(styles.detail)}>

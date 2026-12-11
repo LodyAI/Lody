@@ -65,7 +65,7 @@ import {
   IosSimulatorRemoteResponseSchema,
   MachineGitHostRequestSecretEnvelopeSchema,
   MachineGitHostResultSecretEnvelopeSchema,
-  type AnyRpcSecretPublicKey,
+  type RpcSecretPublicKeyV2,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
   type PreviewControlProof,
@@ -196,6 +196,7 @@ import {
   getAutomationResponseSecretContext,
   getMachineAcpAuthenticationInputSecretContext,
   getMachineAcpAuthorizationCodeSecretContext,
+  requireRpcSecretRequestVersion,
   type RpcSecretRecipient,
 } from './rpc-secret';
 
@@ -472,7 +473,7 @@ type RpcServerDeps = {
     requesterUserId: string;
     operation: RemoteAutomationOperation;
     proof: RemoteAutomationProof;
-    responseKey: AnyRpcSecretPublicKey;
+    responseKey: RpcSecretPublicKeyV2;
   }) => Promise<RemoteAutomationRpcResult>;
   pingMachine?: (args: { requestId: string }) => Promise<MachinePingResponse>;
   restartMachine?: (args: {
@@ -683,12 +684,12 @@ type RpcServerDeps = {
     character?: number;
   }) => Promise<CodeCollabV2LspUnsupported>;
   controlIosSimulator?: (
-    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: AnyRpcSecretPublicKey }
+    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKeyV2 }
   ) => Promise<IosSimulatorResponse>;
   controlAndroidEmulator?: (
     args: AndroidEmulatorRequest & {
       proof: PreviewControlProof;
-      responseKey: AnyRpcSecretPublicKey;
+      responseKey: RpcSecretPublicKeyV2;
     }
   ) => Promise<AndroidEmulatorResponse>;
   getSessionPreviewStatus?: (args: {
@@ -890,7 +891,8 @@ export class LoroStreamsMachineRpcServer {
       ) {
         throw new Error(`${label} remote request could not be prepared.`);
       }
-      const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
+      requireRpcSecretRequestVersion(params.rpcSecretVersion);
+      const recipient = await createRpcSecretRecipient();
       if (this.stopped) {
         recipient.dispose();
         throw new Error('RPC server stopped.');
@@ -1659,10 +1661,11 @@ export class LoroStreamsMachineRpcServer {
             return;
           }
           const isStart = request.params.action === 'start';
+          if (request.params.action === 'start') {
+            requireRpcSecretRequestVersion(request.params.rpcSecretVersion);
+          }
           const recipient =
-            request.params.action === 'start'
-              ? await createRpcSecretRecipient(request.params.rpcSecretVersion ?? 1)
-              : undefined;
+            request.params.action === 'start' ? await createRpcSecretRecipient() : undefined;
           if (recipient) {
             this.acpAuthorizationCodeRecipients.get(request.params.requestId)?.dispose();
             this.acpAuthorizationCodeRecipients.set(request.params.requestId, recipient);

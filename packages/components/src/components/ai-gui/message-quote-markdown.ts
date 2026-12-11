@@ -54,10 +54,14 @@ function graphemeLength(text: string): number {
   return count;
 }
 
+export function extractMarkdownPlainText(markdown: string): string {
+  const tree = markdownParser.parse(markdown.replace(/\r\n?/g, '\n')) as MdastNode;
+  return extractPlainText(tree).replace(/\s+/g, ' ').trim();
+}
+
 /** Format a quoted Markdown snapshot into a plain-text chip excerpt without cutting words. */
 export function formatMessageQuoteExcerpt(markdown: string, maxLength = 32): string {
-  const tree = markdownParser.parse(markdown) as MdastNode;
-  const plain = extractPlainText(tree).replace(/\s+/g, ' ').trim();
+  const plain = extractMarkdownPlainText(markdown);
   const text = plain || markdown.replace(/\s+/g, ' ').trim();
   if (!text || graphemeLength(text) <= maxLength) return text;
 

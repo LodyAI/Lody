@@ -119,9 +119,15 @@ test('native selection action does not resize or scroll the conversation, and qu
   const chips = bubble.getByRole('button').filter({ hasText: 'Passage ' });
   await expect(chips).toHaveCount(2);
   await chips.first().click();
-  await expect(bubble).toContainText(first.trim());
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-11"] [data-quote-source-highlight]')
+  ).toHaveCount(1);
+  await expect(bubble).not.toContainText('Collapse quote');
+  await expect(bubble).not.toContainText(first.trim());
   await chips.last().click();
-  await expect(bubble).toContainText(second.trim());
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-10"] [data-quote-source-highlight]')
+  ).toHaveCount(1);
 });
 
 test('quotes insert at the saved caret and grow the composer before typing resumes', async ({
@@ -570,9 +576,24 @@ test('a continuous selection across text rows in one response is quoted in full'
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   const bubble = page.locator('[data-user-message-bubble]').last();
   await bubble.getByRole('button').filter({ hasText: 'Passage ' }).click();
-  await expect(bubble).toContainText('Passage 11:');
-  await expect(bubble).toContainText('**Critical** [guide](https://example.com/guide)');
-  await expect(bubble).toContainText('A second rendered passage in the same response.');
+  await expect(bubble).not.toContainText('**Critical**');
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-11"] [data-quote-source-highlight]')
+  ).toHaveCount(2);
+});
+
+test('a sent quote whose origin is missing opens a read-only snapshot dialog instead of expanding inline', async ({
+  page,
+}) => {
+  await openQuoteStory(page, 'markdown-and-truncation');
+  const bubble = page.locator('[data-user-message-bubble]').last();
+  await bubble.getByRole('button').filter({ hasText: 'Feature Status' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('[data-quote-fallback-snapshot]')).toContainText(
+    'Table cell content'
+  );
+  await expect(bubble).not.toContainText('| Feature | Status |');
 });
 
 test('a selection across separate message regions explains the boundary without truncating the draft', async ({

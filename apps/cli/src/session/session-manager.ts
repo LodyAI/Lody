@@ -63,6 +63,8 @@ import {
   encodeProjectPreparationProgress,
   isMissingEmail,
   getServerNow,
+  type ExecutionApprovalItem,
+  type WorktreeSetupScriptConfig,
 } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { SessionConfig, SessionOutputEvent, SessionErrorEvent, SessionExitEvent } from './types';
@@ -130,6 +132,13 @@ import { readLocalProjectWorktreeSetup } from './worktree/worktree-setup-config-
 import { resolveTerminalWorkdirFromMetadata } from '@/lib/terminal-workdir-resolver';
 import { createWorktreeScriptHistoryRecorder } from './worktree/worktree-script-history';
 import { createSessionBackend } from './session-backend';
+import { getMachineAgentStore } from '@/lib/machine-agent-rows';
+import {
+  mayRunShared,
+  needsOwnerApproval,
+  scriptApprovalItem,
+  stdioApprovalItem,
+} from '@/lib/execution-approval';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
 import {
   deriveRepoIdFromGitLabRepo,
@@ -905,6 +914,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           prepare: (entry, resolved) =>
             this.mcpAuthentication.prepare(entry, resolved, mcpOwner, mcpRequesterUserId),
           getAuthRevision: this.mcpAuthRevisionFor(mcpRequesterUserId),
+          mayRunStdio: (entry) => this.mayRunSharedExecution(stdioApprovalItem(entry)!),
         });
         const selected = new Set<string>(
           config.mcpServerIds.filter((id) => id.startsWith('plugin:'))
@@ -2138,22 +2148,39 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     ).refName;
   }
 
+  private mayRunSharedExecution(item: ExecutionApprovalItem): boolean {
+    return mayRunShared(getMachineAgentStore(this.workspaceDocument.repo, this.machineId), item);
+  }
+
+  private approvedSharedScript(config: SessionConfig, script: WorktreeSetupScriptConfig | null) {
+    if (!script) return script;
+    const item = scriptApprovalItem('setup', config.githubRepo ?? '', script);
+    if (this.mayRunSharedExecution(item)) return script;
+    if (config.sessionId)
+      this.emit('onAgentWarning', config.sessionId, {
+        source: 'executionNeedsApproval',
+        message: needsOwnerApproval(item),
+      });
+    return null;
+  }
+
   private async resolveWorktreeSetupConfig(config: SessionConfig) {
     if (config.project?.kind === 'local' && config.project.useWorktree === true) {
       return await readLocalProjectWorktreeSetup(config.project.localProjectId);
     }
     if (config.project?.kind === 'github') {
-      return (
+      return this.approvedSharedScript(
+        config,
         config.worktreeSetup ??
-        (
-          await resolveGitHubRepoWorktreeConfig({
-            token: this.token,
-            workspaceId: this.workspaceId,
-            repoFullName: config.githubRepo,
-            logger: this.logger,
-          })
-        )?.worktreeSetup ??
-        null
+          (
+            await resolveGitHubRepoWorktreeConfig({
+              token: this.token,
+              workspaceId: this.workspaceId,
+              repoFullName: config.githubRepo,
+              logger: this.logger,
+            })
+          )?.worktreeSetup ??
+          null
       );
     }
     return null;
@@ -2449,6 +2476,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       workspaceId: this.workspaceId,
       selectedIds,
       env: this.mcpEnvironmentFor(requesterUserId),
+      mayRunStdio: (entry) => this.mayRunSharedExecution(stdioApprovalItem(entry)!),
     });
   }
 

@@ -159,3 +159,172 @@ void test('always shows onboarding and deep-link launches', () => {
     false
   )
 })
+
+void test('nativeWorkspaceMetaEnabled evaluates dynamically after initNativeEngineSwitch across Nightly and Stable', async () => {
+  const { readFile, mkdtemp, rm, writeFile } = await import('node:fs/promises')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+  const { runInNewContext } = await import('node:vm')
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const ts = require('typescript')
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-desktop-switch-'))
+  const loadDesktopSwitch = async (platformName, releaseChannel, initialEnv = {}) => {
+    const env = { LODY_DATA_DIR: dataDir, ...initialEnv }
+    const savedDataDir = process.env.LODY_DATA_DIR
+    process.env.LODY_DATA_DIR = dataDir
+    const sharedInstallation = await import('@lody/shared/node/installation-profile')
+    const sharedSwitch = await import('@lody/shared/node/native-engine-switch')
+    const transpile = async (relative, deps, extraEnv = {}) => {
+      let source = await readFile(new URL(relative, import.meta.url), 'utf8')
+      source = source
+        .replace(/import\.meta\.env\.VITE_LODY_PLATFORM/g, JSON.stringify(platformName))
+        .replace(/import\.meta\.env\.VITE_LODY_RELEASE_CHANNEL/g, JSON.stringify(releaseChannel))
+      const exports = {}
+      runInNewContext(
+        ts.transpileModule(source, {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.CommonJS
+          }
+        }).outputText,
+        {
+          exports,
+          process: { env: extraEnv, pid: process.pid },
+          console,
+          require: (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id))
+        }
+      )
+      return exports
+    }
+    const platformMod = await transpile(
+      './platform.ts',
+      {
+        '@lody/shared/platform-kind': await import('@lody/shared/platform-kind'),
+        '@lody/shared/node/local-workspace-catalog':
+          await import('@lody/shared/node/local-workspace-catalog'),
+        '@lody/shared/node/installation-profile': {
+          ...sharedInstallation,
+          isNativeWorkspaceMetaEnabled: (target = env) =>
+            sharedInstallation.isNativeWorkspaceMetaEnabled(target),
+          isNativeEncryptedWorkspaceEnabled: (target = env) =>
+            sharedInstallation.isNativeEncryptedWorkspaceEnabled(target)
+        },
+        './local-platform-snapshot': await import('./local-platform-snapshot.ts'),
+        './desktop-channel': await import('./desktop-channel.ts')
+      },
+      env
+    )
+    const switchMod = await transpile(
+      './native-engine-switch.ts',
+      {
+        '@lody/shared/node/native-engine-switch': sharedSwitch,
+        '@lody/shared/node/native-diagnostics':
+          await import('@lody/shared/node/native-diagnostics'),
+        '@lody/shared/node/native-repo': await import('@lody/shared/node/native-repo'),
+        './platform': platformMod
+      },
+      env
+    )
+    return {
+      platformMod,
+      switchMod,
+      restore: () => {
+        if (savedDataDir === undefined) delete process.env.LODY_DATA_DIR
+        else process.env.LODY_DATA_DIR = savedDataDir
+      }
+    }
+  }
+
+  try {
+    const eq = (actual, expected) => assert.deepEqual({ ...actual }, expected)
+    const nightly1 = await loadDesktopSwitch('cloud', 'nightly')
+    try {
+      assert.equal(nightly1.platformMod.nativeWorkspaceMetaEnabled(), false)
+      eq(nightly1.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: true,
+        encrypted: true,
+        source: 'default'
+      })
+      assert.equal(nightly1.platformMod.nativeWorkspaceMetaEnabled(), true)
+      eq(nightly1.switchMod.nativeEngineSwitchView(), {
+        enabled: true,
+        source: 'default',
+        setting: null,
+        settingAvailable: true,
+        nextSource: 'default',
+        restartRequired: false
+      })
+      eq(nightly1.switchMod.setNativeEngineSetting(false), {
+        enabled: true,
+        source: 'default',
+        setting: false,
+        settingAvailable: true,
+        nextSource: 'setting',
+        restartRequired: true
+      })
+      assert.equal(nightly1.platformMod.nativeWorkspaceMetaEnabled(), true)
+    } finally {
+      nightly1.restore()
+    }
+
+    const nightly2 = await loadDesktopSwitch('cloud', 'nightly')
+    try {
+      eq(nightly2.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: false,
+        encrypted: false,
+        source: 'setting'
+      })
+      assert.equal(nightly2.platformMod.nativeWorkspaceMetaEnabled(), false)
+      eq(nightly2.switchMod.setNativeEngineSetting(true), {
+        enabled: false,
+        source: 'setting',
+        setting: true,
+        settingAvailable: true,
+        nextSource: 'setting',
+        restartRequired: true
+      })
+    } finally {
+      nightly2.restore()
+    }
+
+    const stable = await loadDesktopSwitch('cloud', 'stable')
+    try {
+      eq(stable.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: false,
+        encrypted: false,
+        source: 'default'
+      })
+      assert.equal(stable.platformMod.nativeWorkspaceMetaEnabled(), false)
+      eq(stable.switchMod.nativeEngineSwitchView(), {
+        enabled: false,
+        source: 'default',
+        setting: true,
+        settingAvailable: false,
+        nextSource: 'default',
+        restartRequired: false
+      })
+    } finally {
+      stable.restore()
+    }
+
+    await writeFile(
+      join(dataDir, 'native-engine.json'),
+      JSON.stringify({ remote: { disabled: true, receivedAt: 100 } })
+    )
+    const nightlyStale = await loadDesktopSwitch('cloud', 'nightly')
+    try {
+      eq(nightlyStale.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: true,
+        encrypted: true,
+        source: 'default'
+      })
+      assert.equal(nightlyStale.platformMod.nativeWorkspaceMetaEnabled(), true)
+    } finally {
+      nightlyStale.restore()
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})

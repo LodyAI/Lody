@@ -81,6 +81,10 @@ After the update, an Agent you customized earlier may show **Needs your review**
   />
 </Cards>
 
+## Commands and scripts from shared configuration
+
+A machine in an encrypted workspace runs a shared MCP server command or a repository setup or cleanup script only after the machine's owner has approved its exact content in Settings > Machines (or with `lody agent-config approvals`). Until then the item is skipped and the conversation says so; any change to the content needs a new approval.
+
 ## Known limits
 
 - In a browser, security depends on the code the Lody website serves not being tampered with. If that matters to you, use the desktop or mobile app.

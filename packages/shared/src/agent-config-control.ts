@@ -90,10 +90,54 @@ const OwnerAgentConfigViewSchema = AgentConfigFieldsSchema.extend({
 /** What the owner's device may see: every field except environment values. */
 export type OwnerAgentConfigView = z.infer<typeof OwnerAgentConfigViewSchema>;
 
+export const EXECUTION_APPROVAL_KINDS = [
+  'mcp-stdio',
+  'worktree-setup',
+  'worktree-cleanup',
+] as const;
+const ExecutionApprovalHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
+/** Exactly what a machine would run, shown to its owner. Environment values are never included. */
+export const ExecutionApprovalItemSchema = z
+  .object({
+    hash: ExecutionApprovalHashSchema,
+    kind: z.enum(EXECUTION_APPROVAL_KINDS),
+    id: z.string().max(512),
+    command: z.string().max(65_536).optional(),
+    args: z.array(z.string().max(65_536)).max(256).optional(),
+    envNames: z.array(z.string().max(256)).max(256).optional(),
+    scripts: z.record(z.string(), z.string().max(262_144)).optional(),
+    timeoutMs: z.number().optional(),
+  })
+  .strict();
+export type ExecutionApprovalItem = z.infer<typeof ExecutionApprovalItemSchema>;
+const ExecutionApprovalsSchema = z
+  .object({
+    awaiting: z.array(ExecutionApprovalItemSchema),
+    approved: z.array(
+      z
+        .object({
+          hash: ExecutionApprovalHashSchema,
+          kind: z.enum(EXECUTION_APPROVAL_KINDS),
+          id: z.string(),
+          approvedAt: z.number(),
+        })
+        .strict()
+    ),
+  })
+  .strict();
+export type ExecutionApprovals = z.infer<typeof ExecutionApprovalsSchema>;
+
 /** A save with the same `operationId` returns its first outcome and changes nothing again. */
 const mutation = { operationId: z.uuid() };
 export const AgentConfigControlOperationSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
+  z.object({ action: z.literal('approvals') }).strict(),
+  z
+    .object({ action: z.literal('approve'), ...mutation, hash: ExecutionApprovalHashSchema })
+    .strict(),
+  z
+    .object({ action: z.literal('revoke'), ...mutation, hash: ExecutionApprovalHashSchema })
+    .strict(),
   z
     .object({
       action: z.literal('save'),
@@ -145,6 +189,7 @@ export const AgentConfigControlResultSchema = z.discriminatedUnion('ok', [
             .strict()
         )
         .optional(),
+      approvals: ExecutionApprovalsSchema.optional(),
       id: z.string().optional(),
       revision: RevisionSchema.optional(),
     })

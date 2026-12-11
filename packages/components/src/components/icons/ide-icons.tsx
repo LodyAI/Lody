@@ -2,6 +2,7 @@ import type { SVGProps } from 'react';
 import xcodeIconUrl from '@/assets/xcode-icon.png';
 import sublimeIconUrl from '@/assets/sublime-icon.png';
 import ghosttyIconUrl from '@/assets/ghostty-icon.png';
+import seeIconUrl from '@/assets/see-icon.png';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
 import { iconSurface } from './surface';
@@ -29,7 +30,7 @@ export function TerminalIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
-// App-icon launchers (Xcode, Sublime) ship as squircle PNGs with built-in
+// App-icon launchers (Xcode, Sublime Text, Ghostty, See) ship as squircle PNGs with built-in
 // transparent margins, so at a given box size they read noticeably smaller than
 // the edge-to-edge brand SVGs above. Scale them up a touch so they visually
 // match the rest of the launcher icons; the caller still controls the layout box
@@ -57,6 +58,10 @@ export function SublimeIcon({ className }: { className?: string }) {
 
 export function GhosttyIcon({ className }: { className?: string }) {
   return <AppIconImage src={ghosttyIconUrl} className={className} />;
+}
+
+export function SeeIcon({ className }: { className?: string }) {
+  return <AppIconImage src={seeIconUrl} className={className} />;
 }
 
 export function VSCodeIcon(props: SVGProps<SVGSVGElement>) {
