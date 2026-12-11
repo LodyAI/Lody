@@ -1,9 +1,15 @@
 //! Host-implemented UniFFI callback interfaces (`#[uniffi::export(callback_interface)]`)
 //! and their adapters into `lody-client` host ports.
 
-use crate::types::{MobileClientError, MobileClientEvent, MobileExternalDocUpdate};
+use crate::types::{
+    MobileClientError, MobileClientEvent, MobileClientEventV2, MobileExternalDocUpdate,
+    MobilePasskeyAssertionOutcome, MobilePasskeyRegistrationOutcome,
+};
 use async_trait::async_trait;
-use lody_client::{ClientHostBridge, HostBridgeKekAdapter, KekCustodyPort, PasskeyAssertionPort};
+use lody_client::{
+    ClientHostBridge, HostBridgeKekAdapter, KekCustodyPort, PasskeyAssertionOutcome,
+    PasskeyAssertionPort, PasskeyRegistrationOutcome,
+};
 use lody_core::ServerId;
 use lody_ports::{PortError, PortResult};
 use loro_e2ee::{KekCustody, KekError, WrappedKekBlob};
@@ -60,6 +66,27 @@ pub trait MobilePasskeyBridge: Send + Sync {
     ) -> Result<Vec<u8>, MobileClientError>;
 }
 
+/// Host WebAuthn / Passkey callback V2 returning raw credential IDs, explicit
+/// `user_verified`, `prf_enabled`, and validated 32-byte PRF output (never hashing signatures).
+#[uniffi::export(callback_interface)]
+pub trait MobilePasskeyBridgeV2: Send + Sync {
+    /// Registers a new passkey credential and evaluates PRF on the host platform.
+    fn create_credential_v2(
+        &self,
+        challenge: Vec<u8>,
+        rp_id: String,
+        user_id: String,
+    ) -> Result<MobilePasskeyRegistrationOutcome, MobileClientError>;
+
+    /// Requests a passkey assertion and evaluates PRF on the host platform.
+    fn get_assertion_v2(
+        &self,
+        challenge: Vec<u8>,
+        rp_id: String,
+        allow_credential_ids: Vec<Vec<u8>>,
+    ) -> Result<MobilePasskeyAssertionOutcome, MobileClientError>;
+}
+
 /// Host listener receiving ordered client events and raw-byte external doc updates.
 #[uniffi::export(callback_interface)]
 pub trait MobileEventListener: Send + Sync {
@@ -70,9 +97,44 @@ pub trait MobileEventListener: Send + Sync {
     fn on_external_doc_update(&self, update: MobileExternalDocUpdate);
 }
 
-/// Internal adapter exposing [`MobilePasskeyBridge`] through [`PasskeyAssertionPort`].
+/// Typed V2 host listener emitting [`MobileClientEventV2`] including [`crate::MobileE2eeStateV2`].
+#[uniffi::export(callback_interface)]
+pub trait MobileEventListenerV2: Send + Sync {
+    /// Receives an ordered V2 core client event (`seq` strictly monotonic per client lifecycle).
+    fn on_client_event_v2(&self, event: MobileClientEventV2);
+
+    /// Receives raw CRDT update bytes for an active Today external document handle.
+    fn on_external_doc_update(&self, update: MobileExternalDocUpdate);
+}
+
+fn decode_optional_prf(
+    prf_enabled: bool,
+    prf_output: Option<Vec<u8>>,
+) -> PortResult<Option<[u8; 32]>> {
+    match prf_output {
+        Some(bytes) => {
+            if !prf_enabled {
+                return Err(PortError::new(
+                    lody_ports::PortErrorKind::Forbidden,
+                    "passkey host returned prf_output with prf_enabled = false",
+                ));
+            }
+            let fixed: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+                PortError::new(
+                    lody_ports::PortErrorKind::InvalidInput,
+                    format!("passkey prf_output must be 32 bytes, got {}", v.len()),
+                )
+            })?;
+            Ok(Some(fixed))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Internal adapter exposing [`MobilePasskeyBridge`] / [`MobilePasskeyBridgeV2`] through [`PasskeyAssertionPort`].
 struct PasskeyBridgeAdapter {
-    inner: Arc<dyn MobilePasskeyBridge>,
+    v1: Option<Arc<dyn MobilePasskeyBridge>>,
+    v2: Option<Arc<dyn MobilePasskeyBridgeV2>>,
 }
 
 #[async_trait]
@@ -83,9 +145,18 @@ impl PasskeyAssertionPort for PasskeyBridgeAdapter {
         rp_id: &str,
         user_id: &str,
     ) -> PortResult<Vec<u8>> {
-        self.inner
-            .create_credential(challenge.to_vec(), rp_id.to_string(), user_id.to_string())
-            .map_err(Into::into)
+        if let Some(ref v2) = self.v2 {
+            let out = v2
+                .create_credential_v2(challenge.to_vec(), rp_id.to_string(), user_id.to_string())
+                .map_err(PortError::from)?;
+            return Ok(out.credential_id);
+        }
+        if let Some(ref v1) = self.v1 {
+            return v1
+                .create_credential(challenge.to_vec(), rp_id.to_string(), user_id.to_string())
+                .map_err(Into::into);
+        }
+        Err(PortError::capability_unavailable("passkey"))
     }
 
     async fn get_assertion(
@@ -94,13 +165,78 @@ impl PasskeyAssertionPort for PasskeyBridgeAdapter {
         rp_id: &str,
         allow_credential_ids: &[Vec<u8>],
     ) -> PortResult<Vec<u8>> {
-        self.inner
-            .get_assertion(
+        if let Some(ref v2) = self.v2 {
+            let out = v2
+                .get_assertion_v2(
+                    challenge.to_vec(),
+                    rp_id.to_string(),
+                    allow_credential_ids.to_vec(),
+                )
+                .map_err(PortError::from)?;
+            return Ok(out.credential_id);
+        }
+        if let Some(ref v1) = self.v1 {
+            return v1
+                .get_assertion(
+                    challenge.to_vec(),
+                    rp_id.to_string(),
+                    allow_credential_ids.to_vec(),
+                )
+                .map_err(Into::into);
+        }
+        Err(PortError::capability_unavailable("passkey"))
+    }
+
+    async fn create_credential_typed(
+        &self,
+        challenge: &[u8],
+        rp_id: &str,
+        user_id: &str,
+    ) -> PortResult<PasskeyRegistrationOutcome> {
+        let Some(ref v2) = self.v2 else {
+            // V1 callbacks only return raw opaque bytes without verified UV/PRF semantics; fail closed.
+            return Err(PortError::capability_unavailable("typed_passkey_prf"));
+        };
+        let out = v2
+            .create_credential_v2(challenge.to_vec(), rp_id.to_string(), user_id.to_string())
+            .map_err(PortError::from)?;
+        let prf_output = decode_optional_prf(out.prf_enabled, out.prf_output)?;
+        Ok(PasskeyRegistrationOutcome {
+            credential_id: out.credential_id,
+            user_verified: out.user_verified,
+            prf_enabled: out.prf_enabled,
+            prf_output,
+            attestation_object: out.attestation_object,
+            client_data_json: out.client_data_json,
+        })
+    }
+
+    async fn get_assertion_typed(
+        &self,
+        challenge: &[u8],
+        rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<PasskeyAssertionOutcome> {
+        let Some(ref v2) = self.v2 else {
+            return Err(PortError::capability_unavailable("typed_passkey_prf"));
+        };
+        let out = v2
+            .get_assertion_v2(
                 challenge.to_vec(),
                 rp_id.to_string(),
                 allow_credential_ids.to_vec(),
             )
-            .map_err(Into::into)
+            .map_err(PortError::from)?;
+        let prf_output = decode_optional_prf(out.prf_enabled, out.prf_output)?;
+        Ok(PasskeyAssertionOutcome {
+            credential_id: out.credential_id,
+            user_verified: out.user_verified,
+            prf_enabled: out.prf_enabled,
+            prf_output,
+            authenticator_data: out.authenticator_data,
+            client_data_json: out.client_data_json,
+            signature: out.signature,
+        })
     }
 }
 
@@ -250,12 +386,21 @@ impl MobileHostBridgeAdapter {
     pub(crate) fn new(
         auth_bridge: Arc<dyn MobileAuthBridge>,
         kek_bridge: Option<Arc<dyn MobileKekCustodyBridge>>,
-        passkey_bridge: Option<Arc<dyn MobilePasskeyBridge>>,
+        passkey_v1: Option<Arc<dyn MobilePasskeyBridge>>,
+        passkey_v2: Option<Arc<dyn MobilePasskeyBridgeV2>>,
     ) -> Self {
+        let passkey_adapter = if passkey_v1.is_some() || passkey_v2.is_some() {
+            Some(PasskeyBridgeAdapter {
+                v1: passkey_v1,
+                v2: passkey_v2,
+            })
+        } else {
+            None
+        };
         Self {
             auth_bridge,
             kek_adapter: kek_bridge.map(MobileKekCustodyAdapter::new),
-            passkey_adapter: passkey_bridge.map(|inner| PasskeyBridgeAdapter { inner }),
+            passkey_adapter,
         }
     }
 }

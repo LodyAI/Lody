@@ -16,6 +16,7 @@ path = "src/bin/uniffi_bindgen.rs"
 required-features = ["bindgen-cli"]
 
 [features]
+default = ["sqlite-store"]
 bindgen-cli = ["uniffi/cli"]
 sqlite-store = ["loro-e2ee/sqlite", "lody-client/sqlite-store"]
 
@@ -26,6 +27,8 @@ lody-core.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
 loro-e2ee.workspace = true
+loro-repo-client.workspace = true
+loro-repo-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -34,7 +37,7 @@ uniffi.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-loro-repo-client.workspace = true
+loro.workspace = true
 
 [lints.rust]
 unused_must_use = "deny"

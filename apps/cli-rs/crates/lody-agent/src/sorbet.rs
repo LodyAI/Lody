@@ -3,7 +3,9 @@
 use async_trait::async_trait;
 use lody_ports::{PortError, PortResult};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Protocol spoken by a custom provider endpoint hosted in Sorbet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -391,6 +393,17 @@ pub trait SorbetControlPort: Send + Sync {
     /// Executes one of the 10 closed machine-level Sorbet control commands.
     async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult>;
 
+    /// Executes one of the 10 closed machine-level Sorbet control commands together with
+    /// caller-unsealed plaintext credential values (keyed by field name, e.g. `"apiKey"`),
+    /// maintaining zero `config_id` and zero E2EE coupling.
+    async fn execute_with_secrets(
+        &self,
+        command: SorbetControlCommand,
+        _secrets: BTreeMap<String, Zeroizing<String>>,
+    ) -> PortResult<SorbetControlResult> {
+        self.execute(command).await
+    }
+
     /// Reads the current machine-wide [`SorbetStoreMirror`] snapshot.
     ///
     /// Returns `Ok(None)` when Sorbet has never been initialized on this machine
@@ -413,6 +426,14 @@ pub struct UnavailableSorbetControl;
 #[async_trait]
 impl SorbetControlPort for UnavailableSorbetControl {
     async fn execute(&self, _command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+
+    async fn execute_with_secrets(
+        &self,
+        _command: SorbetControlCommand,
+        _secrets: BTreeMap<String, Zeroizing<String>>,
+    ) -> PortResult<SorbetControlResult> {
         Err(PortError::capability_unavailable("sorbetControl"))
     }
 
@@ -447,11 +468,28 @@ mod tests {
     struct StubSorbetControl {
         mirror: Mutex<Option<SorbetStoreMirror>>,
         sinks: Mutex<Vec<Arc<dyn StoreMirrorSink>>>,
+        received_secrets: Mutex<Vec<BTreeMap<String, String>>>,
     }
 
     #[async_trait]
     impl SorbetControlPort for StubSorbetControl {
         async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+            self.execute_with_secrets(command, BTreeMap::new()).await
+        }
+
+        async fn execute_with_secrets(
+            &self,
+            command: SorbetControlCommand,
+            secrets: BTreeMap<String, Zeroizing<String>>,
+        ) -> PortResult<SorbetControlResult> {
+            if !secrets.is_empty() {
+                self.received_secrets.lock().push(
+                    secrets
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().to_string()))
+                        .collect(),
+                );
+            }
             match command {
                 SorbetControlCommand::CredentialsList => Ok(SorbetControlResult::CredentialsList {
                     credentials: Vec::new(),
@@ -628,6 +666,7 @@ mod tests {
         let control = StubSorbetControl {
             mirror: Mutex::new(None),
             sinks: Mutex::new(Vec::new()),
+            received_secrets: Mutex::new(Vec::new()),
         };
         assert_eq!(control.read_store_mirror().await.expect("mirror"), None);
 

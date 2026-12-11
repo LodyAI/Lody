@@ -35,6 +35,9 @@ pub const RPC_SECRET_V2_MIN_SEALED_CHARS: usize = 1579;
 /// Maximum unpadded base64url length of a v2 sealed envelope (`packages/shared/src/rpc-secret.ts`).
 pub const RPC_SECRET_V2_MAX_SEALED_CHARS: usize = 16_384 + 1_600;
 
+/// Maximum unpadded base64url length of a large v2 envelope (`AgentConfigSecretEnvelopeSchema`, 8 MiB).
+pub const RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS: usize = 8 * 1024 * 1024;
+
 /// Maximum key ID length in characters.
 pub const RPC_SECRET_KEY_ID_MAX_CHARS: usize = 128;
 
@@ -243,6 +246,12 @@ impl RpcSecretEnvelopeV2 {
     /// Validates strict v2 discriminator, algorithm, keyId, and sealed box base64url bounds.
     /// Rejects any legacy v1 P-256 envelope.
     pub fn validate(&self) -> PortResult<Vec<u8>> {
+        self.validate_with_max_chars(RPC_SECRET_V2_MAX_SEALED_CHARS)
+    }
+
+    /// Validates strict v2 discriminator, algorithm, keyId, and sealed box base64url bounds
+    /// with a caller-supplied maximum `sealed` length (e.g. [`RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS`]).
+    pub fn validate_with_max_chars(&self, max_sealed_chars: usize) -> PortResult<Vec<u8>> {
         if self.kind != RPC_SECRET_ENVELOPE_V2_TYPE {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -270,7 +279,7 @@ impl RpcSecretEnvelopeV2 {
         if !is_valid_base64url_token(
             &self.sealed,
             RPC_SECRET_V2_MIN_SEALED_CHARS,
-            RPC_SECRET_V2_MAX_SEALED_CHARS,
+            max_sealed_chars,
         ) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -366,13 +375,23 @@ impl RpcSecretRecipientV2 {
 
     /// Decrypts and authenticates an `RpcSecretEnvelopeV2` bound to `context`.
     pub fn decrypt(&self, envelope: &RpcSecretEnvelopeV2, context: &str) -> PortResult<String> {
+        self.decrypt_with_max_chars(envelope, context, RPC_SECRET_V2_MAX_SEALED_CHARS)
+    }
+
+    /// Decrypts and authenticates an `RpcSecretEnvelopeV2` bound to `context` allowing up to `max_sealed_chars`.
+    pub fn decrypt_with_max_chars(
+        &self,
+        envelope: &RpcSecretEnvelopeV2,
+        context: &str,
+        max_sealed_chars: usize,
+    ) -> PortResult<String> {
         if self.disposed {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "rpc-secret recipient was disposed",
             ));
         }
-        let sealed = envelope.validate()?;
+        let sealed = envelope.validate_with_max_chars(max_sealed_chars)?;
         if envelope.key_id != self.public_key.key_id {
             return Err(PortError::new(
                 PortErrorKind::Unauthorized,
@@ -403,6 +422,22 @@ pub fn encrypt_rpc_secret_v2(
     plaintext: &str,
     context: &str,
 ) -> PortResult<RpcSecretEnvelopeV2> {
+    encrypt_rpc_secret_v2_with_max_chars(
+        recipient_public_key,
+        plaintext,
+        context,
+        RPC_SECRET_V2_MAX_SEALED_CHARS,
+    )
+}
+
+/// Encrypts `plaintext` to a validated `RpcSecretPublicKeyV2` under `context` with a custom
+/// maximum `sealed` length (e.g. [`RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS`]).
+pub fn encrypt_rpc_secret_v2_with_max_chars(
+    recipient_public_key: &RpcSecretPublicKeyV2,
+    plaintext: &str,
+    context: &str,
+    max_sealed_chars: usize,
+) -> PortResult<RpcSecretEnvelopeV2> {
     let pk = recipient_public_key.validate()?;
     let aad = build_rpc_secret_v2_aad(&recipient_public_key.key_id, context);
     let sealed = seal_xwing_sealed_box(&pk, RPC_SECRET_V2_INFO, &aad, plaintext.as_bytes())?;
@@ -412,7 +447,7 @@ pub fn encrypt_rpc_secret_v2(
         key_id: recipient_public_key.key_id.clone(),
         sealed: URL_SAFE_NO_PAD.encode(sealed),
     };
-    let _validated = env.validate()?;
+    let _validated = env.validate_with_max_chars(max_sealed_chars)?;
     Ok(env)
 }
 
@@ -579,6 +614,35 @@ pub fn e2ee_acp_interaction_response_context(
     })
 }
 
+/// Associated data of both `machine/agent-config` envelopes (`operation` or `outcome`),
+/// matching `agentConfigExchangeContext` in `packages/shared/src/agent-config-control.ts`.
+pub fn agent_config_exchange_context(
+    direction: &str,
+    workspace_id: &str,
+    machine_id: &str,
+    requester_device: &str,
+    exchange_id: &str,
+) -> PortResult<String> {
+    let tag = match direction {
+        "operation" => "lody-e2ee-agent-config-operation-v1",
+        "outcome" => "lody-e2ee-agent-config-outcome-v1",
+        other => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported agent-config exchange direction '{other}'"),
+            ));
+        }
+    };
+    serde_json::to_string(&(tag, workspace_id, machine_id, requester_device, exchange_id)).map_err(
+        |err| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("context JSON failed: {err}"),
+            )
+        },
+    )
+}
+
 /// Same-machine IPC methods that MUST NEVER be admitted on the encrypted remote feature channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum E2eeLocalOnlyMethod {
@@ -689,8 +753,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (63 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 63] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (65 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 65] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -745,6 +809,7 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 63] = [
     ("session/preview-revoke", SESSION_WRITE),
     ("session/preview-status", SESSION_WRITE),
     ("machine/acp-interaction", MACHINE_WRITE),
+    ("machine/agent-config", MACHINE_WRITE),
     ("sorbet/credentials-list", MACHINE_WRITE),
     ("sorbet/credentials-logout", MACHINE_WRITE),
     ("sorbet/providers-list", MACHINE_WRITE),
@@ -763,6 +828,10 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 63] = [
     ("code-collab/init-directory", MACHINE_WRITE),
     ("local-project/control", MACHINE_WRITE.with_remote_control()),
     ("machine/memory", MACHINE_WRITE.with_remote_control()),
+    (
+        "machine/git-host-control",
+        MACHINE_WRITE.with_remote_control(),
+    ),
     ("machine/pi-extensions", MACHINE_WRITE.with_remote_control()),
     (
         "machine/acp-binary-install",
@@ -1004,7 +1073,12 @@ mod tests {
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_10_local_only_methods() {
         assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 10);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 63);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 65);
+        assert_eq!(e2ee_rpc_policy("machine/agent-config"), Some(MACHINE_WRITE));
+        assert_eq!(
+            e2ee_rpc_policy("machine/git-host-control"),
+            Some(MACHINE_WRITE.with_remote_control())
+        );
 
         // Verify all 10 local-only methods are unique and fail-closed on remote RPC.
         let mut local_names = BTreeSet::new();

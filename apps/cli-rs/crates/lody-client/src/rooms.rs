@@ -34,6 +34,11 @@ pub(crate) fn settings_flock_id(workspace_id: &WorkspaceId) -> String {
     format!("{}:settings", workspace_id.0)
 }
 
+/// Canonical workspace E2EE device notes Flock room id (`{workspaceId}:dn`).
+pub(crate) fn device_notes_flock_id(workspace_id: &WorkspaceId) -> String {
+    format!("{}:dn", workspace_id.0)
+}
+
 /// Canonical session LoroDoc room id (`session-{sessionId}`).
 pub(crate) fn session_doc_id(session_id: &SessionId) -> String {
     format!("{SESSION_DOC_PREFIX}{}", session_id.0)

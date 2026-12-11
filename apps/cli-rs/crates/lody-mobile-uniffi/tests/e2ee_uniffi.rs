@@ -9,14 +9,17 @@ use lody_core::{
 };
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileClientEventKind, MobileE2eeState, MobileEventListener, MobileExternalDocUpdate,
-    MobileKekCustodyBridge, MobileLoroKekCustody, MobilePasskeyBridge, create_mobile_lody_client,
+    MobileClientEventKind, MobileClientEventKindV2, MobileClientEventV2, MobileE2eeState,
+    MobileE2eeStateV2, MobileEventListener, MobileEventListenerV2, MobileExternalDocUpdate,
+    MobileKekCustodyBridge, MobileLoroKekCustody, MobilePasskeyAssertionOutcome,
+    MobilePasskeyBridge, MobilePasskeyBridgeV2, MobilePasskeyRegistrationOutcome,
+    create_mobile_lody_client,
 };
 use lody_ports::{
     ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortResult, StreamsSyncToken,
     UserId, VirtualClock, WorkspaceId,
 };
-use loro_e2ee::{E2eeBackend, KekCustody, MemE2eeStore, SimControlCloud};
+use loro_e2ee::{E2eeBackend, KekCustody, MemE2eeStore, SimControlCloud, SqliteE2eeStore};
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, RpcResult, ServerMessage, TxId,
     decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
@@ -595,4 +598,313 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     mobile_b.stop().expect("stop B");
     task_a.abort();
     task_b.abort();
+}
+
+#[test]
+fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "lody-mobile-sqlite-cold-{}-{id}",
+        std::process::id()
+    ));
+    if dir.exists() {
+        let _rm = std::fs::remove_dir_all(&dir);
+    }
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let db_path = dir.join("e2ee.sqlite3");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let cloud = Arc::new(SimControlCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let mut profile = test_profile();
+    profile.discovery.capabilities = BackendCapabilities::local_only();
+    profile.discovery.capabilities.rpc_secret_v2 = true;
+    let ws = "ws-sqlite-cold";
+    let member_id_hex = "55".repeat(16);
+
+    let kek = Arc::new(MockMobileKek::default());
+    struct ArcKek(Arc<MockMobileKek>);
+    impl MobileKekCustodyBridge for ArcKek {
+        fn wrap_kek(
+            &self,
+            ns: String,
+            kid: String,
+            p: Vec<u8>,
+        ) -> Result<Vec<u8>, MobileClientError> {
+            self.0.wrap_kek(ns, kid, p)
+        }
+        fn unwrap_kek(
+            &self,
+            ns: String,
+            kid: String,
+            w: Vec<u8>,
+        ) -> Result<Vec<u8>, MobileClientError> {
+            self.0.unwrap_kek(ns, kid, w)
+        }
+        fn delete_kek(&self, ns: String, kid: String) -> Result<(), MobileClientError> {
+            self.0.delete_kek(ns, kid)
+        }
+    }
+
+    struct V2Passkey;
+    impl MobilePasskeyBridgeV2 for V2Passkey {
+        fn create_credential_v2(
+            &self,
+            challenge: Vec<u8>,
+            _rp_id: String,
+            _user_id: String,
+        ) -> Result<MobilePasskeyRegistrationOutcome, MobileClientError> {
+            Ok(MobilePasskeyRegistrationOutcome {
+                credential_id: challenge,
+                user_verified: true,
+                prf_enabled: true,
+                prf_output: Some(vec![0x77u8; 32]),
+                attestation_object: None,
+                client_data_json: None,
+            })
+        }
+
+        fn get_assertion_v2(
+            &self,
+            _challenge: Vec<u8>,
+            _rp_id: String,
+            allow_credential_ids: Vec<Vec<u8>>,
+        ) -> Result<MobilePasskeyAssertionOutcome, MobileClientError> {
+            Ok(MobilePasskeyAssertionOutcome {
+                credential_id: allow_credential_ids.into_iter().next().unwrap_or_default(),
+                user_verified: true,
+                prf_enabled: true,
+                prf_output: Some(vec![0x77u8; 32]),
+                authenticator_data: None,
+                client_data_json: None,
+                signature: None,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct V2Listener {
+        events: Mutex<Vec<MobileClientEventV2>>,
+    }
+    impl MobileEventListenerV2 for V2Listener {
+        fn on_client_event_v2(&self, event: MobileClientEventV2) {
+            self.events.lock().expect("v2").push(event);
+        }
+        fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
+    }
+
+    // Boot 1: Create encrypted group on real SqliteE2eeStore.
+    let (repo_1, task_1) = spawn_repo_client(&rt);
+    let mobile_1 = create_mobile_lody_client(MobileClientConfig {
+        server_id: String::new(),
+        base_data_dir: dir.to_string_lossy().into_owned(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .expect("create mobile_1");
+    let listener_1 = Arc::new(V2Listener::default());
+    struct ArcV2(Arc<V2Listener>);
+    impl MobileEventListenerV2 for ArcV2 {
+        fn on_client_event_v2(&self, ev: MobileClientEventV2) {
+            self.0.on_client_event_v2(ev);
+        }
+        fn on_external_doc_update(&self, u: MobileExternalDocUpdate) {
+            self.0.on_external_doc_update(u);
+        }
+    }
+    mobile_1
+        .start_v2(
+            Box::new(MockAuth),
+            Some(Box::new(ArcKek(Arc::clone(&kek)))),
+            Some(Box::new(V2Passkey)),
+            Box::new(ArcV2(Arc::clone(&listener_1))),
+        )
+        .expect("start_v2");
+    let store_1 = Arc::new(SqliteE2eeStore::open(&db_path).expect("sqlite open 1"));
+    let host_1 = mobile_1
+        .host_bridge_adapter()
+        .expect("lock")
+        .expect("host 1");
+    let backend_1 = Arc::new(TestControlBackend {
+        profile: profile.clone(),
+        auth: BackendAuth,
+        streams: BackendStreams,
+    });
+    let engine_1 = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_1),
+            Arc::clone(&backend_1) as Arc<dyn LodyControlBackend>,
+            host_1,
+            store_1,
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>),
+    );
+    let rt_1 = Arc::new(LodyClientRuntime::new(
+        repo_1,
+        backend_1,
+        mobile_1.host_bridge_adapter().expect("lock").expect("host"),
+        Arc::clone(&engine_1) as Arc<dyn ClientE2eeEngine>,
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    ));
+    rt.block_on(rt_1.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.clone(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    }))
+    .expect("rt_1 start");
+    mobile_1
+        .attach_client_port(Arc::clone(&rt_1) as Arc<dyn LodyClientPort>)
+        .expect("attach 1");
+
+    let created = exec_mobile_e2ee(
+        &mobile_1,
+        ws,
+        "create_group",
+        json!({ "userId": "alice@lody", "membershipId": member_id_hex }),
+    )
+    .expect("create_group");
+    let genesis_hash = created["genesisHash"]
+        .as_str()
+        .expect("genesisHash")
+        .to_string();
+    let subkeys = mobile_1
+        .export_notification_keys(ws.to_string(), Some(3))
+        .expect("export_notification_keys");
+    assert_eq!(subkeys.len(), 1);
+    assert_eq!(subkeys[0].epoch, 0);
+    assert_eq!(subkeys[0].subkey_hex.len(), 64);
+
+    let devices = mobile_1
+        .list_devices_v2(ws.to_string())
+        .expect("list_devices_v2");
+    assert_eq!(devices.len(), 1);
+    let v2_state = mobile_1
+        .e2ee_state_v2(ws.to_string())
+        .expect("state_v2")
+        .expect("some state");
+    assert!(matches!(
+        v2_state,
+        MobileE2eeStateV2::Unlocked { epoch: Some(0), .. }
+    ));
+    assert!(
+        listener_1
+            .events
+            .lock()
+            .expect("v2")
+            .iter()
+            .any(|e| matches!(
+                e.kind,
+                MobileClientEventKindV2::E2ee {
+                    state: MobileE2eeStateV2::Unlocked { epoch: Some(0), .. }
+                }
+            ))
+    );
+    mobile_1.stop().expect("stop 1");
+    drop(engine_1);
+    drop(rt_1);
+    task_1.abort();
+
+    // Boot 2: Cold restart against the SAME SqliteE2eeStore MUST report `Locked` (not `Unlocked`!) until unlocked!
+    let (repo_2, task_2) = spawn_repo_client(&rt);
+    let mobile_2 = create_mobile_lody_client(MobileClientConfig {
+        server_id: String::new(),
+        base_data_dir: dir.to_string_lossy().into_owned(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .expect("create mobile_2");
+    mobile_2
+        .start_v2(
+            Box::new(MockAuth),
+            Some(Box::new(ArcKek(Arc::clone(&kek)))),
+            Some(Box::new(V2Passkey)),
+            Box::new(ArcV2(Arc::new(V2Listener::default()))),
+        )
+        .expect("start_v2 2");
+    let store_2 = Arc::new(SqliteE2eeStore::open(&db_path).expect("sqlite open 2"));
+    let host_2 = mobile_2
+        .host_bridge_adapter()
+        .expect("lock")
+        .expect("host 2");
+    let backend_2 = Arc::new(TestControlBackend {
+        profile: profile.clone(),
+        auth: BackendAuth,
+        streams: BackendStreams,
+    });
+    let engine_2 = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_2),
+            Arc::clone(&backend_2) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&host_2),
+            store_2,
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>),
+    );
+    let rt_2 = Arc::new(LodyClientRuntime::new(
+        repo_2,
+        backend_2,
+        host_2,
+        Arc::clone(&engine_2) as Arc<dyn ClientE2eeEngine>,
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    ));
+    rt.block_on(rt_2.start(ClientStartConfig {
+        server_profile: profile,
+        base_data_dir: dir.clone(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    }))
+    .expect("rt_2 start");
+    mobile_2
+        .attach_client_port(Arc::clone(&rt_2) as Arc<dyn LodyClientPort>)
+        .expect("attach 2");
+
+    // Re-seed persisted encrypted workspace pin on cold start (as catalog metadata does on boot).
+    mobile_2
+        .execute_json(format!(
+            r#"{{"schemaVersion":1,"command":{{"domain":"workspace","action":"pin_security_mode","workspace_id":"{ws}","payload":{{"mode":"encrypted","genesis_hash":"{genesis_hash}"}}}}}}"#,
+        ))
+        .expect("pin encrypted mode on cold start");
+
+    let cold_state = mobile_2
+        .e2ee_state_v2(ws.to_string())
+        .expect("cold state_v2")
+        .expect("some cold state");
+    assert!(
+        matches!(
+            cold_state,
+            MobileE2eeStateV2::Locked {
+                genesis_hash: Some(ref g),
+                ..
+            } if g == &genesis_hash
+        ),
+        "cold start on persisted SqliteE2eeStore with encrypted workspace pin must be Locked, got {cold_state:?}"
+    );
+    let _unlocked =
+        exec_mobile_e2ee(&mobile_2, ws, "unlock", json!({})).expect("unlock after cold boot");
+    let unlocked_v2 = mobile_2
+        .e2ee_state_v2(ws.to_string())
+        .expect("unlocked state_v2")
+        .expect("some unlocked state");
+    assert!(matches!(
+        unlocked_v2,
+        MobileE2eeStateV2::Unlocked { epoch: Some(0), .. }
+    ));
+
+    let pending = mobile_2
+        .pair_list_pending(ws.to_string())
+        .expect("pair_list_pending");
+    assert!(pending.is_empty());
+
+    mobile_2.stop().expect("stop 2");
+    task_2.abort();
+    let _rm = std::fs::remove_dir_all(&dir);
 }

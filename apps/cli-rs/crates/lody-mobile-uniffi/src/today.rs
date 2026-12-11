@@ -683,13 +683,13 @@ pub trait MobileTodayEventListener: Send + Sync {
 }
 
 pub(crate) struct MobileTodayState {
-    manager: TodayManager,
+    pub(crate) manager: Arc<TodayManager>,
     listener: Arc<Mutex<Option<Arc<dyn MobileTodayEventListener>>>>,
 }
 
 impl MobileTodayState {
     pub(crate) fn new(clock: Arc<dyn ClockPort>) -> Self {
-        let manager = TodayManager::new(clock);
+        let manager = Arc::new(TodayManager::new(clock));
         let listener: Arc<Mutex<Option<Arc<dyn MobileTodayEventListener>>>> =
             Arc::new(Mutex::new(None));
         let listener_for_cb = Arc::clone(&listener);
@@ -772,12 +772,40 @@ impl MobileLodyClient {
     ) -> Result<MobileTodayPageSnapshotPayload, MobileClientError> {
         self.ensure_ready()?;
         self.require_plaintext_today_workspace(&workspace_id)?;
-        let payload = self.today.manager.open_page(
-            &workspace_id,
-            &user_id,
-            &date,
-            cached_snapshot_base64.as_deref(),
-        )?;
+        let payload = if self.today.manager.has_repo_client() {
+            let seeded = if let Some(ref b64) = cached_snapshot_base64 {
+                drop(
+                    self.today
+                        .manager
+                        .open_page(&workspace_id, &user_id, &date, Some(b64))?,
+                );
+                true
+            } else {
+                false
+            };
+            let mgr = Arc::clone(&self.today.manager);
+            let synced = self.tokio_runtime.block_on(mgr.open_page_synced(
+                &workspace_id,
+                &user_id,
+                &date,
+            ))?;
+            if seeded {
+                self.tokio_runtime.block_on(self.today.manager.sync_page(
+                    &workspace_id,
+                    &user_id,
+                    &date,
+                ))?
+            } else {
+                synced
+            }
+        } else {
+            self.today.manager.open_page(
+                &workspace_id,
+                &user_id,
+                &date,
+                cached_snapshot_base64.as_deref(),
+            )?
+        };
         payload.try_into()
     }
 

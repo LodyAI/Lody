@@ -5,12 +5,16 @@ use lody_client::{
     ClientCommand, ClientE2eeEngine, ClientEventKind, ClientHostBridge, ClientReply,
     ClientStartConfig, ControlBackendE2eeAdapter, E2EE_REASON_AWAITING_KEYS, E2EE_REASON_PAIRING,
     E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
-    E2EE_REASON_UPGRADE_REQUIRED, E2eeState, HostBridgeKekAdapter, KekCustodyPort, LodyClientPort,
-    LodyClientRuntime, LoroE2eeRuntimeEngine, PasskeyAssertionPort, encode_key_bundle_cbor,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeState, E2eeStateV2, HostBridgeKekAdapter, KekCustodyPort,
+    LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine, PasskeyAssertionOutcome,
+    PasskeyAssertionPort, PasskeyRegistrationOutcome, RemoteFeatureRpcReply, RemoteMachineRpcPort,
+    encode_key_bundle_cbor,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
-    LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2,
+    RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile, StreamsTokenPort,
+    WellKnownDiscoveryDoc, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
 };
 use lody_ports::{
     AuthMethodDescriptor, CapabilitySet, ClockPort, IrohRelaySet, MachineAccessCheck,
@@ -33,8 +37,9 @@ use loro_e2ee::{
     MemE2eeStore, PendingWipe, SimControlCloud, WipeReason,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RpcResult,
-    ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockStateEntry,
+    KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RpcResult, ServerMessage, TxId,
+    decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -142,6 +147,43 @@ impl PasskeyAssertionPort for MockPasskeyPort {
         _allow_credential_ids: &[Vec<u8>],
     ) -> PortResult<Vec<u8>> {
         Ok(challenge.to_vec())
+    }
+
+    async fn create_credential_typed(
+        &self,
+        challenge: &[u8],
+        _rp_id: &str,
+        _user_id: &str,
+    ) -> PortResult<PasskeyRegistrationOutcome> {
+        Ok(PasskeyRegistrationOutcome {
+            credential_id: challenge.to_vec(),
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some([0x7Au8; 32]),
+            attestation_object: None,
+            client_data_json: None,
+        })
+    }
+
+    async fn get_assertion_typed(
+        &self,
+        challenge: &[u8],
+        _rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<PasskeyAssertionOutcome> {
+        let credential_id = allow_credential_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| challenge.to_vec());
+        Ok(PasskeyAssertionOutcome {
+            credential_id,
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some([0x7Au8; 32]),
+            authenticator_data: None,
+            client_data_json: None,
+            signature: None,
+        })
     }
 }
 
@@ -282,12 +324,18 @@ fn test_profile() -> ServerProfile {
     }
 }
 
+type FlockRowList = Vec<(
+    Vec<loro_repo_client::loro_repo_types::WireValue>,
+    loro_repo_client::loro_repo_types::WireValue,
+)>;
+
 #[derive(Default)]
 struct WireServerLog {
     tx: u64,
     keyring_ops: Vec<String>,
     dropped_namespaces: Vec<String>,
     docs_raw: BTreeMap<(String, String), Vec<u8>>,
+    flocks: BTreeMap<(String, String), FlockRowList>,
 }
 
 fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
@@ -442,6 +490,91 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
                             room_tx_id: tx,
                         }
                     }
+                    ClientRequest::FlockBatch {
+                        namespace,
+                        room,
+                        ops,
+                        ..
+                    } => {
+                        let table = g.flocks.entry((namespace, room.id)).or_default();
+                        for op in ops {
+                            if let FlockOp::Put { key, value } = op {
+                                table.retain(|(existing_k, _)| existing_k != &key);
+                                table.push((key, value));
+                            }
+                        }
+                        RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        }
+                    }
+                    ClientRequest::FlockScan {
+                        namespace,
+                        room,
+                        query,
+                    } => {
+                        let prefix = query.prefix.unwrap_or_default();
+                        let entries: Vec<FlockEntry> = g
+                            .flocks
+                            .get(&(namespace, room.id))
+                            .map(|table| {
+                                table
+                                    .iter()
+                                    .filter(|(k, _)| k.starts_with(&prefix))
+                                    .map(|(k, v)| FlockEntry {
+                                        key: k.clone(),
+                                        value: v.clone(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        RpcResult::FlockEntries {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                            entries,
+                        }
+                    }
+                    ClientRequest::FlockScanPage {
+                        namespace,
+                        room,
+                        query,
+                        ..
+                    } => {
+                        let prefix = query.prefix.unwrap_or_default();
+                        let entries: Vec<FlockStateEntry> = g
+                            .flocks
+                            .get(&(namespace, room.id))
+                            .map(|table| {
+                                table
+                                    .iter()
+                                    .filter(|(k, _)| k.starts_with(&prefix))
+                                    .map(|(k, v)| FlockStateEntry {
+                                        key: k.clone(),
+                                        value: v.clone(),
+                                        deleted: false,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        RpcResult::FlockPage {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                            page: FlockReadPage {
+                                entries,
+                                cursor: None,
+                                eof: true,
+                                examined_rows: 0,
+                                examined_bytes: 0,
+                            },
+                        }
+                    }
+                    ClientRequest::FlockSubscribeChanges { .. }
+                    | ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                        sub_id: g.tx,
+                        tx_id: tx,
+                        room_tx_id: TxId(0),
+                        snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
+                    },
                     _ => RpcResult::Ack {
                         tx_id: tx,
                         room_tx_id: tx,
@@ -1544,4 +1677,519 @@ async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_a
     }
     assert!(saw_pending_wipe_ev, "pending_wipe event missing");
     assert!(saw_revoked_ev, "revoked event missing");
+}
+
+struct MockRemoteRpc {
+    legacy_prepare_key: bool,
+    recipient: Mutex<Option<RpcSecretRecipientV2>>,
+    agent_op_recipient: Mutex<Option<RpcSecretRecipientV2>>,
+    captured_secret_method: Mutex<Vec<(String, Value)>>,
+    captured_agent_ops: Mutex<Vec<Value>>,
+}
+
+impl Default for MockRemoteRpc {
+    fn default() -> Self {
+        Self {
+            legacy_prepare_key: false,
+            recipient: Mutex::new(None),
+            agent_op_recipient: Mutex::new(None),
+            captured_secret_method: Mutex::new(Vec::new()),
+            captured_agent_ops: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl RemoteMachineRpcPort for MockRemoteRpc {
+    async fn send_feature_rpc(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+        _request_id: &str,
+        method: &str,
+        params: Value,
+        _e2ee_intent: Option<String>,
+    ) -> PortResult<RemoteFeatureRpcReply> {
+        let device_id = "peer-device-1".to_string();
+        if method == "machine/prepare-rpc-secret" {
+            if self.legacy_prepare_key {
+                return Ok(RemoteFeatureRpcReply {
+                    responder_device_id: device_id,
+                    result: json!({
+                        "publicKey": { "type": "p256-spki-v1", "spki": "AAAA" }
+                    }),
+                });
+            }
+            let rec = RpcSecretRecipientV2::generate()?;
+            let pk_json = json!({ "publicKey": rec.public_key() });
+            *self.recipient.lock() = Some(rec);
+            return Ok(RemoteFeatureRpcReply {
+                responder_device_id: device_id,
+                result: pk_json,
+            });
+        }
+
+        if method == "machine/agent-config" {
+            let action = params.get("action").and_then(Value::as_str);
+            if action == Some("prepare") {
+                if self.legacy_prepare_key {
+                    return Ok(RemoteFeatureRpcReply {
+                        responder_device_id: device_id,
+                        result: json!({
+                            "operationKey": { "type": "p256-spki-v1", "spki": "AAAA" }
+                        }),
+                    });
+                }
+                let rec = RpcSecretRecipientV2::generate()?;
+                let op_json = json!({ "operationKey": rec.public_key() });
+                *self.agent_op_recipient.lock() = Some(rec);
+                return Ok(RemoteFeatureRpcReply {
+                    responder_device_id: device_id,
+                    result: op_json,
+                });
+            }
+            if action == Some("execute") {
+                let exchange_id = params
+                    .get("exchangeId")
+                    .and_then(Value::as_str)
+                    .expect("exchangeId");
+                let op_env: RpcSecretEnvelopeV2 =
+                    serde_json::from_value(params["operationEnvelope"].clone())
+                        .expect("operationEnvelope");
+                let response_pk: RpcSecretPublicKeyV2 =
+                    serde_json::from_value(params["responseKey"].clone()).expect("responseKey");
+
+                let op_ctx = agent_config_exchange_context(
+                    "operation",
+                    &workspace_id.0,
+                    &machine_id.0,
+                    &device_id,
+                    exchange_id,
+                )?;
+                let rec = self
+                    .agent_op_recipient
+                    .lock()
+                    .take()
+                    .expect("prepared recipient");
+                let op_plain = rec.decrypt_with_max_chars(
+                    &op_env,
+                    &op_ctx,
+                    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+                )?;
+                let op_val: Value = serde_json::from_str(&op_plain).expect("op json");
+                self.captured_agent_ops.lock().push(op_val.clone());
+
+                let out_ctx = agent_config_exchange_context(
+                    "outcome",
+                    &workspace_id.0,
+                    &machine_id.0,
+                    &device_id,
+                    exchange_id,
+                )?;
+                let outcome_json = json!({
+                    "ok": true,
+                    "echoedOperation": op_val["action"],
+                    "configs": [],
+                })
+                .to_string();
+                let outcome_env = encrypt_rpc_secret_v2_with_max_chars(
+                    &response_pk,
+                    &outcome_json,
+                    &out_ctx,
+                    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+                )?;
+                return Ok(RemoteFeatureRpcReply {
+                    responder_device_id: device_id,
+                    result: json!({ "outcomeEnvelope": outcome_env }),
+                });
+            }
+        }
+
+        self.captured_secret_method
+            .lock()
+            .push((method.to_string(), params.clone()));
+        Ok(RemoteFeatureRpcReply {
+            responder_device_id: device_id,
+            result: json!({ "accepted": true }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_notes_and_pairing_work()
+{
+    let cloud = Arc::new(SimControlCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ws = WorkspaceId("ws-e2ee-cap6".to_string());
+    let member_id_hex = "33".repeat(16);
+
+    let remote_rpc = Arc::new(MockRemoteRpc::default());
+    let mut profile_v2 = test_profile();
+    profile_v2.discovery.capabilities.rpc_secret_v2 = true;
+    let backend_v2 = Arc::new(MockControlBackend {
+        profile: profile_v2.clone(),
+        auth: MockAuthAccess,
+        streams: MockStreamsTokens,
+        e2ee_control: MockE2eeControl {
+            relays: IrohRelaySet {
+                urls: vec!["https://relay.lody.ai".to_string()],
+                bearer_token: None,
+            },
+        },
+    });
+    let (repo_admin, _wire_admin) = spawn_keyring_repo_server();
+    let kek_admin = Arc::new(InMemoryKekCustody {
+        use_native_wrap: true,
+        ..Default::default()
+    });
+    let host_admin = Arc::new(TestHostBridge {
+        token: Some("tok-admin".to_string()),
+        kek: Arc::clone(&kek_admin),
+        passkey: MockPasskeyPort,
+    });
+    let admin_engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_admin),
+            Arc::clone(&backend_v2) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&host_admin) as Arc<dyn ClientHostBridge>,
+            Arc::new(MemE2eeStore::new()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
+        .with_remote_rpc(Arc::clone(&remote_rpc) as Arc<dyn RemoteMachineRpcPort>),
+    );
+    let v2_events: Arc<Mutex<Vec<E2eeStateV2>>> = Arc::new(Mutex::new(Vec::new()));
+    let v2_sink = Arc::clone(&v2_events);
+    admin_engine.attach_event_sink_v2(Arc::new(move |st| {
+        v2_sink.lock().push(st);
+    }));
+    let admin = Arc::new(LodyClientRuntime::new(
+        repo_admin,
+        backend_v2,
+        host_admin,
+        Arc::clone(&admin_engine) as Arc<dyn ClientE2eeEngine>,
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    ));
+    admin
+        .start(ClientStartConfig {
+            server_profile: profile_v2.clone(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-cap6"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start admin");
+
+    // Empty-scope complete_pending_wipe must report wipeCompleted: false.
+    let empty_wipe = exec_e2ee(
+        &admin,
+        &WorkspaceId("ws-uninit-wipe".to_string()),
+        "complete_pending_wipe",
+        json!({}),
+    )
+    .await
+    .expect("empty complete_pending_wipe");
+    assert_eq!(empty_wipe["wipeCompleted"], false);
+
+    // 1. Genesis + Epoch rotation -> V2 state events carry epoch & export_notification_keys returns subkeys.
+    let created = exec_e2ee(
+        &admin,
+        &ws,
+        "create_group",
+        json!({ "userId": "alice@lody", "membershipId": member_id_hex }),
+    )
+    .await
+    .expect("create_group");
+    let genesis_hash = created["genesisHash"]
+        .as_str()
+        .expect("genesis")
+        .to_string();
+    let admin_dev_id = created["deviceId"].as_str().expect("dev").to_string();
+
+    let _rot = exec_e2ee(&admin, &ws, "rotate_epoch", json!({}))
+        .await
+        .expect("rotate_epoch");
+    let notif = exec_e2ee(
+        &admin,
+        &ws,
+        "export_notification_keys",
+        json!({ "maxCount": 3 }),
+    )
+    .await
+    .expect("export_notification_keys");
+    let keys = notif["keys"].as_array().expect("keys array");
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["epoch"], 1);
+    assert_eq!(keys[1]["epoch"], 0);
+    assert_eq!(keys[0]["subkeyHex"].as_str().expect("hex").len(), 64);
+
+    let v2_snap = v2_events.lock().clone();
+    assert!(
+        v2_snap
+            .iter()
+            .any(|s| matches!(s, E2eeStateV2::Unlocked { epoch: Some(1), .. }))
+    );
+
+    // 2. rpc-secret v2 send + legacy peer fail-closed (`rpc_secret_peer_unsupported`).
+    let unsupported_cap = exec_e2ee(
+        &admin,
+        &ws,
+        "rpc_secret_send",
+        json!({
+            "machineId": "m-legacy",
+            "method": "machine/set-env",
+            "secret": "top-secret-api-key",
+            "peerCapabilities": { "rpcSecretV2": false }
+        }),
+    )
+    .await
+    .expect_err("peerCapabilities rpcSecretV2=false must fail");
+    assert!(
+        unsupported_cap
+            .message
+            .contains("rpc_secret_peer_unsupported")
+    );
+
+    let legacy_rpc = Arc::new(MockRemoteRpc {
+        legacy_prepare_key: true,
+        ..Default::default()
+    });
+    let legacy_engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            spawn_keyring_repo_server().0,
+            Arc::new(MockControlBackend {
+                profile: profile_v2.clone(),
+                auth: MockAuthAccess,
+                streams: MockStreamsTokens,
+                e2ee_control: MockE2eeControl {
+                    relays: IrohRelaySet {
+                        urls: vec![],
+                        bearer_token: None,
+                    },
+                },
+            }) as Arc<dyn LodyControlBackend>,
+            Arc::new(TestHostBridge {
+                token: Some("t".to_string()),
+                kek: Arc::clone(&kek_admin),
+                passkey: MockPasskeyPort,
+            }) as Arc<dyn ClientHostBridge>,
+            Arc::new(MemE2eeStore::new()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_remote_rpc(legacy_rpc),
+    );
+    let legacy_key_err = legacy_engine
+        .execute_e2ee_command(
+            &ws,
+            "rpc_secret_send",
+            json!({
+                "machineId": "m-old",
+                "method": "machine/set-env",
+                "secret": "sk-123"
+            }),
+        )
+        .await
+        .expect_err("non-v2 prepare key must fail without P-256 fallback");
+    assert!(
+        legacy_key_err
+            .message
+            .contains("rpc_secret_peer_unsupported")
+    );
+
+    let sent = exec_e2ee(
+        &admin,
+        &ws,
+        "rpc_secret_send",
+        json!({
+            "machineId": "m-v2",
+            "method": "machine/set-env",
+            "secret": "sk-live-secret-99",
+            "secretField": "apiKey",
+            "params": { "provider": "openai" }
+        }),
+    )
+    .await
+    .expect("rpc_secret_send v2 succeeds");
+    assert_eq!(sent["result"]["accepted"], true);
+    let (recorded_method, recorded_params) = remote_rpc
+        .captured_secret_method
+        .lock()
+        .last()
+        .expect("captured rpc")
+        .clone();
+    assert_eq!(recorded_method, "machine/set-env");
+    let api_env: RpcSecretEnvelopeV2 =
+        serde_json::from_value(recorded_params["apiKey"].clone()).expect("v2 envelope");
+    let req_id = sent["requestId"].as_str().expect("requestId");
+    let expected_ctx =
+        serde_json::to_string(&("machine/set-env", &ws.0, "m-v2", req_id)).expect("context json");
+    let decrypted = remote_rpc
+        .recipient
+        .lock()
+        .take()
+        .expect("prepare recipient")
+        .decrypt(&api_env, &expected_ctx)
+        .expect("decrypt v2 sealed secret");
+    assert_eq!(&*decrypted, "sk-live-secret-99");
+
+    // 3. machine/agent-config: owner checks (`not-owner` / `outdated`) + encrypted prepare/execute.
+    let not_owner = exec_e2ee(
+        &admin,
+        &ws,
+        "agent_config",
+        json!({
+            "machineId": "m-v2",
+            "isOwner": false,
+            "operation": "list"
+        }),
+    )
+    .await
+    .expect("not-owner block returns structured agentBlock");
+    assert_eq!(not_owner["agentBlock"], "not-owner");
+    assert_eq!(not_owner["blocked"], true);
+
+    let outdated = exec_e2ee(
+        &admin,
+        &ws,
+        "agent_config",
+        json!({
+            "machineId": "m-v2",
+            "isOwner": true,
+            "peerCapabilities": { "machineOwnsAgentConfig": false },
+            "operation": "list"
+        }),
+    )
+    .await
+    .expect("outdated block returns structured agentBlock");
+    assert_eq!(outdated["agentBlock"], "outdated");
+
+    let saved = exec_e2ee(
+        &admin,
+        &ws,
+        "agent_config",
+        json!({
+            "machineId": "m-v2",
+            "operation": "save",
+            "revision": 3,
+            "operationId": "op-save-1",
+            "config": { "configId": "cfg-1", "name": "OpenAI" },
+            "apiKey": "sk-secret"
+        }),
+    )
+    .await
+    .expect("agent_config save");
+    assert_eq!(saved["outcome"]["ok"], true);
+    assert_eq!(saved["outcome"]["echoedOperation"], "save");
+    assert_eq!(remote_rpc.captured_agent_ops.lock().len(), 1);
+
+    let reviewed = exec_e2ee(
+        &admin,
+        &ws,
+        "agent_config",
+        json!({
+            "machineId": "m-v2",
+            "operation": "review",
+            "id": "cfg-1",
+            "decision": "keep",
+            "expectedRevision": 4
+        }),
+    )
+    .await
+    .expect("agent_config review");
+    assert_eq!(reviewed["outcome"]["echoedOperation"], "review");
+
+    // 4. Device note encryption + sanitization (`note` + `noteUnverified: true`).
+    let note_write = exec_e2ee(
+        &admin,
+        &ws,
+        "write_device_note",
+        json!({
+            "deviceId": admin_dev_id,
+            "label": "My\u{202E} Mac\nStudio",
+            "by": "approver"
+        }),
+    )
+    .await
+    .expect("write_device_note");
+    assert_eq!(note_write["written"], true);
+    let devices_res = exec_e2ee(&admin, &ws, "list_devices", json!({}))
+        .await
+        .expect("list_devices");
+    let devices = devices_res["devices"].as_array().expect("devices array");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["note"], "My Mac Studio");
+    assert_eq!(devices[0]["noteUnverified"], true);
+
+    // 5. Pairing list_pending + decline + withdraw!
+    let (peer1, _, _, _) = make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
+    let (peer2, _, _, _) = make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
+    for peer in [&peer1, &peer2] {
+        peer.start(ClientStartConfig {
+            server_profile: profile_v2.clone(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-cap6-peer"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start peer");
+    }
+
+    let p1 = exec_e2ee(
+        &peer1,
+        &ws,
+        "pair_initiate",
+        json!({
+            "genesisHash": genesis_hash,
+            "account": "alice@lody",
+            "deviceName": "Withdrawable Phone",
+            "memberId": member_id_hex
+        }),
+    )
+    .await
+    .expect("pair_initiate p1");
+    let p2 = exec_e2ee(
+        &peer2,
+        &ws,
+        "pair_initiate",
+        json!({
+            "genesisHash": genesis_hash,
+            "account": "alice@lody",
+            "deviceName": "Declinable Tablet",
+            "memberId": member_id_hex
+        }),
+    )
+    .await
+    .expect("pair_initiate p2");
+
+    let pending_list = exec_e2ee(&admin, &ws, "pair_list_pending", json!({}))
+        .await
+        .expect("pair_list_pending");
+    let pending_arr = pending_list["pending"].as_array().expect("pending array");
+    assert!(pending_arr.len() >= 2);
+
+    let decline_req_id = p2["requestId"]
+        .as_str()
+        .or_else(|| {
+            pending_arr
+                .iter()
+                .find(|entry| entry["deviceName"] == "Declinable Tablet")
+                .and_then(|entry| entry["requestId"].as_str())
+        })
+        .expect("declinable requestId")
+        .to_string();
+
+    let withdrawn = exec_e2ee(&peer1, &ws, "pair_withdraw", json!({}))
+        .await
+        .expect("pair_withdraw");
+    assert_eq!(withdrawn["lookupId"], p1["lookupId"]);
+
+    let declined = exec_e2ee(
+        &admin,
+        &ws,
+        "pair_decline",
+        json!({ "requestId": decline_req_id }),
+    )
+    .await
+    .expect("pair_decline");
+    assert_eq!(declined["requestId"], decline_req_id);
 }

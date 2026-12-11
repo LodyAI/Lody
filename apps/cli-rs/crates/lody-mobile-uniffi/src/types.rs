@@ -3,7 +3,7 @@
 
 use lody_client::{
     CatalogEvent, ClientEvent, ClientEventKind, ClientStatus, E2EE_REASON_AWAITING_APPROVAL,
-    E2EE_REASON_PAIRING, E2EE_REASON_UPGRADE_REQUIRED, E2eeState, SessionEvent,
+    E2EE_REASON_PAIRING, E2EE_REASON_UPGRADE_REQUIRED, E2eeState, E2eeStateV2, SessionEvent,
 };
 use lody_ports::{ErrorCode, PortError, PortErrorKind, WorkspaceSecurityMode};
 use std::fmt;
@@ -41,6 +41,12 @@ impl MobileClientError {
     /// Constructs an `internal` error.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal.as_str(), message)
+    }
+
+    /// Constructs an `upstream_unavailable` (`PortErrorKind::Unavailable`) error
+    /// when required local storage or `client_port` is unavailable.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::UpstreamUnavailable.as_str(), message)
     }
 }
 
@@ -107,6 +113,25 @@ pub struct MobileClientConfig {
     pub initial_workspace_id: Option<String>,
     #[uniffi(default = false)]
     pub read_only_offline: bool,
+}
+
+/// Configuration record passed when opening a production-backed mobile client with
+/// local `RepoEngine` + `SqliteE2eeStore` + `LodyClientRuntime`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileProductionConfig {
+    pub server_id: String,
+    pub base_data_dir: String,
+    #[uniffi(default = None)]
+    pub initial_workspace_id: Option<String>,
+    #[uniffi(default = false)]
+    pub read_only_offline: bool,
+    pub instance_id: String,
+    pub control_api_url: String,
+    pub auth_issuer_url: String,
+    #[uniffi(default = None)]
+    pub streams_sync_url: Option<String>,
+    #[uniffi(default = None)]
+    pub user_id: Option<String>,
 }
 
 /// Overall lifecycle and connectivity status of the mobile client facade.
@@ -235,6 +260,184 @@ impl From<E2eeState> for MobileE2eeState {
     }
 }
 
+/// Strongly typed V2 E2EE workspace state carrying explicit `epoch`, `wiped_reason`,
+/// and `upgrade_required` variants projected directly from `E2eeRuntime::status_snapshot()`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileE2eeStateV2 {
+    Plaintext {
+        workspace_id: String,
+    },
+    Locked {
+        workspace_id: String,
+        genesis_hash: Option<String>,
+    },
+    Unlocked {
+        workspace_id: String,
+        genesis_hash: String,
+        epoch: Option<u32>,
+        can_seal_writes: bool,
+        installed_epochs: Vec<u32>,
+        write_grace_deadline_ms: Option<u64>,
+    },
+    AwaitingApproval {
+        workspace_id: String,
+        channel_id: String,
+    },
+    AwaitingKeys {
+        workspace_id: String,
+        epoch: Option<u32>,
+    },
+    SealingHeld {
+        workspace_id: String,
+        epoch: Option<u32>,
+    },
+    PendingWipe {
+        workspace_id: String,
+        wiped_reason: String,
+    },
+    Wiped {
+        workspace_id: String,
+        wiped_reason: String,
+    },
+    UpgradeRequired {
+        workspace_id: String,
+        upgrade_required: String,
+    },
+}
+
+impl From<E2eeStateV2> for MobileE2eeStateV2 {
+    fn from(state: E2eeStateV2) -> Self {
+        match state {
+            E2eeStateV2::Plaintext { workspace_id } => Self::Plaintext {
+                workspace_id: workspace_id.0,
+            },
+            E2eeStateV2::Locked {
+                workspace_id,
+                genesis_hash,
+            } => Self::Locked {
+                workspace_id: workspace_id.0,
+                genesis_hash,
+            },
+            E2eeStateV2::Unlocked {
+                workspace_id,
+                genesis_hash,
+                epoch,
+                can_seal_writes,
+                installed_epochs,
+                write_grace_deadline_ms,
+            } => Self::Unlocked {
+                workspace_id: workspace_id.0,
+                genesis_hash,
+                epoch,
+                can_seal_writes,
+                installed_epochs,
+                write_grace_deadline_ms,
+            },
+            E2eeStateV2::AwaitingApproval {
+                workspace_id,
+                channel_id,
+            } => Self::AwaitingApproval {
+                workspace_id: workspace_id.0,
+                channel_id,
+            },
+            E2eeStateV2::AwaitingKeys {
+                workspace_id,
+                epoch,
+            } => Self::AwaitingKeys {
+                workspace_id: workspace_id.0,
+                epoch,
+            },
+            E2eeStateV2::SealingHeld {
+                workspace_id,
+                epoch,
+            } => Self::SealingHeld {
+                workspace_id: workspace_id.0,
+                epoch,
+            },
+            E2eeStateV2::PendingWipe {
+                workspace_id,
+                wiped_reason,
+            } => Self::PendingWipe {
+                workspace_id: workspace_id.0,
+                wiped_reason,
+            },
+            E2eeStateV2::Wiped {
+                workspace_id,
+                wiped_reason,
+            } => Self::Wiped {
+                workspace_id: workspace_id.0,
+                wiped_reason,
+            },
+            E2eeStateV2::UpgradeRequired {
+                workspace_id,
+                upgrade_required,
+            } => Self::UpgradeRequired {
+                workspace_id: workspace_id.0,
+                upgrade_required,
+            },
+        }
+    }
+}
+
+/// Typed WebAuthn / Passkey registration result carrying raw credential bytes and verified PRF output.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePasskeyRegistrationOutcome {
+    pub credential_id: Vec<u8>,
+    pub user_verified: bool,
+    pub prf_enabled: bool,
+    pub prf_output: Option<Vec<u8>>,
+    pub attestation_object: Option<Vec<u8>>,
+    pub client_data_json: Option<Vec<u8>>,
+}
+
+/// Typed WebAuthn / Passkey assertion result carrying raw credential bytes and verified PRF output.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePasskeyAssertionOutcome {
+    pub credential_id: Vec<u8>,
+    pub user_verified: bool,
+    pub prf_enabled: bool,
+    pub prf_output: Option<Vec<u8>>,
+    pub authenticator_data: Option<Vec<u8>>,
+    pub client_data_json: Option<Vec<u8>>,
+    pub signature: Option<Vec<u8>>,
+}
+
+/// Derived `notification-v1` push subkey for a recent workspace epoch.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileNotificationSubkey {
+    pub epoch: u32,
+    pub subkey_hex: String,
+}
+
+/// Pending account-device pairing summary returned by `pair_list_pending`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePendingPairing {
+    pub request_id: String,
+    pub status: String,
+    pub device_name: String,
+    pub approximate_location: Option<String>,
+    pub requested_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Device metadata entry returned by `list_devices_v2` including decrypted `${workspaceId}:dn` notes.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDeviceInfo {
+    pub device_id: String,
+    pub membership_id: String,
+    pub machine_id: Option<String>,
+    pub note: Option<String>,
+    pub note_unverified: bool,
+    pub note_by: Option<String>,
+    pub approved_at: Option<u64>,
+}
+
+/// Result returned by `trim_memory_v2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct MobileMemoryTrimResult {
+    pub evicted_rooms: u64,
+}
+
 /// High-frequency catalog mutation event pushed to mobile shells.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileCatalogEvent {
@@ -355,6 +558,23 @@ impl From<ClientEvent> for MobileClientEvent {
             kind: event.kind.into(),
         }
     }
+}
+
+/// Typed V2 event body emitting [`MobileE2eeStateV2`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileClientEventKindV2 {
+    Catalog { event: MobileCatalogEvent },
+    Session { event: MobileSessionEvent },
+    E2ee { state: MobileE2eeStateV2 },
+    Status { status: MobileClientStatus },
+}
+
+/// Strictly ordered V2 core event envelope emitted to [`crate::MobileEventListenerV2`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileClientEventV2 {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: MobileClientEventKindV2,
 }
 
 /// Result returned when opening an external Today `LoroDoc` bridge handle.

@@ -1,10 +1,16 @@
 use crate::e2ee::{decode_hex_array, map_cbor_err, map_pq_sig_err};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_ports::{
     ClockPort, EpochMs, LocalProjectId, MachineId, MonotonicMs, PortError, PortErrorKind,
     PortResult, SessionId, UserId, WorkspaceId,
 };
 use loro_e2ee_core::ProtocolProfile;
 use loro_e2ee_core::cbor::{CborLimits, CborValue, decode_bounded, encode_bounded};
+use loro_e2ee_core::content::{
+    CONTENT_NONCE_BYTES, ContentError, ContentErrorKind, ContentPurpose, P384_PUBLIC_KEY_BYTES,
+    derive_content_key_v1, open_content_v1, parse_p384_signing_key, seal_content_v1_with_nonce,
+};
 use loro_e2ee_core::pq_sig::{
     COMPOSITE_SIG_LEN, CONTROL_PK_LEN, ED25519_PK_LEN, P384_PK_LEN, composite_verify,
     derive_device_id, validate_key_bundle,
@@ -12,6 +18,7 @@ use loro_e2ee_core::pq_sig::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroizing;
 
 /// Wire format version for v4 machine-sharing authorization records.
 pub const MACHINE_SHARING_V4_VERSION: u8 = 4;
@@ -1584,6 +1591,181 @@ impl MachineSharingHostState {
     }
 }
 
+/// Canonical `content-v1` resource identifier for a `MachineSharingV4` policy head,
+/// matching `machineSharingContentScope` in `packages/e2ee-core/src/internal/machine-sharing.ts`:
+/// `"machine-access:<urlSafeBase64NoPad(machineId)>:<ownerMembershipId>:<generation>"`.
+pub fn machine_sharing_resource(
+    machine_id: &MachineId,
+    owner_membership_id: &str,
+    generation: &str,
+) -> PortResult<String> {
+    validate_non_empty_id(&machine_id.0, "machineId")?;
+    let _owner: [u8; 16] = decode_hex_array(owner_membership_id)?;
+    let _gen: [u8; 32] = decode_hex_array(generation)?;
+    let encoded_machine = URL_SAFE_NO_PAD.encode(machine_id.0.as_bytes());
+    Ok(format!(
+        "machine-access:{encoded_machine}:{owner_membership_id}:{generation}"
+    ))
+}
+
+fn map_content_err(err: ContentError) -> PortError {
+    let kind = match err.kind {
+        ContentErrorKind::Unauthorized | ContentErrorKind::PolicyMismatch => {
+            PortErrorKind::Forbidden
+        }
+        ContentErrorKind::UnknownKey | ContentErrorKind::MissingProvider => {
+            PortErrorKind::Unauthorized
+        }
+        ContentErrorKind::CryptoAuthFailed => PortErrorKind::Unauthorized,
+        ContentErrorKind::Unsupported | ContentErrorKind::Protocol => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, err.message)
+}
+
+/// Seals a `MachineSharingOuterEnvelope` CBOR payload inside `content-v1` (`ContentPurpose::DocUpdate`,
+/// `MACHINE_SHARING_V4_DOMAIN` additional data, and [`machine_sharing_resource`]).
+pub fn seal_machine_sharing_frame_v1_with_nonce(
+    scope: &MachineSharingScope,
+    epoch: u32,
+    epoch_key: &[u8; 32],
+    signer_device_id: &[u8; 32],
+    p384_signing_key_bytes: &[u8],
+    outer: &MachineSharingOuterEnvelope,
+    nonce_bytes: &[u8; CONTENT_NONCE_BYTES],
+) -> PortResult<Vec<u8>> {
+    scope.validate()?;
+    let genesis: [u8; 32] = decode_hex_array(&scope.genesis_hash)?;
+    let resource = machine_sharing_resource(
+        &scope.machine_id,
+        &scope.owner_membership_id,
+        &scope.generation,
+    )?;
+    let doc_key = derive_content_key_v1(
+        epoch_key,
+        &genesis,
+        epoch,
+        &resource,
+        ContentPurpose::DocUpdate,
+    )
+    .map_err(map_content_err)?;
+    let (signing_key, _signing_pk) =
+        parse_p384_signing_key(p384_signing_key_bytes).map_err(map_content_err)?;
+    let outer_cbor = Zeroizing::new(outer.encode_cbor()?);
+    seal_content_v1_with_nonce(
+        &doc_key,
+        &genesis,
+        epoch,
+        &resource,
+        ContentPurpose::DocUpdate,
+        None,
+        signer_device_id,
+        &signing_key,
+        MACHINE_SHARING_V4_DOMAIN,
+        outer_cbor.as_slice(),
+        nonce_bytes,
+    )
+    .map_err(map_content_err)
+}
+
+/// Opens and authenticates a `content-v1`-encrypted `MachineSharingV4` frame using [`machine_sharing_resource`],
+/// `ContentPurpose::DocUpdate`, and `MACHINE_SHARING_V4_DOMAIN`, then decodes and verifies the inner
+/// composite-signed [`MachineSharingOuterEnvelope`] and scope/signer binding.
+pub fn open_machine_sharing_frame_v1<A, K>(
+    scope: &MachineSharingScope,
+    frame_bytes: &[u8],
+    authorize_device: A,
+    lookup_epoch_key: K,
+    profile: &ProtocolProfile,
+) -> PortResult<(
+    MachineSharingOuterEnvelope,
+    MachineSharingPolicyBody,
+    [u8; 32],
+)>
+where
+    A: FnOnce(u32, &[u8; 32]) -> PortResult<[u8; P384_PUBLIC_KEY_BYTES]>,
+    K: FnOnce(u32) -> PortResult<Option<Zeroizing<[u8; 32]>>>,
+{
+    scope.validate()?;
+    let genesis: [u8; 32] = decode_hex_array(&scope.genesis_hash)?;
+    let resource = machine_sharing_resource(
+        &scope.machine_id,
+        &scope.owner_membership_id,
+        &scope.generation,
+    )?;
+
+    let mut authorize_err: Option<PortError> = None;
+    let mut key_err: Option<PortError> = None;
+
+    let (plaintext, meta) = open_content_v1(
+        frame_bytes,
+        &genesis,
+        &resource,
+        ContentPurpose::DocUpdate,
+        None,
+        MACHINE_SHARING_V4_DOMAIN,
+        |epoch, signer_device_id| match authorize_device(epoch, signer_device_id) {
+            Ok(pk) => Ok(pk),
+            Err(err) => {
+                authorize_err = Some(err.clone());
+                Err(ContentError {
+                    kind: ContentErrorKind::Unauthorized,
+                    message: err.message,
+                })
+            }
+        },
+        |epoch| match lookup_epoch_key(epoch) {
+            Ok(Some(epoch_key)) => derive_content_key_v1(
+                &epoch_key,
+                &genesis,
+                epoch,
+                &resource,
+                ContentPurpose::DocUpdate,
+            ),
+            Ok(None) => {
+                let err = PortError::new(
+                    PortErrorKind::Unauthorized,
+                    format!("missing workspace epoch key for epoch {epoch}"),
+                );
+                key_err = Some(err.clone());
+                Err(ContentError {
+                    kind: ContentErrorKind::UnknownKey,
+                    message: err.message,
+                })
+            }
+            Err(err) => {
+                key_err = Some(err.clone());
+                Err(ContentError {
+                    kind: ContentErrorKind::UnknownKey,
+                    message: err.message,
+                })
+            }
+        },
+    )
+    .map_err(|content_err| {
+        authorize_err
+            .take()
+            .or_else(|| key_err.take())
+            .unwrap_or_else(|| map_content_err(content_err))
+    })?;
+
+    let plaintext = Zeroizing::new(plaintext);
+    let (outer, policy) = MachineSharingOuterEnvelope::decode_and_verify(&plaintext, profile)?;
+    if policy.scope != *scope {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "machine sharing policy body scope does not match content scope",
+        ));
+    }
+    let body_signer: [u8; 32] = decode_hex_array(&policy.signer)?;
+    if body_signer != meta.signer_pubkey {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "machine sharing policy signer disagrees with content-v1 signer device",
+        ));
+    }
+    Ok((outer, policy, meta.signer_pubkey))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1986,5 +2168,114 @@ mod tests {
                 .kind,
             PortErrorKind::Conflict
         );
+    }
+
+    #[test]
+    fn machine_sharing_content_v1_seal_open_roundtrips_and_rejects_raw_or_mismatched() {
+        let profile = ProtocolProfile::lody_v1();
+        let seed = [0x07u8; 32];
+        let enc_seed = [0x08u8; 32];
+        let tr_seed = [0x09u8; 32];
+        let ctrl_pk = derive_control_public_key(&seed, &profile);
+        let dev_p384 = derive_device_p384_key(&seed, &profile);
+        let enc_pk = xwing_derive_pk(&enc_seed).expect("xwing pk");
+        let tr_pk = ed25519_public_key(&tr_seed);
+        let dev_id = derive_device_id(&profile, &ctrl_pk, dev_p384.public_key(), &enc_pk, &tr_pk);
+
+        let scope = MachineSharingScope {
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            genesis_hash: hex::encode([0x11u8; 32]),
+            machine_id: MachineId("machine:edge/1".to_string()),
+            owner_membership_id: hex::encode([0x22u8; 16]),
+            generation: hex::encode([0xAAu8; 32]),
+        };
+        assert_eq!(
+            machine_sharing_resource(
+                &scope.machine_id,
+                &scope.owner_membership_id,
+                &scope.generation,
+            )
+            .expect("resource"),
+            format!(
+                "machine-access:bWFjaGluZTplZGdlLzE:{}:{}",
+                scope.owner_membership_id, scope.generation
+            )
+        );
+
+        let mut policy = test_policy(scope.clone(), 1, true, vec!["proj-a"]);
+        policy.signer = hex::encode(dev_id);
+        let cbor = policy.encode_cbor().expect("policy cbor");
+        let sig = composite_sign(
+            &seed,
+            &profile,
+            &[0u8; RND_LEN],
+            MACHINE_SHARING_V4_DOMAIN,
+            &cbor,
+        )
+        .expect("sig");
+        let outer = MachineSharingOuterEnvelope {
+            policy_bytes: cbor,
+            control_public_key: ctrl_pk.to_vec(),
+            device_signing_public_key: dev_p384.public_key().to_vec(),
+            encryption_public_key: enc_pk.to_vec(),
+            transport_public_key: tr_pk.to_vec(),
+            composite_signature: sig.to_vec(),
+        };
+        let raw_cbor = outer.encode_cbor().expect("raw cbor");
+
+        let epoch_key = [0x42u8; 32];
+        let sealed = seal_machine_sharing_frame_v1_with_nonce(
+            &scope,
+            3,
+            &epoch_key,
+            &dev_id,
+            dev_p384.private_scalar().as_slice(),
+            &outer,
+            &[0x15u8; CONTENT_NONCE_BYTES],
+        )
+        .expect("seal v1 frame");
+
+        // Raw plaintext CBOR must fail closed (Audit-5 6.2a).
+        let raw_err = open_machine_sharing_frame_v1(
+            &scope,
+            &raw_cbor,
+            |_epoch, _| Ok(*dev_p384.public_key()),
+            |_epoch| Ok(Some(Zeroizing::new(epoch_key))),
+            &profile,
+        )
+        .expect_err("raw cbor rejected");
+        assert_eq!(raw_err.kind, PortErrorKind::Unauthorized);
+
+        // Sealed content-v1 opens cleanly and binds signer & scope.
+        let (_, opened_policy, signer) = open_machine_sharing_frame_v1(
+            &scope,
+            &sealed,
+            |epoch, sid| {
+                assert_eq!(epoch, 3);
+                assert_eq!(sid, &dev_id);
+                Ok(*dev_p384.public_key())
+            },
+            |epoch| {
+                assert_eq!(epoch, 3);
+                Ok(Some(Zeroizing::new(epoch_key)))
+            },
+            &profile,
+        )
+        .expect("open v1 frame");
+        assert_eq!(signer, dev_id);
+        assert_eq!(opened_policy.projects, vec!["proj-a"]);
+
+        // Wrong machine_id fails resource authentication.
+        let mut wrong_scope = scope.clone();
+        wrong_scope.machine_id = MachineId("machine-other".to_string());
+        let mismatch = open_machine_sharing_frame_v1(
+            &wrong_scope,
+            &sealed,
+            |_epoch, _| Ok(*dev_p384.public_key()),
+            |_epoch| Ok(Some(Zeroizing::new(epoch_key))),
+            &profile,
+        )
+        .expect_err("mismatched machine scope must fail");
+        assert_eq!(mismatch.kind, PortErrorKind::Unauthorized);
     }
 }

@@ -1534,3 +1534,120 @@ fn lody_client_runtime_avoids_forbidden_crates() {
     let seq = AtomicU64::new(0);
     assert_eq!(seq.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn doc_bridge_pins_workspace_and_today_manager_syncs_via_repo_client() {
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let (runtime, _server, _) = build_test_runtime(e2ee, Arc::clone(&clock));
+
+    let ws_a = WorkspaceId("ws-pin-a".to_string());
+    let ws_b = WorkspaceId("ws-pin-b".to_string());
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-client-test-pins"),
+            initial_workspace_id: Some(ws_a.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect("start");
+
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin A");
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin B");
+
+    // Open & pin shared raw doc_id while active workspace is A.
+    runtime
+        .set_active(Some(ws_a.clone()))
+        .await
+        .expect("set active A");
+    drop(
+        runtime
+            .doc_bridge()
+            .open_doc("shared-raw-doc")
+            .await
+            .expect("open in ws_a"),
+    );
+
+    // Switching active workspace to B and calling unscoped open_doc("shared-raw-doc")
+    // must conflict while pinned to workspace A (never silently cross workspaces).
+    runtime
+        .set_active(Some(ws_b.clone()))
+        .await
+        .expect("set active B");
+    let cross_ws_err = runtime
+        .doc_bridge()
+        .open_doc("shared-raw-doc")
+        .await
+        .expect_err("reopening pinned doc_id under workspace B must conflict");
+    assert_eq!(cross_ws_err.kind, lody_ports::PortErrorKind::Conflict);
+    runtime
+        .doc_bridge()
+        .close_doc("shared-raw-doc")
+        .await
+        .expect("close pinned doc");
+    drop(
+        runtime
+            .doc_bridge()
+            .open_doc("shared-raw-doc")
+            .await
+            .expect("reopen under ws_b after close succeeds"),
+    );
+
+    // TodayManager wired directly to RepoClient persists & re-hydrates across managers!
+    let (today_repo_client, _today_server) = spawn_in_memory_server();
+    let mgr_a = Arc::new(lody_client::today::TodayManager::new(
+        Arc::clone(&clock) as Arc<dyn ClockPort>
+    ));
+    mgr_a.attach_repo_client(Arc::clone(&today_repo_client), None, None);
+    mgr_a
+        .open_page_synced(&ws_a.0, "user-1", "2026-12-12")
+        .await
+        .expect("open synced page A");
+    mgr_a
+        .run_command(
+            &ws_a.0,
+            "user-1",
+            "2026-12-12",
+            lody_client::today::TodayCommand::PasteText {
+                position_kind: lody_client::today::TodayPasteKind::PageStart,
+                node_id: None,
+                offset: None,
+                text: "- persisted via repo client".to_string(),
+            },
+        )
+        .expect("edit today A");
+    let synced = mgr_a
+        .sync_page(&ws_a.0, "user-1", "2026-12-12")
+        .await
+        .expect("sync_page");
+    assert_eq!(synced.visible.len(), 1);
+    assert_eq!(synced.visible[0].text, "persisted via repo client");
+
+    let mgr_b = Arc::new(lody_client::today::TodayManager::new(
+        Arc::clone(&clock) as Arc<dyn ClockPort>
+    ));
+    mgr_b.attach_repo_client(today_repo_client, None, None);
+    let hydrated = mgr_b
+        .open_page_synced(&ws_a.0, "user-1", "2026-12-12")
+        .await
+        .expect("hydrate persisted page on mgr_b");
+    assert_eq!(hydrated.visible.len(), 1);
+    assert_eq!(hydrated.visible[0].text, "persisted via repo client");
+
+    runtime.stop().await.expect("stop");
+}

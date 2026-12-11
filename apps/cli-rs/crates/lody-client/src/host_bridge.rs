@@ -1,6 +1,63 @@
 use async_trait::async_trait;
 use lody_core::ServerId;
-use lody_ports::PortResult;
+use lody_ports::{MachineId, PortError, PortResult, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Strongly typed WebAuthn registration result returned by native passkey bridges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRegistrationOutcome {
+    pub credential_id: Vec<u8>,
+    pub user_verified: bool,
+    pub prf_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_output: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_object: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_data_json: Option<Vec<u8>>,
+}
+
+/// Strongly typed WebAuthn assertion result returned by native passkey bridges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyAssertionOutcome {
+    pub credential_id: Vec<u8>,
+    pub user_verified: bool,
+    pub prf_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_output: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticator_data: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_data_json: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Vec<u8>>,
+}
+
+/// Reply returned by [`RemoteMachineRpcPort::send_feature_rpc`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFeatureRpcReply {
+    pub responder_device_id: String,
+    pub result: Value,
+}
+
+/// Optional host transport for forwarding signed E2EE feature RPCs to a peer machine.
+#[async_trait]
+pub trait RemoteMachineRpcPort: Send + Sync {
+    /// Sends an E2EE feature RPC (`method`, `params`, optional `e2ee_intent`) to `machine_id`.
+    async fn send_feature_rpc(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+        request_id: &str,
+        method: &str,
+        params: Value,
+        e2ee_intent: Option<String>,
+    ) -> PortResult<RemoteFeatureRpcReply>;
+}
 
 /// Platform-native KEK (Key Encryption Key) custody storage (Keychain / Keystore / Stronghold).
 #[async_trait]
@@ -57,6 +114,30 @@ pub trait PasskeyAssertionPort: Send + Sync {
         rp_id: &str,
         allow_credential_ids: &[Vec<u8>],
     ) -> PortResult<Vec<u8>>;
+
+    /// Strongly typed WebAuthn registration returning explicit `user_verified` and `prf_enabled`.
+    ///
+    /// Defaults fail closed (`CapabilityUnavailable("typed_passkey_prf")`) so callers never hash
+    /// raw signatures into fake PRF keys or fabricate `user_verified = true`.
+    async fn create_credential_typed(
+        &self,
+        _challenge: &[u8],
+        _rp_id: &str,
+        _user_id: &str,
+    ) -> PortResult<PasskeyRegistrationOutcome> {
+        Err(PortError::capability_unavailable("typed_passkey_prf"))
+    }
+
+    /// Strongly typed WebAuthn assertion returning explicit `user_verified`, `prf_enabled`,
+    /// and real 32-byte `prf_output`.
+    async fn get_assertion_typed(
+        &self,
+        _challenge: &[u8],
+        _rp_id: &str,
+        _allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<PasskeyAssertionOutcome> {
+        Err(PortError::capability_unavailable("typed_passkey_prf"))
+    }
 }
 
 /// Host capability bridge supplied by the embedding shell (Desktop Electron, iOS, or Android).
@@ -72,6 +153,11 @@ pub trait ClientHostBridge: Send + Sync {
 
     /// Optional native passkey assertion bridge.
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+        None
+    }
+
+    /// Optional encrypted feature RPC transport to peer machines.
+    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
         None
     }
 }

@@ -1,6 +1,7 @@
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -19,6 +20,51 @@ pub const E2EE_REASON_PAIRING: &str = "pairing:";
 pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
+
+/// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum E2eeStateV2 {
+    Plaintext {
+        workspace_id: WorkspaceId,
+    },
+    Locked {
+        workspace_id: WorkspaceId,
+        genesis_hash: Option<String>,
+    },
+    Unlocked {
+        workspace_id: WorkspaceId,
+        genesis_hash: String,
+        epoch: Option<u32>,
+        can_seal_writes: bool,
+        installed_epochs: Vec<u32>,
+        write_grace_deadline_ms: Option<u64>,
+    },
+    AwaitingApproval {
+        workspace_id: WorkspaceId,
+        channel_id: String,
+    },
+    AwaitingKeys {
+        workspace_id: WorkspaceId,
+        epoch: Option<u32>,
+    },
+    SealingHeld {
+        workspace_id: WorkspaceId,
+        epoch: Option<u32>,
+    },
+    PendingWipe {
+        workspace_id: WorkspaceId,
+        wiped_reason: String,
+    },
+    Wiped {
+        workspace_id: WorkspaceId,
+        wiped_reason: String,
+    },
+    UpgradeRequired {
+        workspace_id: WorkspaceId,
+        upgrade_required: String,
+    },
+}
 
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
@@ -59,8 +105,17 @@ pub trait ClientE2eeEngine: Send + Sync {
         "plaintext_stub"
     }
 
-    /// Registers a callback invoked whenever E2EE state transitions occur.
+    /// Registers a callback invoked whenever V1 E2EE state transitions occur.
     fn attach_event_sink(&self, _sink: Arc<dyn Fn(E2eeState) + Send + Sync>) {}
+
+    /// Registers a callback invoked whenever strongly typed V2 E2EE state updates occur
+    /// (always carrying `epoch` on unlock or `active_epoch` change).
+    fn attach_event_sink_v2(&self, _sink: Arc<dyn Fn(E2eeStateV2) + Send + Sync>) {}
+
+    /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
+    async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+        Ok(None)
+    }
 
     /// Executes a workspace-scoped E2EE command (`ClientCommand::E2ee`).
     async fn execute_e2ee_command(

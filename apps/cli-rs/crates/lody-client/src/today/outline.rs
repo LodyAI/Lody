@@ -1089,12 +1089,7 @@ impl TodayOutline {
             });
 
         for &node in &nodes {
-            let parent_covered = self.parent_of(node).is_some_and(|parent| {
-                nodes
-                    .iter()
-                    .any(|&other| other != node && self.is_within(Some(parent), other))
-            });
-            if !parent_covered {
+            if !self.is_covered_by_ancestor(node, &nodes) {
                 self.tree.delete(node).map_err(map_loro_err)?;
             }
         }
@@ -1185,12 +1180,33 @@ impl TodayOutline {
         Ok(true)
     }
 
+    fn is_covered_by_ancestor(&self, node: TreeID, set: &[TreeID]) -> bool {
+        self.parent_of(node).is_some_and(|parent| {
+            set.iter()
+                .any(|&other| other != node && self.is_within(Some(parent), other))
+        })
+    }
+
     /// Extracts serializable subtree fragments for `ids` (returns empty if any ID is missing).
+    ///
+    /// Deduplicates duplicate IDs and omits any descendant whose ancestor is also in `ids`
+    /// so cross-day moves never duplicate nested items.
     pub fn extract(&self, ids: &[String]) -> Vec<TodayFragment> {
         let Some(nodes) = self.live_all(ids) else {
             return Vec::new();
         };
-        nodes.into_iter().map(|tid| self.to_fragment(tid)).collect()
+        let mut unique: Vec<TreeID> = Vec::with_capacity(nodes.len());
+        for tid in nodes {
+            if !unique.contains(&tid) {
+                unique.push(tid);
+            }
+        }
+        unique
+            .iter()
+            .copied()
+            .filter(|&tid| !self.is_covered_by_ancestor(tid, &unique))
+            .map(|tid| self.to_fragment(tid))
+            .collect()
     }
 
     /// Inserts `fragments` under `target` and returns the newly created root node IDs.

@@ -952,3 +952,66 @@ fn cross_day_linked_history_standalone_matches_ts_spec() {
     assert_eq!(render(&o1), "keep\nwish\n  step 1");
     assert_eq!(render(&o2), "first");
 }
+
+#[test]
+fn extract_and_move_across_dedup_descendants_covered_by_ancestor() {
+    let clock = Arc::new(VirtualClock::default());
+    let mgr = TodayManager::new(clock);
+    mgr.open_page("ws1", "u1", "2026-12-10", None)
+        .expect("open source");
+    mgr.open_page("ws1", "u1", "2026-12-11", None)
+        .expect("open target");
+
+    let pasted = mgr
+        .run_command(
+            "ws1",
+            "u1",
+            "2026-12-10",
+            TodayCommand::PasteText {
+                position_kind: TodayPasteKind::PageEnd,
+                node_id: None,
+                offset: None,
+                text: "- parent\n  - child\n    - grandchild\n- sibling".to_string(),
+            },
+        )
+        .expect("paste hierarchy");
+    assert_eq!(pasted.page.visible.len(), 4);
+    let parent_id = pasted.page.visible[0].id.clone();
+    let child_id = pasted.page.visible[1].id.clone();
+    let grandchild_id = pasted.page.visible[2].id.clone();
+
+    // Extracting parent + child + grandchild together must emit only the ancestor subtree once.
+    let extracted = mgr
+        .extract(
+            "ws1",
+            "u1",
+            "2026-12-10",
+            &[parent_id.clone(), child_id.clone(), grandchild_id.clone()],
+            false,
+        )
+        .expect("extract");
+    assert_eq!(extracted.markdown, "- parent\n  - child\n    - grandchild");
+
+    // Moving [parent, child, grandchild] across days must produce 3 nodes (never duplicated).
+    let moved = mgr
+        .run_command(
+            "ws1",
+            "u1",
+            "2026-12-10",
+            TodayCommand::MoveAcross {
+                ids: vec![parent_id, child_id, grandchild_id],
+                target_date: "2026-12-11".to_string(),
+                parent_id: None,
+                index: Some(0),
+                within: None,
+            },
+        )
+        .expect("moveAcross");
+    assert_eq!(moved.page.visible.len(), 1);
+    assert_eq!(moved.page.visible[0].text, "sibling");
+    let target = moved.other_page.expect("target page");
+    assert_eq!(target.visible.len(), 3);
+    assert_eq!(target.visible[0].text, "parent");
+    assert_eq!(target.visible[1].text, "child");
+    assert_eq!(target.visible[2].text, "grandchild");
+}
