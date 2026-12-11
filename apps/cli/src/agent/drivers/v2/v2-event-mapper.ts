@@ -13,6 +13,7 @@ import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { parseLodyMessagePhase } from '@lody/shared';
 import {
   asAgentWireSessionId,
+  childSessionScope,
   rootSessionScope,
   type AgentDomainEvent,
   type BackgroundEntityRef,
@@ -752,21 +753,31 @@ export const mapV2SessionNotification = (
       const errorMessage = childState?.state === 'idle' ? childState.error?.message : undefined;
       const meta = normalizeMetaPatch(update._meta);
 
-      return [
-        {
-          kind: 'subagent_upserted',
-          scope,
-          subagentId: update.sessionId,
-          childSessionId: asAgentWireSessionId(update.sessionId),
-          ...(update.title !== undefined ? { name: update.title } : {}),
-          ...(update.description !== undefined ? { description: update.description } : {}),
-          ...(mappedStatus !== undefined ? { status: mappedStatus } : {}),
-          ...(update.cwd !== undefined ? { cwd: update.cwd } : {}),
-          ...(cancellable !== undefined ? { cancellable } : {}),
-          ...(errorMessage !== undefined ? { error: errorMessage } : {}),
-          ...(meta !== undefined ? { meta } : {}),
-        },
-      ];
+      const childSessionId = asAgentWireSessionId(update.sessionId);
+      const upserted: AgentDomainEvent = {
+        kind: 'subagent_upserted',
+        scope,
+        subagentId: update.sessionId,
+        childSessionId,
+        ...(update.title !== undefined ? { name: update.title } : {}),
+        ...(update.description !== undefined ? { description: update.description } : {}),
+        ...(mappedStatus !== undefined ? { status: mappedStatus } : {}),
+        ...(update.cwd !== undefined ? { cwd: update.cwd } : {}),
+        ...(cancellable !== undefined ? { cancellable } : {}),
+        ...(errorMessage !== undefined ? { error: errorMessage } : {}),
+        ...(meta !== undefined ? { meta } : {}),
+      };
+      return childState
+        ? [
+            upserted,
+            {
+              kind: 'activity_changed',
+              authority: 'protocol',
+              scope: childSessionScope(scope, childSessionId),
+              snapshot: childState,
+            },
+          ]
+        : [upserted];
     }
 
     default:

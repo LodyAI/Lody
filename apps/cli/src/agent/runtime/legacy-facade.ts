@@ -45,6 +45,9 @@ export {
   AgentWireOperationError,
 };
 
+const EMPTY_CHILD_ACTIVITY_SNAPSHOTS: ReadonlyMap<AgentWireSessionId, SessionActivitySnapshot> =
+  new Map();
+
 /**
  * Error thrown at the legacy Promise boundary when an ACP operation exceeds its deadline.
  * Preserves the exact class shape expected by existing `SessionExecutionService` and
@@ -240,6 +243,15 @@ export class AgentSessionRuntimeLegacy {
     }
     return this.managed.runSync(
       Effect.flatMap(AgentSessionRuntime, (rt) => SubscriptionRef.get(rt.activityRef))
+    );
+  }
+
+  getChildActivitySnapshotsSync(): ReadonlyMap<AgentWireSessionId, SessionActivitySnapshot> {
+    if (this.disposed || this.managed.cachedContext === undefined) {
+      return EMPTY_CHILD_ACTIVITY_SNAPSHOTS;
+    }
+    return this.managed.runSync(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.getChildActivitySnapshots)
     );
   }
 
