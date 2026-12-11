@@ -787,7 +787,6 @@ it('locates quote sources in reverse order, handles multi-row turns, and skips e
     },
   ];
 
-  // Re-quoting text that already appeared inside u-1's quote span must resolve to a-1, not u-1.
   expect(findQuoteSourceInMessages(messages, 'Keep the reading position stable.', 'u-2')).toEqual({
     messageId: 'a-1',
     turnIndex: 0,
@@ -795,7 +794,6 @@ it('locates quote sources in reverse order, handles multi-row turns, and skips e
     blockId: 'message:a-1:item:0:text',
   });
 
-  // Multi-row quote spanning two consecutive text items in a-1.
   expect(
     findQuoteSourceInMessages(
       messages,
@@ -809,7 +807,6 @@ it('locates quote sources in reverse order, handles multi-row turns, and skips e
     blockId: 'message:a-1:item:0:text',
   });
 
-  // Plain-text quote from mobile matches formatted Markdown in a-2.
   expect(findQuoteSourceInMessages(messages, 'strict validation with the guide', 'u-2')).toEqual({
     messageId: 'a-2',
     turnIndex: 2,
@@ -817,7 +814,6 @@ it('locates quote sources in reverse order, handles multi-row turns, and skips e
     blockId: 'message:a-2:item:0:text',
   });
 
-  // Quoting user's own prose (outside quote spans) still resolves to u-1.
   expect(findQuoteSourceInMessages(messages, 'Earlier question about stability', 'u-2')).toEqual({
     messageId: 'u-1',
     turnIndex: 1,
@@ -907,7 +903,6 @@ it('navigates to quote origin on chip click instead of inline expansion, and fal
   expect(chip.hasAttribute('data-message-quote-chip')).toBe(true);
   expect(chip.textContent).toContain('Important detail from earlier');
 
-  // When the source exists, clicking jumps to it and never expands inline inside the bubble.
   act(() => {
     chip.click();
   });
@@ -918,7 +913,6 @@ it('navigates to quote origin on chip click instead of inline expansion, and fal
   expect(bubble.textContent).not.toContain('**Important**');
   expect(document.querySelector('[data-quote-fallback-snapshot]')).toBeNull();
 
-  // When the source cannot be found, open the read-only snapshot dialog instead of expanding inline.
   shouldFind = false;
   act(() => {
     chip.click();
@@ -1001,6 +995,5 @@ it('renders quoted markdown blocks and static mention labels in ChatShareCard wi
   expect(fileChip?.tagName).toBe('SPAN');
   expect(fileChip?.textContent).toContain('@src/router.ts');
   expect(viewport.textContent).toContain(pastedBlob);
-  // Static image renders expanded quote blocks rather than interactive quote chips.
   expect(viewport.querySelector('[data-message-quote-chip]')).toBeNull();
 });

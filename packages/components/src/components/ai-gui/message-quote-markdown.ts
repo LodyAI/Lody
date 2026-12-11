@@ -54,7 +54,6 @@ function graphemeLength(text: string): number {
   return count;
 }
 
-/** Extract normalized plain text from Markdown prose, code, and math. */
 export function extractMarkdownPlainText(markdown: string): string {
   const tree = markdownParser.parse(markdown.replace(/\r\n?/g, '\n')) as MdastNode;
   return extractPlainText(tree).replace(/\s+/g, ' ').trim();

@@ -20,11 +20,7 @@ export function normalizeQuoteMatchText(value: string): string {
   return value.replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim();
 }
 
-/**
- * Mask out `message_quote` spans in a user message when scanning history for a
- * quote's origin so an earlier user message that quoted the same passage never
- * hijacks the jump away from the real source message.
- */
+// Mask message_quote spans so earlier user turns quoting the same passage never hijack jumps.
 function userSearchableTexts(
   text: string,
   spans: readonly MessageTextSpan[] | undefined
@@ -70,11 +66,6 @@ function textMatchesQuery(
   return false;
 }
 
-/**
- * Reverse-search earlier messages in a conversation to locate the turn and text
- * item(s) a quote snapshot came from. Works without extra wire metadata, so
- * existing history and quotes created on native mobile resolve identically.
- */
 export function findQuoteSourceInMessages(
   messages: readonly QuoteSourceCandidate[],
   snapshot: string,
@@ -115,7 +106,6 @@ export function findQuoteSourceInMessages(
 
     if (textEntries.length === 0) continue;
 
-    // Prefer a single text item match so the jump pinpoints the exact virtual row.
     for (let entryIndex = textEntries.length - 1; entryIndex >= 0; entryIndex -= 1) {
       const entry = textEntries[entryIndex]!;
       if (
@@ -131,7 +121,6 @@ export function findQuoteSourceInMessages(
       }
     }
 
-    // Multi-row quotes join consecutive text items within one turn with `\n\n`.
     if (textEntries.length > 1) {
       for (let length = 2; length <= textEntries.length; length += 1) {
         for (let start = textEntries.length - length; start >= 0; start -= 1) {
@@ -368,8 +357,6 @@ function locateNormalizedSpan(
     if (fold >= 0) return { start: fold, end: fold + query.length };
   }
 
-  // Fallback for multi-line passages where table/list formatting introduces
-  // minor token differences between reconstructed Markdown and rendered DOM.
   const lines = snapshot
     .replace(/\r\n?/g, '\n')
     .split('\n')
@@ -392,10 +379,6 @@ function locateNormalizedSpan(
   return null;
 }
 
-/**
- * Find DOM Ranges inside `roots` covering `snapshot`. Produces one Range per
- * intersecting root so multi-row quotes never bleed across inter-row chrome.
- */
 export function findQuoteRangesInRoots(roots: readonly HTMLElement[], snapshot: string): Range[] {
   if (!roots.length) return [];
   const { normalized, chars } = buildNormalizedDomIndex(roots);
@@ -450,11 +433,6 @@ function supportsCssHighlights(): boolean {
   );
 }
 
-/**
- * Apply a transient highlight on the matched quote text (via CSS Custom
- * Highlight API when available, falling back to a block-level highlight pulse)
- * and return a disposer that clears it immediately.
- */
 export function applyQuoteSourceHighlight(
   roots: readonly HTMLElement[],
   snapshot: string,

@@ -333,7 +333,6 @@ function splitSharePromptSegments(
   if (!valid?.length) return null;
 
   const quoteSpans = valid.filter((span) => span.kind === 'message_quote');
-  // Pasted-text spans stay expanded in static images because there is no click to expand them.
   const mentionSpans = valid.filter(
     (span) => span.kind !== 'message_quote' && span.kind !== 'pasted_text'
   );
@@ -347,8 +346,16 @@ function splitSharePromptSegments(
   const pushTextSlice = (from: number, to: number, followsQuote: boolean) => {
     let start = from;
     let end = to;
-    while (start < end && /\s/.test(text[start]!)) start += 1;
-    while (end > start && /\s/.test(text[end - 1]!)) end -= 1;
+    const minStart = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.min(acc, span.start) : acc),
+      to
+    );
+    const maxEnd = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.max(acc, span.end) : acc),
+      from
+    );
+    while (start < minStart && /\s/.test(text[start]!)) start += 1;
+    while (end > maxEnd && /\s/.test(text[end - 1]!)) end -= 1;
     if (start >= end) return;
     const sliceSpans = mentionSpans
       .filter((span) => span.start >= start && span.end <= end)
@@ -405,6 +412,10 @@ function SharePromptTextWithMentions({
         className: cn(MENTION_ICON_CLASS_NAME, stylex.props(styles.mentionIcon).className),
       })
     );
+    const displayLabel =
+      span.kind === 'attachment'
+        ? span.label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1')
+        : span.label;
     nodes.push(
       <span
         key={`m-${span.start}`}
@@ -412,7 +423,7 @@ function SharePromptTextWithMentions({
         className={cn(stylex.props(styles.mentionChip).className, MENTION_CHIP_CLASS_NAME)}
       >
         {icon}
-        {span.label}
+        {displayLabel}
       </span>
     );
     cursor = span.end;

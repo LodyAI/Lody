@@ -4178,7 +4178,6 @@ export const SessionChatStreamView = forwardRef<
         const beforeIndex = resolvedBeforeIndex >= 0 ? resolvedBeforeIndex : view.turnCount;
         if (beforeIndex <= 0) return false;
 
-        // Only hydrate on demand when older turns were evicted from the LRU window.
         let hasUnhydrated = false;
         for (let i = 0; i < beforeIndex; i += 1) {
           if (!view.turn(i)) {
@@ -4218,7 +4217,7 @@ export const SessionChatStreamView = forwardRef<
                 items: parsed.items,
               });
             }
-            const match = findQuoteSourceInMessages(fullCandidates, snapshot);
+            const match = findQuoteSourceInMessages(fullCandidates, snapshot, fromMessageId);
             if (!match) return false;
             const keepLease = view.acquireRange(
               Math.max(0, match.turnIndex - 1),
@@ -4350,9 +4349,9 @@ export const SessionChatStreamView = forwardRef<
         const root = scrollRootRef.current;
         if (!root) return;
         const targets = findTargetRoots(root);
-        // If the target row is already mounted only because of overscan, still
-        // go through `scrollRowToTop` so the scroll engine leaves bottom-follow.
-        if (targets.length > 0 && (scrolledToRow || isVisibleInViewport(targets[0]!))) {
+        const allTargetsMounted = targets.length >= activeQuoteJump.itemIndices.length;
+        // Overscanned targets still need scrollRowToTop so the scroll engine leaves bottom-follow.
+        if (allTargetsMounted && (scrolledToRow || isVisibleInViewport(targets[0]!))) {
           revealAndHighlight(targets, !scrolledToRow);
           return;
         }
@@ -4362,7 +4361,7 @@ export const SessionChatStreamView = forwardRef<
             scrolledToRow = true;
             quoteJumpSuppressAutoScrollRef.current = true;
             scrollRowToTopRef.current(virtualIndex, false);
-          } else if (targets.length > 0) {
+          } else if (allTargetsMounted) {
             revealAndHighlight(targets, true);
             return;
           }
@@ -4416,6 +4415,19 @@ export const SessionChatStreamView = forwardRef<
         quoteHydrationLeaseRef.current = null;
       };
     }, []);
+
+    const quoteExpandedTarget = useMemo(
+      () =>
+        activeQuoteJump
+          ? {
+              blockIds: activeQuoteJump.itemIndices.map((itemIndex) =>
+                getTextSearchBlockId(activeQuoteJump.messageId, itemIndex)
+              ),
+              jumpId: activeQuoteJump.jumpId,
+            }
+          : null,
+      [activeQuoteJump]
+    );
 
     const noMessagesLabel = t('sessions.noMessages');
     const galleryEntries = useMemo(
@@ -4629,11 +4641,7 @@ export const SessionChatStreamView = forwardRef<
             <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
               <QuoteSourceNavigatorProvider
                 navigator={navigateToQuoteSource}
-                expandedTarget={
-                  activeQuoteJump
-                    ? { blockId: activeQuoteJump.blockId, jumpId: activeQuoteJump.jumpId }
-                    : null
-                }
+                expandedTarget={quoteExpandedTarget}
               >
                 <ContainerQueryProvider
                   ref={scrollRootRef}
@@ -10377,7 +10385,7 @@ const UserPlainTextBlock = ({
   if (
     searchBlockId &&
     quoteExpandedTarget &&
-    quoteExpandedTarget.blockId === searchBlockId &&
+    quoteExpandedTarget.blockIds.includes(searchBlockId) &&
     quoteExpandedTarget.jumpId !== lastQuoteJumpId
   ) {
     setLastQuoteJumpId(quoteExpandedTarget.jumpId);

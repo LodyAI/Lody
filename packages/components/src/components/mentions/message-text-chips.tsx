@@ -33,8 +33,6 @@ import {
   MENTION_ICON_CLASS_NAME,
   MENTION_NEUTRAL_CHIP_CLASS_NAME,
 } from '@/components/mentions/mention-chips';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { text as textScale } from '@lody/ui/tokens/scales.stylex';
 
 export type MessageInlineAttachmentChipItem = {
   kind: 'image' | 'file';
