@@ -287,14 +287,22 @@ const accountDirectory = (accountId: string) =>
 export const desktopAccountPairingDatabase = (accountId: string) =>
   join(accountDirectory(accountId), 'account-pairing.sqlite')
 /** Whether this device has a completed identity for the workspace. An unfinished restore
- * leaves a directory behind, so the directory alone does not count. */
+ * leaves a directory behind, so the directory alone does not count. An identity that cannot
+ * be read fails instead of counting as absent: a vault replacement would leave it out. */
 export const desktopE2eeHasWorkspaceIdentity = async (accountId: string, workspaceId: string) => {
   if (!existsSync(identityDirectory(accountId, workspaceId))) return false
   return withDesktopE2eeAccount(
     (owner) =>
       owner.bootstrap.creationFor(workspaceId).pipe(
         Effect.as(true),
-        Effect.catch(() => Effect.succeed(false))
+        Effect.catch((error) =>
+          error !== null &&
+          typeof error === 'object' &&
+          'code' in error &&
+          error.code === 'missing-binding'
+            ? Effect.succeed(false)
+            : Effect.fail(error)
+        )
       ),
     workspaceId,
     false

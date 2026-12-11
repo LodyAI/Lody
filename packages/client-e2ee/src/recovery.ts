@@ -111,6 +111,7 @@ const errorCodes = new Set([
   'missing',
   'rollback',
   'prf-unavailable',
+  'last-method',
   'replacing',
   'cancelled',
   'disabled',

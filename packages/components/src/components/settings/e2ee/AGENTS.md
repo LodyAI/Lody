@@ -39,7 +39,9 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   continue action.
   It shows this workspace first, then the ways to open the backup, marked as shared by
   all of the person's encrypted workspaces, then a summary of the other workspaces that
-  expands to each name and status. Only a `verified` status reads as backed up.
+  expands to each name and status. Only a `verified` status reads as backed up. A
+  `revoked` status reads as not backed up, and its next step is replacing the backup,
+  because that backup can never cover the workspace again.
   Keep at most one primary action in the section, and exactly one whenever this host has
   a next step to offer. Give every failure card one next step that does something,
   with diagnostics secondary.
@@ -50,7 +52,8 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 - `RecoveryVaultSection` runs over `RecoveryPort` (`recovery-port.ts`) in Settings, on
   `/recovery` and on the page for a workspace that cannot be opened. The last one passes
   `restoreOnly`: restoring leads in every state, including an unreadable plan, with no backup
-  setup, replacement or other workspaces' backups. Browser-shaped
+  setup, replacement or other workspaces' backups. When no way this device supports opens
+  the backup, it says so and names another device instead of showing nothing. Browser-shaped
   hosts supply a port via `E2eeRecoveryHostContext`; desktop wraps main in
   `recovery-desktop-port.ts`. Never call IPC directly. The port returns outcomes only:
   the host owns unlocks, file pickers, passkey ceremonies and Argon2id password derivation.

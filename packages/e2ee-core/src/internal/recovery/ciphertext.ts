@@ -17,6 +17,8 @@ export class RecoveryVaultError extends Data.TaggedError('RecoveryVaultError')<{
     | 'unauthorized'
     | 'pending'
     | 'prf-unavailable'
+    /** Removing it would leave no way to open the vault. */
+    | 'last-method'
     | 'wasm-unavailable'
     /** The recovery file names a different service than the signed-in client's locator. */
     | 'locator-mismatch';

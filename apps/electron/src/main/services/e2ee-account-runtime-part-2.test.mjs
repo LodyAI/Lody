@@ -1869,3 +1869,68 @@ void test('windows reading recovery status together share one read, never across
   await refused
   assert.equal((await nextAccount).hasVault, false)
 })
+
+void test('replacing the recovery vault reserves nothing while a stored workspace identity cannot be read', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'healthy')
+  const damaged = await createAccountWorkspace(api, 'damaged')
+  await api.closeDesktopE2eeAccount()
+  const db = new DatabaseSync(join(damaged.directory, 'creations.sqlite'))
+  db.prepare('UPDATE workspace_bindings SET genesis=?').run('00'.repeat(32))
+  db.close()
+  const reserved = []
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    {
+      ...e2eeIpcDependencies(
+        {
+          ...api,
+          desktopE2eeCloudClient: async () => ({
+            accountId: 'acc1',
+            client: {
+              recoveryVault: () => ({}),
+              hasRecoveryVault: () => Effect.succeed(true),
+              recoveryVaultReplacement: () => ({
+                state: () => Effect.succeed({ current: '11'.repeat(16), replacing: null }),
+                reserve: (vaultId) =>
+                  Effect.suspend(() => {
+                    reserved.push(vaultId)
+                    return Effect.fail({ code: 'storage' })
+                  })
+              }),
+              recoveryVaultAccountWorkspaces: () =>
+                Effect.succeed([
+                  { id: 'healthy', name: 'Healthy' },
+                  { id: 'damaged', name: 'Damaged' },
+                  { id: 'elsewhere', name: 'Only on another device' }
+                ])
+            }
+          })
+        },
+        Object.assign(new EventEmitter(), { id: 1 })
+      ),
+      '../ipc-service-deps': {
+        getIpcServiceDeps: () => ({
+          authService: { getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }) }
+        })
+      },
+      '../../services/e2ee-recovery-vault.mjs': recoveryVault
+    },
+    undefined,
+    { VITE_SITE_URL: 'https://lody.example' }
+  )
+  const ipc = new E2eeIpc()
+  const replace = () =>
+    ipc.replaceRecoveryVault({
+      method: 'password',
+      password: 'synthetic replacement passphrase',
+      compromised: false
+    })
+  await assert.rejects(replace())
+  assert.deepEqual(reserved, [])
+  const repaired = new DatabaseSync(join(damaged.directory, 'creations.sqlite'))
+  repaired.prepare('UPDATE workspace_bindings SET genesis=?').run(damaged.creation.genesisHashHex)
+  repaired.close()
+  await assert.rejects(replace())
+  assert.equal(reserved.length, 1)
+})
