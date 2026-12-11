@@ -3,7 +3,8 @@ import {
   createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   createSpecialistBotId,
-  isLodyAgentConfig,
+  getBotAgentProviderLabel,
+  isSupportedBotAgentConfig,
   readSessionBotProfile,
   stripArchivedBotCoordinatorMarker,
   type AgentConfigMeta,
@@ -491,28 +492,40 @@ export function SpecialistBotDialog({
     [editSession, editSessionDoc.botConfig, mode]
   );
 
-  const lodyAgentConfigs = useMemo(
-    () => allExecutorConfigs.filter((config) => isLodyAgentConfig(config)),
+  const supportedBotAgentConfigs = useMemo(
+    () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
     [allExecutorConfigs]
   );
   const onlineIdSet = useMemo(() => new Set(onlineMachines.map((m) => m.id)), [onlineMachines]);
   const machineCandidates = useMemo(() => {
     const byMachine = new Map<
       MachineId,
-      { id: MachineId; name: string; isOnline: boolean; agent: AgentConfigMeta }
+      { id: MachineId; name: string; isOnline: boolean; agents: AgentConfigMeta[] }
     >();
-    for (const cfg of lodyAgentConfigs) {
-      if (byMachine.has(cfg.machineId)) continue;
-      const meta = machines.get(cfg.machineId);
-      byMachine.set(cfg.machineId, {
-        id: cfg.machineId,
-        name: meta?.name?.trim() || cfg.machineId,
-        isOnline: onlineIdSet.has(cfg.machineId),
-        agent: cfg,
+    for (const cfg of supportedBotAgentConfigs) {
+      const existing = byMachine.get(cfg.machineId);
+      if (existing) {
+        existing.agents.push(cfg);
+      } else {
+        const meta = machines.get(cfg.machineId);
+        byMachine.set(cfg.machineId, {
+          id: cfg.machineId,
+          name: meta?.name?.trim() || cfg.machineId,
+          isOnline: onlineIdSet.has(cfg.machineId),
+          agents: [cfg],
+        });
+      }
+    }
+    for (const entry of byMachine.values()) {
+      entry.agents.sort((a, b) => {
+        const aRank = a.agentType === 'sorbet' ? 0 : 1;
+        const bRank = b.agentType === 'sorbet' ? 0 : 1;
+        if (aRank !== bRank) return aRank - bRank;
+        return a.name.localeCompare(b.name);
       });
     }
     return Array.from(byMachine.values()).sort((a, b) => Number(b.isOnline) - Number(a.isOnline));
-  }, [lodyAgentConfigs, machines, onlineIdSet]);
+  }, [machines, onlineIdSet, supportedBotAgentConfigs]);
 
   const [activeTab, setActiveTab] = useState<SpecialistBotTab>('general');
   const [name, setName] = useState('');
@@ -521,6 +534,7 @@ export function SpecialistBotDialog({
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [visibility, setVisibility] = useState<SessionBotVisibility>('private');
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
@@ -548,6 +562,7 @@ export function SpecialistBotDialog({
       setAvatarUrl(editProfile.avatarUrl ?? null);
       setVisibility(editProfile.visibility);
       setSelectedMachineId(editSession.machineId ?? null);
+      setSelectedAgentId(editSession.agentConfigId ?? null);
       setMcpServerIds(editProfile.mcpServerIds ? [...editProfile.mcpServerIds] : []);
       setSkillNames(editProfile.skillNames ? [...editProfile.skillNames] : []);
       if (editSessionDoc.botConfig !== undefined) {
@@ -559,11 +574,12 @@ export function SpecialistBotDialog({
       setCustomPrompt('');
       setAvatarUrl(null);
       setVisibility('private');
-      const defaultMachine =
-        (preferredMachineId && machineCandidates.find((m) => m.id === preferredMachineId)?.id) ||
-        machineCandidates[0]?.id ||
+      const defaultMachineCandidate =
+        (preferredMachineId && machineCandidates.find((m) => m.id === preferredMachineId)) ||
+        machineCandidates[0] ||
         null;
-      setSelectedMachineId(defaultMachine);
+      setSelectedMachineId(defaultMachineCandidate?.id ?? null);
+      setSelectedAgentId(defaultMachineCandidate?.agents[0]?.id ?? null);
       setMcpServerIds([]);
       setSkillNames([]);
     }
@@ -588,6 +604,22 @@ export function SpecialistBotDialog({
     setMcpServerIds(merged.mcpServerIds ? [...merged.mcpServerIds] : []);
     setSkillNames(merged.skillNames ? [...merged.skillNames] : []);
   }, [editSession, editSessionDoc.botConfig, mode, open]);
+
+  const selectedMachineAgents = useMemo(
+    () => machineCandidates.find((m) => m.id === selectedMachineId)?.agents ?? [],
+    [machineCandidates, selectedMachineId]
+  );
+
+  useEffect(() => {
+    if (mode !== 'create') return;
+    if (selectedMachineAgents.length === 0) {
+      if (selectedAgentId !== null) setSelectedAgentId(null);
+      return;
+    }
+    if (!selectedAgentId || !selectedMachineAgents.some((a) => a.id === selectedAgentId)) {
+      setSelectedAgentId(selectedMachineAgents[0]!.id);
+    }
+  }, [mode, selectedAgentId, selectedMachineAgents]);
 
   const skillsSource = useMemo(
     () =>
@@ -692,11 +724,14 @@ export function SpecialistBotDialog({
       const candidate =
         (selectedMachineId && machineCandidates.find((m) => m.id === selectedMachineId)) ||
         machineCandidates[0];
-      if (!candidate) {
+      const selectedAgent =
+        (selectedAgentId && candidate?.agents.find((a) => a.id === selectedAgentId)) ||
+        candidate?.agents[0];
+      if (!candidate || !selectedAgent) {
         toast.error(
           t(
             'bot.specialist.noLodyAgent',
-            'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
+            'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
           )
         );
         return;
@@ -714,14 +749,14 @@ export function SpecialistBotDialog({
       const created = await createSession({
         userId,
         machineId: candidate.id,
-        agentConfigId: candidate.agent.id,
-        cliType: candidate.agent.cliType,
-        agentType: candidate.agent.agentType,
-        ...(candidate.agent.customAcp ? { customAcp: candidate.agent.customAcp } : {}),
-        ...(candidate.agent.runtimeOverrides
-          ? { runtimeOverrides: candidate.agent.runtimeOverrides }
+        agentConfigId: selectedAgent.id,
+        cliType: selectedAgent.cliType,
+        agentType: selectedAgent.agentType,
+        ...(selectedAgent.customAcp ? { customAcp: selectedAgent.customAcp } : {}),
+        ...(selectedAgent.runtimeOverrides
+          ? { runtimeOverrides: selectedAgent.runtimeOverrides }
           : {}),
-        ...(candidate.agent.env ? { env: candidate.agent.env } : {}),
+        ...(selectedAgent.env ? { env: selectedAgent.env } : {}),
         title: cleanName,
         coordinator,
       });
@@ -809,6 +844,10 @@ export function SpecialistBotDialog({
   const toolsCount = mcpServerIds.length + skillNames.length;
   const editMachineName = editSession?.machineId
     ? machines.get(editSession.machineId)?.name?.trim() || editSession.machineId
+    : null;
+  const editAgentLabel = editSession
+    ? (allExecutorConfigs.find((cfg) => cfg.id === editSession.agentConfigId)?.name ??
+      getBotAgentProviderLabel(editSession))
     : null;
 
   return (
@@ -988,12 +1027,12 @@ export function SpecialistBotDialog({
                 <div {...stylex.props(styles.sectionCard)}>
                   <div {...stylex.props(styles.sectionHeader)}>
                     <span {...stylex.props(styles.sectionTitle)}>
-                      {t('bot.specialist.runtimeTitle', 'Execution Machine')}
+                      {t('bot.specialist.runtimeTitle', 'Execution Machine & Agent')}
                     </span>
                     <span {...stylex.props(styles.sectionHint)}>
                       {t(
                         'bot.specialist.runtimeHint',
-                        'Specialist Bots run on Lody Agent and inherit isolated Connectors in their right panel.'
+                        'Specialist Bots run on Lody Agent or Pi and inherit isolated Connectors in their right panel.'
                       )}
                     </span>
                   </div>
@@ -1002,35 +1041,67 @@ export function SpecialistBotDialog({
                     <span {...stylex.props(styles.machineReadonly)}>
                       <Laptop size={14} />
                       {editMachineName ?? t('common.unknown', 'Unknown')}
+                      {editAgentLabel ? ` · ${editAgentLabel}` : ''}
                     </span>
                   ) : machineCandidates.length === 0 ? (
                     <span {...stylex.props(styles.emptyHint)}>
                       {t(
                         'bot.specialist.noLodyAgent',
-                        'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
+                        'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
                       )}
                     </span>
                   ) : (
-                    <div {...stylex.props(styles.chipRow)}>
-                      {machineCandidates.map((candidate) => {
-                        const selected = selectedMachineId === candidate.id;
-                        return (
-                          <button
-                            key={candidate.id}
-                            type="button"
-                            onClick={() => setSelectedMachineId(candidate.id)}
-                            {...stylex.props(
-                              styles.choiceChip,
-                              selected && styles.choiceChipActive
-                            )}
-                          >
-                            <Laptop size={13} />
-                            {candidate.name}
-                            {selected ? <Check size={12} /> : null}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <div {...stylex.props(styles.chipRow)}>
+                        {machineCandidates.map((candidate) => {
+                          const selected = selectedMachineId === candidate.id;
+                          return (
+                            <button
+                              key={candidate.id}
+                              type="button"
+                              onClick={() => setSelectedMachineId(candidate.id)}
+                              {...stylex.props(
+                                styles.choiceChip,
+                                selected && styles.choiceChipActive
+                              )}
+                            >
+                              <Laptop size={13} />
+                              {candidate.name}
+                              {selected ? <Check size={12} /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {selectedMachineAgents.length > 0 ? (
+                        <div {...stylex.props(styles.chipRow)} data-specialist-agents="">
+                          {selectedMachineAgents.map((agent) => {
+                            const selected = selectedAgentId === agent.id;
+                            const providerLabel = getBotAgentProviderLabel(agent);
+                            const label =
+                              agent.name.toLowerCase() === providerLabel.toLowerCase()
+                                ? agent.name
+                                : `${agent.name} (${providerLabel})`;
+                            return (
+                              <button
+                                key={agent.id}
+                                type="button"
+                                data-specialist-agent-id={agent.id}
+                                onClick={() => setSelectedAgentId(agent.id)}
+                                {...stylex.props(
+                                  styles.choiceChip,
+                                  selected && styles.choiceChipActive
+                                )}
+                              >
+                                <Sparkles size={12} />
+                                {label}
+                                {selected ? <Check size={12} /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </>
                   )}
                 </div>
               </>

@@ -1006,6 +1006,13 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         agentType: 'sorbet',
         sessionDefaults: { modelId: 'sonnet-4.5' },
       } as AgentConfigMeta,
+      {
+        id: 'cfg-pi-agent',
+        machineId: machineA,
+        name: 'Pi 主配置',
+        cliType: 'builtin',
+        agentType: 'pi',
+      } as AgentConfigMeta,
     ];
 
     await act(async () => {
@@ -1085,7 +1092,16 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
 
     const agentList = container!.querySelector('[data-bot-onboarding-agents]');
     expect(agentList?.textContent).toContain('Lody Agent 主配置');
+    expect(agentList?.textContent).toContain('Pi 主配置');
     expect(agentList?.textContent).not.toContain('Claude Code');
+
+    const piAgentBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-bot-agent-id="cfg-pi-agent"]'
+    );
+    expect(piAgentBtn).not.toBeNull();
+    await act(async () => {
+      piAgentBtn!.click();
+    });
 
     const startBtn = container!.querySelector<HTMLButtonElement>('[data-bot-onboarding-start]');
     expect(startBtn?.disabled).toBe(false);
@@ -1098,7 +1114,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(completions[0]?.customPrompt).toBe('简洁直接，优先标注需要我确认的风险');
     expect(completions[0]?.avatarUrl).toMatch(/^data:image\/png;base64,/);
     expect(completions[0]?.machineId).toBe(machineA);
-    expect(completions[0]?.agentId).toBe('cfg-lody-agent');
+    expect(completions[0]?.agentId).toBe('cfg-pi-agent');
 
     const customAvatarUrl = completions[0]!.avatarUrl!;
     const onLeftClick = vi.fn();

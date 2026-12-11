@@ -4,7 +4,8 @@ import {
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
   derivePrimaryBotId,
-  isLodyAgentConfig,
+  getBotAgentProviderLabel,
+  isSupportedBotAgentConfig,
   readSessionBotProfile,
   stripArchivedBotCoordinatorMarker,
   type AgentConfigMeta,
@@ -498,10 +499,18 @@ export function BotOnboardingView({
   const lodyConfigsByMachine = useMemo(() => {
     const map = new Map<MachineId, AgentConfigMeta[]>();
     for (const config of lodyAgentConfigs) {
-      if (!isLodyAgentConfig(config)) continue;
+      if (!isSupportedBotAgentConfig(config)) continue;
       const list = map.get(config.machineId);
       if (list) list.push(config);
       else map.set(config.machineId, [config]);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        const aRank = a.agentType === 'sorbet' ? 0 : 1;
+        const bRank = b.agentType === 'sorbet' ? 0 : 1;
+        if (aRank !== bRank) return aRank - bRank;
+        return a.name.localeCompare(b.name);
+      });
     }
     return map;
   }, [lodyAgentConfigs]);
@@ -735,7 +744,7 @@ export function BotOnboardingView({
                 <p {...stylex.props(styles.step2Subtitle)}>
                   {t(
                     'bot.onboarding.step2Subtitle',
-                    '{{name}} runs on Lody Agent and can dispatch tasks to any of your connected machines and projects.',
+                    '{{name}} runs on Lody Agent or Pi and can dispatch tasks to any of your connected machines and projects.',
                     { name: effectiveName }
                   )}
                 </p>
@@ -777,7 +786,7 @@ export function BotOnboardingView({
                                 ? t('bot.onboarding.machineOnline', 'Online')
                                 : t('bot.onboarding.machineOffline', 'Offline')}
                               {' · '}
-                              {t('bot.onboarding.lodyAgentCount', '{{count}} Lody Agent', {
+                              {t('bot.onboarding.lodyAgentCount', '{{count}} Agent', {
                                 count,
                               })}
                             </span>
@@ -801,20 +810,20 @@ export function BotOnboardingView({
 
             <div {...stylex.props(styles.fieldSection)}>
               <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.onboarding.agentLabel', 'Lody Agent')}
+                {t('bot.onboarding.agentLabel', 'Agent (Lody Agent / Pi)')}
               </span>
               {machineLodyAgents.length === 0 ? (
                 <div {...stylex.props(styles.emptyBox)}>
                   <p {...stylex.props(styles.emptyText)}>
                     {t(
                       'bot.onboarding.noLodyAgent',
-                      'Bot mode requires a Lody Agent configuration on the selected machine.'
+                      'Bot mode requires a Lody Agent or Pi configuration on the selected machine.'
                     )}
                   </p>
                   {onOpenLodyAgentSettings ? (
                     <Button size="mini" variant="secondary" onClick={onOpenLodyAgentSettings}>
                       <Settings size={13} aria-hidden="true" />
-                      {t('bot.onboarding.configureLodyAgent', 'Configure Lody Agent')}
+                      {t('bot.onboarding.configureLodyAgent', 'Configure Agent')}
                     </Button>
                   ) : null}
                 </div>
@@ -823,6 +832,7 @@ export function BotOnboardingView({
                   {machineLodyAgents.map((config) => {
                     const selected = config.id === selectedAgentId;
                     const defaultModel = config.sessionDefaults?.modelId?.trim();
+                    const providerLabel = getBotAgentProviderLabel(config);
                     return (
                       <button
                         key={config.id}
@@ -836,7 +846,7 @@ export function BotOnboardingView({
                           <span {...stylex.props(styles.choiceTextCol)}>
                             <span {...stylex.props(styles.choiceTitle)}>{config.name}</span>
                             <span {...stylex.props(styles.choiceMeta)}>
-                              {defaultModel ? `Lody Agent · ${defaultModel}` : 'Lody Agent'}
+                              {defaultModel ? `${providerLabel} · ${defaultModel}` : providerLabel}
                             </span>
                           </span>
                         </span>
@@ -930,7 +940,7 @@ export function useResetBotConversation() {
             ? allExecutorConfigs.find((cfg) => cfg.id === currentSession.agentConfigId)
             : undefined) ??
           allExecutorConfigs.find(
-            (cfg) => cfg.machineId === currentSession.machineId && isLodyAgentConfig(cfg)
+            (cfg) => cfg.machineId === currentSession.machineId && isSupportedBotAgentConfig(cfg)
           );
         const coordinator = createSessionCoordinatorMarker({
           botId:
@@ -1093,7 +1103,7 @@ export function BotOnboarding({
   );
 
   const lodyAgentConfigs = useMemo(
-    () => allExecutorConfigs.filter((config) => isLodyAgentConfig(config)),
+    () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
     [allExecutorConfigs]
   );
 

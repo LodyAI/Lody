@@ -234,10 +234,25 @@ export const readSessionBotProfile = (
   };
 };
 
-/** Bot mode runs exclusively on Lody Agent (`builtin:sorbet`). */
+/** Lody Agent (`builtin:sorbet`). */
 export const isLodyAgentConfig = (
   config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
 ): boolean => config?.cliType === 'builtin' && config?.agentType === 'sorbet';
+
+/** Builtin Agent providers supported as Bot hosts (`builtin:sorbet` and `builtin:pi`). */
+export const isSupportedBotAgentConfig = (
+  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
+): boolean =>
+  config?.cliType === 'builtin' && (config.agentType === 'sorbet' || config.agentType === 'pi');
+
+/** Human-readable provider label for a Bot-capable builtin agent configuration. */
+export const getBotAgentProviderLabel = (
+  config: Pick<AgentConfigMeta, 'agentType'> | null | undefined
+): string => {
+  if (config?.agentType === 'sorbet') return 'Lody Agent';
+  if (config?.agentType === 'pi') return 'Pi';
+  return config?.agentType ?? 'Agent';
+};
 
 /**
  * How a daemon must treat a conversation's coordinator marker.
