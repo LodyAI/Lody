@@ -26,6 +26,7 @@ import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { registerIpcServices } from './ipc/register-services'
+import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
   openMainWindow,
@@ -57,6 +58,7 @@ import { cancelRequestedRelaunch, relaunchIfRequested } from './relaunch-intent'
 import { applyPendingDesktopLocalReset } from './services/local-reset-service'
 import { TerminalRelay } from './services/terminal-relay'
 import { LoroDataPlaneRelay } from './services/loro-data-plane-relay'
+import { AppServerRuntime } from './services/app-server-runtime'
 import { NotificationService } from './services/notification-service'
 import { AuthService } from './services/auth-service'
 import { authClient } from './auth'
@@ -112,6 +114,10 @@ type E2EGlobal = typeof globalThis & {
 
 export function startApplication(executionHost?: DesktopExecutionHost): void {
   initNativeEngineSwitch()
+  const appServerCutover = initAppServerCutoverSwitch()
+  if (appServerCutover.enabled) {
+    Object.assign(process.env, appServerCutoverDaemonEnv(appServerCutover))
+  }
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,
@@ -289,6 +295,10 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1'
       })
     })
+    const appServerRuntime = new AppServerRuntime({
+      authService,
+      getCutoverSwitch: () => appServerCutover
+    })
     const notificationService = new NotificationService(() => getMainWindow())
     const windowsTrayService = new WindowsTrayService({
       iconPath: trayIcon,
@@ -345,6 +355,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       publicBrowserService,
       storageGuard,
       loroDataPlaneRelay,
+      appServerRuntime,
       windowBadgeService,
       globalShortcutsService,
       getMainWindow,
@@ -397,7 +408,24 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       hideWindowOnAutoLaunch
     })
     setWindowsTrayAvailable(windowsTrayService.start())
-    cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+    if (appServerCutover.enabled) {
+      void appServerRuntime
+        .start()
+        .then((started) => {
+          if (started && appServerRuntime.isHostControlActive) {
+            void appServerRuntime
+              .setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+              .catch(() => {})
+            return
+          }
+          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+        })
+        .catch(() => {
+          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+        })
+    } else {
+      cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+    }
     appUpdaterService.start()
 
     let quitRecoveryOnly = false
@@ -430,6 +458,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
           applicationRuntime.closeLegacy(),
           drainMainProcessQuitResources(
             [
+              appServerRuntime.createShutdownResource(),
               { name: 'e2ee', close: () => closeDesktopE2eeAccount({ quit: true }) },
               { name: 'error-reporting', close: flushElectronMainErrorReporting },
               { name: 'devbar', close: stopDevbarDevframeService }
@@ -495,7 +524,18 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         setWindowsTrayAvailable(windowsTrayService.start())
         appUpdaterService.start()
         resumeDesktopE2eeAccount()
-        cliService.autoStart(undefined)
+        if (appServerCutover.enabled) {
+          void appServerRuntime
+            .start()
+            .then((started) => {
+              if (!started || !appServerRuntime.isHostControlActive) {
+                cliService.autoStart(undefined)
+              }
+            })
+            .catch(() => cliService.autoStart(undefined))
+        } else {
+          cliService.autoStart(undefined)
+        }
         openOrFocusMainWindow({ icon })
         return true
       },
