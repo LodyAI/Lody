@@ -1,0 +1,424 @@
+use crate::session_history_sink::{
+    SILENT_TURN_FAILURE_MESSAGE, SessionHistorySink, terminal_outcome_from_kernel,
+};
+use lody_kernel::{
+    CANCEL_TAIL, FinalizationContext, FinalizationStage, TurnOutcome, TurnTerminalReason,
+    plan_finalization,
+};
+use lody_ports::{ClockPort, DiffCaptureScope, DiffStorePort, SessionId, TurnId, WorkspaceId};
+use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub(crate) struct FinalizationStageBudgets {
+    pub default_stage: Duration,
+    pub drain_acp: Duration,
+    pub diff_capture: Duration,
+    pub sync_git: Duration,
+    pub notification: Duration,
+}
+
+impl Default for FinalizationStageBudgets {
+    fn default() -> Self {
+        Self {
+            default_stage: Duration::from_secs(5),
+            drain_acp: Duration::from_secs(5),
+            diff_capture: Duration::from_secs(15),
+            sync_git: Duration::from_secs(15),
+            notification: Duration::from_secs(30),
+        }
+    }
+}
+
+impl FinalizationStageBudgets {
+    pub fn for_stage(&self, stage: FinalizationStage) -> Duration {
+        match stage {
+            FinalizationStage::DrainAcpTurn => self.drain_acp,
+            FinalizationStage::CaptureTurnDiff => self.diff_capture,
+            FinalizationStage::SyncGitState => self.sync_git,
+            FinalizationStage::PublishCompletionNotification => self.notification,
+            _ => self.default_stage,
+        }
+    }
+}
+
+pub(crate) type StageFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+#[derive(Default)]
+pub(crate) struct FinalizationHooks<'a> {
+    pub cancel_pending_permissions: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
+    pub drain_acp_turn: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
+    pub release_turn_slot: Option<Box<dyn FnOnce() + Send + 'a>>,
+    pub await_native_work: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
+    pub notify_completion: Option<Box<dyn FnMut(bool) -> StageFuture<'a> + Send + 'a>>,
+}
+
+pub(crate) struct FinalizationRunnerInput<'a> {
+    pub workspace_id: &'a WorkspaceId,
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub assistant_id: &'a str,
+    pub outcome: TurnOutcome,
+    pub reason: &'a TurnTerminalReason,
+    pub finalization_ctx: FinalizationContext,
+    pub error_text: Option<String>,
+    pub workdir: Option<PathBuf>,
+    pub diff_scope: DiffCaptureScope,
+    pub diff_store: &'a Arc<dyn DiffStorePort>,
+    pub clock: &'a Arc<dyn ClockPort>,
+    pub sink: &'a dyn SessionHistorySink,
+    pub cancel_signal: Option<&'a AtomicBool>,
+    pub phase_before: &'static str,
+    pub phase_after: &'static str,
+    pub budgets: FinalizationStageBudgets,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FinalizationReport {
+    pub executed_stages: Vec<FinalizationStage>,
+    pub cancelled_mid_flight: bool,
+    pub native_work_interrupted: bool,
+}
+
+/// Logs a single structured transition event for `kernel::session::step()`.
+pub(crate) fn trace_kernel_step(
+    session_id: &str,
+    turn_id: Option<&str>,
+    phase_before: &'static str,
+    phase_after: &'static str,
+    stage: &'static str,
+    outcome: &'static str,
+    duration_ms: u64,
+) {
+    lody_telemetry::tracing::debug!(
+        session_id = session_id,
+        turn_id = turn_id.unwrap_or(""),
+        phase_before = phase_before,
+        phase_after = phase_after,
+        stage = stage,
+        outcome = outcome,
+        duration_ms = duration_ms,
+        "session_kernel_step"
+    );
+}
+
+fn outcome_label(outcome: TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Silent => "silent_no_output",
+        TurnOutcome::Canceled => "canceled",
+        TurnOutcome::Failed => "failed",
+        TurnOutcome::Interrupted => "interrupted",
+    }
+}
+
+/// Executes the kernel-planned `TurnFinalizationPipeline` with per-stage timeout
+/// containment, structured tracing, mid-flight cancel-tail preemption, and
+/// guaranteed post-release completion ordering.
+pub(crate) async fn run_finalization_pipeline<'a>(
+    input: FinalizationRunnerInput<'a>,
+    mut hooks: FinalizationHooks<'a>,
+) -> FinalizationReport {
+    let planned = plan_finalization(input.outcome, input.finalization_ctx.clone());
+    let mut executed_stages = Vec::with_capacity(planned.len());
+    let mut cancelled_mid_flight = false;
+    let mut native_work_interrupted = false;
+
+    let mut idx = 0usize;
+    let mut active_plan = planned;
+
+    while idx < active_plan.len() {
+        let stage = active_plan[idx];
+        idx += 1;
+
+        if input.outcome != TurnOutcome::Canceled
+            && !matches!(
+                stage,
+                FinalizationStage::SyncGitState
+                    | FinalizationStage::SetIdle
+                    | FinalizationStage::ReleaseTurnSlot
+            )
+            && input
+                .cancel_signal
+                .is_some_and(|sig| sig.load(Ordering::SeqCst))
+            && !cancelled_mid_flight
+        {
+            cancelled_mid_flight = true;
+            lody_telemetry::tracing::info!(
+                session_id = input.session_id,
+                turn_id = input.turn_id,
+                phase_before = input.phase_before,
+                phase_after = input.phase_after,
+                stage = stage.name(),
+                outcome = "preempted_to_cancel_tail",
+                duration_ms = 0u64,
+                "turn finalization preempted to cancel tail"
+            );
+            let mut tail = Vec::new();
+            if input.finalization_ctx.has_worktree_or_project {
+                tail.push(CANCEL_TAIL[0]);
+            }
+            tail.push(CANCEL_TAIL[1]);
+            tail.push(FinalizationStage::ReleaseTurnSlot);
+            active_plan = tail;
+            idx = 0;
+            continue;
+        }
+
+        let started_mono = input.clock.now_monotonic_ms().as_u64();
+        let budget = input.budgets.for_stage(stage);
+
+        let stage_res: Result<(), &'static str> = match stage {
+            FinalizationStage::EvaluateVisibleOutput => Ok(()),
+            FinalizationStage::CancelPendingPermissions => {
+                if let Some(cb) = hooks.cancel_pending_permissions.as_mut() {
+                    tokio::time::timeout(budget, cb())
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else {
+                    Ok(())
+                }
+            }
+            FinalizationStage::PersistCancelOutcome => tokio::time::timeout(
+                budget,
+                input
+                    .sink
+                    .persist_user_turn_outcome(input.turn_id, "canceled", false),
+            )
+            .await
+            .map_err(|_| "stage_timeout"),
+            FinalizationStage::PersistFailedOutcome => tokio::time::timeout(
+                budget,
+                input
+                    .sink
+                    .persist_user_turn_outcome(input.turn_id, "failed", true),
+            )
+            .await
+            .map_err(|_| "stage_timeout"),
+            FinalizationStage::RecordSilentFailure => {
+                let notice_id = format!("system-notice-{}-agent_no_output", input.turn_id);
+                let fut = async {
+                    input
+                        .sink
+                        .record_chat_failed_notice(
+                            input.turn_id,
+                            input.assistant_id,
+                            &notice_id,
+                            "agent_no_output",
+                            SILENT_TURN_FAILURE_MESSAGE,
+                        )
+                        .await;
+                    input
+                        .sink
+                        .persist_user_turn_outcome(input.turn_id, "failed", true)
+                        .await;
+                };
+                tokio::time::timeout(budget, fut)
+                    .await
+                    .map_err(|_| "stage_timeout")
+            }
+            FinalizationStage::RecoverInterruptedTurn => tokio::time::timeout(
+                budget,
+                input
+                    .sink
+                    .persist_user_turn_outcome(input.turn_id, "failed", true),
+            )
+            .await
+            .map_err(|_| "stage_timeout"),
+            FinalizationStage::DrainAcpTurn => {
+                if let Some(cb) = hooks.drain_acp_turn.as_mut() {
+                    tokio::time::timeout(budget, cb())
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else {
+                    Ok(())
+                }
+            }
+            FinalizationStage::EndAcpState => {
+                input.sink.flush().await;
+                let ended_ms = input.clock.now_epoch_ms().as_u64();
+                let mut err_to_write = input.error_text.clone();
+                if matches!(input.outcome, TurnOutcome::Completed)
+                    && input.finalization_ctx.has_visible_output
+                {
+                    tokio::time::timeout(
+                        budget,
+                        input
+                            .sink
+                            .persist_user_turn_outcome(input.turn_id, "handled", false),
+                    )
+                    .await
+                    .ok();
+                } else if matches!(input.outcome, TurnOutcome::Failed)
+                    && let Some(msg) = err_to_write.as_deref()
+                    && !msg.trim().is_empty()
+                {
+                    let notice_id = format!("system-notice-{}-failed", input.turn_id);
+                    tokio::time::timeout(
+                        budget,
+                        input.sink.record_chat_failed_notice(
+                            input.turn_id,
+                            input.assistant_id,
+                            &notice_id,
+                            "session_chat_failed",
+                            msg,
+                        ),
+                    )
+                    .await
+                    .ok();
+                }
+                if matches!(input.outcome, TurnOutcome::Silent | TurnOutcome::Canceled) {
+                    err_to_write = None;
+                }
+                tokio::time::timeout(
+                    budget,
+                    input.sink.end_assistant_turn(
+                        input.turn_id,
+                        input.assistant_id,
+                        ended_ms,
+                        err_to_write,
+                    ),
+                )
+                .await
+                .map_err(|_| "stage_timeout")
+            }
+            FinalizationStage::CaptureTurnDiff => {
+                if let Some(dir) = input.workdir.clone() {
+                    let diff_store = Arc::clone(input.diff_store);
+                    let ws = input.workspace_id.clone();
+                    let sid = SessionId(input.session_id.to_string());
+                    let tid = TurnId(input.turn_id.to_string());
+                    let scope = input.diff_scope.clone();
+                    let now_ms = input.clock.now_epoch_ms().as_i64();
+                    let fut = async move {
+                        if let Some(res) = tokio::task::spawn_blocking(move || {
+                            diff_store.capture_turn_snapshot(&ws, &sid, &tid, &dir, &scope, now_ms)
+                        })
+                        .await
+                        .warn_on_err("finalize_runner.diff_capture_join")
+                        {
+                            res.log_debug_if_err("finalize_runner.diff_capture");
+                        }
+                    };
+                    tokio::time::timeout(budget, fut)
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else {
+                    Ok(())
+                }
+            }
+            FinalizationStage::SyncGitState => {
+                if let Some(dir) = input.workdir.clone() {
+                    let fut = tokio::task::spawn_blocking(move || {
+                        let out = std::process::Command::new("git")
+                            .args(["status", "--porcelain"])
+                            .current_dir(&dir)
+                            .output();
+                        if let Err(err) = out {
+                            lody_telemetry::tracing::debug!(error = %err, "finalize_runner.git_status");
+                        }
+                    });
+                    tokio::time::timeout(budget, async move {
+                        fut.await.log_debug_if_err("finalize_runner.sync_git_join");
+                    })
+                    .await
+                    .map_err(|_| "stage_timeout")
+                } else {
+                    Ok(())
+                }
+            }
+            FinalizationStage::SetIdle => {
+                let ended_ms = input.clock.now_epoch_ms().as_u64();
+                let publish_last_msg = !input.finalization_ctx.has_native_background_work
+                    && matches!(
+                        input.outcome,
+                        TurnOutcome::Completed | TurnOutcome::Silent | TurnOutcome::Failed
+                    );
+                tokio::time::timeout(
+                    budget,
+                    input
+                        .sink
+                        .set_idle_meta_and_presence(ended_ms, publish_last_msg),
+                )
+                .await
+                .map_err(|_| "stage_timeout")
+            }
+            FinalizationStage::ReleaseTurnSlot => {
+                if let Some(release) = hooks.release_turn_slot.take() {
+                    release();
+                }
+                Ok(())
+            }
+            FinalizationStage::AwaitNativeWorkSettlement => {
+                if let Some(cb) = hooks.await_native_work.as_mut() {
+                    cb().await;
+                }
+                Ok(())
+            }
+            FinalizationStage::PublishCompletionNotification => {
+                let term_outcome = terminal_outcome_from_kernel(input.reason);
+                emit_parity_event(&ParityTraceEvent::TurnFinished {
+                    workspace_id: input.workspace_id.0.clone(),
+                    session_id: input.session_id.to_string(),
+                    turn_id: input.turn_id.to_string(),
+                    outcome: format!("{term_outcome:?}").to_ascii_lowercase(),
+                });
+                if let Some(cb) = hooks.notify_completion.as_mut() {
+                    tokio::time::timeout(budget, cb(native_work_interrupted))
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        let duration_ms = input
+            .clock
+            .now_monotonic_ms()
+            .as_u64()
+            .saturating_sub(started_mono);
+        executed_stages.push(stage);
+
+        match stage_res {
+            Ok(()) => {
+                lody_telemetry::tracing::info!(
+                    session_id = input.session_id,
+                    turn_id = input.turn_id,
+                    phase_before = input.phase_before,
+                    phase_after = input.phase_after,
+                    stage = stage.name(),
+                    outcome = outcome_label(input.outcome),
+                    duration_ms = duration_ms,
+                    "turn finalization stage completed"
+                );
+            }
+            Err(err) => {
+                if matches!(stage, FinalizationStage::AwaitNativeWorkSettlement) {
+                    native_work_interrupted = true;
+                }
+                lody_telemetry::tracing::warn!(
+                    session_id = input.session_id,
+                    turn_id = input.turn_id,
+                    phase_before = input.phase_before,
+                    phase_after = input.phase_after,
+                    stage = stage.name(),
+                    outcome = err,
+                    duration_ms = duration_ms,
+                    "turn finalization stage failed or timed out; continuing pipeline"
+                );
+            }
+        }
+    }
+
+    FinalizationReport {
+        executed_stages,
+        cancelled_mid_flight,
+        native_work_interrupted,
+    }
+}

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CHILD_DELEGATION_DEPTH: u8 = 1;
 pub const MAX_BATCHED_RECEIPTS_PER_WAKE: usize = 64;
-pub const MAX_GOAL_CONTINUATION_TURNS: u32 = 32;
 pub const MAX_STALE_ACP_RETRIES_PER_TURN: u8 = 1;
 pub const LATE_STREAM_ACTIVITY_TTL_MS: u64 = 30_000;
 
@@ -36,8 +35,16 @@ impl TurnSourceKind {
         matches!(self, Self::Human | Self::AgentDelegationChat)
     }
 
-    pub fn allows_stale_acp_pre_event_retry(self) -> bool {
-        !matches!(self, Self::DelegatedReceiptBatch)
+    /// Stale-ACP pre-event retry is restricted to normal, unencrypted,
+    /// non-inbox, non-batch turns.
+    pub fn allows_stale_acp_pre_event_retry(
+        self,
+        workspace_encrypted: bool,
+        from_inbox: bool,
+    ) -> bool {
+        !workspace_encrypted
+            && !from_inbox
+            && matches!(self, Self::Human | Self::AgentDelegationChat)
     }
 }
 
@@ -82,6 +89,7 @@ pub enum PresencePublishReason {
     StaleAcpRecovery,
     LateStreamActivity,
     NativeWorkRunning,
+    WaitingPermission,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +179,8 @@ pub struct FrozenTurnInvocation {
     pub adapter_id: String,
     pub mcp_selection_digest: String,
     pub signed_intent_verified: bool,
+    #[serde(default)]
+    pub from_inbox: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

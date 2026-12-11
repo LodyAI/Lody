@@ -1,9 +1,15 @@
 use lody_kernel::{
-    ChildRejectReason, DelegatedReceipt, FailureClassification, FrozenTurnInvocation, Generation,
-    GoalControlState, InboxAdmitOutcome, KernelAction, KernelEvent, LATE_STREAM_ACTIVITY_TTL_MS,
-    MAX_BATCHED_RECEIPTS_PER_WAKE, MAX_CHILD_DELEGATION_DEPTH, MAX_GOAL_CONTINUATION_TURNS,
-    NativeSessionActivity, PresencePublishReason, SessionPhase, SessionState, SteerOutcome,
-    TurnSourceKind, TurnTerminalReason, WarmAgentHandle, classify_turn_failure, step,
+    AcpOutputObservation, CANCEL_TAIL, ChildRejectReason, DEFAULT_PERMISSION_TIMEOUT_MS,
+    DelegatedReceipt, FailureClassification, FinalizationContext, FinalizationStage,
+    FrozenTurnInvocation, Generation, InboxAdmitOutcome, KernelAction, KernelEvent,
+    LATE_STREAM_ACTIVITY_TTL_MS, MAX_BATCHED_RECEIPTS_PER_WAKE, MAX_CHILD_DELEGATION_DEPTH,
+    NativeSessionActivity, PresencePublishReason, QueuePromotionAllocator, SessionPhase,
+    SessionState, StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, SteerOutcome,
+    TurnOutcome, TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
+    allows_stale_acp_pre_event_retry, classify_turn_failure,
+    deterministic_delegation_receipt_batch_id, deterministic_delegation_receipt_id,
+    effective_permission_timeout_ms, is_visible_acp_update, plan_delegated_receipt,
+    plan_finalization, plan_startup_processing_recovery, step,
 };
 
 fn human_turn(id: &str, prompt: &str) -> FrozenTurnInvocation {
@@ -15,6 +21,7 @@ fn human_turn(id: &str, prompt: &str) -> FrozenTurnInvocation {
         adapter_id: "codex".to_string(),
         mcp_selection_digest: "mcp_v1".to_string(),
         signed_intent_verified: true,
+        from_inbox: false,
     }
 }
 
@@ -27,6 +34,7 @@ fn automation_turn(id: &str) -> FrozenTurnInvocation {
         adapter_id: "codex".to_string(),
         mcp_selection_digest: "mcp_v1".to_string(),
         signed_intent_verified: true,
+        from_inbox: true,
     }
 }
 
@@ -72,20 +80,6 @@ fn assumed_bounds_cap_child_depth_goal_turns_receipt_batch_and_stale_retries() {
         }]
     );
 
-    let mut goal = GoalControlState::new(
-        "g1".to_string(),
-        "continue".to_string(),
-        "u_1".to_string(),
-        "codex".to_string(),
-        "mcp_v1".to_string(),
-        999,
-    );
-    assert_eq!(goal.max_turns, MAX_GOAL_CONTINUATION_TURNS);
-    for _ in 0..MAX_GOAL_CONTINUATION_TURNS {
-        assert!(goal.next_continuation_invocation(false).is_some());
-    }
-    assert!(goal.next_continuation_invocation(false).is_none());
-
     let mut batch_state = SessionState::new("s_batch", false, 0);
     batch_state.default_requester_user_id = "u_1".to_string();
     for idx in 0..(MAX_BATCHED_RECEIPTS_PER_WAKE + 10) {
@@ -101,7 +95,7 @@ fn assumed_bounds_cap_child_depth_goal_turns_receipt_batch_and_stale_retries() {
     }
     let claimed = batch_state
         .inbox
-        .claim_next_for_execution("u_1", "codex", "mcp_v1", false)
+        .claim_next_for_execution("s_batch", "u_1", "codex", "mcp_v1", false)
         .expect("coalesced batch");
     assert_eq!(
         claimed.prompt_text.lines().count(),
@@ -184,9 +178,26 @@ fn mutual_exclusion_pause_blocks_pre_queued_turns_and_automation_yields_to_human
             invocation: human_turn("t2_queued", "second"),
         },
     );
-    let (s4, _) = step(s3, KernelEvent::CancelRequested { pause_inbox: true });
-    let (s5, post_cancel_actions) = step(
+    let (s4, cancel_actions) = step(
+        s3,
+        KernelEvent::CancelRequested {
+            pause_inbox: true,
+            marker: None,
+        },
+    );
+    assert!(cancel_actions.contains(&KernelAction::InterruptAgent {
+        generation: Generation(1),
+    }));
+    // Execution slot remains held until ACP prompt finishes.
+    assert!(matches!(s4.phase, SessionPhase::Running(_)));
+    let (s4b, _) = step(
         s4,
+        KernelEvent::AgentPromptFinished {
+            generation: Generation(1),
+        },
+    );
+    let (s5, post_cancel_actions) = step(
+        s4b,
         KernelEvent::SettlingCompleted {
             generation: Generation(1),
         },
@@ -257,6 +268,7 @@ fn mutual_exclusion_post_fence_uncertainty_barrier_and_unsigned_encrypted_inputs
     assert!(crash_actions.contains(&KernelAction::FinalizeTurn {
         turn_id: "t_inflight".to_string(),
         reason: TurnTerminalReason::StartupInterruptedUnknown,
+        outcome: TurnOutcome::Interrupted,
     }));
     let (_, re_admit_actions) = step(
         s3.clone(),
@@ -303,38 +315,6 @@ fn mutual_exclusion_post_fence_uncertainty_barrier_and_unsigned_encrypted_inputs
             .iter()
             .all(|e| e.invocation.turn_id != "t_steer_uncertain")
     );
-
-    let (s7, _) = step(
-        s6,
-        KernelEvent::BeginEditAndResend {
-            target_turn_id: "t_prepared".to_string(),
-            replacement_invocation: human_turn("t_edited", "edited"),
-        },
-    );
-    let (s8, barrier_submit_actions) = step(
-        s7,
-        KernelEvent::SubmitInput {
-            invocation: human_turn("t_during_barrier", "later"),
-        },
-    );
-    assert!(barrier_submit_actions.is_empty());
-    let (_, barrier_steer_actions) = step(
-        s8.clone(),
-        KernelEvent::RequestSteer {
-            invocation: human_turn("t_bad_steer", "nope"),
-        },
-    );
-    assert!(matches!(
-        barrier_steer_actions.as_slice(),
-        [KernelAction::SteerRejected { .. }]
-    ));
-    let (s9, commit_actions) = step(s8, KernelEvent::EditAndResendCommitted);
-    assert!(matches!(
-        &s9.phase,
-        SessionPhase::Preparing { invocation, .. } if invocation.turn_id == "t_edited"
-    ));
-    assert_eq!(s9.inbox.entries.len(), 2);
-    assert!(!commit_actions.is_empty());
 }
 
 #[test]
@@ -502,6 +482,7 @@ fn late_stream_lease_expires_at_ttl_wakes_blocked_automation_and_silent_turn_ign
     assert!(ended_actions.contains(&KernelAction::FinalizeTurn {
         turn_id: "t_orphaned_claim".to_string(),
         reason: TurnTerminalReason::StartupInterruptedUnknown,
+        outcome: TurnOutcome::Interrupted,
     }));
     let (_, retry_orphaned) = step(
         s_reconciled,
@@ -762,4 +743,429 @@ fn automation_and_pr_poller_rules_enforce_error_caps_stop_barrier_and_lane_fairn
         panic!("expected throttle");
     };
     assert!(retry_at_ms >= 2_000);
+}
+
+#[test]
+fn plan_finalization_enforces_full_outcome_matrix_and_three_ordering_invariants() {
+    let idx_of = |stages: &[FinalizationStage], target: FinalizationStage| -> usize {
+        stages
+            .iter()
+            .position(|s| *s == target)
+            .unwrap_or_else(|| panic!("missing stage {target:?} in {stages:?}"))
+    };
+
+    assert_eq!(
+        CANCEL_TAIL,
+        [FinalizationStage::SyncGitState, FinalizationStage::SetIdle]
+    );
+
+    // 1. Canceled: cancel perms first, then drain, then PersistCancelOutcome < EndAcpState,
+    // and ReleaseTurnSlot < PublishCompletionNotification.
+    let canceled = plan_finalization(
+        TurnOutcome::Canceled,
+        FinalizationContext {
+            has_visible_output: false,
+            prompt_started: true,
+            has_worktree_or_project: true,
+            is_delegated_child: true,
+            has_native_background_work: false,
+            has_pending_permissions: true,
+            is_encrypted_workspace: false,
+            cancel_outcome_already_persisted: false,
+        },
+    );
+    assert!(canceled.contains(&FinalizationStage::CancelPendingPermissions));
+    assert!(canceled.contains(&FinalizationStage::DrainAcpTurn));
+    assert!(
+        idx_of(&canceled, FinalizationStage::CancelPendingPermissions)
+            < idx_of(&canceled, FinalizationStage::PersistCancelOutcome)
+    );
+    assert!(
+        idx_of(&canceled, FinalizationStage::PersistCancelOutcome)
+            < idx_of(&canceled, FinalizationStage::EndAcpState)
+    );
+    assert_eq!(
+        canceled.last().copied(),
+        Some(FinalizationStage::ReleaseTurnSlot)
+    );
+    assert!(!canceled.contains(&FinalizationStage::PublishCompletionNotification));
+
+    // 2. Completed & Silent: EvaluateVisibleOutput < EndAcpState and ReleaseTurnSlot < AwaitNativeWork < PublishCompletionNotification.
+    for (outcome, has_vis) in [(TurnOutcome::Completed, true), (TurnOutcome::Silent, false)] {
+        let stages = plan_finalization(
+            outcome,
+            FinalizationContext {
+                has_visible_output: has_vis,
+                prompt_started: true,
+                has_worktree_or_project: true,
+                is_delegated_child: false,
+                has_native_background_work: true,
+                has_pending_permissions: false,
+                is_encrypted_workspace: false,
+                cancel_outcome_already_persisted: false,
+            },
+        );
+        assert!(
+            idx_of(&stages, FinalizationStage::EvaluateVisibleOutput)
+                < idx_of(&stages, FinalizationStage::EndAcpState)
+        );
+        if outcome == TurnOutcome::Silent {
+            assert!(
+                idx_of(&stages, FinalizationStage::EvaluateVisibleOutput)
+                    < idx_of(&stages, FinalizationStage::RecordSilentFailure)
+            );
+            assert!(
+                idx_of(&stages, FinalizationStage::RecordSilentFailure)
+                    < idx_of(&stages, FinalizationStage::EndAcpState)
+            );
+            assert!(
+                idx_of(&stages, FinalizationStage::ReleaseTurnSlot)
+                    < idx_of(&stages, FinalizationStage::PublishCompletionNotification)
+            );
+        } else {
+            assert!(
+                idx_of(&stages, FinalizationStage::ReleaseTurnSlot)
+                    < idx_of(&stages, FinalizationStage::AwaitNativeWorkSettlement)
+            );
+            assert!(
+                idx_of(&stages, FinalizationStage::AwaitNativeWorkSettlement)
+                    < idx_of(&stages, FinalizationStage::PublishCompletionNotification)
+            );
+        }
+    }
+
+    // 3. Failed & Interrupted cover all terminal outcomes deterministically.
+    let failed = plan_finalization(
+        TurnOutcome::Failed,
+        FinalizationContext {
+            has_visible_output: false,
+            prompt_started: true,
+            has_worktree_or_project: false,
+            is_delegated_child: false,
+            has_native_background_work: false,
+            has_pending_permissions: false,
+            is_encrypted_workspace: false,
+            cancel_outcome_already_persisted: false,
+        },
+    );
+    assert!(
+        idx_of(&failed, FinalizationStage::PersistFailedOutcome)
+            < idx_of(&failed, FinalizationStage::EndAcpState)
+    );
+    assert!(!failed.contains(&FinalizationStage::CaptureTurnDiff));
+    assert!(!failed.contains(&FinalizationStage::SyncGitState));
+
+    let interrupted = plan_finalization(
+        TurnOutcome::Interrupted,
+        FinalizationContext {
+            has_visible_output: false,
+            prompt_started: true,
+            has_worktree_or_project: false,
+            is_delegated_child: false,
+            has_native_background_work: false,
+            has_pending_permissions: false,
+            is_encrypted_workspace: false,
+            cancel_outcome_already_persisted: false,
+        },
+    );
+    assert!(
+        idx_of(&interrupted, FinalizationStage::RecoverInterruptedTurn)
+            < idx_of(&interrupted, FinalizationStage::EndAcpState)
+    );
+}
+
+#[test]
+fn visible_acp_output_table_matches_ts_is_visible_acp_update() {
+    assert!(!is_visible_acp_update(&AcpOutputObservation::MessageText {
+        text: "   \n\t ".to_string(),
+    }));
+    assert!(is_visible_acp_update(&AcpOutputObservation::MessageText {
+        text: " hi ".to_string(),
+    }));
+    assert!(!is_visible_acp_update(&AcpOutputObservation::ThoughtText {
+        text: "\u{00a0}  ".to_string(),
+    }));
+    assert!(is_visible_acp_update(&AcpOutputObservation::ThoughtText {
+        text: "step 1".to_string(),
+    }));
+    assert!(is_visible_acp_update(&AcpOutputObservation::MessageNonText));
+    assert!(!is_visible_acp_update(&AcpOutputObservation::ToolCall {
+        tool_call_id: "".to_string(),
+    }));
+    assert!(is_visible_acp_update(&AcpOutputObservation::ToolCall {
+        tool_call_id: "tc_1".to_string(),
+    }));
+    assert!(!is_visible_acp_update(
+        &AcpOutputObservation::PlanMarkdown {
+            content: "   ".to_string(),
+        }
+    ));
+    assert!(is_visible_acp_update(&AcpOutputObservation::PlanEntries {
+        count: 1,
+    }));
+    assert!(!is_visible_acp_update(
+        &AcpOutputObservation::SubagentOutput {
+            child: Box::new(AcpOutputObservation::MessageNonText),
+        }
+    ));
+    assert!(is_visible_acp_update(
+        &AcpOutputObservation::SubagentOutput {
+            child: Box::new(AcpOutputObservation::ToolCall {
+                tool_call_id: "sub_tc".to_string(),
+            }),
+        }
+    ));
+}
+
+#[test]
+fn dispatch_receipts_queue_allocator_and_crash_recovery_are_deterministic() {
+    // Manual Stop never emits a delegated receipt.
+    assert!(
+        plan_delegated_receipt(
+            "parent_1",
+            "op_42",
+            "child_1",
+            TurnOutcome::Canceled,
+            "stopped"
+        )
+        .is_none()
+    );
+    let ok_receipt = plan_delegated_receipt(
+        "parent_1",
+        "op_42",
+        "child_1",
+        TurnOutcome::Completed,
+        "done",
+    )
+    .expect("completed child emits receipt");
+    assert!(ok_receipt.succeeded);
+
+    // Receipt & batch IDs depend deterministically on (requesterSessionId, operationId) across restarts.
+    let id_a = deterministic_delegation_receipt_id("parent_1", "op_42");
+    let id_b = deterministic_delegation_receipt_id("parent_1", "op_42");
+    let id_other = deterministic_delegation_receipt_id("parent_2", "op_42");
+    assert_eq!(id_a, id_b);
+    assert_ne!(id_a, id_other);
+
+    let batch_a = deterministic_delegation_receipt_batch_id("parent_1", &["op_1", "op_2"]);
+    let batch_b = deterministic_delegation_receipt_batch_id("parent_1", &["op_1", "op_2"]);
+    let batch_other = deterministic_delegation_receipt_batch_id("parent_2", &["op_1", "op_2"]);
+    assert_eq!(batch_a, batch_b);
+    assert_ne!(batch_a, batch_other);
+
+    // Same-millisecond queue promotion IDs never collide.
+    let mut alloc = QueuePromotionAllocator::default();
+    assert_eq!(alloc.next_turn_id(5_000), "queued-5000");
+    assert_eq!(alloc.next_turn_id(5_000), "queued-5000-1");
+    assert_eq!(alloc.next_turn_id(5_001), "queued-5001");
+
+    // Plaintext crash recovery settles to stopped + continuation; encrypted settles to failed + notice without continuation.
+    let plain_action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
+        turn_id: "u_crash".to_string(),
+        workspace_encrypted: false,
+        is_archived: false,
+        has_newer_turn: false,
+        has_queued_input: false,
+        continuation_already_exists: false,
+    });
+    assert_eq!(
+        plain_action,
+        StartupProcessingRecoveryAction::PlaintextSettleStoppedAndClearProcessing {
+            turn_id: "u_crash".to_string(),
+            continuation_turn_id: Some("lody-continue-u_crash".to_string()),
+        }
+    );
+
+    let enc_action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
+        turn_id: "u_crash".to_string(),
+        workspace_encrypted: true,
+        is_archived: false,
+        has_newer_turn: false,
+        has_queued_input: false,
+        continuation_already_exists: false,
+    });
+    assert!(matches!(
+        enc_action,
+        StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
+            reason_code: "session_interrupted",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_updates() {
+    assert_eq!(DEFAULT_PERMISSION_TIMEOUT_MS, 20 * 60 * 1_000);
+    assert_eq!(
+        effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, None, 1_000),
+        DEFAULT_PERMISSION_TIMEOUT_MS
+    );
+    assert_eq!(
+        effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, Some(5_000), 1_000),
+        4_000
+    );
+    // autoResolveAt cannot extend beyond default cap.
+    assert_eq!(
+        effective_permission_timeout_ms(10_000, Some(9_999_999), 1_000),
+        10_000
+    );
+
+    // Stale ACP pre-event retry excludes encrypted workspaces, inbox turns, and batches.
+    assert!(allows_stale_acp_pre_event_retry(
+        TurnSourceKind::Human,
+        false,
+        false,
+        false,
+        0,
+        false
+    ));
+    assert!(!allows_stale_acp_pre_event_retry(
+        TurnSourceKind::Human,
+        true,
+        false,
+        false,
+        0,
+        false
+    ));
+    assert!(!allows_stale_acp_pre_event_retry(
+        TurnSourceKind::Human,
+        false,
+        true,
+        false,
+        0,
+        false
+    ));
+    assert!(!allows_stale_acp_pre_event_retry(
+        TurnSourceKind::DelegatedReceiptBatch,
+        false,
+        false,
+        false,
+        0,
+        false
+    ));
+
+    // Step test: permission timeout via AdvanceClock, cancel-perm-before-interrupt, and out-of-turn config updates.
+    let mut s = SessionState::new("s_step", false, 0);
+    s.permission_timeout_ms = 500;
+    s.last_observed_clock_ms = 1_000;
+    let (s, _) = step(
+        s,
+        KernelEvent::SubmitInput {
+            invocation: human_turn("t1", "hello"),
+        },
+    );
+    let (s, _) = step(
+        s,
+        KernelEvent::AgentPrepared {
+            generation: Generation(1),
+            agent: agent_handle("a1"),
+        },
+    );
+    let (s, perm_actions) = step(
+        s,
+        KernelEvent::AgentRequestedPermission {
+            generation: Generation(1),
+            request_id: "req_1".to_string(),
+            tool_call_id: "tc_1".to_string(),
+            requested_at_ms: 1_000,
+            auto_resolve_at_ms: Some(1_200),
+        },
+    );
+    assert!(perm_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::PublishRunningPresence {
+            reason: PresencePublishReason::WaitingPermission
+        }
+    )));
+    // Advance clock past autoResolveAt -> auto-cancelled!
+    let (s, timeout_actions) = step(s, KernelEvent::AdvanceClock { now_ms: 1_250 });
+    assert!(timeout_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_1"
+    )));
+    assert!(timeout_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::PublishRunningPresence {
+            reason: PresencePublishReason::TurnStarted
+        }
+    )));
+
+    // Re-open another permission and verify CancelRequested cancels permission strictly BEFORE InterruptAgent.
+    let (s, _) = step(
+        s,
+        KernelEvent::AgentRequestedPermission {
+            generation: Generation(1),
+            request_id: "req_2".to_string(),
+            tool_call_id: "tc_2".to_string(),
+            requested_at_ms: 1_300,
+            auto_resolve_at_ms: None,
+        },
+    );
+    let (s, cancel_actions) = step(
+        s,
+        KernelEvent::CancelRequested {
+            pause_inbox: true,
+            marker: None,
+        },
+    );
+    let cancel_perm_idx = cancel_actions
+        .iter()
+        .position(|a| matches!(a, KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_2"))
+        .expect("CancelPendingPermission emitted");
+    let interrupt_idx = cancel_actions
+        .iter()
+        .position(|a| matches!(a, KernelAction::InterruptAgent { .. }))
+        .expect("InterruptAgent emitted");
+    let persist_cancel_idx = cancel_actions
+        .iter()
+        .position(|a| matches!(a, KernelAction::PersistEarlyCancelOutcome { .. }))
+        .expect("PersistEarlyCancelOutcome emitted");
+    assert!(cancel_perm_idx < interrupt_idx);
+    assert!(interrupt_idx < persist_cancel_idx);
+
+    let (s, _) = step(
+        s,
+        KernelEvent::AgentPromptFinished {
+            generation: Generation(1),
+        },
+    );
+    let (s, _) = step(
+        s,
+        KernelEvent::SettlingCompleted {
+            generation: Generation(1),
+        },
+    );
+    assert!(matches!(s.phase, SessionPhase::Idle { .. }));
+
+    // Out-of-turn commands/config persist even while Idle.
+    let cmds_val = serde_json::json!([{ "name": "compact" }]);
+    let opts_val = serde_json::json!([{ "id": "model", "currentValue": "gpt-5" }]);
+    let (s, cmd_actions) = step(
+        s,
+        KernelEvent::AgentAvailableCommandsUpdated {
+            generation: Generation(1),
+            commands: cmds_val.clone(),
+        },
+    );
+    assert!(cmd_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::PersistSessionRuntimeConfig {
+            available_commands: Some(v),
+            ..
+        } if v == &cmds_val
+    )));
+    let (_s, opt_actions) = step(
+        s,
+        KernelEvent::AgentConfigOptionsUpdated {
+            generation: Generation(1),
+            config_options: opts_val.clone(),
+        },
+    );
+    assert!(opt_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::PersistSessionRuntimeConfig {
+            config_options: Some(v),
+            ..
+        } if v == &opts_val
+    )));
 }

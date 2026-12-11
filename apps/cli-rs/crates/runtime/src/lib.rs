@@ -6,7 +6,10 @@ pub mod actor;
 mod attachments;
 pub mod automation_runner;
 pub mod e2ee_gateway;
+mod finalize_runner;
 pub mod github_poller;
+#[cfg(test)]
+mod loro_runner_tests;
 mod loro_session_runner;
 pub mod machine_monitor;
 pub mod pr_poller_runner;
@@ -15,6 +18,7 @@ pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
 pub mod schedule_runner;
+mod session_history_sink;
 pub mod sorbet_bridge;
 pub mod system_effects;
 pub mod workspace;
@@ -87,6 +91,16 @@ pub use workspace::{DetachDisposition, DrainedSupervisor, FleetWorkspaceTable, W
 
 const DEFAULT_SETTLING_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[allow(clippy::disallowed_methods)]
+fn permission_timeout_from_env() -> Duration {
+    std::env::var("LODY_TEST_PERMISSION_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(lody_kernel::DEFAULT_PERMISSION_TIMEOUT_MS))
+}
+
 pub type AgentEnvBuilder = dyn Fn(&Path) -> BTreeMap<String, String> + Send + Sync;
 pub type TerminalEnvBuilder = dyn Fn(&str) -> BTreeMap<String, String> + Send + Sync;
 pub type McpStdioMountBuilder =
@@ -141,6 +155,8 @@ pub struct DaemonRuntime {
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
+    permission_timeout: Duration,
+    cancel_drain_timeout: Duration,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -222,8 +238,21 @@ impl DaemonRuntime {
             workspaces,
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
+            permission_timeout: permission_timeout_from_env(),
+            cancel_drain_timeout: Duration::from_millis(
+                lody_kernel::DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
+            )
+            .min(settling_timeout.max(Duration::from_millis(50))),
             owned_tokio,
         }
+    }
+
+    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout = timeout;
+        if let Some(runner) = &self.loro_runner {
+            runner.set_permission_timeout(timeout);
+        }
+        self
     }
 
     pub fn with_data_dir(self, data_dir: PathBuf) -> Self {
@@ -241,6 +270,9 @@ impl DaemonRuntime {
             Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
             Arc::clone(&self.mcp_endpoint),
             self.mcp_stdio_mount_builder.clone(),
+            self.settling_timeout,
+            self.permission_timeout,
+            self.cancel_drain_timeout,
         );
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
@@ -792,6 +824,8 @@ impl DaemonRuntime {
                 custom_acp,
                 parent_delegation,
                 settling_timeout: self.settling_timeout,
+                permission_timeout: self.permission_timeout,
+                cancel_drain_timeout: self.cancel_drain_timeout,
                 supervisor_wake,
             },
             Arc::clone(&self.deps),
@@ -1093,9 +1127,8 @@ impl DaemonRuntime {
             let (exec_state, phase_str) = match phase {
                 SessionPhase::Idle { .. } if live_out_of_turn => ("busy", "running"),
                 SessionPhase::Idle { .. } => ("idle", "idle"),
-                SessionPhase::Preparing { .. } | SessionPhase::EditAndResendBarrier { .. } => {
-                    ("busy", "initializing")
-                }
+                SessionPhase::Preparing { .. } => ("busy", "initializing"),
+                SessionPhase::Archived => ("idle", "archived"),
                 SessionPhase::Running(ref r) => {
                     if r.pending_permissions.is_empty() {
                         ("busy", "running")
@@ -1393,6 +1426,7 @@ impl DaemonRuntime {
                     adapter_id: "default".to_string(),
                     mcp_selection_digest: "default".to_string(),
                     signed_intent_verified,
+                    from_inbox: false,
                 };
                 let verdict = handle.steer(invocation).await?;
                 Ok(AppResponse::TurnSteered {
@@ -1406,12 +1440,14 @@ impl DaemonRuntime {
                 pause_inbox,
             } => {
                 drop(self.resolve_session_dispatch_requester(caller).await?);
-                if let Some(runner) = &self.loro_runner {
-                    runner.cancel_session(&workspace_id, &session_id.0);
-                }
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.cancel(pause_inbox).await?;
                 } else {
+                    if let Some(runner) = &self.loro_runner {
+                        runner
+                            .cancel_session(&workspace_id, &session_id.0, pause_inbox)
+                            .await;
+                    }
                     self.deps
                         .inbox
                         .set_inbox_paused(&workspace_id, &session_id, pause_inbox)?;
@@ -1430,11 +1466,12 @@ impl DaemonRuntime {
                 decision,
             } => {
                 let request_id = decision.request_id.clone();
-                if let Some(runner) = &self.loro_runner {
-                    runner.reply_permission(&workspace_id, &session_id.0, &decision);
-                }
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
+                } else if let Some(runner) = &self.loro_runner {
+                    runner
+                        .reply_permission(&workspace_id, &session_id.0, &decision)
+                        .await;
                 }
                 Ok(AppResponse::PermissionReplied {
                     session_id,
@@ -1523,6 +1560,8 @@ impl DaemonRuntime {
                     .remove_session(&workspace_id, &session_id);
                 if let Some(handle) = removed {
                     handle.archive().await?;
+                } else if let Some(runner) = &self.loro_runner {
+                    runner.archive_session(&workspace_id, &session_id.0).await;
                 }
                 if self.deps.engine.is_connected()
                     && let Ok(Some(mut meta)) = self
@@ -1972,14 +2011,7 @@ impl DaemonRuntime {
                             SessionPhase::Settling { invocation, .. } => {
                                 ("busy", "settling", Some(TurnId(invocation.turn_id)))
                             }
-                            SessionPhase::EditAndResendBarrier {
-                                replacement_invocation,
-                                ..
-                            } => (
-                                "busy",
-                                "initializing",
-                                Some(TurnId(replacement_invocation.turn_id)),
-                            ),
+                            SessionPhase::Archived => ("idle", "archived", None),
                         };
                         statuses.push(SessionRuntimeStatus {
                             session_id: sid,

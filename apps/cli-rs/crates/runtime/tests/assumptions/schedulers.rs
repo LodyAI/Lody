@@ -731,6 +731,14 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
     assert_eq!(in_flight[0].state, ScheduleRunState::Dispatched);
 
     sched_handle
+        .send_event(KernelEvent::AgentOutputChunk {
+            generation: Generation(1),
+            text: "ok".to_string(),
+            observed_at_ms: 1,
+        })
+        .await
+        .unwrap();
+    sched_handle
         .send_event(KernelEvent::AgentPromptFinished {
             generation: Generation(1),
         })
@@ -1309,6 +1317,14 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
 
     let sched_handle = runtime.session_handle(&ws_enc, &sid_sched).unwrap();
     wait_for_running_or_idle(&sched_handle, true).await;
+    sched_handle
+        .send_event(KernelEvent::AgentOutputChunk {
+            generation: Generation(1),
+            text: "ok".to_string(),
+            observed_at_ms: 1,
+        })
+        .await
+        .unwrap();
     sched_handle
         .send_event(KernelEvent::AgentPromptFinished {
             generation: Generation(1),

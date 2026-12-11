@@ -1321,3 +1321,5 @@ fn pty_cap_never_exceeds_max_per_session() {
 mod e2ee_sorbet;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
+#[path = "assumptions/session_orchestration.rs"]
+mod session_orchestration;
