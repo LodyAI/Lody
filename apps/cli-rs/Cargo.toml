@@ -21,6 +21,7 @@ members = [
   "crates/lody-core",
   "crates/lody-client",
   "crates/lody-app-protocol",
+  "crates/lody-win-pipe-acl",
   "crates/lody-mobile-uniffi",
   "crates/lody-sim",
   "crates/scripted-acp",
@@ -61,6 +62,7 @@ lody-backend = { path = "crates/backend" }
 lody-core = { path = "crates/lody-core" }
 lody-client = { path = "crates/lody-client" }
 lody-app-protocol = { path = "crates/lody-app-protocol" }
+lody-win-pipe-acl = { path = "crates/lody-win-pipe-acl" }
 lody-mobile-uniffi = { path = "crates/lody-mobile-uniffi" }
 lody-sim = { path = "crates/lody-sim" }
 lody-scripted-acp = { path = "crates/scripted-acp" }

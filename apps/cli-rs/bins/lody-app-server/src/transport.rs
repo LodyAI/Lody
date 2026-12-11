@@ -14,8 +14,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 
-/// Recommended Windows Named Pipe owner-only SDDL policy (`Owner` + `SYSTEM` full access).
-pub const WINDOWS_PIPE_OWNER_SDDL_POLICY: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)";
+/// Canonical Windows Named Pipe owner-only SDDL policy (`<USER_SID>` + `SYSTEM` full access).
+pub const WINDOWS_PIPE_OWNER_SDDL_POLICY: &str = lody_win_pipe_acl::OWNER_SDDL_POLICY_TEMPLATE;
 
 const MAX_RAW_READ_BUFFER_BYTES: usize = WIRE_FRAME_HEADER_BYTES
     + MAX_WIRE_FRAME_HEADER_BYTES
@@ -510,6 +510,7 @@ pub fn start_uds_server(
 
 /// Spawns a hardened raw-pipe Windows Named Pipe `lody-app-server` listener
 /// (`first_pipe_instance(true)` on first instance only, `reject_remote_clients(true)`,
+/// owner-only SDDL `D:P(A;;GA;;;<USER_SID>)(A;;GA;;;SY)` via `lody-win-pipe-acl`,
 /// pre-created standby instances to prevent `ERROR_PIPE_BUSY` races, explicit close frames).
 #[cfg(windows)]
 pub fn start_named_pipe_server(
@@ -517,27 +518,17 @@ pub fn start_named_pipe_server(
     state: Arc<AppServerState>,
 ) -> PortResult<RunningAppServer> {
     use std::collections::VecDeque;
-    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 
-    let create_standby = |name: &str| {
-        let mut opts = ServerOptions::new();
-        opts.pipe_mode(PipeMode::Byte);
-        opts.first_pipe_instance(false);
-        opts.reject_remote_clients(true);
-        opts.create(name)
-    };
+    let create_standby = |name: &str| lody_win_pipe_acl::create_owner_only_named_pipe(name, false);
 
-    let mut first_opts = ServerOptions::new();
-    first_opts.pipe_mode(PipeMode::Byte);
-    first_opts.first_pipe_instance(true);
-    first_opts.reject_remote_clients(true);
-    let first_server = first_opts.create(pipe_name).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("failed to create named pipe {pipe_name}: {e}"),
-            e,
-        )
-    })?;
+    let first_server =
+        lody_win_pipe_acl::create_owner_only_named_pipe(pipe_name, true).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("failed to create named pipe {pipe_name}: {e}"),
+                e,
+            )
+        })?;
 
     let mut standby = VecDeque::with_capacity(2);
     for _ in 0..2 {
