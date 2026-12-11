@@ -2,16 +2,27 @@
 
 mod authentication;
 mod capabilities_probe;
-pub mod github_poller;
 mod launch_resolver;
 mod managed_runtime;
 pub mod protocol;
 pub mod protocol_fsm;
-pub mod pty;
+pub mod runtime_port;
+pub mod sorbet;
 
-pub use github_poller::HttpGithubPollerClient;
 pub use protocol::ProtocolVersionCache;
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
+pub use runtime_port::{
+    AgentRuntimePort, AgentSessionHandle, StdioAgentRuntime, UnavailableAgentRuntime,
+};
+pub use sorbet::{
+    SorbetAuthMethodType, SorbetAuthenticationMethod, SorbetAvailableModel, SorbetControlCommand,
+    SorbetControlPort, SorbetControlResult, SorbetCredentialSummary, SorbetCustomProvider,
+    SorbetCustomProviderEdit, SorbetCustomProviderInput, SorbetCustomProviderModel,
+    SorbetCustomProviderProtocol, SorbetHarnessFeedback, SorbetHostSettings,
+    SorbetHostSettingsModelRef, SorbetHostSettingsNetwork, SorbetHostSettingsUpdate,
+    SorbetNetworkMode, SorbetPermissionModeCeiling, SorbetSandboxMode, SorbetStoreMirror,
+    StoreMirrorSink, StoreMirrorSubscription, UnavailableSorbetControl,
+};
 
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
@@ -23,7 +34,7 @@ use lody_ports::{
     PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
 };
 use lody_telemetry::{ResultObserveExt as _, acp_span};
-pub use pty::PortablePtyManager;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,7 +44,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use parking_lot::Mutex;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -88,10 +98,8 @@ impl ManagedArtifactInstaller {
         clock: Arc<dyn ClockPort>,
         ids: Arc<dyn IdGeneratorPort>,
     ) -> Self {
-        self.in_flight = managed_runtime::InFlightRegistry::with_effects(
-            Arc::clone(&clock),
-            Arc::clone(&ids),
-        );
+        self.in_flight =
+            managed_runtime::InFlightRegistry::with_effects(Arc::clone(&clock), Arc::clone(&ids));
         self.auth_coordinator = authentication::AcpAuthCoordinator::with_effects(clock, ids);
         self
     }
@@ -679,10 +687,11 @@ fn extract_antigravity_steps(update: &Value) -> Option<Vec<Value>> {
 }
 
 fn is_antigravity_update_steps_call(update: &Value) -> bool {
-    let tool_name = update
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| update.pointer("/_meta/lody/toolName").and_then(Value::as_str));
+    let tool_name = update.get("name").and_then(Value::as_str).or_else(|| {
+        update
+            .pointer("/_meta/lody/toolName")
+            .and_then(Value::as_str)
+    });
     if tool_name == Some("update_steps") {
         return true;
     }
@@ -861,27 +870,21 @@ impl SharedProcessState {
             slot.store(req_id, Ordering::SeqCst);
         }
         let (tx, rx) = mpsc::channel();
-        self.pending_rpc
-            .lock()
-            .insert(req_id, tx);
+        self.pending_rpc.lock().insert(req_id, tx);
         if let Err(err) = self.write_json(&json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "method": method,
             "params": params,
         })) {
-            self.pending_rpc
-                .lock()
-                .remove(&req_id);
+            self.pending_rpc.lock().remove(&req_id);
             return Err(Err(err));
         }
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(rpc_err)) => Err(Ok(rpc_err)),
             Err(_) => {
-                self.pending_rpc
-                    .lock()
-                    .remove(&req_id);
+                self.pending_rpc.lock().remove(&req_id);
                 Err(Err(PortError::new(
                     PortErrorKind::Timeout,
                     format!("acp '{method}' timed out"),
@@ -1425,9 +1428,12 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
-        self.send_prompt_blocks(&[AcpPromptBlock::Text {
-            text: prompt_text.to_string(),
-        }])
+        AcpSessionPort::send_prompt_blocks(
+            self,
+            &[AcpPromptBlock::Text {
+                text: prompt_text.to_string(),
+            }],
+        )
     }
 
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
@@ -1533,22 +1539,19 @@ impl AcpSessionPort for StdioAcpSession {
         let (verdict_tx, verdict_rx) = mpsc::channel();
         let is_prompt_transport = matches!(cap.transport, SteerTransport::Prompt { .. });
 
-        self.shared
-            .steer_waiters
-            .lock()
-            .insert(
-                steer_id.clone(),
-                SteerWaiter {
-                    session_id: self.acp_session_id.clone(),
-                    applied_notification_method: cap.applied_notification_method.clone(),
-                    rpc_id: req_id,
-                    target_prompt_id,
-                    is_prompt_transport,
-                    submission_settled: false,
-                    turn_completed: false,
-                    verdict_tx,
-                },
-            );
+        self.shared.steer_waiters.lock().insert(
+            steer_id.clone(),
+            SteerWaiter {
+                session_id: self.acp_session_id.clone(),
+                applied_notification_method: cap.applied_notification_method.clone(),
+                rpc_id: req_id,
+                target_prompt_id,
+                is_prompt_transport,
+                submission_settled: false,
+                turn_completed: false,
+                verdict_tx,
+            },
+        );
 
         let payload = match &cap.transport {
             SteerTransport::Request { method } => json!({
@@ -1581,20 +1584,14 @@ impl AcpSessionPort for StdioAcpSession {
         };
 
         if self.shared.write_json(&payload).is_err() {
-            self.shared
-                .steer_waiters
-                .lock()
-                .remove(&steer_id);
+            self.shared.steer_waiters.lock().remove(&steer_id);
             return Ok(SteerVerdict::NotApplied);
         }
 
         match verdict_rx.recv_timeout(STEER_WAIT_TIMEOUT) {
             Ok(verdict) => Ok(verdict),
             Err(_) => {
-                self.shared
-                    .steer_waiters
-                    .lock()
-                    .remove(&steer_id);
+                self.shared.steer_waiters.lock().remove(&steer_id);
                 Ok(SteerVerdict::Unknown)
             }
         }
@@ -1857,9 +1854,7 @@ fn run_stdout_reader(
                         && shared.session_new_rpc_id.load(Ordering::SeqCst) == id_num
                         && let Some(sid) = res_val.get("sessionId").and_then(Value::as_str)
                     {
-                        *shared
-                            .current_acp_session_id
-                            .lock() = Some(sid.to_string());
+                        *shared.current_acp_session_id.lock() = Some(sid.to_string());
                     }
                 }
 
@@ -1867,11 +1862,7 @@ fn run_stdout_reader(
                     continue;
                 }
 
-                if let Some(tx) = shared
-                    .pending_rpc
-                    .lock()
-                    .remove(&id_num)
-                {
+                if let Some(tx) = shared.pending_rpc.lock().remove(&id_num) {
                     if let Some(err) = msg.get("error") {
                         tx.send(Err(err.clone()))
                             .log_trace_if_err("acp.rpc_err_reply_send");
@@ -1959,10 +1950,7 @@ fn run_stdout_reader(
             }
             "lody/session/activity_update" => {
                 if shared.advertises_session_activity.load(Ordering::SeqCst) {
-                    let current_sid = shared
-                        .current_acp_session_id
-                        .lock()
-                        .clone();
+                    let current_sid = shared.current_acp_session_id.lock().clone();
                     if let Some(expected_sid) = current_sid
                         && let Some(activity) =
                             parse_session_activity_update(&params, &expected_sid)
@@ -1983,14 +1971,7 @@ fn run_stdout_reader(
                         .lock()
                         .get(&server_id)
                         .cloned()
-                        .or_else(|| {
-                            shared
-                                .mcp_http_bridges
-                                .lock()
-                                .values()
-                                .next()
-                                .cloned()
-                        });
+                        .or_else(|| shared.mcp_http_bridges.lock().values().next().cloned());
                     let shared_reply = Arc::clone(&shared);
                     let params_owned = params.clone();
                     thread::spawn(move || {
@@ -2084,12 +2065,7 @@ fn run_stdout_reader(
         return;
     }
     let was_in_flight = shared.prompt_in_flight.swap(false, Ordering::SeqCst);
-    let exit_code = shared
-        .child
-        .lock()
-        .wait()
-        .ok()
-        .and_then(|s| s.code());
+    let exit_code = shared.child.lock().wait().ok().and_then(|s| s.code());
     let stderr_tail = shared.stderr_summary();
     lody_telemetry::tracing::warn!(
         adapter_id = %shared.adapter_id,
@@ -2169,10 +2145,7 @@ fn dispatch_session_update(
                 if state == "idle" && shared.v2_protocol.load(Ordering::SeqCst) {
                     let matches_root = match (
                         update_session_id,
-                        shared
-                            .current_acp_session_id
-                            .lock()
-                            .as_deref(),
+                        shared.current_acp_session_id.lock().as_deref(),
                     ) {
                         (Some(got), Some(expected)) => got == expected,
                         _ => true,

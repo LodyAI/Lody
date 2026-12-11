@@ -10,11 +10,7 @@ pub const ERROR_CODE: &str = "error_code";
 pub const ELAPSED_MS: &str = "elapsed_ms";
 
 pub fn ipc_span(op: &str, machine_id: &str) -> tracing::Span {
-    tracing::info_span!(
-        "lody.ipc",
-        op = op,
-        machine_id = machine_id,
-    )
+    tracing::info_span!("lody.ipc", op = op, machine_id = machine_id,)
 }
 
 pub fn session_turn_span(workspace_id: &str, session_id: &str, turn_id: &str) -> tracing::Span {
@@ -27,11 +23,7 @@ pub fn session_turn_span(workspace_id: &str, session_id: &str, turn_id: &str) ->
 }
 
 pub fn acp_span(op: &str, acp_session_id: &str) -> tracing::Span {
-    tracing::info_span!(
-        "lody.acp",
-        op = op,
-        acp_session_id = acp_session_id,
-    )
+    tracing::info_span!("lody.acp", op = op, acp_session_id = acp_session_id,)
 }
 
 pub fn data_plane_span(op: &str, workspace_id: &str, room: &str) -> tracing::Span {
@@ -44,17 +36,9 @@ pub fn data_plane_span(op: &str, workspace_id: &str, room: &str) -> tracing::Spa
 }
 
 pub fn cloud_sync_span(op: &str, machine_id: &str) -> tracing::Span {
-    tracing::info_span!(
-        "lody.cloud_sync",
-        op = op,
-        machine_id = machine_id,
-    )
+    tracing::info_span!("lody.cloud_sync", op = op, machine_id = machine_id,)
 }
 
 pub fn monitor_span(op: &str, machine_id: &str) -> tracing::Span {
-    tracing::info_span!(
-        "lody.monitor",
-        op = op,
-        machine_id = machine_id,
-    )
+    tracing::info_span!("lody.monitor", op = op, machine_id = machine_id,)
 }

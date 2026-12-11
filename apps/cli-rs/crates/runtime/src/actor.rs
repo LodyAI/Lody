@@ -848,9 +848,7 @@ impl SessionActor {
                     .await;
                 self.flush_active_turn();
                 self.cleanup_resources();
-                reply
-                    .send(())
-                    .log_trace_opaque("actor.shutdown_reply_send");
+                reply.send(()).log_trace_opaque("actor.shutdown_reply_send");
                 true
             }
         }
@@ -1201,11 +1199,8 @@ impl SessionActor {
                 prompt_text,
                 generation,
             } => {
-                let span = session_turn_span(
-                    &self.opts.workspace_id.0,
-                    &self.opts.session_id.0,
-                    &turn_id,
-                );
+                let span =
+                    session_turn_span(&self.opts.workspace_id.0, &self.opts.session_id.0, &turn_id);
                 span.in_scope(|| {
                     emit_parity_event(&ParityTraceEvent::TurnAdmitted {
                         workspace_id: self.opts.workspace_id.0.clone(),

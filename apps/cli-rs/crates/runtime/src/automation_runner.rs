@@ -18,13 +18,13 @@ use lody_ports::{
     InboxCategory, SessionMetaSnapshot, SessionRunStatus, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -83,28 +83,20 @@ async fn terminate_process_group(_pgid: Option<u32>) {}
 
 impl ManagedRunRegistry {
     pub fn is_live(&self, wait_id: &str) -> bool {
-        self.active
-            .lock()
-            .contains_key(wait_id)
+        self.active.lock().contains_key(wait_id)
     }
 
     pub fn stop(&self, wait_id: &str) {
-        if let Some(cancel_tx) = self
-            .active
-            .lock()
-            .remove(wait_id)
-        {
-            cancel_tx.send(true).log_trace_if_err("automation.stop_send");
+        if let Some(cancel_tx) = self.active.lock().remove(wait_id) {
+            cancel_tx
+                .send(true)
+                .log_trace_if_err("automation.stop_send");
         }
     }
 
     pub fn stop_all(&self) {
-        let handles: Vec<watch::Sender<bool>> = self
-            .active
-            .lock()
-            .drain()
-            .map(|(_, tx)| tx)
-            .collect();
+        let handles: Vec<watch::Sender<bool>> =
+            self.active.lock().drain().map(|(_, tx)| tx).collect();
         for cancel_tx in handles {
             cancel_tx
                 .send(true)
@@ -144,10 +136,7 @@ impl ManagedRunRegistry {
                 .ok();
 
             if *cancel_rx.borrow_and_update() {
-                registry
-                    .active
-                    .lock()
-                    .remove(&wait_id);
+                registry.active.lock().remove(&wait_id);
                 return;
             }
 
@@ -175,10 +164,7 @@ impl ManagedRunRegistry {
                         error = %err,
                         "automation managed run spawn failed"
                     );
-                    registry
-                        .active
-                        .lock()
-                        .remove(&wait_id);
+                    registry.active.lock().remove(&wait_id);
                     deps.automation_store
                         .record_run_exit(
                             &scope,
@@ -203,12 +189,7 @@ impl ManagedRunRegistry {
             let child_pid = child.id();
             if let Some(pid) = child_pid {
                 deps.automation_store
-                    .record_run_pid(
-                        &scope,
-                        &wait_id,
-                        pid,
-                        deps.clock.now_epoch_ms().as_i64(),
-                    )
+                    .record_run_pid(&scope, &wait_id, pid, deps.clock.now_epoch_ms().as_i64())
                     .log_warn_if_err("automation.record_run_pid");
             }
 
@@ -277,10 +258,7 @@ impl ManagedRunRegistry {
                     if let Some(ref mut f) = log_file {
                         f.flush().log_trace_if_err("automation.log_flush");
                     }
-                    registry
-                        .active
-                        .lock()
-                        .remove(&wait_id);
+                    registry.active.lock().remove(&wait_id);
                     let ended_at = deps.clock.now_epoch_ms().as_i64();
                     let (tail_bytes, _, truncated) = shared_buf.lock().clone();
                     let tail = String::from_utf8_lossy(&tail_bytes)
@@ -313,14 +291,17 @@ impl ManagedRunRegistry {
                 }
                 None => {
                     terminate_process_group(child_pid).await;
-                    child.kill().await.log_trace_if_err("automation.cancel_kill");
-                    child.wait().await.log_trace_if_err("automation.cancel_wait");
+                    child
+                        .kill()
+                        .await
+                        .log_trace_if_err("automation.cancel_kill");
+                    child
+                        .wait()
+                        .await
+                        .log_trace_if_err("automation.cancel_wait");
                     stdout_task.abort();
                     stderr_task.abort();
-                    registry
-                        .active
-                        .lock()
-                        .remove(&wait_id);
+                    registry.active.lock().remove(&wait_id);
                 }
             }
         });
@@ -416,9 +397,7 @@ struct ActiveCheckGuard {
 
 impl Drop for ActiveCheckGuard {
     fn drop(&mut self) {
-        self.set
-            .lock()
-            .remove(&self.wait_id);
+        self.set.lock().remove(&self.wait_id);
     }
 }
 

@@ -4,9 +4,9 @@ use lody_ports::{
     SessionHistoryWriteResult, SessionId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 
 type DispatchNotifier = Arc<dyn Fn(&WorkspaceId, &str) + Send + Sync>;
@@ -48,7 +48,11 @@ impl RoostHistoryService {
         *self.dispatch_notifier.write() = Some(notifier);
     }
 
-    pub(crate) fn notify_external_change(&self, workspace_id: &WorkspaceId, session_id: &SessionId) {
+    pub(crate) fn notify_external_change(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) {
         let revision = self.bump_revision(workspace_id, session_id, 0);
         if self.subscriptions.lock().is_empty() {
             return;
@@ -57,18 +61,20 @@ impl RoostHistoryService {
     }
 
     fn require_dp(&self) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
-        self.data_plane
-            .read()
-            .clone()
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    "local data plane is not attached to runtime",
-                )
-            })
+        self.data_plane.read().clone().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "local data plane is not attached to runtime",
+            )
+        })
     }
 
-    fn current_revision(&self, workspace_id: &WorkspaceId, session_id: &SessionId, count: usize) -> u64 {
+    fn current_revision(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        count: usize,
+    ) -> u64 {
         let mut revs = self.revisions.lock();
         let entry = revs
             .entry((workspace_id.0.clone(), session_id.0.clone()))
@@ -79,7 +85,12 @@ impl RoostHistoryService {
         *entry
     }
 
-    fn bump_revision(&self, workspace_id: &WorkspaceId, session_id: &SessionId, count: usize) -> u64 {
+    fn bump_revision(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        count: usize,
+    ) -> u64 {
         let mut revs = self.revisions.lock();
         let entry = revs
             .entry((workspace_id.0.clone(), session_id.0.clone()))
@@ -414,17 +425,16 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 })
             }
             "replace" | "replace_editable_tail" | "apply_import" | "copy_history" => {
-                let entries: Vec<Value> = if let Some(arr) =
-                    payload.get("entries").and_then(Value::as_array)
-                {
-                    arr.clone()
-                } else if let Some(entry) = payload.get("entry")
-                    && entry.is_object()
-                {
-                    vec![entry.clone()]
-                } else {
-                    Vec::new()
-                };
+                let entries: Vec<Value> =
+                    if let Some(arr) = payload.get("entries").and_then(Value::as_array) {
+                        arr.clone()
+                    } else if let Some(entry) = payload.get("entry")
+                        && entry.is_object()
+                    {
+                        vec![entry.clone()]
+                    } else {
+                        Vec::new()
+                    };
                 if !entries.is_empty() {
                     dp.roost_replace_raw_entries(workspace_id, &session_id.0, &entries)?;
                 }
@@ -513,11 +523,12 @@ impl SessionHistoryRpcPort for RoostHistoryService {
         Ok(())
     }
 
-    fn close_subscription(&self, session_id: &SessionId, subscription_id: &str) -> PortResult<bool> {
-        let removed = self
-            .subscriptions
-            .lock()
-            .remove(subscription_id);
+    fn close_subscription(
+        &self,
+        session_id: &SessionId,
+        subscription_id: &str,
+    ) -> PortResult<bool> {
+        let removed = self.subscriptions.lock().remove(subscription_id);
         if let Some(sub) = removed {
             (sub.sink)(build_closed_frame(&session_id.0, subscription_id));
             return Ok(true);

@@ -1,5 +1,5 @@
 [package]
-name = "lody-acp"
+name = "lody-agent"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,12 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
-portable-pty.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

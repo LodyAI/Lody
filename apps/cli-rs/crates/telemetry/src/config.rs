@@ -11,7 +11,7 @@ const LODY_TARGETS: &[&str] = &[
     "lody_kernel",
     "lody_ports",
     "lody_engine",
-    "lody_acp",
+    "lody_agent",
     "lody_backend",
     "lody_sqlite",
     "lody_worktree",
@@ -66,7 +66,12 @@ impl TelemetryConfig {
         if self.trace_enabled {
             return build_lody_filter("warn", "trace");
         }
-        if let Some(level) = self.level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(level) = self
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return format!("{level},{PARITY_TRACE_TARGET}=off");
         }
         build_lody_filter("warn", "info")
@@ -76,7 +81,11 @@ impl TelemetryConfig {
         if self.trace_enabled {
             return build_lody_filter("warn", "trace");
         }
-        if let Some(level) = self.level.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        if let Some(level) = self
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             && (level.contains('=') || level.eq_ignore_ascii_case("trace"))
         {
             return format!("{level},{PARITY_TRACE_TARGET}=off");

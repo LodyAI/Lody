@@ -15,7 +15,7 @@ default = []
 connected = ["dep:lody-backend", "dep:serde_json"]
 
 [dependencies]
-lody-acp.workspace = true
+lody-agent.workspace = true
 lody-app.workspace = true
 lody-backend = { workspace = true, optional = true }
 lody-engine.workspace = true

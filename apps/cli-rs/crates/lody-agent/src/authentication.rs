@@ -334,7 +334,10 @@ fn extract_auth_url_from_line(line: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn extract_user_code_from_url_or_message(url: &str, message: Option<&str>) -> Option<String> {
+pub(crate) fn extract_user_code_from_url_or_message(
+    url: &str,
+    message: Option<&str>,
+) -> Option<String> {
     if let Some((_, query)) = url.split_once('?') {
         let query_only = query.split('#').next().unwrap_or(query);
         for pair in query_only.split('&') {

@@ -7,10 +7,10 @@ use lody_ports::{
     SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
     SentLocalFileRecord, SessionAttachmentPort,
 };
+use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use parking_lot::RwLock;
 use std::sync::Arc;
 
 const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
@@ -47,9 +47,7 @@ impl LocalSessionAttachmentStore {
     }
 
     fn root_dir(&self) -> PathBuf {
-        self.data_dir
-            .read()
-            .clone()
+        self.data_dir.read().clone()
     }
 }
 
@@ -184,7 +182,11 @@ fn write_file_atomic(dest: &Path, bytes: &[u8], ids: &dyn IdGeneratorPort) -> Po
     Ok(())
 }
 
-fn read_regular_file(path: &Path, max_bytes: u64, allow_empty: bool) -> PortResult<(PathBuf, Vec<u8>)> {
+fn read_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    allow_empty: bool,
+) -> PortResult<(PathBuf, Vec<u8>)> {
     if !path.is_absolute() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -325,9 +327,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             for (_, ext) in ALLOWED_IMAGE_MIME_TYPES {
                 let candidate = images_dir.join(format!("{safe_image_id}.{ext}"));
                 if candidate.is_file() {
-                    let canonical = fs::canonicalize(&candidate).map_err(|e| {
-                        PortError::new(PortErrorKind::Unavailable, e.to_string())
-                    })?;
+                    let canonical = fs::canonicalize(&candidate)
+                        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
                     if canonical.starts_with(&canonical_base) {
                         return Ok(canonical);
                     }

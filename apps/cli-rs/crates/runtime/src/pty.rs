@@ -3,13 +3,13 @@ use lody_ports::{
     TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
     TerminalOutboundEvent, TerminalSnapshot,
 };
+use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 const SCROLLBACK_MAX_BYTES: usize = 512 * 1024;
@@ -527,10 +527,7 @@ impl PtyPort for PortablePtyManager {
     }
 
     fn register_sink(&self, sink_id: u64, sink: Arc<dyn TerminalEventSink>) {
-        self.shared
-            .lock()
-            .sinks
-            .insert(sink_id, sink);
+        self.shared.lock().sinks.insert(sink_id, sink);
     }
 
     fn unregister_sink(&self, sink_id: u64) {

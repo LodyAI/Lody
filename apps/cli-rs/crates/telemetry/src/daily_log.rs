@@ -23,17 +23,22 @@ pub const MAX_LOG_MESSAGE_CHARS: usize = 6_000;
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub fn format_local_log_date(epoch_ms: i64) -> String {
-    let dt = DateTime::<Utc>::from_timestamp_millis(epoch_ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    let dt =
+        DateTime::<Utc>::from_timestamp_millis(epoch_ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     dt.with_timezone(&Local).format("%Y-%m-%d").to_string()
 }
 
 pub fn format_iso_utc_timestamp(epoch_ms: i64) -> String {
-    let dt = DateTime::<Utc>::from_timestamp_millis(epoch_ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    let dt =
+        DateTime::<Utc>::from_timestamp_millis(epoch_ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 pub fn parse_daily_log_name(name: &str) -> Option<(String, u32, bool)> {
-    let (without_gz, compressed) = match name.strip_suffix(".gz").or_else(|| name.strip_suffix(".GZ")) {
+    let (without_gz, compressed) = match name
+        .strip_suffix(".gz")
+        .or_else(|| name.strip_suffix(".GZ"))
+    {
         Some(stem) => (stem, true),
         None => (name, false),
     };
@@ -41,7 +46,10 @@ pub fn parse_daily_log_name(name: &str) -> Option<(String, u32, bool)> {
     if let Some(idx) = lower.rfind(".log.") {
         let date = &without_gz[..idx];
         let counter_str = &without_gz[idx + 5..];
-        if date.is_empty() || counter_str.is_empty() || !counter_str.bytes().all(|b| b.is_ascii_digit()) {
+        if date.is_empty()
+            || counter_str.is_empty()
+            || !counter_str.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let counter = counter_str.parse::<u32>().ok()?;
@@ -309,12 +317,7 @@ pub struct DailyLogWriter {
 }
 
 impl DailyLogWriter {
-    pub fn new(
-        log_dir: PathBuf,
-        clock: ClockFn,
-        max_file_bytes: u64,
-        retention_ms: i64,
-    ) -> Self {
+    pub fn new(log_dir: PathBuf, clock: ClockFn, max_file_bytes: u64, retention_ms: i64) -> Self {
         let mut state = DailyLogState {
             log_dir,
             max_file_bytes,

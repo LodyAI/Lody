@@ -937,13 +937,7 @@ fn run_install_uncached(
         .join(format!("{part_key}.part"));
 
     download_archive(
-        base_url,
-        proxy_url,
-        agent_type,
-        archive,
-        &part_path,
-        clock,
-        emit,
+        base_url, proxy_url, agent_type, archive, &part_path, clock, emit,
     )?;
     finalize_install_from_archive(
         install_root,

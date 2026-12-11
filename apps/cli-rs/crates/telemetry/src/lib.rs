@@ -22,7 +22,9 @@ pub use fields::{
 };
 pub use init::{TelemetryGuard, init_telemetry};
 pub use observe::{ResultObserveExt, ResultOpaqueObserveExt};
-pub use parity_trace::{PARITY_TRACE_TARGET, ParityTraceEvent, ParityTraceLayer, emit_parity_event};
+pub use parity_trace::{
+    PARITY_TRACE_TARGET, ParityTraceEvent, ParityTraceLayer, emit_parity_event,
+};
 pub use redact::{Redacted, redact_log_text, redact_url_query};
 pub use tracing;
 
@@ -59,8 +61,7 @@ mod tests {
         assert!(!redacted.contains("secret123"));
         assert!(!redacted.contains("pass"));
 
-        let free_text =
-            "Authorization: Bearer super_secret_token_xyz url=https://api.lody.ai?api_key=abc12345&ok=1";
+        let free_text = "Authorization: Bearer super_secret_token_xyz url=https://api.lody.ai?api_key=abc12345&ok=1";
         let redacted_text = redact_log_text(free_text);
         assert!(redacted_text.contains("Bearer [REDACTED]"));
         assert!(redacted_text.contains("api_key=[REDACTED]"));
@@ -126,7 +127,12 @@ mod tests {
             Arc::new(move || now.load(Ordering::SeqCst))
         };
 
-        let writer = DailyLogWriter::new(log_dir.clone(), Arc::clone(&clock), 320, DEFAULT_RETENTION_MS);
+        let writer = DailyLogWriter::new(
+            log_dir.clone(),
+            Arc::clone(&clock),
+            320,
+            DEFAULT_RETENTION_MS,
+        );
         let cfg = TelemetryConfig::default();
         let file_filter = EnvFilter::try_new(cfg.effective_file_filter()).expect("file filter");
         let layer = DailyTextLogLayer::new(writer, Arc::clone(&clock)).with_filter(file_filter);
@@ -174,8 +180,14 @@ mod tests {
         let rotated_day1 = log_dir.join(format!("{date_day1}.log.1"));
         let day2_file = log_dir.join(format!("{date_day2}.log"));
 
-        assert!(gz_day1.exists(), "expected size-rotated gzip archive {gz_day1:?}");
-        assert!(rotated_day1.exists(), "expected live rotated file {rotated_day1:?}");
+        assert!(
+            gz_day1.exists(),
+            "expected size-rotated gzip archive {gz_day1:?}"
+        );
+        assert!(
+            rotated_day1.exists(),
+            "expected live rotated file {rotated_day1:?}"
+        );
         assert!(day2_file.exists(), "expected next-day file {day2_file:?}");
 
         let mut decoder = GzDecoder::new(File::open(&gz_day1).expect("open gz"));
@@ -184,11 +196,18 @@ mod tests {
         let rotated_text = fs::read_to_string(&rotated_day1).expect("read .log.1");
         let combined_day1 = format!("{archived_text}{rotated_text}");
 
-        assert!(combined_day1.contains("[INFO] [W:ws-alpha] [S-sess-42] [lody_daemon::lifecycle] daemon started"));
+        assert!(
+            combined_day1.contains(
+                "[INFO] [W:ws-alpha] [S-sess-42] [lody_daemon::lifecycle] daemon started"
+            )
+        );
         assert!(combined_day1.contains("[DEBUG] [W:ws-alpha] [S-sess-42] [lody_backend::cloud_bridge] reconnecting with Authorization: Bearer [REDACTED]"));
         assert!(combined_day1.contains("op=test.observe_dbg"));
         assert!(combined_day1.contains("synthetic debug observe failure"));
-        assert!(combined_day1.contains("[DEBUG] [W:ws-alpha] [S-sess-42] [lody_daemon::turn] turn admitted"));
+        assert!(
+            combined_day1
+                .contains("[DEBUG] [W:ws-alpha] [S-sess-42] [lody_daemon::turn] turn admitted")
+        );
 
         assert!(append_daily_log_sync(
             &log_dir,
@@ -207,7 +226,9 @@ mod tests {
         assert!(!combined_day1.contains("parity_json"));
 
         let day2_text = fs::read_to_string(&day2_file).expect("read day2");
-        assert!(day2_text.contains("[INFO] [W:ws-alpha] [S-sess-42] [lody_daemon::lifecycle] day two checkpoint"));
+        assert!(day2_text.contains(
+            "[INFO] [W:ws-alpha] [S-sess-42] [lody_daemon::lifecycle] day two checkpoint"
+        ));
     }
 
     #[test]
@@ -218,8 +239,10 @@ mod tests {
         fs::create_dir_all(&acp_old_dir).expect("mkdir");
 
         let now_ms: i64 = 1_796_467_200_000;
-        let old_time = UNIX_EPOCH + Duration::from_millis((now_ms - 10 * 24 * 60 * 60 * 1000) as u64);
-        let fresh_time = UNIX_EPOCH + Duration::from_millis((now_ms - 2 * 24 * 60 * 60 * 1000) as u64);
+        let old_time =
+            UNIX_EPOCH + Duration::from_millis((now_ms - 10 * 24 * 60 * 60 * 1000) as u64);
+        let fresh_time =
+            UNIX_EPOCH + Duration::from_millis((now_ms - 2 * 24 * 60 * 60 * 1000) as u64);
 
         let write_with_mtime = |path: &std::path::Path, mtime: std::time::SystemTime| {
             let mut f = File::create(path).expect("create");

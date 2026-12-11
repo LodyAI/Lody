@@ -4,11 +4,11 @@ use lody_ports::{
     WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
     WorkspaceBundlePort, WorkspaceId,
 };
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
-use parking_lot::RwLock;
 use std::sync::Arc;
 
 pub(crate) struct LocalWorkspaceBundleService {
@@ -31,15 +31,12 @@ impl LocalWorkspaceBundleService {
     }
 
     fn require_dp(&self) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
-        self.data_plane
-            .read()
-            .clone()
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    "local data plane is not attached to runtime",
-                )
-            })
+        self.data_plane.read().clone().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "local data plane is not attached to runtime",
+            )
+        })
     }
 }
 
@@ -121,7 +118,10 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             fs::create_dir_all(parent)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         }
-        let tmp_path = out_path.with_extension(format!("lodybundle.{}.tmp", self.clock.now_epoch_ms().as_u64()));
+        let tmp_path = out_path.with_extension(format!(
+            "lodybundle.{}.tmp",
+            self.clock.now_epoch_ms().as_u64()
+        ));
         fs::write(&tmp_path, &raw_bytes)
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         #[cfg(unix)]
@@ -161,11 +161,16 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 "import file path must be absolute",
             ));
         }
-        let raw_bytes = fs::read(file_path)
-            .map_err(|e| PortError::new(PortErrorKind::NotFound, format!("cannot read bundle: {e}")))?;
+        let raw_bytes = fs::read(file_path).map_err(|e| {
+            PortError::new(PortErrorKind::NotFound, format!("cannot read bundle: {e}"))
+        })?;
         let digest = sha256_hex(&raw_bytes);
-        let parsed: Value = serde_json::from_slice(&raw_bytes)
-            .map_err(|e| PortError::new(PortErrorKind::InvalidInput, format!("invalid bundle JSON: {e}")))?;
+        let parsed: Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid bundle JSON: {e}"),
+            )
+        })?;
         let format_version = parsed
             .get("formatVersion")
             .and_then(Value::as_u64)

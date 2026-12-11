@@ -13,7 +13,7 @@ members = [
   "crates/runtime",
   "crates/entry",
   "crates/sqlite",
-  "crates/acp",
+  "crates/lody-agent",
   "crates/sandbox",
   "crates/worktree",
   "crates/engine",
@@ -53,7 +53,7 @@ lody-app = { path = "crates/app" }
 lody-runtime = { path = "crates/runtime" }
 lody-entry = { path = "crates/entry" }
 lody-sqlite = { path = "crates/sqlite" }
-lody-acp = { path = "crates/acp" }
+lody-agent = { path = "crates/lody-agent" }
 lody-sandbox = { path = "crates/sandbox" }
 lody-worktree = { path = "crates/worktree" }
 lody-engine = { path = "crates/engine" }

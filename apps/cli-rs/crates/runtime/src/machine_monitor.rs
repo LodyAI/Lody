@@ -120,7 +120,9 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
                 }
                 None => (None, None, None),
             };
-            (effective, available, warning, mem_bytes, cpu_cores, cpu_pct, window)
+            (
+                effective, available, warning, mem_bytes, cpu_cores, cpu_pct, window,
+            )
         };
 
         let mut warnings = Vec::new();

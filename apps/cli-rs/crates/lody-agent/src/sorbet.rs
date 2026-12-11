@@ -1,0 +1,669 @@
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use lody_ports::{PortError, PortResult};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::sync::Arc;
+
+/// Protocol spoken by a custom provider endpoint hosted in Sorbet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SorbetCustomProviderProtocol {
+    /// Anthropic Messages API protocol (`anthropic-messages`).
+    AnthropicMessages,
+    /// OpenAI Responses API protocol (`openai-responses`).
+    OpenaiResponses,
+    /// OpenAI Chat Completions API protocol (`openai-completions`).
+    OpenaiCompletions,
+}
+
+/// Model descriptor registered under a custom Sorbet provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetCustomProviderModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Input payload for creating a custom provider in Sorbet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetCustomProviderInput {
+    pub name: String,
+    pub protocol: SorbetCustomProviderProtocol,
+    pub base_url: String,
+    pub models: Vec<SorbetCustomProviderModel>,
+}
+
+/// Editable fields when updating an existing Sorbet custom provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetCustomProviderEdit {
+    pub name: String,
+    pub protocol: SorbetCustomProviderProtocol,
+    pub base_url: String,
+}
+
+/// Stored custom provider definition returned by Sorbet and store mirrors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetCustomProvider {
+    pub id: String,
+    pub name: String,
+    pub protocol: SorbetCustomProviderProtocol,
+    pub base_url: String,
+    pub models: Vec<SorbetCustomProviderModel>,
+}
+
+/// Non-secret summary of a credential stored in Sorbet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetCredentialSummary {
+    pub provider_id: String,
+    #[serde(rename = "type")]
+    pub credential_type: String,
+}
+
+/// Authentication mechanism kind advertised by Sorbet's provider catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SorbetAuthMethodType {
+    /// API key authentication.
+    ApiKey,
+    /// OAuth browser or device flow authentication.
+    Oauth,
+}
+
+/// Authentication method descriptor advertised by Sorbet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetAuthenticationMethod {
+    pub id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    #[serde(rename = "type")]
+    pub method_type: SorbetAuthMethodType,
+    pub name: String,
+    pub is_custom: bool,
+}
+
+/// Available model entry exposed by Sorbet's unified model catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetAvailableModel {
+    pub selector: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub display_name: String,
+}
+
+/// Model reference used in Sorbet host-wide session defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetHostSettingsModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+/// Outbound network restriction mode for Sorbet-hosted sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SorbetNetworkMode {
+    /// Unrestricted outbound network access.
+    Open,
+    /// Restricted to `allowed_domains`.
+    Allowlist,
+}
+
+/// Host-wide network settings for Sorbet-hosted sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetHostSettingsNetwork {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SorbetNetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_local_binding: Option<bool>,
+}
+
+/// Filesystem sandbox mode configured in Sorbet host settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SorbetSandboxMode {
+    /// Read-only access to the active workspace.
+    WorkspaceRead,
+    /// Read/write access constrained to the active workspace.
+    WorkspaceWrite,
+    /// Sandbox disabled.
+    Disabled,
+}
+
+/// Maximum permission mode ceiling permitted by Sorbet host settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SorbetPermissionModeCeiling {
+    /// Always ask before privileged operations.
+    Ask,
+    /// Allow auto-approval within policy bounds.
+    Auto,
+    /// Allow full-access mode.
+    FullAccess,
+}
+
+/// Harness feedback opt-in toggle stored in Sorbet host settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetHarnessFeedback {
+    pub enabled: bool,
+}
+
+/// Machine-wide Sorbet host settings snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetHostSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<SorbetSandboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode_ceiling: Option<SorbetPermissionModeCeiling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<SorbetHostSettingsNetwork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_reviewer: Option<SorbetHostSettingsModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_child_model: Option<SorbetHostSettingsModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_feedback: Option<SorbetHarnessFeedback>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Merge patch for [`SorbetHostSettings`].
+///
+/// For `approval_reviewer` and `default_child_model`, `None` leaves the stored
+/// value unchanged, `Some(None)` (`null` on the wire) clears the override back
+/// to Sorbet's built-in fallback, and `Some(Some(ref))` sets it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetHostSettingsUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<SorbetSandboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode_ceiling: Option<SorbetPermissionModeCeiling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<SorbetHostSettingsNetwork>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_reviewer: Option<Option<SorbetHostSettingsModelRef>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_child_model: Option<Option<SorbetHostSettingsModelRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_feedback: Option<SorbetHarnessFeedback>,
+}
+
+/// Closed set of 10 pure machine-level plaintext Sorbet management commands.
+///
+/// By contract, `SorbetControlCommand` is strictly workspace-agnostic and must
+/// never carry `config_id` or workspace identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method")]
+pub enum SorbetControlCommand {
+    /// Lists non-secret credential summaries and available authentication methods.
+    #[serde(rename = "sorbet/credentials-list")]
+    CredentialsList,
+
+    /// Logs out and removes the stored credential for `provider_id`.
+    #[serde(rename = "sorbet/credentials-logout", rename_all = "camelCase")]
+    CredentialsLogout { provider_id: String },
+
+    /// Lists custom providers registered in the machine's Sorbet store.
+    #[serde(rename = "sorbet/providers-list")]
+    ProvidersList,
+
+    /// Creates a new custom provider in the machine's Sorbet store.
+    #[serde(rename = "sorbet/providers-create", rename_all = "camelCase")]
+    ProvidersCreate { provider: SorbetCustomProviderInput },
+
+    /// Updates mutable endpoint metadata for an existing custom provider.
+    #[serde(rename = "sorbet/providers-update", rename_all = "camelCase")]
+    ProvidersUpdate {
+        provider_id: String,
+        provider: SorbetCustomProviderEdit,
+    },
+
+    /// Deletes a custom provider from the machine's Sorbet store.
+    #[serde(rename = "sorbet/providers-delete", rename_all = "camelCase")]
+    ProvidersDelete { provider_id: String },
+
+    /// Refreshes provider/model discovery for one provider or all providers.
+    #[serde(rename = "sorbet/providers-refresh", rename_all = "camelCase")]
+    ProvidersRefresh {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<String>,
+    },
+
+    /// Lists available models across Sorbet providers, optionally filtered by `provider_id`.
+    #[serde(rename = "sorbet/models-list", rename_all = "camelCase")]
+    ModelsList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<String>,
+    },
+
+    /// Reads the machine-wide Sorbet host settings.
+    #[serde(rename = "sorbet/host-settings-get", rename_all = "camelCase")]
+    HostSettingsGet {
+        #[serde(default)]
+        include_harness_feedback: bool,
+    },
+
+    /// Applies a merge patch to the machine-wide Sorbet host settings.
+    #[serde(rename = "sorbet/host-settings-update", rename_all = "camelCase")]
+    HostSettingsUpdate { patch: SorbetHostSettingsUpdate },
+}
+
+/// Typed result corresponding to each [`SorbetControlCommand`] variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SorbetControlResult {
+    /// Result for [`SorbetControlCommand::CredentialsList`].
+    #[serde(rename = "sorbet/credentials-list", rename_all = "camelCase")]
+    CredentialsList {
+        credentials: Vec<SorbetCredentialSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authentication_methods: Option<Vec<SorbetAuthenticationMethod>>,
+    },
+
+    /// Result for [`SorbetControlCommand::CredentialsLogout`].
+    #[serde(rename = "sorbet/credentials-logout")]
+    CredentialsLogout,
+
+    /// Result for [`SorbetControlCommand::ProvidersList`].
+    #[serde(rename = "sorbet/providers-list", rename_all = "camelCase")]
+    ProvidersList {
+        providers: Vec<SorbetCustomProvider>,
+    },
+
+    /// Result for [`SorbetControlCommand::ProvidersCreate`].
+    #[serde(rename = "sorbet/providers-create", rename_all = "camelCase")]
+    ProvidersCreate { provider: SorbetCustomProvider },
+
+    /// Result for [`SorbetControlCommand::ProvidersUpdate`].
+    #[serde(rename = "sorbet/providers-update", rename_all = "camelCase")]
+    ProvidersUpdate { provider: SorbetCustomProvider },
+
+    /// Result for [`SorbetControlCommand::ProvidersDelete`].
+    #[serde(rename = "sorbet/providers-delete")]
+    ProvidersDelete,
+
+    /// Result for [`SorbetControlCommand::ProvidersRefresh`].
+    #[serde(rename = "sorbet/providers-refresh")]
+    ProvidersRefresh,
+
+    /// Result for [`SorbetControlCommand::ModelsList`].
+    #[serde(rename = "sorbet/models-list", rename_all = "camelCase")]
+    ModelsList { models: Vec<SorbetAvailableModel> },
+
+    /// Result for [`SorbetControlCommand::HostSettingsGet`].
+    #[serde(rename = "sorbet/host-settings-get", rename_all = "camelCase")]
+    HostSettingsGet { settings: SorbetHostSettings },
+
+    /// Result for [`SorbetControlCommand::HostSettingsUpdate`].
+    #[serde(rename = "sorbet/host-settings-update", rename_all = "camelCase")]
+    HostSettingsUpdate { settings: SorbetHostSettings },
+}
+
+/// Non-secret machine-level snapshot of Sorbet's store for Flock mirroring.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetStoreMirror {
+    #[serde(default)]
+    pub credentials: Vec<SorbetCredentialSummary>,
+    #[serde(default)]
+    pub providers: Vec<SorbetCustomProvider>,
+    #[serde(default)]
+    pub models: Vec<SorbetAvailableModel>,
+}
+
+/// Observer notified when the machine's [`SorbetStoreMirror`] snapshot changes.
+pub trait StoreMirrorSink: Send + Sync {
+    /// Delivers the updated machine-wide [`SorbetStoreMirror`] snapshot.
+    fn on_store_mirror_changed(&self, mirror: SorbetStoreMirror);
+}
+
+/// RAII handle representing an active [`StoreMirrorSink`] subscription.
+///
+/// Dropping the handle cancels the underlying subscription when a cancellation
+/// callback was registered.
+pub struct StoreMirrorSubscription {
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for StoreMirrorSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreMirrorSubscription")
+            .field("active", &self.on_drop.is_some())
+            .finish()
+    }
+}
+
+impl StoreMirrorSubscription {
+    /// Creates an inert subscription handle that performs no work on drop.
+    pub fn noop() -> Self {
+        Self { on_drop: None }
+    }
+
+    /// Creates a subscription handle that invokes `unsubscribe` on drop.
+    pub fn from_unsubscribe(unsubscribe: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(unsubscribe)),
+        }
+    }
+}
+
+impl Drop for StoreMirrorSubscription {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.on_drop.take() {
+            cancel();
+        }
+    }
+}
+
+/// Machine-level Sorbet control and store-mirror port.
+///
+/// Accepts strictly machine-wide plaintext commands (`SorbetControlCommand`)
+/// with zero `config_id`, workspace, Loro, or E2EE coupling.
+#[async_trait]
+pub trait SorbetControlPort: Send + Sync {
+    /// Executes one of the 10 closed machine-level Sorbet control commands.
+    async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult>;
+
+    /// Reads the current machine-wide [`SorbetStoreMirror`] snapshot.
+    ///
+    /// Returns `Ok(None)` when Sorbet has never been initialized on this machine
+    /// so an uninitialized host does not fabricate an empty store mirror.
+    async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>>;
+
+    /// Registers `sink` to receive [`SorbetStoreMirror`] updates until the
+    /// returned [`StoreMirrorSubscription`] guard is dropped.
+    async fn subscribe_store_mirror(
+        &self,
+        sink: Arc<dyn StoreMirrorSink>,
+    ) -> PortResult<StoreMirrorSubscription>;
+}
+
+/// Stub [`SorbetControlPort`] returning explicit `CapabilityUnavailable` errors
+/// when Sorbet control is not wired on the host.
+#[derive(Debug, Default)]
+pub struct UnavailableSorbetControl;
+
+#[async_trait]
+impl SorbetControlPort for UnavailableSorbetControl {
+    async fn execute(&self, _command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+
+    async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+
+    async fn subscribe_store_mirror(
+        &self,
+        _sink: Arc<dyn StoreMirrorSink>,
+    ) -> PortResult<StoreMirrorSubscription> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::PortErrorKind;
+    use parking_lot::Mutex;
+
+    struct RecordingMirrorSink {
+        snapshots: Mutex<Vec<SorbetStoreMirror>>,
+    }
+
+    impl StoreMirrorSink for RecordingMirrorSink {
+        fn on_store_mirror_changed(&self, mirror: SorbetStoreMirror) {
+            self.snapshots.lock().push(mirror);
+        }
+    }
+
+    struct StubSorbetControl {
+        mirror: Mutex<Option<SorbetStoreMirror>>,
+        sinks: Mutex<Vec<Arc<dyn StoreMirrorSink>>>,
+    }
+
+    #[async_trait]
+    impl SorbetControlPort for StubSorbetControl {
+        async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+            match command {
+                SorbetControlCommand::CredentialsList => Ok(SorbetControlResult::CredentialsList {
+                    credentials: Vec::new(),
+                    authentication_methods: Some(Vec::new()),
+                }),
+                SorbetControlCommand::CredentialsLogout { .. } => {
+                    Ok(SorbetControlResult::CredentialsLogout)
+                }
+                SorbetControlCommand::ProvidersList => Ok(SorbetControlResult::ProvidersList {
+                    providers: Vec::new(),
+                }),
+                SorbetControlCommand::ProvidersCreate { provider } => {
+                    let created = SorbetCustomProvider {
+                        id: "custom-1".to_string(),
+                        name: provider.name,
+                        protocol: provider.protocol,
+                        base_url: provider.base_url,
+                        models: provider.models,
+                    };
+                    let snapshot = SorbetStoreMirror {
+                        credentials: Vec::new(),
+                        providers: vec![created.clone()],
+                        models: Vec::new(),
+                    };
+                    *self.mirror.lock() = Some(snapshot.clone());
+                    for sink in self.sinks.lock().iter() {
+                        sink.on_store_mirror_changed(snapshot.clone());
+                    }
+                    Ok(SorbetControlResult::ProvidersCreate { provider: created })
+                }
+                SorbetControlCommand::ProvidersUpdate {
+                    provider_id,
+                    provider,
+                } => Ok(SorbetControlResult::ProvidersUpdate {
+                    provider: SorbetCustomProvider {
+                        id: provider_id,
+                        name: provider.name,
+                        protocol: provider.protocol,
+                        base_url: provider.base_url,
+                        models: Vec::new(),
+                    },
+                }),
+                SorbetControlCommand::ProvidersDelete { .. } => {
+                    Ok(SorbetControlResult::ProvidersDelete)
+                }
+                SorbetControlCommand::ProvidersRefresh { .. } => {
+                    Ok(SorbetControlResult::ProvidersRefresh)
+                }
+                SorbetControlCommand::ModelsList { .. } => {
+                    Ok(SorbetControlResult::ModelsList { models: Vec::new() })
+                }
+                SorbetControlCommand::HostSettingsGet { .. } => {
+                    Ok(SorbetControlResult::HostSettingsGet {
+                        settings: SorbetHostSettings::default(),
+                    })
+                }
+                SorbetControlCommand::HostSettingsUpdate { patch } => {
+                    let settings = SorbetHostSettings {
+                        sandbox_mode: patch.sandbox_mode,
+                        permission_mode_ceiling: patch.permission_mode_ceiling,
+                        network: patch.network,
+                        approval_reviewer: patch.approval_reviewer.flatten(),
+                        default_child_model: patch.default_child_model.flatten(),
+                        harness_feedback: patch.harness_feedback,
+                    };
+                    Ok(SorbetControlResult::HostSettingsUpdate { settings })
+                }
+            }
+        }
+
+        async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
+            Ok(self.mirror.lock().clone())
+        }
+
+        async fn subscribe_store_mirror(
+            &self,
+            sink: Arc<dyn StoreMirrorSink>,
+        ) -> PortResult<StoreMirrorSubscription> {
+            self.sinks.lock().push(sink);
+            Ok(StoreMirrorSubscription::noop())
+        }
+    }
+
+    #[test]
+    fn sorbet_control_commands_roundtrip_without_config_id() {
+        let commands = vec![
+            SorbetControlCommand::CredentialsList,
+            SorbetControlCommand::CredentialsLogout {
+                provider_id: "anthropic".to_string(),
+            },
+            SorbetControlCommand::ProvidersList,
+            SorbetControlCommand::ProvidersCreate {
+                provider: SorbetCustomProviderInput {
+                    name: "Local Proxy".to_string(),
+                    protocol: SorbetCustomProviderProtocol::OpenaiResponses,
+                    base_url: "http://127.0.0.1:4000/v1".to_string(),
+                    models: vec![SorbetCustomProviderModel {
+                        id: "gpt-5".to_string(),
+                        name: Some("GPT-5".to_string()),
+                    }],
+                },
+            },
+            SorbetControlCommand::ProvidersUpdate {
+                provider_id: "custom-1".to_string(),
+                provider: SorbetCustomProviderEdit {
+                    name: "Updated Proxy".to_string(),
+                    protocol: SorbetCustomProviderProtocol::AnthropicMessages,
+                    base_url: "http://127.0.0.1:4001".to_string(),
+                },
+            },
+            SorbetControlCommand::ProvidersDelete {
+                provider_id: "custom-1".to_string(),
+            },
+            SorbetControlCommand::ProvidersRefresh {
+                provider_id: Some("custom-1".to_string()),
+            },
+            SorbetControlCommand::ModelsList { provider_id: None },
+            SorbetControlCommand::HostSettingsGet {
+                include_harness_feedback: true,
+            },
+            SorbetControlCommand::HostSettingsUpdate {
+                patch: SorbetHostSettingsUpdate {
+                    sandbox_mode: Some(SorbetSandboxMode::WorkspaceWrite),
+                    permission_mode_ceiling: Some(SorbetPermissionModeCeiling::Auto),
+                    network: Some(SorbetHostSettingsNetwork {
+                        mode: Some(SorbetNetworkMode::Allowlist),
+                        allowed_domains: Some(vec!["api.anthropic.com".to_string()]),
+                        allow_local_binding: Some(false),
+                    }),
+                    approval_reviewer: Some(None),
+                    default_child_model: Some(Some(SorbetHostSettingsModelRef {
+                        provider_id: "openai".to_string(),
+                        model_id: "gpt-5-mini".to_string(),
+                    })),
+                    harness_feedback: Some(SorbetHarnessFeedback { enabled: false }),
+                },
+            },
+        ];
+
+        assert_eq!(commands.len(), 10);
+        for cmd in commands {
+            let raw = serde_json::to_string(&cmd).expect("serialize command");
+            assert!(
+                !raw.contains("configId") && !raw.contains("config_id"),
+                "SorbetControlCommand must never carry config_id: {raw}"
+            );
+            let parsed: SorbetControlCommand =
+                serde_json::from_str(&raw).expect("deserialize command");
+            assert_eq!(parsed, cmd);
+        }
+
+        // Verify 3-state distinction: omitted vs null vs object on HostSettingsUpdate.
+        let omitted: SorbetHostSettingsUpdate =
+            serde_json::from_str(r"{}").expect("deserialize empty patch");
+        assert_eq!(omitted.approval_reviewer, None);
+        let cleared: SorbetHostSettingsUpdate =
+            serde_json::from_str(r#"{"approvalReviewer":null}"#).expect("deserialize null patch");
+        assert_eq!(cleared.approval_reviewer, Some(None));
+    }
+
+    #[tokio::test]
+    async fn sorbet_control_port_stub_executes_and_notifies_mirror_sink() {
+        let unavailable = UnavailableSorbetControl;
+        let err = unavailable
+            .execute(SorbetControlCommand::CredentialsList)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+        assert_eq!(
+            unavailable.read_store_mirror().await.unwrap_err().kind,
+            PortErrorKind::CapabilityUnavailable
+        );
+
+        let control = StubSorbetControl {
+            mirror: Mutex::new(None),
+            sinks: Mutex::new(Vec::new()),
+        };
+        assert_eq!(control.read_store_mirror().await.expect("mirror"), None);
+
+        let sink = Arc::new(RecordingMirrorSink {
+            snapshots: Mutex::new(Vec::new()),
+        });
+        let _sub = control
+            .subscribe_store_mirror(Arc::clone(&sink) as Arc<dyn StoreMirrorSink>)
+            .await
+            .expect("subscribe");
+
+        let created = control
+            .execute(SorbetControlCommand::ProvidersCreate {
+                provider: SorbetCustomProviderInput {
+                    name: "Local".to_string(),
+                    protocol: SorbetCustomProviderProtocol::OpenaiCompletions,
+                    base_url: "http://127.0.0.1:8080/v1".to_string(),
+                    models: vec![],
+                },
+            })
+            .await
+            .expect("create provider");
+        assert!(matches!(
+            created,
+            SorbetControlResult::ProvidersCreate { .. }
+        ));
+        assert_eq!(sink.snapshots.lock().len(), 1);
+        assert_eq!(
+            control
+                .read_store_mirror()
+                .await
+                .expect("read mirror")
+                .expect("present")
+                .providers
+                .len(),
+            1
+        );
+    }
+}
