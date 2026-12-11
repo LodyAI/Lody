@@ -226,9 +226,13 @@ contacts it), and `--purge` is refused. Purge refuses a data directory that is o
 contains the home directory. OS keyring entries for encryption keys are not enumerated;
 without the deleted key blobs they decrypt nothing.
 
-Open item: the backend operation `machines.deregisterMachineFromCliToken` is declared in
-`@lody/cloud-api` but implemented outside this repository; until it is deployed, consent
-produces the documented failure path.
+Only the machine's own sign-in key can remove it: uninstall does not offer account removal
+for a manually created key, a workspace service key or a Cloud Machine sign-in, and points
+to the app instead. A refused credential, a rate limit (with its retry delay) or an
+unreachable backend is reported in plain words after local removal completes. The backend
+operation `machines.deregisterMachineFromCliToken` is declared in `@lody/cloud-api` and
+implemented outside this repository; account removal works once that implementation
+(loro-dev/lody#4689) is deployed.
 
 ## Evidence and acceptance
 

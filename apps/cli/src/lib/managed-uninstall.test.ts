@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import fs from 'node:fs/promises';
+import { ConvexError } from 'convex/values';
 import { writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,6 +47,7 @@ async function fixture(
     deregister?: () => Promise<DeregistrationResult>;
     worktrees?: Record<string, WorktreeState>;
     product?: 'cloud' | 'local';
+    signIn?: { token: string; userId: string };
   } = {}
 ) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'lody-uninstall-')));
@@ -71,8 +73,8 @@ async function fixture(
     path.join(dataDir, 'credentials.json'),
     JSON.stringify({
       version: 3,
-      token: 'machine-token',
-      user: { id: 'user-1', email: 'owner@example.test' },
+      token: options.signIn?.token ?? 'lody_cli_machine-token',
+      user: { id: options.signIn?.userId ?? 'user-1', email: 'owner@example.test' },
       machine: { machineId: 'machine-1', machineName: 'build-box' },
     })
   );
@@ -285,27 +287,63 @@ it('removes the machine from the account only with consent, before its credentia
   expect(report.account).toBe('removed');
   expect(f.events).toEqual([
     'stop',
-    'deregister:machine-1:machine-token:credentials-present=true',
+    'deregister:machine-1:lody_cli_machine-token:credentials-present=true',
     'persist:machine-1',
   ]);
   expect(f.output()).toContain('Account: removed from your Lody account');
   expect(await exists(path.join(f.dataDir, 'credentials.json'))).toBe(false);
 });
 
-it('an offline deregistration failure still uninstalls locally and says how to finish in the app', async () => {
-  const f = await fixture({
-    answers: [true, true],
-    deregister: () => Promise.reject(new Error('fetch failed: ENOTFOUND')),
-  });
+it('a failed account removal still uninstalls locally and explains the failure', async () => {
+  const cases: Array<[unknown, string]> = [
+    [
+      new Error('fetch failed: ENOTFOUND'),
+      'Account: Could not reach Lody (fetch failed: ENOTFOUND); this machine is still listed in your Lody account. Remove it in the Lody app: Settings → Machines',
+    ],
+    [
+      new Error('[CONVEX M(machines:deregisterMachineFromCliToken)] [Request ID: 1] Server Error'),
+      "Account: Lody no longer accepts this machine's credentials (already revoked in the app?). Remove it in Settings → Machines if it is still listed.",
+    ],
+    [
+      new ConvexError({ code: 'rate_limited', retryAfterSeconds: 41.2 }),
+      'Account: Lody is limiting machine removals right now; try again in 42 s.',
+    ],
+  ];
+  for (const [error, expected] of cases) {
+    const f = await fixture({ answers: [true, true], deregister: () => Promise.reject(error) });
 
-  const report = await uninstallLody({}, f.ports);
+    const report = await uninstallLody({}, f.ports);
 
-  expect(report.account).toBe('failed');
-  expect(await exists(f.program)).toBe(false);
-  expect(await exists(path.join(f.dataDir, 'credentials.json'))).toBe(false);
-  expect(f.output()).toContain(
-    'Account: this machine is still listed in your Lody account (fetch failed: ENOTFOUND). Remove it in the Lody app: Settings → Machines'
-  );
+    expect(report.account).toBe('failed');
+    expect(f.events).toEqual([
+      'stop',
+      'deregister:machine-1:lody_cli_machine-token:credentials-present=true',
+      'persist:machine-1',
+    ]);
+    expect(await exists(f.program)).toBe(false);
+    expect(await exists(path.join(f.dataDir, 'credentials.json'))).toBe(false);
+    expect(f.output()).toContain(expected);
+  }
+});
+
+it('never offers account removal for a sign-in key the backend always refuses', async () => {
+  for (const [signIn, kind] of [
+    [{ token: 'lody_token_manual', userId: 'user-1' }, 'a manually created API key'],
+    [{ token: 'lody_svc_workspace', userId: 'user-1' }, 'a workspace service key'],
+    [{ token: 'lody_cli_cloud', userId: 'svc_ws_ws-1' }, 'a Cloud Machine key'],
+  ] as const) {
+    const asked = await fixture({ answers: [true], signIn });
+    expect((await uninstallLody({}, asked.ports)).account).toBe('unsupported');
+    expect(asked.questions).toEqual(['Uninstall Lody from this machine?']);
+    expect(asked.output()).toContain(
+      `Account: this machine signs in with ${kind}, which cannot remove the machine from your account. Remove it in the Lody app: Settings → Machines`
+    );
+
+    const scripted = await fixture({ interactive: false, signIn });
+    await uninstallLody({ yes: true, removeFromAccount: true }, scripted.ports);
+    expect(scripted.events.some((event) => event.startsWith('deregister'))).toBe(false);
+    expect(await exists(path.join(scripted.dataDir, 'credentials.json'))).toBe(false);
+  }
 });
 
 it('without a terminal: requires --yes, never asks, and deregisters only with --remove-from-account', async () => {

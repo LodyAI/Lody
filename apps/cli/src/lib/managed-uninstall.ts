@@ -17,7 +17,42 @@ export type UninstallHost = { pid: number; mode: string; instanceId: string };
 
 export type DeregistrationResult =
   | { status: 'removed'; detail: string }
-  | { status: 'failed'; reason: string };
+  | { status: 'failed'; message: string };
+
+const REMOVE_IN_APP =
+  'Remove it in the Lody app: Settings → Machines → select this machine → Delete, and revoke its credentials there.';
+
+/**
+ * The backend accepts only the machine's own sign-in key. A manually created key
+ * (`lody_token_`), a workspace service key (`lody_svc_`) or a Cloud Machine sign-in is
+ * always refused, so uninstall does not offer account removal for them.
+ */
+function keyThatCannotRemoveItself(token: string, userId: string): string | null {
+  if (token.startsWith('lody_token_')) return 'a manually created API key';
+  if (token.startsWith('lody_svc_')) return 'a workspace service key';
+  if (userId.startsWith('svc_ws_')) return 'a Cloud Machine key';
+  return null;
+}
+
+/**
+ * Production Convex hides a thrown `Unauthorized` as "Server Error"; a refused key is the
+ * expected reason there. Rate limits arrive as structured `ConvexError` data.
+ */
+export function describeDeregistrationFailure(error: unknown): string {
+  const data: unknown =
+    typeof error === 'object' && error !== null && 'data' in error ? error.data : undefined;
+  if (typeof data === 'object' && data !== null && 'code' in data && data.code === 'rate_limited') {
+    const seconds =
+      'retryAfterSeconds' in data && typeof data.retryAfterSeconds === 'number'
+        ? Math.max(1, Math.ceil(data.retryAfterSeconds))
+        : null;
+    return `Lody is limiting machine removals right now${seconds === null ? '' : `; try again in ${seconds} s`}. This machine's sign-in was still removed locally, so finish in the app. ${REMOVE_IN_APP}`;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/\bUnauthorized\b|\bServer Error\b/.test(message))
+    return "Lody no longer accepts this machine's credentials (already revoked in the app?). Remove it in Settings → Machines if it is still listed.";
+  return `Could not reach Lody (${message}); this machine is still listed in your Lody account. ${REMOVE_IN_APP}`;
+}
 
 export type WorktreeState = { dirty: boolean | null; unpushedCommits: number | null };
 
@@ -142,6 +177,8 @@ type Plan = {
   credentials: string[];
   machineName: string | null;
   credential: { token: string; machineId: string } | null;
+  /** Set when the sign-in key can never remove this machine from the account. */
+  unremovableKey: string | null;
   windowsPathAdded: boolean;
 };
 
@@ -160,6 +197,9 @@ async function buildPlan(ports: UninstallPorts): Promise<Plan> {
     machineName: credentials?.machine.machineName ?? null,
     credential: credentials
       ? { token: credentials.token, machineId: String(credentials.machine.machineId) }
+      : null,
+    unremovableKey: credentials
+      ? keyThatCannotRemoveItself(credentials.token, credentials.user.id)
       : null,
     windowsPathAdded,
   };
@@ -230,7 +270,7 @@ function purgeHint(ports: UninstallPorts): string {
 export type UninstallReport = {
   removed: string[];
   kept: string[];
-  account: 'removed' | 'failed' | 'not-requested' | 'not-applicable';
+  account: 'removed' | 'failed' | 'unsupported' | 'not-requested' | 'not-applicable';
   purged: boolean;
 };
 
@@ -285,8 +325,9 @@ export async function uninstallLody(
   if (options.purge && !(await confirmPurge(ports, risky)))
     throw new UninstallStoppedError('Cancelled. Nothing was changed.');
 
+  const accountRelevant = ports.product === 'cloud' && plan.credential !== null;
   let deregister = false;
-  if (ports.product === 'cloud' && plan.credential && !options.keepAccount) {
+  if (accountRelevant && !options.keepAccount && !plan.unremovableKey) {
     deregister =
       options.removeFromAccount === true ||
       (interactive &&
@@ -314,22 +355,24 @@ export async function uninstallLody(
       `Lody is still running (PID ${restarted.pid}), probably from another service. Stop it and rerun uninstall. Credentials and program files were not removed.`
     );
 
-  let account: UninstallReport['account'] =
-    ports.product === 'cloud' && plan.credential ? 'not-requested' : 'not-applicable';
+  let account: UninstallReport['account'] = accountRelevant ? 'not-requested' : 'not-applicable';
+  if (accountRelevant && !options.keepAccount && plan.unremovableKey) {
+    account = 'unsupported';
+    kept.push(
+      `Account: this machine signs in with ${plan.unremovableKey}, which cannot remove the machine from your account. ${REMOVE_IN_APP}`
+    );
+  }
   if (deregister && plan.credential) {
     print('Removing this machine from your Lody account...');
     const result = await ports
       .deregister(plan.credential)
       .catch((error: unknown): DeregistrationResult => ({
         status: 'failed',
-        reason: error instanceof Error ? error.message : String(error),
+        message: describeDeregistrationFailure(error),
       }));
     account = result.status;
     if (result.status === 'removed') removed.push(`Account: ${result.detail}`);
-    else
-      kept.push(
-        `Account: this machine is still listed in your Lody account (${result.reason}). Remove it in the Lody app: Settings → Machines → select this machine → Delete, and revoke its credentials there.`
-      );
+    else kept.push(`Account: ${result.message}`);
   }
 
   const shim = await ports.removeShim(plan.windowsPathAdded);
