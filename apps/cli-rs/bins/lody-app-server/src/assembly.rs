@@ -7,9 +7,7 @@ use crate::ports::{
 use crate::queue::{OutboundQueueConfig, ReplayRegistry};
 use crate::router::{AppServerState, ShutdownCoordinator};
 use async_trait::async_trait;
-use lody_agent::{
-    ManagedArtifactInstaller, SorbetControlPort, StdioAcpLauncher, UnavailableSorbetControl,
-};
+use lody_agent::SorbetControlPort;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, RemoteE2eeRpcEnvelope, VerifiedPrincipal,
 };
@@ -31,35 +29,25 @@ use lody_core::{
     LodyControlBackend, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile, StreamsTokenPort,
     WellKnownDiscoveryDoc,
 };
-use lody_engine::{
-    EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
-};
+use lody_engine::LoroEngineHub;
 use lody_env::HostEnv;
 use lody_ports::{
-    AutomationSandboxPort, AutomationStorePort, ClockPort, DataPlaneSyncPort,
-    GithubPollerClientPort, IdGeneratorPort, LoroPendingUserTurn, MachineAccessCheck,
-    MachineAccessDecision, MachineId, MachineIdentityPort, ManagedArtifactSource, PortError,
-    PortErrorKind, PortResult, PrPollerStorePort, PreviewCandidateRecord, ScheduleLedgerPort,
-    ScheduleRepoPort, SessionId, StorageLeaseMode, StorageLeasePort, StreamsSyncToken, UserId,
-    WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId,
+    MachineIdentityPort, PortError, PortErrorKind, PortResult, PreviewCandidateRecord, SessionId,
+    StorageLeaseMode, StreamsSyncToken, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
-use lody_runtime::{
-    DaemonDependencies, DaemonRuntime, E2eeWorkspaceTrustPort, HttpGithubPollerClient,
-    PortablePtyManager, UnavailableE2eeWorkspaceTrust,
-};
-use lody_sandbox::QuickJsAutomationSandbox;
-use lody_sqlite::{
-    FileStorageLease, LocalMachineIdentityStore, MachineIdentityConfig, SqliteAutomationStore,
-    SqliteDataLayout, SqlitePrPollerStore, SqliteScheduleLedgerStore, SqliteStore,
-};
-use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
+use lody_runtime::{DaemonRuntime, E2eeWorkspaceTrustPort};
+use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
 use loro_e2ee::{E2eeBackend, E2eeStore, LedgerVerifier, SqliteE2eeStore};
+#[cfg(test)]
 use loro_repo_client::loro_repo_types::{ClientEnvelope, KeyringSecretEnvelope, ServerMessage};
-use loro_repo_client::{ClientError, ClientOptions, RepoClient, RepoTransport};
+#[cfg(test)]
+use loro_repo_client::{ClientError, RepoTransport};
+use loro_repo_client::{ClientOptions, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -131,6 +119,8 @@ pub trait DaemonSubsystemFactory: Send + Sync {
 /// Configuration for building a real [`DaemonRuntime`] inside `lody-app-server`.
 pub struct DaemonSubsystemConfig {
     pub data_dir: PathBuf,
+    pub host_env: Option<HostEnv>,
+    pub has_isolated_backend_profile: bool,
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdGeneratorPort>,
     pub storage_lease_mode: StorageLeaseMode,
@@ -151,6 +141,8 @@ impl DaemonSubsystemConfig {
     ) -> Self {
         Self {
             data_dir,
+            host_env: None,
+            has_isolated_backend_profile: false,
             clock,
             ids,
             storage_lease_mode: StorageLeaseMode::OnlineHost,
@@ -180,151 +172,26 @@ impl LocalDaemonSubsystemFactory {
 #[async_trait]
 impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
     async fn start_daemon(&self) -> PortResult<(Arc<DaemonRuntime>, bool)> {
-        std::fs::create_dir_all(&self.config.data_dir).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!(
-                    "failed to create daemon data dir {}: {e}",
-                    self.config.data_dir.display()
-                ),
-                e,
-            )
-        })?;
-
-        let host_env = HostEnv::from_process()
-            .or_else(|_| {
-                let data_str = self.config.data_dir.to_string_lossy().into_owned();
-                HostEnv::from_lookup(|key| match key {
-                    lody_env::keys::LODY_DATA_DIR | lody_env::keys::HOME => Some(data_str.clone()),
-                    lody_env::keys::USER => Some("lody".to_string()),
-                    _ => None,
-                })
-            })
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e))?;
-
-        let lease_mode = self.config.storage_lease_mode;
-        let storage_lease = if self.config.use_storage_lease {
-            let locks_dir = host_env.locks_dir(&self.config.data_dir);
-            let wait_timeout = match lease_mode {
-                StorageLeaseMode::OnlineHost => Duration::from_secs(10),
-                StorageLeaseMode::StorageOnly => Duration::from_secs(5),
-            };
-            Some(Arc::new(FileStorageLease::acquire(
-                &locks_dir,
-                lease_mode,
-                wait_timeout,
-                self.config.clock.as_ref(),
-            )?) as Arc<dyn StorageLeasePort>)
-        } else {
-            None
-        };
-
-        let identity_store = Arc::new(
-            LocalMachineIdentityStore::new(MachineIdentityConfig {
-                data_dir: self.config.data_dir.clone(),
-                is_default_data_dir: false,
-                namespace: host_env.platform.namespace().to_string(),
-                user_identity: host_env.user_identity.clone(),
-                state_anchor_dir: host_env.state_anchor_dir.clone(),
-                platform: HostEnv::os_platform_tag(),
-            })
-            .with_clock(Arc::clone(&self.config.clock)),
+        let mut cfg = lody_entry::DaemonHostConfig::new(
+            self.config.data_dir.clone(),
+            Arc::clone(&self.config.clock),
+            Arc::clone(&self.config.ids),
         );
-        let machine_id = match &self.config.in_memory_hub {
-            Some(hub) => hub.machine_id().clone(),
-            None => identity_store.get_or_create_machine_id()?,
-        };
+        cfg.host_env = self.config.host_env.clone();
+        cfg.has_isolated_backend_profile = self.config.has_isolated_backend_profile;
+        cfg.storage_lease_mode = self.config.storage_lease_mode;
+        cfg.use_storage_lease = self.config.use_storage_lease;
+        cfg.default_cwd = Some(self.config.data_dir.clone());
+        cfg.enable_mcp_stdio_mount = false;
 
-        let artifact_source = match &host_env.runtime_base_url_override {
-            Some(url) => ManagedArtifactSource::Mirror {
-                base_url: url.clone(),
-            },
-            None => ManagedArtifactSource::PublicDefault {
-                base_url: "https://api.lody.ai".to_string(),
-            },
-        };
-        let repos_root = self.config.data_dir.join("repos");
-        let runtimes_root = self.config.data_dir.join("agent-binaries");
-        let default_cwd = self.config.data_dir.clone();
-        let shell_command = host_env.shell_command();
-        let current_exe = std::env::current_exe().ok();
-        let env_for_agents = host_env.clone();
-        let env_for_terminals = host_env.clone();
-
-        let diff_store = Arc::new(LocalTurnDiffStore::new(&self.config.data_dir));
-        let layout = SqliteDataLayout::with_machine_id(&self.config.data_dir, machine_id.0.clone());
-        let schedule_ledger = Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db())?)
-            as Arc<dyn ScheduleLedgerPort>;
-        let automation_store =
-            Arc::new(SqliteAutomationStore::new(layout.clone())) as Arc<dyn AutomationStorePort>;
-        let automation_sandbox = Arc::new(
-            QuickJsAutomationSandbox::default().with_clock(Arc::clone(&self.config.clock)),
-        ) as Arc<dyn AutomationSandboxPort>;
-        let pr_poller_store = Arc::new(SqlitePrPollerStore::open(layout.pr_poller_db())?)
-            as Arc<dyn PrPollerStorePort>;
-        let sqlite = Arc::new(SqliteStore::open(layout)?);
-        let engine_hub = match &self.config.in_memory_hub {
-            Some(hub) => Arc::clone(hub),
-            None => LoroEngineHub::open_dir(&self.config.data_dir, machine_id.clone())?,
-        };
-
-        let sorbet_control = self
-            .config
-            .sorbet_control
-            .clone()
-            .unwrap_or_else(|| Arc::new(UnavailableSorbetControl));
-        let e2ee_trust = self
-            .config
-            .e2ee_trust
-            .clone()
-            .unwrap_or_else(|| Arc::new(UnavailableE2eeWorkspaceTrust));
-
-        let runtime = DaemonRuntime::new(DaemonDependencies {
-            machine_id,
-            identity: identity_store,
-            default_cwd,
-            shell_command,
-            agent_env_builder: Arc::new(move |cmd| {
-                env_for_agents.agent_spawn_env(cmd, current_exe.as_deref())
-            }),
-            terminal_env_builder: Arc::new(move |sid| {
-                env_for_terminals.sanitized_terminal_env(sid)
-            }),
-            storage_lease_mode: lease_mode,
-            storage_lease,
-            engine: Arc::new(RepoEngineClient::new(Arc::clone(&engine_hub))),
-            history: Arc::new(RoostHistoryStore::new(Arc::clone(&engine_hub))),
-            inbox: sqlite,
-            projects: Arc::new(FlockProjectStore::local(Arc::clone(&engine_hub))),
-            schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&engine_hub)))
-                as Arc<dyn ScheduleRepoPort>,
-            schedule_ledger,
-            automation_store,
-            automation_sandbox,
-            pr_poller_store,
-            github_poller: Arc::new(
-                HttpGithubPollerClient::default()
-                    .with_proxy_url(host_env.https_proxy.clone())
-                    .with_clock(Arc::clone(&self.config.clock)),
-            ) as Arc<dyn GithubPollerClientPort>,
-            diff_store,
-            artifacts: Arc::new(
-                ManagedArtifactInstaller::with_install_root(artifact_source, runtimes_root)
-                    .with_proxy_url(host_env.https_proxy.clone())
-                    .with_effects(Arc::clone(&self.config.clock), Arc::clone(&self.config.ids)),
-            ),
-            acp: Arc::new(StdioAcpLauncher::new(host_env.max_concurrent_acp_starts)),
-            pty: Arc::new(PortablePtyManager::new()),
-            worktree: Arc::new(GitWorktreeManager::new(repos_root)),
-            backend: None,
-            clock: Arc::clone(&self.config.clock),
-            ids: Arc::clone(&self.config.ids),
-        })
-        .with_data_dir(self.config.data_dir.clone())
-        .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>)
-        .with_sorbet_control(sorbet_control)
-        .with_e2ee_trust(e2ee_trust)
-        .with_e2ee_remote_control(self.config.e2ee_remote_control_enabled);
+        let host = lody_entry::open_standard_daemon_host!(
+            config: cfg,
+            in_memory_hub: self.config.in_memory_hub.clone(),
+            sorbet_control: self.config.sorbet_control.clone(),
+            e2ee_trust: self.config.e2ee_trust.clone(),
+            e2ee_remote_control_enabled: self.config.e2ee_remote_control_enabled,
+        )?;
+        let (_machine_id, runtime, _service, _engine_hub) = host.into_parts();
 
         for ws in &self.config.mirror_workspaces {
             runtime.store_mirror_sink().register_workspace(ws.clone());
@@ -336,7 +203,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             Err(err) => return Err(err),
         };
 
-        Ok((Arc::new(runtime), sorbet_mirror_active))
+        Ok((runtime, sorbet_mirror_active))
     }
 }
 
@@ -577,63 +444,6 @@ impl DaemonAgentRunnerPort {
     }
 }
 
-fn require_non_empty_str<'a>(val: &'a Value, key: &str) -> PortResult<&'a str> {
-    val.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, format!("missing {key}")))
-}
-
-fn parse_turn_from_machine_rpc(params: &Value) -> PortResult<(SessionId, LoroPendingUserTurn)> {
-    let sid = require_non_empty_str(params, "sessionId")?.to_string();
-    let tid = require_non_empty_str(params, "userTurnId")?.to_string();
-    let input_cfg = params
-        .get("inputConfig")
-        .and_then(Value::as_object)
-        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing inputConfig"))?;
-    let prompt = input_cfg
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let input_blocks = input_cfg
-        .get("inputBlocks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok((
-        SessionId(sid),
-        LoroPendingUserTurn {
-            turn_id: tid,
-            user_id: params
-                .get("userId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            prompt,
-            input_blocks,
-            cli_type: input_cfg
-                .get("cliType")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            agent_type: input_cfg
-                .get("agentType")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            mode_id: input_cfg
-                .get("modeId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            model_id: input_cfg
-                .get("modelId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            config_option_values: BTreeMap::new(),
-            status: "pending".to_string(),
-        },
-    ))
-}
-
 #[async_trait]
 impl AgentRunnerPort for DaemonAgentRunnerPort {
     async fn machine_rpc(&self, params: MachineRpcParams) -> PortResult<MachineRpcResult> {
@@ -672,122 +482,16 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
                 .to_string(),
         );
 
-        let data = match params.method.trim() {
-            "machine/ping" => {
-                let request_id = params
-                    .params
-                    .get("requestId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ping");
-                json!({
-                    "kind": "machine/ping_response",
-                    "machineId": machine_id,
-                    "requestId": request_id,
-                    "ok": true,
-                })
-            }
-            "machine/status" => {
-                json!({
-                    "kind": "machine/status_response",
-                    "machineId": machine_id,
-                    "connected": status_view.connected,
-                    "capabilities": status_view.capabilities,
-                    "ok": true,
-                })
-            }
-            "session/live-status" => {
-                let sid_str = params
-                    .session_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        params
-                            .params
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .ok_or_else(|| {
-                        PortError::new(PortErrorKind::InvalidInput, "missing sessionId")
-                    })?;
-                let include_activity = params
-                    .params
-                    .get("includeActivity")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let live = runtime.session_live_status(
-                    &caller,
-                    &ws_id,
-                    &SessionId(sid_str.to_string()),
-                    include_activity,
-                )?;
-                json!({
-                    "kind": "session/live-status_response",
-                    "machineId": machine_id,
-                    "sessionId": sid_str,
-                    "state": live.state,
-                    "observedAtMs": live.observed_at_ms,
-                    "reason": live.reason,
-                    "activity": live.activity,
-                })
-            }
-            "session/dispatch-turn" => {
-                let (sid, turn) = parse_turn_from_machine_rpc(&params.params)?;
-                let turn_id = turn.turn_id.clone();
-                let disposition = runtime.dispatch_session_turn(&caller, &ws_id, &sid, turn)?;
-                json!({
-                    "kind": "session/dispatch-turn_response",
-                    "sessionId": sid.0,
-                    "userTurnId": turn_id,
-                    "accepted": true,
-                    "disposition": disposition,
-                })
-            }
-            "session/cancel" => {
-                let sid_str = params
-                    .session_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| params.params.get("sessionId").and_then(Value::as_str))
-                    .ok_or_else(|| {
-                        PortError::new(PortErrorKind::InvalidInput, "missing sessionId")
-                    })?;
-                let pause_inbox = params
-                    .params
-                    .get("pauseInbox")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                drop(
-                    runtime
-                        .execute_async(
-                            &caller,
-                            AppCommand::CancelSession {
-                                workspace_id: ws_id,
-                                session_id: SessionId(sid_str.to_string()),
-                                pause_inbox,
-                            },
-                        )
-                        .await?,
-                );
-                json!({
-                    "kind": "session/cancel_response",
-                    "sessionId": sid_str,
-                    "ok": true,
-                })
-            }
-            "machine/acp-binary-status" => {
-                let agent_type = require_non_empty_str(&params.params, "agentType")?;
-                let st = runtime.acp_binary_status(&caller, agent_type)?;
-                serde_json::to_value(st)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            }
-            other => {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    format!("unsupported machine/rpc method '{other}'"),
-                ));
-            }
-        };
+        let data = lody_entry::dispatch_machine_rpc_value(
+            runtime as Arc<dyn ApplicationService>,
+            &machine_id,
+            caller,
+            ws_id,
+            &params.method,
+            params.session_id.as_deref(),
+            &params.params,
+        )
+        .await?;
 
         Ok(MachineRpcResult { ok: true, data })
     }
@@ -1267,8 +971,10 @@ impl LodyControlBackend for LocalAppServerControlBackend {
     }
 }
 
+#[cfg(test)]
 struct DisconnectedRepoTransport;
 
+#[cfg(test)]
 #[async_trait]
 impl RepoTransport for DisconnectedRepoTransport {
     async fn send_request(&self, _env: &ClientEnvelope) -> Result<(), ClientError> {
@@ -1294,6 +1000,15 @@ impl RepoTransport for DisconnectedRepoTransport {
     async fn close(&self) -> Result<(), ClientError> {
         Ok(())
     }
+}
+
+/// Constructs a disconnected in-memory [`RepoClient`] strictly for `#[cfg(test)]` suites.
+#[cfg(test)]
+pub fn disconnected_repo_client_for_tests() -> Arc<RepoClient> {
+    RepoClient::new(
+        Box::new(DisconnectedRepoTransport),
+        ClientOptions::default(),
+    )
 }
 
 /// Real [`LodyClientPort`] wrapper combining [`LodyClientRuntime`] (`LoroE2eeRuntimeEngine` +
@@ -1630,14 +1345,49 @@ pub async fn build_assembled_server_state(
     let cas = Arc::new(CasStore::new(config.data_dir.join("cas"))?);
     let replays = Arc::new(ReplayRegistry::default());
 
+    let mut daemon_config = config.daemon_config;
     let host_bridge: Arc<dyn ClientHostBridge> =
         Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
-    let repo_client = config.repo_client.unwrap_or_else(|| {
-        RepoClient::new(
-            Box::new(DisconnectedRepoTransport),
-            ClientOptions::default(),
-        )
-    });
+    let repo_client = match config.repo_client {
+        Some(client) => client,
+        None => {
+            let engine_hub = match &daemon_config.in_memory_hub {
+                Some(hub) => Arc::clone(hub),
+                None => {
+                    let ctx =
+                        lody_entry::prepare_daemon_host_context(lody_entry::DaemonHostConfig {
+                            effective_data_dir: config.data_dir.clone(),
+                            host_env: daemon_config.host_env.clone(),
+                            has_isolated_backend_profile: daemon_config
+                                .has_isolated_backend_profile,
+                            backend: None,
+                            storage_lease_mode: daemon_config.storage_lease_mode,
+                            use_storage_lease: false,
+                            clock: Arc::clone(&config.clock),
+                            ids: Arc::clone(&config.ids),
+                            default_cwd: Some(config.data_dir.clone()),
+                            enable_mcp_stdio_mount: false,
+                        })?;
+                    let identity_store = LocalMachineIdentityStore::new(MachineIdentityConfig {
+                        data_dir: config.data_dir.clone(),
+                        is_default_data_dir: ctx.is_default_data_dir,
+                        namespace: ctx.host_env.platform.namespace().to_string(),
+                        user_identity: ctx.host_env.user_identity.clone(),
+                        state_anchor_dir: ctx.host_env.state_anchor_dir.clone(),
+                        platform: HostEnv::os_platform_tag(),
+                    })
+                    .with_clock(Arc::clone(&config.clock));
+                    let machine_id = identity_store.get_or_create_machine_id()?;
+                    let hub = LoroEngineHub::open_dir(&config.data_dir, machine_id)?;
+                    daemon_config.in_memory_hub = Some(Arc::clone(&hub));
+                    hub
+                }
+            };
+            engine_hub
+                .engine()
+                .connect_in_process(ClientOptions::default())
+        }
+    };
     let control_backend: Arc<dyn LodyControlBackend> =
         config
             .control_backend
@@ -1680,7 +1430,7 @@ pub async fn build_assembled_server_state(
     ));
 
     let daemon_factory: Arc<dyn DaemonSubsystemFactory> =
-        Arc::new(LocalDaemonSubsystemFactory::new(config.daemon_config));
+        Arc::new(LocalDaemonSubsystemFactory::new(daemon_config));
     let agent_subsystem = Arc::new(AgentSubsystemController::with_factory(daemon_factory));
     if config.initial_agent_subsystem_enabled {
         drop(

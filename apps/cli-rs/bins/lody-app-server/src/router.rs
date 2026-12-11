@@ -9,35 +9,36 @@ use crate::ports::{
     AppServerPorts, from_lody_client_event, from_lody_client_reply, to_lody_client_command,
 };
 use crate::queue::{
-    OutboundMessageSpec, OutboundQueue, OutboundQueueConfig, ReplayRegistry, RetainedReplaySession,
+    OutboundEnqueueError, OutboundMessageSpec, OutboundQueue, OutboundQueueConfig, ReplayRegistry,
+    ReplayedLogicalMessage, RetainedReplaySession,
 };
 use lody_app_protocol::{
-    APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, BinaryFrameKind, ClientExecuteParams,
-    ClientExecuteResult, ClientRole, ClientSubscribeEventsParams, ClientSubscribeEventsResult,
-    ClientUnsubscribeEventsResult, DaemonStartParams, DaemonStopParams,
-    DocBridgeApplyLocalUpdateParams, DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams,
-    DocBridgeCloseResult, DocBridgeOpenParams, DocBridgeOpenResult, DocBridgeSubscribeParams,
-    DocBridgeSubscribeResult, FileResolveLocalParams, HandshakePhase, HandshakeState,
-    HybridFrameHeader, InitializeParams, InitializedNotification, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES, METHOD_CLIENT_EVENT,
-    METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
-    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_OPEN,
-    METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL, METHOD_INITIALIZE,
-    METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
-    METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
-    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
-    METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams, McpListToolsParams,
-    PreviewEndpointReportParams, PreviewEndpointRevokeParams, PreviewEndpointStatusParams,
-    ProfileSwitchParams, ReassembledWireMessage, RequestId, RunnerInvocationScope,
-    RunnerMintTokenParams, RunnerMintTokenResult, ServerHandshakeInfo, ServerShutdownDisposition,
-    ServerShutdownParams, ServerShutdownResult, SessionCallToolParams, UiMintTokenParams,
-    UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrame, WireFrameKind, WirePriority,
+    APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
+    ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsResult,
+    DaemonStartParams, DaemonStopParams, DocBridgeApplyLocalUpdateParams,
+    DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
+    DocBridgeNeedsResyncNotification, DocBridgeOpenParams, DocBridgeOpenResult,
+    DocBridgeSubscribeParams, DocBridgeSubscribeResult, FileResolveLocalParams, HandshakePhase,
+    HandshakeState, HybridFrameHeader, InitializeParams, InitializedNotification,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES,
+    METHOD_CLIENT_EVENT, METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS,
+    METHOD_CLIENT_UNSUBSCRIBE_EVENTS, METHOD_DAEMON_START, METHOD_DAEMON_STATUS,
+    METHOD_DAEMON_STOP, METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE,
+    METHOD_DOC_BRIDGE_NEEDS_RESYNC, METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+    METHOD_FILE_RESOLVE_LOCAL, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY,
+    METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS,
+    METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS,
+    METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN,
+    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams,
+    McpListToolsParams, PreviewEndpointReportParams, PreviewEndpointRevokeParams,
+    PreviewEndpointStatusParams, ProfileSwitchParams, ReassembledWireMessage, RequestId,
+    RunnerInvocationScope, RunnerMintTokenParams, RunnerMintTokenResult, ServerHandshakeInfo,
+    ServerShutdownDisposition, ServerShutdownParams, ServerShutdownResult, SessionCallToolParams,
+    UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
     authorize_agent_runner_machine_rpc, authorize_role_method, authorize_ui_client_command,
-    authorize_wire_frame, error_codes, normalize_method_name,
+    authorize_wire_frame, error_codes,
 };
-use lody_ports::{PortError, PortErrorKind, PortResult};
+use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -149,7 +150,7 @@ pub struct ConnectionSession {
     desktop_epoch: Option<u64>,
     cas_refs_enabled: bool,
     graceful_closed: bool,
-    pending_replay: Vec<WireFrame>,
+    pending_replay: Vec<ReplayedLogicalMessage>,
     outbound: Arc<OutboundQueue>,
     client_event_sub: Option<JoinHandle<()>>,
     doc_subs: HashMap<String, JoinHandle<()>>,
@@ -202,8 +203,9 @@ impl ConnectionSession {
                 self.handshake.bound_role(),
                 self.client_instance_id.as_ref(),
             )
+            && role != ClientRole::DesktopHost
         {
-            let (next_seq_id, replay) = self.outbound.snapshot_replay_state();
+            let (next_seq_id, next_stream_id, replay) = self.outbound.snapshot_replay_state();
             self.server.replays.retain(
                 self.connection_id.clone(),
                 RetainedReplaySession {
@@ -211,9 +213,12 @@ impl ConnectionSession {
                     client_instance_id: instance_id.clone(),
                     runner_scope: self.runner_scope.clone(),
                     next_seq_id,
+                    next_stream_id,
                     replay,
                 },
             );
+        } else {
+            self.outbound.clear_replay();
         }
         self.outbound.close_now();
     }
@@ -407,7 +412,7 @@ impl ConnectionSession {
                 }
                 return ConnectionDirective::Continue;
             }
-            match self.server.cas.read_verified_blob(&cas_ref) {
+            match self.server.cas.consume_verified_blob_async(cas_ref).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if !correlation_id.is_empty() {
@@ -423,13 +428,26 @@ impl ConnectionSession {
         match msg.kind {
             WireFrameKind::DocLocalUpdate => {
                 let len = payload.len();
-                let doc_id = stream_key;
+                let workspace_id_raw = header.workspace_id.as_deref().unwrap_or("");
+                let (ws_id, doc_id, scoped_key) =
+                    match format_scoped_doc_key(workspace_id_raw, &stream_key) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            let req_id = if correlation_id.is_empty() {
+                                RequestId::Number(0)
+                            } else {
+                                RequestId::String(correlation_id)
+                            };
+                            self.send_port_err(req_id, &err);
+                            return ConnectionDirective::Continue;
+                        }
+                    };
                 let res = self
                     .server
                     .ports
                     .client_port
                     .doc_bridge()
-                    .apply_local_update(&doc_id, payload)
+                    .apply_local_update(&scoped_key, payload)
                     .await;
                 if !correlation_id.is_empty() {
                     let id = RequestId::String(correlation_id);
@@ -437,6 +455,7 @@ impl ConnectionSession {
                         Ok(()) => self.send_ok(
                             id,
                             &DocBridgeApplyLocalUpdateResult {
+                                workspace_id: ws_id,
                                 doc_id,
                                 applied_bytes: len,
                             },
@@ -502,9 +521,15 @@ impl ConnectionSession {
                 );
             }
             if !self.pending_replay.is_empty() {
-                let frames = std::mem::take(&mut self.pending_replay);
-                if let Err(busy) = self.outbound.enqueue_replayed_frames(frames) {
-                    self.outbound.notify_stream_overload(&busy);
+                let messages = std::mem::take(&mut self.pending_replay);
+                match self.outbound.enqueue_replayed_messages(messages) {
+                    Ok(()) => {}
+                    Err(OutboundEnqueueError::Busy(busy)) => {
+                        self.outbound.notify_stream_overload(&busy);
+                    }
+                    Err(OutboundEnqueueError::PayloadTooLarge(too_large)) => {
+                        self.outbound.notify_payload_too_large(&too_large);
+                    }
                 }
             }
             return ConnectionDirective::Continue;
@@ -553,6 +578,16 @@ impl ConnectionSession {
             let mut effective_conn_id = self.connection_id.clone();
 
             if let Some(resume_id) = init_params.resume_connection_id.as_deref() {
+                if peer.role == ClientRole::DesktopHost {
+                    self.send_port_err_p0(
+                        req.id,
+                        &PortError::new(
+                            PortErrorKind::Conflict,
+                            "DesktopHost role does not support connection resume",
+                        ),
+                    );
+                    return ConnectionDirective::Continue;
+                }
                 if !self.supports_binary {
                     self.send_port_err_p0(
                         req.id,
@@ -573,18 +608,22 @@ impl ConnectionSession {
                     }
                 };
                 let ack = init_params.last_ack_id.unwrap_or(0);
-                let frames = match retained.replay.drain_since(ack) {
-                    Ok(f) => f,
+                let messages = match retained.replay.drain_since(ack) {
+                    Ok(m) => m,
                     Err(err) => {
                         self.send_port_err_p0(req.id, &err);
                         return ConnectionDirective::Continue;
                     }
                 };
+                let frame_count: usize = messages.iter().map(|m| m.frames.len()).sum();
                 effective_conn_id = resume_id.to_string();
-                replayed_frames_count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
-                self.outbound
-                    .restore_replay_state(retained.next_seq_id, retained.replay);
-                pending_replay = frames;
+                replayed_frames_count = u32::try_from(frame_count).unwrap_or(u32::MAX);
+                self.outbound.restore_replay_state(
+                    retained.next_seq_id,
+                    retained.next_stream_id,
+                    retained.replay,
+                );
+                pending_replay = messages;
                 resumed = true;
             }
 
@@ -647,7 +686,7 @@ impl ConnectionSession {
                 return ConnectionDirective::Continue;
             };
 
-            let method = normalize_method_name(req.method.trim()).to_string();
+            let method = req.method.trim().to_string();
             if is_desktop_host_agent_subsystem_method(&method) {
                 if role != ClientRole::DesktopHost {
                     self.send_port_err(
@@ -686,6 +725,14 @@ impl ConnectionSession {
 
     async fn dispatch_desktop_host(&mut self, id: RequestId, method: &str, params: Value) {
         let epoch = self.desktop_epoch.unwrap_or(0);
+        if let Err(err) = self
+            .server
+            .coordinator
+            .require_active_host(epoch, &self.connection_id)
+        {
+            self.send_port_err_p0(id, &err);
+            return;
+        }
         match method {
             METHOD_PROFILE_SWITCH => {
                 let Ok(parsed) = parse_params::<ProfileSwitchParams>(&id, params, self) else {
@@ -783,15 +830,35 @@ impl ConnectionSession {
 
                 if self.server.shutdown.begin_shutdown_once() {
                     self.server.shutdown.stop_accepting();
+                    let drain_budget = parsed
+                        .drain_timeout_ms
+                        .map(std::time::Duration::from_millis)
+                        .unwrap_or_else(|| std::time::Duration::from_secs(3));
                     let mut flush_rx = self
                         .outbound
                         .enqueue_close_with_flush_signal(Some("server_shutdown".to_string()));
+                    let outbound = Arc::clone(&self.outbound);
                     let server = Arc::clone(&self.server);
                     tokio::spawn(async move {
-                        if flush_rx.wait_for(|flushed| *flushed).await.is_err() {
-                            lody_telemetry::tracing::debug!(
-                                "shutdown flush sender dropped; proceeding with shutdown"
-                            );
+                        match tokio::time::timeout(
+                            drain_budget,
+                            flush_rx.wait_for(|flushed| *flushed),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) => {
+                                lody_telemetry::tracing::debug!(
+                                    "shutdown flush sender dropped; proceeding with shutdown"
+                                );
+                            }
+                            Err(_) => {
+                                lody_telemetry::tracing::warn!(
+                                    drain_timeout_ms = drain_budget.as_millis() as u64,
+                                    "server/shutdown drain budget expired; forcing connection close"
+                                );
+                                outbound.close_now();
+                            }
                         }
                         server.shutdown.trigger_shutdown(parsed);
                     });
@@ -937,30 +1004,40 @@ impl ConnectionSession {
                     prev.abort();
                 }
                 let outbound = Arc::clone(&self.outbound);
+                let clock = Arc::clone(&self.server.ports.clock);
                 let since_seq = parsed.since_seq.unwrap_or(0);
                 let filters = parsed.filter_categories;
                 let handle = tokio::spawn(async move {
+                    let mut last_seq = since_seq;
                     loop {
                         match rx.recv().await {
                             Ok(event) => {
                                 if event.seq <= since_seq {
                                     continue;
                                 }
+                                last_seq = event.seq;
                                 let dto = from_lody_client_event(event);
                                 if !filters.is_empty() {
                                     let cat = match &dto.kind {
                                         lody_app_protocol::ClientEventKindDto::Catalog(_) => {
-                                            "catalog"
+                                            Some("catalog")
                                         }
                                         lody_app_protocol::ClientEventKindDto::Session(_) => {
-                                            "session"
+                                            Some("session")
                                         }
-                                        lody_app_protocol::ClientEventKindDto::E2ee(_) => "e2ee",
+                                        lody_app_protocol::ClientEventKindDto::E2ee(_) => {
+                                            Some("e2ee")
+                                        }
                                         lody_app_protocol::ClientEventKindDto::Status(_) => {
-                                            "status"
+                                            Some("status")
                                         }
+                                        lody_app_protocol::ClientEventKindDto::NeedsResync {
+                                            ..
+                                        } => None,
                                     };
-                                    if !filters.iter().any(|f| f == cat) {
+                                    if let Some(cat) = cat
+                                        && !filters.iter().any(|f| f == cat)
+                                    {
                                         continue;
                                     }
                                 }
@@ -970,21 +1047,43 @@ impl ConnectionSession {
                                             METHOD_CLIENT_EVENT,
                                             Some(note_val),
                                         ))
-                                    && let Err(busy) =
-                                        outbound.try_enqueue_message(OutboundMessageSpec {
-                                            priority: WirePriority::P1,
-                                            kind: WireFrameKind::RpcJson,
-                                            base_flags: 0,
-                                            stream_id: None,
-                                            header: None,
-                                            payload: &bytes,
-                                            record_in_replay: true,
-                                        })
                                 {
-                                    outbound.notify_stream_overload(&busy);
+                                    match outbound.try_enqueue_message(OutboundMessageSpec {
+                                        priority: WirePriority::P1,
+                                        kind: WireFrameKind::RpcJson,
+                                        base_flags: 0,
+                                        stream_id: None,
+                                        header: None,
+                                        payload: &bytes,
+                                        record_in_replay: true,
+                                        cas_lease: None,
+                                    }) {
+                                        Ok(()) => {}
+                                        Err(OutboundEnqueueError::Busy(busy)) => {
+                                            outbound.notify_stream_overload(&busy);
+                                        }
+                                        Err(OutboundEnqueueError::PayloadTooLarge(too_large)) => {
+                                            outbound.notify_payload_too_large(&too_large);
+                                        }
+                                    }
                                 }
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                let resync = lody_app_protocol::ClientEventDto {
+                                    seq: last_seq,
+                                    timestamp_ms: clock.now_epoch_ms(),
+                                    kind: lody_app_protocol::ClientEventKindDto::NeedsResync {
+                                        skipped_messages: skipped,
+                                        reason: "client event broadcast channel lagged".to_string(),
+                                    },
+                                };
+                                if let Ok(note_val) = serde_json::to_value(resync) {
+                                    outbound.enqueue_p0_notification(&JsonRpcNotification::new(
+                                        METHOD_CLIENT_EVENT,
+                                        Some(note_val),
+                                    ));
+                                }
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
@@ -1019,12 +1118,20 @@ impl ConnectionSession {
                 let Ok(parsed) = parse_params::<DocBridgeOpenParams>(&id, params, self) else {
                     return;
                 };
+                let (ws_id, doc_id, scoped_key) =
+                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            self.send_port_err(id, &err);
+                            return;
+                        }
+                    };
                 match self
                     .server
                     .ports
                     .client_port
                     .doc_bridge()
-                    .open_doc(&parsed.doc_id)
+                    .open_doc(&scoped_key)
                     .await
                 {
                     Ok(snapshot) => {
@@ -1036,11 +1143,12 @@ impl ConnectionSession {
                         let enqueue_res = if self.cas_refs_enabled
                             && byte_len >= self.server.cas_bypass_threshold_bytes
                         {
-                            match self.server.cas.write_blob(&snapshot) {
-                                Ok(cas_ref) => {
+                            match self.server.cas.write_blob_leased_async(snapshot).await {
+                                Ok((cas_ref, lease)) => {
                                     let hdr = HybridFrameHeader {
                                         correlation_id: Some(corr),
-                                        stream_key: Some(parsed.doc_id.clone()),
+                                        workspace_id: Some(ws_id.0.clone()),
+                                        stream_key: Some(doc_id.clone()),
                                         total_bytes: Some(byte_len as u64),
                                         priority: Some(WirePriority::P2),
                                         cas_ref: Some(cas_ref),
@@ -1054,6 +1162,7 @@ impl ConnectionSession {
                                         header: Some(hdr),
                                         payload: &[],
                                         record_in_replay: true,
+                                        cas_lease: Some(lease),
                                     })
                                 }
                                 Err(err) => {
@@ -1064,7 +1173,8 @@ impl ConnectionSession {
                         } else {
                             let hdr = HybridFrameHeader {
                                 correlation_id: Some(corr),
-                                stream_key: Some(parsed.doc_id.clone()),
+                                workspace_id: Some(ws_id.0.clone()),
+                                stream_key: Some(doc_id.clone()),
                                 total_bytes: Some(byte_len as u64),
                                 priority: Some(WirePriority::P2),
                                 ..HybridFrameHeader::default()
@@ -1077,6 +1187,7 @@ impl ConnectionSession {
                                 header: Some(hdr),
                                 payload: &snapshot,
                                 record_in_replay: true,
+                                cas_lease: None,
                             })
                         };
                         match enqueue_res {
@@ -1084,13 +1195,14 @@ impl ConnectionSession {
                                 self.send_ok(
                                     id,
                                     &DocBridgeOpenResult {
-                                        doc_id: parsed.doc_id,
+                                        workspace_id: ws_id,
+                                        doc_id,
                                         snapshot_bytes: byte_len,
-                                        binary_frame_kind: BinaryFrameKind::DocOpenSnapshot,
+                                        wire_frame_kind: WireFrameKind::DocOpenSnapshot,
                                     },
                                 );
                             }
-                            Err(busy) => {
+                            Err(OutboundEnqueueError::Busy(busy)) => {
                                 self.send_response_with_priority(
                                     WirePriority::P0,
                                     JsonRpcResponse::err(
@@ -1098,6 +1210,21 @@ impl ConnectionSession {
                                         error_codes::BUSY,
                                         busy.to_message(),
                                         Some(json!({ "code": "busy" })),
+                                    ),
+                                );
+                            }
+                            Err(OutboundEnqueueError::PayloadTooLarge(too_large)) => {
+                                self.send_response_with_priority(
+                                    WirePriority::P0,
+                                    JsonRpcResponse::err(
+                                        id,
+                                        error_codes::PAYLOAD_TOO_LARGE,
+                                        too_large.to_message(),
+                                        Some(json!({
+                                            "code": "payload_too_large",
+                                            "limitBytes": too_large.max_bytes,
+                                            "payloadBytes": too_large.payload_bytes,
+                                        })),
                                     ),
                                 );
                             }
@@ -1118,10 +1245,19 @@ impl ConnectionSession {
                 else {
                     return;
                 };
+                let (ws_id, doc_id, _scoped_key) =
+                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            self.send_port_err(id, &err);
+                            return;
+                        }
+                    };
                 self.send_ok(
                     id,
                     &DocBridgeApplyLocalUpdateResult {
-                        doc_id: parsed.doc_id,
+                        workspace_id: ws_id,
+                        doc_id,
                         applied_bytes: parsed.expected_bytes,
                     },
                 );
@@ -1137,12 +1273,20 @@ impl ConnectionSession {
                 let Ok(parsed) = parse_params::<DocBridgeSubscribeParams>(&id, params, self) else {
                     return;
                 };
+                let (ws_id, doc_id, scoped_key) =
+                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            self.send_port_err(id, &err);
+                            return;
+                        }
+                    };
                 let mut rx = match self
                     .server
                     .ports
                     .client_port
                     .doc_bridge()
-                    .subscribe_updates(&parsed.doc_id)
+                    .subscribe_updates(&scoped_key)
                     .await
                 {
                     Ok(rx) => rx,
@@ -1151,10 +1295,11 @@ impl ConnectionSession {
                         return;
                     }
                 };
-                if let Some(prev) = self.doc_subs.remove(&parsed.doc_id) {
+                if let Some(prev) = self.doc_subs.remove(&scoped_key) {
                     prev.abort();
                 }
-                let doc_id = parsed.doc_id.clone();
+                let ws_for_task = ws_id.clone();
+                let doc_id_for_task = doc_id.clone();
                 let outbound = Arc::clone(&self.outbound);
                 let cas = Arc::clone(&self.server.cas);
                 let cas_enabled = self.cas_refs_enabled;
@@ -1163,17 +1308,19 @@ impl ConnectionSession {
                     loop {
                         match rx.recv().await {
                             Ok(bytes) => {
-                                let prio = if bytes.len() > MAX_WIRE_FRAME_PAYLOAD_BYTES {
+                                let byte_len = bytes.len();
+                                let prio = if byte_len > MAX_WIRE_FRAME_PAYLOAD_BYTES {
                                     WirePriority::P2
                                 } else {
                                     WirePriority::P1
                                 };
-                                let res = if cas_enabled && bytes.len() >= cas_threshold {
-                                    match cas.write_blob(&bytes) {
-                                        Ok(cas_ref) => {
+                                let res = if cas_enabled && byte_len >= cas_threshold {
+                                    match cas.write_blob_leased_async(bytes).await {
+                                        Ok((cas_ref, lease)) => {
                                             let hdr = HybridFrameHeader {
-                                                stream_key: Some(doc_id.clone()),
-                                                total_bytes: Some(bytes.len() as u64),
+                                                workspace_id: Some(ws_for_task.0.clone()),
+                                                stream_key: Some(doc_id_for_task.clone()),
+                                                total_bytes: Some(byte_len as u64),
                                                 priority: Some(prio),
                                                 cas_ref: Some(cas_ref),
                                                 ..HybridFrameHeader::default()
@@ -1186,6 +1333,7 @@ impl ConnectionSession {
                                                 header: Some(hdr),
                                                 payload: &[],
                                                 record_in_replay: true,
+                                                cas_lease: Some(lease),
                                             })
                                         }
                                         Err(err) => {
@@ -1195,8 +1343,9 @@ impl ConnectionSession {
                                     }
                                 } else {
                                     let hdr = HybridFrameHeader {
-                                        stream_key: Some(doc_id.clone()),
-                                        total_bytes: Some(bytes.len() as u64),
+                                        workspace_id: Some(ws_for_task.0.clone()),
+                                        stream_key: Some(doc_id_for_task.clone()),
+                                        total_bytes: Some(byte_len as u64),
                                         priority: Some(prio),
                                         ..HybridFrameHeader::default()
                                     };
@@ -1208,22 +1357,43 @@ impl ConnectionSession {
                                         header: Some(hdr),
                                         payload: &bytes,
                                         record_in_replay: true,
+                                        cas_lease: None,
                                     })
                                 };
-                                if let Err(busy) = res {
-                                    outbound.notify_stream_overload(&busy);
+                                match res {
+                                    Ok(()) => {}
+                                    Err(OutboundEnqueueError::Busy(busy)) => {
+                                        outbound.notify_stream_overload(&busy);
+                                    }
+                                    Err(OutboundEnqueueError::PayloadTooLarge(too_large)) => {
+                                        outbound.notify_payload_too_large(&too_large);
+                                    }
                                 }
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                let resync = DocBridgeNeedsResyncNotification {
+                                    workspace_id: ws_for_task.clone(),
+                                    doc_id: doc_id_for_task.clone(),
+                                    skipped_messages: skipped,
+                                    reason: "doc update broadcast channel lagged".to_string(),
+                                };
+                                if let Ok(note_val) = serde_json::to_value(resync) {
+                                    outbound.enqueue_p0_notification(&JsonRpcNotification::new(
+                                        METHOD_DOC_BRIDGE_NEEDS_RESYNC,
+                                        Some(note_val),
+                                    ));
+                                }
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 });
-                self.doc_subs.insert(parsed.doc_id.clone(), handle);
+                self.doc_subs.insert(scoped_key, handle);
                 self.send_ok(
                     id,
                     &DocBridgeSubscribeResult {
-                        doc_id: parsed.doc_id,
+                        workspace_id: ws_id,
+                        doc_id,
                         subscribed: true,
                     },
                 );
@@ -1232,7 +1402,15 @@ impl ConnectionSession {
                 let Ok(parsed) = parse_params::<DocBridgeCloseParams>(&id, params, self) else {
                     return;
                 };
-                if let Some(prev) = self.doc_subs.remove(&parsed.doc_id) {
+                let (ws_id, doc_id, scoped_key) =
+                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            self.send_port_err(id, &err);
+                            return;
+                        }
+                    };
+                if let Some(prev) = self.doc_subs.remove(&scoped_key) {
                     prev.abort();
                 }
                 match self
@@ -1240,14 +1418,15 @@ impl ConnectionSession {
                     .ports
                     .client_port
                     .doc_bridge()
-                    .close_doc(&parsed.doc_id)
+                    .close_doc(&scoped_key)
                     .await
                 {
                     Ok(()) => self.send_ok_with_priority(
                         WirePriority::P0,
                         id,
                         &DocBridgeCloseResult {
-                            doc_id: parsed.doc_id,
+                            workspace_id: ws_id,
+                            doc_id,
                             closed: true,
                         },
                     ),
@@ -1625,6 +1804,31 @@ fn parse_params<T: DeserializeOwned>(
             None,
         ));
     })
+}
+
+fn format_scoped_doc_key(
+    workspace_id: &str,
+    doc_id: &str,
+) -> PortResult<(WorkspaceId, String, String)> {
+    let ws = workspace_id.trim();
+    let doc = doc_id.trim();
+    if ws.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "workspaceId must not be empty",
+        ));
+    }
+    if doc.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "docId must not be empty",
+        ));
+    }
+    Ok((
+        WorkspaceId(ws.to_string()),
+        doc.to_string(),
+        format!("ws::{ws}::{doc}"),
+    ))
 }
 
 fn map_port_error_code(kind: PortErrorKind) -> i64 {

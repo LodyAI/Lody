@@ -5,7 +5,8 @@ use lody_app_protocol::APP_PROTOCOL_VERSION;
 use lody_app_server::cli::{AppServerCli, AppServerCommand};
 use lody_app_server::lock::DataDirLock;
 use lody_app_server::transport::{
-    AppServerEndpointMetadata, ListenTarget, start_named_pipe_server, start_uds_server,
+    AppServerEndpointMetadata, ListenTarget, RunningAppServer, start_named_pipe_server,
+    start_uds_server,
 };
 use lody_app_server::{
     APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state,
@@ -60,22 +61,60 @@ async fn shutdown_agent_subsystem_with_timeout(state: &lody_app_server::router::
     let drain_timeout_ms = state
         .shutdown
         .shutdown_params()
-        .and_then(|p| p.drain_timeout_ms);
-    match drain_timeout_ms {
-        Some(ms) => {
-            if tokio::time::timeout(Duration::from_millis(ms), state.agent_subsystem.shutdown())
-                .await
-                .is_err()
-            {
-                lody_telemetry::tracing::warn!(
-                    drain_timeout_ms = ms,
-                    "agent_subsystem shutdown exceeded drain_timeout_ms; exiting"
-                );
+        .and_then(|p| p.drain_timeout_ms)
+        .unwrap_or(3_000);
+    if tokio::time::timeout(
+        Duration::from_millis(drain_timeout_ms),
+        state.agent_subsystem.shutdown(),
+    )
+    .await
+    .is_err()
+    {
+        lody_telemetry::tracing::warn!(
+            drain_timeout_ms,
+            "agent_subsystem shutdown exceeded drain_timeout_ms; exiting"
+        );
+    }
+}
+
+async fn run_server_until_exit(
+    mut server: RunningAppServer,
+    state: Arc<lody_app_server::router::AppServerState>,
+    descriptor_dir: &std::path::Path,
+    pid: u32,
+    data_dir_lock: DataDirLock,
+) -> ExitCode {
+    let mut rpc_shutdown = false;
+    let mut fatal_failure = false;
+    tokio::select! {
+        ctrl = tokio::signal::ctrl_c() => {
+            if let Err(err) = ctrl {
+                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
             }
         }
-        None => {
-            state.agent_subsystem.shutdown().await;
+        _ = state.shutdown.wait_for_shutdown() => {
+            rpc_shutdown = true;
         }
+        fatal = server.wait_fatal() => {
+            fatal_failure = true;
+            match fatal {
+                Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
+                None => eprintln!("app-server listener task stopped unexpectedly"),
+            }
+        }
+    }
+    AppServerEndpointMetadata::remove_if_pid(descriptor_dir, pid);
+    if rpc_shutdown || fatal_failure {
+        server.wait_for_exit().await;
+    } else {
+        server.shutdown().await;
+    }
+    shutdown_agent_subsystem_with_timeout(&state).await;
+    drop(data_dir_lock);
+    if fatal_failure {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -196,6 +235,7 @@ async fn main() -> ExitCode {
                 ids,
             );
             assembly_cfg.reverse_rpc_timeout = Duration::from_secs(10);
+            assembly_cfg.daemon_config.host_env = Some(host_env.clone());
             let state = match build_assembled_server_state(assembly_cfg).await {
                 Ok(st) => st,
                 Err(err) => {
@@ -246,26 +286,7 @@ async fn main() -> ExitCode {
                         socket = %path.display(),
                         "lody-app-server listening over raw Unix Domain Socket"
                     );
-                    let mut rpc_shutdown = false;
-                    tokio::select! {
-                        ctrl = tokio::signal::ctrl_c() => {
-                            if let Err(err) = ctrl {
-                                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
-                            }
-                        }
-                        _ = state.shutdown.wait_for_shutdown() => {
-                            rpc_shutdown = true;
-                        }
-                    }
-                    AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
-                    if rpc_shutdown {
-                        server.wait_for_exit().await;
-                    } else {
-                        server.shutdown().await;
-                    }
-                    shutdown_agent_subsystem_with_timeout(&state).await;
-                    drop(data_dir_lock);
-                    ExitCode::SUCCESS
+                    run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock).await
                 }
                 ListenTarget::NamedPipe(pipe_name) => {
                     let server = match start_named_pipe_server(&pipe_name, Arc::clone(&state)) {
@@ -297,26 +318,7 @@ async fn main() -> ExitCode {
                         pipe = %pipe_name,
                         "lody-app-server listening over raw Windows Named Pipe"
                     );
-                    let mut rpc_shutdown = false;
-                    tokio::select! {
-                        ctrl = tokio::signal::ctrl_c() => {
-                            if let Err(err) = ctrl {
-                                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
-                            }
-                        }
-                        _ = state.shutdown.wait_for_shutdown() => {
-                            rpc_shutdown = true;
-                        }
-                    }
-                    AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
-                    if rpc_shutdown {
-                        server.wait_for_exit().await;
-                    } else {
-                        server.shutdown().await;
-                    }
-                    shutdown_agent_subsystem_with_timeout(&state).await;
-                    drop(data_dir_lock);
-                    ExitCode::SUCCESS
+                    run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock).await
                 }
             }
         }

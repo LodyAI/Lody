@@ -400,6 +400,27 @@ impl DesktopHostCoordinator {
         }
     }
 
+    /// Ensures the caller `(epoch, connection_id)` is still the active `DesktopHost`.
+    pub fn require_active_host(&self, epoch: u64, connection_id: &str) -> PortResult<()> {
+        let guard = self.active_host.lock();
+        let Some(current) = guard.as_ref() else {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "no active DesktopHost lease for host control command",
+            ));
+        };
+        if current.epoch != epoch || current.connection_id != connection_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "stale DesktopHost lease: caller epoch={epoch} conn={connection_id}, active epoch={} conn={}",
+                    current.epoch, current.connection_id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Delivers a `JsonRpcResponse` received from `DesktopHost` to its waiting reverse-RPC caller.
     pub fn resolve_reverse_response(&self, host_epoch: u64, resp: JsonRpcResponse) -> bool {
         let active = {

@@ -4,10 +4,79 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Hard safety ceiling on a single CAS blob read into memory (64 MiB).
 pub const MAX_CAS_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
+/// RAII lease owning a temporary `0600` CAS blob file until consumed, acknowledged, or dropped.
+#[derive(Debug)]
+pub struct CasLease {
+    path: PathBuf,
+    disarmed: bool,
+}
+
+impl CasLease {
+    /// Wraps an already-verified CAS file path in an RAII deletion lease.
+    pub fn from_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            disarmed: false,
+        }
+    }
+
+    /// Returns the owned CAS file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Immediately deletes the leased CAS file and disarms the drop guard.
+    pub fn consume(mut self) {
+        remove_cas_file_if_exists(&self.path);
+        self.disarmed = true;
+    }
+
+    /// Releases ownership without deleting the underlying file.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for CasLease {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            remove_cas_file_if_exists(&self.path);
+        }
+    }
+}
+
+fn remove_cas_file_if_exists(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        lody_telemetry::tracing::debug!(
+            path = %path.display(),
+            error = %err,
+            "failed to remove leased CAS blob file"
+        );
+    }
+}
+
+fn sweep_orphan_cas_files(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            remove_cas_file_if_exists(&path);
+        }
+    }
+}
 
 /// Owner-only (`0600`) local Content-Addressed Storage (CAS) for bulk payloads (`> 1-4 MiB`).
 ///
@@ -47,6 +116,8 @@ impl CasStore {
                 e,
             )
         })?;
+        // Remove any orphaned CAS temp/blob files left behind by a previous crash.
+        sweep_orphan_cas_files(&canonical_root);
         Ok(Self {
             root_dir,
             canonical_root,
@@ -61,6 +132,13 @@ impl CasStore {
 
     /// Atomically writes `bytes` into an owner-only (`0600`) CAS blob file and returns its reference.
     pub fn write_blob(&self, bytes: &[u8]) -> PortResult<CasBlobRef> {
+        let (cas_ref, mut lease) = self.write_blob_leased(bytes)?;
+        lease.disarm();
+        Ok(cas_ref)
+    }
+
+    /// Atomically writes `bytes` into a unique `0600` CAS blob file owned by an RAII [`CasLease`].
+    pub fn write_blob_leased(&self, bytes: &[u8]) -> PortResult<(CasBlobRef, CasLease)> {
         let byte_length = u64::try_from(bytes.len())
             .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "CAS blob length overflow"))?;
         if byte_length > MAX_CAS_BLOB_BYTES {
@@ -71,7 +149,11 @@ impl CasStore {
         }
 
         let sha256 = hex::encode(Sha256::digest(bytes));
-        let dest = self.canonical_root.join(format!("{sha256}.blob"));
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dest = self
+            .canonical_root
+            .join(format!("{sha256}-{pid}-{seq}.blob"));
 
         // Ensure parent dir permissions are intact even if created earlier.
         if !self.root_dir.exists() {
@@ -80,10 +162,9 @@ impl CasStore {
             })?;
         }
 
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .canonical_root
-            .join(format!(".tmp-{sha256}-{}-{seq}", std::process::id()));
+            .join(format!(".tmp-{sha256}-{pid}-{seq}"));
 
         let write_res = write_atomic_private_file(&tmp_path, bytes);
         if let Err(err) = write_res {
@@ -108,16 +189,63 @@ impl CasStore {
             )
         })?;
 
-        Ok(CasBlobRef {
-            path: dest.to_string_lossy().into_owned(),
-            sha256,
-            byte_length,
+        let lease = CasLease::from_path(dest.clone());
+        Ok((
+            CasBlobRef {
+                path: dest.to_string_lossy().into_owned(),
+                sha256,
+                byte_length,
+            },
+            lease,
+        ))
+    }
+
+    /// Writes and fsyncs a leased CAS blob off the tokio async worker via `spawn_blocking`.
+    pub async fn write_blob_leased_async(
+        self: &Arc<Self>,
+        bytes: Vec<u8>,
+    ) -> PortResult<(CasBlobRef, Arc<CasLease>)> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let (cas_ref, lease) = store.write_blob_leased(&bytes)?;
+            Ok((cas_ref, Arc::new(lease)))
         })
+        .await
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("CAS write join error: {e}"),
+            )
+        })?
+    }
+
+    /// Reads, verifies, and deletes an authorized CAS blob off the tokio async worker via `spawn_blocking`.
+    pub async fn consume_verified_blob_async(
+        self: &Arc<Self>,
+        cas_ref: CasBlobRef,
+    ) -> PortResult<Vec<u8>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let (bytes, lease) = store.read_verified_blob_with_lease(&cas_ref)?;
+            lease.consume();
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("CAS read join error: {e}")))?
     }
 
     /// Strictly validates that `cas_ref` points inside the authorized CAS directory,
     /// is an owner-only regular file, matches `byteLength`, and passes SHA-256 verification.
     pub fn read_verified_blob(&self, cas_ref: &CasBlobRef) -> PortResult<Vec<u8>> {
+        let (bytes, mut lease) = self.read_verified_blob_with_lease(cas_ref)?;
+        lease.disarm();
+        Ok(bytes)
+    }
+
+    fn read_verified_blob_with_lease(
+        &self,
+        cas_ref: &CasBlobRef,
+    ) -> PortResult<(Vec<u8>, CasLease)> {
         validate_sha256_hex(&cas_ref.sha256)?;
         if cas_ref.byte_length > MAX_CAS_BLOB_BYTES {
             return Err(PortError::new(
@@ -223,7 +351,7 @@ impl CasStore {
             ));
         }
 
-        Ok(bytes)
+        Ok((bytes, CasLease::from_path(canonical)))
     }
 }
 
