@@ -63,7 +63,9 @@ npx lody start
 is not, it starts the device code flow right there: it opens the sign-in page in your browser (on a
 headless machine it prints the link instead) and waits until you finish, then goes into the
 background. This is also how you connect a remote machine — run it over SSH on a server, cloud VM, or
-another workstation and that machine shows up in your workspace.
+another workstation and that machine shows up in your workspace. You can also open **Settings** ->
+**Machines** -> **Add machine** for a one-time install command to run on the server; it needs no
+desktop app or Node.js there, and you can repeat it for each machine you add.
 
 The daemon brings the CLI back if it exits unexpectedly. If you cannot reach a browser at all, start
 it directly with `npx lody daemon start --auth <cli_token>`. You can view and generate a `cli_token`
