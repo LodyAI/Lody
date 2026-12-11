@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod acp_failure;
 pub mod attachments;
 pub mod backend;
 pub mod data_plane;
@@ -13,6 +14,7 @@ pub mod session_history;
 pub mod storage;
 pub mod workspace_bundle;
 
+pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use attachments::{
     LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,

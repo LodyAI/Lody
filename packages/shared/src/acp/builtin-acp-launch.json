@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "builtins": [
+    {
+      "agentType": "antigravity",
+      "kind": "managed-binary",
+      "adapterFile": null,
+      "runtimeName": "antigravity",
+      "overrideKey": "antigravityPath",
+      "exeEnvKey": null,
+      "defaultArgs": ["acp", "--process-per-session", "--disable-telemetry"],
+      "staticEnv": {
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
+      },
+      "authArgs": {
+        "login": ["acp", "--login", "--disable-telemetry"],
+        "status": null
+      }
+    },
+    {
+      "agentType": "kimi",
+      "kind": "managed-node-script",
+      "adapterFile": null,
+      "runtimeName": "kimi-code",
+      "overrideKey": "kimiPath",
+      "exeEnvKey": null,
+      "defaultArgs": ["acp"],
+      "staticEnv": {
+        "KIMI_CODE_NO_AUTO_UPDATE": "1"
+      },
+      "authArgs": {
+        "login": ["acp", "--login"],
+        "status": null
+      }
+    },
+    {
+      "agentType": "pi",
+      "kind": "managed-adapter-node",
+      "adapterFile": null,
+      "runtimeName": "pi",
+      "overrideKey": "piPath",
+      "exeEnvKey": "LODY_PI_PATH",
+      "defaultArgs": [],
+      "staticEnv": {},
+      "authArgs": null
+    },
+    {
+      "agentType": "codex",
+      "kind": "managed-with-adapter",
+      "adapterFile": "codex-acp.js",
+      "runtimeName": "codex",
+      "overrideKey": "codexPath",
+      "exeEnvKey": "CODEX_PATH",
+      "defaultArgs": [
+        "-c",
+        "shell_environment_policy.ignore_default_excludes=true",
+        "-c",
+        "features.goals=true"
+      ],
+      "staticEnv": {},
+      "authArgs": {
+        "login": ["login", "--device-auth"],
+        "status": ["login", "status"]
+      }
+    },
+    {
+      "agentType": "claude",
+      "kind": "managed-with-adapter",
+      "adapterFile": "claude-acp.js",
+      "runtimeName": "claude-code",
+      "overrideKey": "claudeCodeExecutable",
+      "exeEnvKey": "CLAUDE_CODE_EXECUTABLE",
+      "defaultArgs": [],
+      "staticEnv": {},
+      "authArgs": {
+        "login": ["auth", "login", "--claudeai"],
+        "status": ["auth", "status", "--json"]
+      }
+    },
+    {
+      "agentType": "grok",
+      "kind": "managed-with-adapter",
+      "adapterFile": "grok-acp.js",
+      "runtimeName": "grok-build",
+      "overrideKey": "grokPath",
+      "exeEnvKey": "GROK_PATH",
+      "defaultArgs": [],
+      "staticEnv": {
+        "GROK_DISABLE_AUTOUPDATER": "1"
+      },
+      "authArgs": {
+        "login": ["login", "--device-auth"],
+        "status": null
+      }
+    },
+    {
+      "agentType": "devin",
+      "kind": "managed-with-adapter",
+      "adapterFile": "devin-acp.js",
+      "runtimeName": "devin",
+      "overrideKey": "devinPath",
+      "exeEnvKey": "DEVIN_PATH",
+      "defaultArgs": [],
+      "staticEnv": {},
+      "authArgs": null
+    },
+    {
+      "agentType": "deepseek",
+      "kind": "deepseek-harness",
+      "adapterFile": "deepseek-acp.js",
+      "runtimeName": null,
+      "overrideKey": null,
+      "exeEnvKey": null,
+      "defaultArgs": [],
+      "staticEnv": {},
+      "authArgs": null
+    },
+    {
+      "agentType": "minimax",
+      "kind": "bundled-adapter-node",
+      "adapterFile": "minimax-acp.js",
+      "runtimeName": null,
+      "overrideKey": null,
+      "exeEnvKey": null,
+      "defaultArgs": [],
+      "staticEnv": {},
+      "authArgs": null
+    },
+    {
+      "agentType": "sorbet",
+      "kind": "sorbet-connector",
+      "adapterFile": "stdio-cli.js",
+      "runtimeName": null,
+      "overrideKey": null,
+      "exeEnvKey": null,
+      "packageName": "@sorbetai/acp",
+      "packageVersion": "0.1.0-alpha.43",
+      "defaultArgs": ["--no-session-title"],
+      "staticEnv": {
+        "SORBET_OBSERVABILITY_RECORDING": "false",
+        "SORBET_OBSERVABILITY_CONFIG": ""
+      },
+      "authArgs": null
+    },
+    {
+      "agentType": "bub",
+      "kind": "local-cli",
+      "command": "bub",
+      "adapterFile": null,
+      "runtimeName": null,
+      "overrideKey": null,
+      "exeEnvKey": null,
+      "defaultArgs": ["acp"],
+      "staticEnv": {},
+      "authArgs": null
+    },
+    {
+      "agentType": "dimcode",
+      "kind": "local-cli",
+      "command": "dimcode",
+      "adapterFile": null,
+      "runtimeName": null,
+      "overrideKey": null,
+      "exeEnvKey": null,
+      "defaultArgs": ["acp"],
+      "staticEnv": {
+        "DIMCODE_DISABLE_AUTOUPDATE": "1",
+        "DIMCODE_AUTOUPDATE": "0"
+      },
+      "authArgs": null
+    }
+  ]
+}

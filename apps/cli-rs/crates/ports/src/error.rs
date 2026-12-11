@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::acp_failure::AcpFailure;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
@@ -141,6 +142,8 @@ pub struct PortError {
     #[source]
     #[serde(skip)]
     pub source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    #[serde(skip)]
+    acp_failure: Option<Arc<AcpFailure>>,
 }
 
 impl PartialEq for PortError {
@@ -164,6 +167,7 @@ impl PortError {
             disposition,
             message: message.into(),
             source: None,
+            acp_failure: None,
         }
     }
 
@@ -174,6 +178,7 @@ impl PortError {
             disposition: code.default_disposition(),
             message: message.into(),
             source: None,
+            acp_failure: None,
         }
     }
 
@@ -188,6 +193,29 @@ impl PortError {
     {
         self.source = Some(Arc::new(err));
         self
+    }
+
+    pub(crate) fn with_source_arc(mut self, err: Arc<dyn std::error::Error + Send + Sync>) -> Self {
+        self.source = Some(err);
+        self
+    }
+
+    pub fn with_acp_failure(mut self, failure: AcpFailure) -> Self {
+        let arc = Arc::new(failure);
+        if self.source.is_none() {
+            self.source = Some(Arc::clone(&arc) as Arc<dyn std::error::Error + Send + Sync>);
+        }
+        self.acp_failure = Some(arc);
+        self
+    }
+
+    pub(crate) fn with_acp_failure_arc(mut self, failure: Arc<AcpFailure>) -> Self {
+        self.acp_failure = Some(failure);
+        self
+    }
+
+    pub fn acp_failure(&self) -> Option<&AcpFailure> {
+        self.acp_failure.as_deref()
     }
 
     pub fn from_source<E>(kind: PortErrorKind, message: impl Into<String>, err: E) -> Self

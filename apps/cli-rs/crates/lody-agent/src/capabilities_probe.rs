@@ -1,13 +1,13 @@
-use crate::launch_resolver::resolve_acp_launch;
+use crate::launch::{LaunchRequest, resolve as resolve_acp_launch};
 use crate::managed_runtime::InFlightRegistry;
 use crate::protocol::{
     ProtocolVersionCache, graceful_shutdown_child, negotiate_initialize_sync,
-    read_rpc_response_sync, write_jsonrpc_line,
+    read_rpc_response_sync, reply_method_not_found, write_jsonrpc_line,
 };
 use lody_ports::{
     AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpCommandSummary, AcpConfigOptionChoice,
-    AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary, AcpProtocolVersion, AgentConfigRecord,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    AcpConfigOptionSummary, AcpFailure, AcpModeSummary, AcpModelSummary, AcpPhase,
+    AcpProtocolVersion, AgentConfigRecord, ManagedArtifactSource,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -243,20 +243,26 @@ pub(crate) fn probe_acp_capabilities(
     config: &AgentConfigRecord,
     read_model_options: bool,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
-) -> PortResult<AcpCapabilityRefreshOutcome> {
-    let launch = resolve_acp_launch(
+) -> Result<AcpCapabilityRefreshOutcome, AcpFailure> {
+    let base_env = BTreeMap::new();
+    let launch_req = LaunchRequest::new(
         registry,
         source,
         install_root,
         proxy_url,
         config,
+        &base_env,
         on_progress,
-    )?;
+    );
+    let launch = resolve_acp_launch(&launch_req)?;
 
     let probe_workdir = tempfile::Builder::new()
         .prefix("lody-acp-capabilities-")
         .tempdir()
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        .map_err(|e| AcpFailure::TransportIo {
+            operation: "probe_tempdir".to_string(),
+            detail: e.to_string(),
+        })?;
 
     let mut cmd = Command::new(&launch.command);
     cmd.args(&launch.args)
@@ -275,13 +281,10 @@ pub(crate) fn probe_acp_capabilities(
             error = %e,
             "acp capabilities probe spawn failed"
         );
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!(
-                "Failed to spawn ACP probe '{}': {e}",
-                launch.command.display()
-            ),
-        )
+        AcpFailure::ProcessSpawn {
+            command: launch.command.to_string_lossy().into_owned(),
+            detail: format!("Failed to spawn ACP probe: {e}"),
+        }
     })?;
     let probe_stderr = child.stderr.take();
     let stderr_handle = probe_stderr.map(|err_pipe| {
@@ -298,14 +301,14 @@ pub(crate) fn probe_acp_capabilities(
         })
     });
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "acp probe stdin missing"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "acp probe stdout missing"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| AcpFailure::TransportIo {
+        operation: "acp_probe_stdin".to_string(),
+        detail: "acp probe stdin missing".to_string(),
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| AcpFailure::TransportIo {
+        operation: "acp_probe_stdout".to_string(),
+        detail: "acp probe stdout missing".to_string(),
+    })?;
     let mut reader = BufReader::new(stdout);
     let mut next_id = 1u64;
 
@@ -374,49 +377,70 @@ pub(crate) fn probe_acp_capabilities(
     }
 
     let mut advertised_commands = Vec::new();
-    let probe_res = read_rpc_response_sync(&mut reader, probe_id, |inbound| {
-        if inbound.get("method").and_then(Value::as_str) == Some("session/update")
-            && let Some(update) = inbound.pointer("/params/update")
-        {
-            let kind = update
-                .get("sessionUpdate")
-                .or_else(|| update.get("type"))
-                .and_then(Value::as_str);
-            if kind == Some("available_commands_update") {
-                let cmds = normalize_commands(update.get("availableCommands"));
-                if !cmds.is_empty() {
-                    advertised_commands = cmds;
+    let probe_res = read_rpc_response_sync(
+        &mut reader,
+        probe_id,
+        AcpPhase::CapabilitiesProbe,
+        |inbound| {
+            if inbound.get("method").and_then(Value::as_str) == Some("session/update")
+                && let Some(update) = inbound.pointer("/params/update")
+            {
+                let kind = update
+                    .get("sessionUpdate")
+                    .or_else(|| update.get("type"))
+                    .and_then(Value::as_str);
+                if kind == Some("available_commands_update") {
+                    let cmds = normalize_commands(update.get("availableCommands"));
+                    if !cmds.is_empty() {
+                        advertised_commands = cmds;
+                    }
                 }
+            } else if inbound.get("method").is_some() && inbound.get("id").is_some() {
+                reply_method_not_found(&mut stdin, inbound);
             }
-        }
-    });
+        },
+    );
 
     let session_resp = match probe_res {
         Ok(val) => val,
-        Err(Ok(rpc_err)) if rpc_err.code == -32000 => {
-            graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
-            return Ok(AcpCapabilityRefreshOutcome {
-                config_id: config.id.clone(),
-                cli_type: config.cli_type.clone(),
-                agent_type: config.agent_type.clone(),
-                success: false,
-                modes: Vec::new(),
-                models: Vec::new(),
-                config_options: Vec::new(),
-                observed_model_config_options: BTreeMap::new(),
-                available_commands: Vec::new(),
-                session_fork: negotiated.session_fork,
-                acknowledged_steer: negotiated.acknowledged_steer,
-                session_title: negotiated.session_set_title,
-                goal_actions: negotiated.goal_actions,
-                source_version: launch.source_version,
-                auth_required: true,
-                auth_methods: negotiated.auth_methods,
-                error: Some(rpc_err.message),
-            });
-        }
         Err(Ok(rpc_err)) => {
+            let probe_method = if use_options_probe {
+                "session/options"
+            } else {
+                "session/new"
+            };
+            let failure = AcpFailure::from_rpc_error(
+                probe_method,
+                rpc_err.code,
+                rpc_err.message.clone(),
+                rpc_err.data,
+            );
+            let is_auth = matches!(
+                failure,
+                AcpFailure::AuthRequired { .. } | AcpFailure::AgentRpc { code: -32000, .. }
+            );
             graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+            if is_auth {
+                return Ok(AcpCapabilityRefreshOutcome {
+                    config_id: config.id.clone(),
+                    cli_type: config.cli_type.clone(),
+                    agent_type: config.agent_type.clone(),
+                    success: false,
+                    modes: Vec::new(),
+                    models: Vec::new(),
+                    config_options: Vec::new(),
+                    observed_model_config_options: BTreeMap::new(),
+                    available_commands: Vec::new(),
+                    session_fork: negotiated.session_fork,
+                    acknowledged_steer: negotiated.acknowledged_steer,
+                    session_title: negotiated.session_set_title,
+                    goal_actions: negotiated.goal_actions,
+                    source_version: launch.source_version,
+                    auth_required: true,
+                    auth_methods: negotiated.auth_methods,
+                    error: Some(rpc_err.message),
+                });
+            }
             let stderr_tail = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
@@ -533,7 +557,7 @@ pub(crate) fn probe_acp_capabilities(
             if write_jsonrpc_line(&mut stdin, &sw_req).is_err() {
                 break;
             }
-            match read_rpc_response_sync(&mut reader, sw_id, |_| {}) {
+            match read_rpc_response_sync(&mut reader, sw_id, AcpPhase::ConfigOption, |_| {}) {
                 Ok(sw_resp) => {
                     let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
                     if !sw_opts.is_empty() {
