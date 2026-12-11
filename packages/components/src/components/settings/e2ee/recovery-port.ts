@@ -210,6 +210,8 @@ export type RecoveryWorkspaceStatus =
   | { readonly kind: 'notSet' }
   | { readonly kind: 'saved' }
   | { readonly kind: 'verified'; readonly update: number }
+  /** Its recovery device was revoked, so only replacing the whole backup covers it again. */
+  | { readonly kind: 'revoked' }
   | { readonly kind: 'unknown' };
 export type RecoveryPlan = {
   readonly hasVault: boolean;

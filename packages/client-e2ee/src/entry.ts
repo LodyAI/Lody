@@ -44,6 +44,7 @@ import {
 import type {
   E2eeAccountApprovalSession,
   E2eeAccountPairingRuntime,
+  E2eeManagementState,
   E2eeRuntimeFactory,
   E2eeWorkspaceRuntime,
   PlatformSessionState,
@@ -146,6 +147,8 @@ export interface PersonalEntryRecovery {
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['abandonRecovery']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['abandonRecovery']>>>;
+  /** The workspace's devices in this device's stored verified ledger, without a network read. */
+  ledgerDevices(workspaceId: string): Promise<E2eeManagementState['devices']>;
 }
 const recoveries = new WeakMap<E2eeWorkspaceRuntime, PersonalEntryRecovery>();
 /** Closed commands borrowing the application's existing identity owner. */
@@ -1487,7 +1490,10 @@ export function personalEntry(options: PersonalEntryOptions) {
     }
     const withTemporaryReader = async <A>(
       workspaceId: string,
-      work: (commands: PersonalRuntimeRecovery) => Effect.Effect<A, unknown>
+      work: (
+        commands: PersonalRuntimeRecovery,
+        runtime: E2eeWorkspaceRuntime
+      ) => Effect.Effect<A, unknown>
     ) => {
       const opened = await get(workspaceId);
       const commands = personalRuntimeRecovery(opened.runtime);
@@ -1497,7 +1503,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         await opened.runtime.open(workspaceId, undefined, opened.accountId, reader);
         check(opened.accountId);
         if (opened.entry.retired) throw fail('closed');
-        const result = await execute(work(commands));
+        const result = await execute(work(commands, opened.runtime));
         check(opened.accountId);
         if (opened.entry.retired) throw fail('closed');
         return result;
@@ -1533,6 +1539,13 @@ export function personalEntry(options: PersonalEntryOptions) {
       abandonRecovery: (workspaceId, input) =>
         withTemporaryReader(workspaceId, (commands) =>
           commands.abandonRecovery({ ...input, skipInitialRefresh: true })
+        ),
+      ledgerDevices: (workspaceId) =>
+        withTemporaryReader(workspaceId, (_commands, runtime) =>
+          Effect.map(
+            Effect.tryPromise(() => runtime.managementState!(workspaceId)),
+            (state) => state.devices
+          )
         ),
     });
     facades.set(session, facade);

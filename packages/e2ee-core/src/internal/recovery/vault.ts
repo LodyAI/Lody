@@ -506,6 +506,12 @@ const makeSession = Effect.fnUntraced(function* (input: {
     );
     if (outcome !== 'Committed') return yield* vaultError('conflict');
   });
+  /** Whether V still opens without the method being removed. Checked on the index that the
+   * removal replaces, so of two concurrent removals the second loses its index write. */
+  const opensWith = (remaining: Pick<IndexFields, 'passkeys' | 'password'>) =>
+    (remaining.passkeys?.length ?? 0) > 0 || remaining.password !== undefined
+      ? Effect.succeed(true)
+      : Effect.map(store.readEntry(vaultId, vaultId), (file) => file !== null);
   const reserve = Effect.fnUntraced(function* (
     candidate: RecoveryEntryReference,
     replace: boolean = false,
@@ -808,7 +814,8 @@ const makeSession = Effect.fnUntraced(function* (input: {
           );
         })
       ),
-    /** Remove the vault's password wrap: journal intent, commit index without it, then delete the wrap. */
+    /** Remove the vault's password wrap: journal intent, commit index without it, then delete
+     * the wrap. The last way to open V is refused as `last-method`. */
     removePassword: () =>
       ownedOperation(
         Effect.gen(function* () {
@@ -819,6 +826,10 @@ const makeSession = Effect.fnUntraced(function* (input: {
             const key = passwordRemovalKey(listed.entryId);
             const raw = yield* local.read(key);
             const existing = raw ? yield* attempt(() => decodePasswordRemoval(raw)) : null;
+            if (!(yield* opensWith({ passkeys: passkeysOf(before.value) }))) {
+              if (existing && !existing.done) yield* persist(key, raw, canonical({ done: true }));
+              return yield* vaultError('last-method');
+            }
             if (!existing || existing.done) {
               yield* persist(key, raw, canonical({ done: false }));
             }
@@ -932,7 +943,9 @@ const makeSession = Effect.fnUntraced(function* (input: {
       ),
     /** Remove a passkey: journal the intent, commit the index, then delete the wrap.
      * Removal stops future use only. If the delete fails, the journal keeps it
-     * unfinished, and a retry on this device completes it. An unlisted entry with no
+     * unfinished, and a retry on this device completes it. The last way to open V is
+     * refused as `last-method`, closing any intent left by an attempt that lost its index
+     * write. An unlisted entry with no
      * journaled intent is never deleted: it may be another device's candidate. */
     removePasskey: (entryId: string) =>
       ownedOperation(
@@ -945,6 +958,12 @@ const makeSession = Effect.fnUntraced(function* (input: {
             passkeys = passkeysOf(before.value),
             listed = passkeys.find((ref) => ref.entryId === entryId);
           if (listed) {
+            const remaining = passkeys.filter((ref) => ref.entryId !== entryId);
+            if (!(yield* opensWith({ passkeys: remaining, password: before.value.password }))) {
+              if (intent && !intent.done)
+                yield* persist(key, raw, canonical({ label: intent.label, done: true }));
+              return yield* vaultError('last-method');
+            }
             if (!intent || intent.done) {
               const next = canonical({ label: listed.label, done: false });
               yield* persist(key, raw, next);
@@ -953,7 +972,7 @@ const makeSession = Effect.fnUntraced(function* (input: {
             }
             yield* commitFields(before, {
               entries: before.value.entries,
-              passkeys: passkeys.filter((ref) => ref.entryId !== entryId),
+              passkeys: remaining,
               password: before.value.password,
               passwordGeneration: before.value.passwordGeneration,
             });

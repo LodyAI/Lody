@@ -773,6 +773,18 @@ export const restoreOutcome = (result: {
       : { outcome: 'Committed' }
     : { outcome: result.outcome };
 
+/** Run a recovery workflow again after `Conflict`. Core signs a new original only once the
+ * verified ledger shows another record at its position, and then needs another run. */
+export const retryDisplacedOriginal = <A extends { readonly outcome: string }, E, R>(
+  work: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> =>
+  Effect.gen(function* () {
+    let result = yield* work;
+    for (let retries = 0; retries < 3 && result.outcome === 'Conflict'; retries++)
+      result = yield* work;
+    return result;
+  });
+
 /**
  * Restore every workspace a vault covers and this account can name. The genesis comes
  * only from the authenticated package; ledger, checkpoint and key commitment are core's
@@ -844,10 +856,12 @@ export const restoreVaultWorkspaces = Effect.fnUntraced(function* (input: {
                   ),
               });
               const workflow = yield* makeWorkspaceRecovery(plan.workflow);
-              const result = yield* workflow.restoreFromRecovery({
-                personal: connected!.personal,
-                submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
-              });
+              const result = yield* retryDisplacedOriginal(
+                workflow.restoreFromRecovery({
+                  personal: connected!.personal,
+                  submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
+                })
+              );
               if (result.outcome === 'Committed') {
                 yield* connected!.adopt(connected!.recovered());
                 yield* marker.finish(result.partialEpochKey);

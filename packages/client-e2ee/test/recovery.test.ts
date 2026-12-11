@@ -175,6 +175,7 @@ it('reads the recovery status in two round trips, each sent as one concurrent gr
       restore: unexpected,
       setup: unexpected,
       revokeOtherRecoveryDevices: unexpected,
+      ledgerDevices: async () => [],
       abandonRecovery: unexpected,
     },
   });
@@ -230,6 +231,7 @@ for (const surface of ['vault', 'workspaces'] as const) {
         revokeOtherRecoveryDevices: async () => {
           throw new Error('unexpected revoke');
         },
+        ledgerDevices: async () => [],
         abandonRecovery: async () => {
           throw new Error('unexpected abandon');
         },
@@ -381,6 +383,7 @@ it('bounds hung vault and workspace recovery RPCs at 90s while preserving 30s Un
         },
         setup: async () => ({ outcome: 'Committed', recoverable: true }),
         revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+        ledgerDevices: async () => [],
         abandonRecovery: async () => ({ outcome: 'Committed' }),
       },
     });
@@ -756,6 +759,7 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
         calls.push(`revoke:${input.vault.vaultId}`);
         return { outcome: 'Committed' };
       },
+      ledgerDevices: async () => [],
       abandonRecovery: async (_ws, input) => {
         calls.push(`abandon:${input.vaultId}`);
         return { outcome: 'Committed' };
@@ -889,6 +893,7 @@ it('reports shell-vault replacingMethods all-false for abandon, infers passkey r
         return { outcome: 'Committed', recoverable: true };
       },
       revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      ledgerDevices: async () => [],
       abandonRecovery: async (_ws, input) => {
         abandonedVaults.push(input.vaultId);
         return { outcome: 'Committed' };
@@ -986,6 +991,7 @@ it('commits an empty rev-0 index on 0-covered-workspaces file replacement so Con
       },
       setup: async () => ({ outcome: 'Committed', recoverable: true }),
       revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      ledgerDevices: async () => [],
       abandonRecovery: async () => ({ outcome: 'Committed' }),
     },
   });
