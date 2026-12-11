@@ -23,7 +23,10 @@ export function MachineExecutionApprovals({ machineId }: { machineId: MachineId 
   const [state, setState] = useState<ExecutionApprovals | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(async () => {
-    if (!runtime) return;
+    if (!runtime || runtime.contentMode !== 'e2ee') {
+      setState(null);
+      return;
+    }
     try {
       const { approvals } = await controlMachineAgents(runtime, machineId, { action: 'approvals' });
       setState(approvals ?? { awaiting: [], approved: [] });
