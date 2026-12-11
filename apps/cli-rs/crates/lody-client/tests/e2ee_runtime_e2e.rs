@@ -883,6 +883,15 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         .expect("sealing unlocked after sync_envelopes");
 
     // 5. Rewrap KEK (Red Line 1) + Lock / Unlock.
+    let genesis_bytes: [u8; 32] = hex::decode(&genesis_hash)
+        .expect("genesis hex")
+        .try_into()
+        .expect("32B");
+    let admin_scope = CustodyScope {
+        server_id: ServerId::official_cloud().as_str().to_string(),
+        group_id: genesis_bytes,
+    };
+    let expected_old_key_id = loro_e2ee::scoped_kek_key_id("e2ee-dek-v1", &admin_scope);
     let rewrapped = exec_e2ee(&admin, &ws, "rewrap_kek", json!({ "newKeyId": "kek-v2" }))
         .await
         .expect("rewrap_kek");
@@ -891,7 +900,7 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         admin_kek
             .deleted
             .lock()
-            .contains(&(ws.0.clone(), "e2ee-dek-v1".to_string()))
+            .contains(&(ws.0.clone(), expected_old_key_id))
     );
 
     let locked = exec_e2ee(&admin, &ws, "lock", json!({}))
@@ -949,7 +958,12 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
     let unlock_after_wipe = exec_e2ee(&peer, &ws, "unlock", json!({}))
         .await
         .expect_err("unlock after wipe fails closed");
-    assert_eq!(unlock_after_wipe.kind, PortErrorKind::NotFound);
+    assert_eq!(unlock_after_wipe.kind, PortErrorKind::Forbidden);
+    assert!(
+        unlock_after_wipe
+            .message
+            .starts_with(E2EE_REASON_PENDING_WIPE)
+    );
 
     // 7. Red Line 3: Append signed DeclareCapabilities([1, 2, 99]) record -> Admin sync_ledger emits upgrade_required!
     let gid_bytes: [u8; 32] = hex::decode(&genesis_hash)
@@ -1339,6 +1353,31 @@ async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_a
         .as_str()
         .expect("genesisHash")
         .to_string();
+
+    // A second live instance sharing the same store unlocks while healthy.
+    let (concurrent_inst, _, _) = make_client_with_store_and_kek(
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        Arc::clone(&kek),
+        Arc::clone(&store),
+    );
+    concurrent_inst
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-rt8-concurrent"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start concurrent");
+    exec_e2ee(
+        &concurrent_inst,
+        &ws,
+        "unlock",
+        json!({ "genesisHash": genesis_hash }),
+    )
+    .await
+    .expect("concurrent unlock while healthy");
     let gid_bytes: [u8; 32] = hex::decode(&genesis_hash)
         .expect("hex")
         .try_into()
@@ -1419,6 +1458,43 @@ async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_a
     assert!(post_wipe.custody_blob.is_empty());
     assert!(post_wipe.ledger_checkpoint_cbor.is_empty());
     assert!(post_wipe.safety_flags.pending_wipe.is_none());
+    assert_eq!(
+        post_wipe.safety_flags.wiped_reason,
+        Some(WipeReason::DeviceRevoked)
+    );
+    assert_eq!(
+        post_wipe.safety_flags.effective_wipe_reason(),
+        Some(WipeReason::DeviceRevoked)
+    );
+
+    // Concurrent live instance immediately detects the `wiped_reason` tombstone as revoked.
+    let concurrent_status = exec_e2ee(&concurrent_inst, &ws, "get_state", json!({}))
+        .await
+        .expect("concurrent get_state after peer wipe");
+    assert_eq!(concurrent_status["phase"], "revoked");
+    assert_eq!(concurrent_status["revoked"], true);
+    assert_eq!(concurrent_status["wipeReason"], "device_revoked");
+    assert_eq!(concurrent_status["locked"], true);
+    assert_eq!(concurrent_status["sealingHeld"], true);
+    assert_eq!(concurrent_status["receivingHeld"], true);
+    let concurrent_read_err = concurrent_inst
+        .e2ee_engine()
+        .open_inbound_bytes(&ws, &[])
+        .await
+        .expect_err("concurrent open_inbound_bytes blocked after peer wipe");
+    assert_eq!(concurrent_read_err.kind, PortErrorKind::Forbidden);
+    assert!(concurrent_read_err.message.starts_with(E2EE_REASON_REVOKED));
+    let concurrent_write_err = concurrent_inst
+        .e2ee_engine()
+        .seal_outbound_bytes(&ws, b"secret")
+        .await
+        .expect_err("concurrent seal_outbound_bytes blocked after peer wipe");
+    assert_eq!(concurrent_write_err.kind, PortErrorKind::Forbidden);
+    assert!(
+        concurrent_write_err
+            .message
+            .starts_with(E2EE_REASON_REVOKED)
+    );
 
     // Client state transitions deterministically to explicit `revoked` and blocks content I/O.
     let status = exec_e2ee(&restarted, &ws, "get_state", json!({}))
