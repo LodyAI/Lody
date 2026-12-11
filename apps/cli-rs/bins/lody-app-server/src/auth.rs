@@ -476,23 +476,24 @@ impl DesktopHostCoordinator {
 
     /// Dispatches a Server->Client request to the currently active `DesktopHost` and awaits its correlated response.
     pub async fn send_reverse_request(&self, method: &str, params: Value) -> PortResult<Value> {
-        let host = {
-            let guard = self.active_host.lock();
-            guard.as_ref().map(Arc::clone)
-        }
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                "no active DesktopHost connected to handle host reverse request",
-            )
-        })?;
-
-        let seq = host.next_reverse_seq.fetch_add(1, Ordering::SeqCst);
-        let req_id = RequestId::String(format!("srv-{}-{seq}", host.epoch));
-        let req = JsonRpcRequest::new(req_id.clone(), method, Some(params));
-
         let (tx, rx) = oneshot::channel();
-        host.pending_reverse_rpcs.lock().insert(req_id.clone(), tx);
+        let (host, req_id, req) = {
+            let guard = self.active_host.lock();
+            let host = guard.as_ref().map(Arc::clone).ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "no active DesktopHost connected to handle host reverse request",
+                )
+            })?;
+            let seq = host.next_reverse_seq.fetch_add(1, Ordering::SeqCst);
+            let req_id = RequestId::String(format!("srv-{}-{seq}", host.epoch));
+            let req = JsonRpcRequest::new(req_id.clone(), method, Some(params));
+            // Insert waiter while still holding active_host lock (same lock order as
+            // deactivate_host_if_epoch) so host preemption/deactivation cannot clear old
+            // waiters before this entry is inserted.
+            host.pending_reverse_rpcs.lock().insert(req_id.clone(), tx);
+            (host, req_id, req)
+        };
 
         if let Err(err) = host
             .outbound_queue

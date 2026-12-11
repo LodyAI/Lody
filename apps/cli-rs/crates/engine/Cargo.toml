@@ -8,7 +8,6 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
-ed25519-dalek.workspace = true
 flock-rs.workspace = true
 hex.workspace = true
 lody-ports.workspace = true

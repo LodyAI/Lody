@@ -1,11 +1,7 @@
 #![forbid(unsafe_code)]
 
-use lody_ports::{EpochMs, ErrorDisposition, PortError, PortErrorKind, PortResult};
+use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde::{Deserialize, Serialize};
-
-pub const CLOUD_SYNC_BASE_BACKOFF_MS: u64 = 500;
-pub const CLOUD_SYNC_MAX_BACKOFF_MS: u64 = 30_000;
-pub const CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -16,11 +12,9 @@ pub enum CloudSyncPhase {
         remote_machine_name: Option<String>,
         meta_offset: String,
     },
-    LiveSyncing {
+    Live {
         remote_machine_name: Option<String>,
-        token_expires_at_ms: u64,
-        backoff_ms: u64,
-        consecutive_failures: u32,
+        meta_offset: String,
     },
     AuthRevoked {
         reason: String,
@@ -36,15 +30,12 @@ pub enum CloudSyncEffect {
     StartLiveStreams {
         meta_offset: String,
     },
-    RefreshAuthToken,
-    ScheduleReconnect {
-        delay_ms: u64,
-    },
-    StopSync {
-        reason: String,
-    },
 }
 
+/// Pure bootstrap FSM managing `Unbootstrapped -> BootstrappingMeta -> MetaBootstrapped -> Live`.
+///
+/// Post-bootstrap auth refresh and per-stream exponential backoff live in `cloud_link::AuthCell`
+/// and `cloud_link::StreamBackoff` so individual streams never overwrite each other's backoff.
 #[derive(Debug, Clone)]
 pub struct CloudSyncMachine {
     phase: CloudSyncPhase,
@@ -71,17 +62,19 @@ impl CloudSyncMachine {
         matches!(self.phase, CloudSyncPhase::AuthRevoked { .. })
     }
 
+    /// Starts meta bootstrap if currently [`CloudSyncPhase::Unbootstrapped`].
+    ///
+    /// Idempotent when bootstrap is already in progress or [`CloudSyncPhase::Live`].
     pub fn begin_bootstrap(&mut self) -> PortResult<Vec<CloudSyncEffect>> {
         match &self.phase {
             CloudSyncPhase::Unbootstrapped => {
                 self.phase = CloudSyncPhase::BootstrappingMeta;
                 Ok(vec![CloudSyncEffect::FetchMetaBootstrap])
             }
+            CloudSyncPhase::BootstrappingMeta
+            | CloudSyncPhase::MetaBootstrapped { .. }
+            | CloudSyncPhase::Live { .. } => Ok(Vec::new()),
             CloudSyncPhase::AuthRevoked { reason } => Err(PortError::auth_revoked(reason.clone())),
-            _ => Err(PortError::new(
-                PortErrorKind::Conflict,
-                "cloud sync bootstrap already started",
-            )),
         }
     }
 
@@ -106,133 +99,50 @@ impl CloudSyncMachine {
             CloudSyncPhase::AuthRevoked { reason } => Err(PortError::auth_revoked(reason.clone())),
             _ => Err(PortError::new(
                 PortErrorKind::Conflict,
-                "cannot register local machine before bootstrapping remote meta",
+                "cannot complete meta bootstrap from current sync phase",
             )),
         }
     }
 
-    pub fn on_local_machine_registered(
-        &mut self,
-        token_expires_at_ms: u64,
-    ) -> PortResult<Vec<CloudSyncEffect>> {
+    pub fn on_local_machine_registered(&mut self) -> PortResult<Vec<CloudSyncEffect>> {
         let current = std::mem::replace(&mut self.phase, CloudSyncPhase::Unbootstrapped);
         match current {
             CloudSyncPhase::MetaBootstrapped {
                 remote_machine_name,
                 meta_offset,
             } => {
-                self.phase = CloudSyncPhase::LiveSyncing {
+                self.phase = CloudSyncPhase::Live {
                     remote_machine_name,
-                    token_expires_at_ms,
-                    backoff_ms: CLOUD_SYNC_BASE_BACKOFF_MS,
-                    consecutive_failures: 0,
+                    meta_offset: meta_offset.clone(),
                 };
                 Ok(vec![CloudSyncEffect::StartLiveStreams { meta_offset }])
+            }
+            CloudSyncPhase::AuthRevoked { reason } => {
+                self.phase = CloudSyncPhase::AuthRevoked {
+                    reason: reason.clone(),
+                };
+                Err(PortError::auth_revoked(reason))
             }
             other => {
                 self.phase = other;
                 Err(PortError::new(
                     PortErrorKind::Conflict,
-                    "cannot enter live syncing before meta bootstrap and machine registration",
+                    "cannot transition to live sync before meta bootstrap",
                 ))
             }
         }
     }
 
-    pub fn on_stream_connected(&mut self) {
-        if let CloudSyncPhase::LiveSyncing {
-            backoff_ms,
-            consecutive_failures,
-            ..
-        } = &mut self.phase
-        {
-            *backoff_ms = CLOUD_SYNC_BASE_BACKOFF_MS;
-            *consecutive_failures = 0;
-        }
-    }
-
-    pub fn on_token_tick(&self, now: EpochMs) -> Vec<CloudSyncEffect> {
-        if let CloudSyncPhase::LiveSyncing {
-            token_expires_at_ms,
-            ..
-        } = self.phase
-            && now
-                .as_u64()
-                .saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS)
-                >= token_expires_at_ms
-        {
-            return vec![CloudSyncEffect::RefreshAuthToken];
-        }
-        Vec::new()
-    }
-
-    pub fn on_token_refreshed(&mut self, new_expires_at_ms: u64) {
-        if let CloudSyncPhase::LiveSyncing {
-            token_expires_at_ms,
-            backoff_ms,
-            consecutive_failures,
-            ..
-        } = &mut self.phase
-        {
-            *token_expires_at_ms = new_expires_at_ms;
-            *backoff_ms = CLOUD_SYNC_BASE_BACKOFF_MS;
-            *consecutive_failures = 0;
-        }
-    }
-
-    pub fn on_stream_error(&mut self, err: &PortError, now: EpochMs) -> Vec<CloudSyncEffect> {
+    /// Resets transient bootstrap failures back to [`CloudSyncPhase::Unbootstrapped`] so callers
+    /// can retry, or transitions to [`CloudSyncPhase::AuthRevoked`] on permanent revocation.
+    pub fn on_bootstrap_failed(&mut self, err: &PortError) {
         if err.disposition.is_auth_revoked() {
-            let reason = err.message.clone();
             self.phase = CloudSyncPhase::AuthRevoked {
-                reason: reason.clone(),
+                reason: err.message.clone(),
             };
-            return vec![CloudSyncEffect::StopSync { reason }];
+        } else if !matches!(self.phase, CloudSyncPhase::Live { .. }) {
+            self.phase = CloudSyncPhase::Unbootstrapped;
         }
-
-        if let CloudSyncPhase::AuthRevoked { reason } = &self.phase {
-            return vec![CloudSyncEffect::StopSync {
-                reason: reason.clone(),
-            }];
-        }
-
-        let mut effects = Vec::new();
-        let delay_ms = match &mut self.phase {
-            CloudSyncPhase::LiveSyncing {
-                token_expires_at_ms,
-                backoff_ms,
-                consecutive_failures,
-                ..
-            } => {
-                if now
-                    .as_u64()
-                    .saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS)
-                    >= *token_expires_at_ms
-                {
-                    effects.push(CloudSyncEffect::RefreshAuthToken);
-                }
-                let shift = (*consecutive_failures).min(6);
-                let exp_delay = CLOUD_SYNC_BASE_BACKOFF_MS
-                    .saturating_mul(1u64 << shift)
-                    .min(CLOUD_SYNC_MAX_BACKOFF_MS);
-                *consecutive_failures = consecutive_failures.saturating_add(1);
-                let chosen = match err.disposition {
-                    ErrorDisposition::Retryable {
-                        retry_after_ms: Some(ms),
-                    } => ms.max(100),
-                    _ => exp_delay,
-                };
-                *backoff_ms = chosen;
-                chosen
-            }
-            _ => match err.disposition {
-                ErrorDisposition::Retryable {
-                    retry_after_ms: Some(ms),
-                } => ms.max(100),
-                _ => CLOUD_SYNC_BASE_BACKOFF_MS,
-            },
-        };
-        effects.push(CloudSyncEffect::ScheduleReconnect { delay_ms });
-        effects
     }
 }
 
@@ -241,7 +151,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bootstrap_ordering_invariant_forbids_registration_before_meta_bootstrap() {
+    fn bootstrap_ordering_idempotent_and_retryable_on_transient_failure() {
         let mut fsm = CloudSyncMachine::new();
         assert_eq!(fsm.phase(), &CloudSyncPhase::Unbootstrapped);
 
@@ -250,16 +160,20 @@ mod tests {
             .expect_err("cannot register before begin_bootstrap");
         assert_eq!(err.kind, PortErrorKind::Conflict);
 
-        let err2 = fsm
-            .on_local_machine_registered(100_000)
-            .expect_err("cannot enter live syncing from unbootstrapped");
-        assert_eq!(err2.kind, PortErrorKind::Conflict);
-
         assert_eq!(
             fsm.begin_bootstrap().expect("begin"),
             vec![CloudSyncEffect::FetchMetaBootstrap]
         );
-        assert_eq!(fsm.phase(), &CloudSyncPhase::BootstrappingMeta);
+        // Repeated begin_bootstrap is idempotent.
+        assert!(fsm.begin_bootstrap().expect("idempotent begin").is_empty());
+
+        // Transient bootstrap failure resets cleanly to Unbootstrapped for retry.
+        fsm.on_bootstrap_failed(&PortError::retryable("503", None));
+        assert_eq!(fsm.phase(), &CloudSyncPhase::Unbootstrapped);
+        assert_eq!(
+            fsm.begin_bootstrap().expect("retry begin"),
+            vec![CloudSyncEffect::FetchMetaBootstrap]
+        );
 
         let reg_fx = fsm
             .on_meta_bootstrapped(Some("  Cloud Box  ".to_string()), "00042".to_string())
@@ -271,86 +185,23 @@ mod tests {
             }]
         );
 
-        let live_fx = fsm
-            .on_local_machine_registered(200_000)
-            .expect("registered");
+        let live_fx = fsm.on_local_machine_registered().expect("registered");
         assert_eq!(
             live_fx,
             vec![CloudSyncEffect::StartLiveStreams {
                 meta_offset: "00042".to_string(),
             }]
         );
-    }
+        assert!(matches!(fsm.phase(), CloudSyncPhase::Live { .. }));
+        assert!(fsm.begin_bootstrap().expect("live begin").is_empty());
 
-    #[test]
-    fn retryable_errors_apply_exponential_backoff_and_retry_after_override() {
-        let mut fsm = CloudSyncMachine::new();
-        fsm.begin_bootstrap().expect("begin");
-        fsm.on_meta_bootstrapped(None, "0".to_string())
-            .expect("meta");
-        fsm.on_local_machine_registered(1_000_000).expect("live");
-
-        let e1 = PortError::retryable("temporary 503", None);
-        assert_eq!(
-            fsm.on_stream_error(&e1, EpochMs(10_000)),
-            vec![CloudSyncEffect::ScheduleReconnect { delay_ms: 500 }]
-        );
-        assert_eq!(
-            fsm.on_stream_error(&e1, EpochMs(10_500)),
-            vec![CloudSyncEffect::ScheduleReconnect { delay_ms: 1_000 }]
-        );
-        assert_eq!(
-            fsm.on_stream_error(&e1, EpochMs(11_500)),
-            vec![CloudSyncEffect::ScheduleReconnect { delay_ms: 2_000 }]
-        );
-
-        let rate_limited = PortError::retryable("rate limited", Some(4_500));
-        assert_eq!(
-            fsm.on_stream_error(&rate_limited, EpochMs(13_500)),
-            vec![CloudSyncEffect::ScheduleReconnect { delay_ms: 4_500 }]
-        );
-
-        assert_eq!(
-            fsm.on_token_tick(EpochMs(950_000)),
-            vec![CloudSyncEffect::RefreshAuthToken]
-        );
-        fsm.on_stream_connected();
-        assert_eq!(
-            fsm.on_stream_error(&e1, EpochMs(20_000)),
-            vec![CloudSyncEffect::ScheduleReconnect { delay_ms: 500 }]
-        );
-    }
-
-    #[test]
-    fn auth_revoked_terminates_fail_closed() {
-        let mut fsm = CloudSyncMachine::new();
-        fsm.begin_bootstrap().expect("begin");
-        fsm.on_meta_bootstrapped(None, "0".to_string())
-            .expect("meta");
-        fsm.on_local_machine_registered(1_000_000).expect("live");
-
-        let auth_err = PortError::auth_revoked("cli token revoked");
-        let fx = fsm.on_stream_error(&auth_err, EpochMs(50_000));
-        assert_eq!(
-            fx,
-            vec![CloudSyncEffect::StopSync {
-                reason: "cli token revoked".to_string(),
-            }]
-        );
+        fsm.on_bootstrap_failed(&PortError::auth_revoked("revoked"));
         assert!(fsm.is_revoked());
         assert_eq!(
-            fsm.phase(),
-            &CloudSyncPhase::AuthRevoked {
-                reason: "cli token revoked".to_string(),
-            }
-        );
-
-        let follow_up = fsm.on_stream_error(&PortError::retryable("net", None), EpochMs(51_000));
-        assert_eq!(
-            follow_up,
-            vec![CloudSyncEffect::StopSync {
-                reason: "cli token revoked".to_string(),
-            }]
+            fsm.begin_bootstrap()
+                .expect_err("revoked blocks bootstrap")
+                .kind,
+            PortErrorKind::Unauthorized
         );
     }
 }

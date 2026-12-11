@@ -1,13 +1,11 @@
 use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
-use crate::intent::{
-    E2EE_INTENT_KIND_MACHINE_INPUT, E2EE_INTENT_KIND_SCHEDULE_DECLARATION, ExecutionIntentInput,
-    canonical_schedule_digest, canonical_turn_content_digest, hex_decode_exact, hex_encode,
-    sign_execution_intent, verify_execution_intent,
+use crate::session_loro::{
+    list_session_meta_fields, read_session_meta_fields, write_session_meta_entry,
 };
 use lody_ports::{
-    EnginePort, EpochKeyMaterial, LocalProjectId, LoroMetaSessionInfo, MachineId,
-    MachineSignTurnRequest, MachineSignedTurnIntent, PortError, PortErrorKind, PortResult,
-    QueuedDraftItem, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId, UserId, WorkspaceId,
+    EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
+    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
+    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnId, UserId, WorkspaceId,
     WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
@@ -20,9 +18,35 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Upper-layer ECDSA-P384 `ExecutionIntentV2` authority injected into [`RepoEngineClient`].
+pub trait ExecutionIntentAuthority: Send + Sync {
+    fn sign_machine_turn_intent(
+        &self,
+        request: &MachineSignTurnRequest,
+    ) -> PortResult<MachineSignedTurnIntent>;
+
+    fn sign_schedule_authorization(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        definition_fingerprint: &str,
+        target_machine_id: &str,
+        message_id: &str,
+    ) -> PortResult<String>;
+
+    fn verify_schedule_authorization(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        definition_fingerprint: &str,
+        stored_record: &Value,
+    ) -> PortResult<bool>;
+}
+
 pub struct RepoEngineClient {
     hub: Arc<LoroEngineHub>,
     socket_path: Option<PathBuf>,
+    intent_authority: Option<Arc<dyn ExecutionIntentAuthority>>,
 }
 
 fn session_doc_room(session_id: &SessionId) -> RoomKey {
@@ -33,36 +57,83 @@ fn schedule_doc_room(schedule_id: &str) -> RoomKey {
     RoomKey::doc(format!("schedule-{schedule_id}"))
 }
 
-fn meta_info_to_snapshot(
+fn meta_fields_to_snapshot(
     workspace_id: &WorkspaceId,
-    info: LoroMetaSessionInfo,
+    session_id: &str,
+    fields: &serde_json::Map<String, Value>,
 ) -> SessionMetaSnapshot {
-    let status = if info.is_archived {
+    let str_field = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let is_archived = fields
+        .get("isArchived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status = if is_archived {
         SessionRunStatus::Archived
     } else {
-        SessionRunStatus::Idle
+        match fields
+            .get("status")
+            .and_then(|v| v.get("type").or(Some(v)))
+            .and_then(Value::as_str)
+        {
+            Some("preparing") => SessionRunStatus::Preparing,
+            Some("running") => SessionRunStatus::Running,
+            Some("settling") => SessionRunStatus::Settling,
+            Some("archived") => SessionRunStatus::Archived,
+            _ => SessionRunStatus::Idle,
+        }
     };
+    let local_project_id = fields
+        .get("project")
+        .filter(|p| {
+            p.get("kind")
+                .or_else(|| p.get("type"))
+                .and_then(Value::as_str)
+                == Some("local")
+        })
+        .and_then(|p| p.get("localProjectId").or_else(|| p.get("id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| LocalProjectId(s.to_string()));
+    let linked_pull_requests = fields
+        .get("linkedPullRequests")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<Vec<SessionPullRequestLink>>(v).ok())
+        .unwrap_or_default();
+    let root_session_id = str_field("rootSessionId").unwrap_or_else(|| session_id.to_string());
+    let queued_count = fields
+        .get("queuedCount")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
     SessionMetaSnapshot {
         workspace_id: workspace_id.clone(),
-        session_id: SessionId(info.session_id.clone()),
-        root_session_id: SessionId(info.session_id),
-        owner_user_id: UserId(
-            info.owner_user_id
-                .unwrap_or_else(|| "local-host".to_string()),
-        ),
-        owner_machine_id: MachineId(info.machine_id),
+        session_id: SessionId(session_id.to_string()),
+        root_session_id: SessionId(root_session_id),
+        owner_user_id: UserId(str_field("userId").unwrap_or_else(|| "local-host".to_string())),
+        owner_machine_id: MachineId(str_field("machineId").unwrap_or_default()),
         deleted: false,
-        local_project_id: info.local_project_id.map(LocalProjectId),
-        base_branch: None,
-        title: None,
+        local_project_id,
+        base_branch: str_field("baseBranch"),
+        title: str_field("title"),
         status,
-        queue_paused: false,
-        queued_count: 0,
-        agent_config_id: info.agent_config_id,
-        agent_config_fingerprint: None,
-        latest_user_msg_id: info.latest_user_msg_id.map(TurnId),
-        last_handled_user_msg_id: info.last_handled_user_msg_id.map(TurnId),
-        linked_pull_requests: Vec::new(),
+        queue_paused: fields
+            .get("queuePaused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        queued_count,
+        agent_config_id: str_field("agentConfigId"),
+        agent_config_fingerprint: str_field("agentConfigFingerprint"),
+        latest_user_msg_id: str_field("latestUserMsgId").map(TurnId),
+        last_handled_user_msg_id: str_field("lastHandledUserMsgId").map(TurnId),
+        linked_pull_requests,
     }
 }
 
@@ -78,11 +149,17 @@ impl RepoEngineClient {
         Self {
             hub,
             socket_path: None,
+            intent_authority: None,
         }
     }
 
     pub fn with_socket_path(mut self, socket_path: Option<PathBuf>) -> Self {
         self.socket_path = socket_path;
+        self
+    }
+
+    pub fn with_intent_authority(mut self, authority: Arc<dyn ExecutionIntentAuthority>) -> Self {
+        self.intent_authority = Some(authority);
         self
     }
 
@@ -133,32 +210,25 @@ impl RepoEngineClient {
         target_machine_id: &str,
         message_id: &str,
     ) -> PortResult<()> {
-        let Some((signing_key, genesis)) = self.hub.workspace_signing_key(workspace_id) else {
+        let Some(authority) = &self.intent_authority else {
             return Err(PortError::capability_unavailable(
                 "e2eeScheduleAuthorization",
             ));
         };
-        let digest = canonical_schedule_digest(definition_fingerprint);
-        let sig = sign_execution_intent(
-            &signing_key,
-            &ExecutionIntentInput {
-                kind: E2EE_INTENT_KIND_SCHEDULE_DECLARATION,
-                genesis: &genesis,
-                workspace_id: &workspace_id.0,
-                target_machine_id,
-                scope: schedule_id,
-                message_id,
-                content_digest: &digest,
-            },
+        let e2ee_intent = authority.sign_schedule_authorization(
+            workspace_id,
+            schedule_id,
+            definition_fingerprint,
+            target_machine_id,
+            message_id,
         )?;
-        let signer_hex = hex_encode(signing_key.verifying_key().as_bytes());
         let record = json!({
             "scheduleId": schedule_id,
             "definitionFingerprint": definition_fingerprint,
+            "kind": "definition",
             "targetMachineId": target_machine_id,
             "messageId": message_id,
-            "signerPubkeyHex": signer_hex,
-            "signatureHex": hex_encode(&sig),
+            "e2eeIntent": e2ee_intent,
         });
         let room = schedule_doc_room(schedule_id);
         let roots = BTreeMap::from([(
@@ -235,90 +305,125 @@ impl EnginePort for RepoEngineClient {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>> {
-        if let Some(val) = self.hub.flock_get_optional(
-            workspace_id,
-            &RoomKey::meta(),
-            &["session", &session_id.0],
-        )? {
-            let meta = serde_json::from_value::<SessionMetaSnapshot>(val)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            return Ok(Some(meta));
-        }
-        let Some(info) =
-            crate::session_loro::read_session_meta_entry(&self.hub, workspace_id, &session_id.0)?
-        else {
+        let Some(fields) = read_session_meta_fields(&self.hub, workspace_id, &session_id.0)? else {
             return Ok(None);
         };
-        Ok(Some(meta_info_to_snapshot(workspace_id, info)))
+        Ok(Some(meta_fields_to_snapshot(
+            workspace_id,
+            &session_id.0,
+            &fields,
+        )))
     }
 
     fn list_session_metas(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Vec<SessionMetaSnapshot>> {
-        let rows = self
-            .hub
-            .flock_scan_prefix(workspace_id, &RoomKey::meta(), &["session"])?;
-        let mut by_id = std::collections::BTreeMap::new();
-        for (_k, val) in rows {
-            if let Ok(meta) = serde_json::from_value::<SessionMetaSnapshot>(val) {
-                by_id.insert(meta.session_id.0.clone(), meta);
-            }
-        }
-        let meta_room = RoomKey::meta();
-        if let Ok(existence_rows) = self.hub.flock_scan_prefix(workspace_id, &meta_room, &["e"]) {
-            for (key, val) in existence_rows {
-                if key.len() == 2
-                    && let Some(sid) = key[1].strip_prefix("session-")
-                    && val.as_bool() == Some(true)
-                    && !by_id.contains_key(sid)
-                    && let Ok(Some(info)) =
-                        crate::session_loro::read_session_meta_entry(&self.hub, workspace_id, sid)
-                {
-                    by_id.insert(sid.to_string(), meta_info_to_snapshot(workspace_id, info));
-                }
-            }
-        }
-        Ok(by_id.into_values().collect())
+        Ok(list_session_meta_fields(&self.hub, workspace_id)?
+            .into_iter()
+            .map(|(sid, fields)| meta_fields_to_snapshot(workspace_id, &sid, &fields))
+            .collect())
     }
 
     fn upsert_session_meta(&self, meta: &SessionMetaSnapshot) -> PortResult<()> {
-        let val = serde_json::to_value(meta)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        self.hub.flock_put(
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "machineId".to_string(),
+            Value::String(meta.owner_machine_id.0.clone()),
+        );
+        fields.insert(
+            "userId".to_string(),
+            Value::String(meta.owner_user_id.0.clone()),
+        );
+        fields.insert(
+            "rootSessionId".to_string(),
+            Value::String(meta.root_session_id.0.clone()),
+        );
+        if let Some(pid) = &meta.local_project_id {
+            fields.insert(
+                "project".to_string(),
+                json!({
+                    "kind": "local",
+                    "localProjectId": pid.0,
+                }),
+            );
+        }
+        fields.insert(
+            "baseBranch".to_string(),
+            meta.base_branch
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        fields.insert(
+            "title".to_string(),
+            meta.title
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        let status_type = match meta.status {
+            SessionRunStatus::Idle => "idle",
+            SessionRunStatus::Preparing => "preparing",
+            SessionRunStatus::Running => "running",
+            SessionRunStatus::Settling => "settling",
+            SessionRunStatus::Archived => "archived",
+        };
+        fields.insert("status".to_string(), json!({ "type": status_type }));
+        fields.insert(
+            "isArchived".to_string(),
+            Value::Bool(matches!(meta.status, SessionRunStatus::Archived)),
+        );
+        fields.insert("queuePaused".to_string(), Value::Bool(meta.queue_paused));
+        fields.insert("queuedCount".to_string(), json!(meta.queued_count));
+        fields.insert(
+            "agentConfigId".to_string(),
+            meta.agent_config_id
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        fields.insert(
+            "agentConfigFingerprint".to_string(),
+            meta.agent_config_fingerprint
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        fields.insert(
+            "latestUserMsgId".to_string(),
+            meta.latest_user_msg_id
+                .as_ref()
+                .map(|id| Value::String(id.0.clone()))
+                .unwrap_or(Value::Null),
+        );
+        fields.insert(
+            "lastHandledUserMsgId".to_string(),
+            meta.last_handled_user_msg_id
+                .as_ref()
+                .map(|id| Value::String(id.0.clone()))
+                .unwrap_or(Value::Null),
+        );
+        fields.insert(
+            "linkedPullRequests".to_string(),
+            serde_json::to_value(&meta.linked_pull_requests)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+        );
+        write_session_meta_entry(
+            &self.hub,
             &meta.workspace_id,
-            &RoomKey::meta(),
-            &["session", &meta.session_id.0],
-            &val,
+            &meta.session_id.0,
+            !meta.deleted,
+            &fields,
         )
     }
 
     fn promote_next_queued_draft(
         &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
     ) -> PortResult<Option<QueuedDraftItem>> {
-        let room = session_doc_room(session_id);
-        let items = self.read_session_mq(workspace_id, &room)?;
-        let Some(first) = items.into_iter().next() else {
-            return Ok(None);
-        };
-        let patch = JsonPatch::from(vec![JsonOp::ArrSplice {
-            path: JsonPath::from(vec![PathSeg::Key("mq".to_string())]),
-            at: 0,
-            del: 1,
-            items: Vec::new(),
-        }]);
-        drop(self.hub.execute(ClientRequest::DocApplyPatch {
-            namespace: workspace_id.0.clone(),
-            room,
-            patch: WirePatch(patch),
-            writer: None,
-            precondition: None,
-            root_containers: session_root_containers(),
-            doc_schema: None,
-        })?);
-        Ok(Some(first))
+        Err(PortError::capability_unavailable("promoteNextQueuedDraft"))
     }
 
     fn set_message_queue_paused(
@@ -365,27 +470,10 @@ impl EnginePort for RepoEngineClient {
         &self,
         request: &MachineSignTurnRequest,
     ) -> PortResult<MachineSignedTurnIntent> {
-        let Some((signing_key, genesis)) = self.hub.workspace_signing_key(&request.workspace_id)
-        else {
+        let Some(authority) = &self.intent_authority else {
             return Err(PortError::capability_unavailable("e2eeMachineInputSigning"));
         };
-        let digest = canonical_turn_content_digest(request);
-        let sig = sign_execution_intent(
-            &signing_key,
-            &ExecutionIntentInput {
-                kind: E2EE_INTENT_KIND_MACHINE_INPUT,
-                genesis: &genesis,
-                workspace_id: &request.workspace_id.0,
-                target_machine_id: &request.target_machine_id.0,
-                scope: &request.session_id.0,
-                message_id: &request.turn_id.0,
-                content_digest: &digest,
-            },
-        )?;
-        Ok(MachineSignedTurnIntent {
-            signature_hex: hex_encode(&sig),
-            signer_device_id: hex_encode(signing_key.verifying_key().as_bytes()),
-        })
+        authority.sign_machine_turn_intent(request)
     }
 
     fn verify_schedule_authorization(
@@ -394,11 +482,11 @@ impl EnginePort for RepoEngineClient {
         schedule_id: &str,
         definition_fingerprint: &str,
     ) -> PortResult<bool> {
-        let Some(e2ee) = self.hub.workspace_e2ee_state(workspace_id) else {
+        if self.hub.workspace_e2ee_state(workspace_id).is_none() {
             return Err(PortError::capability_unavailable(
                 "e2eeScheduleAuthorization",
             ));
-        };
+        }
         let room = schedule_doc_room(schedule_id);
         let snap = match self.hub.engine().execute(ClientRequest::DocRead {
             namespace: workspace_id.0.clone(),
@@ -411,52 +499,32 @@ impl EnginePort for RepoEngineClient {
             Ok(_) | Err(RepoError::RoomNotFound(_)) => return Ok(false),
             Err(err) => return Err(map_v2_err(err)),
         };
-        let Some(obj) = snap
+        let Some(record) = snap
             .as_object()
             .and_then(|map| map.get(definition_fingerprint))
-            .and_then(Value::as_object)
         else {
             return Ok(false);
         };
-        let Some(signer_hex) = obj.get("signerPubkeyHex").and_then(Value::as_str) else {
-            return Ok(false);
-        };
-        let Some(sig_hex) = obj.get("signatureHex").and_then(Value::as_str) else {
-            return Ok(false);
-        };
-        let Some(target_machine_id) = obj.get("targetMachineId").and_then(Value::as_str) else {
-            return Ok(false);
-        };
-        let Some(message_id) = obj.get("messageId").and_then(Value::as_str) else {
-            return Ok(false);
-        };
-        let Ok(pubkey) = hex_decode_exact::<32>(signer_hex) else {
-            return Ok(false);
-        };
-        if !self
-            .hub
-            .keyring()
-            .is_writer_admitted(&workspace_id.0, &pubkey)
-            && !e2ee.admitted_pubkeys.contains(&pubkey)
+        // Reject legacy v1 records (signerPubkeyHex / signatureHex without e2eeIntent) strictly.
+        if record
+            .get("e2eeIntent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
         {
             return Ok(false);
         }
-        let Ok(sig) = hex_decode_exact::<64>(sig_hex) else {
-            return Ok(false);
+        let Some(authority) = &self.intent_authority else {
+            return Err(PortError::capability_unavailable(
+                "e2eeScheduleAuthorization",
+            ));
         };
-        let digest = canonical_schedule_digest(definition_fingerprint);
-        verify_execution_intent(
-            &pubkey,
-            &sig,
-            &ExecutionIntentInput {
-                kind: E2EE_INTENT_KIND_SCHEDULE_DECLARATION,
-                genesis: &e2ee.genesis,
-                workspace_id: &workspace_id.0,
-                target_machine_id,
-                scope: schedule_id,
-                message_id,
-                content_digest: &digest,
-            },
+        authority.verify_schedule_authorization(
+            workspace_id,
+            schedule_id,
+            definition_fingerprint,
+            record,
         )
     }
 

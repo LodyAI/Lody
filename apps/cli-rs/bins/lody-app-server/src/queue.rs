@@ -477,11 +477,13 @@ pub struct OutboundQueue {
     config: OutboundQueueConfig,
     state: Mutex<OutboundQueueState>,
     notify: Notify,
+    closed_tx: watch::Sender<bool>,
 }
 
 impl OutboundQueue {
     /// Creates a new outbound queue with the given budget configuration.
     pub fn new(config: OutboundQueueConfig) -> Self {
+        let (closed_tx, _) = watch::channel(false);
         Self {
             config,
             state: Mutex::new(OutboundQueueState {
@@ -498,6 +500,7 @@ impl OutboundQueue {
                 replay: ReplayBuffer::new(config.max_replay_bytes, config.max_replay_frames),
             }),
             notify: Notify::new(),
+            closed_tx,
         }
     }
 
@@ -1086,10 +1089,12 @@ impl OutboundQueue {
         self.notify.notify_one();
     }
 
-    /// Marks the queue closed and wakes any waiting writer task.
+    /// Marks the queue closed and wakes any waiting writer task via level-triggered watch.
     pub fn close_now(&self) {
         self.state.lock().closed = true;
-        self.notify.notify_waiters();
+        if let Err(err) = self.closed_tx.send(true) {
+            lody_telemetry::tracing::debug!(error = %err, "outbound_queue.close_now");
+        }
     }
 
     /// Pops the next highest-priority action (`P0` > `P1` > single `P2` chunk), assigns a strictly
@@ -1122,15 +1127,26 @@ impl OutboundQueue {
 
     /// Waits until either an outbound action is queued or the queue is closed.
     pub async fn next_action(&self) -> Option<(QueuedOutboundAction, u32, bool)> {
+        let mut closed_rx = self.closed_tx.subscribe();
         loop {
             let notified = self.notify.notified();
             if let Some(item) = self.pop_next_action() {
                 return Some(item);
             }
-            if self.state.lock().closed {
+            if *closed_rx.borrow_and_update() || self.state.lock().closed {
                 return None;
             }
-            notified.await;
+            tokio::select! {
+                _ = notified => {}
+                res = closed_rx.changed() => {
+                    if res.is_err() || *closed_rx.borrow() {
+                        if let Some(item) = self.pop_next_action() {
+                            return Some(item);
+                        }
+                        return None;
+                    }
+                }
+            }
         }
     }
 }

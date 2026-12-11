@@ -308,36 +308,21 @@ impl ConvexAsyncClient {
         os: &str,
         cli_version: &str,
     ) -> PortResult<()> {
-        let url = format!("{}/api/mutation", self.cfg.convex_base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({
-                "path": "machines:upsertMachineRegistrationFromCliToken",
-                "args": {
+        drop(
+            self.call_convex(
+                "mutation",
+                "machines:upsertMachineRegistrationFromCliToken",
+                json!({
                     "token": self.cfg.credentials.token,
                     "workspaceId": workspace_id,
                     "machineId": machine_id,
                     "machineName": machine_name,
                     "os": os,
                     "cliVersion": cli_version,
-                },
-                "format": "json",
-            }))
-            .send()
-            .await
-            .map_err(|e| classify_transport_error("convex upsert machine failed", e))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let retry_after = parse_retry_after_ms(resp.headers());
-            let body = resp.text().await.unwrap_or_default();
-            return Err(classify_http_status_error(
-                "convex upsert machine",
-                status,
-                &body,
-                retry_after,
-            ));
-        }
+                }),
+            )
+            .await?,
+        );
         Ok(())
     }
 

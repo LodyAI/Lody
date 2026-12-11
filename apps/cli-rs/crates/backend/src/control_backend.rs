@@ -9,10 +9,11 @@ use lody_core::{
     WELL_KNOWN_CONFIGURATION_PATH, normalize_server_origin,
 };
 use lody_ports::{
-    BackendNetworkPolicy, BlobUploadRequest, ClockPort, EntitlementStatus, IceServerConfig,
-    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan,
-    PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, StreamsSyncToken, UserId, WorkspaceId,
+    BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest, ClockPort,
+    ControlPlanePort, EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
+    MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan, PlatformCapability,
+    PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
+    ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -103,6 +104,34 @@ pub async fn discover_server_profile(
     let status = resp.status();
     let retry_after = parse_retry_after_ms(resp.headers());
     let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(classify_http_status_error(
+            "discovery",
+            status,
+            &body,
+            retry_after,
+        ));
+    }
+    ServerProfile::from_discovery_json(&normalized, &body, network)
+}
+
+/// Blocking variant of [`discover_server_profile`] for synchronous CLI login flows.
+pub fn discover_server_profile_blocking(
+    server_origin: &str,
+    network: BackendNetworkPolicy,
+) -> PortResult<ServerProfile> {
+    let normalized = normalize_server_origin(server_origin)?;
+    let client = crate::build_http_client(&network)?;
+    let url = format!("{normalized}{WELL_KNOWN_CONFIGURATION_PATH}");
+    let resp = client.get(&url).send().map_err(|e| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("discovery request failed: {e}"),
+        )
+    })?;
+    let status = resp.status();
+    let retry_after = parse_retry_after_ms(resp.headers());
+    let body = resp.text().unwrap_or_default();
     if !status.is_success() {
         return Err(classify_http_status_error(
             "discovery",
@@ -762,6 +791,135 @@ impl LodyControlBackend for ConvexControlBackend {
         self.profile
             .supports(PlatformCapability::Billing)
             .then_some(self)
+    }
+}
+
+/// Adapts an async [`LodyControlBackend`] onto the synchronous [`BackendPort`] contract
+/// using its [`ServerProfile`] and real entitlement checks (no hardcoded active status).
+pub struct ControlBackendPortAdapter {
+    control: Arc<dyn LodyControlBackend>,
+    port_profile: BackendProfile,
+}
+
+impl ControlBackendPortAdapter {
+    pub fn new(control: Arc<dyn LodyControlBackend>) -> Self {
+        let port_profile = control.profile().to_port_backend_profile();
+        Self {
+            control,
+            port_profile,
+        }
+    }
+
+    pub fn server_profile(&self) -> &ServerProfile {
+        self.control.profile()
+    }
+
+    fn run_sync<F, T>(fut: F) -> PortResult<T>
+    where
+        F: std::future::Future<Output = PortResult<T>> + Send,
+        T: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            Ok(_) | Err(_) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| {
+                                PortError::new(
+                                    PortErrorKind::Internal,
+                                    format!("backend bridge runtime init failed: {e}"),
+                                )
+                            })?;
+                        rt.block_on(fut)
+                    })
+                    .join()
+                    .map_err(|_| {
+                        PortError::new(PortErrorKind::Internal, "backend bridge thread panicked")
+                    })?
+            }),
+        }
+    }
+}
+
+impl ControlPlanePort for ControlBackendPortAdapter {
+    fn verify_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Self::run_sync(self.control.auth_and_access().verify_machine_access(check))
+    }
+
+    fn register_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+    ) -> PortResult<()> {
+        Self::run_sync(
+            self.control
+                .auth_and_access()
+                .register_machine(workspace_id, machine_id),
+        )
+    }
+
+    fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Self::run_sync(
+            self.control
+                .streams_tokens()
+                .mint_streams_sync_token(workspace_id),
+        )
+    }
+
+    fn verify_session_history_read(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+        _session_id: &SessionId,
+        request_token: &str,
+    ) -> PortResult<bool> {
+        if request_token.trim().is_empty() {
+            return Ok(false);
+        }
+        let requester = Self::run_sync(self.control.auth_and_access().current_user_id())?;
+        let Some(requester_user_id) = requester else {
+            return Ok(false);
+        };
+        let decision = self.verify_machine_access(&MachineAccessCheck {
+            workspace_id: workspace_id.clone(),
+            requester_user_id,
+            machine_id: Some(machine_id.clone()),
+            local_project_id: None,
+        })?;
+        Ok(matches!(decision, MachineAccessDecision::Allowed))
+    }
+}
+
+impl EntitlementPort for ControlBackendPortAdapter {
+    fn workspace_entitlement(&self, workspace_id: &WorkspaceId) -> PortResult<EntitlementStatus> {
+        let Some(entitlement) = self.control.entitlement() else {
+            return Err(PortError::capability_unavailable("billing"));
+        };
+        Self::run_sync(entitlement.workspace_entitlement(workspace_id))
+    }
+}
+
+impl BackendPort for ControlBackendPortAdapter {
+    fn profile(&self) -> &BackendProfile {
+        &self.port_profile
+    }
+
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        self
+    }
+
+    fn entitlement(&self) -> Option<&dyn EntitlementPort> {
+        self.control
+            .entitlement()
+            .map(|_| self as &dyn EntitlementPort)
     }
 }
 

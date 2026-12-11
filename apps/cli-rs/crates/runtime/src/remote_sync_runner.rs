@@ -21,6 +21,7 @@ pub struct WorkspaceRemoteSyncState {
     pub token_expires_at_ms: Option<i64>,
     pub next_sync_at_ms: i64,
     pub consecutive_failures: u32,
+    pub revoked: bool,
     pub last_health: Option<WorkspaceRemoteSyncHealth>,
     pub last_error: Option<String>,
 }
@@ -33,6 +34,7 @@ impl Default for WorkspaceRemoteSyncState {
             token_expires_at_ms: None,
             next_sync_at_ms: 0,
             consecutive_failures: 0,
+            revoked: false,
             last_health: None,
             last_error: None,
         }
@@ -152,7 +154,7 @@ pub async fn tick_workspace_remote_sync(
         return None;
     }
 
-    let (remote_id, mut expires_at_ms, needs_proactive_refresh, due_at) = {
+    let (remote_id, mut expires_at_ms, needs_proactive_refresh, due_at, revoked) = {
         let guard = sync_state.lock();
         let proactive = token_needs_refresh(guard.token_expires_at_ms, now_ms)
             || guard.configured_sync_url.is_none()
@@ -162,8 +164,13 @@ pub async fn tick_workspace_remote_sync(
             guard.token_expires_at_ms,
             proactive,
             guard.next_sync_at_ms,
+            guard.revoked,
         )
     };
+
+    if revoked {
+        return None;
+    }
 
     if !needs_proactive_refresh && now_ms < due_at {
         return Some(due_at);
@@ -187,6 +194,13 @@ pub async fn tick_workspace_remote_sync(
                     error = %err.message,
                     "workspace remote sync token mint failed"
                 );
+                if err.disposition.is_auth_revoked() {
+                    let mut guard = sync_state.lock();
+                    guard.revoked = true;
+                    guard.last_health = Some(WorkspaceRemoteSyncHealth::AuthRequired);
+                    guard.last_error = Some(err.message);
+                    return None;
+                }
                 let health = if err.kind == PortErrorKind::Unauthorized {
                     Some(WorkspaceRemoteSyncHealth::AuthRequired)
                 } else {
@@ -226,6 +240,13 @@ pub async fn tick_workspace_remote_sync(
                     error = %err.message,
                     "reactive workspace remote sync token refresh failed"
                 );
+                if err.disposition.is_auth_revoked() || err.kind == PortErrorKind::Unauthorized {
+                    let mut guard = sync_state.lock();
+                    guard.revoked = true;
+                    guard.last_health = Some(WorkspaceRemoteSyncHealth::AuthRequired);
+                    guard.last_error = Some(err.message);
+                    return None;
+                }
                 return Some(record_failure(
                     sync_state,
                     now_ms,

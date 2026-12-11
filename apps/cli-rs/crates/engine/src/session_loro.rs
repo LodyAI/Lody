@@ -296,11 +296,11 @@ fn parse_meta_session_info(
     }
 }
 
-pub(crate) fn read_session_meta_entry(
+pub(crate) fn read_session_meta_fields(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
-) -> PortResult<Option<LoroMetaSessionInfo>> {
+) -> PortResult<Option<serde_json::Map<String, Value>>> {
     let meta_room = RoomKey::meta();
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let room_id = format!("session-{session_id}");
@@ -324,18 +324,17 @@ pub(crate) fn read_session_meta_entry(
             fields.insert(key[2].clone(), val);
         }
     }
-    Ok(Some(parse_meta_session_info(session_id, &fields)))
+    Ok(Some(fields))
 }
 
-pub(crate) fn list_machine_sessions_needing_dispatch(
+pub(crate) fn list_session_meta_fields(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> PortResult<Vec<LoroMetaSessionInfo>> {
+) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
     let meta_room = RoomKey::meta();
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let existence_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["e"])?;
-    let mut active_rooms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active_rooms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (key, val) in existence_rows {
         if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
             active_rooms.insert(key[1].clone());
@@ -346,7 +345,10 @@ pub(crate) fn list_machine_sessions_needing_dispatch(
     }
 
     let meta_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m"])?;
-    let mut grouped: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    let mut grouped: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    for room_id in &active_rooms {
+        grouped.insert(room_id.clone(), serde_json::Map::new());
+    }
     for (key, val) in meta_rows {
         if key.len() < 2 || !active_rooms.contains(&key[1]) {
             continue;
@@ -363,12 +365,52 @@ pub(crate) fn list_machine_sessions_needing_dispatch(
         }
     }
 
+    Ok(grouped
+        .into_iter()
+        .filter_map(|(room_id, fields)| {
+            room_id
+                .strip_prefix("session-")
+                .map(|sid| (sid.to_string(), fields))
+        })
+        .collect())
+}
+
+pub(crate) fn write_session_meta_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    exists: bool,
+    fields: &BTreeMap<String, Value>,
+) -> PortResult<()> {
+    let meta_room = RoomKey::meta();
+    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+    let room_id = format!("session-{session_id}");
+    if !exists {
+        return hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]);
+    }
+    hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(true))?;
+    update_loro_session_meta_fields(hub, workspace_id, session_id, fields)
+}
+
+pub(crate) fn read_session_meta_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Option<LoroMetaSessionInfo>> {
+    let Some(fields) = read_session_meta_fields(hub, workspace_id, session_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_meta_session_info(session_id, &fields)))
+}
+
+pub(crate) fn list_machine_sessions_needing_dispatch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> PortResult<Vec<LoroMetaSessionInfo>> {
     let mut out = Vec::new();
-    for (room_id, fields) in grouped {
-        let Some(session_id) = room_id.strip_prefix("session-") else {
-            continue;
-        };
-        let info = parse_meta_session_info(session_id, &fields);
+    for (session_id, fields) in list_session_meta_fields(hub, workspace_id)? {
+        let info = parse_meta_session_info(&session_id, &fields);
         if info.machine_id != machine_id {
             continue;
         }
@@ -435,14 +477,14 @@ pub(crate) fn read_loro_session_history_entries(
         .unwrap_or_default())
 }
 
-struct RoostStoredEntry {
-    roost_turn_id: String,
-    next_seq: u64,
-    sealed: bool,
-    entry: Value,
+pub(crate) struct RoostStoredEntry {
+    pub(crate) roost_turn_id: String,
+    pub(crate) next_seq: u64,
+    pub(crate) sealed: bool,
+    pub(crate) entry: Value,
 }
 
-fn roost_read_stored_entries(
+pub(crate) fn roost_read_stored_entries(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
@@ -478,7 +520,9 @@ fn roost_read_stored_entries(
                     sealed,
                     entry: raw_entry.clone(),
                 });
-            } else if content.get("id").is_some() && content.get("role").is_some() {
+            } else if (content.get("id").is_some() && content.get("role").is_some())
+                || content.get("lodyTurnId").is_some()
+            {
                 stored.push(RoostStoredEntry {
                     roost_turn_id,
                     next_seq,
@@ -502,31 +546,155 @@ pub(crate) fn roost_read_raw_entries(
         .collect())
 }
 
+fn roost_append_raw_entry_with_seal(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    seal: bool,
+) -> PortResult<RoostStoredEntry> {
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
+    let seed = hub.roost_writer_seed_b64().to_string();
+    let create_key = entry
+        .get("id")
+        .or_else(|| entry.get("lodyTurnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| STANDARD.encode(s.as_bytes()));
+    let content = json!({ "rawEntry": entry });
+    let res = hub.execute(ClientRequest::RoostCreateTurn {
+        namespace: workspace_id.0.clone(),
+        room: room.clone(),
+        writer_seed_b64: seed.clone(),
+        create_key_b64: create_key,
+        content: value_to_wire(&content)?,
+        writer: None,
+    })?;
+    let RpcResult::RoostTurn {
+        turn_id_hex,
+        mut next_seq,
+        ..
+    } = res
+    else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected rpc result for roost_create_turn",
+        ));
+    };
+    let mut sealed = false;
+    if seal
+        && let Ok(RpcResult::RoostTurn {
+            next_seq: sealed_seq,
+            ..
+        }) = hub.execute(ClientRequest::RoostSealTurn {
+            namespace: workspace_id.0.clone(),
+            room,
+            writer_seed_b64: seed,
+            turn_id_hex: turn_id_hex.clone(),
+            expected_next_seq: next_seq,
+            writer: None,
+        })
+    {
+        next_seq = sealed_seq;
+        sealed = true;
+    }
+    Ok(RoostStoredEntry {
+        roost_turn_id: turn_id_hex,
+        next_seq,
+        sealed,
+        entry: entry.clone(),
+    })
+}
+
 pub(crate) fn roost_append_raw_entry(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
     entry: &Value,
 ) -> PortResult<()> {
-    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
-    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let create_key = entry
+    drop(roost_append_raw_entry_with_seal(
+        hub,
+        workspace_id,
+        session_id,
+        entry,
+        false,
+    )?);
+    Ok(())
+}
+
+pub(crate) fn roost_upsert_raw_entry_with_seal(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    seal: bool,
+) -> PortResult<RoostStoredEntry> {
+    let target_id = entry
         .get("id")
+        .or_else(|| entry.get("lodyTurnId"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| STANDARD.encode(s.as_bytes()));
-    let content = json!({ "rawEntry": entry });
-    drop(hub.execute(ClientRequest::RoostCreateTurn {
-        namespace: workspace_id.0.clone(),
-        room,
-        writer_seed_b64: seed,
-        create_key_b64: create_key,
-        content: value_to_wire(&content)?,
-        writer: None,
-    })?);
-    Ok(())
+        .filter(|s| !s.is_empty());
+    if let Some(tid) = target_id {
+        let existing = roost_read_stored_entries(hub, workspace_id, session_id)?;
+        if let Some(found) = existing.into_iter().rev().find(|s| {
+            s.entry
+                .get("id")
+                .or_else(|| s.entry.get("lodyTurnId"))
+                .and_then(Value::as_str)
+                == Some(tid)
+        }) && !found.roost_turn_id.is_empty()
+        {
+            if found.sealed {
+                return Ok(found);
+            }
+            let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+            let seed = hub.roost_writer_seed_b64().to_string();
+            let ops = vec![RoostWriteOp::Set {
+                path: vec!["rawEntry".to_string()],
+                value: value_to_wire(entry)?,
+            }];
+            let res = hub.execute(ClientRequest::RoostEditTurn {
+                namespace: workspace_id.0.clone(),
+                room: room.clone(),
+                writer_seed_b64: seed.clone(),
+                turn_id_hex: found.roost_turn_id.clone(),
+                expected_next_seq: found.next_seq,
+                ops,
+                writer: None,
+            })?;
+            let mut next_seq = match res {
+                RpcResult::RoostTurn { next_seq, .. } => next_seq,
+                _ => found.next_seq,
+            };
+            let mut sealed = false;
+            if seal
+                && let Ok(RpcResult::RoostTurn {
+                    next_seq: sealed_seq,
+                    ..
+                }) = hub.execute(ClientRequest::RoostSealTurn {
+                    namespace: workspace_id.0.clone(),
+                    room,
+                    writer_seed_b64: seed,
+                    turn_id_hex: found.roost_turn_id.clone(),
+                    expected_next_seq: next_seq,
+                    writer: None,
+                })
+            {
+                next_seq = sealed_seq;
+                sealed = true;
+            }
+            return Ok(RoostStoredEntry {
+                roost_turn_id: found.roost_turn_id,
+                next_seq,
+                sealed,
+                entry: entry.clone(),
+            });
+        }
+    }
+    roost_append_raw_entry_with_seal(hub, workspace_id, session_id, entry, seal)
 }
 
 pub(crate) fn roost_upsert_raw_entry(
@@ -535,39 +703,14 @@ pub(crate) fn roost_upsert_raw_entry(
     session_id: &str,
     entry: &Value,
 ) -> PortResult<()> {
-    let target_id = entry
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(tid) = target_id {
-        let existing = roost_read_stored_entries(hub, workspace_id, session_id)?;
-        if let Some(found) = existing
-            .into_iter()
-            .rev()
-            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some(tid))
-            && !found.roost_turn_id.is_empty()
-            && !found.sealed
-        {
-            let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
-            let seed = hub.roost_writer_seed_b64().to_string();
-            let ops = vec![RoostWriteOp::Set {
-                path: vec!["rawEntry".to_string()],
-                value: value_to_wire(entry)?,
-            }];
-            drop(hub.execute(ClientRequest::RoostEditTurn {
-                namespace: workspace_id.0.clone(),
-                room,
-                writer_seed_b64: seed,
-                turn_id_hex: found.roost_turn_id,
-                expected_next_seq: found.next_seq,
-                ops,
-                writer: None,
-            })?);
-            return Ok(());
-        }
-    }
-    roost_append_raw_entry(hub, workspace_id, session_id, entry)
+    drop(roost_upsert_raw_entry_with_seal(
+        hub,
+        workspace_id,
+        session_id,
+        entry,
+        false,
+    )?);
+    Ok(())
 }
 
 pub(crate) fn roost_replace_raw_entries(

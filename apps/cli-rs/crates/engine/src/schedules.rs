@@ -1,5 +1,4 @@
 use crate::hub::{LoroEngineHub, value_to_wire};
-use crate::intent::hex_encode;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, ScheduleEditPatch, ScheduleProposalInput,
     ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort, SessionId, UserId, WorkspaceId,
@@ -38,7 +37,7 @@ fn deterministic_proposal_id(
     hasher.update(invoking_session_id.0.as_bytes());
     hasher.update(b"\0");
     hasher.update(request_id.as_bytes());
-    format!("prop_{}", &hex_encode(&hasher.finalize())[..16])
+    format!("prop_{}", &hex::encode(hasher.finalize())[..16])
 }
 
 impl EngineScheduleRepo {

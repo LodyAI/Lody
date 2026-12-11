@@ -920,13 +920,24 @@ fn is_session_archived_or_deleted(
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
 ) -> bool {
-    runtime
+    if runtime
         .deps
         .engine
         .read_session_meta(workspace_id, session_id)
         .ok()
         .flatten()
         .is_some_and(|m| m.deleted || m.status == SessionRunStatus::Archived)
+    {
+        return true;
+    }
+    let dp = runtime.data_plane_slot.read().clone();
+    dp.as_ref()
+        .and_then(|sync| {
+            sync.read_session_meta_entry(workspace_id, &session_id.0)
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|info| info.is_archived)
 }
 
 fn mark_run_state(
@@ -1015,4 +1026,512 @@ async fn dispatch_scheduled_turn(
         None,
     )?;
     handle.wake_inbox().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonDependencies;
+    use lody_ports::{
+        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, EnginePort,
+        EpochKeyMaterial, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
+        MachineId, ManagedArtifactSource, PortError, PortResult, ProjectStorePort, QueuedDraftItem,
+        ScheduleEditPatch, ScheduleLedgerPort, ScheduleProposalInput, ScheduleProposalOutcome,
+        ScheduleRepoPort, SequentialIdGenerator, SessionMetaSnapshot, StaticMachineIdentity,
+        SubmissionStage, TurnDiffSummary, UserId, VirtualClock, WorktreeLease, WorktreePort,
+    };
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct ArchivedSessionEngine {
+        meta: SessionMetaSnapshot,
+    }
+
+    impl EnginePort for ArchivedSessionEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+        fn read_session_meta(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            if ws == &self.meta.workspace_id && sid == &self.meta.session_id {
+                Ok(Some(self.meta.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _: &WorkspaceId,
+            _: &[EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TrackingInbox {
+        admitted: Mutex<Vec<AdmittedTurnInput>>,
+    }
+
+    impl InboxStorePort for TrackingInbox {
+        fn store_name(&self) -> &'static str {
+            "tracking"
+        }
+        fn admit_turn(
+            &self,
+            input: &AdmittedTurnInput,
+        ) -> PortResult<lody_ports::AdmissionVerdict> {
+            self.admitted.lock().push(input.clone());
+            Ok(lody_ports::AdmissionVerdict::Admitted)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: SubmissionStage,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn record_delegated_result(
+            &self,
+            _: &lody_ports::DelegatedResultRecord,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TrackingHistory {
+        turns: Mutex<Vec<HistoryTurnRecord>>,
+    }
+
+    impl lody_ports::HistoryPort for TrackingHistory {
+        fn backend_name(&self) -> &'static str {
+            "tracking"
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            rec: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            self.turns.lock().push(rec.clone());
+            Ok(())
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Ok(Vec::new())
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(false)
+        }
+    }
+
+    struct StubScheduleRepo(ScheduleRecord);
+
+    impl ScheduleRepoPort for StubScheduleRepo {
+        fn list_schedules(
+            &self,
+            ws: &WorkspaceId,
+            _: Option<&str>,
+            _: usize,
+            _: usize,
+        ) -> PortResult<Vec<ScheduleRecord>> {
+            if ws == &self.0.workspace_id {
+                Ok(vec![self.0.clone()])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn get_schedule(&self, ws: &WorkspaceId, id: &str) -> PortResult<Option<ScheduleRecord>> {
+            if ws == &self.0.workspace_id && id == self.0.schedule_id {
+                Ok(Some(self.0.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        fn propose_schedule(
+            &self,
+            _: &ScheduleProposalInput,
+        ) -> PortResult<ScheduleProposalOutcome> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn propose_schedule_edit(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &UserId,
+            _: &str,
+            _: &str,
+            _: &ScheduleEditPatch,
+        ) -> PortResult<ScheduleProposalOutcome> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn pause_schedule(
+            &self,
+            _: &WorkspaceId,
+            _: Option<&SessionId>,
+            _: &UserId,
+            _: &str,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryLedger {
+        cursors: Mutex<BTreeMap<String, ScheduleCursorRecord>>,
+        runs: Mutex<BTreeMap<String, ScheduleLedgerRunRecord>>,
+    }
+
+    impl ScheduleLedgerPort for MemoryLedger {
+        fn read_planning_cursor(
+            &self,
+            _: &WorkspaceId,
+            schedule_id: &str,
+            activation_id: &str,
+        ) -> PortResult<Option<ScheduleCursorRecord>> {
+            Ok(self
+                .cursors
+                .lock()
+                .get(&format!("{schedule_id}:{activation_id}"))
+                .cloned())
+        }
+        fn commit_planned_slot(
+            &self,
+            cursor: &ScheduleCursorRecord,
+            run: Option<&ScheduleLedgerRunRecord>,
+        ) -> PortResult<()> {
+            self.cursors.lock().insert(
+                format!("{}:{}", cursor.schedule_id, cursor.activation_id),
+                cursor.clone(),
+            );
+            if let Some(r) = run {
+                self.runs.lock().insert(r.run_key.clone(), r.clone());
+            }
+            Ok(())
+        }
+        fn get_run(&self, run_key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
+            Ok(self.runs.lock().get(run_key).cloned())
+        }
+        fn transition_run(
+            &self,
+            run_key: &str,
+            allowed_from: &[ScheduleRunState],
+            next_state: ScheduleRunState,
+            payload_json: &str,
+        ) -> PortResult<()> {
+            let mut runs = self.runs.lock();
+            if let Some(rec) = runs.get_mut(run_key)
+                && allowed_from.contains(&rec.state)
+            {
+                rec.state = next_state;
+                rec.payload_json = payload_json.to_string();
+            }
+            Ok(())
+        }
+        fn has_consumed_complete_message(&self, _: &WorkspaceId, _: &str) -> PortResult<bool> {
+            Ok(false)
+        }
+        fn unfinished_runs(&self, ws: &WorkspaceId) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+            Ok(self
+                .runs
+                .lock()
+                .values()
+                .filter(|r| {
+                    &r.workspace_id == ws
+                        && !matches!(
+                            r.state,
+                            ScheduleRunState::Finished
+                                | ScheduleRunState::Skipped
+                                | ScheduleRunState::Failed
+                        )
+                })
+                .cloned()
+                .collect())
+        }
+    }
+
+    struct CountingAcp(AtomicU32);
+    impl AcpLauncherPort for CountingAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "unexpected launch",
+            ))
+        }
+    }
+
+    struct DummyProjects;
+    impl ProjectStorePort for DummyProjects {
+        fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
+            Ok(LocalProjectRecord {
+                project_id: LocalProjectId("p1".to_string()),
+                name: name.to_string(),
+                root_path: root.to_path_buf(),
+                git_summary: None,
+            })
+        }
+        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct DummyDiff;
+    impl lody_ports::DiffStorePort for DummyDiff {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &lody_ports::DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+
+    struct DummyArtifacts(ManagedArtifactSource);
+    impl lody_ports::ArtifactRegistryPort for DummyArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.0
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &Path,
+            _: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            Ok(AcpSpawnSpec {
+                adapter_id: cfg.agent_type.clone(),
+                command: PathBuf::from("true"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+        }
+    }
+
+    struct DummyWorktree;
+    impl WorktreePort for DummyWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                project_id: pid.clone(),
+                session_id: sid.clone(),
+                worktree_path: root.to_path_buf(),
+                branch_name: format!("branch-{}", sid.0),
+                base_branch: base_branch.map(ToOwned::to_owned),
+            })
+        }
+        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn archived_session_is_skipped_and_never_woken_by_schedule() {
+        let mid = MachineId("m_sched_arch".to_string());
+        let ws = WorkspaceId("ws_sched_arch".to_string());
+        let sid = SessionId("sess_archived_1".to_string());
+        let uid = UserId("u_owner".to_string());
+
+        let archived_meta = SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Archived Session".to_string()),
+            status: SessionRunStatus::Archived,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+        let active_from_ms = 1_760_000_000_000i64;
+        let anchor_at = chrono::DateTime::from_timestamp_millis(active_from_ms)
+            .expect("valid timestamp")
+            .to_rfc3339();
+        let sched = ScheduleRecord {
+            schedule_id: "sched_arch".to_string(),
+            workspace_id: ws.clone(),
+            machine_id: mid.clone(),
+            author_user_id: uid,
+            session_id: Some(sid.clone()),
+            destination: ScheduleDestination::ExistingSession {
+                session_id: sid.clone(),
+            },
+            title: "Should Skip Archived".to_string(),
+            prompt_text: "wake archived session".to_string(),
+            adapter_id: "codex".to_string(),
+            rule: json!({
+                "kind": "interval",
+                "everyMs": 60_000,
+                "anchorAt": anchor_at
+            }),
+            misfire_policy: ScheduleMisfirePolicy::RunOnce,
+            overlap_policy: ScheduleOverlapPolicy::Skip,
+            retry_policy: lody_ports::ScheduleRetryPolicy::default(),
+            enabled: true,
+            activation_id: "act_1".to_string(),
+            definition_fingerprint: "fp_1".to_string(),
+            content_revision: 1,
+            active_from: active_from_ms,
+        };
+
+        let inbox = Arc::new(TrackingInbox::default());
+        let history = Arc::new(TrackingHistory::default());
+        let ledger = Arc::new(MemoryLedger::default());
+        let acp = Arc::new(CountingAcp(AtomicU32::new(0)));
+
+        let runtime = DaemonRuntime::new(DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(ArchivedSessionEngine {
+                meta: archived_meta,
+            }),
+            history: Arc::clone(&history) as Arc<dyn lody_ports::HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(DummyProjects),
+            schedule_repo: Arc::new(StubScheduleRepo(sched)),
+            schedule_ledger: Arc::clone(&ledger) as Arc<dyn ScheduleLedgerPort>,
+            automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+            automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(DummyDiff),
+            artifacts: Arc::new(DummyArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(DummyWorktree),
+            backend: None,
+            clock: Arc::new(VirtualClock::new((active_from_ms as u64) + 120_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        });
+
+        let next_wake = tick_workspace_schedules(&runtime, &ws, active_from_ms + 120_000)
+            .await
+            .expect("tick runs cleanly");
+        assert!(next_wake.is_some());
+
+        assert!(
+            inbox.admitted.lock().is_empty(),
+            "archived session must not have scheduled turns admitted to inbox"
+        );
+        assert!(
+            history.turns.lock().is_empty(),
+            "archived session must not have scheduled turns written to history"
+        );
+        assert_eq!(acp.0.load(Ordering::SeqCst), 0);
+        let runs = ledger.runs.lock();
+        assert_eq!(runs.len(), 1);
+        let rec = runs.values().next().expect("planned run recorded");
+        assert_eq!(rec.state, ScheduleRunState::Skipped);
+        let payload: Value = serde_json::from_str(&rec.payload_json).unwrap();
+        assert_eq!(
+            payload.get("errorCode").and_then(Value::as_str),
+            Some("SESSION_ARCHIVED")
+        );
+    }
 }

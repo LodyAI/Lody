@@ -22,31 +22,36 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 #[cfg(feature = "connected")]
-fn load_backend_profile(base_data_dir: &std::path::Path) -> Option<Arc<dyn BackendPort>> {
-    let profile_path = base_data_dir.join("backend-profile.json");
-    let raw = std::fs::read_to_string(profile_path).ok()?;
-    let profile: lody_ports::BackendProfile = serde_json::from_str(&raw).ok()?;
-    let cred_path = profile
-        .isolated_data_dir(base_data_dir)
-        .join("credentials.json");
-    let bearer_token = std::fs::read_to_string(cred_path)
+fn load_server_backend(
+    base_data_dir: &std::path::Path,
+) -> Option<(lody_backend::ServerProfile, Arc<dyn BackendPort>)> {
+    let profile = lody_backend::load_server_profile(base_data_dir)
         .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|val| {
-            val.get("token")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        });
-    Some(Arc::new(
-        lody_backend::ConnectedBackend::new(profile).with_bearer_token(bearer_token),
-    ))
+        .flatten()?;
+    let bearer_token = lody_backend::load_server_bearer_token(base_data_dir, &profile);
+    let control = lody_backend::ConvexControlBackend::from_profile(
+        profile.clone(),
+        bearer_token,
+        Arc::new(SystemClock),
+    )
+    .ok()?;
+    let adapter: Arc<dyn BackendPort> = Arc::new(lody_backend::ControlBackendPortAdapter::new(
+        Arc::new(control),
+    ));
+    Some((profile, adapter))
+}
+
+#[cfg(feature = "connected")]
+fn resolve_effective_data_dir(host_env: &HostEnv) -> (PathBuf, Option<Arc<dyn BackendPort>>) {
+    match load_server_backend(&host_env.data_dir) {
+        Some((profile, backend)) => (profile.scoped_data_dir(&host_env.data_dir), Some(backend)),
+        None => (host_env.data_dir.clone(), None),
+    }
 }
 
 #[cfg(not(feature = "connected"))]
-fn load_backend_profile(_base_data_dir: &std::path::Path) -> Option<Arc<dyn BackendPort>> {
-    None
+fn resolve_effective_data_dir(host_env: &HostEnv) -> (PathBuf, Option<Arc<dyn BackendPort>>) {
+    (host_env.data_dir.clone(), None)
 }
 
 #[cfg(feature = "connected")]
@@ -73,15 +78,6 @@ fn build_remote_sync_bridge(
     _effective_data_dir: &std::path::Path,
 ) -> Option<Arc<dyn RemoteSyncBridge>> {
     None
-}
-
-fn resolve_effective_data_dir(host_env: &HostEnv) -> (PathBuf, Option<Arc<dyn BackendPort>>) {
-    let backend = load_backend_profile(&host_env.data_dir);
-    let effective = match &backend {
-        Some(b) => b.profile().isolated_data_dir(&host_env.data_dir),
-        None => host_env.data_dir.clone(),
-    };
-    (effective, backend)
 }
 
 fn build_identity_store(
@@ -285,25 +281,27 @@ fn main() -> ExitCode {
                     no_proxy: Vec::new(),
                     connect_timeout_ms: Some(10_000),
                 };
-                match lody_backend::discover_backend_profile(&server, network).and_then(|profile| {
-                    lody_backend::save_backend_profile(&host_env.data_dir, &profile)?;
-                    Ok(profile)
-                }) {
+                match lody_backend::discover_server_profile_blocking(&server, network).and_then(
+                    |profile| {
+                        lody_backend::save_server_profile(&host_env.data_dir, &profile)?;
+                        Ok(profile)
+                    },
+                ) {
                     Ok(profile) => {
                         if json {
                             println!(
                                 "{}",
                                 serde_json::json!({
                                     "ok": true,
-                                    "profileId": profile.profile_id.0,
+                                    "serverId": profile.server_id.0,
                                     "origin": profile.server_origin,
-                                    "isolatedDataDir": profile.isolated_data_dir(&host_env.data_dir),
+                                    "dataDir": profile.scoped_data_dir(&host_env.data_dir),
                                 })
                             );
                         } else {
                             println!(
-                                "Configured backend profile {} for {}",
-                                profile.profile_id.0, profile.server_origin
+                                "Configured server profile {} for {}",
+                                profile.server_id.0, profile.server_origin
                             );
                         }
                         ExitCode::SUCCESS
@@ -336,7 +334,7 @@ fn main() -> ExitCode {
         DispatchPlan::Logout { json } => {
             #[cfg(feature = "connected")]
             {
-                match lody_backend::clear_backend_profile(&host_env.data_dir) {
+                match lody_backend::clear_server_profile(&host_env.data_dir) {
                     Ok(removed) => {
                         if json {
                             println!("{}", serde_json::json!({ "ok": true, "removed": removed }));

@@ -1,7 +1,5 @@
-use crate::intent::hex_encode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ed25519_dalek::SigningKey;
 use lody_ports::{
     EpochKeyMaterial, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId,
     WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
@@ -77,7 +75,6 @@ pub(crate) fn flock_key_strings(key: &FlockKey) -> Vec<String> {
 pub struct WorkspaceE2eeState {
     pub genesis: [u8; 32],
     pub genesis_hash_hex: String,
-    pub signing_seed: [u8; 32],
     pub signing_pubkey: [u8; 32],
     pub admitted_pubkeys: BTreeSet<[u8; 32]>,
 }
@@ -209,13 +206,12 @@ impl LoroEngineHub {
                 .map_err(map_v2_err)?;
             admitted.insert(*pk);
         }
-        let genesis_hash_hex = hex_encode(&genesis);
+        let genesis_hash_hex = hex::encode(genesis);
         self.workspace_e2ee.write().insert(
             workspace_id.clone(),
             WorkspaceE2eeState {
                 genesis,
                 genesis_hash_hex: genesis_hash_hex.clone(),
-                signing_seed,
                 signing_pubkey,
                 admitted_pubkeys: admitted,
             },
@@ -243,18 +239,9 @@ impl LoroEngineHub {
         keys: &[EpochKeyMaterial],
     ) -> PortResult<()> {
         if !self.keyring.has_namespace(&workspace_id.0) {
-            let mut hasher = Sha256::new();
-            hasher.update(b"lody-e2ee/workspace-genesis-fallback/v1\0");
-            hasher.update(workspace_id.0.as_bytes());
-            let mut genesis = [0u8; 32];
-            genesis.copy_from_slice(&hasher.finalize());
-            let mut seed_hasher = Sha256::new();
-            seed_hasher.update(b"lody-e2ee/device-seed-fallback/v1\0");
-            seed_hasher.update(self.machine_id.0.as_bytes());
-            seed_hasher.update(workspace_id.0.as_bytes());
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&seed_hasher.finalize());
-            self.configure_workspace_e2ee(workspace_id, genesis, seed, &[])?;
+            return Err(PortError::capability_unavailable(
+                "e2eeWorkspaceNotConfigured",
+            ));
         }
         for item in keys {
             let raw: [u8; 32] = item.key_bytes.as_slice().try_into().map_err(|_| {
@@ -275,14 +262,6 @@ impl LoroEngineHub {
 
     pub fn workspace_e2ee_state(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceE2eeState> {
         self.workspace_e2ee.read().get(workspace_id).cloned()
-    }
-
-    pub fn workspace_signing_key(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> Option<(SigningKey, [u8; 32])> {
-        let st = self.workspace_e2ee_state(workspace_id)?;
-        Some((SigningKey::from_bytes(&st.signing_seed), st.genesis))
     }
 
     pub fn configure_remote(

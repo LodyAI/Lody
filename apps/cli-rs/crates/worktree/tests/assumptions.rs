@@ -532,3 +532,25 @@ fn project_fs_enforces_root_containment_atomic_directory_creation_branch_guards_
         Some("feat/switch-target")
     );
 }
+
+#[test]
+fn worktree_creation_and_resolution_preserve_underscore_session_ids() {
+    use lody_ports::{LocalProjectId, WorktreePort};
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("project-underscore");
+    init_git_repo(&repo);
+    let repos_root = temp.path().join("repos");
+    let mgr = GitWorktreeManager::new(&repos_root);
+    let pid = LocalProjectId("local-project-underscore-1".to_string());
+    let sid = SessionId("sess_with_underscore_42".to_string());
+
+    let lease = mgr.acquire_worktree(&pid, &repo, &sid, None).unwrap();
+    assert_eq!(lease.branch_name, "session/sess_with_underscore_42");
+    assert!(lease.worktree_path.exists());
+
+    let resolved = lody_worktree::resolve_session_worktree_path(&repos_root, &pid.0, &sid).unwrap();
+    assert_eq!(resolved, lease.worktree_path);
+
+    mgr.release_worktree(&lease).unwrap();
+}
