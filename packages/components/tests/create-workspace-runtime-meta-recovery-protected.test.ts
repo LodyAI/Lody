@@ -1305,7 +1305,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
     const { e2eeAcpInteractionResponseContext, e2eeAcpInteractionInputContext } =
       await import('@lody/shared/e2ee-rpc');
-    const inputRecipient = await createRpcSecretRecipient(2);
+    const inputRecipient = await createRpcSecretRecipient();
     const device = '22'.repeat(32);
     const calls: any[] = [];
     const inputs: unknown[] = [];
@@ -2707,16 +2707,17 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
 
     const originalFetch = globalThis.fetch;
     const fetchSignals: Array<{ url: string; hasSignal: boolean; aborted?: boolean }> = [];
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation((async (url: string | URL | Request, init?: RequestInit) => {
-        fetchSignals.push({
-          url: String(url),
-          hasSignal: init?.signal !== undefined,
-          aborted: init?.signal?.aborted,
-        });
-        return new Response(null, { status: 426 });
-      }) as typeof fetch);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((async (
+      url: string | URL | Request,
+      init?: RequestInit
+    ) => {
+      fetchSignals.push({
+        url: String(url),
+        hasSignal: init?.signal !== undefined,
+        aborted: init?.signal?.aborted,
+      });
+      return new Response(null, { status: 426 });
+    }) as typeof fetch);
 
     try {
       mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
@@ -2756,9 +2757,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         webSocket?: { authPoolKey?: string };
       };
       expect(contentAdapterOpts.webSocket?.authPoolKey).toBe('workspace-1:synthetic-account');
-      expect(clientOpts.webSocket!.authPoolKey).not.toBe(
-        contentAdapterOpts.webSocket?.authPoolKey
-      );
+      expect(clientOpts.webSocket!.authPoolKey).not.toBe(contentAdapterOpts.webSocket?.authPoolKey);
 
       await expect(
         clientOpts.webSocket!.auth({ reason: 'reauth', previousToken: 'rpc-jwt-1' })

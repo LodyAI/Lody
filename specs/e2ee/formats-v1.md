@@ -1125,7 +1125,7 @@ PairingApprovalRowV2 = [
 
 ## 19. X-Wing Sealed Box, `rpc-secret` v2, and Session-Share Delivery v2 (S1)
 
-These formats (implemented in LodyAI/Lody#3795) move `rpc-secret` and session-share delivery from P-256 ECDH / RSA-2048 OAEP to post-quantum hybrid X-Wing HPKE while keeping v1 byte-for-byte unchanged during transition.
+These formats (implemented in LodyAI/Lody#3795) move `rpc-secret` and session-share delivery from P-256 ECDH / RSA-2048 OAEP to post-quantum hybrid X-Wing HPKE. The `rpc-secret` P-256 v1 format is removed; the wire labels keep `v2`.
 
 ### 19.1 X-Wing Sealed Box (`@lody/e2ee-core/protocol`)
 
@@ -1165,15 +1165,15 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
   - **Default (`packages/shared/src/rpc-secret.ts`)**: `1,579..17,984` base64url chars (`16,384 + 1,600`).
   - **Automation encrypted responses (`packages/shared/src/automations/control.ts`)**: dedicated override raising the maximum to `67,136` base64url chars (`65,536 + 1,600`).
 - **HPKE `info`**: `lody-machine-rpc-secret/v2\0` (UTF-8).
-- **AAD** (HPKE and payload AEAD): UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`, binding the version label, `keyId`, and the call site's v1 context string.
+- **AAD** (HPKE and payload AEAD): UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`, binding the version label, `keyId`, and the call site's context string.
 - **Negotiation and direction rules** (proposal §12):
-  - Machines advertise `rpcSecretV2: 1`. In non-encrypted workspaces, a client selects v2 only when the machine advertises `rpcSecretV2: 1` **and** the client has working WebAssembly; when v2 is selected, `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST explicitly send `rpcSecretVersion: 2`. Otherwise the client omits `rpcSecretVersion` and uses v1 (when omitted, the machine issues a v1 public key).
+  - Machines advertise `rpcSecretV2: 1`. A client uses `rpc-secret` only toward a machine that advertises it and only with working WebAssembly; otherwise it fails with `rpc_secret_peer_unsupported` ("Update Lody on that machine") and sends nothing. `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST send `rpcSecretVersion: 2`; a machine refuses either without it with the same error.
   - Requests encrypt to the machine's issued public key; responses encrypt to the caller's `responseKey`; a business request is never retried under the other version.
-  - Encrypted workspaces (`machine/acp-interaction`, `e2eeAcpInteraction: 2`) accept v2 only on both sides.
+  - Encrypted workspaces (`machine/acp-interaction`, `e2eeAcpInteraction: 2`) use the same format on both sides.
 
 ### 19.3 Session-Share Delivery v2
 
-- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), the only delivery key a share request carries. Version 1 (RSA-2048 OAEP) is retired: approvers refuse a request without the X-Wing key or without WebAssembly instead of falling back, and CLIs never open a v1 envelope, so the server cannot downgrade delivery. v2 `responseKey` on hosted-issued automation and preview requests stays gated by `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2`.
+- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), the only delivery key a share request carries. Version 1 (RSA-2048 OAEP) is retired: approvers refuse a request without the X-Wing key or without WebAssembly instead of falling back, and CLIs never open a v1 envelope, so the server cannot downgrade delivery. The hosted-issued automation and preview `responseKey` is an X-Wing key.
 - **Envelope** (JSON):
   ```json
   {

@@ -72,7 +72,7 @@ async function runExchange(args: SealedAgentConfigRequest): Promise<AgentConfigC
     requesterDevice: prepared.requesterDevice,
     exchangeId,
   };
-  const recipient = await createRpcSecretRecipient(2);
+  const recipient = await createRpcSecretRecipient();
   try {
     const executed = await send(
       {

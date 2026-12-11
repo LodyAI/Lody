@@ -1124,7 +1124,7 @@ PairingApprovalRowV2 = [
 
 ## 19. X-Wing Sealed Box、`rpc-secret` v2 与会话分享投递 v2（S1）
 
-本节格式（实现于 LodyAI/Lody#3795）将 `rpc-secret` 与会话分享投递从 P-256 ECDH / RSA-2048 OAEP 迁至后量子混合 X-Wing HPKE，过渡期内两者的 v1 保持逐字节不变。
+本节格式（实现于 LodyAI/Lody#3795）将 `rpc-secret` 与会话分享投递从 P-256 ECDH / RSA-2048 OAEP 迁至后量子混合 X-Wing HPKE，`rpc-secret` 的 P-256 v1 格式已移除，线上标签仍保留 `v2`。
 
 ### 19.1 X-Wing Sealed Box（`@lody/e2ee-core/protocol`）
 
@@ -1164,11 +1164,11 @@ PairingApprovalRowV2 = [
   - **默认上限（`packages/shared/src/rpc-secret.ts`）**：`1,579..17,984` 字符（`16,384 + 1,600`）。
   - **自动化加密响应专用上限（`packages/shared/src/automations/control.ts`）**：最高 `67,136` 字符（`65,536 + 1,600`）。
 - **HPKE `info`**：`lody-machine-rpc-secret/v2\0`（UTF-8）。
-- **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点既有的 v1 上下文字符串。
+- **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点的上下文字符串。
 - **协商与方向规则**（提案 §12）：
-  - 机器通过 `rpcSecretV2: 1` 宣告支持。在普通工作区中，只有在机器宣告 `rpcSecretV2: 1` **且客户端有可用的 WebAssembly** 时才选定 v2；选定 v2 时，`machine/acp-authenticate/start` 与 `machine/sorbet-control/prepare` 必须显式发送 `rpcSecretVersion: 2`。否则应省略该字段并走 v1（省略时机器签发 v1 公钥）。
+  - 机器通过 `rpcSecretV2: 1` 宣告支持。客户端只对宣告该能力的机器、且在 WebAssembly 可用时使用 `rpc-secret`；否则以 `rpc_secret_peer_unsupported`（“请在该机器上更新 Lody”）失败且不发送任何内容。`machine/acp-authenticate/start` 与 `machine/sorbet-control/prepare` 必须发送 `rpcSecretVersion: 2`；机器收到缺该字段的请求时以同一错误拒绝。
   - 请求加密到机器签发的公钥；响应加密到调用方的 `responseKey`；业务请求永不换另一版本重试。
-  - 加密工作区（`machine/acp-interaction`，`e2eeAcpInteraction: 2`）双方均只接受 v2。
+  - 加密工作区（`machine/acp-interaction`，`e2eeAcpInteraction: 2`）双方使用同一格式。
 
 ### 19.3 会话分享投递 v2
 

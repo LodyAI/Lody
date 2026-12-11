@@ -43,7 +43,7 @@ export class AgentConfigExchanges {
     const { requesterDevice } = request;
     if (params.action === 'prepare') {
       if (this.open.size >= MAX_OPEN_EXCHANGES) throw new Error('Too many open Agent requests');
-      const recipient = await createRpcSecretRecipient(2);
+      const recipient = await createRpcSecretRecipient();
       if (this.closed || this.open.has(exchangeId)) {
         recipient.dispose();
         throw new Error('This Agent request cannot be opened');
