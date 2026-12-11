@@ -70,6 +70,12 @@ const commands = [
     load: async () => (await import('./sync')).syncCommand,
   },
   {
+    name: 'doctor',
+    description: 'Diagnose local Lody sync logs and runtime health',
+    usage: '[options]',
+    load: async () => (await import('./doctor')).doctorCommand,
+  },
+  {
     name: 'workspace',
     description: 'Manage workspaces',
     usage: '[options] [command]',
