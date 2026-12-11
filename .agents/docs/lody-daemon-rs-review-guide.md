@@ -212,13 +212,14 @@ pnpm --filter @lody/cli test src/agent/drivers/v1/quirks/provider-quirks-fixture
 cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-agent provider_quirks
 
 # 3. 14 场景确定性差分回放（Node vs Rust Daemon，含 LODY_TRACE_EVENTS_PATH + daily-log 核对）
-node --experimental-strip-types apps/cli-rs/parity-e2e/diff-replay.mts
+node --experimental-strip-types --import ./apps/electron/scripts/node-test-ts-resolve.mjs apps/cli-rs/parity-e2e/diff-replay.mts
 
-# 4. Parity E2E 黑盒套件（本分支已包含 01..08 全部 8 个套件；针对 Rust target 运行）
-node apps/cli-rs/parity-e2e/run.mts --target=rust
+# 4. Parity E2E 黑盒套件（本分支已全量合入 01..09 全部 9 个套件；针对 Rust target 运行）
+LODY_RR_BIN=<path-to-rr> node apps/cli-rs/parity-e2e/run.mts --target=rust
 ```
 
-> **关于 `09-selfhost-rr-and-acp-parity.test.mts`（`rr` / Riverrun selfhost E2E）**：该套件由并行的 `Phase D3c` 在 `apps/cli-rs/parity-e2e/**` 收尾落盘（本分支刻意不触碰 `parity-e2e/**` 以保持零冲突）。合入 `Phase D3c` 后可直接按 `node apps/cli-rs/parity-e2e/run.mts --target=rust 09-selfhost-rr-and-acp-parity` 单独复跑。
+> **关于 `09-selfhost-rr-and-acp-parity.test.mts`（`rr` / Riverrun selfhost E2E）**：`01..09` 已全量合入；注入 `LODY_RR_BIN=<path-to-rr>` 可直接单独实跑：
+> `LODY_RR_BIN=<path-to-rr> node apps/cli-rs/parity-e2e/run.mts --target=rust 09-selfhost-rr-and-acp-parity`（未设置 `LODY_RR_BIN` 且 `PATH` 中无 `rr` 时会清晰跳过 `rr` 实测子块）。
 
 ---
 

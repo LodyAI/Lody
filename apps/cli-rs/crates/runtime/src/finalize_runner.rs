@@ -367,13 +367,6 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 }
             }
             FinalizationStage::PublishCompletionNotification => {
-                let term_outcome = terminal_outcome_from_kernel(input.reason);
-                emit_parity_event(&ParityTraceEvent::TurnFinished {
-                    workspace_id: input.workspace_id.0.clone(),
-                    session_id: input.session_id.to_string(),
-                    turn_id: input.turn_id.to_string(),
-                    outcome: format!("{term_outcome:?}").to_ascii_lowercase(),
-                });
                 if let Some(cb) = hooks.notify_completion.as_mut() {
                     tokio::time::timeout(budget, cb(native_work_interrupted))
                         .await
@@ -421,6 +414,14 @@ pub(crate) async fn run_finalization_pipeline<'a>(
             }
         }
     }
+
+    let term_outcome = terminal_outcome_from_kernel(input.reason);
+    emit_parity_event(&ParityTraceEvent::TurnFinished {
+        workspace_id: input.workspace_id.0.clone(),
+        session_id: input.session_id.to_string(),
+        turn_id: input.turn_id.to_string(),
+        outcome: format!("{term_outcome:?}").to_ascii_lowercase(),
+    });
 
     FinalizationReport {
         executed_stages,

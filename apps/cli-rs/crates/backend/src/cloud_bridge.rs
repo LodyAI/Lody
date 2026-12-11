@@ -113,57 +113,131 @@ impl CloudCoordinator {
         map.get(&(workspace_id.to_string(), room.clone())).cloned()
     }
 
-    async fn import_items_into_local(
+    fn decode_deltas(is_flock: bool, items: &[Vec<u8>]) -> Vec<DataPlaneDelta> {
+        items
+            .iter()
+            .filter(|raw| !raw.is_empty())
+            .filter_map(|raw| {
+                if is_flock {
+                    serde_json::from_slice::<Value>(raw)
+                        .ok()
+                        .map(|bundle| DataPlaneDelta::FlockJson { bundle })
+                } else {
+                    Some(DataPlaneDelta::DocUpdate {
+                        data_base64: STANDARD.encode(raw),
+                    })
+                }
+            })
+            .collect()
+    }
+
+    async fn import_deltas_into_local(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
-        is_flock: bool,
-        items: &[Vec<u8>],
-    ) -> Option<String> {
-        let mut latest_version = None;
-        for raw in items {
-            if raw.is_empty() {
-                continue;
-            }
-            let delta = if is_flock {
-                let Ok(bundle) = serde_json::from_slice::<Value>(raw) else {
-                    continue;
-                };
-                DataPlaneDelta::FlockJson { bundle }
-            } else {
-                DataPlaneDelta::DocUpdate {
-                    data_base64: STANDARD.encode(raw),
-                }
-            };
+        deltas: &[DataPlaneDelta],
+    ) {
+        for delta in deltas {
             let sync_port = Arc::clone(&self.ctx.sync_port);
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                sync_port.import_room_delta(&ws, &room_owned, delta)
+            let delta_owned = delta.clone();
+            if let Some(res) = tokio::task::spawn_blocking(move || {
+                sync_port.import_room_delta(&ws, &room_owned, delta_owned)
             })
-            .await;
-            if let Ok(Ok(ver)) = res
-                && ver.is_some()
+            .await
+            .warn_on_err("cloud_bridge.import_delta_join")
             {
-                latest_version = ver;
+                res.log_warn_if_err("cloud_bridge.import_delta");
             }
         }
-        latest_version
     }
 
-    async fn export_local_version(
+    async fn merge_imported_versions(
         &self,
-        workspace_id: &str,
         room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        deltas: &[DataPlaneDelta],
     ) -> Option<String> {
         let sync_port = Arc::clone(&self.ctx.sync_port);
-        let ws = WorkspaceId(workspace_id.to_string());
         let room_owned = room.clone();
-        tokio::task::spawn_blocking(move || sync_port.export_room_delta(&ws, &room_owned, None))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|res| res.server_version)
+        let have_owned = have_version.map(str::to_string);
+        let deltas_owned = deltas.to_vec();
+        tokio::task::spawn_blocking(move || {
+            sync_port.merge_imported_delta_versions(
+                &room_owned,
+                have_owned.as_deref(),
+                &deltas_owned,
+            )
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+    }
+
+    fn merge_version_strings(
+        &self,
+        room: &DataPlaneRoom,
+        a: Option<&str>,
+        b: Option<&str>,
+    ) -> Option<String> {
+        match (a, b) {
+            (None, None) => None,
+            (Some(v), None) | (None, Some(v)) => Some(v.to_string()),
+            (Some(va), Some(vb)) => match room {
+                DataPlaneRoom::Doc { .. } => {
+                    let mut vva = STANDARD
+                        .decode(va)
+                        .ok()
+                        .and_then(|bytes| loro::VersionVector::decode(&bytes).ok())?;
+                    if let Ok(bytes_b) = STANDARD.decode(vb)
+                        && let Ok(vvb) = loro::VersionVector::decode(&bytes_b)
+                    {
+                        vva.merge(&vvb);
+                    }
+                    Some(STANDARD.encode(vva.encode()))
+                }
+                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
+                    let Ok(mut map_a) = serde_json::from_str::<serde_json::Map<String, Value>>(va)
+                    else {
+                        return Some(vb.to_string());
+                    };
+                    if let Ok(map_b) = serde_json::from_str::<serde_json::Map<String, Value>>(vb) {
+                        for (peer, val_b) in map_b {
+                            let pt_b = val_b
+                                .get("physicalTime")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let lc_b = val_b
+                                .get("logicalCounter")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let replace = map_a
+                                .get(&peer)
+                                .map(|val_a| {
+                                    let pt_a = val_a
+                                        .get("physicalTime")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(0);
+                                    let lc_a = val_a
+                                        .get("logicalCounter")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(0);
+                                    (pt_b, lc_b) > (pt_a, lc_a)
+                                })
+                                .unwrap_or(true);
+                            if replace {
+                                map_a.insert(peer, val_b);
+                            }
+                        }
+                    }
+                    serde_json::to_string(&map_a)
+                        .ok()
+                        .or_else(|| Some(vb.to_string()))
+                }
+            },
+        }
     }
 
     async fn push_room_delta_locked(
@@ -177,16 +251,22 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let room_owned = room.clone();
+        let have_ver_req = have_ver.clone();
         let exp = tokio::task::spawn_blocking(move || {
-            sync_port.export_room_delta(&ws, &room_owned, have_ver.as_deref())
+            sync_port.export_room_delta(&ws, &room_owned, have_ver_req.as_deref())
         })
         .await;
         let Ok(Ok(res)) = exp else {
             return;
         };
         let Some(delta) = res.payload else {
-            if res.server_version.is_some() {
-                *entry.last_pushed_version.lock() = res.server_version;
+            let merged = self.merge_version_strings(
+                room,
+                have_ver.as_deref(),
+                res.server_version.as_deref(),
+            );
+            if merged.is_some() {
+                *entry.last_pushed_version.lock() = merged;
             }
             return;
         };
@@ -214,7 +294,12 @@ impl CloudCoordinator {
         {
             Ok(()) => {
                 link.auth.mark_auth_healthy(snap.generation);
-                *entry.last_pushed_version.lock() = res.server_version;
+                let merged = self.merge_version_strings(
+                    room,
+                    have_ver.as_deref(),
+                    res.server_version.as_deref(),
+                );
+                *entry.last_pushed_version.lock() = merged;
             }
             Err(err) if err.kind == PortErrorKind::Unauthorized => {
                 if let Ok(fresh) = link
@@ -228,7 +313,12 @@ impl CloudCoordinator {
                         .is_ok()
                 {
                     link.auth.mark_auth_healthy(fresh.generation);
-                    *entry.last_pushed_version.lock() = res.server_version;
+                    let merged = self.merge_version_strings(
+                        room,
+                        have_ver.as_deref(),
+                        res.server_version.as_deref(),
+                    );
+                    *entry.last_pushed_version.lock() = merged;
                 }
             }
             Err(err) => {
@@ -291,13 +381,18 @@ impl CloudCoordinator {
             Err(err) => return Err(err),
         };
         link.auth.mark_auth_healthy(used_gen);
-        let mut ver = self
-            .import_items_into_local(workspace_id, room, entry.is_flock, &boot.items)
-            .await;
-        if ver.is_none() {
-            ver = self.export_local_version(workspace_id, room).await;
+        let deltas = Self::decode_deltas(entry.is_flock, &boot.items);
+        if !deltas.is_empty() {
+            self.import_deltas_into_local(workspace_id, room, &deltas)
+                .await;
+            let have_ver = entry.last_pushed_version.lock().clone();
+            if let Some(merged) = self
+                .merge_imported_versions(room, have_ver.as_deref(), &deltas)
+                .await
+            {
+                *entry.last_pushed_version.lock() = Some(merged);
+            }
         }
-        *entry.last_pushed_version.lock() = ver;
         Ok(boot.next_offset)
     }
 
@@ -316,11 +411,19 @@ impl CloudCoordinator {
             let _guard = entry.lock.lock().await;
             self.push_room_delta_locked(workspace_id, room, entry, link)
                 .await;
-            if let Some(new_ver) = self
-                .import_items_into_local(workspace_id, room, entry.is_flock, items)
-                .await
-            {
-                *entry.last_pushed_version.lock() = Some(new_ver);
+            let deltas = Self::decode_deltas(entry.is_flock, items);
+            if !deltas.is_empty() {
+                self.import_deltas_into_local(workspace_id, room, &deltas)
+                    .await;
+                let have_ver = entry.last_pushed_version.lock().clone();
+                if let Some(new_ver) = self
+                    .merge_imported_versions(room, have_ver.as_deref(), &deltas)
+                    .await
+                {
+                    *entry.last_pushed_version.lock() = Some(new_ver);
+                }
+                self.push_room_delta_locked(workspace_id, room, entry, link)
+                    .await;
             }
         }
 

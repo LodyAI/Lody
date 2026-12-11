@@ -581,6 +581,35 @@ impl DataPlaneSyncPort for StubDataPlane {
                     }
                 }
             }
+            LoroSessionDocMutation::AppendInterruptedContinuation {
+                continuation_turn_id,
+                user_id,
+                text,
+                timestamp,
+                ..
+            } => {
+                if !list
+                    .iter()
+                    .any(|e| e.get("id").and_then(Value::as_str) == Some(continuation_turn_id))
+                {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("id".to_string(), json!(continuation_turn_id));
+                    obj.insert("role".to_string(), json!("user"));
+                    obj.insert("status".to_string(), json!("pending"));
+                    obj.insert("finished".to_string(), json!(true));
+                    obj.insert("read".to_string(), json!(false));
+                    obj.insert("timestamp".to_string(), json!(timestamp));
+                    obj.insert(
+                        "items".to_string(),
+                        json!([{ "type": "text", "text": text }]),
+                    );
+                    if let Some(uid) = user_id {
+                        obj.insert("userId".to_string(), json!(uid));
+                    }
+                    list.push(Value::Object(obj));
+                }
+                return Ok(Some(continuation_turn_id.clone()));
+            }
             _ => {}
         }
         Ok(None)
@@ -1264,6 +1293,26 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
     });
     dp.wait_for_session_idle_handled(&ws_plain.0, "s_crash_plain", "lody-continue-u_crash_1")
         .await;
+    let cont_entries = dp
+        .roost_entries
+        .lock()
+        .expect("roost")
+        .get(&(ws_plain.0.clone(), "s_crash_plain".to_string()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        cont_entries.iter().any(|e| {
+            e.get("role").and_then(Value::as_str) == Some("assistant")
+                && e.get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().any(|it| {
+                            it.get("text").and_then(Value::as_str) == Some("continued ok")
+                        })
+                    })
+        }),
+        "loro runner must emit UserTurnBecameDurable so streamed assistant text persists"
+    );
 
     // Loro Silent No-Output turn via Roost session.
     dp.session_metas.lock().expect("metas").insert(

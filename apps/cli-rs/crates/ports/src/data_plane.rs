@@ -702,6 +702,13 @@ pub enum LoroSessionDocMutation {
         new_turn_id: String,
         timestamp: String,
     },
+    AppendInterruptedContinuation {
+        interrupted_turn_id: String,
+        continuation_turn_id: String,
+        user_id: Option<String>,
+        text: String,
+        timestamp: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +736,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         room: &DataPlaneRoom,
         payload: DataPlaneDelta,
     ) -> PortResult<Option<String>>;
+
+    fn merge_imported_delta_versions(
+        &self,
+        _room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        _payloads: &[DataPlaneDelta],
+    ) -> PortResult<Option<String>> {
+        Ok(have_version.map(str::to_string))
+    }
 
     fn register_local_machine(
         &self,

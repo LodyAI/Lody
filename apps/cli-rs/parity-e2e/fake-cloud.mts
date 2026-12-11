@@ -1,5 +1,6 @@
 import http from 'node:http';
 import type net from 'node:net';
+import { Readable } from 'node:stream';
 import { EphemeralStore, cliReq } from './harness.mts';
 
 const { WebSocketServer } = cliReq('ws');
@@ -29,25 +30,37 @@ export interface FakeCloudServer {
   readonly baseUrl: string;
   readonly workspaceId: string;
   readonly userId: string;
-  readonly requests: Array<{ method: string; url: string; convexPath?: string }>;
+  readonly requests: Array<{
+    method: string;
+    url: string;
+    convexPath?: string;
+    proxiedToRr?: boolean;
+    status?: number;
+  }>;
   readonly streams: Map<string, StreamEntry>;
+  tokenGeneration: () => number;
   appendRaw: (bucket: string, streamId: string, body: Uint8Array, ephemeral?: string) => void;
   close: () => Promise<void>;
 }
 
-/**
- * Starts a local fake cloud server implementing Ephemeral SSE (`event: bootstrap`
- * first with merged EphemeralStore state) and Convex WebSocket sync (`/api/<version>/sync`).
- */
 export async function startFakeCloudServer(opts: {
   workspaceId: string;
   userId: string;
   cliToken: string;
+  durableStreamsUpstreamUrl?: string;
+  onAuthorizeDsRequest?: (info: {
+    method: string;
+    url: string;
+    authorization: string | undefined;
+    tokenGeneration: number;
+  }) => 'allow' | 'unauthorized';
 }): Promise<FakeCloudServer> {
   const streams = new Map<string, StreamEntry>();
   const longPollWaiters = new Map<string, Set<() => void>>();
   const sseSubscribers = new Map<string, Set<SseSubscriber>>();
+  const upstreamAbortControllers = new Set<AbortController>();
   const requests: FakeCloudServer['requests'] = [];
+  let tokenGeneration = 0;
 
   const ensureStream = (key: string, contentType = 'application/octet-stream'): StreamEntry => {
     let entry = streams.get(key);
@@ -176,10 +189,15 @@ export async function startFakeCloudServer(opts: {
       if (url.pathname === '/api/loro-streams/token') {
         requests.push({ method, url: req.url ?? '/' });
         await readBody(req);
+        tokenGeneration += 1;
+        const issuedToken =
+          tokenGeneration === 1
+            ? 'parity-cloud-streams-token'
+            : `parity-cloud-streams-token-g${tokenGeneration}`;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
-            token: 'parity-cloud-streams-token',
+            token: issuedToken,
             expiresIn: 3600,
             gatewayBaseUrl: baseUrl,
           })
@@ -203,7 +221,92 @@ export async function startFakeCloudServer(opts: {
       }
 
       if (url.pathname.startsWith('/ds/')) {
+        const reqPathWithQuery = `${url.pathname}${url.search}`;
+        if (opts.onAuthorizeDsRequest) {
+          const authDecision = opts.onAuthorizeDsRequest({
+            method,
+            url: reqPathWithQuery,
+            authorization:
+              typeof req.headers.authorization === 'string'
+                ? req.headers.authorization
+                : undefined,
+            tokenGeneration,
+          });
+          if (authDecision === 'unauthorized') {
+            requests.push({ method, url: reqPathWithQuery, status: 401 });
+            await readBody(req).catch(() => {});
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'unauthorized' }));
+            return;
+          }
+        }
         const ephemeral = url.searchParams.get('ephemeral');
+        if (!ephemeral && opts.durableStreamsUpstreamUrl) {
+          const upstreamUrl = `${opts.durableStreamsUpstreamUrl.replace(/\/$/, '')}${reqPathWithQuery}`;
+          const reqBody =
+            method === 'GET' || method === 'HEAD' || method === 'DELETE'
+              ? undefined
+              : await readBody(req);
+          const forwardHeaders = new Headers();
+          for (const key of ['content-type', 'accept', 'if-none-match', 'stream-ttl', 'stream-seq']) {
+            const val = req.headers[key];
+            if (typeof val === 'string') forwardHeaders.set(key, val);
+          }
+          const controller = new AbortController();
+          upstreamAbortControllers.add(controller);
+          const onClose = () => controller.abort();
+          req.on('close', onClose);
+          res.on('close', onClose);
+          try {
+            const upstreamResp = await fetch(upstreamUrl, {
+              method,
+              headers: forwardHeaders,
+              body: reqBody,
+              signal: controller.signal,
+            });
+            requests.push({
+              method,
+              url: reqPathWithQuery,
+              proxiedToRr: true,
+              status: upstreamResp.status,
+            });
+            const outHeaders: Record<string, string | string[]> = {};
+            upstreamResp.headers.forEach((v, k) => {
+              const lower = k.toLowerCase();
+              if (
+                lower !== 'transfer-encoding' &&
+                lower !== 'connection' &&
+                lower !== 'keep-alive' &&
+                lower !== 'content-length'
+              ) {
+                outHeaders[k] = v;
+              }
+            });
+            if (url.searchParams.get('live') !== 'sse') {
+              outHeaders['connection'] = 'close';
+            }
+            res.writeHead(upstreamResp.status, outHeaders);
+            if (!upstreamResp.body || method === 'HEAD') {
+              res.end();
+              return;
+            }
+            const nodeReadable = Readable.fromWeb(
+              upstreamResp.body as Parameters<typeof Readable.fromWeb>[0]
+            );
+            nodeReadable.on('error', () => {
+              if (!res.writableEnded) res.end();
+            });
+            nodeReadable.pipe(res);
+          } catch {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(502);
+              res.end();
+            }
+          } finally {
+            upstreamAbortControllers.delete(controller);
+          }
+          return;
+        }
         const isBootstrap = url.pathname.endsWith('/bootstrap');
         const isSnapshot = url.pathname.endsWith('/snapshot');
         const basePath = isBootstrap
@@ -533,12 +636,17 @@ export async function startFakeCloudServer(opts: {
     userId: opts.userId,
     requests,
     streams,
+    tokenGeneration: () => tokenGeneration,
     appendRaw: (bucket, streamId, body, ephemeral) => {
       const base = `/ds/${encodeURIComponent(bucket)}/${encodeURIComponent(streamId)}`;
       const key = ephemeral ? `${base}?ephemeral=${ephemeral}` : base;
       appendToKey(key, body);
     },
     close: async () => {
+      for (const controller of upstreamAbortControllers) {
+        controller.abort();
+      }
+      upstreamAbortControllers.clear();
       for (const ws of wsSockets) {
         try {
           ws.close();

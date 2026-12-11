@@ -32,7 +32,17 @@ fn scripted_acp_binary() -> PathBuf {
             .expect("workspace root");
         let profile_dir = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent()?.parent().map(std::path::Path::to_path_buf))
+            .and_then(|exe| {
+                exe.ancestors()
+                    .skip(1)
+                    .find(|p| {
+                        p.join(".cargo-lock").is_file()
+                            || p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| matches!(n, "debug" | "release"))
+                    })
+                    .map(std::path::Path::to_path_buf)
+            })
             .unwrap_or_else(|| workspace_dir.join("target").join("debug"));
         let bin_name = if cfg!(windows) {
             "lody-scripted-acp.exe"

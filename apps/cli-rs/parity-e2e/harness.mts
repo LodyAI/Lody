@@ -345,6 +345,15 @@ export interface StartDaemonOptions {
   startupTimeoutMs?: number;
 }
 
+export function resolveRustBinary(name: string): string {
+  const releaseBin = path.join(REPO_ROOT, 'apps/cli-rs/target/release', name);
+  const debugBin = path.join(REPO_ROOT, 'apps/cli-rs/target/debug', name);
+  if (name === 'lody' && process.env.LODY_PARITY_RUST_BIN) {
+    return process.env.LODY_PARITY_RUST_BIN;
+  }
+  return fs.existsSync(releaseBin) ? releaseBin : debugBin;
+}
+
 export async function startDaemon(options: StartDaemonOptions = {}): Promise<DaemonHandle> {
   const target = options.target ?? getParityTarget();
   const platform = options.platform ?? 'local';
@@ -387,11 +396,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     command = process.execPath;
     args = [entry, 'start'];
   } else {
-    const releaseBin = path.join(REPO_ROOT, 'apps/cli-rs/target/release/lody');
-    const debugBin = path.join(REPO_ROOT, 'apps/cli-rs/target/debug/lody');
-    const rustBin =
-      process.env.LODY_PARITY_RUST_BIN ||
-      (fs.existsSync(releaseBin) ? releaseBin : debugBin);
+    const rustBin = resolveRustBinary('lody');
     if (!fs.existsSync(rustBin)) {
       throw new Error(`Rust CLI binary missing at ${rustBin}`);
     }
@@ -430,7 +435,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
         throw new Error(`Daemon (${target}) exited prematurely.\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`);
       }
       if (!fs.existsSync(runJsonPath)) return null;
-      const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo;
+      const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo & { pid?: number };
+      if (child.pid && parsed.pid !== child.pid) {
+        return null;
+      }
       if (!parsed.socketPath || !parsed.controlSocketPath || !parsed.dataPlaneSocketPath || !parsed.token) {
         return null;
       }

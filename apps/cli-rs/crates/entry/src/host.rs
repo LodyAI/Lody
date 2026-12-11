@@ -706,6 +706,58 @@ pub async fn dispatch_machine_rpc_value(
                 Err(err) => serialize_wire(SessionCancelResponse::err(sid_str, err.to_string())),
             }
         }
+        "session/steer" => {
+            let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            let user_turn_id = params
+                .get("userTurnId")
+                .and_then(Value::as_str)
+                .unwrap_or("turn-steer")
+                .to_string();
+            let prompt = params
+                .get("prompt")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    params
+                        .pointer("/inputConfig/prompt")
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("")
+                .to_string();
+            let cmd = AppCommand::SteerTurn {
+                workspace_id,
+                session_id: SessionId(sid_str.clone()),
+                turn_id: lody_app::TurnId(user_turn_id.clone()),
+                prompt,
+            };
+            let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            let resp = match res {
+                Ok(lody_app::AppResponse::TurnSteered { verdict, .. }) => {
+                    crate::ipc::steer_response_value(sid_str, user_turn_id, Ok(verdict))
+                }
+                Ok(_) => crate::ipc::steer_response_value(
+                    sid_str,
+                    user_turn_id,
+                    Err(("error", "unexpected steer response".to_string())),
+                ),
+                Err(err) => crate::ipc::steer_response_value(
+                    sid_str,
+                    user_turn_id,
+                    Err((
+                        if err.kind == PortErrorKind::Conflict {
+                            "rejected"
+                        } else {
+                            "error"
+                        },
+                        err.message,
+                    )),
+                ),
+            };
+            Ok(resp)
+        }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,
             format!("unsupported machine-rpc method '{other}'"),

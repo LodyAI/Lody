@@ -468,6 +468,12 @@ pub enum AcpInboundEvent {
     SessionActivity {
         activity: AcpNativeActivity,
     },
+    AvailableCommandsUpdated {
+        commands: Vec<Value>,
+    },
+    ConfigOptionsUpdated {
+        config_options: Vec<Value>,
+    },
     PromptFinished {
         stop_reason: String,
     },

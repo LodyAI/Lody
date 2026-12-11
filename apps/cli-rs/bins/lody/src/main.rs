@@ -32,7 +32,7 @@ fn load_server_backend(
     let control = lody_backend::ConvexControlBackend::from_profile(
         profile.clone(),
         bearer_token,
-        Arc::new(SystemClock),
+        Arc::new(SystemClock::new()),
     )
     .ok()?;
     let adapter: Arc<dyn BackendPort> = Arc::new(lody_backend::ControlBackendPortAdapter::new(
@@ -191,6 +191,7 @@ fn main() -> ExitCode {
         trace_enabled: host_env.log_trace,
         log_dir: daemon_log_dir.clone(),
         stderr_enabled: is_foreground_daemon || effective_log_level.is_some() || host_env.log_trace,
+        text_log_enabled: is_foreground_daemon,
         trace_events_path: host_env.trace_events_path.clone(),
         now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
         ..lody_telemetry::TelemetryConfig::default()

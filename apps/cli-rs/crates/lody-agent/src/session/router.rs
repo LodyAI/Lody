@@ -350,7 +350,8 @@ pub(crate) fn route_session_update(
                 );
             }
             ParsedSessionUpdate::AvailableCommandsUpdate { commands } => {
-                obs.available_commands = commands;
+                obs.available_commands = commands.clone();
+                events.push(AcpInboundEvent::AvailableCommandsUpdated { commands });
                 lody_telemetry::tracing::debug!(
                     acp_session_id = %session_id,
                     count = obs.available_commands.len(),
@@ -370,6 +371,9 @@ pub(crate) fn route_session_update(
             }
             ParsedSessionUpdate::ConfigOptionUpdate { config_options } => {
                 quirks.update_config_options(&config_options);
+                events.push(AcpInboundEvent::ConfigOptionsUpdated {
+                    config_options: config_options.clone(),
+                });
                 lody_telemetry::tracing::debug!(
                     acp_session_id = %session_id,
                     count = config_options.len(),

@@ -300,6 +300,77 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
     }
 
+    fn merge_imported_delta_versions(
+        &self,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        payloads: &[DataPlaneDelta],
+    ) -> PortResult<Option<String>> {
+        if payloads.is_empty() {
+            return Ok(have_version.map(str::to_string));
+        }
+        match room {
+            DataPlaneRoom::Doc { .. } => {
+                let mut acc = have_version
+                    .and_then(|s| STANDARD.decode(s).ok())
+                    .and_then(|b| LoroVersionVector::decode(&b).ok())
+                    .unwrap_or_default();
+                let mut merged = have_version.is_some();
+                for delta in payloads {
+                    if let DataPlaneDelta::DocUpdate { data_base64 } = delta
+                        && let Ok(bytes) = STANDARD.decode(data_base64)
+                        && !bytes.is_empty()
+                        && let Ok(meta) = LoroDoc::decode_import_blob_meta(&bytes, false)
+                    {
+                        acc.merge(&meta.partial_end_vv);
+                        merged = true;
+                    }
+                }
+                Ok(if merged {
+                    Some(STANDARD.encode(acc.encode()))
+                } else {
+                    None
+                })
+            }
+            DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
+                let mut acc = decode_flock_vv(have_version).unwrap_or_default();
+                let mut merged = have_version.is_some();
+                for delta in payloads {
+                    if let DataPlaneDelta::FlockJson { bundle } = delta
+                        && let Ok(parsed) = serde_json::from_value::<ExportBundle>(bundle.clone())
+                        && !parsed.entries.is_empty()
+                    {
+                        let mut probe = Flock::create_v2_native("remote-vv-probe")
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        probe.import_json(parsed).map_err(|e| {
+                            PortError::new(
+                                PortErrorKind::InvalidInput,
+                                format!("flock import_json failed: {e}"),
+                            )
+                        })?;
+                        for (peer, hlc) in probe.version() {
+                            acc.entry(peer)
+                                .and_modify(|cur| {
+                                    if (hlc.physical_time, hlc.logical_counter)
+                                        > (cur.physical_time, cur.logical_counter)
+                                    {
+                                        *cur = hlc;
+                                    }
+                                })
+                                .or_insert(hlc);
+                        }
+                        merged = true;
+                    }
+                }
+                if merged {
+                    Ok(Some(encode_flock_vv(&acc)?))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     fn register_local_machine(
         &self,
         workspace_id: &WorkspaceId,

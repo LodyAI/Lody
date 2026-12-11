@@ -1266,6 +1266,49 @@ fn mutate_roost_session_entries(
             }
             Ok(returned_id)
         }
+        LoroSessionDocMutation::AppendInterruptedContinuation {
+            interrupted_turn_id,
+            continuation_turn_id,
+            user_id,
+            text,
+            timestamp,
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if !entries
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some(continuation_turn_id.as_str()))
+            {
+                let mut map = serde_json::Map::new();
+                map.insert("id".to_string(), json!(continuation_turn_id));
+                map.insert("role".to_string(), json!("user"));
+                map.insert("status".to_string(), json!("pending"));
+                map.insert("finished".to_string(), json!(true));
+                map.insert("read".to_string(), json!(false));
+                map.insert("timestamp".to_string(), json!(timestamp));
+                map.insert("author".to_string(), json!({ "v": 1, "kind": "system" }));
+                map.insert("fileDiff".to_string(), json!([]));
+                if let Some(uid) = user_id {
+                    map.insert("userId".to_string(), json!(uid));
+                }
+                if let Some(mut cfg) = entries
+                    .iter()
+                    .find(|e| {
+                        e.get("id").and_then(Value::as_str) == Some(interrupted_turn_id.as_str())
+                    })
+                    .and_then(|e| e.get("inputConfig"))
+                    .cloned()
+                {
+                    if let Some(obj) = cfg.as_object_mut() {
+                        obj.insert("prompt".to_string(), json!(text));
+                    }
+                    map.insert("inputConfig".to_string(), cfg);
+                }
+                let mut entry = Value::Object(map);
+                append_json_streaming_text(&mut entry, "text", text);
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &entry)?;
+            }
+            Ok(Some(continuation_turn_id.clone()))
+        }
     }
 }
 
@@ -1578,6 +1621,58 @@ pub(crate) fn mutate_loro_session_doc(
                 mq.delete(idx, 1)
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 returned_id = Some(turn_id);
+            }
+        }
+        LoroSessionDocMutation::AppendInterruptedContinuation {
+            interrupted_turn_id,
+            continuation_turn_id,
+            user_id,
+            text,
+            timestamp,
+        } => {
+            if find_history_entry_map(&history, continuation_turn_id).is_none() {
+                let cloned_cfg =
+                    find_history_entry_map(&history, interrupted_turn_id).and_then(|m| {
+                        loro_to_json(&m.get_deep_value())
+                            .get("inputConfig")
+                            .cloned()
+                            .filter(|v| !v.is_null())
+                    });
+                let map = history
+                    .push_container(LoroMap::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("id", continuation_turn_id.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("role", "user")
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("status", "pending")
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("finished", true)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("read", false)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("timestamp", timestamp.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert(
+                    "author",
+                    json_to_loro_value(&json!({ "v": 1, "kind": "system" })),
+                )
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                if let Some(uid) = user_id {
+                    map.insert("userId", uid.as_str())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(mut cfg) = cloned_cfg {
+                    if let Some(obj) = cfg.as_object_mut() {
+                        obj.insert("prompt".to_string(), json!(text));
+                    }
+                    map.insert("inputConfig", json_to_loro_value(&cfg))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                map.insert_container("fileDiff", LoroList::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                append_streaming_text_item(&map, "text", text)?;
+                returned_id = Some(continuation_turn_id.clone());
             }
         }
     }
