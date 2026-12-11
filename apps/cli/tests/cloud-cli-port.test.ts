@@ -1582,7 +1582,6 @@ it('encrypted runtime notifications are sealed, own-account only, and never carr
   expect(delivered[0]!.sealed).toMatchObject({ eventId: 'turn:session:turn' });
   expect(delivered[1]!.sealed).toMatchObject({ eventId: 'request:session:request:tool' });
   expect(delivered[2]!.sealed).toBeUndefined();
-  // The text actually sealed is the ordinary push content (title + reply preview).
   expect(new TextDecoder().decode(sealer.mock.calls[0]![0])).toContain('SECRET-REPLY');
   expect(port.streamsTokens).toBeNull();
   expect(port.prAssociation).toBeNull();

@@ -84,8 +84,6 @@ export function encryptedRuntimeCloudPort(
           },
     bugReports: null,
     streamsTokens: null,
-    // Titles, tool labels, reply previews and PR data never leave an encrypted workspace in
-    // plaintext: the text is sealed for the recipient's devices, or nothing is sent.
     notifications: notifications
       ? {
           notifySessionCompleted: async (input) => {
@@ -154,7 +152,6 @@ export function encryptedRuntimeCloudPort(
                 userId: input.userId,
               });
           },
-          // Live Activity items carry conversation titles the device cannot decrypt in time.
           syncLiveActivitySummary: async () => ({ sent: false, reason: 'e2ee_unsupported' }),
         }
       : null,
