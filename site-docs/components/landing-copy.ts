@@ -86,12 +86,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: 'Connect any machine from the terminal',
-      body: 'Run npx lody daemon start on a server, cloud VM, or the desktop at home. It opens a sign-in link in your browser, then keeps that machine connected — so you can hand it work from your phone, the web app, a script, or CI.',
+      body: 'Run the one-line installer on a server, cloud VM, or the desktop at home. It brings its own Node.js, signs the machine in, and keeps it connected and up to date — so you can hand it work from your phone, the web app, a script, or CI.',
       prompt: '$',
       lines: [
         {
           caption: 'On the remote machine — sign in once, stays connected',
-          cmd: 'npx lody daemon start',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
         },
         {
           caption: 'From your laptop, a script, or CI',
@@ -223,10 +223,13 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: '一行命令接入任意机器',
-      body: '在服务器、云主机或家里的台式机上跑 npx lody daemon start：它会在浏览器里打开登录链接，登录完这台机器就一直在线——之后用手机、Web、脚本或 CI 都能给它派活。',
+      body: '在服务器、云主机或家里的台式机上跑一行安装命令：自带 Node.js，登录完这台机器就一直在线、自动保持更新——之后用手机、Web、脚本或 CI 都能给它派活。',
       prompt: '$',
       lines: [
-        { caption: '在远端机器上——登录一次，之后保持在线', cmd: 'npx lody daemon start' },
+        {
+          caption: '在远端机器上——登录一次，之后保持在线',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
+        },
         {
           caption: '在你自己的电脑、脚本或 CI 里',
           cmd: 'lody session create --agent codex "修 auth 500"',
@@ -354,10 +357,13 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: '從終端機一行指令連接任何機器',
-      body: '在伺服器、雲端主機或家裡的桌機執行 npx lody daemon start。它會在瀏覽器開啟登入連結，登入後便保持連線——之後無論用手機、Web 應用、腳本或 CI 都能派發任務。',
+      body: '在伺服器、雲端主機或家裡的桌機執行一行安裝指令。它自帶 Node.js，登入後便保持連線並自動更新——之後無論用手機、Web 應用、腳本或 CI 都能派發任務。',
       prompt: '$',
       lines: [
-        { caption: '在遠端機器上——登入一次即保持連線', cmd: 'npx lody daemon start' },
+        {
+          caption: '在遠端機器上——登入一次即保持連線',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
+        },
         {
           caption: '從你的筆電、腳本或 CI 發起',
           cmd: 'lody session create --agent codex "修復 auth 500 錯誤"',
@@ -485,12 +491,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: 'ターミナルからあらゆるマシンを接続',
-      body: 'サーバー、クラウド VM、自宅のデスクトップで npx lody daemon start を実行するだけ。ブラウザーでサインインすれば常時接続され、スマホ・Web アプリ・スクリプト・CI からいつでも作業を依頼できます。',
+      body: 'サーバー、クラウド VM、自宅のデスクトップで 1 行のインストーラーを実行するだけ。Node.js も同梱され、サインインすれば常時接続・自動更新され、スマホ・Web アプリ・スクリプト・CI からいつでも作業を依頼できます。',
       prompt: '$',
       lines: [
         {
           caption: 'リモートマシンで実行 — 一度サインインすれば常時接続',
-          cmd: 'npx lody daemon start',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
         },
         {
           caption: '手元の PC、スクリプト、または CI から',
@@ -623,12 +629,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: '터미널에서 어떤 머신이든 연결하세요',
-      body: '서버, 클라우드 VM 또는 집 데스크톱에서 npx lody daemon start를 실행하세요. 브라우저에서 로그인 링크가 열리고 한 번 로그인하면 연결이 유지되어 휴대폰, 웹 앱, 스크립트, CI에서 작업을 맡길 수 있습니다.',
+      body: '서버, 클라우드 VM 또는 집 데스크톱에서 한 줄 설치 명령을 실행하세요. Node.js가 함께 설치되고, 한 번 로그인하면 연결과 업데이트가 유지되어 휴대폰, 웹 앱, 스크립트, CI에서 작업을 맡길 수 있습니다.',
       prompt: '$',
       lines: [
         {
           caption: '원격 머신에서 실행 — 한 번 로그인하면 연결 유지',
-          cmd: 'npx lody daemon start',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
         },
         {
           caption: '노트북, 스크립트 또는 CI에서',
@@ -760,12 +766,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: 'Conecta cualquier máquina desde la terminal',
-      body: 'Ejecuta npx lody daemon start en un servidor, una VM en la nube o tu equipo de casa. Abre un enlace de acceso en tu navegador y mantiene esa máquina conectada para recibir tareas desde tu teléfono, la app web, un script o CI.',
+      body: 'Ejecuta el instalador de una línea en un servidor, una VM en la nube o tu equipo de casa. Incluye su propio Node.js, inicia sesión en la máquina y la mantiene conectada y actualizada para recibir tareas desde tu teléfono, la app web, un script o CI.',
       prompt: '$',
       lines: [
         {
           caption: 'En la máquina remota: inicia sesión una vez y queda conectada',
-          cmd: 'npx lody daemon start',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
         },
         {
           caption: 'Desde tu portátil, un script o CI',
@@ -898,12 +904,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: 'Connectez toute machine depuis le terminal',
-      body: "Lancez npx lody daemon start sur un serveur, une VM cloud ou votre poste à la maison. Un lien de connexion s'ouvre dans le navigateur et garde la machine connectée pour recevoir des tâches depuis votre téléphone, l'app web, un script ou la CI.",
+      body: "Lancez l'installateur en une ligne sur un serveur, une VM cloud ou votre poste à la maison. Il embarque son propre Node.js, connecte la machine à votre compte et la garde connectée et à jour pour recevoir des tâches depuis votre téléphone, l'app web, un script ou la CI.",
       prompt: '$',
       lines: [
         {
           caption: 'Sur la machine distante — connectez-vous une fois, elle reste en ligne',
-          cmd: 'npx lody daemon start',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
         },
         {
           caption: 'Depuis votre portable, un script ou la CI',
@@ -1036,12 +1042,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     cli: {
       title: 'Подключите любую машину из терминала',
-      body: 'Выполните npx lody daemon start на сервере, в облачной ВМ или на домашнем ПК. Команда откроет ссылку для входа в браузере и оставит машину на связи — после этого ей можно ставить задачи с телефона, из веб-приложения, скрипта или CI.',
+      body: 'Запустите установщик одной командой на сервере, в облачной ВМ или на домашнем ПК. Он приносит свой Node.js, выполняет вход и держит машину на связи и в актуальной версии — после этого ей можно ставить задачи с телефона, из веб-приложения, скрипта или CI.',
       prompt: '$',
       lines: [
         {
           caption: 'На удалённой машине — войдите один раз, связь сохраняется',
-          cmd: 'npx lody daemon start',
+          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
         },
         {
           caption: 'С ноутбука, из скрипта или CI',

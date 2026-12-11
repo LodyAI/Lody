@@ -27,8 +27,12 @@ Android, n'importe quel navigateur, ainsi qu'une CLI que vous pouvez exécuter s
 
 Exécutez cette commande sur un serveur :
 
-```bash
-npx lody daemon start
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
 ## Démarrer depuis l'application de bureau
@@ -44,14 +48,60 @@ npx lody daemon start
 
 ## Démarrer depuis la CLI
 
-### Prérequis
+### Installer avec l'installateur officiel (recommandé)
 
-- Node.js 22.23.4+ (22.x), 24.22.1+ (24.x) ou 26.12.1+ (26.x), avec Node-API 10+
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
 
-### Démarrer
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```bash tab="Démon (recommandé)"
-npx lody daemon start
+La machine n'a pas besoin de Node.js. L'installateur :
+
+- télécharge le runtime Lody pour ce système et ce processeur, Node.js inclus, et vérifie son SHA-256 avant
+  de l'exécuter ;
+- installe la commande `lody` dans `~/.local/bin` et ajoute ce dossier à votre PATH (ouvrez un nouveau
+  terminal pour l'utiliser) ;
+- connecte la machine à votre compte et démarre le daemon en arrière-plan ;
+- enregistre le daemon pour qu'il démarre à l'ouverture de session (launchd sur macOS, un service
+  utilisateur systemd sur Linux, une tâche planifiée sur Windows). Sur un serveur Linux sans interface
+  graphique, gardez-le actif après la déconnexion avec `loginctl enable-linger`.
+
+Si la machine n'est pas connectée, l'installateur lance le flux de code d'appareil : il ouvre la page de
+connexion dans votre navigateur, ou affiche le lien sur une machine sans navigateur pour que vous l'ouvriez
+sur n'importe quel appareil. C'est aussi ainsi que vous connectez une machine distante : exécutez-le via SSH
+sur un serveur, une VM cloud ou un autre poste et cette machine apparaît dans votre espace de travail.
+
+<Callout type="idea" title="Connecter un serveur sans s'y authentifier">
+Dans l'app, ouvrez le menu des machines et choisissez **Ajouter une machine**, puis **Ligne de commande**.
+Lody vous donne la même commande d'installation avec un jeton d'appairage à usage unique (`--auth`) : le
+serveur rejoint votre espace de travail sans connexion interactive. Le jeton expire s'il n'est pas utilisé.
+</Callout>
+
+Options de l'installateur (en PowerShell : `-Channel`, `-Auth`, `-Replace`, `-NoStart`, `-NoModifyPath`) :
+
+| Option | Effet |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | Canal de publication à installer. Par défaut `stable`. |
+| `--auth <token>` | Se connecter avec un jeton d'appairage de **Ajouter une machine** ou un jeton CLI. |
+| `--replace` | Arrêter sans confirmation un Lody déjà en cours d'exécution ici. |
+| `--no-start` | Installer seulement, sans connexion, démarrage ni démarrage automatique. |
+| `--no-modify-path` | Installer la commande `lody` sans modifier le PATH ni les profils du shell. |
+
+Sur macOS et Linux, le propriétaire de la machine peut mettre à jour le daemon installé depuis l'app Lody, ou
+exécuter [`lody upgrade`](/fr/docs/cli) sur la machine. Sur Windows, relancez l'installateur pour mettre à
+jour.
+
+### Alternative : npm ou npx
+
+La CLI est aussi publiée sur npm. Il faut alors Node.js 22.23.4+ (22.x), 24.22.1+ (24.x) ou 26.12.1+ (26.x),
+avec Node-API 10+.
+
+```bash tab="Daemon"
+npm install -g lody
+lody daemon start
 ```
 
 ```bash tab="Premier plan"
@@ -59,15 +109,13 @@ npx lody login
 npx lody start
 ```
 
-`npx lody daemon start` vérifie d'abord qu'il peut joindre Lody et que cette machine est connectée. Si ce
-n'est pas le cas, il lance immédiatement le flux de code d'appareil : il ouvre la page de connexion dans votre navigateur (sur une
-machine sans interface graphique, il affiche le lien à la place) et attend que vous ayez terminé, puis passe en
-arrière-plan. C'est aussi ainsi que vous connectez une machine distante : exécutez la commande via SSH sur un serveur, une VM cloud ou
-un autre poste de travail, et cette machine apparaîtra dans votre espace de travail.
+Une installation npm globale n'est mise à jour que lorsque vous exécutez `lody upgrade` sur cette machine, et
+Lody ne peut pas du tout mettre à jour une CLI lancée avec `npx`. Utilisez `npx` pour des exécutions
+ponctuelles ; pour une machine qui doit rester connectée, utilisez l'installateur.
 
 Le démon relance la CLI si elle se ferme de façon inattendue. Si vous n'avez aucun accès à un navigateur, démarrez-le
-directement avec `npx lody daemon start --auth <cli_token>`. Vous pouvez consulter et générer un `cli_token`
-dans l'application de bureau sous **Paramètres** -> **Compte** -> **CLI Token**. `npx lody login` reste
+directement avec `lody daemon start --auth <cli_token>`. Vous pouvez consulter et générer un `cli_token`
+dans l'application de bureau sous **Paramètres** -> **Compte** -> **CLI Token**. `lody login` reste
 disponible si vous préférez vous connecter lors d'une étape distincte.
 
 <Callout title="Utiliser l'application de bureau uniquement comme télécommande">
@@ -94,7 +142,7 @@ Utilisez le bouton en haut à droite de **Projets**. Choisissez la machine souha
 ses répertoires afin que vous puissiez en sélectionner un comme racine du projet.
 </Tab>
 <Tab value="CLI">
-Exécutez `npx lody project add <path>`, où `<path>` est le répertoire racine du projet.
+Exécutez `lody project add <path>`, où `<path>` est le répertoire racine du projet.
 </Tab>
 </Tabs>
 
