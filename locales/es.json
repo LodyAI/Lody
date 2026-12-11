@@ -8482,6 +8482,11 @@
   "e2ee.addPhone.newCode": "Mostrar un código nuevo",
   "e2ee.addPhone.notice.title": "Usa este espacio en tu teléfono",
   "e2ee.addPhone.notice.help": "Esta computadora muestra un código QR; escanéalo con Lody en tu teléfono.",
+  "e2ee.newDevice.titleOwn": "Se añadió un dispositivo nuevo a tu cuenta",
+  "e2ee.newDevice.titleOther": "Se añadió un dispositivo nuevo a la cuenta de otro miembro",
+  "e2ee.newDevice.more": "y {{count}} más",
+  "e2ee.newDevice.ack": "Soy yo",
+  "e2ee.newDevice.review": "¿No eres tú? Revisar dispositivos",
   "e2ee.scanJoin.action": "Escanear el código de la computadora",
   "e2ee.scanJoin.entryHelp": "En una computadora que ya tenga acceso, elige «Agregar un teléfono» y escanea su código QR con este teléfono.",
   "e2ee.scanJoin.ownCode": "O introduce en la computadora el código de vinculación de este teléfono",
@@ -8543,5 +8548,11 @@
   "settings.agent.machineOwned.review.prompt": "Instrucciones",
   "settings.agent.machineOwned.review.replaceKeys": "Sus claves se guardaban antes en el espacio de trabajo y pueden quedar copias antiguas. Crea claves nuevas en tu proveedor, introdúcelas aquí después de conservar el agente y revoca las antiguas.",
   "settings.agent.machineOwned.review.keep": "Conservar",
-  "settings.agent.machineOwned.review.remove": "Quitar"
+  "settings.agent.machineOwned.review.remove": "Quitar",
+  "settings.about.syncDiagnostics.label": "Diagnósticos de sincronización bajo demanda",
+  "settings.about.syncDiagnostics.helper": "Desactivado por defecto sin subidas automáticas. Solo cuando está activado y se investiga tráfico anómalo de sincronización del espacio de trabajo se subirán bajo demanda los registros causales anonimizados de la fecha solicitada (con IDs de flujo opacos, nunca contenido de documentos, títulos, rutas de archivos ni secretos).",
+  "settings.about.syncDiagnostics.exportLabel": "Exportar registros locales de sincronización",
+  "settings.about.syncDiagnostics.exportHelper": "Guarda registros locales comprimidos de trazas de sincronización (.jsonl.zst) para inspección sin conexión y sin subirlos.",
+  "settings.about.syncDiagnostics.exportAction": "Exportar registros",
+  "settings.about.syncDiagnostics.exportFailed": "No se pudieron exportar los registros locales de sincronización."
 }

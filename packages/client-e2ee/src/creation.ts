@@ -621,7 +621,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
       const body = new Uint8Array(header + 32);
       body.set(purpose);
       body.set(binding.genesis.toBytes(), purpose.length);
-      body.set(binding.device.toBytes(), purpose.length + 32);
+      body.set(binding.deviceId.toBytes(), purpose.length + 32);
       new DataView(body.buffer).setUint32(purpose.length + 64, 0);
       body.set(commitment.toBytes(), purpose.length + 68);
       body.set(epochKey, header);

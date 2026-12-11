@@ -4,15 +4,12 @@ import * as P from '@lody/e2ee-core/protocol';
 import vector from './notification-v1-vector.json';
 import { testDevice } from './ledger-devices';
 
-// Protected assumption: a push relay holding only ciphertext cannot read, swap or replay a
-// notification; a device holding only the derived notification subkey can open it, and the
-// bytes agree with the independent Python reference clients (Swift/Kotlin) check against.
 const bytes = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const epochKey = Result.getOrThrow(P.Bytes.epochKey(bytes(vector.epochKey)));
 const scopeOf = (epoch: number) => ({ genesis: vector.genesis, epoch });
 
-describe('notification frame vector (purpose 11)', () => {
+describe('a relay holding only ciphertext cannot read, swap or replay a notification; a holder of only the subkey opens it; bytes match the Python reference (purpose 11)', () => {
   for (const [name, row] of Object.entries(vector.cases)) {
     it(`${name}: derived subkey matches the reference and opens the reference frame`, () => {
       const key = Result.getOrThrow(P.deriveNotificationKey(scopeOf(row.epoch), epochKey));

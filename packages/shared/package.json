@@ -88,6 +88,10 @@
       "types": "./src/acp-startup-budget.ts",
       "import": "./src/acp-startup-budget.ts"
     },
+    "./app-server-wire": {
+      "types": "./src/app-server-wire.ts",
+      "import": "./src/app-server-wire.ts"
+    },
     "./visual-annotation-inspector": {
       "types": "./src/visual-annotation-inspector.ts",
       "import": "./src/visual-annotation-inspector.ts"
@@ -200,6 +204,10 @@
     "./platform-kind": {
       "types": "./src/platform-kind.ts",
       "import": "./src/platform-kind.ts"
+    },
+    "./sync-diagnostics": {
+      "types": "./src/sync-diagnostics.ts",
+      "import": "./src/sync-diagnostics.ts"
     },
     "./deepseek-harness": {
       "types": "./src/deepseek-harness.ts",

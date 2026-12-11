@@ -27,8 +27,8 @@ permissions, no production credentials, adapter preparation before tests, and
 non-canceling concurrency. Neither pull requests nor main pushes start macOS jobs:
 per-push runs saturated the shared macOS pool and starved the release gate's iOS
 jobs. Darwin-only failures are detected within a day by the full product suite,
-which includes CLI and Electron release/packaging tests. The release gate's own
-macOS jobs remain the evidence for each published candidate. The
+which includes CLI and Electron release/packaging tests. The release workflows'
+macOS build and archive jobs remain the evidence for each published candidate. The
 [release gate stability note](../.agents/notes/implemented/process/2026-12-02-release-gate-stability.md)
 records the failure evidence and the alternatives considered.
 

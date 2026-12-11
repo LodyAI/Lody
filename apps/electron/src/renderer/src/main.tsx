@@ -37,6 +37,7 @@ import { authClient } from './auth'
 import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
 import { installAppIconBridge } from './app-icon'
+import { initRendererAppServerBridge } from './app-server-doc-bridge'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
 
 const DesktopDevbar = lazy(() =>
@@ -265,12 +266,17 @@ try {
       console.warn('[Lody] Workspace layout preload failed', error)
     })
   }
-  const [, devbar] = await Promise.all([
+  const [, devbar, appServerSession] = await Promise.all([
     initI18n(bootLanguage),
     getIpcServices()
       ?.app.getDevbarConfig()
-      .catch(() => null)
+      .catch(() => null),
+    initRendererAppServerBridge().catch(() => null)
   ])
+  if (appServerSession) {
+    window.addEventListener('beforeunload', () => appServerSession.dispose(), { once: true })
+    import.meta.hot?.dispose(() => appServerSession.dispose())
+  }
   markTodayWindowBoot('i18n-ready')
   if (!storedLanguage && detectedLanguage) {
     jotaiStore.set(languageAtom, detectedLanguage)

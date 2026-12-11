@@ -21,16 +21,27 @@ export class CliIpc extends ProductWindowIpcService {
   @IpcMethod()
   async restart() {
     const { event } = getIpcContext()
-    const { cliService } = getIpcServiceDeps()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
     cliService.attachCliStateSender(event.sender)
+    if (appServerRuntime?.isHostControlActive) {
+      await appServerRuntime.setAgentSubsystemEnabled(false)
+      if (cliService.getCliAutoStartEnabled()) {
+        await appServerRuntime.setAgentSubsystemEnabled(true)
+      }
+      return { ok: true }
+    }
     return await cliService.restartAutoStart()
   }
 
   @IpcMethod()
   async terminate() {
     const { event } = getIpcContext()
-    const { cliService } = getIpcServiceDeps()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
     cliService.attachCliStateSender(event.sender)
+    if (appServerRuntime?.isHostControlActive) {
+      await appServerRuntime.setAgentSubsystemEnabled(false)
+      return { ok: true }
+    }
     return await cliService.terminateAutoStart()
   }
 
@@ -42,11 +53,17 @@ export class CliIpc extends ProductWindowIpcService {
   @IpcMethod()
   async setAutoStartEnabled(enabledRaw: boolean) {
     const { event } = getIpcContext()
-    const { cliService, loroDataPlaneRelay } = getIpcServiceDeps()
+    const { cliService, loroDataPlaneRelay, appServerRuntime } = getIpcServiceDeps()
     if (typeof enabledRaw !== 'boolean') {
       return { ok: false, enabled: cliService.getCliAutoStartEnabled() }
     }
     cliService.attachCliStateSender(event.sender)
+    if (appServerRuntime?.isHostControlActive) {
+      cliService.setCliAutoStartPreference(enabledRaw)
+      loroDataPlaneRelay.setEnabled(enabledRaw)
+      await appServerRuntime.setAgentSubsystemEnabled(enabledRaw)
+      return { ok: true, enabled: enabledRaw }
+    }
     cliService.setCliAutoStartEnabled(enabledRaw)
     loroDataPlaneRelay.setEnabled(enabledRaw)
     return { ok: true, enabled: enabledRaw }

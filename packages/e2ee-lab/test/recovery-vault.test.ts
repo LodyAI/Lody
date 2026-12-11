@@ -165,7 +165,7 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       path: join(dir, 'keys.sqlite'),
       mode: 'create',
       genesis: f.initial.genesis,
-      recipient: f.owner.publicKey,
+      recipient: f.owner.deviceId,
       ledger: () => Effect.sync(f.view),
       protector: labSyntheticProtector,
     });
@@ -976,7 +976,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               path: join(dir, 'keys.sqlite'),
               mode: 'create',
               genesis: f.initial.genesis,
-              recipient: f.owner.publicKey,
+              recipient: f.owner.deviceId,
               ledger: () => Effect.sync(f.view),
               protector: labSyntheticProtector,
             });
@@ -1216,7 +1216,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 path: join(dir, 'keys.sqlite'),
                 mode: 'create',
                 genesis: f.initial.genesis,
-                recipient: f.owner.publicKey,
+                recipient: f.owner.deviceId,
                 ledger: () => Effect.sync(f.view),
                 protector: labSyntheticProtector,
               });
@@ -1793,7 +1793,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               path: join(dir, 'new-device-keys.sqlite'),
               mode: 'create',
               genesis: r.f.initial.genesis,
-              recipient: r.f.personal.publicKey,
+              recipient: r.f.personal.deviceId,
               ledger: () => Effect.sync(r.f.view),
               protector: labSyntheticProtector,
             });
@@ -1972,7 +1972,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                             path: join(dir, `restored-${adoptions}.sqlite`),
                             mode: 'create',
                             genesis: r.f.initial.genesis,
-                            recipient: device.publicKey,
+                            recipient: device.deviceId,
                             ledger: () => Effect.sync(r.f.view),
                             protector: labSyntheticProtector,
                           });
@@ -2263,7 +2263,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               path: join(dir, 'keys.sqlite'),
               mode: 'create',
               genesis: f.initial.genesis,
-              recipient: f.owner.publicKey,
+              recipient: f.owner.deviceId,
               ledger: () => Effect.sync(f.view),
               protector: labSyntheticProtector,
             });

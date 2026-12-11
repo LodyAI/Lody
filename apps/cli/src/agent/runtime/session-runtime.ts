@@ -351,6 +351,9 @@ export interface AgentSessionRuntimeApi {
   readonly lodySessionId: string;
   readonly activityRef: SubscriptionRef.SubscriptionRef<SessionActivitySnapshot>;
   readonly activityChanges: Stream.Stream<SessionActivitySnapshot>;
+  readonly getChildActivitySnapshots: Effect.Effect<
+    ReadonlyMap<AgentWireSessionId, SessionActivitySnapshot>
+  >;
 
   resetSessionStartup: Effect.Effect<void>;
   setActiveWireSession: (
@@ -428,6 +431,9 @@ export class AgentSessionRuntime extends Context.Service<
     const activityRef = yield* SubscriptionRef.make<SessionActivitySnapshot>(
       INITIAL_SESSION_ACTIVITY_SNAPSHOT
     );
+    const childActivityRef = yield* Ref.make<
+      ReadonlyMap<AgentWireSessionId, SessionActivitySnapshot>
+    >(new Map());
     const entityStore = createAcpEntityStore();
     const activeWireSessionRef = yield* Ref.make<AgentWireSessionId | null>(null);
     const activityOwnerWireIdRef = yield* Ref.make<AgentWireSessionId | null>(null);
@@ -480,6 +486,7 @@ export class AgentSessionRuntime extends Context.Service<
 
     const resetActivityIfChanged = Effect.gen(function* () {
       yield* Ref.set(activityOwnerWireIdRef, null);
+      yield* Ref.set(childActivityRef, new Map());
       if (!areActivitySnapshotsEqual(activityRef.value, INITIAL_SESSION_ACTIVITY_SNAPSHOT)) {
         yield* SubscriptionRef.set(activityRef, INITIAL_SESSION_ACTIVITY_SNAPSHOT);
       }
@@ -565,6 +572,21 @@ export class AgentSessionRuntime extends Context.Service<
             yield* Deferred.succeed(settled, idleSnapshot);
           }
         }
+      } else if (
+        event.kind === 'activity_changed' &&
+        event.scope.kind === 'child' &&
+        (activeWireId === null || event.scope.rootSessionId === activeWireId)
+      ) {
+        yield* Ref.set(activityOwnerWireIdRef, event.scope.rootSessionId);
+        yield* Ref.update(childActivityRef, (prev) => {
+          const existing = prev.get(event.scope.sessionId);
+          if (existing && areActivitySnapshotsEqual(existing, event.snapshot)) {
+            return prev;
+          }
+          const next = new Map(prev);
+          next.set(event.scope.sessionId, event.snapshot);
+          return next;
+        });
       }
 
       if (
@@ -848,6 +870,7 @@ export class AgentSessionRuntime extends Context.Service<
       lodySessionId: options.lodySessionId,
       activityRef,
       activityChanges: SubscriptionRef.changes(activityRef),
+      getChildActivitySnapshots: Ref.get(childActivityRef),
       resetSessionStartup,
       setActiveWireSession,
       ingestEvent,

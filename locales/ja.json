@@ -8482,6 +8482,11 @@
   "e2ee.addPhone.newCode": "新しいコードを表示",
   "e2ee.addPhone.notice.title": "このワークスペースをスマートフォンでも使う",
   "e2ee.addPhone.notice.help": "このコンピューターに表示される QR コードを、スマートフォンの Lody でスキャンします。",
+  "e2ee.newDevice.titleOwn": "あなたのアカウントに新しいデバイスが追加されました",
+  "e2ee.newDevice.titleOther": "他のメンバーのアカウントに新しいデバイスが追加されました",
+  "e2ee.newDevice.more": "ほか {{count}} 台",
+  "e2ee.newDevice.ack": "自分です",
+  "e2ee.newDevice.review": "心当たりがない場合：デバイスを確認",
   "e2ee.scanJoin.action": "コンピューターのコードをスキャン",
   "e2ee.scanJoin.entryHelp": "アクセス権のあるコンピューターで「スマートフォンを追加」を選び、表示された QR コードをこのスマートフォンでスキャンします。",
   "e2ee.scanJoin.ownCode": "または、このスマートフォンのペアリングコードをコンピューターに入力してください",
@@ -8543,5 +8548,11 @@
   "settings.agent.machineOwned.review.prompt": "指示",
   "settings.agent.machineOwned.review.replaceKeys": "このエージェントのキーは以前ワークスペースに保存されており、古いコピーが残っている可能性があります。プロバイダーで新しいキーを作成し、エージェントを保持した後にここで入力して、古いキーを無効にしてください。",
   "settings.agent.machineOwned.review.keep": "保持",
-  "settings.agent.machineOwned.review.remove": "削除"
+  "settings.agent.machineOwned.review.remove": "削除",
+  "settings.about.syncDiagnostics.label": "オンデマンド同期診断ログ",
+  "settings.about.syncDiagnostics.helper": "デフォルトではオフで、自動アップロードは一切行われません。有効になっており、ワークスペース同期の異常なトラフィックを調査する場合にのみ、指定日の匿名化された同期因果ログをオンデマンドでアップロードします（不透明なストリーム ID のみを含み、ドキュメント内容、タイトル、ファイルパス、シークレットは一切含みません）。",
+  "settings.about.syncDiagnostics.exportLabel": "ローカル同期ログをエクスポート",
+  "settings.about.syncDiagnostics.exportHelper": "アップロードせずにオフライン調査用として、ローカルの圧縮された同期トレースログ（.jsonl.zst）を保存します。",
+  "settings.about.syncDiagnostics.exportAction": "ログをエクスポート",
+  "settings.about.syncDiagnostics.exportFailed": "ローカル同期ログのエクスポートに失敗しました。"
 }

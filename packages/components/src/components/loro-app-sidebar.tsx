@@ -504,6 +504,7 @@ import {
   getEffectiveLatestMessageAt,
   getLatestPullRequestInfo,
   placeWorkspaceSessionsWithOpeners,
+  planSidebarMarkAllRead,
   resolveSidebarLogicalParentRowId,
   resolveSidebarOpenerProvenanceRootId,
   type EffectiveSessionActivitySummary,
@@ -2568,25 +2569,6 @@ export function LoroAppSidebar({
     () => tasks.filter((task) => !task.repoFullName && !task.projectGroup),
     [tasks]
   );
-  // `tasks` is scope-filtered already, so the sweep matches the sidebar in any mode.
-  const unreadScopedTasks = useMemo(() => tasks.filter((task) => task.hasUnreadMessages), [tasks]);
-  const handleMarkAllRead = useCallback(() => {
-    if (unreadScopedTasks.length === 0) return;
-    capturePostHogEvent(postHog, 'settings/changed', {
-      key: 'sidebar_mark_all_read',
-      value: unreadScopedTasks.length,
-    });
-    for (const task of unreadScopedTasks) {
-      // The receipt pins the row's latest message, so a mid-sweep message stays unread.
-      const latestMs =
-        typeof task.latestMessageAt === 'number' && Number.isFinite(task.latestMessageAt)
-          ? task.latestMessageAt
-          : null;
-      markSessionRead(task.sessionId as SessionId, latestMs).catch((error: unknown) => {
-        console.warn('[sidebar] Failed to mark session read:', task.sessionId, error);
-      });
-    }
-  }, [markSessionRead, postHog, unreadScopedTasks]);
   const repoSessions = useMemo(
     () => tasks.filter((task) => Boolean(task.repoFullName) && !task.projectGroup),
     [tasks]
@@ -3057,6 +3039,8 @@ export function LoroAppSidebar({
   // the rows whose data changed re-render.
   const previousSidebarItemsRef = useRef<readonly SidebarUpdatedItem[]>([]);
   const statusTick = useStableNow(SIDEBAR_RELATIVE_TIME_REFRESH_MS);
+  // Re-laid out at the layout's own next change, not only on the relative-time tick.
+  const [statusWake, setStatusWake] = useState(0);
   const allSidebarItems = useMemo<SidebarUpdatedItem[]>(() => {
     if (sessionsListLoading) return [];
 
@@ -3229,6 +3213,7 @@ export function LoroAppSidebar({
     }
 
     void statusTick;
+    void statusWake;
     const nowMs = getServerNow();
     const previousById = new Map(previousSidebarItemsRef.current.map((item) => [item.id, item]));
     return items.map((item) => {
@@ -3246,10 +3231,14 @@ export function LoroAppSidebar({
       // A woken snooze reads as activity, the same as the shared Status view.
       const activityAt = statusViewActivityAt(baseLatestMs, meta.snoozedUntil, nowMs);
       const latestMessageAt = activityAt > baseLatestMs ? activityAt : item.latestMessageAt;
+      const hasUnreadChild =
+        childSessionsByParent
+          .get(item.id)
+          ?.some((child) => sessionHasUnreadMessages(child, nowMs)) ?? false;
       const enriched: SidebarUpdatedItem = {
         ...item,
         latestMessageAt,
-        hasUnreadMessages: sessionHasUnreadMessages(meta, nowMs),
+        hasUnreadMessages: sessionHasUnreadMessages(meta, nowMs) || hasUnreadChild,
         orderKey: meta.orderKey ?? null,
         snoozedUntil: typeof meta.snoozedUntil === 'number' ? meta.snoozedUntil : null,
         settledAt: typeof meta.settledAt === 'number' ? meta.settledAt : null,
@@ -3274,9 +3263,56 @@ export function LoroAppSidebar({
     sessionById,
     sessionSharingById,
     statusTick,
+    statusWake,
     t,
   ]);
   previousSidebarItemsRef.current = allSidebarItems;
+  // `allSidebarItems` covers Chats, GitHub Worktrees, Project groups, and Local
+  // Projects in the active task-owner scope, matching every organize mode.
+  const unreadSidebarItems = useMemo(
+    () => allSidebarItems.filter((item) => item.hasUnreadMessages),
+    [allSidebarItems]
+  );
+  const hasUnreadSidebarItems = unreadSidebarItems.length > 0;
+  const markAllReadStateRef = useRef({
+    unreadItems: unreadSidebarItems,
+    sessionById,
+    childSessionsByParent,
+  });
+  markAllReadStateRef.current = {
+    unreadItems: unreadSidebarItems,
+    sessionById,
+    childSessionsByParent,
+  };
+  const handleMarkAllRead = useCallback(() => {
+    const {
+      unreadItems,
+      sessionById: currentSessionById,
+      childSessionsByParent: currentChildrenByParent,
+    } = markAllReadStateRef.current;
+    const chains = planSidebarMarkAllRead(
+      unreadItems,
+      currentSessionById,
+      currentChildrenByParent,
+      getServerNow()
+    );
+    if (chains.length === 0) return;
+    capturePostHogEvent(postHog, 'settings/changed', {
+      key: 'sidebar_mark_all_read',
+      value: chains.length,
+    });
+    for (const chain of chains) {
+      void (async () => {
+        for (const target of chain) {
+          try {
+            await markSessionRead(target.sessionId, target.lastMessageAt);
+          } catch (error: unknown) {
+            console.warn('[sidebar] Failed to mark session read:', target.sessionId, error);
+          }
+        }
+      })();
+    }
+  }, [markSessionRead, postHog]);
   const statusViewWritable = useStatusViewWritable(workspaceRole);
   // The shared Status view's input: presence, permissions and activity come from
   // the sidebar's rows, placement from each conversation's own metadata.
@@ -3362,8 +3398,6 @@ export function LoroAppSidebar({
     resolveOpenerRowId,
     pinnedSessionIds,
   ]);
-  // Re-laid out at the layout's own next change, not only on the relative-time tick.
-  const [statusWake, setStatusWake] = useState(0);
   const statusViewInput = useMemo<StatusViewLayoutInput>(() => {
     void statusTick;
     void statusWake;
@@ -3732,7 +3766,7 @@ export function LoroAppSidebar({
       hideEmptyProjects={hideEmptyProjects}
       onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
       onMarkAllRead={handleMarkAllRead}
-      hasUnreadItems={unreadScopedTasks.length > 0}
+      hasUnreadItems={hasUnreadSidebarItems}
       labels={filterLabels}
       open={sidebarFilterOpen}
       onOpenChange={handleSidebarFilterOpenChange}
@@ -4990,6 +5024,8 @@ export function LoroAppSidebar({
         onShowBranchNamesChange={handleShowBranchNamesChange}
         hideEmptyProjects={hideEmptyProjects}
         onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
+        onMarkAllRead={handleMarkAllRead}
+        hasUnreadItems={hasUnreadSidebarItems}
         onChatScopeChange={handleChatScopeChanged}
         onSelectUpdatedItem={handleSelectUpdatedItem}
         onTogglePinnedSection={handleTogglePinnedSection}
