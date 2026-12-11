@@ -14,7 +14,8 @@ steps:
 2. Run `lody machine pair --offer …` within the command's 10 minutes.
 3. Approve the machine in the app, after which an approved desktop delivers the workspace key.
 
-Even then the server keeps serving only while that terminal stays open.
+Even then the server keeps serving only while that terminal stays open, and it can
+serve only one encrypted workspace.
 
 Ordinary workspaces already use one line:
 `curl -fsSL '<artifacts>/install.sh' | sh -s -- --auth 'lody_pair_…'`. Its one-time
@@ -23,6 +24,8 @@ This Spec defines the encrypted equivalent. It follows the owner-approved direct
 (option A): one command installs and pairs; after one approval the server runs as the
 managed background service; the device that generated the command is the approver and
 delivers the workspace key. A command that joins without any approval is out of scope.
+The owner's answers to the review questions (2026-12-11) are folded in below and
+listed under [Owner decisions](#owner-decisions).
 
 ## Decision
 
@@ -30,34 +33,41 @@ delivers the workspace key. A command that joins without any approval is out of 
    receives the same base64url payload that `lody machine pair --offer` accepts today:
    the signed `RemoteMachineOffer` v2 ([formats-v1 §16.1](formats-v1.md#161-remote-machine-pairing-command-remotemachineoffer-version-2))
    plus the out-of-band `claimSecret` of the claim MAC v1 (see [Evidence](#evidence)).
-   This introduces no new ledger record, evidence or offer version.
+   This introduces no new ledger record, evidence or offer version. Its signed
+   `expiresAt` becomes 30 minutes after creation, up from 10.
 2. **The installer gains one flag.** `install.sh --e2ee-offer '<payload>'`
    (PowerShell `-E2eeOffer`) installs the fixed service entry without account sign-in,
    then runs that entry's `machine pair --offer`. The flag excludes `--auth` and
    `--no-start`.
-3. **Pairing ends as the managed service.** After the key is installed, the machine
-   records the paired workspace and registers login/boot autostart. It then starts the
-   daemon detached, in the mode that `lody daemon start` and boot launches reopen. This
-   is implemented separately, in [#4191](https://github.com/LodyAI/Lody/pull/4191).
+3. **Approval, not key arrival, starts the service.** Once the machine sees its own
+   admission, it records the paired workspace and registers login/boot autostart.
+   It then starts the managed daemon, which waits for the key in the background. The
+   app shows the machine as _waiting for key_ until the machine reports the key installed.
+   [#4191](https://github.com/LodyAI/Lody/pull/4191) implements the managed-service part;
+   starting before key arrival is new work (see [Delivery](#delivery)).
 4. **The generating device approves and delivers the key** in the dialog that showed
    the command. Approval stays an explicit click.
+5. **One machine serves several encrypted workspaces** through one managed daemon
+   (see [Several encrypted workspaces on one machine](#several-encrypted-workspaces-on-one-machine)).
 
 ```mermaid
 sequenceDiagram
   participant D as Generating device (approver)
   participant S as Lody service (relay)
   participant M as New server
-  D->>D: sign offer v2, create claimSecret (memory only)
+  D->>D: sign offer v2 (30 min), create claimSecret (memory only)
   D->>S: begin(offer)  — claimSecret never sent
   D-->>M: person copies the one-line command
   M->>M: install.sh installs fixed service entry
-  M->>S: claim(material, claimMac)
-  S->>D: status claimed + material + claimMac
-  D->>D: verify offer-pinned MAC; show machine details
+  M->>S: claim(material, claimMac, hostname, OS)
+  S->>S: derive approximate location from the request, keep no IP
+  S->>D: status claimed + material + claimMac + details
+  D->>D: verify MAC; show machine details
   D->>S: approve: ledger tag 4 (machine device of this member)
+  M->>M: see admission: record mode, autostart, start managed daemon
   D->>S: key round: current epoch key sealed to M
-  M->>S: fetch ledger suffix from offer checkpoint, receive key
-  M->>M: record mode, autostart, start managed daemon
+  M->>S: daemon fetches ledger suffix from offer checkpoint, installs key
+  M->>S: report ready; app leaves "waiting for key"
 ```
 
 ## What the command carries
@@ -67,12 +77,13 @@ sequenceDiagram
 | Installer URL and `--channel`                                                                                                          | Public artifact service                     | No                                    | HTTPS and the installer's SHA-256 checks ([upgrade contract](../daemon-upgrade-installation.md)) |
 | Offer v2: account, workspace, genesis hash, membership, approver `deviceId` and P-384 key, checkpoint, session, endpoints, `expiresAt` | Generating device                           | No                                    | The approver's device signature (formats-v1 §16.1)                                               |
 | Offer `token` (32 B)                                                                                                                   | Generating device; also uploaded by `begin` | Bearer for this session's relay calls | Server reservation of `pairingSessionId`                                                         |
-| `claimSecret` (32 B)                                                                                                                   | Generating device, kept in memory           | Yes; the server never sees it         | HMAC over the machine's material                                                                 |
+| `claimSecret` (32 B)                                                                                                                   | Generating device, in memory only           | Yes; the server never sees it         | HMAC over the machine's material                                                                 |
 
 The command contains no workspace key, device key or account credential. Its lifetime
-is the offer's signed `expiresAt`, which the server also enforces (today 10 minutes).
-It is single use: the first machine to claim the session reserves it. Any other machine
-then gets `e2ee_pairing_claimed_by_another_machine`, and an expired or cancelled
+is the offer's signed `expiresAt`: 30 minutes, enough for a slow download and install,
+and the same as the ordinary one-time token. The server enforces the same expiry. The
+command is single use: the first machine to claim the session reserves it. Any other
+machine then gets `e2ee_pairing_claimed_by_another_machine`, and an expired or cancelled
 session ends with a terminal receipt. Machine keys are generated on the server and
 never leave its custody.
 
@@ -81,14 +92,15 @@ never leave its custody.
 - The installer refuses `--e2ee-offer` combined with `--auth` or `--no-start`. It
   validates and passes the payload only to the installed entry's `machine pair`.
 - It never writes the payload to a URL, a service definition, a log or the
-  `daemon-service.json` mode record. The record holds only `account/workspace`.
+  `daemon-service.json` mode record. The record holds only `account/workspace`
+  references.
 - It reuses the existing installer contract: verified capsule, fixed entry, an
   occupied Host stopped only with consent or `--replace`, and command shim.
   Account sign-in is skipped because encrypted pairing uses its own device-scoped
   credential (see the [remote pairing note](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.md#service-access-and-running)).
-- Terminal output keeps today's pairing steps (summary, estimated location, waiting
-  states). It ends either with "running in the background", or with the exact
-  retry command and no service started.
+- Terminal output keeps today's pairing steps (summary, approximate location, waiting
+  states). It ends with "running in the background, waiting for the key",
+  "running in the background", or the exact retry command with no service started.
 
 ## The generating device is the approver
 
@@ -101,6 +113,9 @@ admission of a `kind = 1` machine device of the approver's own membership
 epoch key to the machine. Any other approved desktop that holds the key resumes
 an interrupted delivery on its next ledger refresh.
 
+`claimSecret` is never persisted. If the generating app reloads or quits before
+approving, that pending pairing cannot be approved and the person creates a new command.
+
 ## What the approval shows
 
 In order of trust:
@@ -110,36 +125,95 @@ In order of trust:
    Approval stays blocked without it.
 2. **Machine fingerprint.** The `machine-summary/v2` digest that the terminal also
    prints, for an optional visual comparison.
-3. **Estimated location.** Country and city from the edge, marked as estimated, as the
-   current location rules require: the service stores no raw IP.
-4. **Machine-reported hostname and OS**, if added: labelled as unverified, display only.
+3. **Approximate location**, such as "Frankfurt, Hesse, Germany", from the IP address
+   of the claiming request.
+4. **Hostname and OS reported by the machine**, labelled _reported by the machine,
+   unverified_.
 5. **Elapsed time** since the command was created, and a warning: "Approve only a
    machine you just set up. Lody never asks you to send this command to anyone."
 
-When the machine reports a step, the dialog then follows it through _waiting for the
-machine_, _verify and approve_, _delivering key_ and _running_. This mirrors the
+**Location.** The backend derives location only at claim time. The private ingress
+Worker reads the edge's own metadata for the claiming connection (city, region,
+country) and forwards those fields, signed, to the pairing backend. No third-party
+lookup service is used. The raw IP is never stored, written to pairing records,
+returned to clients or shown. Only the coarse fields are retained, on the pairing
+session, and completion, cancellation, conflict or expiry clears them, as the
+[remote pairing note](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.md#location)
+already requires. Today's fields are city and country; region is new. The location is
+labelled approximate, and any field may be unknown. It describes the network the
+claim came from. A VPN, proxy, Tor, corporate egress or carrier-grade NAT can place it
+far from the server, and a cloud server often appears in its provider's region or
+headquarters.
+
+**Hostname and OS.** The machine sends them beside the claim. They are not covered by
+claim MAC v1, so they are untrusted twice over: the machine chooses them and the relay
+could alter them. The backend bounds them (at most 64 characters each, control
+characters removed) and clears them with the location. They only help a person
+recognize their own machine; they never decide anything.
+
+When the machine reports a step, the dialog follows it through _waiting for the
+machine_, _verify and approve_, _waiting for key_ and _running_. This mirrors the
 ordinary dialog's pending, claimed and registered states.
 
 ## When the generating device is not online
 
-| Moment                                   | Behaviour                                                                                                                                                                                                                                    |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Before the claim                         | The installer and claim still run. The session waits until approval or expiry, then the terminal says to create a new command.                                                                                                               |
-| The app reloads or quits before approval | The in-memory `claimSecret` is lost, so the claim cannot be verified and approval fails closed. The person creates a new command.                                                                                                            |
-| After approval, before key delivery      | The machine is admitted. Any approved desktop holding the current key delivers it on refresh. The machine waits a bounded time; today it then exits non-zero. Re-running the same command resumes, because admission is never claimed twice. |
-| After key installation                   | The machine runs alone. Later restarts need no personal device. Execution freshness follows the [outage Spec](execution-freshness-outage.md).                                                                                                |
+| Moment                                   | Behaviour                                                                                                                                                                                                                                                  |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Before the claim                         | The installer and claim still run. The session waits until approval or expiry, then the terminal says to create a new command.                                                                                                                             |
+| The app reloads or quits before approval | The in-memory `claimSecret` is lost, so the claim cannot be verified and approval fails closed. The person creates a new command.                                                                                                                          |
+| After approval, before key delivery      | The machine is admitted, so its managed daemon starts and keeps waiting for the key with bounded retries; the wait never stops the service. Any approved desktop holding the current key delivers it on its next refresh. The app shows _waiting for key_. |
+| After key installation                   | The machine runs alone. Later restarts need no personal device. Execution freshness follows the [outage Spec](execution-freshness-outage.md).                                                                                                              |
+
+## Several encrypted workspaces on one machine
+
+The daemon's lease allows one Host per OS user, and that stays. One managed daemon
+serves every encrypted workspace this machine was paired into.
+
+**Today.** `lody start --paired-workspace` builds one machine-scoped cloud port
+around one device credential and one workspace. Its access snapshot must list exactly
+that workspace, and Fleet keeps single-workspace state for it: the rejected-access
+settlement, the paired-removal handle and the remote bridge's one-scope check. Each
+paired workspace already has its own identity directory, device keys, device
+credential and activation marker, so the crypto side is per workspace.
+
+**Design.**
+
+- `daemon-service.json` lists `account/workspace` references, as
+  [#4191](https://github.com/LodyAI/Lody/pull/4191) already records. Pairing appends
+  to the list; erasing a removed workspace deletes its entry.
+- The daemon accepts one `--paired-workspace` per listed reference. All must share one
+  account, the human who owns the machine. Pairing a workspace of another account
+  into the same OS user is refused with an explanation. That case runs as a separate
+  OS user or data profile.
+- A composite machine port holds one binding per workspace, each with its own
+  credential, access subscription, entitlement and encrypted calls, routed by
+  workspace ID. Its machine scope becomes a set.
+- Failure stays per workspace. A revoked device or a removed member parks or erases
+  only that workspace, through the existing per-workspace paths, and never triggers
+  the process-wide fatal-auth shutdown that a single-workspace daemon uses today. One
+  workspace's outage never blocks the others.
+- Pairing another workspace while the daemon runs adds it without stopping running
+  work. The pairing command asks the daemon over the same-user local control socket.
+  Until that exists, it says to run `lody daemon restart`.
+- **Account workspaces alongside.** A daemon signed in to an account already serves
+  that account's ordinary and encrypted workspaces from its catalog. The intended end
+  state is one daemon for both. When the machine is signed in to the same account, its
+  paired bindings join that account daemon. This needs the account-mode Fleet to open a
+  binding that authenticates with its own device credential. That has to be verified
+  before it is promised. Until then, a machine runs either the account daemon or the
+  paired set.
 
 ## Threat model
 
-| Threat                                                                                                             | What stops it                                                                                                                                                                        | What remains                                                                                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Leaked command (shell history, screenshot, CI log)                                                                 | Single use, short signed lifetime, explicit approval, and location display. If the attacker claims first, the real server fails visibly with "claimed by another machine".           | A person who approves a machine without looking admits it. The MAC cannot help here, because a leak gives the attacker the secret too.                                                                             |
-| Same-host users reading process arguments during installation                                                      | Installation is short-lived and the payload is single use.                                                                                                                           | `sh -s -- --e2ee-offer` arguments are visible in the process list while it runs. This is the same exposure `--auth` has today.                                                                                     |
-| Phishing toward the approver ("send me the command and I'll set the server up")                                    | Approval needs the generating session and a click; the warning text; location display.                                                                                               | Social engineering of a willing approver.                                                                                                                                                                          |
-| Phishing toward the server owner (an attacker's one-liner pairs the victim's server into the attacker's workspace) | Required: before claiming, the terminal names the account and workspace the server will join. Today it prints only the workspace ID. The service runs as the invoking OS user.       | Running a stranger's `curl \| sh` already grants code execution. Pairing adds persistent agent execution for the attacker, so the terminal output must be unambiguous.                                             |
-| Malicious or compromised service substituting a machine                                                            | The offer is device-signed, the claim is MAC-verified with a secret the service never sees, both sides compute the summary independently, and admission is a signed ledger record.   | Availability only: the service can refuse or delay.                                                                                                                                                                |
-| Replay of an old command or claim                                                                                  | `pairingSessionId` is reserved once, `expiresAt` is signed and enforced, terminal receipts retire sessions, admission is idempotent, and reused keys are rejected (formats-v1 §3.3). | None known beyond the leak window.                                                                                                                                                                                 |
-| Cloned VM images                                                                                                   | A command baked into an image or cloud-init pairs at most one instance; the others fail visibly.                                                                                     | Cloning an already paired disk duplicates its file-custody identity and credential, and the ledger cannot tell the copies apart. Re-pair each clone and revoke the shared identity. Detection is an open question. |
+| Threat                                                                                                             | What stops it                                                                                                                                                                                     | What remains                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Leaked command (shell history, screenshot, CI log)                                                                 | Single use, a signed 30-minute lifetime, explicit approval, and location, hostname and OS display. If the attacker claims first, the real server fails visibly with "claimed by another machine". | A person who approves a machine without looking admits it. The MAC cannot help here, because a leak gives the attacker the secret too. The longer lifetime widens this window. |
+| Same-host users reading process arguments during installation                                                      | Installation is short-lived and the payload is single use.                                                                                                                                        | `sh -s -- --e2ee-offer` arguments are visible in the process list while it runs. This is the same exposure `--auth` has today.                                                 |
+| Phishing toward the approver ("send me the command and I'll set the server up")                                    | Approval needs the generating session and a click; the warning text; location, hostname and OS display.                                                                                           | Social engineering of a willing approver. Spoofed hostnames are possible, which is why they are labelled unverified.                                                           |
+| Phishing toward the server owner (an attacker's one-liner pairs the victim's server into the attacker's workspace) | Required: before claiming, the terminal names the account and workspace the server will join. Today it prints only the workspace ID. The service runs as the invoking OS user.                    | Running a stranger's `curl \| sh` already grants code execution. Pairing adds persistent agent execution for the attacker, so the terminal output must be unambiguous.         |
+| Malicious or compromised service substituting a machine                                                            | The offer is device-signed, the claim is MAC-verified with a secret the service never sees, both sides compute the summary independently, and admission is a signed ledger record.                | Availability, and the unverified display fields: the service can refuse, delay, or alter the hostname, OS or location.                                                         |
+| Replay of an old command or claim                                                                                  | `pairingSessionId` is reserved once, `expiresAt` is signed and enforced, terminal receipts retire sessions, admission is idempotent, and reused keys are rejected (formats-v1 §3.3).              | None known beyond the leak window.                                                                                                                                             |
+| Cloned VM images                                                                                                   | A command baked into an image or cloud-init pairs at most one instance; the others fail visibly.                                                                                                  | Cloning an already paired disk duplicates its identity and credential. Detecting that is a non-goal; re-pair each clone and revoke the shared identity.                        |
 
 ## Composition with existing contracts
 
@@ -148,23 +222,25 @@ ordinary dialog's pending, claimed and registered states.
   checkpoint to its own admission ([checkpoint joins](snapshot-join.md)).
   Revoked-identity re-pairing follows the remote pairing note.
 - **Machine sharing.** A new machine is private to its member by default.
-  Only its owner shares it, through a signed policy ([machine sharing](machine-sharing.md)).
-  The one-liner grants nothing beyond the member's own use.
+  Only its owner shares it, through a signed policy ([machine sharing](machine-sharing.md)),
+  separately in each workspace. The one-liner grants nothing beyond the member's own use.
 - **Cloud machines.** Platform-hosted cloud machines keep their own registry
   (formats-v1 §4.8, tags 14–16). This flow admits a user-hosted `kind = 1` device.
 - **Managed installation.** Pairing credentials stay out of URLs and service
   definitions, and the upgrade contract preserves identity, pairing and options
   ([upgrade contract](../daemon-upgrade-installation.md)).
 
-## Rejected alternatives
+## Rejected alternatives and non-goals
 
 - **A command that joins without approval (command-as-key)**, for example a
   pre-signed admission or Tailnet Lock-style pre-signed keys. A leaked command
   would become a standing capability to receive the workspace key, and key
   exposure cannot be undone.
 - **Mint the command on the server.** The service would then choose the approver's pins.
-- **Persist the approval secret indefinitely.** An unbounded secret repeats the
-  missing-expiry problem observed in other QR pairing designs.
+- **Persist the approval secret.** A reload costing a new command is accepted instead.
+- **Show or store the raw IP.** The approximate location is enough to recognize a machine.
+- **Non-goal: detecting cloned identities**, such as warning when one device credential
+  is used from two places at once.
 
 Prior art:
 
@@ -175,37 +251,55 @@ Prior art:
 - Happy's QR pairing: prior research for this design found its pairing requests had no
   expiry. Here every command expires.
 
-## Open questions for the owner
+## Owner decisions
 
-1. **Lifetime.** Raise the command from 10 to 30 minutes so a slow download and
-   install still finishes, matching the ordinary token? This changes only the signed
-   `expiresAt` value, not the format.
-2. **Generating device restart.** Keep `claimSecret` in memory only (a reload forces
-   a new command), or persist it in the device's protected custody until expiry?
-3. **Waiting for the key.** After admission, should the machine install and start the
-   service while the key is still in transit, and let it wait in the background?
-   Today it exits non-zero after a bounded wait.
-4. **Machine-reported details.** Add the hostname and OS to the claim as unverified
-   display fields (a cloud-api DTO addition), and should the approval ever show a raw IP?
-5. **Second encrypted workspace on one server.** One Host per OS user means pairing
-   another workspace switches the service. Is that acceptable, or should a service
-   serve several paired workspaces?
-6. **Cloned identities.** Should the service flag one device credential used from two
-   places at once?
+Answers given on 2026-12-11 to this draft's review questions:
+
+1. The command lifetime is 30 minutes (the signed `expiresAt` value only).
+2. `claimSecret` is never persisted; an app reload means creating a new command.
+3. After approval, the machine starts the managed service and waits for the key; the
+   app shows _waiting for key_.
+4. The approval shows the machine-reported hostname and OS, marked unverified, and an
+   approximate city, region and country from the claiming request's IP. The raw IP is
+   never stored or shown.
+5. One machine serves several encrypted workspaces at once.
+6. Detecting cloned identities is a non-goal.
+
+Still open:
+
+- whether a later version should serve paired workspaces of different accounts in one
+  daemon;
+- whether an account-signed-in daemon should absorb same-account paired bindings.
+
+## Delivery
+
+Non-normative order:
+
+1. The managed service and the list-shaped mode record (#4191).
+2. The installer flag and the 30-minute lifetime.
+3. Starting the service at admission, with the daemon finishing activation in the
+   background. Today the machine writes its bootstrap record only after the key is
+   installed, and only the pairing command finishes activation.
+4. Hostname, OS and region in the claim and approval UI.
+5. Several paired workspaces per daemon.
 
 ## Evidence
 
 - **Intended behaviour.** This draft.
 - **Inspected implementation:**
-  - offer signing, in-memory `claimSecret`, the 10-minute `expiresAt` and MAC gating:
-    `packages/e2ee-client/src/remote-machine.ts`;
+  - offer signing, in-memory `claimSecret`, the current 10-minute `expiresAt` and MAC
+    gating: `packages/e2ee-client/src/remote-machine.ts`;
   - payload and claim MAC v1 (`lody-e2ee/remote-machine-claim-mac/v1\0`):
-    `packages/shared/src/e2ee-remote-pairing.ts`, introduced in #3986;
-  - CLI claim and waits: `apps/cli/src/lib/e2ee/remote-pairing.ts` and
-    `apps/cli/src/commands/machine-pair.ts`;
+    `packages/shared/src/e2ee-remote-pairing.ts`, introduced in #3986, including the
+    status `location` fields (country and city);
+  - CLI claim, the 10-minute key wait and bootstrap retention after activation:
+    `apps/cli/src/lib/e2ee/remote-pairing.ts`, `apps/cli/src/commands/machine-pair.ts`;
+  - single-workspace machine port and Fleet scope: `createCloudE2eeMachinePort` in
+    `apps/cli/src/lib/cloud-cli-port.ts`, `e2eeMachineScope` in
+    `apps/cli/src/lib/lody-fleet.ts` and `apps/cli/src/lib/remote-bridge.ts`;
   - installer flags: `apps/cli/install.sh` and `apps/cli/install.ps1`;
   - ordinary command builder: `packages/components/src/lib/daemon-installation.ts`.
 - **Recorded gap.** formats-v1 §16.1 does not yet describe `claimSecret` or the
   claim MAC, although both ship.
-- **Executed validation.** None for the one-line flow. Its managed-service step is
-  tested in #4191.
+- **Executed validation.** None for the one-line flow. Its managed-service step and
+  list-shaped record are tested in #4191.
