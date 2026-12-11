@@ -2,14 +2,15 @@
 
 mod authentication;
 mod capabilities_probe;
-mod launch_resolver;
+pub mod launch;
 mod managed_runtime;
 pub mod protocol;
 pub mod protocol_fsm;
+mod quirks;
 pub mod runtime_port;
 pub mod sorbet;
 
-pub use protocol::ProtocolVersionCache;
+pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 pub use runtime_port::{
     AgentRuntimePort, AgentSessionHandle, StdioAgentRuntime, UnavailableAgentRuntime,
@@ -24,21 +25,22 @@ pub use sorbet::{
     StoreMirrorSink, StoreMirrorSubscription, UnavailableSorbetControl,
 };
 
+use crate::quirks::{AntigravityPlanTracker, PlanTranslation, translate_antigravity_plan_update};
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpPromptBlock,
-    AcpProtocolVersion, AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort,
-    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort, IdGeneratorPort,
-    InstalledArtifact, ManagedArtifactSource, McpHttpHeader, McpServerMount, McpServerTransport,
-    PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
+    AcpEventSink, AcpFailure, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpPhase,
+    AcpPromptBlock, AcpProtocolVersion, AcpSessionArchiveMode, AcpSessionArchiveOutcome,
+    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort,
+    IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpHttpHeader, McpServerMount,
+    McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
 };
 use lody_telemetry::{ResultObserveExt as _, acp_span};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -305,6 +307,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             read_model_options,
             on_progress,
         )
+        .map_err(PortError::from)
     }
 
     fn authenticate_acp(
@@ -332,14 +335,17 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         let noop = |_p: AcpBinaryProgress| {};
-        let launch = launch_resolver::resolve_acp_launch(
+        let base_env = BTreeMap::new();
+        let launch_req = launch::LaunchRequest::new(
             &self.in_flight,
             &self.source,
             &self.install_root,
             self.proxy_url.as_deref(),
             config,
+            &base_env,
             &noop,
-        )?;
+        );
+        let launch = launch::resolve(&launch_req).map_err(PortError::from)?;
         Ok(AcpSpawnSpec {
             adapter_id: format!("{}:{}", config.cli_type, config.agent_type),
             command: launch.command,
@@ -485,13 +491,40 @@ fn parse_lody_extension_capabilities(
 pub struct StdioAcpLauncher {
     max_concurrent_starts: usize,
     handshake_timeout: Duration,
+    cold_npx_handshake_timeout: Duration,
 }
 
 impl StdioAcpLauncher {
     pub fn new(max_concurrent_starts: usize) -> Self {
         Self {
             max_concurrent_starts: max_concurrent_starts.max(1),
-            handshake_timeout: Duration::from_secs(15),
+            handshake_timeout: launch::ACP_INIT_TIMEOUT,
+            cold_npx_handshake_timeout: launch::ACP_COLD_NPX_INIT_TIMEOUT,
+        }
+    }
+
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    pub fn with_cold_npx_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.cold_npx_handshake_timeout = timeout;
+        self
+    }
+
+    fn effective_handshake_timeout(&self, spec: &AcpSpawnSpec) -> Duration {
+        let cmd_name = spec
+            .command
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let looks_npx =
+            matches!(cmd_name, "npx" | "npx.cmd" | "npx.exe") || spec.env.contains_key("DSH_HOME");
+        if looks_npx {
+            self.cold_npx_handshake_timeout
+        } else {
+            self.handshake_timeout
         }
     }
 }
@@ -512,7 +545,8 @@ impl AcpLauncherPort for StdioAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
-        let session = StdioAcpSession::spawn(spec, sink, self.handshake_timeout)?;
+        let timeout = self.effective_handshake_timeout(spec);
+        let session = StdioAcpSession::spawn(spec, sink, timeout).map_err(PortError::from)?;
         Ok(Box::new(session))
     }
 
@@ -537,8 +571,10 @@ impl AcpLauncherPort for StdioAcpLauncher {
             resume_session_id: None,
         };
 
-        let shared = spawn_acp_process(&isolated_spec, Arc::new(NoopAcpEventSink))?;
-        let outcome = (|| -> PortResult<AcpSessionArchiveOutcome> {
+        let shared = spawn_acp_process(&isolated_spec, Arc::new(NoopAcpEventSink))
+            .map_err(PortError::from)?;
+        let timeout = self.effective_handshake_timeout(spec);
+        let outcome = (|| -> Result<AcpSessionArchiveOutcome, AcpFailure> {
             let init_res = shared.call_blocking(
                 "initialize",
                 json!({
@@ -549,7 +585,7 @@ impl AcpLauncherPort for StdioAcpLauncher {
                     },
                     "clientInfo": { "name": "lody", "version": "0.1.0" }
                 }),
-                self.handshake_timeout,
+                timeout,
             )?;
             let (_, archive_mode, _) = parse_lody_extension_capabilities(&init_res);
             let Some(mode) = archive_mode else {
@@ -563,7 +599,7 @@ impl AcpLauncherPort for StdioAcpLauncher {
             drop(shared.call_blocking(
                 method,
                 json!({ "sessionId": native_session_id }),
-                self.handshake_timeout,
+                timeout,
             )?);
             Ok(match mode {
                 AcpSessionArchiveMode::Native => AcpSessionArchiveOutcome::Native,
@@ -572,7 +608,7 @@ impl AcpLauncherPort for StdioAcpLauncher {
         })();
 
         shared.terminate_child();
-        outcome
+        outcome.map_err(PortError::from)
     }
 }
 
@@ -584,189 +620,18 @@ struct SteerWaiter {
     is_prompt_transport: bool,
     submission_settled: bool,
     turn_completed: bool,
-    verdict_tx: mpsc::Sender<SteerVerdict>,
+    verdict_tx: mpsc::Sender<Result<SteerVerdict, AcpFailure>>,
 }
 
 const STEER_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const JSONRPC_INVALID_REQUEST_CODE: i64 = -32600;
+const JSONRPC_METHOD_NOT_FOUND_CODE: i64 = -32601;
 
 #[derive(Clone)]
 struct HttpMcpBridgeTarget {
     url: String,
     bearer_token: Option<String>,
     headers: Vec<McpHttpHeader>,
-}
-
-struct AntigravityPlanTracker {
-    tracked: std::collections::VecDeque<(String, String)>,
-}
-
-impl AntigravityPlanTracker {
-    fn new() -> Self {
-        Self {
-            tracked: std::collections::VecDeque::new(),
-        }
-    }
-
-    fn get_fingerprint(&self, tool_call_id: &str) -> Option<&str> {
-        self.tracked
-            .iter()
-            .find(|(id, _)| id == tool_call_id)
-            .map(|(_, fp)| fp.as_str())
-    }
-
-    fn remove(&mut self, tool_call_id: &str) {
-        self.tracked.retain(|(id, _)| id != tool_call_id);
-    }
-
-    fn record(&mut self, tool_call_id: String, fingerprint: String) {
-        self.remove(&tool_call_id);
-        if self.tracked.len() >= 128 {
-            self.tracked.pop_front();
-        }
-        self.tracked.push_back((tool_call_id, fingerprint));
-    }
-}
-
-enum PlanTranslation {
-    Pass,
-    Drop,
-    Plan(Vec<Value>),
-}
-
-fn extract_antigravity_steps(update: &Value) -> Option<Vec<Value>> {
-    let raw = update
-        .get("rawInput")
-        .and_then(|v| v.get("steps"))
-        .or_else(|| update.get("input").and_then(|v| v.get("steps")))
-        .or_else(|| update.get("steps"))?;
-    let arr = raw.as_array()?;
-    let mut entries = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = item.as_object()?;
-        let title = obj
-            .get("title")
-            .or_else(|| obj.get("content"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let raw_status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("pending");
-        let (content, priority, status) = match raw_status {
-            "in_progress" | "running" => (title.to_string(), "high", "in_progress"),
-            "done" | "completed" => (title.to_string(), "medium", "completed"),
-            "failed" => (
-                if title.starts_with("[failed] ") {
-                    title.to_string()
-                } else {
-                    format!("[failed] {title}")
-                },
-                "high",
-                "pending",
-            ),
-            "skipped" => (
-                if title.starts_with("[skipped] ") {
-                    title.to_string()
-                } else {
-                    format!("[skipped] {title}")
-                },
-                "low",
-                "completed",
-            ),
-            _ => (title.to_string(), "medium", "pending"),
-        };
-        entries.push(json!({
-            "content": content,
-            "priority": priority,
-            "status": status,
-        }));
-    }
-    Some(entries)
-}
-
-fn is_antigravity_update_steps_call(update: &Value) -> bool {
-    let tool_name = update.get("name").and_then(Value::as_str).or_else(|| {
-        update
-            .pointer("/_meta/lody/toolName")
-            .and_then(Value::as_str)
-    });
-    if tool_name == Some("update_steps") {
-        return true;
-    }
-    tool_name.is_none()
-        && update.get("title").and_then(Value::as_str) == Some("Update Steps")
-        && update
-            .get("rawInput")
-            .and_then(|v| v.get("steps"))
-            .is_some()
-}
-
-fn translate_antigravity_plan_update(
-    kind: &str,
-    update: &Value,
-    tracker: &mut AntigravityPlanTracker,
-) -> PlanTranslation {
-    let tool_call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let is_terminal = matches!(
-        update.get("status").and_then(Value::as_str),
-        Some("completed" | "failed")
-    );
-    if kind == "tool_call" {
-        if !is_antigravity_update_steps_call(update) {
-            if let Some(id) = tool_call_id {
-                tracker.remove(id);
-            }
-            return PlanTranslation::Pass;
-        }
-        let Some(entries) = extract_antigravity_steps(update) else {
-            if let Some(id) = tool_call_id {
-                tracker.remove(id);
-            }
-            return PlanTranslation::Pass;
-        };
-        let fingerprint = serde_json::to_string(&entries).unwrap_or_default();
-        let prev = tool_call_id.and_then(|id| tracker.get_fingerprint(id).map(ToOwned::to_owned));
-        if is_terminal {
-            if let Some(id) = tool_call_id {
-                tracker.remove(id);
-            }
-        } else if let Some(id) = tool_call_id {
-            tracker.record(id.to_string(), fingerprint.clone());
-        }
-        if prev.as_deref() == Some(fingerprint.as_str()) {
-            return PlanTranslation::Drop;
-        }
-        return PlanTranslation::Plan(entries);
-    }
-    if kind == "tool_call_update" {
-        let Some(id) = tool_call_id else {
-            return PlanTranslation::Pass;
-        };
-        let Some(prev) = tracker.get_fingerprint(id).map(ToOwned::to_owned) else {
-            return PlanTranslation::Pass;
-        };
-        let mut replacement = None;
-        if let Some(entries) = extract_antigravity_steps(update) {
-            let fingerprint = serde_json::to_string(&entries).unwrap_or_default();
-            if fingerprint != prev {
-                tracker.record(id.to_string(), fingerprint);
-                replacement = Some(entries);
-            }
-        }
-        if is_terminal {
-            tracker.remove(id);
-        }
-        return match replacement {
-            Some(entries) => PlanTranslation::Plan(entries),
-            None => PlanTranslation::Drop,
-        };
-    }
-    PlanTranslation::Pass
 }
 
 const MAX_ACP_STDERR_TAIL_LINES: usize = 16;
@@ -797,6 +662,74 @@ fn truncate_stderr_line(line: &str) -> String {
     out
 }
 
+struct PendingRpcWaiter {
+    method: String,
+    tx: mpsc::Sender<Result<Value, AcpFailure>>,
+}
+
+#[derive(Default)]
+struct PendingRpcTable {
+    closed: Option<AcpFailure>,
+    waiters: HashMap<RpcId, PendingRpcWaiter>,
+}
+
+impl PendingRpcTable {
+    fn remove_matching(&mut self, id: &RpcId) -> Option<PendingRpcWaiter> {
+        if let Some(waiter) = self.waiters.remove(id) {
+            return Some(waiter);
+        }
+        if let RpcId::Str(raw) = id
+            && let Ok(num) = raw.parse::<u64>()
+        {
+            return self.waiters.remove(&RpcId::Uint(num));
+        }
+        None
+    }
+
+    fn close_with(&mut self, failure: AcpFailure) {
+        self.closed = Some(failure.clone());
+        for (_, waiter) in self.waiters.drain() {
+            waiter
+                .tx
+                .send(Err(failure.clone()))
+                .log_trace_if_err("acp.pending_rpc_close_send");
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingSteerTable {
+    closed: Option<AcpFailure>,
+    waiters: HashMap<String, SteerWaiter>,
+}
+
+impl PendingSteerTable {
+    fn close_with(&mut self, failure: AcpFailure) {
+        self.closed = Some(failure.clone());
+        for (_, waiter) in self.waiters.drain() {
+            waiter
+                .verdict_tx
+                .send(Err(failure.clone()))
+                .log_trace_if_err("acp.steer_close_send");
+        }
+    }
+}
+
+fn phase_for_method(method: &str) -> AcpPhase {
+    match method {
+        "initialize" => AcpPhase::Initialize,
+        "session/new" | "session/resume" | "session/load" => AcpPhase::SessionOpen,
+        "authenticate" | "auth/login" => AcpPhase::Authenticate,
+        "session/prompt" => AcpPhase::Prompt,
+        "session/set_config_option" | "session/set_mode" | "session/set_model" => {
+            AcpPhase::ConfigOption
+        }
+        "session/cancel" => AcpPhase::Cancel,
+        "_lody/session/archive" | "_lody/session/unarchive" => AcpPhase::Archive,
+        _ => AcpPhase::Running,
+    }
+}
+
 struct SharedProcessState {
     pid: u32,
     adapter_id: String,
@@ -804,11 +737,12 @@ struct SharedProcessState {
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
     stderr_tail: Mutex<VecDeque<String>>,
-    pending_rpc: Mutex<HashMap<u64, mpsc::Sender<Result<Value, Value>>>>,
-    steer_waiters: Mutex<HashMap<String, SteerWaiter>>,
+    pending_rpc: Mutex<PendingRpcTable>,
+    steer_waiters: Mutex<PendingSteerTable>,
     pending_permissions: Mutex<HashMap<String, Value>>,
     mcp_http_bridges: Mutex<HashMap<String, HttpMcpBridgeTarget>>,
     plan_tracker: Mutex<AntigravityPlanTracker>,
+    last_phase: Mutex<AcpPhase>,
     init_rpc_id: AtomicU64,
     session_new_rpc_id: AtomicU64,
     advertises_session_activity: AtomicBool,
@@ -839,71 +773,111 @@ impl SharedProcessState {
         tail.iter().cloned().collect::<Vec<_>>().join(" | ")
     }
 
-    fn write_json(&self, payload: &Value) -> PortResult<()> {
+    fn close_pending_with(&self, failure: AcpFailure) {
+        self.pending_rpc.lock().close_with(failure.clone());
+        self.steer_waiters.lock().close_with(failure);
+    }
+
+    fn write_json(&self, payload: &Value) -> Result<(), AcpFailure> {
         let mut guard = self.stdin.lock();
         let Some(stdin) = guard.as_mut() else {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "acp stdin closed",
-            ));
+            return Err(AcpFailure::TransportIo {
+                operation: "acp_stdin_write".to_string(),
+                detail: "acp stdin closed".to_string(),
+            });
         };
-        let encoded = serde_json::to_string(payload)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let encoded = serde_json::to_string(payload).map_err(|e| AcpFailure::TransportIo {
+            operation: "jsonrpc_serialize".to_string(),
+            detail: e.to_string(),
+        })?;
         writeln!(stdin, "{encoded}")
             .and_then(|()| stdin.flush())
-            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))
+            .map_err(|e| AcpFailure::TransportIo {
+                operation: "acp_stdin_write".to_string(),
+                detail: e.to_string(),
+            })
     }
 
-    fn call_blocking(&self, method: &str, params: Value, timeout: Duration) -> PortResult<Value> {
-        self.call_blocking_tracked(method, params, timeout, None)
+    fn call_blocking(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, AcpFailure> {
+        self.call_blocking_with_id(method, params, timeout, None)
     }
 
-    fn call_blocking_raw(
+    fn call_blocking_with_id(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
         tracked_id_slot: Option<&AtomicU64>,
-    ) -> Result<Value, Result<Value, PortError>> {
+    ) -> Result<Value, AcpFailure> {
         let req_id = self.next_rpc_id.fetch_add(1, Ordering::SeqCst);
         if let Some(slot) = tracked_id_slot {
             slot.store(req_id, Ordering::SeqCst);
         }
-        let (tx, rx) = mpsc::channel();
-        self.pending_rpc.lock().insert(req_id, tx);
-        if let Err(err) = self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        })) {
-            self.pending_rpc.lock().remove(&req_id);
-            return Err(Err(err));
-        }
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(rpc_err)) => Err(Ok(rpc_err)),
-            Err(_) => {
-                self.pending_rpc.lock().remove(&req_id);
-                Err(Err(PortError::new(
-                    PortErrorKind::Timeout,
-                    format!("acp '{method}' timed out"),
-                )))
-            }
-        }
+        self.call_blocking_rpc_id(RpcId::Uint(req_id), method, params, timeout)
     }
 
-    fn call_blocking_tracked(
+    fn call_blocking_rpc_id(
         &self,
+        rpc_id: RpcId,
         method: &str,
         params: Value,
         timeout: Duration,
-        tracked_id_slot: Option<&AtomicU64>,
-    ) -> PortResult<Value> {
-        match self.call_blocking_raw(method, params, timeout, tracked_id_slot) {
-            Ok(val) => Ok(val),
-            Err(Ok(rpc_err)) => Err(PortError::new(PortErrorKind::Internal, rpc_err.to_string())),
-            Err(Err(err)) => Err(err),
+    ) -> Result<Value, AcpFailure> {
+        *self.last_phase.lock() = phase_for_method(method);
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut table = self.pending_rpc.lock();
+            if let Some(ref closed) = table.closed {
+                return Err(closed.clone());
+            }
+            table.waiters.insert(
+                rpc_id.clone(),
+                PendingRpcWaiter {
+                    method: method.to_string(),
+                    tx,
+                },
+            );
+        }
+        if let Err(err) = self.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id.to_json(),
+            "method": method,
+            "params": params,
+        })) {
+            let mut table = self.pending_rpc.lock();
+            drop(table.waiters.remove(&rpc_id));
+            if let Some(closed) = table.closed.clone() {
+                return Err(closed);
+            }
+            return Err(err);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(failure)) => Err(failure),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let closed = self.pending_rpc.lock().closed.clone();
+                Err(closed.unwrap_or_else(|| AcpFailure::ProcessCrashed {
+                    exit: None,
+                    phase: phase_for_method(method),
+                    stderr_tail: self.stderr_summary(),
+                }))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut table = self.pending_rpc.lock();
+                drop(table.waiters.remove(&rpc_id));
+                if let Some(closed) = table.closed.clone() {
+                    return Err(closed);
+                }
+                Err(AcpFailure::Timeout {
+                    operation: method.to_string(),
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                })
+            }
         }
     }
 
@@ -912,6 +886,10 @@ impl SharedProcessState {
             return;
         }
         self.protocol_fsm.lock().on_closed();
+        self.close_pending_with(AcpFailure::TransportIo {
+            operation: "acp_process".to_string(),
+            detail: "ACP process terminated".to_string(),
+        });
         drop(self.stdin.lock().take());
         for _ in 0..10 {
             if let Ok(Some(_)) = self.child.lock().try_wait() {
@@ -970,7 +948,7 @@ fn run_stderr_reader(stderr: ChildStderr, shared: Arc<SharedProcessState>) {
 fn spawn_acp_process(
     spec: &AcpSpawnSpec,
     sink: Arc<dyn AcpEventSink>,
-) -> PortResult<Arc<SharedProcessState>> {
+) -> Result<Arc<SharedProcessState>, AcpFailure> {
     let _span = acp_span("spawn_process", &spec.adapter_id).entered();
     let mut cmd = Command::new(&spec.command);
     cmd.args(&spec.args)
@@ -994,10 +972,10 @@ fn spawn_acp_process(
             error = %e,
             "failed spawning acp process"
         );
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("failed spawning acp {:?}: {e}", spec.command),
-        )
+        AcpFailure::ProcessSpawn {
+            command: spec.command.to_string_lossy().into_owned(),
+            detail: e.to_string(),
+        }
     })?;
 
     let pid = child.id();
@@ -1014,7 +992,10 @@ fn spawn_acp_process(
         None => {
             child.kill().log_trace_if_err("acp.missing_stdin_kill");
             child.wait().log_trace_if_err("acp.missing_stdin_wait");
-            return Err(PortError::new(PortErrorKind::Internal, "missing acp stdin"));
+            return Err(AcpFailure::TransportIo {
+                operation: "spawn_acp_stdin".to_string(),
+                detail: "missing acp stdin".to_string(),
+            });
         }
     };
     let stdout = match child.stdout.take() {
@@ -1022,10 +1003,10 @@ fn spawn_acp_process(
         None => {
             child.kill().log_trace_if_err("acp.missing_stdout_kill");
             child.wait().log_trace_if_err("acp.missing_stdout_wait");
-            return Err(PortError::new(
-                PortErrorKind::Internal,
-                "missing acp stdout",
-            ));
+            return Err(AcpFailure::TransportIo {
+                operation: "spawn_acp_stdout".to_string(),
+                detail: "missing acp stdout".to_string(),
+            });
         }
     };
 
@@ -1056,11 +1037,12 @@ fn spawn_acp_process(
         stdin: Mutex::new(Some(stdin)),
         child: Mutex::new(child),
         stderr_tail: Mutex::new(VecDeque::with_capacity(MAX_ACP_STDERR_TAIL_LINES)),
-        pending_rpc: Mutex::new(HashMap::new()),
-        steer_waiters: Mutex::new(HashMap::new()),
+        pending_rpc: Mutex::new(PendingRpcTable::default()),
+        steer_waiters: Mutex::new(PendingSteerTable::default()),
         pending_permissions: Mutex::new(HashMap::new()),
         mcp_http_bridges: Mutex::new(mcp_http_bridges),
         plan_tracker: Mutex::new(AntigravityPlanTracker::new()),
+        last_phase: Mutex::new(AcpPhase::Initialize),
         init_rpc_id: AtomicU64::new(0),
         session_new_rpc_id: AtomicU64::new(0),
         advertises_session_activity: AtomicBool::new(false),
@@ -1096,16 +1078,19 @@ impl StdioAcpSession {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
         handshake_timeout: Duration,
-    ) -> PortResult<Self> {
+    ) -> Result<Self, AcpFailure> {
         let shared = spawn_acp_process(spec, sink)?;
 
-        let handshake = (|| -> PortResult<(
-            String,
-            AcpProtocolVersion,
-            bool,
-            Option<AcknowledgedSteerCapability>,
-        )> {
-            let (protocol_version, init_res) = match shared.call_blocking_raw(
+        let handshake = (|| -> Result<
+            (
+                String,
+                AcpProtocolVersion,
+                bool,
+                Option<AcknowledgedSteerCapability>,
+            ),
+            AcpFailure,
+        > {
+            let (protocol_version, init_res) = match shared.call_blocking_with_id(
                 "initialize",
                 protocol::v2_initialize_params(false),
                 handshake_timeout,
@@ -1118,15 +1103,16 @@ impl StdioAcpSession {
                         (AcpProtocolVersion::V1, res)
                     }
                 }
-                Err(Ok(rpc_err)) => {
+                Err(AcpFailure::AgentRpc {
+                    code,
+                    ref message,
+                    ref data,
+                    ..
+                }) => {
                     let err_obj = protocol::JsonRpcErrorObj {
-                        code: rpc_err.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-                        message: rpc_err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("ACP initialize error")
-                            .to_string(),
-                        data: rpc_err.get("data").cloned(),
+                        code,
+                        message: message.clone(),
+                        data: data.clone(),
                     };
                     if protocol::is_v2_downgrade_error(&err_obj) {
                         lody_telemetry::tracing::warn!(
@@ -1136,7 +1122,7 @@ impl StdioAcpSession {
                             message = %err_obj.message,
                             "acp v2 initialize downgraded to v1"
                         );
-                        let v1_res = shared.call_blocking_tracked(
+                        let v1_res = shared.call_blocking_with_id(
                             "initialize",
                             protocol::v1_initialize_params(false),
                             handshake_timeout,
@@ -1144,20 +1130,23 @@ impl StdioAcpSession {
                         )?;
                         (AcpProtocolVersion::V1, v1_res)
                     } else {
-                        return Err(PortError::new(
-                            PortErrorKind::Internal,
-                            rpc_err.to_string(),
-                        ));
+                        return Err(AcpFailure::ProtocolNegotiation {
+                            detail: format!(
+                                "ACP initialize error ({}): {}",
+                                err_obj.code, err_obj.message
+                            ),
+                        });
                     }
                 }
-                Err(Err(err)) => return Err(err),
+                Err(err) => return Err(err),
             };
 
             let negotiated = protocol::extract_negotiated_capabilities(protocol_version, &init_res);
             shared
                 .protocol_fsm
                 .lock()
-                .on_initialized(protocol_version, negotiated.session_resume)?;
+                .on_initialized(protocol_version, negotiated.session_resume)
+                .map_err(|e| AcpFailure::ProtocolNegotiation { detail: e.message })?;
             let (mut advertises_activity, _, steer_capability) =
                 parse_lody_extension_capabilities(&init_res);
             if protocol_version == AcpProtocolVersion::V2 {
@@ -1240,7 +1229,8 @@ impl StdioAcpSession {
             let open_method = shared
                 .protocol_fsm
                 .lock()
-                .select_session_open_method(spec.resume_session_id.as_deref())?;
+                .select_session_open_method(spec.resume_session_id.as_deref())
+                .map_err(|e| AcpFailure::ProtocolNegotiation { detail: e.message })?;
             let resumed_sid = match open_method {
                 protocol_fsm::AcpSessionOpenMethod::Resume {
                     session_id: existing_sid,
@@ -1262,7 +1252,14 @@ impl StdioAcpSession {
                             .unwrap_or(&existing_sid)
                             .to_string(),
                     ),
-                    Err(err) => {
+                    Err(err)
+                        if matches!(
+                            err,
+                            AcpFailure::AgentRpc { .. }
+                                | AcpFailure::SessionNotFound { .. }
+                                | AcpFailure::Unsupported(_)
+                        ) =>
+                    {
                         lody_telemetry::tracing::warn!(
                             adapter_id = %shared.adapter_id,
                             pid = shared.pid,
@@ -1272,6 +1269,7 @@ impl StdioAcpSession {
                         );
                         None
                     }
+                    Err(err) => return Err(err),
                 },
                 protocol_fsm::AcpSessionOpenMethod::New => None,
             };
@@ -1279,7 +1277,7 @@ impl StdioAcpSession {
             let sid = match resumed_sid {
                 Some(existing) => existing,
                 None => {
-                    let new_res = shared.call_blocking_tracked(
+                    let new_res = shared.call_blocking_with_id(
                         "session/new",
                         json!({
                             "cwd": spec.cwd,
@@ -1292,19 +1290,19 @@ impl StdioAcpSession {
                     new_res
                         .get("sessionId")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            PortError::new(
-                                PortErrorKind::Internal,
-                                format!("missing sessionId in session/new response: {new_res}"),
-                            )
+                        .ok_or_else(|| AcpFailure::ProtocolNegotiation {
+                            detail: format!("missing sessionId in session/new response: {new_res}"),
                         })
                         .map(ToOwned::to_owned)?
                 }
             };
-            shared.protocol_fsm.lock().on_session_opened(sid.clone())?;
-            *shared
-                .current_acp_session_id
-                .lock() = Some(sid.clone());
+            shared
+                .protocol_fsm
+                .lock()
+                .on_session_opened(sid.clone())
+                .map_err(|e| AcpFailure::ProtocolNegotiation { detail: e.message })?;
+            *shared.current_acp_session_id.lock() = Some(sid.clone());
+            *shared.last_phase.lock() = AcpPhase::Running;
             Ok((sid, protocol_version, advertises_activity, steer_capability))
         })();
 
@@ -1352,6 +1350,187 @@ impl Drop for StdioAcpSession {
     }
 }
 
+enum PermissionReply {
+    Selected(String),
+    Cancelled,
+}
+
+impl TryFrom<&PermissionDecision> for PermissionReply {
+    type Error = AcpFailure;
+
+    fn try_from(decision: &PermissionDecision) -> Result<Self, Self::Error> {
+        if decision.cancelled {
+            return Ok(Self::Cancelled);
+        }
+        match decision
+            .selected_option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(option_id) => Ok(Self::Selected(option_id.to_string())),
+            None => Err(AcpFailure::LaunchConfig {
+                agent_type: "acp".to_string(),
+                detail: format!(
+                    "Invalid permission decision for '{}': selected_option_id is required when cancelled is false",
+                    decision.request_id
+                ),
+            }),
+        }
+    }
+}
+
+impl StdioAcpSession {
+    fn steer_internal(&self, prompt_text: &str) -> Result<SteerVerdict, AcpFailure> {
+        *self.shared.last_phase.lock() = AcpPhase::Steer;
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            if !self.shared.prompt_in_flight.load(Ordering::SeqCst) {
+                return Ok(SteerVerdict::NotApplied);
+            }
+            let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
+            let idempotency_key = format!("v2-steer-{}-{req_id}", self.shared.pid);
+            let mut res = self.shared.call_blocking(
+                "session/prompt",
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "idempotencyKey": idempotency_key,
+                    "steer": true,
+                }),
+                STEER_WAIT_TIMEOUT,
+            );
+            if let Err(AcpFailure::AgentRpc {
+                code: -32602,
+                ref message,
+                ..
+            }) = res
+                && message.contains("Keyed prompts are not supported")
+            {
+                res = self.shared.call_blocking(
+                    "session/prompt",
+                    json!({
+                        "sessionId": self.acp_session_id,
+                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "steer": true,
+                    }),
+                    STEER_WAIT_TIMEOUT,
+                );
+            }
+            return match res {
+                Ok(_) => Ok(SteerVerdict::Applied),
+                Err(
+                    err @ (AcpFailure::ProcessCrashed { .. }
+                    | AcpFailure::Timeout { .. }
+                    | AcpFailure::TransportIo { .. }),
+                ) => Err(err),
+                Err(
+                    err
+                    @ (AcpFailure::AuthRequired { .. } | AcpFailure::ProtocolNegotiation { .. }),
+                ) => Err(err),
+                Err(_) => Ok(SteerVerdict::NotApplied),
+            };
+        }
+        let Some(cap) = &self.steer_capability else {
+            return Ok(SteerVerdict::NotApplied);
+        };
+        if !self.shared.prompt_in_flight.load(Ordering::SeqCst) {
+            return Ok(SteerVerdict::NotApplied);
+        }
+        let target_prompt_id = self.shared.active_prompt_id.load(Ordering::SeqCst);
+        if target_prompt_id == 0 {
+            return Ok(SteerVerdict::NotApplied);
+        }
+
+        let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
+        let steer_id = format!("steer-{}-{req_id}", self.shared.pid);
+        let (verdict_tx, verdict_rx) = mpsc::channel();
+        let is_prompt_transport = matches!(cap.transport, SteerTransport::Prompt { .. });
+
+        {
+            let mut guard = self.shared.steer_waiters.lock();
+            if let Some(ref closed) = guard.closed {
+                return Err(closed.clone());
+            }
+            guard.waiters.insert(
+                steer_id.clone(),
+                SteerWaiter {
+                    session_id: self.acp_session_id.clone(),
+                    applied_notification_method: cap.applied_notification_method.clone(),
+                    rpc_id: req_id,
+                    target_prompt_id,
+                    is_prompt_transport,
+                    submission_settled: false,
+                    turn_completed: false,
+                    verdict_tx,
+                },
+            );
+        }
+
+        let payload = match &cap.transport {
+            SteerTransport::Request { method } => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": {
+                    "sessionId": self.acp_session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "steerId": steer_id,
+                }
+            }),
+            SteerTransport::Prompt { meta_namespace } => {
+                let mut meta = serde_json::Map::new();
+                meta.insert(
+                    (*meta_namespace).to_string(),
+                    json!({ "steer": { "id": steer_id } }),
+                );
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": self.acp_session_id,
+                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "_meta": Value::Object(meta),
+                    }
+                })
+            }
+        };
+
+        if let Err(err) = self.shared.write_json(&payload) {
+            let mut guard = self.shared.steer_waiters.lock();
+            drop(guard.waiters.remove(&steer_id));
+            if let Some(closed) = guard.closed.clone() {
+                return Err(closed);
+            }
+            return Err(err);
+        }
+
+        match verdict_rx.recv_timeout(STEER_WAIT_TIMEOUT) {
+            Ok(Ok(verdict)) => Ok(verdict),
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let closed = self.shared.steer_waiters.lock().closed.clone();
+                Err(closed.unwrap_or_else(|| AcpFailure::ProcessCrashed {
+                    exit: None,
+                    phase: AcpPhase::Steer,
+                    stderr_tail: self.shared.stderr_summary(),
+                }))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut guard = self.shared.steer_waiters.lock();
+                drop(guard.waiters.remove(&steer_id));
+                if let Some(closed) = guard.closed.clone() {
+                    return Err(closed);
+                }
+                Err(AcpFailure::Timeout {
+                    operation: "steer".to_string(),
+                    timeout_ms: u64::try_from(STEER_WAIT_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                })
+            }
+        }
+    }
+}
+
 impl AcpSessionPort for StdioAcpSession {
     fn acp_session_id(&self) -> &str {
         &self.acp_session_id
@@ -1378,11 +1557,11 @@ impl AcpSessionPort for StdioAcpSession {
                     "value": value,
                 })
             };
-            drop(self.shared.call_blocking(
-                "session/set_config_option",
-                params,
-                Duration::from_secs(10),
-            )?);
+            drop(
+                self.shared
+                    .call_blocking("session/set_config_option", params, Duration::from_secs(10))
+                    .map_err(PortError::from)?,
+            );
             return Ok(());
         }
 
@@ -1401,30 +1580,38 @@ impl AcpSessionPort for StdioAcpSession {
         if config_id == "mode"
             && let Some(mode_id) = value.as_str()
         {
-            drop(self.shared.call_blocking(
-                "session/set_mode",
-                json!({
-                    "sessionId": self.acp_session_id,
-                    "modeId": mode_id,
-                }),
-                Duration::from_secs(10),
-            )?);
+            drop(
+                self.shared
+                    .call_blocking(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modeId": mode_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
             return Ok(());
         }
         if config_id == "model"
             && let Some(model_id) = value.as_str()
         {
-            drop(self.shared.call_blocking(
-                "session/set_model",
-                json!({
-                    "sessionId": self.acp_session_id,
-                    "modelId": model_id,
-                }),
-                Duration::from_secs(10),
-            )?);
+            drop(
+                self.shared
+                    .call_blocking(
+                        "session/set_model",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modelId": model_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
             return Ok(());
         }
-        res.map(|_| ())
+        res.map(|_| ()).map_err(PortError::from)
     }
 
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
@@ -1437,6 +1624,7 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+        *self.shared.last_phase.lock() = AcpPhase::Prompt;
         self.shared
             .protocol_fsm
             .lock()
@@ -1483,121 +1671,26 @@ impl AcpSessionPort for StdioAcpSession {
                 .on_turn_finished()
                 .log_debug_if_err("acp.prompt_send_err_fsm");
         }
-        res
+        res.map_err(PortError::from)
     }
 
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {
-        if self.protocol_version == AcpProtocolVersion::V2 {
-            if !self.shared.prompt_in_flight.load(Ordering::SeqCst) {
-                return Ok(SteerVerdict::NotApplied);
-            }
-            let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
-            let idempotency_key = format!("v2-steer-{}-{req_id}", self.shared.pid);
-            let mut res = self.shared.call_blocking(
-                "session/prompt",
-                json!({
-                    "sessionId": self.acp_session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }],
-                    "idempotencyKey": idempotency_key,
-                    "steer": true,
-                }),
-                STEER_WAIT_TIMEOUT,
-            );
-            if let Err(ref err) = res
-                && err.message.contains("-32602")
-                && err.message.contains("Keyed prompts are not supported")
-            {
-                res = self.shared.call_blocking(
-                    "session/prompt",
-                    json!({
-                        "sessionId": self.acp_session_id,
-                        "prompt": [{ "type": "text", "text": prompt_text }],
-                        "steer": true,
-                    }),
-                    STEER_WAIT_TIMEOUT,
-                );
-            }
-            return match res {
-                Ok(_) => Ok(SteerVerdict::Applied),
-                Err(err) if err.kind == PortErrorKind::Timeout => Ok(SteerVerdict::Unknown),
-                Err(_) => Ok(SteerVerdict::NotApplied),
-            };
-        }
-        let Some(cap) = &self.steer_capability else {
-            return Ok(SteerVerdict::NotApplied);
-        };
-        if !self.shared.prompt_in_flight.load(Ordering::SeqCst) {
-            return Ok(SteerVerdict::NotApplied);
-        }
-        let target_prompt_id = self.shared.active_prompt_id.load(Ordering::SeqCst);
-        if target_prompt_id == 0 {
-            return Ok(SteerVerdict::NotApplied);
-        }
-
-        let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
-        let steer_id = format!("steer-{}-{req_id}", self.shared.pid);
-        let (verdict_tx, verdict_rx) = mpsc::channel();
-        let is_prompt_transport = matches!(cap.transport, SteerTransport::Prompt { .. });
-
-        self.shared.steer_waiters.lock().insert(
-            steer_id.clone(),
-            SteerWaiter {
-                session_id: self.acp_session_id.clone(),
-                applied_notification_method: cap.applied_notification_method.clone(),
-                rpc_id: req_id,
-                target_prompt_id,
-                is_prompt_transport,
-                submission_settled: false,
-                turn_completed: false,
-                verdict_tx,
-            },
-        );
-
-        let payload = match &cap.transport {
-            SteerTransport::Request { method } => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": {
-                    "sessionId": self.acp_session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }],
-                    "steerId": steer_id,
-                }
-            }),
-            SteerTransport::Prompt { meta_namespace } => {
-                let mut meta = serde_json::Map::new();
-                meta.insert(
-                    (*meta_namespace).to_string(),
-                    json!({ "steer": { "id": steer_id } }),
-                );
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "session/prompt",
-                    "params": {
-                        "sessionId": self.acp_session_id,
-                        "prompt": [{ "type": "text", "text": prompt_text }],
-                        "_meta": Value::Object(meta),
-                    }
-                })
-            }
-        };
-
-        if self.shared.write_json(&payload).is_err() {
-            self.shared.steer_waiters.lock().remove(&steer_id);
-            return Ok(SteerVerdict::NotApplied);
-        }
-
-        match verdict_rx.recv_timeout(STEER_WAIT_TIMEOUT) {
+        match self.steer_internal(prompt_text) {
             Ok(verdict) => Ok(verdict),
-            Err(_) => {
-                self.shared.steer_waiters.lock().remove(&steer_id);
-                Ok(SteerVerdict::Unknown)
-            }
+            // Transport/process crash or timeout keeps the 3-state Unknown contract
+            // (`AGENTS.md`: process/transport ambiguity stays unknown) while failing immediately
+            // inside `steer_internal` rather than waiting for timeout.
+            Err(
+                AcpFailure::ProcessCrashed { .. }
+                | AcpFailure::Timeout { .. }
+                | AcpFailure::TransportIo { .. },
+            ) => Ok(SteerVerdict::Unknown),
+            Err(err) => Err(PortError::from(err)),
         }
     }
 
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        let reply = PermissionReply::try_from(decision).map_err(PortError::from)?;
         self.shared
             .protocol_fsm
             .lock()
@@ -1610,42 +1703,49 @@ impl AcpSessionPort for StdioAcpSession {
             .remove(&decision.request_id)
             .unwrap_or_else(|| json!(decision.request_id));
 
-        let outcome = if decision.cancelled {
-            json!({ "outcome": "cancelled" })
-        } else {
-            json!({
+        let outcome = match reply {
+            PermissionReply::Cancelled => json!({ "outcome": "cancelled" }),
+            PermissionReply::Selected(option_id) => json!({
                 "outcome": "selected",
-                "optionId": decision.selected_option_id.clone().unwrap_or_else(|| "allow-once".to_string())
-            })
+                "optionId": option_id,
+            }),
         };
 
-        self.shared.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": raw_id,
-            "result": { "outcome": outcome }
-        }))
+        self.shared
+            .write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": raw_id,
+                "result": { "outcome": outcome }
+            }))
+            .map_err(PortError::from)
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        *self.shared.last_phase.lock() = AcpPhase::Cancel;
         self.shared
             .protocol_fsm
             .lock()
             .on_cancel_requested()
             .log_debug_if_err("acp.cancel_requested_fsm");
         if self.protocol_version == AcpProtocolVersion::V2 {
-            return self.shared.write_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": self.acp_session_id }
-            }));
+            return self
+                .shared
+                .write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": self.acp_session_id }
+                }))
+                .map_err(PortError::from);
         }
         let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
-        self.shared.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "session/cancel",
-            "params": { "sessionId": self.acp_session_id }
-        }))
+        self.shared
+            .write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/cancel",
+                "params": { "sessionId": self.acp_session_id }
+            }))
+            .map_err(PortError::from)
     }
 
     fn terminate(&self) -> PortResult<()> {
@@ -1681,6 +1781,7 @@ fn is_jsonrpc_invalid_request(err: &Value) -> bool {
 fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Value) -> bool {
     let mut guard = shared.steer_waiters.lock();
     let Some(key) = guard
+        .waiters
         .iter()
         .find_map(|(k, w)| (w.rpc_id == rpc_id).then(|| k.clone()))
     else {
@@ -1688,11 +1789,11 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
     };
 
     if let Some(err) = msg.get("error") {
-        if let Some(waiter) = guard.remove(&key) {
+        if let Some(waiter) = guard.waiters.remove(&key) {
             let verdict = if is_jsonrpc_invalid_request(err) {
-                SteerVerdict::NotApplied
+                Ok(SteerVerdict::NotApplied)
             } else {
-                SteerVerdict::Unknown
+                Ok(SteerVerdict::Unknown)
             };
             waiter
                 .verdict_tx
@@ -1703,12 +1804,15 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
     }
 
     let res = msg.get("result").cloned().unwrap_or(Value::Null);
-    let is_prompt_transport = guard.get(&key).is_some_and(|w| w.is_prompt_transport);
+    let is_prompt_transport = guard
+        .waiters
+        .get(&key)
+        .is_some_and(|w| w.is_prompt_transport);
     if is_prompt_transport {
-        if let Some(waiter) = guard.remove(&key) {
+        if let Some(waiter) = guard.waiters.remove(&key) {
             waiter
                 .verdict_tx
-                .send(SteerVerdict::Unknown)
+                .send(Ok(SteerVerdict::Unknown))
                 .log_trace_if_err("acp.steer_verdict_send");
         }
         return true;
@@ -1716,32 +1820,32 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
 
     match res.get("outcome").and_then(Value::as_str) {
         Some("failed") => {
-            if let Some(waiter) = guard.remove(&key) {
+            if let Some(waiter) = guard.waiters.remove(&key) {
                 waiter
                     .verdict_tx
-                    .send(SteerVerdict::NotApplied)
+                    .send(Ok(SteerVerdict::NotApplied))
                     .log_trace_if_err("acp.steer_verdict_send");
             }
         }
         Some("injected") => {
-            let settle_unknown = if let Some(waiter) = guard.get_mut(&key) {
+            let settle_unknown = if let Some(waiter) = guard.waiters.get_mut(&key) {
                 waiter.submission_settled = true;
                 waiter.turn_completed
             } else {
                 false
             };
-            if settle_unknown && let Some(waiter) = guard.remove(&key) {
+            if settle_unknown && let Some(waiter) = guard.waiters.remove(&key) {
                 waiter
                     .verdict_tx
-                    .send(SteerVerdict::Unknown)
+                    .send(Ok(SteerVerdict::Unknown))
                     .log_trace_if_err("acp.steer_verdict_send");
             }
         }
         _ => {
-            if let Some(waiter) = guard.remove(&key) {
+            if let Some(waiter) = guard.waiters.remove(&key) {
                 waiter
                     .verdict_tx
-                    .send(SteerVerdict::Unknown)
+                    .send(Ok(SteerVerdict::Unknown))
                     .log_trace_if_err("acp.steer_verdict_send");
             }
         }
@@ -1752,7 +1856,7 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
 fn notify_steer_waiters_on_turn_end(shared: &SharedProcessState, finished_prompt_id: u64) {
     let mut guard = shared.steer_waiters.lock();
     let mut ready_unknown = Vec::new();
-    for (key, waiter) in guard.iter_mut() {
+    for (key, waiter) in guard.waiters.iter_mut() {
         if !waiter.is_prompt_transport && waiter.target_prompt_id == finished_prompt_id {
             waiter.turn_completed = true;
             if waiter.submission_settled {
@@ -1761,22 +1865,12 @@ fn notify_steer_waiters_on_turn_end(shared: &SharedProcessState, finished_prompt
         }
     }
     for key in ready_unknown {
-        if let Some(waiter) = guard.remove(&key) {
+        if let Some(waiter) = guard.waiters.remove(&key) {
             waiter
                 .verdict_tx
-                .send(SteerVerdict::Unknown)
+                .send(Ok(SteerVerdict::Unknown))
                 .log_trace_if_err("acp.steer_verdict_send");
         }
-    }
-}
-
-fn drain_steer_waiters_as_unknown(shared: &SharedProcessState) {
-    let mut guard = shared.steer_waiters.lock();
-    for (_, waiter) in guard.drain() {
-        waiter
-            .verdict_tx
-            .send(SteerVerdict::Unknown)
-            .log_trace_if_err("acp.steer_verdict_send");
     }
 }
 
@@ -1801,13 +1895,13 @@ fn try_apply_steer_notification(
     };
 
     let mut guard = shared.steer_waiters.lock();
-    let matches_waiter = guard.get(steer_id).is_some_and(|w| {
+    let matches_waiter = guard.waiters.get(steer_id).is_some_and(|w| {
         w.session_id == session_id && w.applied_notification_method == normalized_method
     });
     if !matches_waiter {
         return false;
     }
-    if let Some(waiter) = guard.remove(steer_id) {
+    if let Some(waiter) = guard.waiters.remove(steer_id) {
         if waiter.is_prompt_transport {
             shared
                 .active_prompt_id
@@ -1816,7 +1910,7 @@ fn try_apply_steer_notification(
         }
         waiter
             .verdict_tx
-            .send(SteerVerdict::Applied)
+            .send(Ok(SteerVerdict::Applied))
             .log_trace_if_err("acp.steer_verdict_send");
     }
     true
@@ -1841,39 +1935,63 @@ fn run_stdout_reader(
         let is_response = msg.get("method").is_none()
             && (msg.get("result").is_some() || msg.get("error").is_some());
         if is_response {
-            if let Some(id_num) = msg.get("id").and_then(Value::as_u64) {
-                if msg.get("error").is_none()
-                    && let Some(res_val) = msg.get("result")
-                {
-                    if id_num != 0 && shared.init_rpc_id.load(Ordering::SeqCst) == id_num {
-                        let (advertises, _, _) = parse_lody_extension_capabilities(res_val);
-                        shared
-                            .advertises_session_activity
-                            .store(advertises, Ordering::SeqCst);
-                    } else if id_num != 0
-                        && shared.session_new_rpc_id.load(Ordering::SeqCst) == id_num
-                        && let Some(sid) = res_val.get("sessionId").and_then(Value::as_str)
+            if let Some(rpc_id) = RpcId::from_value(msg.get("id")) {
+                let id_num_opt = match &rpc_id {
+                    RpcId::Uint(u) => Some(*u),
+                    RpcId::Int(i) if *i >= 0 => Some(*i as u64),
+                    RpcId::Str(s) => s.parse::<u64>().ok(),
+                    _ => None,
+                };
+                if let Some(id_num) = id_num_opt {
+                    if msg.get("error").is_none()
+                        && let Some(res_val) = msg.get("result")
                     {
-                        *shared.current_acp_session_id.lock() = Some(sid.to_string());
+                        if id_num != 0 && shared.init_rpc_id.load(Ordering::SeqCst) == id_num {
+                            let (advertises, _, _) = parse_lody_extension_capabilities(res_val);
+                            shared
+                                .advertises_session_activity
+                                .store(advertises, Ordering::SeqCst);
+                        } else if id_num != 0
+                            && shared.session_new_rpc_id.load(Ordering::SeqCst) == id_num
+                            && let Some(sid) = res_val.get("sessionId").and_then(Value::as_str)
+                        {
+                            *shared.current_acp_session_id.lock() = Some(sid.to_string());
+                        }
+                    }
+
+                    if handle_steer_rpc_response(&shared, id_num, &msg) {
+                        continue;
                     }
                 }
 
-                if handle_steer_rpc_response(&shared, id_num, &msg) {
-                    continue;
-                }
-
-                if let Some(tx) = shared.pending_rpc.lock().remove(&id_num) {
+                let pending_waiter = shared.pending_rpc.lock().remove_matching(&rpc_id);
+                if let Some(waiter) = pending_waiter {
                     if let Some(err) = msg.get("error") {
-                        tx.send(Err(err.clone()))
+                        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                        let message = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP request error")
+                            .to_string();
+                        let data = err.get("data").cloned();
+                        let failure =
+                            AcpFailure::from_rpc_error(waiter.method, code, message, data);
+                        waiter
+                            .tx
+                            .send(Err(failure))
                             .log_trace_if_err("acp.rpc_err_reply_send");
                     } else {
-                        tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)))
+                        waiter
+                            .tx
+                            .send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)))
                             .log_trace_if_err("acp.rpc_ok_reply_send");
                     }
                     continue;
                 }
 
-                if shared.active_prompt_id.load(Ordering::SeqCst) == id_num {
+                if let Some(id_num) = id_num_opt
+                    && shared.active_prompt_id.load(Ordering::SeqCst) == id_num
+                {
                     if let Some(err) = msg.get("error") {
                         shared.prompt_in_flight.store(false, Ordering::SeqCst);
                         shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
@@ -1960,18 +2078,16 @@ fn run_stdout_reader(
                 }
             }
             "mcp/message" => {
-                if let Some(raw_id) = msg.get("id").cloned() {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
                     let server_id = params
                         .get("serverId")
                         .and_then(Value::as_str)
                         .unwrap_or("lody")
                         .to_string();
-                    let target = shared
-                        .mcp_http_bridges
-                        .lock()
-                        .get(&server_id)
-                        .cloned()
-                        .or_else(|| shared.mcp_http_bridges.lock().values().next().cloned());
+                    let target = {
+                        let guard = shared.mcp_http_bridges.lock();
+                        guard.get(&server_id).cloned()
+                    };
                     let shared_reply = Arc::clone(&shared);
                     let params_owned = params.clone();
                     thread::spawn(move || {
@@ -1984,8 +2100,8 @@ fn run_stdout_reader(
                             ),
                             None => json!({
                                 "error": {
-                                    "code": -32603,
-                                    "message": "No HTTP MCP bridge target registered for serverId",
+                                    "code": -32602,
+                                    "message": format!("Unknown MCP bridge serverId: {server_id}"),
                                 }
                             }),
                         };
@@ -2007,7 +2123,7 @@ fn run_stdout_reader(
                 }
             }
             "session/request_permission" => {
-                if let Some(raw_id) = msg.get("id").cloned() {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
                     let req_id = raw_id
                         .as_str()
                         .map(ToOwned::to_owned)
@@ -2055,22 +2171,56 @@ fn run_stdout_reader(
                     });
                 }
             }
-            _ => {}
+            "elicitation/create" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    shared
+                        .write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": raw_id,
+                            "result": { "action": "decline" },
+                        }))
+                        .log_warn_if_err("acp.elicitation_decline_reply_write");
+                }
+            }
+            _ => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    shared
+                        .write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": raw_id,
+                            "error": {
+                                "code": JSONRPC_METHOD_NOT_FOUND_CODE,
+                                "message": format!("Method not found: {method}"),
+                            }
+                        }))
+                        .log_warn_if_err("acp.method_not_found_reply_write");
+                }
+            }
         }
     }
 
-    drain_steer_waiters_as_unknown(&shared);
     shared.protocol_fsm.lock().on_closed();
     if shared.terminated.load(Ordering::SeqCst) {
+        shared.close_pending_with(AcpFailure::TransportIo {
+            operation: "acp_process".to_string(),
+            detail: "ACP process terminated".to_string(),
+        });
         return;
     }
     let was_in_flight = shared.prompt_in_flight.swap(false, Ordering::SeqCst);
     let exit_code = shared.child.lock().wait().ok().and_then(|s| s.code());
     let stderr_tail = shared.stderr_summary();
+    let phase = *shared.last_phase.lock();
+    shared.close_pending_with(AcpFailure::ProcessCrashed {
+        exit: exit_code,
+        phase,
+        stderr_tail: stderr_tail.clone(),
+    });
     lody_telemetry::tracing::warn!(
         adapter_id = %shared.adapter_id,
         pid = shared.pid,
         exit_code = ?exit_code,
+        phase = %phase,
         prompt_was_in_flight = was_in_flight,
         stderr_tail = %stderr_tail,
         "acp process exited unexpectedly"
@@ -2322,5 +2472,276 @@ mod plan_and_handshake_tests {
             .as_deref(),
             Some("WXYZ-9876")
         );
+    }
+
+    #[test]
+    fn acp_failure_mapping_matrix_preserves_structured_errors_across_port_boundary() {
+        use lody_ports::{AcpUserAction, ErrorDisposition, MissingRuntime};
+
+        let auth_rpc = AcpFailure::from_rpc_error(
+            "session/prompt",
+            -32000,
+            "Authentication required before prompting",
+            None,
+        );
+        assert!(matches!(auth_rpc, AcpFailure::AuthRequired { .. }));
+        assert_eq!(auth_rpc.port_kind(), PortErrorKind::Unauthorized);
+        assert_eq!(auth_rpc.user_action(), AcpUserAction::SignIn);
+        let auth_port: PortError = auth_rpc.clone().into();
+        assert_eq!(auth_port.kind, PortErrorKind::Unauthorized);
+        assert_eq!(auth_port.acp_failure(), Some(&auth_rpc));
+
+        let v2_rejected = AcpFailure::from_rpc_error(
+            "session/prompt",
+            -32001,
+            "rejected",
+            Some(json!({
+                "outcome": {
+                    "status": "rejected_before_insert",
+                    "authRequired": true,
+                    "methodHint": "oauth-device",
+                }
+            })),
+        );
+        assert_eq!(
+            v2_rejected,
+            AcpFailure::AuthRequired {
+                method_hint: Some("oauth-device".to_string()),
+                detail: "rejected".to_string(),
+            }
+        );
+
+        let cases = [
+            (
+                MissingRuntime::NodeJs {
+                    detail: "missing".into(),
+                },
+                AcpUserAction::InstallNode,
+            ),
+            (
+                MissingRuntime::Npx {
+                    detail: "missing".into(),
+                },
+                AcpUserAction::InstallNode,
+            ),
+            (
+                MissingRuntime::BundledAdapter {
+                    file: "claude-acp.js".into(),
+                },
+                AcpUserAction::ReinstallLody,
+            ),
+            (
+                MissingRuntime::ManagedRuntime {
+                    runtime: "claude".into(),
+                    detail: "missing".into(),
+                },
+                AcpUserAction::InstallRuntime,
+            ),
+            (
+                MissingRuntime::UserCli {
+                    command: "bub".into(),
+                    agent_type: "bub".into(),
+                },
+                AcpUserAction::InstallRuntime,
+            ),
+        ];
+        for (missing, expected_action) in cases {
+            let failure = AcpFailure::RuntimeMissing(missing);
+            assert_eq!(failure.user_action(), expected_action);
+            assert_eq!(failure.disposition(), ErrorDisposition::Unavailable);
+            assert_eq!(failure.port_kind(), PortErrorKind::Unavailable);
+        }
+    }
+
+    #[test]
+    fn bug_b_permission_reply_rejects_missing_option_id_without_defaulting() {
+        let missing = PermissionDecision {
+            request_id: "perm-1".to_string(),
+            selected_option_id: None,
+            cancelled: false,
+            notes: None,
+        };
+        let err = match PermissionReply::try_from(&missing) {
+            Ok(_) => panic!("expected error when selected_option_id is None"),
+            Err(e) => e,
+        };
+        let port_err: PortError = err.into();
+        assert_eq!(port_err.kind, PortErrorKind::InvalidInput);
+
+        let blank = PermissionDecision {
+            request_id: "perm-2".to_string(),
+            selected_option_id: Some("   ".to_string()),
+            cancelled: false,
+            notes: None,
+        };
+        assert!(PermissionReply::try_from(&blank).is_err());
+
+        let cancelled = PermissionDecision {
+            request_id: "perm-3".to_string(),
+            selected_option_id: None,
+            cancelled: true,
+            notes: None,
+        };
+        assert!(matches!(
+            PermissionReply::try_from(&cancelled),
+            Ok(PermissionReply::Cancelled)
+        ));
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn bug_d_and_e_process_crash_fails_pending_rpc_and_steer_immediately_and_routes_string_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("crash-and-ids.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          _meta: {
+            lody: {
+              steering: {
+                version: 1,
+                upstreamTurn: "same",
+                configPolicy: "active",
+                transport: "request"
+              }
+            }
+          }
+        }
+      }
+    }) + "\n");
+  } else if (msg.method === "session/new") {
+    // Reply with stringified numeric ID to verify Bug E string/number ID matching.
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: String(msg.id),
+      result: { sessionId: "sess-1" }
+    }) + "\n");
+  } else if (msg.method === "custom/string_rpc") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { ok: true, echoedId: msg.id }
+    }) + "\n");
+  } else if (msg.method === "session/prompt") {
+    // Stay open until steer arrives.
+  } else if (msg.method === "_lody/session/steer" || msg.method === "session/steer") {
+    process.stderr.write("fatal: boom during steer\n");
+    process.exit(42);
+  } else if (msg.method === "custom/crash_pending") {
+    process.stderr.write("fatal: boom during pending rpc\n");
+    process.exit(43);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "bug-d-e-test".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(NoopAcpEventSink),
+            Duration::from_secs(10),
+        )
+        .expect("spawn session with stringified session/new id");
+        assert_eq!(AcpSessionPort::acp_session_id(&session), "sess-1");
+
+        // String RPC ID roundtrip.
+        let str_res = session
+            .shared
+            .call_blocking_rpc_id(
+                RpcId::Str("req-string-42".to_string()),
+                "custom/string_rpc",
+                json!({}),
+                Duration::from_secs(5),
+            )
+            .expect("string RpcId response matches");
+        assert_eq!(str_res["echoedId"], "req-string-42");
+
+        // Crash while steer is pending: must return Err(ProcessCrashed) IMMEDIATELY, NOT 15s Timeout!
+        AcpSessionPort::send_prompt(&session, "hold").unwrap();
+        let started = std::time::Instant::now();
+        let steer_err = session
+            .steer_internal("steer while crashing")
+            .expect_err("expected ProcessCrashed from steer_internal");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "Bug D regression: steer waited instead of failing immediately ({:?})",
+            started.elapsed()
+        );
+        match steer_err {
+            AcpFailure::ProcessCrashed {
+                exit,
+                phase,
+                stderr_tail,
+            } => {
+                assert_eq!(exit, Some(42));
+                assert_eq!(phase, AcpPhase::Steer);
+                assert!(
+                    stderr_tail.contains("fatal: boom during steer"),
+                    "{stderr_tail}"
+                );
+            }
+            other => panic!("expected ProcessCrashed, got {other:?}"),
+        }
+
+        // Now verify another call on an already-closed process fails immediately without waiting!
+        let call_err = session
+            .shared
+            .call_blocking("session/set_mode", json!({}), Duration::from_secs(120))
+            .expect_err("closed table must fail immediately");
+        assert!(matches!(call_err, AcpFailure::ProcessCrashed { .. }));
+
+        // Also verify in-flight pending RPC fails immediately on abrupt process crash (exit 43).
+        let session2 = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "bug-d-pending".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(NoopAcpEventSink),
+            Duration::from_secs(10),
+        )
+        .expect("spawn session2");
+        let started2 = std::time::Instant::now();
+        let pending_err = session2
+            .shared
+            .call_blocking("custom/crash_pending", json!({}), Duration::from_secs(120))
+            .expect_err("expected ProcessCrashed for pending_rpc");
+        assert!(started2.elapsed() < Duration::from_secs(3));
+        match pending_err {
+            AcpFailure::ProcessCrashed {
+                exit, stderr_tail, ..
+            } => {
+                assert_eq!(exit, Some(43));
+                assert!(
+                    stderr_tail.contains("fatal: boom during pending rpc"),
+                    "{stderr_tail}"
+                );
+            }
+            other => panic!("expected ProcessCrashed, got {other:?}"),
+        }
     }
 }

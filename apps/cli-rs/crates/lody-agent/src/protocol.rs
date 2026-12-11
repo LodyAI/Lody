@@ -1,6 +1,4 @@
-use lody_ports::{
-    AcpAuthMethodSummary, AcpProtocolVersion, McpHttpHeader, PortError, PortErrorKind, PortResult,
-};
+use lody_ports::{AcpAuthMethodSummary, AcpFailure, AcpPhase, AcpProtocolVersion, McpHttpHeader};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -389,21 +387,87 @@ pub fn extract_negotiated_capabilities(
     }
 }
 
-pub fn write_jsonrpc_line(stdin: &mut ChildStdin, payload: &Value) -> PortResult<()> {
-    let mut line = serde_json::to_string(payload)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RpcId {
+    Uint(u64),
+    Int(i64),
+    Str(String),
+}
+
+impl RpcId {
+    pub fn from_value(value: Option<&Value>) -> Option<Self> {
+        let v = value?;
+        if let Some(u) = v.as_u64() {
+            Some(Self::Uint(u))
+        } else if let Some(i) = v.as_i64() {
+            Some(Self::Int(i))
+        } else {
+            v.as_str().map(|s| Self::Str(s.to_string()))
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Uint(u) => Value::from(*u),
+            Self::Int(i) => Value::from(*i),
+            Self::Str(s) => Value::from(s.clone()),
+        }
+    }
+
+    pub fn matches_u64(&self, expected: u64) -> bool {
+        match self {
+            Self::Uint(u) => *u == expected,
+            Self::Int(i) => *i >= 0 && (*i as u64) == expected,
+            Self::Str(s) => s.parse::<u64>().ok() == Some(expected),
+        }
+    }
+}
+
+pub fn reply_method_not_found(stdin: &mut impl Write, inbound: &Value) {
+    let Some(rpc_id) = RpcId::from_value(inbound.get("id")) else {
+        return;
+    };
+    let method = inbound
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    lody_telemetry::ResultObserveExt::log_warn_if_err(
+        write_jsonrpc_line(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id.to_json(),
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {method}"),
+                },
+            }),
+        ),
+        "acp.reply_method_not_found",
+    );
+}
+
+pub fn write_jsonrpc_line(stdin: &mut impl Write, payload: &Value) -> Result<(), AcpFailure> {
+    let mut line = serde_json::to_string(payload).map_err(|e| AcpFailure::TransportIo {
+        operation: "jsonrpc_serialize".to_string(),
+        detail: e.to_string(),
+    })?;
     line.push('\n');
     stdin
         .write_all(line.as_bytes())
         .and_then(|()| stdin.flush())
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("acp stdin write: {e}")))
+        .map_err(|e| AcpFailure::TransportIo {
+            operation: "acp_stdin_write".to_string(),
+            detail: e.to_string(),
+        })
 }
 
 pub fn read_rpc_response_sync<R: BufRead, F>(
     reader: &mut R,
     expected_id: u64,
+    phase: AcpPhase,
     mut on_inbound: F,
-) -> Result<Value, Result<JsonRpcErrorObj, PortError>>
+) -> Result<Value, Result<JsonRpcErrorObj, AcpFailure>>
 where
     F: FnMut(&Value),
 {
@@ -411,16 +475,17 @@ where
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| {
-            Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("acp stdout read: {e}"),
-            ))
+            Err(AcpFailure::TransportIo {
+                operation: "acp_stdout_read".to_string(),
+                detail: e.to_string(),
+            })
         })?;
         if n == 0 {
-            return Err(Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "stream_closed_before_init",
-            )));
+            return Err(Err(AcpFailure::ProcessCrashed {
+                exit: None,
+                phase,
+                stderr_tail: "stream_closed_before_init".to_string(),
+            }));
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -429,7 +494,8 @@ where
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) && msg.get("method").is_none()
+        if msg.get("method").is_none()
+            && RpcId::from_value(msg.get("id")).is_some_and(|id| id.matches_u64(expected_id))
         {
             if let Some(err) = msg.get("error") {
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
@@ -457,7 +523,7 @@ pub fn negotiate_initialize_sync<R: BufRead>(
     next_id: &mut u64,
     include_auth_elicitation: bool,
     cache: Option<(&ProtocolVersionCache, &str, Option<&str>)>,
-) -> PortResult<NegotiatedAcpCapabilities> {
+) -> Result<NegotiatedAcpCapabilities, AcpFailure> {
     let cached = cache.and_then(|(c, id, ver)| c.get(id, ver));
     if cached == Some(AcpProtocolVersion::V1) {
         let req_id = *next_id;
@@ -471,18 +537,21 @@ pub fn negotiate_initialize_sync<R: BufRead>(
                 "params": v1_initialize_params(include_auth_elicitation),
             }),
         )?;
-        return match read_rpc_response_sync(reader, req_id, |_| {}) {
+        return match read_rpc_response_sync(reader, req_id, AcpPhase::Initialize, |inbound| {
+            if inbound.get("method").is_some() {
+                reply_method_not_found(stdin, inbound);
+            }
+        }) {
             Ok(res) => Ok(extract_negotiated_capabilities(
                 AcpProtocolVersion::V1,
                 &res,
             )),
-            Err(Ok(rpc_err)) => Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!(
+            Err(Ok(rpc_err)) => Err(AcpFailure::ProtocolNegotiation {
+                detail: format!(
                     "ACP V1 initialize error ({}): {}",
                     rpc_err.code, rpc_err.message
                 ),
-            )),
+            }),
             Err(Err(e)) => Err(e),
         };
     }
@@ -499,7 +568,11 @@ pub fn negotiate_initialize_sync<R: BufRead>(
         }),
     )?;
 
-    match read_rpc_response_sync(reader, req_id, |_| {}) {
+    match read_rpc_response_sync(reader, req_id, AcpPhase::Initialize, |inbound| {
+        if inbound.get("method").is_some() {
+            reply_method_not_found(stdin, inbound);
+        }
+    }) {
         Ok(res) => {
             if is_valid_v2_init_result(&res) {
                 if let Some((c, id, ver)) = cache {
@@ -530,7 +603,11 @@ pub fn negotiate_initialize_sync<R: BufRead>(
                     "params": v1_initialize_params(include_auth_elicitation),
                 }),
             )?;
-            match read_rpc_response_sync(reader, v1_id, |_| {}) {
+            match read_rpc_response_sync(reader, v1_id, AcpPhase::Initialize, |inbound| {
+                if inbound.get("method").is_some() {
+                    reply_method_not_found(stdin, inbound);
+                }
+            }) {
                 Ok(v1_res) => {
                     if let Some((c, id, ver)) = cache {
                         c.set(id, ver, AcpProtocolVersion::V1);
@@ -540,23 +617,21 @@ pub fn negotiate_initialize_sync<R: BufRead>(
                         &v1_res,
                     ))
                 }
-                Err(Ok(e2)) => Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!(
+                Err(Ok(e2)) => Err(AcpFailure::ProtocolNegotiation {
+                    detail: format!(
                         "ACP V1 fallback initialize error ({}): {}",
                         e2.code, e2.message
                     ),
-                )),
+                }),
                 Err(Err(e)) => Err(e),
             }
         }
-        Err(Ok(rpc_err)) => Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!(
+        Err(Ok(rpc_err)) => Err(AcpFailure::ProtocolNegotiation {
+            detail: format!(
                 "ACP initialize error ({}): {}",
                 rpc_err.code, rpc_err.message
             ),
-        )),
+        }),
         Err(Err(e)) => Err(e),
     }
 }

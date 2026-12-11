@@ -871,3 +871,202 @@ rl.on('line', (line) => {
 
     session.terminate().expect("terminate");
 }
+
+#[allow(clippy::disallowed_methods)]
+#[test]
+fn bugs_a_b_e_unknown_mcp_bridge_no_deadlock_no_allow_once_default_and_method_not_found() {
+    use lody_ports::{McpServerMount, McpServerTransport, PortErrorKind};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Start a real loopback listener to verify `unknown-srv` NEVER falls back to `lody` HTTP bridge.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let bridge_addr = listener.local_addr().unwrap();
+    let bridge_hits = Arc::new(AtomicUsize::new(0));
+    let bridge_hits_srv = Arc::clone(&bridge_hits);
+    let _bridge_thread = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            bridge_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"jsonrpc\":\"2.0\",\"result\":{}}\n",
+            );
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("bugs-a-b-e-agent.mjs");
+    fs::write(
+        &script_path,
+        r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-abe" } }) + "\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    // Trigger 3 host-bound requests:
+    // 1. Unknown mcp/message serverId (Bug A)
+    // 2. Unsupported inbound request with string id (Bug E)
+    // 3. elicitation/create (Bug E)
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "mcp-unknown-1",
+      method: "mcp/message",
+      params: { serverId: "unknown-srv", message: { jsonrpc: "2.0", id: 1, method: "tools/list" } }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "unknown-req-99",
+      method: "custom/unsupported_host_op",
+      params: {}
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 88,
+      method: "elicitation/create",
+      params: { mode: "form", message: "need input" }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "perm-1",
+      method: "session/request_permission",
+      params: {
+        toolCall: { toolCallId: "tc-1", title: "Run shell" },
+        options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }]
+      }
+    }) + "\n");
+    return;
+  }
+  if (msg.id === "mcp-unknown-1" || msg.id === "unknown-req-99" || msg.id === 88) {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-abe",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `HOST_REPLY:${JSON.stringify({ id: msg.id, result: msg.result, error: msg.error })}` }
+        }
+      }
+    }) + "\n");
+    return;
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<AcpInboundEvent>();
+    struct ChanSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for ChanSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    let adapter = StdioAcpLauncher::new(2);
+    let session = adapter
+        .launch_session(
+            &AcpSpawnSpec {
+                adapter_id: "mock-abe".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: vec![McpServerMount {
+                    name: "lody".to_string(),
+                    transport: McpServerTransport::Http {
+                        url: format!("http://{bridge_addr}/mcp"),
+                        bearer_token: None,
+                        headers: Vec::new(),
+                    },
+                }],
+                resume_session_id: None,
+            },
+            Arc::new(ChanSink(tx)),
+        )
+        .expect("spawn mock-abe session");
+
+    session.send_prompt("run").expect("send prompt");
+
+    let mut host_replies = Vec::new();
+    let mut got_perm = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && (host_replies.len() < 3 || !got_perm) {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            match ev {
+                AcpInboundEvent::MessageChunk { text } => {
+                    if let Some(payload) = text.strip_prefix("HOST_REPLY:") {
+                        host_replies
+                            .push(serde_json::from_str::<serde_json::Value>(payload).unwrap());
+                    }
+                }
+                AcpInboundEvent::PermissionRequest { request_id, .. } => {
+                    assert_eq!(request_id, "perm-1");
+                    got_perm = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(got_perm, "expected permission request event");
+    assert_eq!(
+        host_replies.len(),
+        3,
+        "expected all 3 host replies: {host_replies:?}"
+    );
+    assert_eq!(
+        bridge_hits.load(Ordering::SeqCst),
+        0,
+        "Bug A regression: unknown serverId fell back to lody HTTP bridge!"
+    );
+
+    let mcp_reply = host_replies
+        .iter()
+        .find(|v| v["id"] == "mcp-unknown-1")
+        .expect("mcp-unknown-1 reply");
+    assert_eq!(mcp_reply["error"]["code"], -32602);
+    assert!(
+        mcp_reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown-srv")
+    );
+
+    let unknown_reply = host_replies
+        .iter()
+        .find(|v| v["id"] == "unknown-req-99")
+        .expect("unknown-req-99 reply");
+    assert_eq!(unknown_reply["error"]["code"], -32601);
+
+    let elicit_reply = host_replies
+        .iter()
+        .find(|v| v["id"] == 88)
+        .expect("elicitation/create reply");
+    assert_eq!(elicit_reply["result"]["action"], "decline");
+
+    // Bug B: missing selected_option_id with cancelled=false MUST error InvalidInput (never allow-once).
+    let bad_perm = session
+        .reply_permission(&lody_ports::PermissionDecision {
+            request_id: "perm-1".to_string(),
+            selected_option_id: None,
+            cancelled: false,
+            notes: None,
+        })
+        .expect_err("Bug B regression: missing selected_option_id must return InvalidInput");
+    assert_eq!(bad_perm.kind, PortErrorKind::InvalidInput);
+
+    session.terminate().expect("terminate");
+}

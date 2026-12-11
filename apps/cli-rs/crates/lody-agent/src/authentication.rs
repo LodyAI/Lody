@@ -1,14 +1,15 @@
-use crate::launch_resolver::{resolve_acp_launch, resolve_builtin_auth_launch};
+use crate::launch::builtin::{ResolvedBuiltinAuthLaunch, resolve_builtin_auth_launch};
+use crate::launch::{LaunchRequest, resolve as resolve_acp_launch};
 use crate::managed_runtime::InFlightRegistry;
 use crate::protocol::{
     ProtocolVersionCache, graceful_shutdown_child, negotiate_initialize_sync,
-    read_rpc_response_sync, write_jsonrpc_line,
+    read_rpc_response_sync, reply_method_not_found, write_jsonrpc_line,
 };
 use lody_ports::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
-    AcpAuthenticationProgress, AcpBinaryProgress, AcpProtocolVersion, AgentConfigRecord, ClockPort,
-    IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
-    SequentialIdGenerator, VirtualClock,
+    AcpAuthenticationProgress, AcpBinaryProgress, AcpFailure, AcpPhase, AcpProtocolVersion,
+    AgentConfigRecord, ClockPort, IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind,
+    PortResult, SequentialIdGenerator, VirtualClock,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -574,7 +575,7 @@ impl AcpAuthCoordinator {
                     .lock()
                     .expect("auth map lock")
                     .remove(&request.request_id);
-                result
+                result.map_err(PortError::from)
             }
         }
     }
@@ -592,7 +593,7 @@ impl AcpAuthCoordinator {
         requested_method_id: Option<&str>,
         handle: &Arc<ActiveAuthHandle>,
         on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
-    ) -> PortResult<AcpAuthenticateOutcome> {
+    ) -> Result<AcpAuthenticateOutcome, AcpFailure> {
         on_progress(base_progress(request_id, &config.agent_type, "starting"));
 
         let bin_progress = |bp: AcpBinaryProgress| {
@@ -648,13 +649,13 @@ impl AcpAuthCoordinator {
 }
 
 fn run_builtin_cli_auth(
-    launch: &crate::launch_resolver::ResolvedBuiltinAuthLaunch,
+    launch: &ResolvedBuiltinAuthLaunch,
     agent_type: &str,
     request_id: &str,
     handle: &Arc<ActiveAuthHandle>,
     clock: &dyn ClockPort,
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
-) -> PortResult<AcpAuthenticateOutcome> {
+) -> Result<AcpAuthenticateOutcome, AcpFailure> {
     let mut cmd = Command::new(&launch.command);
     cmd.args(&launch.args)
         .stdin(Stdio::piped())
@@ -664,11 +665,9 @@ fn run_builtin_cli_auth(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("Failed to launch {agent_type} login: {e}"),
-        )
+    let mut child = cmd.spawn().map_err(|e| AcpFailure::ProcessSpawn {
+        command: launch.command.to_string_lossy().into_owned(),
+        detail: format!("Failed to launch {agent_type} login: {e}"),
     })?;
     *handle.stdin.lock().expect("auth stdin lock") = child.stdin.take();
 
@@ -777,9 +776,10 @@ fn run_builtin_cli_auth(
         lody_telemetry::tracing::warn!(op = "acp_auth.stderr_join", "auth stderr reader panicked");
     }
     drop(handle.stdin.lock().expect("auth stdin lock").take());
-    let status = child
-        .wait()
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let status = child.wait().map_err(|e| AcpFailure::TransportIo {
+        operation: "acp_builtin_auth_wait".to_string(),
+        detail: e.to_string(),
+    })?;
 
     if status.success() {
         on_progress(base_progress(request_id, agent_type, "authenticated"));
@@ -826,15 +826,18 @@ fn run_protocol_auth(
     ids: &dyn IdGeneratorPort,
     bin_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
-) -> PortResult<AcpAuthenticateOutcome> {
-    let launch = resolve_acp_launch(
+) -> Result<AcpAuthenticateOutcome, AcpFailure> {
+    let base_env = BTreeMap::new();
+    let launch_req = LaunchRequest::new(
         registry,
         source,
         install_root,
         proxy_url,
         config,
+        &base_env,
         bin_progress,
-    )?;
+    );
+    let launch = resolve_acp_launch(&launch_req)?;
 
     let mut cmd = Command::new(&launch.command);
     cmd.args(&launch.args)
@@ -845,20 +848,18 @@ fn run_protocol_auth(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("Failed to launch {} ACP auth: {e}", config.agent_type),
-        )
+    let mut child = cmd.spawn().map_err(|e| AcpFailure::ProcessSpawn {
+        command: launch.command.to_string_lossy().into_owned(),
+        detail: format!("Failed to launch {} ACP auth: {e}", config.agent_type),
     })?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "acp auth stdin missing"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "acp auth stdout missing"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| AcpFailure::TransportIo {
+        operation: "acp_auth_stdin".to_string(),
+        detail: "acp auth stdin missing".to_string(),
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| AcpFailure::TransportIo {
+        operation: "acp_auth_stdout".to_string(),
+        detail: "acp auth stdout missing".to_string(),
+    })?;
     let mut reader = BufReader::new(stdout);
     let mut next_id = 1u64;
 
@@ -961,46 +962,85 @@ fn run_protocol_auth(
         return Err(err);
     }
 
-    let login_res = read_rpc_response_sync(&mut reader, login_id, |inbound| {
-        let Some(method) = inbound.get("method").and_then(Value::as_str) else {
-            return;
-        };
-        if method != "elicitation/create" {
-            return;
-        }
-        let Some(rpc_id) = inbound.get("id").cloned() else {
-            return;
-        };
-        let params = inbound.get("params").cloned().unwrap_or_else(|| json!({}));
-        let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
-        let int_id = ids.next_prefixed("auth-int");
+    let login_res = read_rpc_response_sync(
+        &mut reader,
+        login_id,
+        AcpPhase::Authenticate,
+        |inbound| {
+            let Some(method) = inbound.get("method").and_then(Value::as_str) else {
+                return;
+            };
+            if method != "elicitation/create" {
+                if inbound.get("id").is_some() {
+                    reply_method_not_found(&mut stdin, inbound);
+                }
+                return;
+            }
+            let Some(rpc_id) = inbound.get("id").cloned() else {
+                return;
+            };
+            let params = inbound.get("params").cloned().unwrap_or_else(|| json!({}));
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+            let int_id = ids.next_prefixed("auth-int");
 
-        if mode == "url" {
-            let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-            if !is_allowed_auth_url(url) {
+            if mode == "url" {
+                let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                if !is_allowed_auth_url(url) {
+                    lody_telemetry::ResultObserveExt::log_warn_if_err(
+                        write_jsonrpc_line(
+                            &mut stdin,
+                            &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }),
+                        ),
+                        "acp_auth.write_url_decline",
+                    );
+                    return;
+                }
+                handle.begin_interaction(&int_id);
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let mut ev = base_progress(request_id, &config.agent_type, "authorization");
+                ev.authorization_url = Some(url.to_string());
+                ev.user_code = extract_user_code_from_url_or_message(url, message.as_deref());
+                ev.interaction_id = Some(int_id.clone());
+                ev.message = message;
+                on_progress(ev);
+                let reply =
+                    match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
+                        InteractionReply::Accept { .. } => json!({ "action": "accept" }),
+                        InteractionReply::Cancel => json!({ "action": "cancel" }),
+                        InteractionReply::Decline => json!({ "action": "decline" }),
+                    };
                 lody_telemetry::ResultObserveExt::log_warn_if_err(
                     write_jsonrpc_line(
                         &mut stdin,
-                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }),
+                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
                     ),
-                    "acp_auth.write_url_decline",
+                    "acp_auth.write_url_reply",
                 );
                 return;
             }
+
             handle.begin_interaction(&int_id);
-            let message = params
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let mut ev = base_progress(request_id, &config.agent_type, "authorization");
-            ev.authorization_url = Some(url.to_string());
-            ev.user_code = extract_user_code_from_url_or_message(url, message.as_deref());
+            let mut ev = base_progress(request_id, &config.agent_type, "input-required");
             ev.interaction_id = Some(int_id.clone());
-            ev.message = message;
+            ev.message = Some(
+                params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Enter authentication credentials")
+                    .to_string(),
+            );
+            ev.form = params
+                .get("requestedSchema")
+                .and_then(schema_to_authentication_form);
             on_progress(ev);
             let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock)
             {
-                InteractionReply::Accept { .. } => json!({ "action": "accept" }),
+                InteractionReply::Accept { content, .. } => {
+                    json!({ "action": "accept", "content": content.unwrap_or_else(|| json!({})) })
+                }
                 InteractionReply::Cancel => json!({ "action": "cancel" }),
                 InteractionReply::Decline => json!({ "action": "decline" }),
             };
@@ -1009,40 +1049,10 @@ fn run_protocol_auth(
                     &mut stdin,
                     &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
                 ),
-                "acp_auth.write_url_reply",
+                "acp_auth.write_form_reply",
             );
-            return;
-        }
-
-        handle.begin_interaction(&int_id);
-        let mut ev = base_progress(request_id, &config.agent_type, "input-required");
-        ev.interaction_id = Some(int_id.clone());
-        ev.message = Some(
-            params
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Enter authentication credentials")
-                .to_string(),
-        );
-        ev.form = params
-            .get("requestedSchema")
-            .and_then(schema_to_authentication_form);
-        on_progress(ev);
-        let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
-            InteractionReply::Accept { content, .. } => {
-                json!({ "action": "accept", "content": content.unwrap_or_else(|| json!({})) })
-            }
-            InteractionReply::Cancel => json!({ "action": "cancel" }),
-            InteractionReply::Decline => json!({ "action": "decline" }),
-        };
-        lody_telemetry::ResultObserveExt::log_warn_if_err(
-            write_jsonrpc_line(
-                &mut stdin,
-                &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
-            ),
-            "acp_auth.write_form_reply",
-        );
-    });
+        },
+    );
 
     graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(500));
 
@@ -1079,8 +1089,19 @@ fn run_protocol_auth(
             })
         }
         Err(Ok(rpc_err)) => {
+            let failure = AcpFailure::from_rpc_error(
+                login_method,
+                rpc_err.code,
+                rpc_err.message,
+                rpc_err.data,
+            );
+            let msg = match &failure {
+                AcpFailure::AuthRequired { detail, .. } => detail.clone(),
+                AcpFailure::AgentRpc { message, .. } => message.clone(),
+                other => other.to_string(),
+            };
             let mut ev = base_progress(request_id, &config.agent_type, "error");
-            ev.error = Some(rpc_err.message.clone());
+            ev.error = Some(msg.clone());
             on_progress(ev);
             Ok(AcpAuthenticateOutcome {
                 request_id: request_id.to_string(),
@@ -1090,7 +1111,7 @@ fn run_protocol_auth(
                 capabilities_refreshed: None,
                 auth_required: Some(true),
                 auth_methods: Some(methods),
-                error: Some(rpc_err.message),
+                error: Some(msg),
             })
         }
         Err(Err(err)) => Err(err),

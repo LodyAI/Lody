@@ -1,0 +1,32 @@
+# lody-agent
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
+
+ACP client runtime, managed binary/runtime preparation, capability probing,
+authentication flows, and launch resolution for Rust Lody.
+
+## Architectural boundaries
+
+- `lody-agent` depends only on `lody-ports` and `lody-telemetry` among workspace
+  crates. Never depend on `lody-core`, `lody-client`, `loro*`, `*e2ee*`,
+  `lody-daemon`, `lody-runtime`, `lody-entry`, `portable-pty`, `rquickjs`,
+  `axum`, or `native-tls`.
+- Internal modules return `Result<T, AcpFailure>` and convert to `PortError`
+  only at public port boundaries (`From<AcpFailure>`), never erasing structured
+  codes via `to_string()`.
+- `sorbet` launch resolution only provides the connector launch spec; internal
+  control and credential/provider management remain exclusively behind
+  `SorbetControlPort`.
+
+## Launch and quirks invariants
+
+- All builtin and registry launch metadata must come from the shared JSON
+  single source of truth (`packages/shared/src/acp/builtin-acp-launch.json` and
+  `packages/shared/src/acp/registry-generated.json`), never duplicated in ad-hoc
+  hardcoded tables.
+- Never search `current_dir()` (`cwd`) for bundled JS ACP adapters (`*-acp.js`).
+  Resolve bundled adapters only from explicit installation/env layout or
+  executable-relative `dist` directories.
+- Provider-specific protocol quirks (for example Antigravity `update_steps`
+  to `plan` translation) live exclusively under `src/quirks/`. Neutral launch,
+  transport, and session code must not embed inline provider quirks.

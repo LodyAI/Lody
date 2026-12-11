@@ -56,7 +56,15 @@ struct NodePackageManifest {
     version: String,
     #[serde(default)]
     min_node_version: Option<String>,
+    #[serde(default)]
+    pi_extensions_protocol_version: Option<u32>,
     artifact: NodePackageArtifactEntry,
+}
+
+pub(crate) fn pi_extensions_supported() -> bool {
+    serde_json::from_str::<NodePackageManifest>(PI_MANIFEST_JSON)
+        .ok()
+        .is_some_and(|manifest| manifest.pi_extensions_protocol_version == Some(1))
 }
 
 #[derive(Debug, Deserialize)]
