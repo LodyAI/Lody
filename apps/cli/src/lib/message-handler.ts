@@ -13737,11 +13737,13 @@ export class MessageHandler {
             resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
           });
 
-          if (!(
-            backend.kind === 'roost' &&
-            backend.adoptPermissionOutcome &&
-            this.workspaceDocument.isEncryptedWorkspace?.()
-          )) {
+          if (
+            !(
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            )
+          ) {
             try {
               await updatePermissionOutcomeInHistory(
                 doc,
