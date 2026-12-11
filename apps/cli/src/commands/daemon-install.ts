@@ -11,7 +11,12 @@ import { runCommandTextLegacy, terminatePidLegacy } from '@lody/shared/node/proc
 import { toShared } from '@/platform/process-options';
 import { readPidFileRecord, stopDaemonProcess } from './daemon-shared';
 import { Command } from 'commander';
-import { registerDaemonAutostart, runInstallCommand } from './daemon-autostart';
+import {
+  describeDaemonAutostart,
+  registerDaemonAutostart,
+  runInstallCommand,
+} from './daemon-autostart';
+import { COMMAND_SHIM_RECEIPT } from '@/lib/managed-uninstall';
 import { AuthClient, performLoginWithAuthCredential } from '@/lib/auth';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { getLogger } from '@/utils/logger';
@@ -198,9 +203,17 @@ export async function installManagedDaemon(
     });
     await publishManagedInstallation(context.metadata.product, service);
     console.log(`Installed Lody ${context.metadata.version}: ${service}`);
+    let shimPath: string | null = null;
+    let autostart = 'not registered';
     try {
       const shim = await installCommandShim(service, { noModifyPath: options.noModifyPath });
       if (shim.status === 'installed') {
+        // Uninstall removes the Windows user PATH entry only when this records adding it.
+        await writeManagedRecord(path.join(managedDaemonRoot(), COMMAND_SHIM_RECEIPT), {
+          format: 1,
+          pathModified: shim.pathModified,
+        });
+        shimPath = shim.path;
         console.log(`Installed command shim: ${shim.path}`);
         if (shim.pathOnPath) console.log("Run 'lody --help' to get started.");
         else if (shim.pathModified)
@@ -238,6 +251,7 @@ export async function installManagedDaemon(
     if (options.autostart) {
       try {
         console.log(await registerDaemonAutostart({ service, dataDir: getLodyDataDir() }));
+        autostart = describeDaemonAutostart({ service, dataDir: getLodyDataDir() });
       } catch {
         console.warn(
           'Automatic startup could not be registered. The daemon can still run now; configure your user service with the installed fixed entry for future boots.'
@@ -251,6 +265,17 @@ export async function installManagedDaemon(
       console.log(
         'Use the installed absolute executable with daemon-runner in your user service; preserve LODY_DATA_DIR.'
       );
+    console.log(
+      [
+        '',
+        'Lody is installed:',
+        `  Program:   ${managedDaemonRoot()}`,
+        `  Command:   ${shimPath ?? `"${service}" (no lody command shim)`}`,
+        `  Data:      ${getLodyDataDir()}`,
+        `  Autostart: ${autostart}`,
+        `To uninstall: ${shimPath ? 'lody' : `"${service}"`} uninstall  (keeps your data; add --purge to delete it)`,
+      ].join('\n')
+    );
   }
 }
 

@@ -38,6 +38,7 @@ Use this pattern for any command:
 | ------------------------------------- | ----------------------------------------------------------------- | -------------------------- | ----------------------------------------------- |
 | `lody` / `login` / `logout` / `start` | Sign in, inspect the CLI, run the local runtime in the foreground | `lody --help`              | [Core commands](#core-commands)                 |
 | `daemon`                              | Start, stop, inspect, and read logs for the background daemon     | `lody daemon --help`       | [Daemon mode](#daemon-mode)                     |
+| `uninstall`                           | Remove Lody from this machine; keep or delete its data            | `lody uninstall --help`    | [Uninstalling](#uninstalling)                   |
 | `workspace`                           | Discover accessible workspace IDs and slugs                       | `lody workspace --help`    | [Workspace commands](#workspace-commands)       |
 | `github`                              | List GitHub repositories already linked to a workspace            | `lody github --help`       | [GitHub commands](#github-commands)             |
 | `git-host`                            | Discover and manage machine-scoped GitLab & self-hosted Git hosts | `lody git-host --help`     | [Git host commands](#git-host-commands)         |
@@ -166,6 +167,53 @@ upgraded by this command; update the app, run `npx lody@latest`, or use your pro
 manager instead. A desktop app or foreground `lody start` keeps its version until you restart it.
 `lody daemon restart` without arguments reuses the options the running daemon was started with.
 
+## Uninstalling
+
+`lody uninstall` removes Lody from a machine set up with the standalone installer. It stops the
+daemon, then removes:
+
+- the automatic-start service (the systemd unit, launchd agent or Windows scheduled task the
+  installer created — a definition you edited afterwards is left alone and reported);
+- the Lody program and its bundled Node.js;
+- the `lody` command and the PATH lines the installer added to your shell profiles (lines are kept
+  when other commands share that directory);
+- this machine's sign-in.
+
+It keeps your data — logs, local sync data, Lody worktrees and encrypted-workspace keys — and prints
+every path it removed or kept. If the desktop app or `lody start` is running, quit it first.
+
+Before anything changes, it asks whether to also remove this machine from your Lody account (revoke
+its credentials and take it off the machine list). Only if you agree does it contact Lody. Offline
+or on failure, the local uninstall still completes and tells you to remove the machine in the app
+under **Settings → Machines**. Deleting a machine in the app never stops or wipes it remotely.
+
+To delete the data too, add `--purge`. Before deleting it lists worktrees with uncommitted or
+unpushed changes, explains that unsynced local data is lost, and that this machine loses its keys to
+end-to-end-encrypted workspaces and must be paired again. You confirm, confirm again if such
+worktrees exist, and then type `delete`.
+
+```bash
+lody uninstall                        # keep data; asks about your account
+lody uninstall --remove-from-account  # also remove the machine from your account
+lody uninstall --purge                # also delete all Lody data (interactive only)
+```
+
+Without a terminal, `lody uninstall` needs `--yes`, never contacts your account unless you pass
+`--remove-from-account`, and refuses `--purge`. If the `lody` command no longer works, run the
+installer command you installed with (shown in Lody when you connect a machine) and replace its
+options with `--uninstall`. It uses the installed program when present, otherwise it downloads the
+verified current release, and accepts the same options:
+
+```bash
+curl -fsSL '<installer URL>/install.sh' | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm '<installer URL>/install.ps1'))) -Uninstall
+```
+
+An npm installation is removed with `npm uninstall -g lody`.
+
 ## Workspace Commands
 
 Use workspace commands when you need an exact workspace ID or slug for later commands.
@@ -223,13 +271,13 @@ Use `git-host` commands to discover and configure machine-scoped GitLab and self
 instances (see [GitLab & Self-Hosted Git](/docs/gitlab)). Configuration is stored locally on the
 current machine (`~/.lody/git-hosts.json` and `0600` `~/.lody/git-host-credentials.json`).
 
-| Command                                | What it does                                                           | Help command                   |
-| -------------------------------------- | ---------------------------------------------------------------------- | ------------------------------ |
-| `lody git-host discover`               | Scan local projects, `glab`, `~/.ssh/config`, and `GITLAB_HOST`        | `lody git-host discover --help`|
-| `lody git-host list`                   | List configured and discovered Git host instances on this machine      | `lody git-host list --help`    |
-| `lody git-host add --url <url>`        | Add or update a GitLab host (supports subpath, SSH alias, CA, stdin)   | `lody git-host add --help`     |
-| `lody git-host test <target>`          | Verify connectivity, account identity, GitLab version, and API mode    | `lody git-host test --help`    |
-| `lody git-host remove <instanceId>`    | Remove a manually configured host and its locally stored token         | `lody git-host remove --help`  |
+| Command                             | What it does                                                         | Help command                    |
+| ----------------------------------- | -------------------------------------------------------------------- | ------------------------------- |
+| `lody git-host discover`            | Scan local projects, `glab`, `~/.ssh/config`, and `GITLAB_HOST`      | `lody git-host discover --help` |
+| `lody git-host list`                | List configured and discovered Git host instances on this machine    | `lody git-host list --help`     |
+| `lody git-host add --url <url>`     | Add or update a GitLab host (supports subpath, SSH alias, CA, stdin) | `lody git-host add --help`      |
+| `lody git-host test <target>`       | Verify connectivity, account identity, GitLab version, and API mode  | `lody git-host test --help`     |
+| `lody git-host remove <instanceId>` | Remove a manually configured host and its locally stored token       | `lody git-host remove --help`   |
 
 Common examples:
 
@@ -916,18 +964,18 @@ lody agent-config refresh-capabilities --help
 
 Use `lody today` to read, search, export, open, and edit daily Today outline notes. Nodes use canonical `lody://today/<userId>/<YYYY-MM-DD>?workspace=<workspaceId>&focus=<treeId>` links (or bare Loro `TreeID`s within one page).
 
-| Command             | What it does                                           | Help command              |
-| ------------------- | ------------------------------------------------------ | ------------------------- |
-| `lody today [date]` | Read a Today page (`today`, `yesterday`, `YYYY-MM-DD`) | `lody today read --help`  |
-| `lody today list`   | List non-empty Today pages in a date range             | `lody today list --help`  |
-| `lody today search` | Search Today nodes by text, todo state, or mention     | `lody today search --help`|
-| `lody today add`    | Append or insert a node (`--outline` for nested lists) | `lody today add --help`   |
-| `lody today edit`   | Replace node text (`--expect-text` / mention guard)    | `lody today edit --help`  |
-| `lody today todo`   | Set todo state (`done`, `open`, `clear`)               | `lody today todo --help`  |
-| `lody today move`   | Reorder or reparent nodes within the same Today page   | `lody today move --help`  |
-| `lody today rm`     | Delete nodes (`--recursive` for subtrees)              | `lody today rm --help`    |
-| `lody today export` | Export Today pages as Markdown or JSON                 | `lody today export --help`|
-| `lody today open`   | Open a Today page or focused node in the desktop app   | `lody today open --help`  |
+| Command             | What it does                                           | Help command               |
+| ------------------- | ------------------------------------------------------ | -------------------------- |
+| `lody today [date]` | Read a Today page (`today`, `yesterday`, `YYYY-MM-DD`) | `lody today read --help`   |
+| `lody today list`   | List non-empty Today pages in a date range             | `lody today list --help`   |
+| `lody today search` | Search Today nodes by text, todo state, or mention     | `lody today search --help` |
+| `lody today add`    | Append or insert a node (`--outline` for nested lists) | `lody today add --help`    |
+| `lody today edit`   | Replace node text (`--expect-text` / mention guard)    | `lody today edit --help`   |
+| `lody today todo`   | Set todo state (`done`, `open`, `clear`)               | `lody today todo --help`   |
+| `lody today move`   | Reorder or reparent nodes within the same Today page   | `lody today move --help`   |
+| `lody today rm`     | Delete nodes (`--recursive` for subtrees)              | `lody today rm --help`     |
+| `lody today export` | Export Today pages as Markdown or JSON                 | `lody today export --help` |
+| `lody today open`   | Open a Today page or focused node in the desktop app   | `lody today open --help`   |
 
 ```bash
 lody today

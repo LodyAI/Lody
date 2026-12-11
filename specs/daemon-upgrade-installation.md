@@ -192,6 +192,44 @@ data and options. Migrate an identified external service explicitly or give acti
 instructions; never silently rewrite arbitrary scripts or start a second daemon.
 Container and package-manager-owned deployments declare external update ownership.
 
+## Uninstallation
+
+A user who tries Lody on a server needs to know they can remove it cleanly later.
+`lody uninstall`, and the installer's `--uninstall` / `-Uninstall` entry for when the
+command is broken, run the same logic. The installer entry runs the installed program
+when it exists and otherwise the verified current release; neither needs the backend.
+
+By default uninstall stops this profile's daemon through its control channel, then
+removes the autostart definition this profile registered (systemd unit, launchd job or
+Windows scheduled task, only when it still matches what was installed), the managed
+program directory with its bundled Node, the marked `lody` shim and the exact PATH lines
+the installer wrote, and this machine's account and local broker credentials. The machine
+ID is kept so a reinstall reconnects as the same machine. PATH lines stay when other
+commands share the directory; the Windows PATH entry is removed only when the installer
+recorded adding it. Logs, sync stores, worktrees and encrypted-workspace device keys stay.
+It prints what it removed and kept, with paths, and how to purge. Another running Host
+(desktop app or `lody start`) stops it before anything changes.
+
+Account removal is a separate, opt-in question asked after the plan is shown. Only on
+consent does the CLI ask Lody, with the machine's own credential, to revoke that machine's
+credentials and remove it from the account. A failure or missing network never blocks
+local removal; the output names how to remove the machine in the app. Encrypted
+workspace membership stays a device-ledger action in the app. Deleting a machine in the
+app never stops or wipes it remotely.
+
+`--purge` additionally deletes the data directory after listing worktrees with
+uncommitted or unpushed changes, local data that may not have synced, and encrypted
+workspaces whose device keys are destroyed (re-pairing required). It needs a yes/no,
+a second yes/no when such worktrees exist, and typing `delete`. Without a terminal,
+uninstall requires `--yes`, never asks about the account (only `--remove-from-account`
+contacts it), and `--purge` is refused. Purge refuses a data directory that is or
+contains the home directory. OS keyring entries for encryption keys are not enumerated;
+without the deleted key blobs they decrypt nothing.
+
+Open item: the backend operation `machines.deregisterMachineFromCliToken` is declared in
+`@lody/cloud-api` but implemented outside this repository; until it is deployed, consent
+produces the documented failure path.
+
 ## Evidence and acceptance
 
 [Finite lifecycle model](models/daemon-upgrade.model.ts) checks declared state and
@@ -210,6 +248,12 @@ Architectural references:
 - [Elastic Agent design](https://github.com/elastic/elastic-agent/blob/main/docs/upgrades.md): versioned homes, markers and watcher; its sequence diagram is explicitly labeled 8.9.0, not proof of current exact ordering.
 - [Tailscale update policy](https://tailscale.com/kb/1067/update/): preserve external installation-channel ownership.
 - [Raft Computer build](https://github.com/botiverse/raft-source/blob/main/packages/computer/scripts/native/build.mjs): official Node SEA carrier, bundled assets and gzip transport; [native installer](https://github.com/botiverse/raft-computer-installer/blob/main/rust/runner.rs) delegates the update transaction to K separately from the product runtime.
+
+Uninstall evidence: `apps/cli/src/lib/managed-uninstall.test.ts` (per-OS service removal
+through injected service-manager ports in a disposable HOME, credentials, kept data, purge
+confirmations and non-TTY refusal, consent-only and offline deregistration),
+`apps/cli/src/lib/command-shim.test.ts` and `apps/cli/install.test.mjs`. The PowerShell
+entry and real service managers were not executed.
 
 The implementation covers managed POSIX updates and the POSIX npm relay; Windows containment and encrypted
 lifecycle authorization remain unsupported. Native acceptance is platform-specific

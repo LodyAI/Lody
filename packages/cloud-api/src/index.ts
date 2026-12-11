@@ -1168,6 +1168,15 @@ export type CloudApi = {
       { workspaceId: string; machineId: string; sharedWithTeam: boolean },
       { success: true; sharedWithTeam: boolean }
     >;
+    /**
+     * `lody uninstall --remove-from-account`: the machine's own credential removes the
+     * machine from its owner's account (credential bindings revoked, registrations removed).
+     * The token authenticates the call and is itself revoked by it.
+     */
+    deregisterMachineFromCliToken: Mutation<
+      { machineId: string; cliToken: string },
+      { revokedCredentialCount: number; removedWorkspaceCount: number }
+    >;
     upsertMachineRegistrationFromCliToken: Mutation<
       { machineName?: string; workspaceId: string; machineId: string; cliToken: string },
       { success: true; existing: boolean; sharedWithTeam: boolean }
