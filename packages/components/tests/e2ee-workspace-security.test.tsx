@@ -536,7 +536,6 @@ describe('recovery vault settings actions', () => {
         uncovered: [],
       },
       {
-        // Another device removed the file in the meantime.
         'e2ee.removeRecoveryPassword': () => {
           throw new Error('e2ee_recovery_last-method');
         },
@@ -618,7 +617,6 @@ describe('recovery vault settings actions', () => {
               ? ['e2ee.recovery.replace']
               : []
         );
-        // A revoked recovery device can never be set up again in this backup.
         expect(open.text.includes('e2ee.recovery.here.revoked')).toBe(kind === 'revoked');
       } finally {
         open.done();
@@ -706,7 +704,6 @@ describe('recovery vault settings actions', () => {
         other.done();
       }
     }
-    // Only a passkey opens this backup, and this device cannot use one.
     const passkeyOnly = await mount(
       { ...plan, methods: { hasFile: false, hasPassword: false, hasPasskey: true } },
       { 'e2ee.recoveryPasskeyAvailable': () => false },

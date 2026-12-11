@@ -139,9 +139,7 @@ interface HarnessProps {
   /** Null when the backup status cannot be read. */
   plan: object | null;
   rotationRequired?: boolean;
-  /** This device can use passkeys. */
   passkey?: boolean;
-  /** This host can replace the backup. */
   replaceable?: boolean;
 }
 
@@ -325,7 +323,6 @@ export const CannotOpen: Story = {
   },
 };
 export const CannotOpenBackupUnreadable: Story = { args: { page: 'blocked', plan: null } };
-/** Only a passkey opens the backup, and this device cannot use one. */
 export const CannotOpenPasskeyElsewhere: Story = {
   args: {
     page: 'blocked',
@@ -338,7 +335,6 @@ export const CannotOpenPasskeyElsewhere: Story = {
     },
   },
 };
-/** Its recovery device was revoked, for example by a replacement for a suspected leak. */
 export const RecoveryDeviceRevoked: Story = {
   args: { plan: vault('revoked'), replaceable: true },
 };
