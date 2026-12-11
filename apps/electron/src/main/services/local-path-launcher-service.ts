@@ -311,6 +311,7 @@ const builtinIds = new Set([
   'windsurf',
   'zed',
   'sublime',
+  'see',
   'warp',
   'ghostty',
   'delta',

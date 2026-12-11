@@ -56,6 +56,7 @@ export const BUILTIN_PATH_LAUNCHERS: readonly BuiltinPathLauncher[] = [
   { kind: 'builtin', id: 'windsurf', label: 'Windsurf', requiresElectron: true },
   { kind: 'builtin', id: 'zed', label: 'Zed', requiresElectron: true },
   { kind: 'builtin', id: 'sublime', label: 'Sublime Text', requiresElectron: true },
+  { kind: 'builtin', id: 'see', label: 'See', requiresElectron: true },
   { kind: 'builtin', id: 'warp', label: 'Warp', requiresElectron: true },
   {
     kind: 'builtin',
