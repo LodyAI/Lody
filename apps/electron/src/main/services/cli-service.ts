@@ -787,6 +787,11 @@ export class CliService {
     return this.cliAutoStartEnabled
   }
 
+  /** Display only: lets machine lists name this computer while **Run local agent** is off. */
+  getDisabledLocalMachineId(): string | null {
+    return this.cliAutoStartEnabled ? null : readMachineIdFromCliCredentials()
+  }
+
   /**
    * Updates and persists the `Run local agent` preference without starting or
    * stopping the legacy supervisor (used when `DesktopHost` owns `lody-daemon`).

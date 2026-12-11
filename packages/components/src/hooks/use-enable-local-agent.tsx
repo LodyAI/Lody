@@ -1,4 +1,5 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import type { MachineId } from '@lody/shared';
@@ -9,6 +10,7 @@ import {
   type LocalAgentControlPort,
 } from '@/lib/local-agent-enable';
 import { toast } from '@/lib/toast';
+import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { useOpenSettings } from './use-open-settings';
 
 const PROGRESS_TOAST_ID = 'local-agent-enable';
@@ -140,4 +142,30 @@ export function useEnableLocalAgent(
   );
 
   return { starting, enableThenRetry, offer, openSetting };
+}
+
+/**
+ * This computer's machine id while the desktop's **Run local agent** is off, so
+ * machine lists can offer to turn it on. Null when the agent is on (even if it is
+ * starting or unhealthy), outside the desktop, or before the first read. Display only.
+ */
+export function useLocalAgentOffMachineId(): MachineId | null {
+  const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
+  const [machineId, setMachineId] = useState<MachineId | null>(null);
+  useEffect(() => {
+    setMachineId(null);
+    const services = localAgentEnabled === false ? getIpcServices() : null;
+    if (!services) return undefined;
+    let cancelled = false;
+    void services.cli
+      .getDisabledLocalMachineId()
+      .then((id) => {
+        if (!cancelled) setMachineId(id ? (id as MachineId) : null);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [localAgentEnabled]);
+  return machineId;
 }

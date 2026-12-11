@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import type { MachineId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
@@ -9,10 +10,14 @@ const styles = stylex.create({
 });
 
 /**
- * Error-panel actions for a folder listing that failed because **Run local
- * agent** is off: turn it on and repeat the listing, or open the setting.
+ * Actions for a folder step blocked because **Run local agent** is off: turn it
+ * on and continue with the ready machine, or open the setting.
  */
-export function LocalAgentDisabledActions({ onRetry }: { onRetry: () => void }) {
+export function LocalAgentDisabledActions({
+  onReady,
+}: {
+  onReady: (machineId: MachineId) => void;
+}) {
   const { t } = useTranslation();
   const { starting, enableThenRetry, openSetting } = useEnableLocalAgent();
   return (
@@ -23,7 +28,7 @@ export function LocalAgentDisabledActions({ onRetry }: { onRetry: () => void }) 
         size="small"
         disabled={starting}
         onClick={() => {
-          void enableThenRetry(async () => onRetry());
+          void enableThenRetry(async (machineId) => onReady(machineId));
         }}
       >
         {starting

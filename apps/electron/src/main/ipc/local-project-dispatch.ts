@@ -2,7 +2,6 @@ import type { LocalProjectControlRequest } from '@lody/shared/message'
 import type { CliService } from '../services/cli-service'
 import { getIpcServiceDeps } from './ipc-service-deps'
 
-/** `local_agent_disabled` lets the renderer offer to turn **Run local agent** back on. */
 export function describeLocalAgentUnavailable(
   cliService: Pick<CliService, 'getCliAutoStartEnabled'>
 ) {
