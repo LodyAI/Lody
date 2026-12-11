@@ -4,7 +4,7 @@ import { getShortcutResourceStreamId } from '@lody/shared/prompt-shortcuts/acces
 import { mergeShortcutHandoffRooms } from '@lody/shared/prompt-shortcuts/handoff';
 import { isNativeShortcutDocId } from '@lody/shared/native-workspace-meta-ipc';
 import { replayLegacyShortcutStore } from '@lody/shared/native-legacy-backlog';
-import { getIpcServices } from '@/lib/electron-ipc-client';
+import { getIpcServices, hasNativeWorkspaceMetaBridge } from '@/lib/electron-ipc-client';
 import {
   createRendererNativeFlockDocs,
   createRendererNativeReplicaDocs,
@@ -94,7 +94,7 @@ export function replayLegacyShortcuts(input: {
  * creates nothing twice. Must run before the store opens its ledger.
  */
 export async function mergeShortcutHandoff(repo: LoroRepo, workspaceId: string) {
-  if (typeof window === 'undefined' || window.ipc?.nativeWorkspaceMeta !== true) return false;
+  if (!hasNativeWorkspaceMetaBridge()) return false;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) return false;
   const handoff = await api.readShortcutHandoff({ workspaceId });

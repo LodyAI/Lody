@@ -203,11 +203,22 @@ void test('writeBackNativeWorkspaceMeta regression safety blocks stale legacy sn
       /native_meta_write_back_pending/
     )
 
+    await assert.rejects(
+      mod.assertLegacyWorkspaceWriteBackSafe({
+        directory: repoDir,
+        nativeMetaEnabled: false,
+        cutoverWorkspaceMetaEnabled: true,
+        appServerReady: true
+      }),
+      /native_meta_write_back_pending/
+    )
+
     await mod.assertLegacyWorkspaceWriteBackSafe({
       directory: repoDir,
       nativeMetaEnabled: false,
       cutoverWorkspaceMetaEnabled: true,
-      appServerReady: true
+      appServerReady: true,
+      workspaceWriteBackConfirmed: true
     })
 
     await mod.assertLegacyWorkspaceWriteBackSafe({

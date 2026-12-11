@@ -138,6 +138,7 @@ export const METHOD_PROFILE_SWITCH = 'profile/switch' as const;
 export const METHOD_DAEMON_START = 'daemon/start' as const;
 export const METHOD_DAEMON_STOP = 'daemon/stop' as const;
 export const METHOD_DAEMON_STATUS = 'daemon/status' as const;
+export const METHOD_SERVER_SHUTDOWN = 'server/shutdown' as const;
 export const METHOD_UI_MINT_TOKEN = 'ui/mint-token' as const;
 export const METHOD_RUNNER_MINT_TOKEN = 'runner/mint-token' as const;
 
@@ -178,6 +179,7 @@ export interface InitializeResult {
   role: ClientRole;
   connectionEpoch: number;
   assignedConnectionId: string;
+  serverInstanceId?: string;
   capabilities: string[];
   boundScope?: RunnerInvocationScope;
   resumed?: boolean;
@@ -240,9 +242,12 @@ export type JsonRpcFrame = JsonRpcRequest | JsonRpcResponse | JsonRpcNotificatio
 export const APP_SERVER_PORT_WINDOW_BYTES = 1024 * 1024;
 export const APP_SERVER_PORT_REPLENISH_THRESHOLD = 256 * 1024;
 export const APP_SERVER_PORT_MAX_CHUNK_BYTES = 64 * 1024;
+export const APP_SERVER_PORT_MAX_QUEUE_BYTES = 4 * 1024 * 1024;
+export const APP_SERVER_PORT_MAX_QUEUE_MESSAGES = 1024;
 
 export const APP_SERVER_BRIDGE_ACQUIRE_CHANNEL = 'lody:acquire-bridge-port' as const;
 export const APP_SERVER_BRIDGE_PORT_CHANNEL = 'lody:bridge-port' as const;
+export const APP_SERVER_BRIDGE_REISSUE_CHANNEL = 'lody:bridge-port-reissue' as const;
 
 export type BridgeBinaryOutboundKind = 'doc_local_update' | 'encrypted_attachment_chunk';
 export type BridgeBinaryInboundKind =
@@ -263,11 +268,15 @@ export type AppServerPortClientMessage =
       id: RequestId;
       method: string;
       params?: unknown;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'rpc-notification';
       method: string;
       params?: unknown;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'binary';
@@ -275,10 +284,14 @@ export type AppServerPortClientMessage =
       header?: HybridFrameHeader;
       payload: Uint8Array;
       streamId?: number;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'credit';
       bytes: number;
+      connectionEpoch?: number;
+      totalConsumedBytes?: number;
     };
 
 export type AppServerPortServerMessage =
@@ -287,17 +300,23 @@ export type AppServerPortServerMessage =
       connectionEpoch: number;
       accountEpoch: number;
       workspaceEpoch: number;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'rpc-response';
       id: RequestId;
       result?: unknown;
       error?: JsonRpcError;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'rpc-notification';
       method: string;
       params?: unknown;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'binary';
@@ -306,21 +325,29 @@ export type AppServerPortServerMessage =
       payload: Uint8Array;
       streamId: number;
       seqId: number;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'credit';
       bytes: number;
+      connectionEpoch?: number;
+      totalConsumedBytes?: number;
     }
   | {
       type: 'fence-updated';
       accountEpoch: number;
       workspaceEpoch: number;
       reason?: string;
+      creditBytes?: number;
+      creditEpoch?: number;
     }
   | {
       type: 'error';
       code: string;
       message: string;
+      creditBytes?: number;
+      creditEpoch?: number;
     };
 
 /** Error thrown when a wire frame violates framing, header, or stream-reassembly bounds. */
@@ -360,6 +387,40 @@ export function assertLocalPipeEndpoint(
       `Unsupported app-server endpoint "${trimmed}": loopback host addresses are forbidden; use unix:// or pipe://.`
     );
   }
+}
+
+/** Extract the local UDS / Windows Named Pipe path from a `unix://`, `pipe://`, or bare path string. */
+export function extractPipeIpcPath(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  assertLocalPipeEndpoint(trimmed);
+  if (trimmed.startsWith('unix://')) {
+    const ipcPath = trimmed.slice('unix://'.length).trim();
+    if (!ipcPath) {
+      throw new WireProtocolError('App-server unix:// endpoint requires a non-empty socket path.');
+    }
+    return ipcPath;
+  }
+  if (trimmed.startsWith('pipe://')) {
+    const rawPipe = trimmed.slice('pipe://'.length).trim();
+    if (!rawPipe) {
+      throw new WireProtocolError('App-server pipe:// endpoint requires a non-empty pipe name.');
+    }
+    if (rawPipe.startsWith('\\\\.\\pipe\\') || rawPipe.startsWith('//./pipe/')) {
+      return rawPipe.replaceAll('/', '\\');
+    }
+    const stripped = rawPipe.replace(/^[/\\]+/, '');
+    if (!stripped) {
+      throw new WireProtocolError('App-server pipe:// endpoint requires a non-empty pipe name.');
+    }
+    return `\\\\.\\pipe\\${stripped}`;
+  }
+  if (trimmed.includes('://')) {
+    throw new WireProtocolError(`Unsupported app-server endpoint scheme in "${trimmed}"`);
+  }
+  if (trimmed.startsWith('\\\\.\\pipe\\') || trimmed.startsWith('//./pipe/')) {
+    return trimmed.replaceAll('/', '\\');
+  }
+  return trimmed;
 }
 
 /** Encode UTF-8 text into wire bytes without Node Buffer dependencies. */
@@ -1264,6 +1325,33 @@ function toUint8ArrayView(value: unknown): Uint8Array | null {
   return null;
 }
 
+function parseOptionalCreditMeta(raw: Record<string, unknown>): {
+  ok: boolean;
+  creditBytes?: number;
+  creditEpoch?: number;
+} {
+  let creditBytes: number | undefined;
+  if (raw.creditBytes !== undefined) {
+    if (
+      typeof raw.creditBytes !== 'number' ||
+      !Number.isInteger(raw.creditBytes) ||
+      raw.creditBytes <= 0 ||
+      raw.creditBytes > MAX_REASSEMBLED_MESSAGE_BYTES
+    ) {
+      return { ok: false };
+    }
+    creditBytes = raw.creditBytes;
+  }
+  let creditEpoch: number | undefined;
+  if (raw.creditEpoch !== undefined) {
+    if (!isNonNegativeInt(raw.creditEpoch)) {
+      return { ok: false };
+    }
+    creditEpoch = raw.creditEpoch;
+  }
+  return { ok: true, creditBytes, creditEpoch };
+}
+
 /**
  * Validate an untrusted message arriving from a Renderer `MessagePortMain`.
  * Fails closed (`null`) on empty frames, unknown shapes, or invalid fields.
@@ -1272,6 +1360,38 @@ export function parsePortClientMessage(raw: unknown): AppServerPortClientMessage
   if (!isPlainRecord(raw) || typeof raw.type !== 'string') {
     return null;
   }
+  if (raw.type === 'credit') {
+    if (
+      typeof raw.bytes !== 'number' ||
+      !Number.isInteger(raw.bytes) ||
+      raw.bytes <= 0 ||
+      raw.bytes > APP_SERVER_PORT_WINDOW_BYTES * 4
+    ) {
+      return null;
+    }
+    if (raw.connectionEpoch !== undefined && !isNonNegativeInt(raw.connectionEpoch)) {
+      return null;
+    }
+    if (raw.totalConsumedBytes !== undefined && !isNonNegativeInt(raw.totalConsumedBytes)) {
+      return null;
+    }
+    return {
+      type: 'credit',
+      bytes: raw.bytes,
+      ...(raw.connectionEpoch !== undefined ? { connectionEpoch: raw.connectionEpoch } : {}),
+      ...(raw.totalConsumedBytes !== undefined
+        ? { totalConsumedBytes: raw.totalConsumedBytes }
+        : {}),
+    };
+  }
+
+  const creditMeta = parseOptionalCreditMeta(raw);
+  if (!creditMeta.ok) return null;
+  const metaFields = {
+    ...(creditMeta.creditBytes !== undefined ? { creditBytes: creditMeta.creditBytes } : {}),
+    ...(creditMeta.creditEpoch !== undefined ? { creditEpoch: creditMeta.creditEpoch } : {}),
+  };
+
   switch (raw.type) {
     case 'rpc-request': {
       if (
@@ -1286,6 +1406,7 @@ export function parsePortClientMessage(raw: unknown): AppServerPortClientMessage
         id: raw.id,
         method: raw.method,
         ...(raw.params !== undefined ? { params: raw.params } : {}),
+        ...metaFields,
       };
     }
     case 'rpc-notification': {
@@ -1296,6 +1417,7 @@ export function parsePortClientMessage(raw: unknown): AppServerPortClientMessage
         type: 'rpc-notification',
         method: raw.method,
         ...(raw.params !== undefined ? { params: raw.params } : {}),
+        ...metaFields,
       };
     }
     case 'binary': {
@@ -1324,20 +1446,7 @@ export function parsePortClientMessage(raw: unknown): AppServerPortClientMessage
         ...(raw.header !== undefined ? { header: raw.header } : {}),
         payload,
         ...(raw.streamId !== undefined ? { streamId: raw.streamId } : {}),
-      };
-    }
-    case 'credit': {
-      if (
-        typeof raw.bytes !== 'number' ||
-        !Number.isInteger(raw.bytes) ||
-        raw.bytes <= 0 ||
-        raw.bytes > APP_SERVER_PORT_WINDOW_BYTES * 4
-      ) {
-        return null;
-      }
-      return {
-        type: 'credit',
-        bytes: raw.bytes,
+        ...metaFields,
       };
     }
     default:
@@ -1350,6 +1459,33 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
   if (!isPlainRecord(raw) || typeof raw.type !== 'string') {
     return null;
   }
+  if (raw.type === 'credit') {
+    if (typeof raw.bytes !== 'number' || !Number.isInteger(raw.bytes) || raw.bytes <= 0) {
+      return null;
+    }
+    if (raw.connectionEpoch !== undefined && !isNonNegativeInt(raw.connectionEpoch)) {
+      return null;
+    }
+    if (raw.totalConsumedBytes !== undefined && !isNonNegativeInt(raw.totalConsumedBytes)) {
+      return null;
+    }
+    return {
+      type: 'credit',
+      bytes: raw.bytes,
+      ...(raw.connectionEpoch !== undefined ? { connectionEpoch: raw.connectionEpoch } : {}),
+      ...(raw.totalConsumedBytes !== undefined
+        ? { totalConsumedBytes: raw.totalConsumedBytes }
+        : {}),
+    };
+  }
+
+  const creditMeta = parseOptionalCreditMeta(raw);
+  if (!creditMeta.ok) return null;
+  const metaFields = {
+    ...(creditMeta.creditBytes !== undefined ? { creditBytes: creditMeta.creditBytes } : {}),
+    ...(creditMeta.creditEpoch !== undefined ? { creditEpoch: creditMeta.creditEpoch } : {}),
+  };
+
   switch (raw.type) {
     case 'ready': {
       if (
@@ -1364,6 +1500,7 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
         connectionEpoch: raw.connectionEpoch,
         accountEpoch: raw.accountEpoch,
         workspaceEpoch: raw.workspaceEpoch,
+        ...metaFields,
       };
     }
     case 'rpc-response': {
@@ -1384,6 +1521,7 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
         id: raw.id,
         ...(raw.result !== undefined ? { result: raw.result } : {}),
         ...(raw.error !== undefined ? { error: raw.error as unknown as JsonRpcError } : {}),
+        ...metaFields,
       };
     }
     case 'rpc-notification': {
@@ -1394,6 +1532,7 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
         type: 'rpc-notification',
         method: raw.method,
         ...(raw.params !== undefined ? { params: raw.params } : {}),
+        ...metaFields,
       };
     }
     case 'binary': {
@@ -1422,13 +1561,8 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
         payload,
         streamId: raw.streamId,
         seqId: raw.seqId,
+        ...metaFields,
       };
-    }
-    case 'credit': {
-      if (typeof raw.bytes !== 'number' || !Number.isInteger(raw.bytes) || raw.bytes <= 0) {
-        return null;
-      }
-      return { type: 'credit', bytes: raw.bytes };
     }
     case 'fence-updated': {
       if (typeof raw.accountEpoch !== 'number' || typeof raw.workspaceEpoch !== 'number') {
@@ -1439,32 +1573,292 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
         accountEpoch: raw.accountEpoch,
         workspaceEpoch: raw.workspaceEpoch,
         ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
+        ...metaFields,
       };
     }
     case 'error': {
       if (typeof raw.code !== 'string' || typeof raw.message !== 'string') {
         return null;
       }
-      return { type: 'error', code: raw.code, message: raw.message };
+      return { type: 'error', code: raw.code, message: raw.message, ...metaFields };
     }
     default:
       return null;
   }
 }
 
+/** Measure exact byte-credit cost of a `MessagePort` message using canonical encoding once. */
+export function measurePortMessageBytes(
+  msg: AppServerPortClientMessage | AppServerPortServerMessage
+): number {
+  if (msg.type === 'credit') {
+    return 0;
+  }
+  if (typeof msg.creditBytes === 'number' && msg.creditBytes > 0) {
+    return msg.creditBytes;
+  }
+  if (msg.type === 'binary') {
+    return Math.max(1, msg.payload.byteLength);
+  }
+  return Math.max(1, wireTextEncoder.encode(JSON.stringify(msg)).byteLength);
+}
+
 /** Estimate byte-credit cost of a server-to-renderer `MessagePort` payload. */
 export function estimatePortServerMessageBytes(msg: AppServerPortServerMessage): number {
-  switch (msg.type) {
-    case 'binary':
-      return msg.payload.byteLength;
-    case 'rpc-response':
-      return 128 + (msg.result !== undefined ? 256 : 64);
-    case 'rpc-notification':
-      return 128;
-    case 'ready':
-    case 'credit':
-    case 'fence-updated':
-    case 'error':
-      return 64;
+  return measurePortMessageBytes(msg);
+}
+
+export interface CreditAckPayload {
+  readonly connectionEpoch: number;
+  readonly totalConsumedBytes: number;
+  readonly bytes: number;
+}
+
+export interface CreditChannelOptions {
+  readonly connectionEpoch?: number;
+  readonly windowBytes?: number;
+  readonly replenishThreshold?: number;
+  readonly maxQueueBytes?: number;
+  readonly maxQueueMessages?: number;
+}
+
+export type CreditSendOutcome =
+  | { readonly status: 'sent'; readonly chargeBytes: number; readonly connectionEpoch: number }
+  | { readonly status: 'queued'; readonly chargeBytes: number; readonly connectionEpoch: number }
+  | { readonly status: 'overflow'; readonly chargeBytes: number; readonly connectionEpoch: number }
+  | { readonly status: 'closed'; readonly chargeBytes: 0; readonly connectionEpoch: number };
+
+interface QueuedCreditEntry<T> {
+  readonly id?: string;
+  readonly item: T;
+  readonly chargeBytes: number;
+  readonly rawBytes: number;
+}
+
+/**
+ * Single deep-module byte-credit flow-control ledger for one direction of one
+ * `MessagePort` in a specific `connectionEpoch`. Maintains `available + inFlight == windowBytes`,
+ * idempotent `(connectionEpoch, totalConsumedBytes)` ACKs, and a bounded per-window queue.
+ */
+export class CreditChannel<TQueued = unknown> {
+  readonly windowBytes: number;
+  readonly replenishThreshold: number;
+  readonly maxQueueBytes: number;
+  readonly maxQueueMessages: number;
+
+  private connectionEpochValue: number;
+  private availableBytes: number;
+  private inFlightBytes = 0;
+  private ackedConsumedBytes = 0;
+  private consumedBytes = 0;
+  private lastSentAckBytes = 0;
+  private queuedBytesValue = 0;
+  private closedValue = false;
+  private readonly queue: Array<QueuedCreditEntry<TQueued>> = [];
+
+  constructor(options: CreditChannelOptions = {}) {
+    this.windowBytes = options.windowBytes ?? APP_SERVER_PORT_WINDOW_BYTES;
+    this.replenishThreshold = options.replenishThreshold ?? APP_SERVER_PORT_REPLENISH_THRESHOLD;
+    this.maxQueueBytes = options.maxQueueBytes ?? APP_SERVER_PORT_MAX_QUEUE_BYTES;
+    this.maxQueueMessages = options.maxQueueMessages ?? APP_SERVER_PORT_MAX_QUEUE_MESSAGES;
+    this.connectionEpochValue = options.connectionEpoch ?? 0;
+    this.availableBytes = this.windowBytes;
+  }
+
+  get connectionEpoch(): number {
+    return this.connectionEpochValue;
+  }
+
+  get available(): number {
+    return this.availableBytes;
+  }
+
+  get inFlight(): number {
+    return this.inFlightBytes;
+  }
+
+  get queuedBytes(): number {
+    return this.queuedBytesValue;
+  }
+
+  get queuedCount(): number {
+    return this.queue.length;
+  }
+
+  get totalConsumed(): number {
+    return this.consumedBytes;
+  }
+
+  get ackedTotal(): number {
+    return this.ackedConsumedBytes;
+  }
+
+  get hasPendingAck(): boolean {
+    return !this.closedValue && this.consumedBytes > this.lastSentAckBytes;
+  }
+
+  get isClosed(): boolean {
+    return this.closedValue;
+  }
+
+  /** Reset ledger and queue for a fresh connection epoch. */
+  resetEpoch(nextEpoch: number): void {
+    this.connectionEpochValue = nextEpoch;
+    this.availableBytes = this.windowBytes;
+    this.inFlightBytes = 0;
+    this.ackedConsumedBytes = 0;
+    this.consumedBytes = 0;
+    this.lastSentAckBytes = 0;
+    this.queuedBytesValue = 0;
+    this.queue.length = 0;
+  }
+
+  /**
+   * Bind an initial non-zero `connectionEpoch` reported by `ready` without dropping
+   * credits already in-flight from epoch 0; resets cleanly on real epoch changes.
+   */
+  adoptEpoch(nextEpoch: number): void {
+    if (nextEpoch === this.connectionEpochValue) return;
+    if (this.connectionEpochValue === 0 && nextEpoch > 0) {
+      this.connectionEpochValue = nextEpoch;
+      return;
+    }
+    this.resetEpoch(nextEpoch);
+  }
+
+  /** Clamp a single logical message cost into `[1, windowBytes]` so `available + inFlight == windowBytes`. */
+  normalizeCharge(rawBytes: number): number {
+    if (!Number.isFinite(rawBytes) || rawBytes <= 1) return 1;
+    return Math.min(this.windowBytes, Math.trunc(rawBytes));
+  }
+
+  /**
+   * Attempt to charge and send immediately, or queue in this port's independent
+   * bounded queue if credit is exhausted. Clears queue and reports `overflow` on cap breach.
+   */
+  trySendOrEnqueue(item: TQueued, rawBytes: number, id?: string): CreditSendOutcome {
+    if (this.closedValue) {
+      return { status: 'closed', chargeBytes: 0, connectionEpoch: this.connectionEpochValue };
+    }
+    const chargeBytes = this.normalizeCharge(rawBytes);
+    if (this.queue.length === 0 && this.availableBytes >= chargeBytes) {
+      this.availableBytes -= chargeBytes;
+      this.inFlightBytes += chargeBytes;
+      return { status: 'sent', chargeBytes, connectionEpoch: this.connectionEpochValue };
+    }
+    const normalizedRaw = Math.max(1, Math.trunc(rawBytes));
+    if (
+      this.queue.length >= this.maxQueueMessages ||
+      this.queuedBytesValue + normalizedRaw > this.maxQueueBytes
+    ) {
+      this.queue.length = 0;
+      this.queuedBytesValue = 0;
+      return { status: 'overflow', chargeBytes, connectionEpoch: this.connectionEpochValue };
+    }
+    this.queue.push({ id, item, chargeBytes, rawBytes: normalizedRaw });
+    this.queuedBytesValue += normalizedRaw;
+    return { status: 'queued', chargeBytes, connectionEpoch: this.connectionEpochValue };
+  }
+
+  /** Withdraw queued outbound items matching `id` before they are sent (e.g., RPC timeout). */
+  removeQueuedById(id: string): boolean {
+    let removed = false;
+    for (let idx = this.queue.length - 1; idx >= 0; idx -= 1) {
+      if (this.queue[idx]!.id === id) {
+        const [entry] = this.queue.splice(idx, 1);
+        this.queuedBytesValue -= entry!.rawBytes;
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Apply an idempotent credit ACK keyed by `(connectionEpoch, totalConsumedBytes)`
+   * and drain queued items up to available credit.
+   */
+  applyAck(ack: {
+    connectionEpoch?: number;
+    totalConsumedBytes?: number;
+    bytes: number;
+  }): Array<{ item: TQueued; chargeBytes: number; connectionEpoch: number }> {
+    if (this.closedValue) return [];
+    if (
+      ack.connectionEpoch !== undefined &&
+      this.connectionEpochValue !== 0 &&
+      ack.connectionEpoch !== 0 &&
+      ack.connectionEpoch !== this.connectionEpochValue
+    ) {
+      return [];
+    }
+
+    let newlyAcked = 0;
+    if (ack.totalConsumedBytes !== undefined) {
+      if (ack.totalConsumedBytes <= this.ackedConsumedBytes) {
+        return [];
+      }
+      newlyAcked = Math.min(this.inFlightBytes, ack.totalConsumedBytes - this.ackedConsumedBytes);
+      this.ackedConsumedBytes = Math.max(this.ackedConsumedBytes, ack.totalConsumedBytes);
+    } else {
+      const legacyDelta = Number.isFinite(ack.bytes) ? Math.max(0, Math.trunc(ack.bytes)) : 0;
+      newlyAcked = Math.min(this.inFlightBytes, legacyDelta);
+      this.ackedConsumedBytes += newlyAcked;
+    }
+
+    this.inFlightBytes -= newlyAcked;
+    this.availableBytes += newlyAcked;
+
+    const drained: Array<{ item: TQueued; chargeBytes: number; connectionEpoch: number }> = [];
+    while (this.queue.length > 0 && this.availableBytes >= this.queue[0]!.chargeBytes) {
+      const next = this.queue.shift()!;
+      this.queuedBytesValue -= next.rawBytes;
+      this.availableBytes -= next.chargeBytes;
+      this.inFlightBytes += next.chargeBytes;
+      drained.push({
+        item: next.item,
+        chargeBytes: next.chargeBytes,
+        connectionEpoch: this.connectionEpochValue,
+      });
+    }
+    return drained;
+  }
+
+  /** Record exact consumed bytes on receiver `finally` and emit an ACK once threshold is met. */
+  recordConsumed(rawBytes: number, emitThreshold = true): CreditAckPayload | null {
+    if (this.closedValue) return null;
+    const charge = this.normalizeCharge(rawBytes);
+    this.consumedBytes += charge;
+    if (!emitThreshold) {
+      return null;
+    }
+    const pending = this.consumedBytes - this.lastSentAckBytes;
+    if (pending >= this.replenishThreshold) {
+      this.lastSentAckBytes = this.consumedBytes;
+      return {
+        connectionEpoch: this.connectionEpochValue,
+        totalConsumedBytes: this.consumedBytes,
+        bytes: pending,
+      };
+    }
+    return null;
+  }
+
+  /** Force-flush any accumulated receiver consumption as a single cumulative ACK. */
+  flushPendingAck(): CreditAckPayload | null {
+    if (this.closedValue) return null;
+    const pending = this.consumedBytes - this.lastSentAckBytes;
+    if (pending <= 0) return null;
+    this.lastSentAckBytes = this.consumedBytes;
+    return {
+      connectionEpoch: this.connectionEpochValue,
+      totalConsumedBytes: this.consumedBytes,
+      bytes: pending,
+    };
+  }
+
+  close(): void {
+    this.closedValue = true;
+    this.queue.length = 0;
+    this.queuedBytesValue = 0;
   }
 }

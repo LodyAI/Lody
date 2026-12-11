@@ -57,6 +57,7 @@ type LodyIpcBridge = {
   on: (channel: string, listener: (payload: unknown) => void) => () => void
   send: (channel: string, payload?: unknown) => void
   acquireBridgePort?: (nonce: string) => void
+  subscribeBridgePortReissue?: () => () => void
 }
 
 declare global {

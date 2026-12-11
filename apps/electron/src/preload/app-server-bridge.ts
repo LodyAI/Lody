@@ -1,7 +1,8 @@
 import type { IpcRenderer, IpcRendererEvent } from 'electron'
 import {
   APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
-  APP_SERVER_BRIDGE_PORT_CHANNEL
+  APP_SERVER_BRIDGE_PORT_CHANNEL,
+  APP_SERVER_BRIDGE_REISSUE_CHANNEL
 } from '../shared/app-server-wire'
 
 export interface PreloadBridgeTargetWindow {
@@ -31,4 +32,24 @@ export function acquireBridgePortWithIpc(
   }
   ipc.on(APP_SERVER_BRIDGE_PORT_CHANNEL, onPort)
   ipc.send(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, nonce)
+}
+
+/** Forwards Main-pushed replacement `MessagePort` instances after a bridge reconnect. */
+export function subscribeBridgePortReissue(
+  ipc: Pick<IpcRenderer, 'on' | 'removeListener'>,
+  targetWindow: PreloadBridgeTargetWindow
+): () => void {
+  const onReissue = (event: IpcRendererEvent, responseNonce: unknown): void => {
+    if (typeof responseNonce !== 'string' || responseNonce.length === 0) return
+    const ports = (event as unknown as { ports?: readonly unknown[] }).ports ?? []
+    if (ports.length > 0) {
+      targetWindow.postMessage(
+        { type: APP_SERVER_BRIDGE_REISSUE_CHANNEL, nonce: responseNonce },
+        '*',
+        [...ports]
+      )
+    }
+  }
+  ipc.on(APP_SERVER_BRIDGE_REISSUE_CHANNEL, onReissue)
+  return () => ipc.removeListener(APP_SERVER_BRIDGE_REISSUE_CHANNEL, onReissue)
 }
