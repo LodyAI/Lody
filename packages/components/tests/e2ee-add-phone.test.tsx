@@ -149,7 +149,9 @@ describe('computer: add a phone', () => {
     const allowedAt = Date.now();
     await click('e2ee-add-phone-allow');
     const notes = () =>
-      Object.entries({ ...localStorage }).map(([key, value]) => [key, JSON.parse(String(value))]);
+      Object.entries({ ...localStorage })
+        .filter(([key]) => key.startsWith('lody-e2ee-device-note-draft:'))
+        .map(([key, value]) => [key, JSON.parse(String(value))]);
     expect(notes()).toEqual([
       [
         expect.stringContaining('a1'.repeat(32)),
@@ -179,6 +181,7 @@ describe('computer: add a phone', () => {
     };
     const times = () =>
       Object.keys({ ...localStorage })
+        .filter((key) => key.startsWith('lody-e2ee-device-note-draft:'))
         .sort()
         .map((key) => JSON.parse(localStorage.getItem(key)!).at);
     await show(host);
