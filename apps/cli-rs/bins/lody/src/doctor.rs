@@ -1,0 +1,1079 @@
+use lody_entry::{DaemonRunMetadata, probe_live_daemon};
+use lody_env::AppServerEnv;
+use lody_ports::ClockPort;
+use lody_telemetry::{
+    redact_log_text,
+    serde_json::{self, Map, Value, json},
+};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, UNIX_EPOCH};
+
+const PROTOCOL_VERSION: u64 = 1;
+const WIRE_HEADER_LEN: usize = 18;
+const WIRE_KIND_RPC_JSON: u8 = 1;
+const WIRE_KIND_PING: u8 = 7;
+const WIRE_KIND_PONG: u8 = 8;
+const WIRE_KIND_CLOSE: u8 = 9;
+const WIRE_FLAG_FIN: u8 = 0x01;
+const WIRE_FLAG_CONTINUATION: u8 = 0x02;
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOG_TAIL_READ_BYTES: usize = 512 * 1024;
+const MAX_RECENT_LOG_EXCERPTS: usize = 10;
+const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Extracts a global `--log-level <LEVEL>` or `--log-level=<LEVEL>` flag before dispatch.
+pub fn extract_global_log_level(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut level: Option<String> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    let mut passthrough = false;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if passthrough {
+            rest.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            rest.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if arg == "--log-level" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value after --log-level".to_string());
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("--log-level requires a non-empty value".to_string());
+            }
+            level = Some(trimmed.to_string());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--log-level=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("--log-level requires a non-empty value".to_string());
+            }
+            level = Some(trimmed.to_string());
+            idx += 1;
+            continue;
+        }
+        rest.push(arg.clone());
+        idx += 1;
+    }
+    Ok((level, rest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorAction {
+    RunDaemon { json: bool },
+    Help,
+}
+
+/// Parses `lody doctor --daemon [--json]` if the leading subcommand is `doctor`.
+pub fn parse_doctor_args(args: &[String]) -> Option<Result<DoctorAction, String>> {
+    if args.first().map(String::as_str) != Some("doctor") {
+        return None;
+    }
+    let mut daemon = false;
+    let mut json = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--daemon" => daemon = true,
+            "--json" => json = true,
+            "--help" | "-h" => return Some(Ok(DoctorAction::Help)),
+            other => {
+                return Some(Err(format!(
+                    "unknown option '{other}' for `lody doctor` (usage: lody doctor --daemon [--json])"
+                )));
+            }
+        }
+    }
+    if !daemon {
+        return Some(Err(
+            "`lody doctor` requires `--daemon` (usage: lody doctor --daemon [--json])".to_string(),
+        ));
+    }
+    Some(Ok(DoctorAction::RunDaemon { json }))
+}
+
+pub fn print_doctor_help() {
+    println!("Usage: lody doctor --daemon [--json] [--log-level <level>]");
+    println!();
+    println!("Inspect local Lody daemon health, active connections, JSONL logs, and sync-logs.");
+}
+
+pub fn run_doctor_daemon(
+    effective_data_dir: &Path,
+    clock: &dyn ClockPort,
+    json_output: bool,
+) -> ExitCode {
+    let app_env = AppServerEnv::from_process();
+    let report = collect_doctor_report(effective_data_dir, &app_env, clock);
+    if json_output {
+        match serde_json::to_string_pretty(&report) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("failed to serialize doctor report: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print_human_report(&report);
+    }
+    ExitCode::SUCCESS
+}
+
+fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn ClockPort) -> Value {
+    let now_ms = clock.now_epoch_ms().as_i64();
+    let app_server_json_path = data_dir.join("app-server.json");
+    let app_server_meta = read_json_file(&app_server_json_path);
+    let daemon_meta_path = DaemonRunMetadata::file_path(data_dir);
+    let daemon_meta_live = probe_live_daemon(data_dir);
+    let daemon_meta_raw = read_json_file(&daemon_meta_path);
+
+    let meta_pid = app_server_meta
+        .as_ref()
+        .and_then(|v| v.get("pid").and_then(Value::as_u64))
+        .and_then(|p| u32::try_from(p).ok());
+    let daemon_pid = daemon_meta_live.as_ref().map(|m| m.pid).or_else(|| {
+        daemon_meta_raw
+            .as_ref()
+            .and_then(|v| v.get("pid").and_then(Value::as_u64))
+            .and_then(|p| u32::try_from(p).ok())
+    });
+    let app_server_pid_alive = meta_pid.map(is_pid_alive);
+
+    let configured_endpoint = app_env
+        .listen_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            app_server_meta
+                .as_ref()
+                .and_then(|v| v.get("endpoint").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| daemon_meta_live.as_ref().map(|m| m.socket_path.clone()));
+
+    let probe = configured_endpoint
+        .as_deref()
+        .map(|ep| probe_and_fetch_snapshot(ep, app_env))
+        .unwrap_or_else(|| EndpointProbe {
+            reachable: false,
+            transport: "none".to_string(),
+            error: Some("no app-server endpoint found in env or app-server.json".to_string()),
+            snapshot: None,
+            snapshot_status: "offline".to_string(),
+            snapshot_hint: None,
+        });
+
+    let locks = inspect_lockfiles(
+        data_dir,
+        configured_endpoint.as_deref(),
+        probe.reachable,
+        app_server_pid_alive,
+        daemon_meta_live.is_some(),
+    );
+    let stale_locks: Vec<String> = locks
+        .iter()
+        .filter(|entry| entry.get("stale").and_then(Value::as_bool) == Some(true))
+        .filter_map(|entry| {
+            entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+
+    let logs = inspect_daemon_logs(&data_dir.join("logs"));
+    let sync_logs = inspect_sync_logs(&data_dir.join("sync-logs"), now_ms);
+
+    let online = probe.reachable || daemon_meta_live.is_some();
+    let status = if online { "online" } else { "offline" };
+
+    json!({
+        "status": status,
+        "checkedAtMs": now_ms,
+        "dataDir": data_dir.display().to_string(),
+        "process": {
+            "appServerMetadataPath": app_server_json_path.display().to_string(),
+            "appServerMetadataExists": app_server_json_path.exists(),
+            "appServerPid": meta_pid,
+            "appServerPidAlive": app_server_pid_alive,
+            "daemonMetadataPath": daemon_meta_path.display().to_string(),
+            "daemonLive": daemon_meta_live.is_some(),
+            "daemonPid": daemon_pid,
+        },
+        "endpoint": {
+            "configured": configured_endpoint,
+            "transport": probe.transport,
+            "reachable": probe.reachable,
+            "error": probe.error.map(|e| redact_log_text(&e)),
+        },
+        "locks": locks,
+        "staleLocks": stale_locks,
+        "snapshotStatus": probe.snapshot_status,
+        "snapshotHint": probe.snapshot_hint,
+        "snapshot": probe.snapshot,
+        "logs": logs,
+        "syncLogs": sync_logs,
+    })
+}
+
+struct EndpointProbe {
+    reachable: bool,
+    transport: String,
+    error: Option<String>,
+    snapshot: Option<Value>,
+    snapshot_status: String,
+    snapshot_hint: Option<String>,
+}
+
+fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointProbe {
+    #[cfg(unix)]
+    {
+        if looks_like_windows_pipe(endpoint) {
+            return EndpointProbe {
+                reachable: false,
+                transport: "named_pipe".to_string(),
+                error: Some("Windows named pipe endpoint cannot be probed on Unix".to_string()),
+                snapshot: None,
+                snapshot_status: "unsupported_transport".to_string(),
+                snapshot_hint: None,
+            };
+        }
+        probe_uds_endpoint(endpoint, app_env)
+    }
+    #[cfg(not(unix))]
+    {
+        drop(app_env);
+        EndpointProbe {
+            reachable: false,
+            transport: if looks_like_windows_pipe(endpoint) {
+                "named_pipe".to_string()
+            } else {
+                "uds".to_string()
+            },
+            error: Some(
+                "live daemon socket inspection is not implemented on this OS target".to_string(),
+            ),
+            snapshot: None,
+            snapshot_status: "unsupported_platform".to_string(),
+            snapshot_hint: None,
+        }
+    }
+}
+
+fn looks_like_windows_pipe(endpoint: &str) -> bool {
+    endpoint.starts_with(r"\\.\pipe\") || endpoint.starts_with("//./pipe/")
+}
+
+#[cfg(unix)]
+fn probe_uds_endpoint(endpoint: &str, app_env: &AppServerEnv) -> EndpointProbe {
+    use std::os::unix::net::UnixStream;
+
+    let path = Path::new(endpoint);
+    if !path.exists() {
+        return EndpointProbe {
+            reachable: false,
+            transport: "uds".to_string(),
+            error: Some(format!("socket path does not exist: {endpoint}")),
+            snapshot: None,
+            snapshot_status: "offline".to_string(),
+            snapshot_hint: None,
+        };
+    }
+
+    let initial_stream = match UnixStream::connect(path) {
+        Ok(s) => s,
+        Err(err) => {
+            return EndpointProbe {
+                reachable: false,
+                transport: "uds".to_string(),
+                error: Some(format!("connect failed: {err}")),
+                snapshot: None,
+                snapshot_status: "offline".to_string(),
+                snapshot_hint: None,
+            };
+        }
+    };
+    drop(initial_stream.set_read_timeout(Some(Duration::from_secs(2))));
+    drop(initial_stream.set_write_timeout(Some(Duration::from_secs(2))));
+
+    let mut attempts: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+    if let Some(tok) = app_env
+        .runner_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        attempts.push(("agent_runner", tok, vec!["raw-pipe-v1"]));
+    }
+    if let Some(secret) = app_env
+        .host_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        attempts.push((
+            "desktop_host",
+            secret,
+            vec!["raw-pipe-v1", "doctor-readonly"],
+        ));
+    }
+
+    if attempts.is_empty() {
+        let mut s = initial_stream;
+        send_close_frame(&mut s);
+        return EndpointProbe {
+            reachable: true,
+            transport: "uds".to_string(),
+            error: None,
+            snapshot: None,
+            snapshot_status: "skipped_missing_token".to_string(),
+            snapshot_hint: Some(
+                "endpoint reachable; set LODY_APP_SERVER_RUNNER_TOKEN or LODY_APP_SERVER_HOST_SECRET to query daemon/debug-snapshot"
+                    .to_string(),
+            ),
+        };
+    }
+
+    let mut first_stream = Some(initial_stream);
+    let mut last_err: Option<String> = None;
+    for (role, token, caps) in attempts {
+        let stream = match first_stream.take() {
+            Some(s) => Ok(s),
+            None => UnixStream::connect(path).map_err(|err| format!("reconnect failed: {err}")),
+        };
+        let mut stream = match stream {
+            Ok(s) => {
+                drop(s.set_read_timeout(Some(Duration::from_secs(2))));
+                drop(s.set_write_timeout(Some(Duration::from_secs(2))));
+                s
+            }
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        match query_snapshot_over_stream(&mut stream, role, token, &caps) {
+            Ok(snapshot) => {
+                send_close_frame(&mut stream);
+                return EndpointProbe {
+                    reachable: true,
+                    transport: "uds".to_string(),
+                    error: None,
+                    snapshot: Some(snapshot),
+                    snapshot_status: "ok".to_string(),
+                    snapshot_hint: None,
+                };
+            }
+            Err(err) => {
+                send_close_frame(&mut stream);
+                last_err = Some(err);
+            }
+        }
+    }
+
+    EndpointProbe {
+        reachable: true,
+        transport: "uds".to_string(),
+        error: None,
+        snapshot: None,
+        snapshot_status: "rpc_failed".to_string(),
+        snapshot_hint: last_err.map(|e| redact_log_text(&e)),
+    }
+}
+
+fn query_snapshot_over_stream<S: Read + Write>(
+    stream: &mut S,
+    role: &str,
+    token: &str,
+    capabilities: &[&str],
+) -> Result<Value, String> {
+    let mut seq_id = 1u32;
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "role": role,
+            "token": token,
+            "clientInstanceId": format!("lody-doctor-{}", std::process::id()),
+            "capabilities": capabilities,
+        }
+    });
+    send_rpc_json_frame(stream, &mut seq_id, &init_req)?;
+    let init_resp = read_rpc_response_for_id(stream, &Value::from(1))?;
+    if let Some(err) = init_resp.get("error") {
+        return Err(format!("initialize rejected: {err}"));
+    }
+
+    let initialized_note = json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "role": role,
+            "clientInstanceId": format!("lody-doctor-{}", std::process::id()),
+        }
+    });
+    send_rpc_json_frame(stream, &mut seq_id, &initialized_note)?;
+
+    let snap_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "daemon/debug-snapshot",
+        "params": {}
+    });
+    send_rpc_json_frame(stream, &mut seq_id, &snap_req)?;
+    let snap_resp = read_rpc_response_for_id(stream, &Value::from(2))?;
+    if let Some(err) = snap_resp.get("error") {
+        return Err(format!("daemon/debug-snapshot failed: {err}"));
+    }
+    snap_resp
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "daemon/debug-snapshot response missing result".to_string())
+}
+
+fn send_rpc_json_frame<W: Write>(
+    stream: &mut W,
+    seq_id: &mut u32,
+    body: &Value,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(body).map_err(|e| format!("encode rpc json: {e}"))?;
+    let frame = encode_wire_frame(WIRE_KIND_RPC_JSON, WIRE_FLAG_FIN, *seq_id, 0, &payload)?;
+    *seq_id = seq_id.saturating_add(1);
+    stream
+        .write_all(&frame)
+        .map_err(|e| format!("write frame failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush frame failed: {e}"))
+}
+
+fn send_close_frame<W: Write>(stream: &mut W) {
+    if let Ok(frame) = encode_wire_frame(WIRE_KIND_CLOSE, WIRE_FLAG_FIN, 0, 0, &[]) {
+        drop(stream.write_all(&frame));
+        drop(stream.flush());
+    }
+}
+
+fn encode_wire_frame(
+    kind: u8,
+    flags: u8,
+    seq_id: u32,
+    ack_id: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| "wire payload exceeds u32 frame limit".to_string())?;
+    let mut out = Vec::with_capacity(WIRE_HEADER_LEN + payload.len());
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(&seq_id.to_be_bytes());
+    out.extend_from_slice(&ack_id.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn read_rpc_response_for_id<S: Read + Write>(
+    stream: &mut S,
+    target_id: &Value,
+) -> Result<Value, String> {
+    let mut reassembling: Option<Vec<u8>> = None;
+    for _ in 0..256 {
+        let mut hdr = [0u8; WIRE_HEADER_LEN];
+        stream
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("read frame header failed: {e}"))?;
+        let kind = hdr[0];
+        let flags = hdr[1];
+        let header_len = u16::from_be_bytes([hdr[12], hdr[13]]) as usize;
+        let payload_len = u32::from_be_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]) as usize;
+        if header_len + payload_len > MAX_FRAME_BYTES {
+            return Err("received oversized wire frame from daemon".to_string());
+        }
+        if header_len > 0 {
+            let mut header_buf = vec![0u8; header_len];
+            stream
+                .read_exact(&mut header_buf)
+                .map_err(|e| format!("read frame metadata failed: {e}"))?;
+        }
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            stream
+                .read_exact(&mut payload)
+                .map_err(|e| format!("read frame payload failed: {e}"))?;
+        }
+        if kind == WIRE_KIND_PING {
+            if let Ok(pong) = encode_wire_frame(WIRE_KIND_PONG, WIRE_FLAG_FIN, 0, 0, &[]) {
+                drop(stream.write_all(&pong));
+                drop(stream.flush());
+            }
+            continue;
+        }
+        if kind == WIRE_KIND_CLOSE {
+            return Err("daemon closed connection before replying".to_string());
+        }
+        if kind != WIRE_KIND_RPC_JSON {
+            continue;
+        }
+        let full_payload = if (flags & WIRE_FLAG_CONTINUATION) != 0 {
+            match reassembling.as_mut() {
+                Some(buf) => {
+                    buf.extend_from_slice(&payload);
+                    if (flags & WIRE_FLAG_FIN) != 0 {
+                        reassembling.take().unwrap_or_default()
+                    } else {
+                        continue;
+                    }
+                }
+                None => return Err("unexpected continuation RPC frame".to_string()),
+            }
+        } else if (flags & WIRE_FLAG_FIN) == 0 {
+            reassembling = Some(payload);
+            continue;
+        } else {
+            payload
+        };
+
+        let val: Value = serde_json::from_slice(&full_payload)
+            .map_err(|e| format!("decode JSON-RPC payload failed: {e}"))?;
+        if val.get("id") == Some(target_id) {
+            return Ok(val);
+        }
+    }
+    Err("timed out waiting for matching JSON-RPC response".to_string())
+}
+
+fn inspect_lockfiles(
+    data_dir: &Path,
+    configured_endpoint: Option<&str>,
+    endpoint_reachable: bool,
+    app_server_pid_alive: Option<bool>,
+    daemon_live: bool,
+) -> Vec<Value> {
+    let mut candidates: Vec<(String, PathBuf, bool)> = vec![
+        (
+            "app_server".to_string(),
+            data_dir.join("app-server.lock"),
+            endpoint_reachable || app_server_pid_alive == Some(true),
+        ),
+        (
+            "daemon".to_string(),
+            data_dir.join("run").join("daemon.lock"),
+            daemon_live,
+        ),
+        (
+            "online_host".to_string(),
+            data_dir.join("locks").join("online-host.lock"),
+            daemon_live,
+        ),
+        (
+            "storage".to_string(),
+            data_dir.join("locks").join("storage.lock"),
+            daemon_live || endpoint_reachable,
+        ),
+    ];
+    if let Some(ep) = configured_endpoint
+        && !looks_like_windows_pipe(ep)
+    {
+        let sock_lock = PathBuf::from(format!("{ep}.lock"));
+        if !candidates.iter().any(|(_, p, _)| *p == sock_lock) {
+            candidates.push((
+                "socket".to_string(),
+                sock_lock,
+                endpoint_reachable || app_server_pid_alive == Some(true),
+            ));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .map(|(kind, path, owner_live)| {
+            let exists = path.exists();
+            let meta = if exists {
+                std::fs::metadata(&path).ok()
+            } else {
+                None
+            };
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ms = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_millis()).ok());
+            let stale = exists && !owner_live;
+            json!({
+                "kind": kind,
+                "path": path.display().to_string(),
+                "exists": exists,
+                "stale": stale,
+                "sizeBytes": size_bytes,
+                "modifiedMs": modified_ms,
+            })
+        })
+        .collect()
+}
+
+fn inspect_daemon_logs(log_dir: &Path) -> Value {
+    let mut files: Vec<(String, PathBuf, u64, Option<i64>, bool)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(log_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_jsonl = name.starts_with("daemon-")
+                && (name.ends_with(".jsonl") || name.contains(".jsonl."));
+            let is_text =
+                name.starts_with("daemon-") && (name.ends_with(".log") || name.contains(".log."));
+            if !is_jsonl && !is_text {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ms = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_millis()).ok());
+            files.push((name, path, size, modified_ms, is_jsonl));
+        }
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let latest_jsonl = files
+        .iter()
+        .find(|(name, _, _, _, is_jsonl)| *is_jsonl && name.ends_with(".jsonl"))
+        .map(|(_, path, _, _, _)| path.clone());
+    let latest_any = files.first().map(|(_, path, _, _, _)| path.clone());
+    let latest_path = latest_jsonl.clone().or(latest_any);
+
+    let recent_errors = latest_jsonl
+        .as_deref()
+        .map(extract_recent_jsonl_errors)
+        .unwrap_or_default();
+
+    let file_values: Vec<Value> = files
+        .into_iter()
+        .take(20)
+        .map(|(name, path, size, modified_ms, is_jsonl)| {
+            json!({
+                "name": name,
+                "path": path.display().to_string(),
+                "format": if is_jsonl { "jsonl" } else { "text" },
+                "sizeBytes": size,
+                "modifiedMs": modified_ms,
+            })
+        })
+        .collect();
+
+    json!({
+        "logDir": log_dir.display().to_string(),
+        "exists": log_dir.exists(),
+        "latestPath": latest_path.map(|p| p.display().to_string()),
+        "fileCount": file_values.len(),
+        "files": file_values,
+        "recentErrors": recent_errors,
+    })
+}
+
+fn extract_recent_jsonl_errors(path: &Path) -> Vec<Value> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    if len > MAX_LOG_TAIL_READ_BYTES as u64 {
+        let start = len - MAX_LOG_TAIL_READ_BYTES as u64;
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+    }
+    let mut raw = String::new();
+    if file.read_to_string(&mut raw).is_err() {
+        return Vec::new();
+    }
+
+    let mut excerpts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let level = parsed
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if level != "ERROR" && level != "WARN" {
+            continue;
+        }
+        let mut obj = Map::new();
+        if let Some(ts) = parsed.get("ts_ms").and_then(Value::as_i64) {
+            obj.insert("tsMs".to_string(), Value::from(ts));
+        }
+        obj.insert("level".to_string(), Value::String(level));
+        if let Some(target) = parsed.get("target").and_then(Value::as_str) {
+            obj.insert("target".to_string(), Value::String(redact_log_text(target)));
+        }
+        if let Some(fields) = parsed.get("fields").and_then(Value::as_object) {
+            if let Some(method) = fields.get("method").and_then(Value::as_str) {
+                obj.insert("method".to_string(), Value::String(redact_log_text(method)));
+            }
+            if let Some(ec) = fields.get("error_class").and_then(Value::as_str) {
+                obj.insert("errorClass".to_string(), Value::String(redact_log_text(ec)));
+            }
+            if let Some(code) = fields.get("error_code") {
+                obj.insert("errorCode".to_string(), code.clone());
+            }
+            if let Some(msg) = fields.get("message").and_then(Value::as_str) {
+                obj.insert("message".to_string(), Value::String(redact_log_text(msg)));
+            }
+        }
+        excerpts.push(Value::Object(obj));
+    }
+
+    if excerpts.len() > MAX_RECENT_LOG_EXCERPTS {
+        let start = excerpts.len() - MAX_RECENT_LOG_EXCERPTS;
+        excerpts.drain(0..start);
+    }
+    excerpts
+}
+
+fn inspect_sync_logs(sync_log_dir: &Path, now_ms: i64) -> Value {
+    let mut files: Vec<(String, PathBuf, u64, Option<i64>)> = Vec::new();
+    collect_sync_log_files_recursive(sync_log_dir, sync_log_dir, &mut files);
+    files.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+    let cutoff_ms = now_ms.saturating_sub(SEVEN_DAYS_MS);
+    let total_bytes: u64 = files.iter().map(|(_, _, sz, _)| *sz).sum();
+    let recent_7d_count = files
+        .iter()
+        .filter(|(_, _, _, m)| m.is_some_and(|ts| ts >= cutoff_ms))
+        .count();
+    let non_empty_count = files.iter().filter(|(_, _, sz, _)| *sz > 0).count();
+    let persisting = !files.is_empty() && non_empty_count > 0;
+
+    let file_entries: Vec<Value> = files
+        .iter()
+        .take(50)
+        .map(|(rel, _, sz, modified_ms)| {
+            json!({
+                "name": rel,
+                "sizeBytes": sz,
+                "modifiedMs": modified_ms,
+            })
+        })
+        .collect();
+
+    json!({
+        "syncLogDir": sync_log_dir.display().to_string(),
+        "exists": sync_log_dir.exists(),
+        "fileCount": files.len(),
+        "recent7dFileCount": recent_7d_count,
+        "totalBytes": total_bytes,
+        "persisting": persisting,
+        "files": file_entries,
+    })
+}
+
+fn collect_sync_log_files_recursive(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf, u64, Option<i64>)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_sync_log_files_recursive(base, &path, out);
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) {
+            continue;
+        }
+        let meta = std::fs::metadata(&path).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok());
+        let rel = path
+            .strip_prefix(base)
+            .map(|p| p.display().to_string())
+            .unwrap_or(name);
+        out.push((rel, path, size, modified_ms));
+    }
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        drop(pid);
+        false
+    }
+}
+
+fn print_human_report(report: &Value) {
+    let status = report
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let data_dir = report
+        .get("dataDir")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>");
+    println!("Lody Daemon Doctor: {}", status.to_ascii_uppercase());
+    println!("Data dir: {data_dir}");
+
+    if let Some(ep) = report.get("endpoint") {
+        let configured = ep
+            .get("configured")
+            .and_then(Value::as_str)
+            .unwrap_or("<none>");
+        let reachable = ep
+            .get("reachable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let transport = ep.get("transport").and_then(Value::as_str).unwrap_or("-");
+        println!("Endpoint: {configured} (transport={transport}, reachable={reachable})");
+        if let Some(err) = ep.get("error").and_then(Value::as_str) {
+            println!("  probe error: {err}");
+        }
+    }
+
+    if let Some(proc_info) = report.get("process") {
+        let app_pid = proc_info
+            .get("appServerPid")
+            .and_then(Value::as_u64)
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let daemon_live = proc_info
+            .get("daemonLive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!("Process: appServerPid={app_pid}, daemonLive={daemon_live}");
+    }
+
+    if let Some(locks) = report.get("locks").and_then(Value::as_array) {
+        let present: Vec<&Value> = locks
+            .iter()
+            .filter(|l| l.get("exists").and_then(Value::as_bool) == Some(true))
+            .collect();
+        if present.is_empty() {
+            println!("Lockfiles: none present");
+        } else {
+            println!("Lockfiles:");
+            for lock in present {
+                let kind = lock.get("kind").and_then(Value::as_str).unwrap_or("-");
+                let path = lock.get("path").and_then(Value::as_str).unwrap_or("-");
+                let stale = lock.get("stale").and_then(Value::as_bool).unwrap_or(false);
+                println!("  - [{kind}] {path} (stale={stale})");
+            }
+        }
+    }
+
+    if let Some(hint) = report.get("snapshotHint").and_then(Value::as_str) {
+        let st = report
+            .get("snapshotStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        println!("Live snapshot ({st}): {hint}");
+    }
+
+    if let Some(snap) = report.get("snapshot").filter(|v| !v.is_null()) {
+        let version = snap.get("version").and_then(Value::as_str).unwrap_or("-");
+        let pid = snap.get("pid").and_then(Value::as_u64).unwrap_or(0);
+        let uptime_ms = snap.get("uptimeMs").and_then(Value::as_u64).unwrap_or(0);
+        let epoch = snap
+            .get("activeHostEpoch")
+            .and_then(Value::as_u64)
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let agent_enabled = snap
+            .get("agentSubsystemEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let turns = snap
+            .get("activeAgentTurns")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        println!(
+            "Runtime: version={version}, pid={pid}, uptimeMs={uptime_ms}, activeHostEpoch={epoch}, agentSubsystemEnabled={agent_enabled}, activeAgentTurns={turns}"
+        );
+        if let Some(conns) = snap.get("activeConnections").and_then(Value::as_array) {
+            println!("Active connections ({}):", conns.len());
+            for conn in conns {
+                let id = conn.get("connId").and_then(Value::as_str).unwrap_or("-");
+                let role = conn.get("role").and_then(Value::as_str).unwrap_or("-");
+                let queued = conn
+                    .get("outboundQueuedBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let ack = conn.get("lastAckSeq").and_then(Value::as_u64).unwrap_or(0);
+                println!("  - {id} role={role} outboundQueuedBytes={queued} lastAckSeq={ack}");
+            }
+        }
+        if let Some(events) = snap.get("recentEvents").and_then(Value::as_array)
+            && !events.is_empty()
+        {
+            println!("Recent daemon diagnostic events ({}):", events.len());
+            for ev in events.iter().rev().take(5) {
+                let comp = ev.get("component").and_then(Value::as_str).unwrap_or("-");
+                let name = ev.get("event").and_then(Value::as_str).unwrap_or("-");
+                let summary = ev.get("summary").and_then(Value::as_str).unwrap_or("-");
+                println!("  - [{comp}] {name}: {summary}");
+            }
+        }
+    }
+
+    if let Some(logs) = report.get("logs") {
+        let log_dir = logs.get("logDir").and_then(Value::as_str).unwrap_or("-");
+        let latest = logs
+            .get("latestPath")
+            .and_then(Value::as_str)
+            .unwrap_or("<none>");
+        let count = logs.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
+        println!("Daemon logs ({log_dir}): files={count}, latest={latest}");
+        if let Some(errors) = logs.get("recentErrors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            println!("Recent log WARN/ERROR excerpts ({}):", errors.len());
+            for err in errors {
+                let lvl = err.get("level").and_then(Value::as_str).unwrap_or("-");
+                let msg = err.get("message").and_then(Value::as_str).unwrap_or("-");
+                println!("  - [{lvl}] {msg}");
+            }
+        }
+    }
+
+    if let Some(sync) = report.get("syncLogs") {
+        let dir = sync
+            .get("syncLogDir")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let count = sync.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
+        let total_bytes = sync.get("totalBytes").and_then(Value::as_u64).unwrap_or(0);
+        let persisting = sync
+            .get("persisting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!(
+            "Sync logs ({dir}): files={count}, totalBytes={total_bytes}, persisting={persisting}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "lody-doctor-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            drop(std::fs::remove_dir_all(&path));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.path));
+        }
+    }
+
+    #[test]
+    fn extract_global_log_level_handles_both_forms() {
+        let args = vec![
+            "--log-level".to_string(),
+            "debug".to_string(),
+            "doctor".to_string(),
+            "--daemon".to_string(),
+            "--json".to_string(),
+        ];
+        let (lvl, rest) = extract_global_log_level(&args).expect("parse");
+        assert_eq!(lvl.as_deref(), Some("debug"));
+        assert_eq!(rest, vec!["doctor", "--daemon", "--json"]);
+
+        let args_eq = vec![
+            "doctor".to_string(),
+            "--log-level=warn".to_string(),
+            "--daemon".to_string(),
+        ];
+        let (lvl2, rest2) = extract_global_log_level(&args_eq).expect("parse eq");
+        assert_eq!(lvl2.as_deref(), Some("warn"));
+        assert_eq!(rest2, vec!["doctor", "--daemon"]);
+    }
+
+    #[test]
+    fn parse_doctor_args_validates_daemon_and_json_flags() {
+        let missing = vec!["doctor".to_string()];
+        assert!(parse_doctor_args(&missing).expect("some").is_err());
+
+        let valid = vec![
+            "doctor".to_string(),
+            "--daemon".to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(
+            parse_doctor_args(&valid),
+            Some(Ok(DoctorAction::RunDaemon { json: true }))
+        );
+        assert!(parse_doctor_args(&["status".to_string()]).is_none());
+        drop(TempDirGuard::new("unit-smoke"));
+    }
+}

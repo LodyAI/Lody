@@ -1,0 +1,68 @@
+use lody_ports::{PortError, PortErrorKind};
+use loro_repo_client::ClientError;
+use loro_repo_client::loro_repo_types::{RepoError, RoostErrorKind};
+
+/// Maps a [`loro_repo_client::ClientError`] into a domain [`PortError`].
+pub(crate) fn map_client_err(err: ClientError) -> PortError {
+    match err {
+        ClientError::Closed => PortError::new(PortErrorKind::Unavailable, "repo client closed"),
+        ClientError::Rejected(msg) => PortError::new(PortErrorKind::Unavailable, msg),
+        ClientError::Indeterminate(msg) => PortError::new(PortErrorKind::Unavailable, msg),
+        ClientError::Rpc(repo_err) => map_repo_err(repo_err),
+    }
+}
+
+fn map_repo_err(err: RepoError) -> PortError {
+    match err {
+        RepoError::RoomNotFound(room) => {
+            PortError::new(PortErrorKind::NotFound, format!("room not found: {room:?}"))
+        }
+        RepoError::EncryptionPolicyMismatch(msg)
+        | RepoError::CryptoAuthFailed(msg)
+        | RepoError::ProtectionBlocked { message: msg, .. } => {
+            PortError::new(PortErrorKind::Forbidden, msg)
+        }
+        RepoError::InvalidPatch(msg) | RepoError::InvalidQuery(msg) => {
+            PortError::new(PortErrorKind::InvalidInput, msg)
+        }
+        RepoError::PreconditionFailed { expected, actual } => PortError::new(
+            PortErrorKind::Conflict,
+            format!(
+                "precondition failed: expected {}, actual {}",
+                expected.0, actual.0
+            ),
+        ),
+        RepoError::WriterNotBound { namespace, writer } => PortError::new(
+            PortErrorKind::Conflict,
+            format!("writer '{writer}' is not bound in namespace '{namespace}'"),
+        ),
+        RepoError::EngineHandingOff => {
+            PortError::new(PortErrorKind::Unavailable, "repo engine is handing off")
+        }
+        RepoError::Suspended => PortError::new(PortErrorKind::Unavailable, "repo engine suspended"),
+        RepoError::ReceiveHalted { namespace } => PortError::new(
+            PortErrorKind::Unavailable,
+            format!("receiving halted for workspace '{namespace}'"),
+        ),
+        RepoError::RoostError { kind, message } => {
+            let port_kind = match kind {
+                RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed => {
+                    PortErrorKind::Conflict
+                }
+                RoostErrorKind::Pending => PortErrorKind::Unavailable,
+                RoostErrorKind::Unauthorized => PortErrorKind::Forbidden,
+                RoostErrorKind::Invalid => PortErrorKind::InvalidInput,
+            };
+            PortError::new(port_kind, message)
+        }
+        RepoError::Unsupported(msg) | RepoError::UnsupportedAnalyzer(msg) => {
+            PortError::new(PortErrorKind::CapabilityUnavailable, msg)
+        }
+        RepoError::BudgetExceeded(msg)
+        | RepoError::CursorStale(msg)
+        | RepoError::Cancelled(msg) => PortError::new(PortErrorKind::Conflict, msg),
+        RepoError::Storage(msg) | RepoError::Protocol(msg) => {
+            PortError::new(PortErrorKind::Internal, msg)
+        }
+    }
+}

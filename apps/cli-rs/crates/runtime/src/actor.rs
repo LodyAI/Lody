@@ -1,0 +1,1843 @@
+use crate::finalize_runner::{
+    FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
+    run_finalization_pipeline, trace_kernel_step,
+};
+use crate::session_history_sink::{
+    BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
+    ToolCallDetailInput,
+};
+use crate::{DaemonDependencies, McpStdioMountBuilder};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_app::McpHttpEndpointConfig;
+use lody_kernel::{
+    ChildRejectReason, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS,
+    DelegatedReceipt, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
+    NativeSessionActivity, SessionPhase, SessionState, SteerOutcome, TurnOutcome, TurnSourceKind,
+    TurnTerminalReason, WarmAgentHandle, plan_delegated_receipt, step,
+};
+use lody_ports::{
+    AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
+    AdmittedTurnInput, ClockPort, CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope,
+    HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId, McpHttpHeader, McpServerMount,
+    McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
+    SteerVerdict, SubmissionStage, TurnId, UserId, WorkspaceId, WorktreeLease,
+};
+use lody_telemetry::{
+    ParityTraceEvent, ResultObserveExt as _, ResultOpaqueObserveExt as _, emit_parity_event,
+    session_turn_span,
+};
+use parking_lot::{Mutex, RwLock};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::AbortHandle;
+use tokio::time::MissedTickBehavior;
+
+const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
+const PRESENCE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const SUMMARY_PREVIEW_MAX_CHARS: usize = 1000;
+
+#[derive(Clone)]
+pub struct ParentDelegationTarget {
+    pub parent_handle: SessionHandle,
+    pub parent_session_id: SessionId,
+    pub operation_id: String,
+    pub source_turn_id: Option<TurnId>,
+}
+
+pub struct ChildAdmissionGrant {
+    pub child_depth: u8,
+    pub inherited_custom_acp: Option<CustomCommandSpec>,
+    pub inherited_project_root: Option<PathBuf>,
+    pub active_turn_id: Option<TurnId>,
+}
+
+pub enum ControlCommand {
+    Cancel {
+        pause_inbox: bool,
+        reply: oneshot::Sender<()>,
+    },
+    ReplyPermission {
+        decision: PermissionDecision,
+        reply: oneshot::Sender<()>,
+    },
+    Steer {
+        invocation: FrozenTurnInvocation,
+        reply: oneshot::Sender<PortResult<SteerVerdict>>,
+    },
+    AdmitChildDelegation {
+        child_session_id: String,
+        reply: oneshot::Sender<Result<ChildAdmissionGrant, ChildRejectReason>>,
+    },
+    Archive {
+        reply: oneshot::Sender<PortResult<()>>,
+    },
+    InspectPhase {
+        reply: oneshot::Sender<SessionPhase>,
+    },
+    InspectStatus {
+        now_ms: u64,
+        reply: oneshot::Sender<(SessionPhase, bool)>,
+    },
+    InspectWorkdir {
+        reply: oneshot::Sender<Option<PathBuf>>,
+    },
+    InspectDrivingUser {
+        reply: oneshot::Sender<Option<UserId>>,
+    },
+    InspectInboxPaused {
+        reply: oneshot::Sender<bool>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+enum ActorEvent {
+    WakeInbox,
+    Kernel(KernelEvent),
+    PrepareCompleted {
+        generation: Generation,
+        adapter_id: String,
+        mcp_selection_digest: String,
+        spawn_spec: AcpSpawnSpec,
+        active_generation: Arc<AtomicU64>,
+        result: PortResult<Box<dyn AcpSessionPort>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct SessionHandle {
+    control_tx: mpsc::Sender<ControlCommand>,
+    event_tx: mpsc::Sender<ActorEvent>,
+}
+
+impl SessionHandle {
+    pub async fn wake_inbox(&self) -> PortResult<()> {
+        self.event_tx
+            .send(ActorEvent::WakeInbox)
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))
+    }
+
+    pub async fn send_event(&self, event: KernelEvent) -> PortResult<()> {
+        self.event_tx
+            .send(ActorEvent::Kernel(event))
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))
+    }
+
+    pub fn try_send_event(&self, event: KernelEvent) -> PortResult<()> {
+        self.event_tx
+            .try_send(ActorEvent::Kernel(event))
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session event queue full"))
+    }
+
+    pub async fn cancel(&self, pause_inbox: bool) -> PortResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::Cancel {
+                pause_inbox,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await.log_trace_if_err("actor.cancel_reply");
+        Ok(())
+    }
+
+    pub async fn reply_permission(&self, decision: PermissionDecision) -> PortResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::ReplyPermission {
+                decision,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await.log_trace_if_err("actor.reply_permission_ack");
+        Ok(())
+    }
+
+    pub async fn steer(&self, invocation: FrozenTurnInvocation) -> PortResult<SteerVerdict> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::Steer {
+                invocation,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await.map_err(|_| {
+            PortError::new(PortErrorKind::Unavailable, "session actor dropped reply")
+        })?
+    }
+
+    pub async fn admit_child_delegation(
+        &self,
+        child_session_id: String,
+    ) -> PortResult<Result<ChildAdmissionGrant, ChildRejectReason>> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::AdmitChildDelegation {
+                child_session_id,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn archive(&self) -> PortResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::Archive { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await.map_err(|_| {
+            PortError::new(PortErrorKind::Unavailable, "session actor dropped reply")
+        })?
+    }
+
+    pub async fn inspect_phase(&self) -> PortResult<SessionPhase> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectPhase { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn inspect_status(&self, now_ms: u64) -> PortResult<(SessionPhase, bool)> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectStatus { now_ms, reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn inspect_workdir(&self) -> PortResult<Option<PathBuf>> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectWorkdir { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn inspect_driving_user(&self) -> PortResult<Option<UserId>> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectDrivingUser { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn inspect_inbox_paused(&self) -> PortResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectInboxPaused { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .control_tx
+            .send(ControlCommand::Shutdown { reply: tx })
+            .await
+            .is_ok()
+        {
+            rx.await.log_trace_if_err("actor.shutdown_reply");
+        }
+    }
+}
+
+pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
+    for opt in options {
+        if let Some(ts) = opt
+            .get("autoResolveAt")
+            .or_else(|| opt.pointer("/_meta/autoResolveAt"))
+            .and_then(Value::as_u64)
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+struct ActorAcpSink {
+    event_tx: mpsc::Sender<ActorEvent>,
+    active_generation: Arc<AtomicU64>,
+    clock: Arc<dyn ClockPort>,
+    prompt_in_flight: Arc<AtomicBool>,
+}
+
+impl AcpEventSink for ActorAcpSink {
+    fn on_acp_event(&self, event: AcpInboundEvent) {
+        let generation = Generation(self.active_generation.load(Ordering::SeqCst));
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let mapped = match event {
+            AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
+                generation,
+                text,
+                observed_at_ms: now_ms,
+            }),
+            AcpInboundEvent::ThoughtChunk { text } => Some(KernelEvent::AgentThoughtChunk {
+                generation,
+                text,
+                observed_at_ms: now_ms,
+            }),
+            AcpInboundEvent::ToolStatus {
+                tool_call_id,
+                title,
+                status,
+            } => Some(KernelEvent::AgentToolStatus {
+                generation,
+                tool_call_id,
+                title,
+                status,
+            }),
+            AcpInboundEvent::ToolCallDetail {
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+            } => Some(KernelEvent::AgentToolCallDetail {
+                generation,
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+                observed_at_ms: now_ms,
+            }),
+            AcpInboundEvent::PlanUpdated { entries } => Some(KernelEvent::AgentPlanUpdated {
+                generation,
+                entries,
+                observed_at_ms: now_ms,
+            }),
+            AcpInboundEvent::PermissionRequest {
+                request_id,
+                tool_call_id,
+                ..
+            } => Some(KernelEvent::AgentRequestedPermission {
+                generation,
+                request_id,
+                tool_call_id,
+                requested_at_ms: now_ms,
+                auto_resolve_at_ms: None,
+            }),
+            AcpInboundEvent::PermissionOptions {
+                request_id,
+                tool_call_id,
+                options,
+                ..
+            } => Some(KernelEvent::AgentRequestedPermission {
+                generation,
+                request_id,
+                tool_call_id,
+                requested_at_ms: now_ms,
+                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options),
+            }),
+            AcpInboundEvent::SessionActivity { activity } => {
+                let mapped_act = match activity {
+                    AcpNativeActivity::Idle => NativeSessionActivity::Idle,
+                    AcpNativeActivity::Running => NativeSessionActivity::Running,
+                    AcpNativeActivity::Background => NativeSessionActivity::Background,
+                };
+                Some(KernelEvent::AgentNativeActivityUpdated {
+                    generation,
+                    activity: mapped_act,
+                })
+            }
+            AcpInboundEvent::PromptFinished { .. } => {
+                self.prompt_in_flight.store(false, Ordering::SeqCst);
+                Some(KernelEvent::AgentPromptFinished { generation })
+            }
+            AcpInboundEvent::PromptFailed { message } => {
+                self.prompt_in_flight.store(false, Ordering::SeqCst);
+                Some(KernelEvent::AgentCrashed {
+                    generation,
+                    code: message,
+                })
+            }
+            AcpInboundEvent::ProcessExited {
+                exit_code,
+                prompt_was_in_flight,
+            } => {
+                let was_in_flight =
+                    self.prompt_in_flight.swap(false, Ordering::SeqCst) || prompt_was_in_flight;
+                if was_in_flight {
+                    Some(KernelEvent::AgentCrashed {
+                        generation,
+                        code: format!("exit_{}", exit_code.unwrap_or(-1)),
+                    })
+                } else {
+                    Some(KernelEvent::NativeWorkProcessExited {
+                        generation,
+                        exit_code,
+                    })
+                }
+            }
+        };
+        if let Some(ev) = mapped {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                match self.event_tx.try_send(ActorEvent::Kernel(ev)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                        let tx = self.event_tx.clone();
+                        handle.spawn(async move {
+                            tx.send(msg)
+                                .await
+                                .log_debug_if_err("actor.acp_event_send_async");
+                        });
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        lody_telemetry::tracing::debug!("actor.acp_event_send_closed");
+                    }
+                }
+            } else {
+                self.event_tx
+                    .blocking_send(ActorEvent::Kernel(ev))
+                    .log_debug_if_err("actor.acp_event_send");
+            }
+        }
+    }
+}
+
+pub struct SessionSpawnOptions {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub workspace_encrypted: bool,
+    pub depth: u8,
+    pub local_project_id: Option<LocalProjectId>,
+    pub project_root: Option<PathBuf>,
+    pub base_branch: Option<String>,
+    pub use_worktree: bool,
+    pub custom_acp: Option<CustomCommandSpec>,
+    pub parent_delegation: Option<ParentDelegationTarget>,
+    pub settling_timeout: Duration,
+    pub permission_timeout: Duration,
+    pub cancel_drain_timeout: Duration,
+    pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
+}
+
+struct LiveAgentSlot {
+    instance_id: String,
+    active_generation: Arc<AtomicU64>,
+    prompt_in_flight: Arc<AtomicBool>,
+    port: Box<dyn AcpSessionPort>,
+}
+
+struct PendingNativeWork {
+    outcome: TurnOutcome,
+    reason: TurnTerminalReason,
+}
+
+struct SessionActor {
+    opts: SessionSpawnOptions,
+    deps: Arc<DaemonDependencies>,
+    mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
+    mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    acp_start_semaphore: Arc<Semaphore>,
+    state: SessionState,
+    live_agent: Option<LiveAgentSlot>,
+    last_acp_archive_target: Option<(AcpSpawnSpec, String)>,
+    prepare_abort: Option<AbortHandle>,
+    worktree_lease: Option<WorktreeLease>,
+    active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
+    history_sink: Arc<PortHistorySink>,
+    cancel_signal: AtomicBool,
+    cancel_drain_deadline_ms: Option<u64>,
+    pending_cancel_replies: Vec<oneshot::Sender<()>>,
+    pending_native_work: Option<PendingNativeWork>,
+    event_tx: mpsc::Sender<ActorEvent>,
+    control_rx: mpsc::Receiver<ControlCommand>,
+    event_rx: mpsc::Receiver<ActorEvent>,
+    next_agent_seq: u64,
+}
+
+pub fn spawn_session_actor(
+    opts: SessionSpawnOptions,
+    deps: Arc<DaemonDependencies>,
+    mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
+    mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    acp_start_semaphore: Arc<Semaphore>,
+) -> SessionHandle {
+    let (control_tx, control_rx) = mpsc::channel(64);
+    let (event_tx, event_rx) = mpsc::channel(512);
+    let mut state = SessionState::new(
+        opts.session_id.0.clone(),
+        opts.workspace_encrypted,
+        opts.depth,
+    );
+    let perm_ms =
+        u64::try_from(opts.permission_timeout.as_millis()).unwrap_or(DEFAULT_PERMISSION_TIMEOUT_MS);
+    state.permission_timeout_ms = perm_ms;
+    state.has_worktree_or_project = opts.use_worktree || opts.project_root.is_some();
+    let active_turn = Arc::new(Mutex::new(None));
+    let history_sink = Arc::new(PortHistorySink::new(
+        Arc::clone(&deps),
+        opts.workspace_id.clone(),
+        opts.session_id.clone(),
+        Arc::clone(&active_turn),
+    ));
+
+    let actor = SessionActor {
+        opts,
+        deps,
+        mcp_endpoint,
+        mcp_stdio_mount_builder,
+        acp_start_semaphore,
+        state,
+        live_agent: None,
+        last_acp_archive_target: None,
+        prepare_abort: None,
+        worktree_lease: None,
+        active_turn,
+        history_sink,
+        cancel_signal: AtomicBool::new(false),
+        cancel_drain_deadline_ms: None,
+        pending_cancel_replies: Vec::new(),
+        pending_native_work: None,
+        event_tx: event_tx.clone(),
+        control_rx,
+        event_rx,
+        next_agent_seq: 0,
+    };
+
+    tokio::spawn(actor.run());
+    SessionHandle {
+        control_tx,
+        event_tx,
+    }
+}
+
+fn check_user_turn_durable_or_unwired(
+    deps: &DaemonDependencies,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> bool {
+    match deps
+        .history
+        .is_user_turn_durable(workspace_id, session_id, turn_id)
+    {
+        Ok(durable) => durable,
+        Err(err) => err.kind == PortErrorKind::Unavailable,
+    }
+}
+
+fn extract_turn_summary_preview(record: &HistoryTurnRecord, fallback: &str) -> String {
+    let mut joined = String::new();
+    for block in &record.assistant_blocks {
+        if let HistoryBlock::Text { text } = block {
+            joined.push_str(text);
+        }
+    }
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    trimmed.chars().take(SUMMARY_PREVIEW_MAX_CHARS).collect()
+}
+
+fn active_turn_id_of_state(state: &SessionState) -> Option<&str> {
+    match &state.phase {
+        SessionPhase::Preparing { invocation, .. } => Some(invocation.turn_id.as_str()),
+        SessionPhase::Running(r) => Some(r.invocation.turn_id.as_str()),
+        SessionPhase::Settling { invocation, .. } => Some(invocation.turn_id.as_str()),
+        SessionPhase::Idle {
+            retained_turn: Some(r),
+            ..
+        } => Some(r.invocation.turn_id.as_str()),
+        _ => None,
+    }
+}
+
+impl SessionActor {
+    fn has_dirty_turn(&self) -> bool {
+        self.active_turn.lock().as_ref().is_some_and(|b| b.dirty)
+    }
+
+    fn flush_active_turn(&mut self) -> bool {
+        self.history_sink.flush_sync()
+    }
+
+    fn abort_pending_prepare(&mut self) {
+        if let Some(abort) = self.prepare_abort.take() {
+            abort.abort();
+        }
+    }
+
+    fn active_or_retained_turn_id(&self) -> Option<TurnId> {
+        active_turn_id_of_state(&self.state).map(|id| TurnId(id.to_string()))
+    }
+
+    fn has_pending_late_activity_timer(&self) -> bool {
+        matches!(
+            &self.state.phase,
+            SessionPhase::Idle {
+                retained_turn: Some(retained),
+                ..
+            } if retained.late_activity_until_ms.is_some()
+        )
+    }
+
+    fn next_deadline_sleep(&self) -> Option<(u64, bool)> {
+        let perm_dl = self.state.earliest_permission_deadline_ms();
+        let cancel_dl = self.cancel_drain_deadline_ms;
+        match (perm_dl, cancel_dl) {
+            (Some(p), Some(c)) => {
+                if c <= p {
+                    Some((c, true))
+                } else {
+                    Some((p, false))
+                }
+            }
+            (Some(p), None) => Some((p, false)),
+            (None, Some(c)) => Some((c, true)),
+            (None, None) => None,
+        }
+    }
+
+    fn resolve_cancel_waiters_if_idle(&mut self) {
+        if !self.state.is_busy() && !self.pending_cancel_replies.is_empty() {
+            self.cancel_drain_deadline_ms = None;
+            for reply in self.pending_cancel_replies.drain(..) {
+                reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+            }
+        }
+    }
+
+    async fn run(mut self) {
+        let mut flush_interval = tokio::time::interval(STREAM_FLUSH_INTERVAL);
+        flush_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        flush_interval.tick().await;
+
+        let mut presence_interval = tokio::time::interval(PRESENCE_RECONCILE_INTERVAL);
+        presence_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        presence_interval.tick().await;
+
+        loop {
+            let dirty = self.has_dirty_turn();
+            let late_timer = self.has_pending_late_activity_timer();
+            let deadline = self.next_deadline_sleep();
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            let deadline_dur = deadline
+                .map(|(dl, _)| Duration::from_millis(dl.saturating_sub(now_ms)))
+                .unwrap_or(Duration::from_secs(86_400));
+
+            tokio::select! {
+                biased;
+                ctrl = self.control_rx.recv() => {
+                    match ctrl {
+                        Some(cmd) => {
+                            if self.handle_control(cmd).await {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                ev = self.event_rx.recv() => {
+                    match ev {
+                        Some(actor_ev) => self.handle_actor_event(actor_ev).await,
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(deadline_dur), if deadline.is_some() => {
+                    if let Some((dl_ms, is_cancel_drain)) = deadline {
+                        if is_cancel_drain {
+                            self.cancel_drain_deadline_ms = None;
+                            if let SessionPhase::Running(ref running) = self.state.phase {
+                                let active_gen = running.generation;
+                                self.process_event_loop(KernelEvent::CancelDrainTimedOut { generation: active_gen }).await;
+                            }
+                        } else {
+                            let effective_now = dl_ms.max(self.deps.clock.now_epoch_ms().as_u64());
+                            self.process_event_loop(KernelEvent::AdvanceClock { now_ms: effective_now }).await;
+                        }
+                        self.maybe_claim_from_durable_inbox().await;
+                    }
+                }
+                _ = flush_interval.tick(), if dirty => {
+                    self.flush_active_turn();
+                }
+                _ = presence_interval.tick(), if late_timer => {
+                    self.process_event_loop(KernelEvent::AdvanceClock {
+                        now_ms: self.deps.clock.now_epoch_ms().as_u64(),
+                    })
+                    .await;
+                    self.maybe_claim_from_durable_inbox().await;
+                }
+            }
+            self.resolve_cancel_waiters_if_idle();
+        }
+        self.flush_active_turn();
+        self.cleanup_resources();
+    }
+
+    async fn handle_actor_event(&mut self, actor_ev: ActorEvent) {
+        match actor_ev {
+            ActorEvent::WakeInbox => {
+                self.maybe_claim_from_durable_inbox().await;
+            }
+            ActorEvent::Kernel(ev) => {
+                self.process_event_loop(ev).await;
+                self.maybe_claim_from_durable_inbox().await;
+            }
+            ActorEvent::PrepareCompleted {
+                generation,
+                adapter_id,
+                mcp_selection_digest,
+                spawn_spec,
+                active_generation,
+                result,
+            } => {
+                self.prepare_abort = None;
+                let expected = matches!(
+                    &self.state.phase,
+                    SessionPhase::Preparing { generation: g, .. } if *g == generation
+                );
+                if !expected {
+                    if let Ok(stale_port) = result {
+                        stale_port
+                            .terminate()
+                            .log_debug_if_err("actor.terminate_stale_prepare");
+                    }
+                    return;
+                }
+                match result {
+                    Ok(port) => {
+                        self.next_agent_seq += 1;
+                        let instance_id = format!("agent-{}", self.next_agent_seq);
+                        let advertises_session_activity = port.advertises_session_activity();
+                        let native_sid = port.acp_session_id().to_string();
+                        self.last_acp_archive_target = Some((spawn_spec, native_sid));
+                        let handle = WarmAgentHandle {
+                            agent_instance_id: instance_id.clone(),
+                            adapter_id,
+                            mcp_selection_digest,
+                            owner_user_id: self.state.default_requester_user_id.clone(),
+                            advertises_session_activity,
+                        };
+                        self.live_agent = Some(LiveAgentSlot {
+                            instance_id,
+                            active_generation,
+                            prompt_in_flight: Arc::new(AtomicBool::new(false)),
+                            port,
+                        });
+                        self.process_event_loop(KernelEvent::AgentPrepared {
+                            generation,
+                            agent: handle,
+                        })
+                        .await;
+                    }
+                    Err(err) => {
+                        self.process_event_loop(KernelEvent::AgentPrepareFailed {
+                            generation,
+                            code: err.message,
+                        })
+                        .await;
+                    }
+                }
+                self.maybe_claim_from_durable_inbox().await;
+            }
+        }
+    }
+
+    async fn maybe_claim_from_durable_inbox(&mut self) {
+        if let Ok(ended_claims) = self
+            .deps
+            .inbox
+            .find_ended_active_claims(&self.opts.workspace_id, &self.opts.session_id)
+        {
+            for tid in ended_claims {
+                self.process_event_loop(KernelEvent::ReconcileEndedInboxClaim { turn_id: tid.0 })
+                    .await;
+            }
+        }
+
+        if !matches!(self.state.phase, SessionPhase::Idle { .. }) || self.has_dirty_turn() {
+            return;
+        }
+        let Ok(Some(admitted)) = self
+            .deps
+            .inbox
+            .claim_next_runnable(&self.opts.workspace_id, &self.opts.session_id)
+        else {
+            return;
+        };
+
+        if let Some(custom) = admitted.custom_acp.clone() {
+            self.opts.custom_acp = Some(custom);
+        }
+
+        {
+            let mut guard = self.active_turn.lock();
+            *guard = Some(BufferedPortTurn {
+                record: HistoryTurnRecord {
+                    turn_id: admitted.turn_id.clone(),
+                    author_user_id: Some(admitted.verified_requester.clone()),
+                    user_prompt: admitted.prompt_text.clone(),
+                    assistant_blocks: Vec::new(),
+                    outcome: None,
+                },
+                dirty: false,
+                unflushed_bytes: 0,
+            });
+        }
+
+        if check_user_turn_durable_or_unwired(
+            &self.deps,
+            &self.opts.workspace_id,
+            &self.opts.session_id,
+            &admitted.turn_id,
+        ) {
+            self.state
+                .durable_user_turn_ids
+                .insert(admitted.turn_id.0.clone());
+        }
+
+        let source = match admitted.category {
+            InboxCategory::Human => TurnSourceKind::Human,
+            InboxCategory::DelegatedReceiptBatch => TurnSourceKind::DelegatedReceiptBatch,
+            InboxCategory::Schedule => TurnSourceKind::Schedule,
+            InboxCategory::Automation => TurnSourceKind::HostAutomation,
+        };
+        let effective_adapter_id = if admitted.adapter_id == "default" {
+            if self.opts.custom_acp.is_some() {
+                "custom".to_string()
+            } else if !self.state.default_adapter_id.is_empty() {
+                self.state.default_adapter_id.clone()
+            } else {
+                admitted.adapter_id
+            }
+        } else {
+            admitted.adapter_id
+        };
+        let from_inbox = !matches!(
+            source,
+            TurnSourceKind::Human | TurnSourceKind::AgentDelegationChat
+        );
+        let invocation = FrozenTurnInvocation {
+            turn_id: admitted.turn_id.0,
+            requester_user_id: admitted.verified_requester.0,
+            prompt_text: admitted.prompt_text,
+            source,
+            adapter_id: effective_adapter_id,
+            mcp_selection_digest: "default".to_string(),
+            signed_intent_verified: admitted.signed_intent_verified,
+            from_inbox,
+        };
+        self.process_event_loop(KernelEvent::SubmitInput { invocation })
+            .await;
+    }
+
+    async fn handle_control(&mut self, cmd: ControlCommand) -> bool {
+        match cmd {
+            ControlCommand::Cancel { pause_inbox, reply } => {
+                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.abort_pending_prepare();
+                self.deps
+                    .inbox
+                    .set_inbox_paused(&self.opts.workspace_id, &self.opts.session_id, pause_inbox)
+                    .log_warn_if_err("actor.set_inbox_paused");
+                self.process_event_loop(KernelEvent::CancelRequested {
+                    pause_inbox,
+                    marker: None,
+                })
+                .await;
+                self.flush_active_turn();
+                if self.state.is_busy() {
+                    if matches!(self.state.phase, SessionPhase::Running(_))
+                        && self.cancel_drain_deadline_ms.is_none()
+                    {
+                        let drain_ms = u64::try_from(self.opts.cancel_drain_timeout.as_millis())
+                            .unwrap_or(DEFAULT_CANCEL_DRAIN_TIMEOUT_MS);
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        self.cancel_drain_deadline_ms = Some(now_ms.saturating_add(drain_ms));
+                    }
+                    self.pending_cancel_replies.push(reply);
+                } else {
+                    self.maybe_claim_from_durable_inbox().await;
+                    reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+                }
+                false
+            }
+            ControlCommand::ReplyPermission { decision, reply } => {
+                let turn_id = active_turn_id_of_state(&self.state)
+                    .unwrap_or("")
+                    .to_string();
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .resolve_permission_outcome(
+                        &turn_id,
+                        "",
+                        &decision.request_id,
+                        None,
+                        &[],
+                        decision.selected_option_id.as_deref(),
+                        decision.cancelled,
+                        now_ms,
+                    )
+                    .await;
+                self.process_event_loop(KernelEvent::UserRepliedPermission {
+                    request_id: decision.request_id,
+                    selected_option_id: decision.selected_option_id,
+                    cancelled: decision.cancelled,
+                })
+                .await;
+                reply
+                    .send(())
+                    .log_trace_opaque("actor.permission_reply_send");
+                false
+            }
+            ControlCommand::Steer { invocation, reply } => {
+                let res = self.execute_steer(invocation).await;
+                reply.send(res).log_trace_opaque("actor.steer_reply_send");
+                false
+            }
+            ControlCommand::AdmitChildDelegation {
+                child_session_id,
+                reply,
+            } => {
+                let active_turn_id = self.active_or_retained_turn_id();
+                let (next_state, actions) = self.step_with_trace(
+                    KernelEvent::RequestChildSessionCreate { child_session_id },
+                    "admit_child_delegation",
+                );
+                self.state = next_state;
+
+                let mut result = Err(ChildRejectReason::MaxDepthExceeded);
+                for action in actions {
+                    match action {
+                        KernelAction::ChildSessionAdmitted { child_depth, .. } => {
+                            result = Ok(ChildAdmissionGrant {
+                                child_depth,
+                                inherited_custom_acp: self.opts.custom_acp.clone(),
+                                inherited_project_root: self.current_workdir(),
+                                active_turn_id: active_turn_id.clone(),
+                            });
+                        }
+                        KernelAction::ChildSessionRejected { reason, .. } => {
+                            result = Err(reason);
+                        }
+                        _ => {}
+                    }
+                }
+                reply
+                    .send(result)
+                    .log_trace_opaque("actor.child_delegation_reply_send");
+                false
+            }
+            ControlCommand::Archive { reply } => {
+                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.abort_pending_prepare();
+                self.process_event_loop(KernelEvent::ArchiveRequested).await;
+                self.flush_active_turn();
+                self.cleanup_resources();
+                if let Some((spec, native_sid)) = self.last_acp_archive_target.take() {
+                    let deps_for_arch = Arc::clone(&self.deps);
+                    if let Some(res) = tokio::task::spawn_blocking(move || {
+                        deps_for_arch
+                            .acp
+                            .set_session_archived(&spec, &native_sid, true)
+                    })
+                    .await
+                    .warn_on_err("actor.acp_archive_join")
+                    {
+                        res.log_debug_if_err("actor.acp_set_session_archived");
+                    }
+                }
+                let res = self.release_worktree_if_held();
+                reply.send(res).log_trace_opaque("actor.archive_reply_send");
+                true
+            }
+            ControlCommand::InspectPhase { reply } => {
+                reply
+                    .send(self.state.phase.clone())
+                    .log_trace_opaque("actor.inspect_phase_send");
+                false
+            }
+            ControlCommand::InspectStatus { now_ms, reply } => {
+                let live_out_of_turn = self.state.has_live_out_of_turn_work(now_ms);
+                reply
+                    .send((self.state.phase.clone(), live_out_of_turn))
+                    .log_trace_opaque("actor.inspect_status_send");
+                false
+            }
+            ControlCommand::InspectWorkdir { reply } => {
+                reply
+                    .send(self.current_workdir())
+                    .log_trace_opaque("actor.inspect_workdir_send");
+                false
+            }
+            ControlCommand::InspectDrivingUser { reply } => {
+                let uid = (!self.state.default_requester_user_id.is_empty())
+                    .then(|| UserId(self.state.default_requester_user_id.clone()));
+                reply
+                    .send(uid)
+                    .log_trace_opaque("actor.inspect_driving_user_send");
+                false
+            }
+            ControlCommand::InspectInboxPaused { reply } => {
+                reply
+                    .send(self.state.inbox.paused)
+                    .log_trace_opaque("actor.inspect_inbox_paused_send");
+                false
+            }
+            ControlCommand::Shutdown { reply } => {
+                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.abort_pending_prepare();
+                self.process_event_loop(KernelEvent::ShutdownRequested)
+                    .await;
+                self.flush_active_turn();
+                self.cleanup_resources();
+                for r in self.pending_cancel_replies.drain(..) {
+                    r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                }
+                reply.send(()).log_trace_opaque("actor.shutdown_reply_send");
+                true
+            }
+        }
+    }
+
+    fn step_with_trace(
+        &mut self,
+        event: KernelEvent,
+        stage_label: &'static str,
+    ) -> (SessionState, Vec<KernelAction>) {
+        let phase_before = self.state.phase.name();
+        let turn_id_before = active_turn_id_of_state(&self.state).map(ToOwned::to_owned);
+        let t0 = self.deps.clock.now_monotonic_ms().as_u64();
+        let cur = std::mem::replace(
+            &mut self.state,
+            SessionState::new(
+                self.opts.session_id.0.clone(),
+                self.opts.workspace_encrypted,
+                self.opts.depth,
+            ),
+        );
+        let (next_state, actions) = step(cur, event);
+        let phase_after = next_state.phase.name();
+        let turn_id_after = active_turn_id_of_state(&next_state)
+            .map(ToOwned::to_owned)
+            .or(turn_id_before);
+        let duration_ms = self
+            .deps
+            .clock
+            .now_monotonic_ms()
+            .as_u64()
+            .saturating_sub(t0);
+        trace_kernel_step(
+            &self.opts.session_id.0,
+            turn_id_after.as_deref(),
+            phase_before,
+            phase_after,
+            stage_label,
+            "ok",
+            duration_ms,
+        );
+        (next_state, actions)
+    }
+
+    async fn execute_steer(
+        &mut self,
+        invocation: FrozenTurnInvocation,
+    ) -> PortResult<SteerVerdict> {
+        let (next_state, actions) =
+            self.step_with_trace(KernelEvent::RequestSteer { invocation }, "request_steer");
+        self.state = next_state;
+
+        let mut verdict = SteerVerdict::NotApplied;
+        let mut follow_ups = VecDeque::new();
+        for action in actions {
+            match action {
+                KernelAction::SendAgentSteer {
+                    generation,
+                    prompt_text,
+                    ..
+                } => {
+                    let res = match &self.live_agent {
+                        Some(slot) => slot.port.steer(&prompt_text),
+                        None => Ok(SteerVerdict::NotApplied),
+                    };
+                    let (v, outcome) = match res {
+                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
+                        Ok(SteerVerdict::NotApplied) => {
+                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
+                        }
+                        Ok(SteerVerdict::Unknown) | Err(_) => {
+                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
+                        }
+                    };
+                    verdict = v;
+                    follow_ups.push_back(KernelEvent::SteerVerdictReceived {
+                        generation,
+                        outcome,
+                    });
+                }
+                KernelAction::SteerRejected {
+                    steer_turn_id,
+                    reason,
+                } => {
+                    lody_telemetry::tracing::warn!(
+                        session_id = %self.opts.session_id.0,
+                        turn_id = %steer_turn_id,
+                        reason = reason,
+                        "steer rejected"
+                    );
+                    return Err(PortError::new(PortErrorKind::Conflict, reason));
+                }
+                other => {
+                    self.execute_single_action(other, &mut follow_ups).await;
+                }
+            }
+        }
+        while let Some(ev) = follow_ups.pop_front() {
+            self.process_event_loop(ev).await;
+        }
+        Ok(verdict)
+    }
+
+    async fn process_event_loop(&mut self, initial: KernelEvent) {
+        let mut queue = VecDeque::from([initial]);
+        while let Some(event) = queue.pop_front() {
+            if let KernelEvent::SubmitInput { invocation } = &event {
+                let matches_active = self
+                    .active_turn
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
+                if !matches_active {
+                    self.admit_turn_record(invocation, false);
+                }
+            }
+
+            let prev_phase_was_idle = matches!(self.state.phase, SessionPhase::Idle { .. });
+            let (next_state, actions) = self.step_with_trace(event, "kernel_event");
+            self.state = next_state;
+
+            if prev_phase_was_idle
+                && let SessionPhase::Preparing { invocation, .. } = &self.state.phase
+            {
+                let matches_active = self
+                    .active_turn
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
+                if !matches_active {
+                    let inv = invocation.clone();
+                    self.admit_turn_record(&inv, true);
+                }
+            }
+
+            for action in actions {
+                self.execute_single_action(action, &mut queue).await;
+            }
+        }
+    }
+
+    fn admit_turn_record(&mut self, invocation: &FrozenTurnInvocation, mark_durable: bool) {
+        self.cancel_signal.store(false, Ordering::SeqCst);
+        let cat = match invocation.source {
+            TurnSourceKind::DelegatedReceiptBatch => InboxCategory::DelegatedReceiptBatch,
+            TurnSourceKind::Schedule => InboxCategory::Schedule,
+            TurnSourceKind::HostAutomation => InboxCategory::Automation,
+            _ => InboxCategory::Human,
+        };
+        self.deps
+            .inbox
+            .admit_turn(&AdmittedTurnInput {
+                workspace_id: self.opts.workspace_id.clone(),
+                session_id: self.opts.session_id.clone(),
+                turn_id: TurnId(invocation.turn_id.clone()),
+                category: cat,
+                verified_requester: UserId(invocation.requester_user_id.clone()),
+                prompt_text: invocation.prompt_text.clone(),
+                adapter_id: invocation.adapter_id.clone(),
+                custom_acp: self.opts.custom_acp.clone(),
+                signed_intent_verified: invocation.signed_intent_verified,
+                signature_hex: None,
+            })
+            .log_warn_if_err("actor.admit_turn");
+        let rec = HistoryTurnRecord {
+            turn_id: TurnId(invocation.turn_id.clone()),
+            author_user_id: Some(UserId(invocation.requester_user_id.clone())),
+            user_prompt: invocation.prompt_text.clone(),
+            assistant_blocks: Vec::new(),
+            outcome: None,
+        };
+        self.deps
+            .history
+            .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
+            .log_debug_if_err("actor.upsert_turn_record");
+        {
+            let mut guard = self.active_turn.lock();
+            *guard = Some(BufferedPortTurn {
+                record: rec,
+                dirty: false,
+                unflushed_bytes: 0,
+            });
+        }
+        if mark_durable
+            || check_user_turn_durable_or_unwired(
+                &self.deps,
+                &self.opts.workspace_id,
+                &self.opts.session_id,
+                &TurnId(invocation.turn_id.clone()),
+            )
+        {
+            self.state
+                .durable_user_turn_ids
+                .insert(invocation.turn_id.clone());
+            if mark_durable
+                && let SessionPhase::Preparing {
+                    user_turn_durable, ..
+                } = &mut self.state.phase
+            {
+                *user_turn_durable = true;
+            }
+        }
+    }
+
+    fn build_mcp_mounts(&self, cwd: &std::path::Path) -> Vec<McpServerMount> {
+        let ep_opt = self.mcp_endpoint.read().clone();
+        if let Some(ep) = ep_opt {
+            let workdir_b64 = URL_SAFE_NO_PAD.encode(cwd.to_string_lossy().as_bytes());
+            let headers = vec![
+                McpHttpHeader {
+                    name: "Authorization".to_string(),
+                    value: format!("Bearer {}", ep.token),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-session-id".to_string(),
+                    value: self.opts.session_id.0.clone(),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-workspace-id".to_string(),
+                    value: self.opts.workspace_id.0.clone(),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-machine-id".to_string(),
+                    value: self.deps.machine_id.0.clone(),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-workdir-b64".to_string(),
+                    value: workdir_b64,
+                },
+            ];
+            return vec![McpServerMount {
+                name: "lody".to_string(),
+                transport: McpServerTransport::Http {
+                    url: ep.url,
+                    bearer_token: Some(ep.token),
+                    headers,
+                },
+            }];
+        }
+
+        self.mcp_stdio_mount_builder
+            .as_ref()
+            .and_then(|builder| {
+                builder(
+                    &self.opts.session_id,
+                    &self.opts.workspace_id,
+                    &self.deps.machine_id,
+                    cwd,
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    async fn execute_single_action(
+        &mut self,
+        action: KernelAction,
+        follow_ups: &mut VecDeque<KernelEvent>,
+    ) {
+        match action {
+            KernelAction::InputRejected { turn_id, outcome } => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    turn_id = %turn_id,
+                    outcome = ?outcome,
+                    "session input rejected"
+                );
+            }
+            KernelAction::PrepareNewAgent {
+                adapter_id,
+                mcp_selection_digest,
+                generation,
+                ..
+            } => {
+                self.abort_pending_prepare();
+                let cwd = match self.ensure_working_directory() {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        follow_ups.push_back(KernelEvent::AgentPrepareFailed {
+                            generation,
+                            code: err.message,
+                        });
+                        return;
+                    }
+                };
+                let (command, args) = match &self.opts.custom_acp {
+                    Some(custom) => (custom.command.clone(), custom.args.clone()),
+                    None => (PathBuf::from(&adapter_id), Vec::new()),
+                };
+                let env = (self.deps.agent_env_builder)(&command);
+                let mcp_mounts = self.build_mcp_mounts(&cwd);
+                let spec = AcpSpawnSpec {
+                    adapter_id: adapter_id.clone(),
+                    command,
+                    args,
+                    cwd,
+                    env,
+                    mcp_mounts,
+                    resume_session_id: None,
+                };
+                let spec_for_launch = spec.clone();
+                let active_generation = Arc::new(AtomicU64::new(generation.0));
+                let prompt_in_flight = Arc::new(AtomicBool::new(false));
+                let sink = Arc::new(ActorAcpSink {
+                    event_tx: self.event_tx.clone(),
+                    active_generation: Arc::clone(&active_generation),
+                    clock: Arc::clone(&self.deps.clock),
+                    prompt_in_flight,
+                });
+                let sem = Arc::clone(&self.acp_start_semaphore);
+                let deps = Arc::clone(&self.deps);
+                let tx = self.event_tx.clone();
+                let task = tokio::spawn(async move {
+                    let permit = sem.acquire_owned().await;
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _held_permit = permit;
+                        deps.acp.launch_session(&spec_for_launch, sink)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(PortError::new(PortErrorKind::Internal, e.to_string()))
+                    });
+                    tx.send(ActorEvent::PrepareCompleted {
+                        generation,
+                        adapter_id,
+                        mcp_selection_digest,
+                        spawn_spec: spec,
+                        active_generation,
+                        result,
+                    })
+                    .await
+                    .log_debug_if_err("actor.prepare_completed_send");
+                });
+                self.prepare_abort = Some(task.abort_handle());
+            }
+            KernelAction::ReuseWarmAgent {
+                agent_instance_id,
+                generation,
+                ..
+            } => {
+                let advertises_session_activity = if let Some(slot) = &self.live_agent {
+                    slot.active_generation.store(generation.0, Ordering::SeqCst);
+                    slot.port.advertises_session_activity()
+                } else {
+                    false
+                };
+                let handle = WarmAgentHandle {
+                    agent_instance_id,
+                    adapter_id: self.state.default_adapter_id.clone(),
+                    mcp_selection_digest: self.state.default_mcp_selection_digest.clone(),
+                    owner_user_id: self.state.default_requester_user_id.clone(),
+                    advertises_session_activity,
+                };
+                follow_ups.push_back(KernelEvent::AgentPrepared {
+                    generation,
+                    agent: handle,
+                });
+            }
+            KernelAction::RetireAgent { agent_instance_id }
+            | KernelAction::DetachAgentBackgroundCleanup { agent_instance_id } => {
+                if self
+                    .live_agent
+                    .as_ref()
+                    .is_some_and(|slot| slot.instance_id == agent_instance_id)
+                    && let Some(slot) = self.live_agent.take()
+                {
+                    slot.port
+                        .terminate()
+                        .log_debug_if_err("actor.retire_agent_terminate");
+                }
+            }
+            KernelAction::PublishRunningPresence { reason } => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    reason = ?reason,
+                    "actor.publish_running_presence"
+                );
+                let turn_id = active_turn_id_of_state(&self.state)
+                    .unwrap_or("")
+                    .to_string();
+                self.history_sink
+                    .mark_turn_processing(&turn_id, "", 0, "", None)
+                    .await;
+            }
+            KernelAction::ClearRunningPresence => {
+                self.history_sink
+                    .set_idle_meta_and_presence(self.deps.clock.now_epoch_ms().as_u64(), false)
+                    .await;
+            }
+            KernelAction::StartAgentPrompt {
+                turn_id,
+                prompt_text,
+                generation,
+            } => {
+                let span =
+                    session_turn_span(&self.opts.workspace_id.0, &self.opts.session_id.0, &turn_id);
+                span.in_scope(|| {
+                    emit_parity_event(&ParityTraceEvent::TurnAdmitted {
+                        workspace_id: self.opts.workspace_id.0.clone(),
+                        session_id: self.opts.session_id.0.clone(),
+                        turn_id: turn_id.clone(),
+                    });
+                });
+                self.deps
+                    .inbox
+                    .update_submission_stage(
+                        &self.opts.workspace_id,
+                        &self.opts.session_id,
+                        &TurnId(turn_id),
+                        SubmissionStage::Submitted,
+                    )
+                    .log_warn_if_err("actor.mark_submitted");
+                if let Some(slot) = &self.live_agent {
+                    slot.prompt_in_flight.store(true, Ordering::SeqCst);
+                    if let Err(err) = slot.port.send_prompt(&prompt_text) {
+                        slot.prompt_in_flight.store(false, Ordering::SeqCst);
+                        let can_retry = matches!(
+                            &self.state.phase,
+                            SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
+                        );
+                        if can_retry {
+                            follow_ups.push_back(KernelEvent::AgentDisconnectedBeforeEvents {
+                                generation,
+                            });
+                        } else {
+                            follow_ups.push_back(KernelEvent::AgentCrashed {
+                                generation,
+                                code: err.message,
+                            });
+                        }
+                    }
+                }
+            }
+            KernelAction::AppendAssistantOutput { turn_id, text } => {
+                self.history_sink
+                    .append_assistant_text(&turn_id, "", &text)
+                    .await;
+            }
+            KernelAction::AppendAssistantThought { turn_id, text } => {
+                self.history_sink
+                    .append_assistant_thought(&turn_id, "", &text)
+                    .await;
+            }
+            KernelAction::RecordToolStatus {
+                turn_id,
+                tool_call_id,
+                title,
+                status,
+            } => {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .upsert_tool_status(&turn_id, "", &tool_call_id, &title, &status, now_ms)
+                    .await;
+            }
+            KernelAction::RecordToolCallDetail {
+                turn_id,
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+            } => {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .upsert_tool_detail(
+                        &turn_id,
+                        "",
+                        ToolCallDetailInput {
+                            tool_call_id,
+                            title,
+                            status,
+                            kind,
+                            raw_input,
+                            raw_output,
+                            content,
+                            now_ms,
+                        },
+                    )
+                    .await;
+            }
+            KernelAction::RecordPlanUpdate { turn_id, entries } => {
+                self.history_sink.upsert_plan(&turn_id, "", entries).await;
+            }
+            KernelAction::PublishPermissionPrompt {
+                turn_id,
+                request_id,
+                tool_call_id,
+                deadline_ms: _,
+            } => {
+                emit_parity_event(&ParityTraceEvent::PermissionRequested {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    request_id: request_id.clone(),
+                });
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .publish_permission_prompt(
+                        &turn_id,
+                        "",
+                        PermissionPromptInput {
+                            request_id,
+                            tool_call_id,
+                            title: None,
+                            options: Vec::new(),
+                            now_ms,
+                        },
+                    )
+                    .await;
+            }
+            KernelAction::ForwardPermissionReply {
+                request_id,
+                selected_option_id,
+                cancelled,
+                ..
+            } => {
+                emit_parity_event(&ParityTraceEvent::PermissionResolved {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    request_id: request_id.clone(),
+                    option_id: selected_option_id
+                        .clone()
+                        .unwrap_or_else(|| "cancelled".to_string()),
+                });
+                if let Some(slot) = &self.live_agent {
+                    slot.port
+                        .reply_permission(&PermissionDecision {
+                            request_id,
+                            selected_option_id,
+                            cancelled,
+                            notes: None,
+                        })
+                        .log_warn_if_err("actor.reply_permission");
+                }
+            }
+            KernelAction::CancelPendingPermission {
+                turn_id,
+                request_id,
+                ..
+            } => {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .resolve_permission_outcome(
+                        &turn_id,
+                        "",
+                        &request_id,
+                        None,
+                        &[],
+                        None,
+                        true,
+                        now_ms,
+                    )
+                    .await;
+                emit_parity_event(&ParityTraceEvent::PermissionResolved {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    request_id: request_id.clone(),
+                    option_id: "cancelled".to_string(),
+                });
+                if let Some(slot) = &self.live_agent {
+                    slot.port
+                        .reply_permission(&PermissionDecision {
+                            request_id,
+                            selected_option_id: None,
+                            cancelled: true,
+                            notes: None,
+                        })
+                        .log_warn_if_err("actor.cancel_pending_permission");
+                }
+            }
+            KernelAction::InterruptAgent { .. } => {
+                if let Some(slot) = &self.live_agent {
+                    slot.port
+                        .cancel_turn()
+                        .log_debug_if_err("actor.interrupt_agent");
+                }
+            }
+            KernelAction::PersistEarlyCancelOutcome { turn_id, .. } => {
+                self.history_sink
+                    .persist_user_turn_outcome(&turn_id, "canceled", false)
+                    .await;
+            }
+            KernelAction::BeginSettling {
+                turn_id,
+                generation,
+                reason,
+                outcome,
+                mut finalization_ctx,
+            } => {
+                self.cancel_drain_deadline_ms = None;
+                finalization_ctx.is_delegated_child = self.opts.parent_delegation.is_some();
+                finalization_ctx.has_worktree_or_project = self.current_workdir().is_some();
+
+                let workdir = self.current_workdir();
+                let diff_scope = match &self.worktree_lease {
+                    Some(lease) => DiffCaptureScope::WorktreeBranch {
+                        base_branch: lease
+                            .base_branch
+                            .clone()
+                            .or_else(|| self.opts.base_branch.clone()),
+                    },
+                    None => DiffCaptureScope::UncommittedOnly,
+                };
+                let error_text = match &reason {
+                    TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
+                    _ => None,
+                };
+                let budgets = FinalizationStageBudgets {
+                    diff_capture: self.opts.settling_timeout,
+                    drain_acp: self.opts.cancel_drain_timeout,
+                    ..Default::default()
+                };
+
+                let has_native_bg = finalization_ctx.has_native_background_work;
+                let sink_ref: &dyn SessionHistorySink = self.history_sink.as_ref();
+                drop(
+                    run_finalization_pipeline(
+                        FinalizationRunnerInput {
+                            workspace_id: &self.opts.workspace_id,
+                            session_id: &self.opts.session_id.0,
+                            turn_id: &turn_id,
+                            assistant_id: "",
+                            outcome,
+                            reason: &reason,
+                            finalization_ctx,
+                            error_text,
+                            workdir,
+                            diff_scope,
+                            diff_store: &self.deps.diff_store,
+                            clock: &self.deps.clock,
+                            sink: sink_ref,
+                            cancel_signal: Some(&self.cancel_signal),
+                            phase_before: "settling",
+                            phase_after: "idle",
+                            budgets,
+                        },
+                        FinalizationHooks::default(),
+                    )
+                    .await,
+                );
+                if has_native_bg && outcome == TurnOutcome::Completed {
+                    self.pending_native_work = Some(PendingNativeWork { outcome, reason });
+                }
+                follow_ups.push_back(KernelEvent::SettlingCompleted { generation });
+            }
+            KernelAction::FinalizeTurn {
+                turn_id,
+                reason,
+                outcome,
+            } => {
+                if self.flush_active_turn() {
+                    self.deps
+                        .inbox
+                        .update_submission_stage(
+                            &self.opts.workspace_id,
+                            &self.opts.session_id,
+                            &TurnId(turn_id),
+                            SubmissionStage::Settled,
+                        )
+                        .log_warn_if_err("actor.mark_settled");
+                    let defer_for_native = self
+                        .pending_native_work
+                        .as_ref()
+                        .is_some_and(|w| w.outcome == TurnOutcome::Completed);
+                    if !defer_for_native {
+                        self.notify_parent_if_delegated(outcome, &reason);
+                    }
+                }
+                if let Some(wake) = &self.opts.supervisor_wake {
+                    wake.notify_one();
+                }
+            }
+            KernelAction::CompleteNativeBackgroundWork {
+                turn_id,
+                interrupted,
+            } => {
+                if let Some(pending) = self.pending_native_work.take() {
+                    if interrupted {
+                        self.history_sink
+                            .record_chat_failed_notice(
+                                &turn_id,
+                                "",
+                                &format!("native-work-interrupted-{turn_id}"),
+                                "native_work_interrupted",
+                                "Background agent work ended before returning to idle; result is unknown.",
+                            )
+                            .await;
+                        self.notify_parent_if_delegated(
+                            TurnOutcome::Interrupted,
+                            &TurnTerminalReason::StartupInterruptedUnknown,
+                        );
+                    } else {
+                        self.notify_parent_if_delegated(pending.outcome, &pending.reason);
+                    }
+                }
+            }
+            KernelAction::PersistSessionRuntimeConfig {
+                available_commands,
+                config_options,
+            } => {
+                self.history_sink
+                    .persist_runtime_config(available_commands, config_options)
+                    .await;
+            }
+            KernelAction::SendAgentSteer { .. }
+            | KernelAction::SteerRejected { .. }
+            | KernelAction::ChildSessionAdmitted { .. }
+            | KernelAction::ChildSessionRejected { .. } => {}
+        }
+    }
+
+    fn notify_parent_if_delegated(&self, outcome: TurnOutcome, reason: &TurnTerminalReason) {
+        let Some(target) = &self.opts.parent_delegation else {
+            return;
+        };
+        let fallback = match reason {
+            TurnTerminalReason::Completed => "completed".to_string(),
+            TurnTerminalReason::Canceled => "canceled".to_string(),
+            TurnTerminalReason::AgentFailed { code } => format!("failed: {code}"),
+            TurnTerminalReason::SilentNoOutput => "failed: silent_no_output".to_string(),
+            TurnTerminalReason::StartupInterruptedUnknown => "failed: interrupted".to_string(),
+        };
+        let summary_preview = {
+            let guard = self.active_turn.lock();
+            match &*guard {
+                Some(buf) => extract_turn_summary_preview(&buf.record, &fallback),
+                None => fallback,
+            }
+        };
+        let Some(receipt) = plan_delegated_receipt(
+            &target.parent_session_id.0,
+            &target.operation_id,
+            &self.opts.session_id.0,
+            outcome,
+            &summary_preview,
+        ) else {
+            return;
+        };
+        let requester_id = if self.state.default_requester_user_id.is_empty() {
+            "local-host".to_string()
+        } else {
+            self.state.default_requester_user_id.clone()
+        };
+        let recorded = self
+            .deps
+            .inbox
+            .record_delegated_result(&DelegatedResultRecord {
+                workspace_id: self.opts.workspace_id.clone(),
+                parent_session_id: target.parent_session_id.clone(),
+                user_id: UserId(requester_id),
+                operation_id: receipt.operation_id.clone(),
+                child_session_id: self.opts.session_id.clone(),
+                source_turn_id: target.source_turn_id.clone(),
+                chain_depth: self.opts.depth,
+                succeeded: receipt.succeeded,
+                summary_preview: receipt.summary_preview.clone(),
+            })
+            .unwrap_or(true);
+
+        if recorded {
+            let parent_handle = target.parent_handle.clone();
+            let outbound: DelegatedReceipt = receipt;
+            tokio::spawn(async move {
+                parent_handle
+                    .send_event(KernelEvent::EnqueueDelegationReceipt { receipt: outbound })
+                    .await
+                    .log_warn_if_err("actor.send_delegation_receipt");
+            });
+        }
+    }
+
+    fn ensure_working_directory(&mut self) -> PortResult<PathBuf> {
+        if let Some(lease) = &self.worktree_lease {
+            return Ok(lease.worktree_path.clone());
+        }
+        if self.opts.use_worktree
+            && let (Some(pid), Some(root)) = (&self.opts.local_project_id, &self.opts.project_root)
+        {
+            let lease = self.deps.worktree.acquire_worktree(
+                pid,
+                root,
+                &self.opts.session_id,
+                self.opts.base_branch.as_deref(),
+            )?;
+            let path = lease.worktree_path.clone();
+            self.worktree_lease = Some(lease);
+            return Ok(path);
+        }
+        Ok(self
+            .opts
+            .project_root
+            .clone()
+            .unwrap_or_else(|| self.deps.default_cwd.clone()))
+    }
+
+    fn current_workdir(&self) -> Option<PathBuf> {
+        self.worktree_lease
+            .as_ref()
+            .map(|l| l.worktree_path.clone())
+            .or_else(|| self.opts.project_root.clone())
+    }
+
+    fn release_worktree_if_held(&mut self) -> PortResult<()> {
+        if let Some(lease) = self.worktree_lease.take() {
+            self.deps.worktree.release_worktree(&lease)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_resources(&mut self) {
+        self.abort_pending_prepare();
+        if let Some(slot) = self.live_agent.take() {
+            slot.port
+                .terminate()
+                .log_debug_if_err("actor.cleanup_terminate");
+        }
+    }
+}

@@ -1,0 +1,50 @@
+[package]
+name = "lody-app-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lody-app-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+clap.workspace = true
+fd-lock.workspace = true
+hex.workspace = true
+lody-agent.workspace = true
+lody-app.workspace = true
+lody-app-protocol.workspace = true
+lody-client = { workspace = true, features = ["sqlite-store"] }
+lody-core.workspace = true
+lody-engine.workspace = true
+lody-entry.workspace = true
+lody-env.workspace = true
+lody-ports.workspace = true
+lody-runtime.workspace = true
+lody-sandbox.workspace = true
+lody-sqlite.workspace = true
+lody-telemetry.workspace = true
+lody-win-pipe-acl.workspace = true
+lody-worktree.workspace = true
+loro-e2ee = { workspace = true, features = ["sqlite"] }
+loro-repo-client = { workspace = true, features = ["ipc"] }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+flock-rs.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

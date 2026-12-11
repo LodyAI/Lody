@@ -1,0 +1,537 @@
+#![forbid(unsafe_code)]
+
+//! Single source of truth for the bidirectional Lody app-server JSON-RPC 2.0
+//! wire protocol, 3-step handshake state machine, binary frame header codec,
+//! three-role isolation policy, and deterministic TypeScript / JSON Schema export.
+//!
+//! This crate intentionally performs zero I/O and imports no async runtime.
+
+pub mod codegen;
+pub mod frame;
+pub mod handshake;
+pub mod jsonrpc;
+pub mod methods;
+pub use codegen::{
+    generate_json_schema_bundle, generate_json_schema_document, generate_typescript_bundle,
+    generate_typescript_single_file,
+};
+pub use frame::{
+    CAS_BYPASS_THRESHOLD_BYTES, CasBlobRef, HybridFrameHeader, MAX_ACTIVE_REASSEMBLY_STREAMS,
+    MAX_REASSEMBLED_MESSAGE_BYTES, MAX_WIRE_FRAME_HEADER_BYTES, MAX_WIRE_FRAME_PAYLOAD_BYTES,
+    OUTBOUND_BYTE_BUDGET_BYTES, OUTBOUND_MESSAGE_BUDGET, ReassembledWireMessage, WIRE_FLAG_CAS_REF,
+    WIRE_FLAG_COMPRESSED, WIRE_FLAG_CONTINUATION, WIRE_FLAG_CREDIT_ACK, WIRE_FLAG_FIN,
+    WIRE_FLAGS_KNOWN_MASK, WIRE_FRAME_HEADER_BYTES, WireFrame, WireFrameKind, WireFrameReassembler,
+    WirePriority, split_into_wire_chunks,
+};
+pub use handshake::{
+    APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, ClientRole, HandshakePhase, HandshakeState,
+    InitializeParams, InitializeRequest, InitializeResult, InitializedNotification,
+    METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, RunnerInvocationScope,
+    ServerHandshakeInfo,
+};
+pub use jsonrpc::{
+    JSONRPC_VERSION, JsonRpcError, JsonRpcFrame, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, RequestId, error_codes,
+};
+pub use methods::{
+    APP_SERVER_UI_FORBIDDEN_METHODS, ActiveConnectionSnapshot, CatalogEventDto, ClientCommandDto,
+    ClientEventDto, ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto,
+    ClientStatusDto, ClientSubscribeEventsParams, ClientSubscribeEventsResult,
+    ClientUnsubscribeEventsParams, ClientUnsubscribeEventsResult, DaemonDebugSnapshot,
+    DaemonDebugSnapshotParams, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
+    DaemonStopParams, DaemonStopResult, DocBridgeApplyLocalUpdateParams,
+    DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
+    DocBridgeNeedsResyncNotification, DocBridgeOpenParams, DocBridgeOpenResult,
+    DocBridgeSubscribeParams, DocBridgeSubscribeResult, E2eeStateDto, FileResolveLocalParams,
+    FileResolveLocalResult, HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams,
+    HostKekUnwrapResult, HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams,
+    HostPasskeyAssertResult, HostPreemptedNotification, METHOD_CATALOG, METHOD_CLIENT_EVENT,
+    METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
+    METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
+    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL,
+    METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP,
+    METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
+    METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
+    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
+    METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult, McpCallToolParams, McpCallToolResult,
+    McpListToolsParams, McpListToolsResult, McpToolDescriptor, MethodDescriptor, MethodDirection,
+    PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
+    PreviewEndpointRevokeParams, PreviewEndpointRevokeResult, PreviewEndpointStatusParams,
+    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent,
+    RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams,
+    ServerShutdownReason, ServerShutdownResult, SessionCallToolParams, SessionCallToolResult,
+    SessionEventDto, SyncLogFileEntry, UiMintTokenParams, UiMintTokenResult,
+    authorize_agent_runner_machine_rpc, authorize_role_method, authorize_ui_client_command,
+    authorize_wire_frame, is_app_server_ui_forbidden_method, is_handshake_method,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::{PortErrorKind, WorkspaceId};
+
+    #[test]
+    fn handshake_enforces_three_steps_and_immutable_role_binding() {
+        let mut hs = HandshakeState::new();
+        assert!(!hs.is_ready());
+        assert_eq!(hs.bound_role(), None);
+        assert_eq!(
+            hs.require_ready().unwrap_err().kind,
+            PortErrorKind::Conflict
+        );
+
+        let premature = InitializedNotification::new(APP_PROTOCOL_VERSION, ClientRole::UiClient);
+        assert!(hs.accept_initialized(&premature).is_err());
+
+        let bad_ver = InitializeParams {
+            protocol_version: APP_PROTOCOL_VERSION + 7,
+            role: ClientRole::DesktopHost,
+            token: "sec".to_string(),
+            client_instance_id: "electron-main-1".to_string(),
+            invocation_token: None,
+            capabilities: vec![],
+            client_name: None,
+            client_version: None,
+            resume_connection_id: None,
+            last_ack_id: None,
+        };
+        assert_eq!(
+            hs.accept_initialize(
+                &bad_ver,
+                ServerHandshakeInfo {
+                    server_name: "lody-app-server".to_string(),
+                    server_version: "0.1.0".to_string(),
+                    connection_epoch: 1,
+                    assigned_connection_id: "conn-1".to_string(),
+                    capabilities: vec![],
+                    bound_scope: None,
+                },
+            )
+            .unwrap_err()
+            .kind,
+            PortErrorKind::InvalidInput
+        );
+
+        let req = InitializeParams {
+            protocol_version: APP_PROTOCOL_VERSION,
+            role: ClientRole::DesktopHost,
+            token: "sec".to_string(),
+            client_instance_id: "electron-main-1".to_string(),
+            invocation_token: None,
+            capabilities: vec!["ws-uds".to_string()],
+            client_name: Some("electron".to_string()),
+            client_version: Some("1.0.0".to_string()),
+            resume_connection_id: None,
+            last_ack_id: None,
+        };
+        let res = hs
+            .accept_initialize(
+                &req,
+                ServerHandshakeInfo {
+                    server_name: "lody-app-server".to_string(),
+                    server_version: "0.1.0".to_string(),
+                    connection_epoch: 42,
+                    assigned_connection_id: "conn-42".to_string(),
+                    capabilities: vec![APP_PROTOCOL_NAME.to_string()],
+                    bound_scope: None,
+                },
+            )
+            .expect("step 1->2");
+        assert_eq!(res.role, ClientRole::DesktopHost);
+        assert_eq!(res.connection_epoch, 42);
+        assert!(!hs.is_ready());
+        assert_eq!(hs.bound_role(), None);
+        assert!(hs.require_ready().is_err());
+
+        // Duplicate initialize rejected.
+        assert!(
+            hs.accept_initialize(
+                &req,
+                ServerHandshakeInfo {
+                    server_name: "lody-app-server".to_string(),
+                    server_version: "0.1.0".to_string(),
+                    connection_epoch: 43,
+                    assigned_connection_id: "conn-43".to_string(),
+                    capabilities: vec![],
+                    bound_scope: None,
+                },
+            )
+            .is_err()
+        );
+
+        // Role mismatch on step 3 rejected.
+        let wrong_role = InitializedNotification::new(APP_PROTOCOL_VERSION, ClientRole::UiClient);
+        assert!(hs.accept_initialized(&wrong_role).is_err());
+
+        // Matching step 3 completes handshake and binds role immutably.
+        let done = InitializedNotification::new(APP_PROTOCOL_VERSION, ClientRole::DesktopHost);
+        let bound = hs.accept_initialized(&done).expect("step 3 completes");
+        assert_eq!(bound, ClientRole::DesktopHost);
+        assert!(hs.is_ready());
+        assert_eq!(hs.bound_role(), Some(ClientRole::DesktopHost));
+        assert_eq!(hs.require_ready().unwrap(), ClientRole::DesktopHost);
+    }
+
+    #[test]
+    fn role_isolation_matrix_rejects_cross_role_and_ui_forbidden_calls_and_removed_aliases() {
+        // DesktopHost allowed vs forbidden (and removed aliases rejected)
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_PROFILE_SWITCH).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_UI_MINT_TOKEN).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_STATUS).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, "daemon.status").is_err());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_SERVER_SHUTDOWN).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, "server.shutdown").is_err());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_CLIENT_EXECUTE).is_err());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_MCP_CALL_TOOL).is_err());
+
+        // UiClient allowed vs forbidden
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_CLIENT_EXECUTE).is_ok());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_DOC_BRIDGE_OPEN).is_ok());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_PROFILE_SWITCH).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_STOP).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_MCP_LIST_TOOLS).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_SESSION_CALL_TOOL).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_HOST_KEK_UNWRAP).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, "e2ee/read-kek").is_err());
+
+        // UiClient zero-key guard inside client/execute
+        let safe_cmd = ClientCommandDto::Session {
+            action: "list".to_string(),
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            session_id: None,
+            turn_id: None,
+            payload: serde_json::json!({}),
+        };
+        assert!(authorize_ui_client_command(&safe_cmd).is_ok());
+
+        let leak_kek = ClientCommandDto::E2ee {
+            action: "read_kek".to_string(),
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(
+            authorize_ui_client_command(&leak_kek).unwrap_err().kind,
+            PortErrorKind::Forbidden
+        );
+
+        let leak_cred = ClientCommandDto::Machine {
+            action: "credentials/read".to_string(),
+            workspace_id: None,
+            machine_id: None,
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(
+            authorize_ui_client_command(&leak_cred).unwrap_err().kind,
+            PortErrorKind::Forbidden
+        );
+
+        // AgentRunner allowed vs forbidden (no aliases or wildcard prefixes)
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_MACHINE_RPC).is_ok());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_MCP_CALL_TOOL).is_ok());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_SESSION_CALL_TOOL).is_ok());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_FILE_RESOLVE_LOCAL).is_ok());
+        assert!(
+            authorize_role_method(ClientRole::AgentRunner, METHOD_PREVIEW_ENDPOINT_REPORT).is_ok()
+        );
+        assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/tools/list").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/tools/call").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/unknown").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, "preview-endpoint-report").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_CLIENT_EXECUTE).is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_DOC_BRIDGE_OPEN).is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_UI_MINT_TOKEN).is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_SERVER_SHUTDOWN).is_err());
+        assert!(authorize_agent_runner_machine_rpc("session/live-status").is_ok());
+        assert!(authorize_agent_runner_machine_rpc("server/shutdown").is_err());
+        assert!(authorize_agent_runner_machine_rpc("server.shutdown").is_err());
+        assert!(authorize_agent_runner_machine_rpc("e2ee/pair").is_err());
+        assert!(authorize_agent_runner_machine_rpc("permission/approve").is_err());
+        assert!(authorize_agent_runner_machine_rpc("host/kek-unwrap").is_err());
+
+        // daemon/debug-snapshot is open to all three authenticated roles.
+        assert!(
+            authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_DEBUG_SNAPSHOT).is_ok()
+        );
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_DEBUG_SNAPSHOT).is_ok());
+        assert!(
+            authorize_role_method(ClientRole::AgentRunner, METHOD_DAEMON_DEBUG_SNAPSHOT).is_ok()
+        );
+        assert!(authorize_agent_runner_machine_rpc("daemon/debug-snapshot").is_err());
+
+        // 18B wire frame authorization
+        assert!(authorize_wire_frame(ClientRole::UiClient, WireFrameKind::DocLocalUpdate).is_ok());
+        assert!(
+            authorize_wire_frame(ClientRole::AgentRunner, WireFrameKind::DocLocalUpdate).is_err()
+        );
+    }
+
+    #[test]
+    fn codegen_typescript_and_json_schema_are_deterministic_and_complete() {
+        let ts_a = generate_typescript_bundle();
+        let ts_b = generate_typescript_bundle();
+        assert_eq!(ts_a, ts_b, "TypeScript generation must be deterministic");
+        assert!(ts_a.contains_key("index.ts"));
+        assert!(ts_a.contains_key("methods.ts"));
+        let methods_ts = ts_a.get("methods.ts").expect("methods.ts");
+        for desc in METHOD_CATALOG {
+            assert!(
+                methods_ts.contains(desc.method),
+                "methods.ts missing method {}",
+                desc.method
+            );
+        }
+
+        let single = generate_typescript_single_file();
+        assert!(single.contains("ClientRole"));
+        assert!(single.contains("  jsonrpc: typeof JSONRPC_VERSION;"));
+        assert!(single.contains("HostKekWrapParams"));
+        assert!(single.contains("DocBridgeOpenParams"));
+        assert!(single.contains("PreviewEndpointReportParams"));
+
+        let js_a = generate_json_schema_bundle();
+        let js_b = generate_json_schema_bundle();
+        assert_eq!(js_a, js_b, "JSON Schema generation must be deterministic");
+        let root_doc = generate_json_schema_document();
+        assert_eq!(
+            root_doc.get("$schema").and_then(serde_json::Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema")
+        );
+        let defs = root_doc
+            .get("$defs")
+            .and_then(serde_json::Value::as_object)
+            .expect("$defs object");
+        for required_def in [
+            "InitializeParams",
+            "InitializeResult",
+            "HostKekWrapParams",
+            "DaemonStatusResult",
+            "DaemonDebugSnapshotParams",
+            "ActiveConnectionSnapshot",
+            "SyncLogFileEntry",
+            "RecentDiagnosticEvent",
+            "DaemonDebugSnapshot",
+            "ServerShutdownReason",
+            "ServerShutdownParams",
+            "ServerShutdownDisposition",
+            "ServerShutdownResult",
+            "ClientExecuteParams",
+            "DocBridgeOpenParams",
+            "DocBridgeNeedsResyncNotification",
+            "MachineRpcParams",
+            "PreviewEndpointReportParams",
+            "WireFrameKind",
+            "WirePriority",
+            "CasBlobRef",
+            "HybridFrameHeader",
+            "WireFrameHeader",
+        ] {
+            assert!(
+                defs.contains_key(required_def),
+                "missing def {required_def}"
+            );
+        }
+
+        // Verify live Rust DTOs match generated JSON Schema required properties and keys.
+        let init_params_val = serde_json::to_value(InitializeParams {
+            protocol_version: APP_PROTOCOL_VERSION,
+            role: ClientRole::UiClient,
+            token: "ui_tok".to_string(),
+            client_instance_id: "renderer-1".to_string(),
+            invocation_token: None,
+            capabilities: vec!["binary-frames".to_string()],
+            client_name: None,
+            client_version: None,
+            resume_connection_id: None,
+            last_ack_id: None,
+        })
+        .expect("serialize InitializeParams");
+        let init_schema = defs
+            .get("InitializeParams")
+            .expect("InitializeParams schema");
+        let req_fields = init_schema["required"].as_array().expect("required array");
+        let obj = init_params_val.as_object().expect("json object");
+        for req_field in req_fields {
+            let key = req_field.as_str().expect("field name");
+            assert!(
+                obj.contains_key(key),
+                "serialized InitializeParams missing schema required key '{key}'"
+            );
+        }
+        let schema_props = init_schema["properties"].as_object().expect("properties");
+        for key in obj.keys() {
+            assert!(
+                schema_props.contains_key(key),
+                "serialized InitializeParams key '{key}' missing from schema properties"
+            );
+        }
+        assert!(ts_a.contains_key("wire.ts"));
+        assert!(!ts_a.contains_key("binary.ts"));
+        assert!(js_a.contains_key("wire.schema.json"));
+        assert!(!js_a.contains_key("binary.schema.json"));
+        let wire_ts = ts_a.get("wire.ts").expect("wire.ts");
+        assert!(wire_ts.contains("WIRE_FRAME_HEADER_BYTES = 18"));
+        assert!(wire_ts.contains("encodeWireFrame"));
+        assert!(wire_ts.contains("decodeWireFrame"));
+        assert!(wire_ts.contains("WireFrameReassembler"));
+        assert!(ts_a["jsonrpc.ts"].contains("BUSY: -32001"));
+        assert!(ts_a["jsonrpc.ts"].contains("PAYLOAD_TOO_LARGE: -32007"));
+    }
+
+    #[test]
+    fn wire_frame_18b_codec_chunking_reassembly_and_fail_closed_validation() {
+        let mut seq = 0u32;
+        let mut next_seq = || {
+            seq += 1;
+            seq
+        };
+
+        // 1. Exact 18-byte big-endian layout check with JSON routing header + raw binary tail.
+        let header = HybridFrameHeader {
+            correlation_id: Some("req-99".to_string()),
+            stream_key: Some("doc:today".to_string()),
+            workspace_id: Some("ws-1".to_string()),
+            part_index: Some(2),
+            priority: Some(WirePriority::P2),
+            ..HybridFrameHeader::default()
+        };
+        let payload = vec![0x00, 0xFF, 0xCA, 0xFE, 0xBA, 0xBE];
+        let frame = WireFrame {
+            kind: WireFrameKind::DocOpenSnapshot,
+            flags: WIRE_FLAG_FIN | WIRE_FLAG_CREDIT_ACK,
+            seq_id: 0x0102_0304,
+            ack_id: 0x0506_0708,
+            stream_id: 0x090A,
+            header: Some(header.clone()),
+            payload: payload.clone(),
+        };
+        let encoded = frame.encode().expect("encode 18B wire frame");
+        assert_eq!(encoded[0], WireFrameKind::DocOpenSnapshot as u8);
+        assert_eq!(encoded[1], WIRE_FLAG_FIN | WIRE_FLAG_CREDIT_ACK);
+        assert_eq!(&encoded[2..6], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&encoded[6..10], &[0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(&encoded[10..12], &[0x09, 0x0A]);
+        let hdr_len = u16::from_be_bytes([encoded[12], encoded[13]]) as usize;
+        let pay_len =
+            u32::from_be_bytes([encoded[14], encoded[15], encoded[16], encoded[17]]) as usize;
+        assert_eq!(pay_len, payload.len());
+        assert_eq!(encoded.len(), WIRE_FRAME_HEADER_BYTES + hdr_len + pay_len);
+
+        // Incremental prefix decode across partial buffer slices.
+        assert!(
+            WireFrame::try_decode_prefix(&encoded[..17])
+                .expect("partial header ok")
+                .is_none()
+        );
+        assert!(
+            WireFrame::try_decode_prefix(&encoded[..encoded.len() - 1])
+                .expect("partial payload ok")
+                .is_none()
+        );
+        let decoded = WireFrame::decode(&encoded).expect("decode full wire frame");
+        assert_eq!(decoded, frame);
+
+        // 2. Fail-closed checks: unknown kind, unknown flags, >64 KiB payload, trailing bytes, CAS mismatch.
+        let mut bad_kind = encoded.clone();
+        bad_kind[0] = 250;
+        assert!(WireFrame::decode(&bad_kind).is_err());
+
+        let mut bad_flags = encoded.clone();
+        bad_flags[1] = 0x80;
+        assert!(WireFrame::decode(&bad_flags).is_err());
+
+        let mut oversized_payload_hdr = [0u8; WIRE_FRAME_HEADER_BYTES];
+        oversized_payload_hdr[0] = WireFrameKind::RpcJson as u8;
+        oversized_payload_hdr[1] = WIRE_FLAG_FIN;
+        oversized_payload_hdr[14..18]
+            .copy_from_slice(&((MAX_WIRE_FRAME_PAYLOAD_BYTES as u32) + 1).to_be_bytes());
+        assert!(WireFrame::try_decode_prefix(&oversized_payload_hdr).is_err());
+
+        let mut trailing = encoded.clone();
+        trailing.push(0x00);
+        assert!(WireFrame::decode(&trailing).is_err());
+
+        let bad_cas = WireFrame {
+            kind: WireFrameKind::DocLocalUpdate,
+            flags: WIRE_FLAG_FIN | WIRE_FLAG_CAS_REF,
+            seq_id: 1,
+            ack_id: 0,
+            stream_id: 1,
+            header: Some(HybridFrameHeader {
+                cas_ref: Some(CasBlobRef {
+                    path: "/tmp/blob".to_string(),
+                    sha256: "a".repeat(64),
+                    byte_length: 1024,
+                }),
+                ..HybridFrameHeader::default()
+            }),
+            payload: vec![1, 2, 3], // invalid: inline payload must be empty when CAS_REF is set
+        };
+        assert!(bad_cas.encode().is_err());
+
+        // 3. 64 KiB automatic chunking + interleaved P0 frame without HoL + reassembly.
+        let big_len = MAX_WIRE_FRAME_PAYLOAD_BYTES * 2 + 1234;
+        let big_payload: Vec<u8> = (0..big_len).map(|i| (i % 251) as u8).collect();
+        let chunks = split_into_wire_chunks(
+            WireFrameKind::DocOpenSnapshot,
+            0,
+            7,
+            10,
+            Some(header.clone()),
+            &big_payload,
+            &mut next_seq,
+        )
+        .expect("split 130 KiB payload");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].flags, 0);
+        assert_eq!(chunks[0].payload.len(), MAX_WIRE_FRAME_PAYLOAD_BYTES);
+        assert_eq!(chunks[1].flags, WIRE_FLAG_CONTINUATION);
+        assert_eq!(chunks[1].payload.len(), MAX_WIRE_FRAME_PAYLOAD_BYTES);
+        assert_eq!(chunks[2].flags, WIRE_FLAG_CONTINUATION | WIRE_FLAG_FIN);
+        assert_eq!(chunks[2].payload.len(), 1234);
+
+        let mut reassembler = WireFrameReassembler::new();
+        assert!(
+            reassembler
+                .push(chunks[0].clone())
+                .expect("chunk 0")
+                .is_none()
+        );
+        // Interleave a P0 Ping on stream_id=0 while stream 7 is mid-assembly!
+        let ping = WireFrame::control(WireFrameKind::Ping, 11, None).expect("ping");
+        let ping_msg = reassembler
+            .push(ping)
+            .expect("ping ok")
+            .expect("P0 ping delivers immediately without waiting for P2 chunks");
+        assert_eq!(ping_msg.kind, WireFrameKind::Ping);
+        assert!(
+            reassembler
+                .push(chunks[1].clone())
+                .expect("chunk 1")
+                .is_none()
+        );
+        let done = reassembler
+            .push(chunks[2].clone())
+            .expect("chunk 2")
+            .expect("final chunk completes reassembly");
+        assert_eq!(done.kind, WireFrameKind::DocOpenSnapshot);
+        assert_eq!(done.header, Some(header));
+        assert_eq!(done.payload, big_payload);
+        assert_eq!(reassembler.buffered_bytes(), 0);
+        assert_eq!(reassembler.active_stream_count(), 0);
+
+        // Continuation for unknown stream fails closed.
+        let orphan_cont = WireFrame {
+            kind: WireFrameKind::DocOpenSnapshot,
+            flags: WIRE_FLAG_CONTINUATION | WIRE_FLAG_FIN,
+            seq_id: 99,
+            ack_id: 0,
+            stream_id: 55,
+            header: None,
+            payload: vec![1, 2, 3],
+        };
+        assert!(reassembler.push(orphan_cont).is_err());
+    }
+}

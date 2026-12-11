@@ -1,0 +1,353 @@
+#![forbid(unsafe_code)]
+
+use clap::Parser;
+use lody_app_protocol::APP_PROTOCOL_VERSION;
+use lody_app_server::cli::{AppServerCli, AppServerCommand};
+use lody_app_server::lock::DataDirLock;
+use lody_app_server::transport::{
+    AppServerEndpointMetadata, ListenTarget, RunningAppServer, start_named_pipe_server,
+    start_uds_server,
+};
+use lody_app_server::{
+    APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state,
+    run_generate_json_schema, run_generate_ts,
+};
+use lody_env::{AppServerEnv, HostEnv};
+use lody_ports::{ClockPort, IdGeneratorPort};
+use lody_runtime::{SystemClock, SystemIdGenerator};
+use lody_telemetry::{TelemetryConfig, append_daily_jsonl_sync, init_telemetry};
+use sha2::{Digest, Sha256};
+use std::io::{self, BufRead};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn default_socket_path(data_dir: &std::path::Path) -> PathBuf {
+    let candidate = data_dir.join("run").join("app-server.sock");
+    #[cfg(unix)]
+    {
+        if candidate.as_os_str().as_encoded_bytes().len()
+            < lody_app_server::transport::max_sun_path_bytes()
+        {
+            return candidate;
+        }
+        let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
+        let short_dir = std::env::temp_dir().join(format!("lody-{}", &digest[..12]));
+        short_dir.join("app.sock")
+    }
+    #[cfg(not(unix))]
+    candidate
+}
+
+fn read_host_secret_from_stdin() -> Result<String, String> {
+    let stdin = io::stdin();
+    let mut line = String::new();
+    let n = stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read host_secret from stdin: {e}"))?;
+    if n == 0 {
+        return Err("stdin closed before host_secret line was provided".to_string());
+    }
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("host_secret read from stdin must not be empty".to_string());
+    }
+    Ok(trimmed)
+}
+
+async fn shutdown_agent_subsystem_with_timeout(state: &lody_app_server::router::AppServerState) {
+    let drain_timeout_ms = state
+        .shutdown
+        .shutdown_params()
+        .and_then(|p| p.drain_timeout_ms)
+        .unwrap_or(3_000);
+    if tokio::time::timeout(
+        Duration::from_millis(drain_timeout_ms),
+        state.agent_subsystem.shutdown(),
+    )
+    .await
+    .is_err()
+    {
+        lody_telemetry::tracing::warn!(
+            drain_timeout_ms,
+            "agent_subsystem shutdown exceeded drain_timeout_ms; exiting"
+        );
+    }
+}
+
+async fn run_server_until_exit(
+    mut server: RunningAppServer,
+    state: Arc<lody_app_server::router::AppServerState>,
+    descriptor_dir: &std::path::Path,
+    pid: u32,
+    data_dir_lock: DataDirLock,
+) -> ExitCode {
+    let mut rpc_shutdown = false;
+    let mut fatal_failure = false;
+    tokio::select! {
+        ctrl = tokio::signal::ctrl_c() => {
+            if let Err(err) = ctrl {
+                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+            }
+        }
+        _ = state.shutdown.wait_for_shutdown() => {
+            rpc_shutdown = true;
+        }
+        fatal = server.wait_fatal() => {
+            fatal_failure = true;
+            match fatal {
+                Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
+                None => eprintln!("app-server listener task stopped unexpectedly"),
+            }
+        }
+    }
+    AppServerEndpointMetadata::remove_if_pid(descriptor_dir, pid);
+    if rpc_shutdown || fatal_failure {
+        server.wait_for_exit().await;
+    } else {
+        server.shutdown().await;
+    }
+    shutdown_agent_subsystem_with_timeout(&state).await;
+    drop(data_dir_lock);
+    if fatal_failure {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = AppServerCli::parse();
+
+    match cli.command {
+        AppServerCommand::GenerateTs { out } => match run_generate_ts(out.as_deref()) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        AppServerCommand::GenerateJsonSchema { out } => {
+            match run_generate_json_schema(out.as_deref()) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        AppServerCommand::Serve {
+            listen,
+            data_dir,
+            host_secret_stdin,
+            runner_token,
+        } => {
+            let host_env = match HostEnv::from_process() {
+                Ok(env) => env,
+                Err(err) => {
+                    eprintln!("failed to read host environment: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let app_env = AppServerEnv::from_process();
+            let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
+            let locks_dir = host_env.locks_dir(&effective_data_dir);
+
+            let clock = Arc::new(SystemClock::new());
+            let ids = Arc::new(SystemIdGenerator::new());
+            let telemetry_clock = Arc::clone(&clock);
+            let daemon_log_dir = effective_data_dir.join("logs");
+            let effective_log_level = cli.log_level.or(host_env.log_level.clone());
+            let telemetry_cfg = TelemetryConfig {
+                level: effective_log_level,
+                trace_enabled: host_env.log_trace,
+                log_dir: Some(daemon_log_dir.clone()),
+                stderr_enabled: true,
+                trace_events_path: host_env.trace_events_path.clone(),
+                now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
+                ..TelemetryConfig::default()
+            };
+            let _telemetry_guard = init_telemetry(telemetry_cfg);
+
+            let listen_str = listen.or(app_env.listen_endpoint).unwrap_or_else(|| {
+                format!(
+                    "unix://{}",
+                    default_socket_path(&effective_data_dir).display()
+                )
+            });
+            let target = match ListenTarget::parse(&listen_str) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("invalid listen target: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let data_dir_lock = match DataDirLock::try_acquire_with_locks_dir(
+                &effective_data_dir,
+                &locks_dir,
+                APP_SERVER_VERSION,
+                APP_PROTOCOL_VERSION,
+            ) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    if let Some(conflict) = err.as_conflict() {
+                        eprintln!("{}", conflict.to_diagnostic_json());
+                    } else {
+                        eprintln!("{err}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let host_secret = if host_secret_stdin {
+                if matches!(target, ListenTarget::Stdio) {
+                    eprintln!("--host-secret-stdin cannot be combined with --listen stdio://");
+                    return ExitCode::FAILURE;
+                }
+                match read_host_secret_from_stdin() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if let Some(s) = app_env.host_secret {
+                s
+            } else {
+                // Ephemeral in-memory fallback for standalone invocation without DesktopHost secret.
+                ids.next_secret_hex()
+            };
+
+            let effective_runner = runner_token.or(app_env.runner_token);
+            let descriptor_dir = effective_data_dir.clone();
+            let mut assembly_cfg = AppServerAssemblyConfig::new(
+                effective_data_dir,
+                host_secret,
+                effective_runner,
+                clock,
+                ids,
+            );
+            assembly_cfg.reverse_rpc_timeout = Duration::from_secs(10);
+            assembly_cfg.daemon_config.host_env = Some(host_env.clone());
+            let state = match build_assembled_server_state(assembly_cfg).await {
+                Ok(st) => st,
+                Err(err) => {
+                    eprintln!("failed to initialize app-server state: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let pid = std::process::id();
+            match target {
+                ListenTarget::Stdio => {
+                    let res = lody_app_server::transport::serve_stdio(Arc::clone(&state)).await;
+                    shutdown_agent_subsystem_with_timeout(&state).await;
+                    drop(data_dir_lock);
+                    if let Err(err) = res {
+                        eprintln!("stdio transport failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                ListenTarget::UnixSocket(path) => {
+                    let server = match start_uds_server(&path, Arc::clone(&state)) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            eprintln!("failed to start UDS raw pipe server: {err}");
+                            state.agent_subsystem.shutdown().await;
+                            drop(data_dir_lock);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let meta = AppServerEndpointMetadata {
+                        pid,
+                        endpoint: server.endpoint.to_endpoint_uri(),
+                        protocol_version: APP_PROTOCOL_VERSION,
+                        version: APP_SERVER_VERSION.to_string(),
+                        transport: "raw-pipe-v1".to_string(),
+                    };
+                    if let Err(err) =
+                        AppServerEndpointMetadata::write_atomic(&descriptor_dir, &meta)
+                    {
+                        eprintln!("failed to write app-server.json: {err}");
+                        server.shutdown().await;
+                        state.agent_subsystem.shutdown().await;
+                        drop(data_dir_lock);
+                        return ExitCode::FAILURE;
+                    }
+                    lody_telemetry::tracing::info!(
+                        socket = %path.display(),
+                        pid,
+                        version = APP_SERVER_VERSION,
+                        "lody-app-server listening over raw Unix Domain Socket"
+                    );
+                    let exit =
+                        run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock)
+                            .await;
+                    append_daily_jsonl_sync(
+                        &daemon_log_dir,
+                        SystemClock::new().now_epoch_ms().as_i64(),
+                        &lody_telemetry::tracing::Level::INFO,
+                        "lody_app_server::lifecycle",
+                        &format!("app-server exited pid={pid}"),
+                    );
+                    exit
+                }
+                ListenTarget::NamedPipe(pipe_name) => {
+                    let server = match start_named_pipe_server(&pipe_name, Arc::clone(&state)) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            eprintln!("failed to start Named Pipe raw server: {err}");
+                            state.agent_subsystem.shutdown().await;
+                            drop(data_dir_lock);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let meta = AppServerEndpointMetadata {
+                        pid,
+                        endpoint: server.endpoint.to_endpoint_uri(),
+                        protocol_version: APP_PROTOCOL_VERSION,
+                        version: APP_SERVER_VERSION.to_string(),
+                        transport: "raw-pipe-v1".to_string(),
+                    };
+                    if let Err(err) =
+                        AppServerEndpointMetadata::write_atomic(&descriptor_dir, &meta)
+                    {
+                        eprintln!("failed to write app-server.json: {err}");
+                        server.shutdown().await;
+                        state.agent_subsystem.shutdown().await;
+                        drop(data_dir_lock);
+                        return ExitCode::FAILURE;
+                    }
+                    lody_telemetry::tracing::info!(
+                        pipe = %pipe_name,
+                        pid,
+                        version = APP_SERVER_VERSION,
+                        "lody-app-server listening over raw Windows Named Pipe"
+                    );
+                    let exit =
+                        run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock)
+                            .await;
+                    append_daily_jsonl_sync(
+                        &daemon_log_dir,
+                        SystemClock::new().now_epoch_ms().as_i64(),
+                        &lody_telemetry::tracing::Level::INFO,
+                        "lody_app_server::lifecycle",
+                        &format!("app-server exited pid={pid}"),
+                    );
+                    exit
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "lody-wire"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wire-contract"
+path = "src/bin/wire_contract.rs"
+
+[dependencies]
+lody-ports.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

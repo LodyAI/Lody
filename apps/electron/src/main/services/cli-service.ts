@@ -139,6 +139,18 @@ const LOCAL_CLI_HOST_ENDPOINT = getLocalCliHostEndpoint(mainPlatformKind)
 const CLI_CREDENTIALS_PATH = join(LODY_DATA_DIR, 'credentials.json')
 const ELECTRON_SETTINGS_PATH = join(LODY_DATA_DIR, 'electron-settings.json')
 const BUNDLED_CLI_ENTRY_FILE = 'index.js'
+const BUNDLED_RUST_CLI_BINARY = process.platform === 'win32' ? 'lody.exe' : 'lody'
+
+export type BundledCliLaunchTarget =
+  | { kind: 'rust'; binaryPath: string }
+  | { kind: 'node'; entryPath: string }
+
+export type BundledCliResolutionOptions = {
+  env?: NodeJS.ProcessEnv
+  resourcesPath?: string
+  appPath?: string
+  existsSync?: (path: string) => boolean
+}
 
 function decideEmbeddedCliExit(result: CliRunResult): SupervisorExitDecision {
   if (result.code === CLI_EXIT_CODE_AUTH_FAILURE) {
@@ -289,19 +301,146 @@ function resolveLocalProjectControlTimeoutMs(type: LocalProjectControlRequest['t
   return LOCAL_PROJECT_CONTROL_TIMEOUT_MS
 }
 
-function resolveBundledCliEntry(): string | null {
-  const packagedEntry = join(
-    process.resourcesPath,
-    'app.asar.unpacked',
-    'resources',
-    'cli',
-    BUNDLED_CLI_ENTRY_FILE
-  )
-  if (fs.existsSync(packagedEntry)) {
-    return packagedEntry
+/**
+ * Determines whether the embedded CLI launcher may select the bundled Rust CLI
+ * binary instead of the Node CLI (`index.js`).
+ *
+ * Defaults to `false` so Stable and production launches keep using the Node CLI
+ * even when a Rust binary exists on disk. Only explicit `LODY_CLI_RUNTIME=rust`
+ * enables Rust (`LODY_CLI_RUNTIME=node` forces Node fallback). Once merged with
+ * `main`'s `app-server-cutover-switch`, channel/setting policy can plug into
+ * this gate while keeping `LODY_CLI_RUNTIME=node` as a hard override.
+ */
+export function isRustCliRuntimeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const runtime = env.LODY_CLI_RUNTIME?.trim().toLowerCase()
+  if (runtime === 'node') {
+    return false
+  }
+  return runtime === 'rust'
+}
+
+/**
+ * Resolves the bundled Rust CLI binary only when `isRustCliRuntimeEnabled`
+ * explicitly enables Rust; otherwise returns `null` so launches stay on Node.
+ */
+export function resolveBundledRustCliBinary(
+  options: BundledCliResolutionOptions = {}
+): string | null {
+  const env = options.env ?? process.env
+  if (!isRustCliRuntimeEnabled(env)) {
+    return null
+  }
+  const existsSync = options.existsSync ?? fs.existsSync
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath
+  const appPath = options.appPath ?? app.getAppPath()
+
+  const envOverride = env.LODY_RUST_CLI_BIN?.trim()
+  if (envOverride && existsSync(envOverride)) {
+    return envOverride
   }
 
-  const repoRoot = resolveRepoRoot()
+  if (resourcesPath) {
+    const packagedBin = join(
+      resourcesPath,
+      'app.asar.unpacked',
+      'resources',
+      'cli',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (existsSync(packagedBin)) {
+      return packagedBin
+    }
+  }
+
+  const repoRoot = resolveRepoRoot(appPath, existsSync)
+  if (repoRoot) {
+    const repoStagedBin = join(
+      repoRoot,
+      'apps',
+      'electron',
+      'resources',
+      'cli',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (existsSync(repoStagedBin)) {
+      return repoStagedBin
+    }
+
+    const repoReleaseBin = join(
+      repoRoot,
+      'apps',
+      'cli-rs',
+      'target',
+      'release',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (existsSync(repoReleaseBin)) {
+      return repoReleaseBin
+    }
+
+    const repoDebugBin = join(
+      repoRoot,
+      'apps',
+      'cli-rs',
+      'target',
+      'debug',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (existsSync(repoDebugBin)) {
+      return repoDebugBin
+    }
+  }
+
+  if (appPath) {
+    const devBin = join(appPath, 'resources', 'cli', BUNDLED_RUST_CLI_BINARY)
+    if (existsSync(devBin)) {
+      return devBin
+    }
+  }
+
+  return null
+}
+
+/**
+ * Selects the embedded CLI launch target. Defaults to the Node CLI entry unless
+ * `isRustCliRuntimeEnabled` enables Rust and a Rust binary is available.
+ */
+export function resolveBundledCliTarget(
+  options: BundledCliResolutionOptions = {}
+): BundledCliLaunchTarget | null {
+  const env = options.env ?? process.env
+  if (isRustCliRuntimeEnabled(env)) {
+    const rustBin = resolveBundledRustCliBinary(options)
+    if (rustBin) {
+      return { kind: 'rust', binaryPath: rustBin }
+    }
+  }
+  const nodeEntry = resolveBundledCliEntry(options)
+  if (nodeEntry) {
+    return { kind: 'node', entryPath: nodeEntry }
+  }
+  return null
+}
+
+function resolveBundledCliEntry(options: BundledCliResolutionOptions = {}): string | null {
+  const existsSync = options.existsSync ?? fs.existsSync
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath
+  const appPath = options.appPath ?? app.getAppPath()
+
+  if (resourcesPath) {
+    const packagedEntry = join(
+      resourcesPath,
+      'app.asar.unpacked',
+      'resources',
+      'cli',
+      BUNDLED_CLI_ENTRY_FILE
+    )
+    if (existsSync(packagedEntry)) {
+      return packagedEntry
+    }
+  }
+
+  const repoRoot = resolveRepoRoot(appPath, existsSync)
   if (repoRoot) {
     const repoEmbeddedEntry = join(
       repoRoot,
@@ -311,19 +450,21 @@ function resolveBundledCliEntry(): string | null {
       'cli',
       BUNDLED_CLI_ENTRY_FILE
     )
-    if (fs.existsSync(repoEmbeddedEntry)) {
+    if (existsSync(repoEmbeddedEntry)) {
       return repoEmbeddedEntry
     }
 
     const repoDistEntry = join(repoRoot, 'apps', 'cli', 'dist', BUNDLED_CLI_ENTRY_FILE)
-    if (fs.existsSync(repoDistEntry)) {
+    if (existsSync(repoDistEntry)) {
       return repoDistEntry
     }
   }
 
-  const devEntry = join(app.getAppPath(), 'resources', 'cli', BUNDLED_CLI_ENTRY_FILE)
-  if (fs.existsSync(devEntry)) {
-    return devEntry
+  if (appPath) {
+    const devEntry = join(appPath, 'resources', 'cli', BUNDLED_CLI_ENTRY_FILE)
+    if (existsSync(devEntry)) {
+      return devEntry
+    }
   }
 
   return null
@@ -394,10 +535,13 @@ function resolveBundledCliRuntime(): string {
   return process.execPath
 }
 
-function resolveRepoRoot(): string | null {
-  let candidate = app.getAppPath()
+function resolveRepoRoot(
+  appPath = app.getAppPath(),
+  existsSync: (path: string) => boolean = fs.existsSync
+): string | null {
+  let candidate = appPath
   for (let depth = 0; depth < 8; depth += 1) {
-    if (fs.existsSync(join(candidate, 'pnpm-workspace.yaml'))) {
+    if (existsSync(join(candidate, 'pnpm-workspace.yaml'))) {
       return candidate
     }
 
@@ -1320,10 +1464,12 @@ export class CliService {
     options?: CliRunOptions
   ): Promise<PreparedLaunch> {
     throwIfAborted(options?.signal)
-    const entry = resolveBundledCliEntry()
-    if (!entry) {
+    const target = resolveBundledCliTarget()
+    if (!target) {
       throw new Error(
-        `Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE}). Build the CLI with \`pnpm --dir apps/cli run build\`, then sync it with \`pnpm --dir apps/electron run sync:cli\`.`
+        isRustCliRuntimeEnabled()
+          ? `Bundled CLI not found (${BUNDLED_RUST_CLI_BINARY} / ${BUNDLED_CLI_ENTRY_FILE}). Build the Rust CLI with \`cargo build --manifest-path apps/cli-rs/Cargo.toml --bin lody\` or build the Node CLI with \`pnpm --dir apps/cli run build\`.`
+          : `Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE}). Build the CLI with \`pnpm --dir apps/cli run build\`, then sync it with \`pnpm --dir apps/electron run sync:cli\`.`
       )
     }
 
@@ -1344,7 +1490,7 @@ export class CliService {
       ...(shellEnv ?? {}),
       ...nativeEngineDaemonEnv(),
       ...(options?.envOverrides ?? {}),
-      ELECTRON_RUN_AS_NODE: '1'
+      ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1' } : {})
     }
     if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
       // Electron already resolved and merged the user's login-shell environment;
@@ -1355,6 +1501,28 @@ export class CliService {
     applyProxyEnvFallback(env, proxyEnv)
     throwIfAborted(options?.signal)
 
+    if (target.kind === 'rust') {
+      return {
+        spawn: () =>
+          traceEmbeddedCliProcess(
+            this.spawnCli(
+              target.binaryPath,
+              args,
+              {
+                env,
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'pipe']
+              },
+              options
+            ),
+            {
+              subcommand: args[0] ?? '(none)',
+              argCount: args.length
+            }
+          )
+      }
+    }
+
     return {
       spawn: () =>
         traceEmbeddedCliProcess(
@@ -1364,7 +1532,7 @@ export class CliService {
               ...(options?.maxOldSpaceMiB
                 ? [`--max-old-space-size=${options.maxOldSpaceMiB}`]
                 : []),
-              entry,
+              target.entryPath,
               ...args
             ],
             {

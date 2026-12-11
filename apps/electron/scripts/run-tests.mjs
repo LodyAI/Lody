@@ -37,6 +37,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/window-theme.test.mjs',
       'src/main/desktop-channel.test.mjs',
       'src/main/desktop-startup.test.mjs',
+      'src/main/services/cli-service.test.mjs',
       'src/main/services/desktop-exclusion.test.mjs',
       'src/main/ipc/ipc-channel-list.test.mjs',
       'src/main/services/local-file-resource.test.mjs',
