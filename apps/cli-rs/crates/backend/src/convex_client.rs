@@ -91,13 +91,35 @@ pub fn build_async_http_client(
         .filter(|s| !s.is_empty())
     {
         let proxy = reqwest::Proxy::all(proxy_raw)
-            .map_err(|e| PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}")))?
+            .map_err(|e| {
+                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
+            })?
             .no_proxy(reqwest::NoProxy::from_string(&build_no_proxy_spec(network)));
         builder = builder.proxy(proxy);
     }
-    builder
-        .build()
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("async http client: {e}")))
+    if let Some(ca_path) = &network.custom_ca_bundle_path {
+        let pem = std::fs::read(ca_path).map_err(|e| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("failed to read custom CA bundle {:?}: {e}", ca_path),
+            )
+        })?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid custom CA bundle {:?}: {e}", ca_path),
+            )
+        })?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().map_err(|e| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("async http client: {e}"),
+        )
+    })
 }
 
 pub fn build_blocking_http_client(
@@ -120,7 +142,9 @@ pub fn build_blocking_http_client(
         .filter(|s| !s.is_empty())
     {
         let proxy = reqwest::Proxy::all(proxy_raw)
-            .map_err(|e| PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}")))?
+            .map_err(|e| {
+                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
+            })?
             .no_proxy(reqwest::NoProxy::from_string(&build_no_proxy_spec(network)));
         builder = builder.proxy(proxy);
     }
@@ -154,9 +178,9 @@ pub fn discover_cloud_catalog_blocking(
             retry_after,
         ));
     }
-    let env: ConvexEnvelope = resp
-        .json()
-        .map_err(|e| PortError::from_source(PortErrorKind::Internal, format!("convex json: {e}"), e))?;
+    let env: ConvexEnvelope = resp.json().map_err(|e| {
+        PortError::from_source(PortErrorKind::Internal, format!("convex json: {e}"), e)
+    })?;
     if env.status != "success" {
         return Err(PortError::auth_revoked(
             env.error_message
@@ -204,6 +228,66 @@ impl ConvexAsyncClient {
     pub fn new(cfg: CloudSessionConfig) -> PortResult<Self> {
         let http = build_async_http_client(&cfg.network, Some(Duration::from_secs(20)))?;
         Ok(Self { http, cfg })
+    }
+
+    pub(crate) fn config(&self) -> &CloudSessionConfig {
+        &self.cfg
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub(crate) async fn call_convex(
+        &self,
+        kind: &str,
+        path: &str,
+        args: Value,
+    ) -> PortResult<Value> {
+        let url = format!("{}/api/{kind}", self.cfg.convex_base_url);
+        let context = format!("convex {kind} {path}");
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "path": path,
+                "args": args,
+                "format": "json",
+            }))
+            .send()
+            .await
+            .map_err(|e| classify_transport_error(&context, e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let retry_after = parse_retry_after_ms(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(classify_http_status_error(
+                &context,
+                status,
+                &body,
+                retry_after,
+            ));
+        }
+        let env: ConvexEnvelope = resp.json().await.map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, format!("convex json: {e}"), e)
+        })?;
+        if env.status != "success" {
+            let msg = env
+                .error_message
+                .unwrap_or_else(|| format!("convex {kind} {path} rejected"));
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("unauthorized")
+                || lower.contains("invalid token")
+                || lower.contains("token is not valid")
+            {
+                return Err(PortError::auth_revoked(msg));
+            }
+            if lower.contains("forbidden") || lower.contains("not_a_member") {
+                return Err(PortError::new(PortErrorKind::Forbidden, msg));
+            }
+            return Err(PortError::new(PortErrorKind::Unavailable, msg));
+        }
+        Ok(env.value.unwrap_or(Value::Null))
     }
 
     pub async fn fetch_server_time_ms(&self) -> Option<u64> {

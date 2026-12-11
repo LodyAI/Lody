@@ -1,0 +1,1278 @@
+use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
+use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
+use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
+use async_trait::async_trait;
+use lody_core::{
+    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
+    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
+    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
+    WELL_KNOWN_CONFIGURATION_PATH, normalize_server_origin,
+};
+use lody_ports::{
+    BackendNetworkPolicy, BlobUploadRequest, ClockPort, EntitlementStatus, IceServerConfig,
+    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan,
+    PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
+    ScmProviderKind, ScmRepoCredential, StreamsSyncToken, UserId, WorkspaceId,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexCanUseMachineReply {
+    allowed: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexWorkspaceListReply {
+    #[serde(default)]
+    valid: bool,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexE2eeContentTokenReply {
+    token: String,
+    #[serde(default)]
+    gateway_base_url: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexGitHubOperationTokenReply {
+    success: bool,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    token_source: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    error_message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexEntitlementReply {
+    #[serde(default)]
+    valid: bool,
+    #[serde(default)]
+    checkout_pending: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyPreviewControlResponse {
+    user_id: UserId,
+}
+
+/// Fetches and validates a [`ServerProfile`] from `/.well-known/lody-configuration`.
+pub async fn discover_server_profile(
+    server_origin: &str,
+    network: BackendNetworkPolicy,
+) -> PortResult<ServerProfile> {
+    let normalized = normalize_server_origin(server_origin)?;
+    let client = build_async_http_client(&network, Some(Duration::from_secs(20)))?;
+    let url = format!("{normalized}{WELL_KNOWN_CONFIGURATION_PATH}");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| classify_transport_error("discovery request failed", e))?;
+    let status = resp.status();
+    let retry_after = parse_retry_after_ms(resp.headers());
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(classify_http_status_error(
+            "discovery",
+            status,
+            &body,
+            retry_after,
+        ));
+    }
+    ServerProfile::from_discovery_json(&normalized, &body, network)
+}
+
+/// Convex and control-plane HTTP adapter implementing [`LodyControlBackend`].
+///
+/// Wraps [`ConvexAsyncClient`] and profile-scoped service URLs without leaking
+/// Convex-specific DTOs into [`lody_core`]. Optional ports return `None` or
+/// [`PortErrorKind::CapabilityUnavailable`] when disabled in [`ServerProfile`].
+pub struct ConvexControlBackend {
+    profile: ServerProfile,
+    convex: Arc<ConvexAsyncClient>,
+    clock: Arc<dyn ClockPort>,
+    scm_provider_kind: ScmProviderKind,
+    default_machine_name: String,
+    os: String,
+    cli_version: String,
+}
+
+impl ConvexControlBackend {
+    /// Constructs a [`ConvexControlBackend`] from an explicit [`ServerProfile`] and [`CloudSessionConfig`].
+    pub fn new(
+        profile: ServerProfile,
+        session: CloudSessionConfig,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        profile.validate()?;
+        let scm_provider_kind = if profile.server_id.is_official_cloud() {
+            ScmProviderKind::GitHubCloud
+        } else {
+            ScmProviderKind::GenericGit
+        };
+        let convex = Arc::new(ConvexAsyncClient::new(session)?);
+        Ok(Self {
+            profile,
+            convex,
+            clock,
+            scm_provider_kind,
+            default_machine_name: "lody-host".to_string(),
+            os: std::env::consts::OS.to_string(),
+            cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        })
+    }
+
+    /// Constructs a [`ConvexControlBackend`] strictly from [`ServerProfile`] endpoints
+    /// without falling back to official Lody Cloud origins.
+    pub fn from_profile(
+        profile: ServerProfile,
+        bearer_token: Option<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        profile.validate()?;
+        let control_api = profile
+            .discovery
+            .control_api_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let auth_issuer = profile
+            .discovery
+            .auth_issuer_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let token = bearer_token
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        let session = CloudSessionConfig {
+            auth_base_url: auth_issuer,
+            convex_base_url: control_api.clone(),
+            api_base_url: control_api,
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token,
+                user_id: None,
+                machine_id: None,
+                machine_name: None,
+            },
+            network: profile.network.clone(),
+        };
+        Self::new(profile, session, clock)
+    }
+
+    /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
+    pub fn with_scm_provider(mut self, kind: ScmProviderKind) -> Self {
+        self.scm_provider_kind = kind;
+        self
+    }
+
+    /// Overrides host metadata sent during machine registration.
+    pub fn with_machine_metadata(
+        mut self,
+        machine_name: impl Into<String>,
+        os: impl Into<String>,
+        cli_version: impl Into<String>,
+    ) -> Self {
+        self.default_machine_name = machine_name.into();
+        self.os = os.into();
+        self.cli_version = cli_version.into();
+        self
+    }
+
+    fn optional_token(&self) -> Option<&str> {
+        let trimmed = self.convex.config().credentials.token.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    fn require_token(&self) -> PortResult<&str> {
+        self.optional_token()
+            .ok_or_else(|| PortError::auth_revoked("missing backend auth token"))
+    }
+
+    async fn post_service_json<Req: Serialize + Sync, Resp: DeserializeOwned>(
+        &self,
+        base_url: &str,
+        path: &str,
+        body: &Req,
+        context: &str,
+    ) -> PortResult<Resp> {
+        let token = self.require_token()?;
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+        let resp = self
+            .convex
+            .http_client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| classify_transport_error(context, e))?;
+        let status = resp.status();
+        let retry_after = parse_retry_after_ms(resp.headers());
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(classify_http_status_error(
+                context,
+                status,
+                &text,
+                retry_after,
+            ));
+        }
+        serde_json::from_str::<Resp>(&text).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("{context} decode error: {e}"),
+                e,
+            )
+        })
+    }
+}
+
+#[async_trait]
+impl AuthAndAccessPort for ConvexControlBackend {
+    async fn verify_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        let token = self.require_token()?;
+        let Some(machine_id) = &check.machine_id else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "machine_id is required to verify machine access",
+            ));
+        };
+        let mut args = json!({
+            "workspaceId": check.workspace_id.0,
+            "machineId": machine_id.0,
+            "cliToken": token,
+            "requesterUserId": check.requester_user_id.0,
+        });
+        if let Some(local_project_id) = &check.local_project_id
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "localProjectId".to_string(),
+                Value::String(local_project_id.0.clone()),
+            );
+        }
+        let val = self
+            .convex
+            .call_convex("query", "machines:canUseMachineFromCliToken", args)
+            .await?;
+        let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("canUseMachineFromCliToken decode: {e}"),
+                e,
+            )
+        })?;
+        if reply.allowed {
+            Ok(MachineAccessDecision::Allowed)
+        } else {
+            Ok(MachineAccessDecision::Denied {
+                reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
+            })
+        }
+    }
+
+    async fn register_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+    ) -> PortResult<()> {
+        self.require_token()?;
+        self.convex
+            .upsert_machine_registration(
+                &workspace_id.0,
+                &machine_id.0,
+                &self.default_machine_name,
+                &self.os,
+                &self.cli_version,
+            )
+            .await
+    }
+
+    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        let Some(token) = self.optional_token() else {
+            return Ok(None);
+        };
+        let val = self
+            .convex
+            .call_convex(
+                "query",
+                "deviceAuth:listMyWorkspacesForCliToken",
+                json!({ "token": token }),
+            )
+            .await?;
+        let reply: ConvexWorkspaceListReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("listMyWorkspacesForCliToken decode: {e}"),
+                e,
+            )
+        })?;
+        if !reply.valid {
+            return Ok(None);
+        }
+        Ok(reply
+            .user_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .map(UserId))
+    }
+}
+
+#[async_trait]
+impl StreamsTokenPort for ConvexControlBackend {
+    async fn mint_streams_sync_token(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<StreamsSyncToken> {
+        if !self.profile.supports(PlatformCapability::CloudSync)
+            && self.profile.streams_sync_url().is_none()
+        {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        self.require_token()?;
+        let machine_id = self
+            .convex
+            .config()
+            .credentials
+            .machine_id
+            .as_deref()
+            .unwrap_or("");
+        let tok = self
+            .convex
+            .fetch_loro_streams_token(&workspace_id.0, machine_id)
+            .await?;
+        let sync_url = if tok.gateway_base_url.trim().is_empty() {
+            self.profile
+                .streams_sync_url()
+                .ok_or_else(|| PortError::capability_unavailable("streams_sync_url"))?
+                .to_string()
+        } else {
+            tok.gateway_base_url
+        };
+        let expires_at_epoch_ms = self
+            .clock
+            .now_epoch_ms()
+            .as_u64()
+            .saturating_add(tok.expires_in_secs.saturating_mul(1_000));
+        Ok(StreamsSyncToken {
+            token: tok.token,
+            sync_url,
+            expires_at_epoch_ms,
+        })
+    }
+}
+
+#[async_trait]
+impl E2eeControlPort for ConvexControlBackend {
+    async fn mint_encrypted_content_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let trimmed_cred = credential.trim();
+        if trimmed_cred.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee device credential must not be empty",
+            ));
+        }
+        let mut args = json!({
+            "workspaceId": workspace_id.0,
+            "credential": trimmed_cred,
+        });
+        if let Some(tok) = self.optional_token()
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert("cliToken".to_string(), Value::String(tok.to_string()));
+        }
+        let val = self
+            .convex
+            .call_convex("action", "e2eeContent:contentStreamsToken", args)
+            .await?;
+        let reply: ConvexE2eeContentTokenReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("e2eeContent:contentStreamsToken decode: {e}"),
+                e,
+            )
+        })?;
+        let sync_url = {
+            let trimmed = reply.gateway_base_url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                self.profile
+                    .streams_sync_url()
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            "e2ee content token missing gatewayBaseUrl",
+                        )
+                    })?
+                    .to_string()
+            }
+        };
+        let expires_at_epoch_ms = reply.expires_at.unwrap_or_else(|| {
+            self.clock
+                .now_epoch_ms()
+                .as_u64()
+                .saturating_add(reply.expires_in.unwrap_or(3600).saturating_mul(1_000))
+        });
+        Ok(StreamsSyncToken {
+            token: reply.token,
+            sync_url,
+            expires_at_epoch_ms,
+        })
+    }
+
+    fn iroh_relays(&self) -> Option<&IrohRelaySet> {
+        self.profile.iroh_relays()
+    }
+}
+
+#[async_trait]
+impl BlobStorePort for ConvexControlBackend {
+    async fn negotiate_upload(&self, req: &BlobUploadRequest) -> PortResult<NegotiatedUploadPlan> {
+        let blob_url = self
+            .profile
+            .blob_service_url()
+            .ok_or_else(|| PortError::capability_unavailable("blob_service"))?;
+        self.post_service_json(
+            blob_url,
+            "/v1/blobs/negotiate-upload",
+            req,
+            "blob negotiate upload",
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl ScmControlPort for ConvexControlBackend {
+    fn provider_kind(&self) -> &ScmProviderKind {
+        &self.scm_provider_kind
+    }
+
+    async fn issue_repo_write_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+    ) -> PortResult<ScmRepoCredential> {
+        if !self.profile.supports(PlatformCapability::ScmIntegration) {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        }
+        let token = self.require_token()?;
+        let val = self
+            .convex
+            .call_convex(
+                "action",
+                "github:getOperationAccessTokenByRepoNameForCli",
+                json!({
+                    "workspaceId": workspace_id.0,
+                    "repoFullName": repo_full_name,
+                    "cliToken": token,
+                    "operation": "write",
+                    "requesterUserId": requester.0,
+                    "machineId": machine_id.0,
+                }),
+            )
+            .await?;
+        let reply: ConvexGitHubOperationTokenReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("getOperationAccessTokenByRepoNameForCli decode: {e}"),
+                e,
+            )
+        })?;
+        if reply.success {
+            let repo_token = reply
+                .token
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "scm write token response missing token",
+                    )
+                })?;
+            return Ok(ScmRepoCredential {
+                provider: self.scm_provider_kind.clone(),
+                token: repo_token,
+                source: reply.token_source.unwrap_or_else(|| "app".to_string()),
+            });
+        }
+        let message = reply
+            .error_message
+            .unwrap_or_else(|| "scm token issuance rejected".to_string());
+        let err = match reply.error_code.as_deref() {
+            Some("unauthorized") => PortError::auth_revoked(message),
+            Some("not_a_member" | "repo_not_authorized") => {
+                PortError::new(PortErrorKind::Forbidden, message)
+            }
+            Some("repo_not_linked" | "installation_not_found") => {
+                PortError::new(PortErrorKind::NotFound, message)
+            }
+            Some("personal_unavailable") => PortError::capability_unavailable("scm_personal_token"),
+            _ => PortError::new(PortErrorKind::Unavailable, message),
+        };
+        Err(err)
+    }
+
+    async fn associate_pull_request(
+        &self,
+        _association: &PullRequestAssociation,
+    ) -> PortResult<bool> {
+        Err(PortError::capability_unavailable(
+            "scm.associate_pull_request",
+        ))
+    }
+}
+
+#[async_trait]
+impl PreviewTunnelPort for ConvexControlBackend {
+    async fn verify_preview_control(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+        request_token: &str,
+    ) -> PortResult<UserId> {
+        if !self.profile.supports(PlatformCapability::RemotePreview) {
+            return Err(PortError::capability_unavailable("remote_preview"));
+        }
+        let tunnel_url = self
+            .profile
+            .preview_tunnel_url()
+            .ok_or_else(|| PortError::capability_unavailable("preview_tunnel"))?;
+        let resp: VerifyPreviewControlResponse = self
+            .post_service_json(
+                tunnel_url,
+                "/v1/preview/verify-control",
+                &json!({
+                    "workspaceId": workspace_id.0,
+                    "machineId": machine_id.0,
+                    "requestToken": request_token,
+                }),
+                "preview verify control",
+            )
+            .await?;
+        Ok(resp.user_id)
+    }
+
+    async fn issue_ice_servers(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<Vec<IceServerConfig>> {
+        if !self.profile.supports(PlatformCapability::RemotePreview) {
+            return Err(PortError::capability_unavailable("remote_preview"));
+        }
+        let tunnel_url = self
+            .profile
+            .preview_tunnel_url()
+            .ok_or_else(|| PortError::capability_unavailable("preview_tunnel"))?;
+        let mut payload = json!({
+            "workspaceId": check.workspace_id.0,
+            "requesterUserId": check.requester_user_id.0,
+            "machineId": check.machine_id.as_ref().map(|m| &m.0),
+            "localProjectId": check.local_project_id.as_ref().map(|p| &p.0),
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            obj.retain(|_, v| !v.is_null());
+        }
+        #[derive(Deserialize)]
+        struct IceServersWrapper {
+            #[serde(default, deserialize_with = "deserialize_null_default")]
+            ice_servers: Vec<IceServerConfig>,
+        }
+        let resp: IceServersWrapper = self
+            .post_service_json(
+                tunnel_url,
+                "/v1/preview/ice-servers",
+                &payload,
+                "preview issue ice servers",
+            )
+            .await?;
+        Ok(resp.ice_servers)
+    }
+}
+
+#[async_trait]
+impl SessionSharingPort for ConvexControlBackend {
+    async fn publish_session_share(
+        &self,
+        _req: &SessionSharePublishRequest,
+    ) -> PortResult<SessionShareRecord> {
+        Err(PortError::capability_unavailable(
+            "session_sharing.publish_session_share",
+        ))
+    }
+
+    async fn revoke_session_share(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _share_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "session_sharing.revoke_session_share",
+        ))
+    }
+}
+
+#[async_trait]
+impl NotificationPort for ConvexControlBackend {
+    async fn register_push_device(&self, _req: &PushDeviceRegistration) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.register_push_device",
+        ))
+    }
+}
+
+#[async_trait]
+impl EntitlementControlPort for ConvexControlBackend {
+    async fn workspace_entitlement(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<EntitlementStatus> {
+        if !self.profile.supports(PlatformCapability::Billing) {
+            return Err(PortError::capability_unavailable("billing"));
+        }
+        let token = self.require_token()?;
+        let val = self
+            .convex
+            .call_convex(
+                "query",
+                "deviceAuth:getWorkspaceBillingEntitlementForCliToken",
+                json!({
+                    "workspaceId": workspace_id.0,
+                    "token": token,
+                }),
+            )
+            .await?;
+        let reply: ConvexEntitlementReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("getWorkspaceBillingEntitlementForCliToken decode: {e}"),
+                e,
+            )
+        })?;
+        if !reply.valid {
+            return Err(PortError::auth_revoked(
+                "workspace entitlement token is not valid",
+            ));
+        }
+        if reply.checkout_pending {
+            Ok(EntitlementStatus::GracePeriod {
+                remaining_secs: 0,
+                notice: "workspace checkout pending".to_string(),
+            })
+        } else {
+            Ok(EntitlementStatus::Active)
+        }
+    }
+}
+
+impl LodyControlBackend for ConvexControlBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self
+    }
+
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        self
+    }
+
+    fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
+        (self.profile.supports(PlatformCapability::CloudSync)
+            || self.profile.iroh_relays().is_some())
+        .then_some(self)
+    }
+
+    fn blobs(&self) -> Option<&dyn BlobStorePort> {
+        self.profile.blob_service_url().is_some().then_some(self)
+    }
+
+    fn scm(&self) -> Option<&dyn ScmControlPort> {
+        self.profile
+            .supports(PlatformCapability::ScmIntegration)
+            .then_some(self)
+    }
+
+    fn preview_tunnel(&self) -> Option<&dyn PreviewTunnelPort> {
+        (self.profile.supports(PlatformCapability::RemotePreview)
+            && self.profile.preview_tunnel_url().is_some())
+        .then_some(self)
+    }
+
+    fn session_sharing(&self) -> Option<&dyn SessionSharingPort> {
+        self.profile
+            .supports(PlatformCapability::TeamSharing)
+            .then_some(self)
+    }
+
+    fn notifications(&self) -> Option<&dyn NotificationPort> {
+        self.profile
+            .supports(PlatformCapability::Notifications)
+            .then_some(self)
+    }
+
+    fn entitlement(&self) -> Option<&dyn EntitlementControlPort> {
+        self.profile
+            .supports(PlatformCapability::Billing)
+            .then_some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use lody_ports::{SessionId, VirtualClock};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct MockConvexState {
+        origin: String,
+        expected_token: String,
+    }
+
+    async fn mock_well_known(State(st): State<Arc<MockConvexState>>) -> Json<Value> {
+        Json(json!({
+            "schemaVersion": 1,
+            "instanceId": "convex-mock-1",
+            "controlApiUrl": st.origin,
+            "authIssuerUrl": st.origin,
+            "siteOrigin": st.origin,
+            "authMethods": [{ "kind": "personal_access_token" }],
+            "streamsSyncUrl": format!("{}/streams", st.origin),
+            "blobServiceUrl": st.origin,
+            "previewTunnelUrl": st.origin,
+            "irohRelays": {
+                "urls": [format!("{}/relay", st.origin)],
+                "bearer_token": "relay-tok"
+            },
+            "capabilities": {
+                "features": {
+                    "capabilities": [
+                        "cloudSync",
+                        "billing",
+                        "scmIntegration",
+                        "remotePreview",
+                        "teamSharing",
+                        "notifications"
+                    ]
+                },
+                "rpcSecretV2": true
+            }
+        }))
+    }
+
+    async fn mock_convex_rpc(
+        State(st): State<Arc<MockConvexState>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+        let args = body.get("args").cloned().unwrap_or(Value::Null);
+        let tok = args
+            .get("token")
+            .or_else(|| args.get("cliToken"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let value = match path {
+            "deviceAuth:listMyWorkspacesForCliToken" => {
+                if tok == st.expected_token {
+                    json!({
+                        "valid": true,
+                        "userId": "user_convex_1",
+                        "workspaces": []
+                    })
+                } else {
+                    json!({
+                        "valid": false,
+                        "userId": null,
+                        "workspaces": []
+                    })
+                }
+            }
+            "machines:canUseMachineFromCliToken" => {
+                if tok != st.expected_token {
+                    return Json(json!({
+                        "status": "error",
+                        "errorMessage": "Unauthorized: invalid token"
+                    }));
+                }
+                let requester = args
+                    .get("requesterUserId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if requester == "blocked_user" {
+                    json!({ "allowed": false, "reason": "not_visible" })
+                } else {
+                    json!({ "allowed": true })
+                }
+            }
+            "machines:upsertMachineRegistrationFromCliToken" => {
+                json!({ "success": true, "existing": false, "sharedWithTeam": false })
+            }
+            "e2eeContent:contentStreamsToken" => {
+                json!({
+                    "token": "e2ee_stream_tok",
+                    "bucketId": "bucket_1",
+                    "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                    "expiresIn": 1200,
+                    "expiresAt": 1_760_001_200_000u64
+                })
+            }
+            "github:getOperationAccessTokenByRepoNameForCli" => {
+                let repo = args
+                    .get("repoFullName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if repo == "missing/repo" {
+                    json!({
+                        "success": false,
+                        "errorCode": "repo_not_linked",
+                        "errorMessage": "repository is not linked"
+                    })
+                } else {
+                    json!({
+                        "success": true,
+                        "token": "ghs_write_secret",
+                        "tokenSource": "app"
+                    })
+                }
+            }
+            "deviceAuth:getWorkspaceBillingEntitlementForCliToken" => {
+                let ws = args
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if tok != st.expected_token {
+                    json!({ "valid": false })
+                } else if ws == "ws_grace" {
+                    json!({
+                        "valid": true,
+                        "effectivePlanTier": "plus",
+                        "checkoutPending": true
+                    })
+                } else {
+                    json!({
+                        "valid": true,
+                        "effectivePlanTier": "plus",
+                        "checkoutPending": false
+                    })
+                }
+            }
+            _ => Value::Null,
+        };
+
+        Json(json!({
+            "status": "success",
+            "value": value
+        }))
+    }
+
+    async fn mock_streams_token(
+        State(st): State<Arc<MockConvexState>>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>, StatusCode> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != format!("Bearer {}", st.expected_token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Json(json!({
+            "token": "streams_sync_tok",
+            "expiresIn": 900,
+            "gatewayBaseUrl": format!("{}/streams", st.origin),
+        })))
+    }
+
+    async fn mock_negotiate_blob(
+        State(st): State<Arc<MockConvexState>>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>, StatusCode> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != format!("Bearer {}", st.expected_token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Json(json!({
+            "strategy": "single_stream_put",
+            "upload_url": format!("{}/blobs/put/abc", st.origin),
+            "headers": { "x-amz-acl": "private" }
+        })))
+    }
+
+    async fn mock_preview_verify(
+        State(st): State<Arc<MockConvexState>>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>, StatusCode> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != format!("Bearer {}", st.expected_token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Json(json!({ "userId": "preview_user_1" })))
+    }
+
+    async fn mock_preview_ice(
+        State(st): State<Arc<MockConvexState>>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>, StatusCode> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != format!("Bearer {}", st.expected_token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Json(json!({
+            "ice_servers": [{ "urls": ["stun:stun.example.test:3478"], "username": null, "credential": null }]
+        })))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn convex_control_backend_adapts_supported_ports_and_gates_missing_capabilities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        let state = Arc::new(MockConvexState {
+            origin: origin.clone(),
+            expected_token: "cli_tok_valid".to_string(),
+        });
+        let app = Router::new()
+            .route("/.well-known/lody-configuration", get(mock_well_known))
+            .route("/api/query", post(mock_convex_rpc))
+            .route("/api/mutation", post(mock_convex_rpc))
+            .route("/api/action", post(mock_convex_rpc))
+            .route("/api/loro-streams/token", post(mock_streams_token))
+            .route("/v1/blobs/negotiate-upload", post(mock_negotiate_blob))
+            .route("/v1/preview/verify-control", post(mock_preview_verify))
+            .route("/v1/preview/ice-servers", post(mock_preview_ice))
+            .with_state(state);
+
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+            .await
+            .expect("discover profile");
+        assert!(!profile.server_id.is_official_cloud());
+        assert!(profile.discovery.capabilities.rpc_secret_v2);
+
+        let backend = ConvexControlBackend::from_profile(
+            profile.clone(),
+            Some("cli_tok_valid".to_string()),
+            clock.clone(),
+        )
+        .expect("construct backend");
+
+        // AuthAndAccessPort
+        let user = backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+            .expect("current_user_id");
+        assert_eq!(user, Some(UserId("user_convex_1".to_string())));
+
+        let allowed = backend
+            .auth_and_access()
+            .verify_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                requester_user_id: UserId("user_convex_1".to_string()),
+                machine_id: Some(MachineId("m_1".to_string())),
+                local_project_id: None,
+            })
+            .await
+            .expect("verify access allowed");
+        assert_eq!(allowed, MachineAccessDecision::Allowed);
+
+        let denied = backend
+            .auth_and_access()
+            .verify_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                requester_user_id: UserId("blocked_user".to_string()),
+                machine_id: Some(MachineId("m_1".to_string())),
+                local_project_id: None,
+            })
+            .await
+            .expect("verify access denied");
+        assert_eq!(
+            denied,
+            MachineAccessDecision::Denied {
+                reason: "not_visible".to_string()
+            }
+        );
+
+        backend
+            .auth_and_access()
+            .register_machine(
+                &WorkspaceId("ws_1".to_string()),
+                &MachineId("m_1".to_string()),
+            )
+            .await
+            .expect("register machine");
+
+        // StreamsTokenPort (deterministic clock)
+        let stream_tok = backend
+            .streams_tokens()
+            .mint_streams_sync_token(&WorkspaceId("ws_1".to_string()))
+            .await
+            .expect("mint streams sync token");
+        assert_eq!(stream_tok.token, "streams_sync_tok");
+        assert_eq!(stream_tok.sync_url, format!("{origin}/streams"));
+        assert_eq!(stream_tok.expires_at_epoch_ms, 1_760_000_900_000);
+
+        // E2eeControlPort
+        let e2ee = backend.e2ee_control().expect("e2ee port enabled");
+        assert_eq!(
+            e2ee.iroh_relays().expect("relays").urls,
+            vec![format!("{origin}/relay")]
+        );
+        let e2ee_tok = e2ee
+            .mint_encrypted_content_token(&WorkspaceId("ws_1".to_string()), "dev-cred")
+            .await
+            .expect("mint e2ee content token");
+        assert_eq!(e2ee_tok.token, "e2ee_stream_tok");
+        assert_eq!(e2ee_tok.sync_url, format!("{origin}/e2ee-streams"));
+
+        // BlobStorePort
+        let plan = backend
+            .blobs()
+            .expect("blob port enabled")
+            .negotiate_upload(&BlobUploadRequest {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                sha256_hex: "deadbeef".to_string(),
+                content_type: "application/octet-stream".to_string(),
+                size_bytes: 128,
+            })
+            .await
+            .expect("negotiate upload");
+        assert!(matches!(plan, NegotiatedUploadPlan::SingleStreamPut { .. }));
+
+        // ScmControlPort
+        let scm = backend.scm().expect("scm port enabled");
+        let cred = scm
+            .issue_repo_write_token(
+                &WorkspaceId("ws_1".to_string()),
+                "lodyai/lody",
+                &UserId("user_convex_1".to_string()),
+                &MachineId("m_1".to_string()),
+            )
+            .await
+            .expect("issue repo write token");
+        assert_eq!(cred.token, "ghs_write_secret");
+        assert_eq!(
+            scm.issue_repo_write_token(
+                &WorkspaceId("ws_1".to_string()),
+                "missing/repo",
+                &UserId("user_convex_1".to_string()),
+                &MachineId("m_1".to_string()),
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::NotFound
+        );
+        assert_eq!(
+            scm.associate_pull_request(&PullRequestAssociation {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                session_id: SessionId("sess_1".to_string()),
+                repo_full_name: "lodyai/lody".to_string(),
+                pr_number: 1,
+                pr_url: "https://example.test/pr/1".to_string(),
+                branch: "main".to_string(),
+                status: "open".to_string(),
+            })
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::CapabilityUnavailable
+        );
+
+        // PreviewTunnelPort
+        let preview = backend.preview_tunnel().expect("preview port enabled");
+        let preview_user = preview
+            .verify_preview_control(
+                &WorkspaceId("ws_1".to_string()),
+                &MachineId("m_1".to_string()),
+                "req_tok",
+            )
+            .await
+            .expect("verify preview");
+        assert_eq!(preview_user, UserId("preview_user_1".to_string()));
+        let ice = preview
+            .issue_ice_servers(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                requester_user_id: UserId("user_convex_1".to_string()),
+                machine_id: Some(MachineId("m_1".to_string())),
+                local_project_id: None,
+            })
+            .await
+            .expect("issue ice servers");
+        assert_eq!(ice.len(), 1);
+
+        // SessionSharingPort & NotificationPort return explicit CapabilityUnavailable (no fake success)
+        assert_eq!(
+            backend
+                .session_sharing()
+                .expect("session sharing enabled")
+                .publish_session_share(&SessionSharePublishRequest {
+                    workspace_id: WorkspaceId("ws_1".to_string()),
+                    session_id: SessionId("sess_1".to_string()),
+                    title: None,
+                    expires_at_epoch_ms: None,
+                })
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::CapabilityUnavailable
+        );
+        assert_eq!(
+            backend
+                .notifications()
+                .expect("notifications enabled")
+                .register_push_device(&PushDeviceRegistration {
+                    platform: "ios".to_string(),
+                    device_token: "apns-tok".to_string(),
+                    machine_id: None,
+                })
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::CapabilityUnavailable
+        );
+
+        // EntitlementControlPort
+        let ent = backend.entitlement().expect("entitlement enabled");
+        assert_eq!(
+            ent.workspace_entitlement(&WorkspaceId("ws_1".to_string()))
+                .await
+                .expect("active entitlement"),
+            EntitlementStatus::Active
+        );
+        assert!(matches!(
+            ent.workspace_entitlement(&WorkspaceId("ws_grace".to_string()))
+                .await
+                .expect("grace entitlement"),
+            EntitlementStatus::GracePeriod { .. }
+        ));
+
+        // Self-hosted profile with missing capabilities gates optional ports to None and rejects sync token.
+        let minimal_profile = ServerProfile::from_discovery_json(
+            "https://minimal.corp.internal",
+            r#"{
+                "schemaVersion": 1,
+                "instanceId": "min-1",
+                "controlApiUrl": "https://minimal.corp.internal/api",
+                "authIssuerUrl": "https://minimal.corp.internal/auth"
+            }"#,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        let minimal_backend = ConvexControlBackend::from_profile(
+            minimal_profile,
+            Some("cli_tok_valid".to_string()),
+            clock,
+        )
+        .unwrap();
+        assert!(minimal_backend.e2ee_control().is_none());
+        assert!(minimal_backend.blobs().is_none());
+        assert!(minimal_backend.scm().is_none());
+        assert!(minimal_backend.preview_tunnel().is_none());
+        assert!(minimal_backend.session_sharing().is_none());
+        assert!(minimal_backend.notifications().is_none());
+        assert!(minimal_backend.entitlement().is_none());
+        assert_eq!(
+            minimal_backend
+                .streams_tokens()
+                .mint_streams_sync_token(&WorkspaceId("ws_1".to_string()))
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::CapabilityUnavailable
+        );
+
+        // Unauthenticated backend returns Ok(None) for current_user_id and Unauthorized for mutations.
+        let unauth = ConvexControlBackend::from_profile(
+            profile,
+            None,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        )
+        .unwrap();
+        assert_eq!(
+            unauth.auth_and_access().current_user_id().await.unwrap(),
+            None
+        );
+        assert_eq!(
+            unauth
+                .auth_and_access()
+                .register_machine(
+                    &WorkspaceId("ws_1".to_string()),
+                    &MachineId("m_1".to_string())
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unauthorized
+        );
+
+        server.abort();
+    }
+}
