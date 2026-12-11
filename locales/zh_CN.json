@@ -8544,5 +8544,11 @@
   "settings.agent.machineOwned.review.prompt": "指令",
   "settings.agent.machineOwned.review.replaceKeys": "它的密钥以前保存在工作区中，旧副本可能仍然存在。请在服务商处创建新密钥，保留此 Agent 后在这里填入，并作废旧密钥。",
   "settings.agent.machineOwned.review.keep": "保留",
-  "settings.agent.machineOwned.review.remove": "移除"
+  "settings.agent.machineOwned.review.remove": "移除",
+  "settings.about.syncDiagnostics.label": "按需同步诊断日志",
+  "settings.about.syncDiagnostics.helper": "平时 0 自动上报，仅在开启且排查到工作区同步异常流量时按需上传指定日期的脱敏同步因果日志（含不透明流 ID，绝不含文档内容、标题、文件路径或密钥）。",
+  "settings.about.syncDiagnostics.exportLabel": "导出本地同步诊断日志",
+  "settings.about.syncDiagnostics.exportHelper": "将本地压缩的同步因果日志（.jsonl.zst）导出到本机用于离线排查，不会上传至云端。",
+  "settings.about.syncDiagnostics.exportAction": "导出日志",
+  "settings.about.syncDiagnostics.exportFailed": "导出本地同步诊断日志失败。"
 }

@@ -18,6 +18,16 @@ import {
   type CloudQuery,
   type PlatformCapability,
 } from '@lody/platform';
+import {
+  CompleteSyncLogUploadReplySchema,
+  RequestSyncLogUploadUrlReplySchema,
+  SyncLogUploadRequestSchema,
+  type CompleteSyncLogUploadInput,
+  type CompleteSyncLogUploadReply,
+  type RequestSyncLogUploadUrlInput,
+  type RequestSyncLogUploadUrlReply,
+  type SyncLogUploadRequest,
+} from '@lody/shared/sync-diagnostics';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
 import type { MachinePairingView } from '@lody/shared';
 
@@ -118,7 +128,7 @@ function capabilityForOperation(name: string): PlatformCapability {
   if (name.startsWith('usage:')) return 'usageAnalytics';
   if (name.startsWith('github:') || name.startsWith('githubPersonalAuthorization:'))
     return 'githubIntegration';
-  if (name.startsWith('activity:')) return 'telemetry';
+  if (name.startsWith('activity:') || name.startsWith('syncDiagnostics:')) return 'telemetry';
   if (name.startsWith('deviceAuth:') || name === 'auth:getUserById') return 'cloudAccount';
   if (name.startsWith('cloudMachines:')) return 'cloudAccount';
   if (name.startsWith('auth:')) return 'multiWorkspace';
@@ -411,6 +421,23 @@ export const cloudOperations = {
     setUsageSharing: defineCloudMutation<{ enabled: boolean }, null>(
       'telemetry',
       'analytics:setUsageSharing'
+    ),
+  },
+  syncDiagnostics: {
+    listPendingRequests: defineCloudQuery<{ workspaceId: string }, SyncLogUploadRequest[]>(
+      'telemetry',
+      'syncDiagnostics:listPendingRequests',
+      listDecoder('convex.syncDiagnostics.listPendingRequests', SyncLogUploadRequestSchema)
+    ),
+    requestUploadUrl: defineCloudAction<RequestSyncLogUploadUrlInput, RequestSyncLogUploadUrlReply>(
+      'telemetry',
+      'syncDiagnostics:requestUploadUrl',
+      objectDecoder('convex.syncDiagnostics.requestUploadUrl', RequestSyncLogUploadUrlReplySchema)
+    ),
+    completeRequest: defineCloudMutation<CompleteSyncLogUploadInput, CompleteSyncLogUploadReply>(
+      'telemetry',
+      'syncDiagnostics:completeRequest',
+      objectDecoder('convex.syncDiagnostics.completeRequest', CompleteSyncLogUploadReplySchema)
     ),
   },
   e2eeMachineSharing: {

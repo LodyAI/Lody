@@ -8548,5 +8548,11 @@
   "settings.agent.machineOwned.review.prompt": "Instrucciones",
   "settings.agent.machineOwned.review.replaceKeys": "Sus claves se guardaban antes en el espacio de trabajo y pueden quedar copias antiguas. Crea claves nuevas en tu proveedor, introdúcelas aquí después de conservar el agente y revoca las antiguas.",
   "settings.agent.machineOwned.review.keep": "Conservar",
-  "settings.agent.machineOwned.review.remove": "Quitar"
+  "settings.agent.machineOwned.review.remove": "Quitar",
+  "settings.about.syncDiagnostics.label": "Diagnósticos de sincronización bajo demanda",
+  "settings.about.syncDiagnostics.helper": "Desactivado por defecto sin subidas automáticas. Solo cuando está activado y se investiga tráfico anómalo de sincronización del espacio de trabajo se subirán bajo demanda los registros causales anonimizados de la fecha solicitada (con IDs de flujo opacos, nunca contenido de documentos, títulos, rutas de archivos ni secretos).",
+  "settings.about.syncDiagnostics.exportLabel": "Exportar registros locales de sincronización",
+  "settings.about.syncDiagnostics.exportHelper": "Guarda registros locales comprimidos de trazas de sincronización (.jsonl.zst) para inspección sin conexión y sin subirlos.",
+  "settings.about.syncDiagnostics.exportAction": "Exportar registros",
+  "settings.about.syncDiagnostics.exportFailed": "No se pudieron exportar los registros locales de sincronización."
 }

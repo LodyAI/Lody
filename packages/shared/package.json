@@ -201,6 +201,10 @@
       "types": "./src/platform-kind.ts",
       "import": "./src/platform-kind.ts"
     },
+    "./sync-diagnostics": {
+      "types": "./src/sync-diagnostics.ts",
+      "import": "./src/sync-diagnostics.ts"
+    },
     "./deepseek-harness": {
       "types": "./src/deepseek-harness.ts",
       "import": "./src/deepseek-harness.ts"

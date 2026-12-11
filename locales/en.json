@@ -8545,5 +8545,11 @@
   "settings.agent.machineOwned.review.prompt": "Instructions",
   "settings.agent.machineOwned.review.replaceKeys": "Its keys were saved in the workspace before, and older copies may remain there. Create new keys at your provider, enter them here after keeping the Agent, and revoke the old ones.",
   "settings.agent.machineOwned.review.keep": "Keep",
-  "settings.agent.machineOwned.review.remove": "Remove"
+  "settings.agent.machineOwned.review.remove": "Remove",
+  "settings.about.syncDiagnostics.label": "On-demand sync diagnostics",
+  "settings.about.syncDiagnostics.helper": "Off by default with zero automatic uploads. Only when enabled and investigating abnormal workspace sync traffic will redacted causal sync logs for a requested date be uploaded on demand (containing opaque stream IDs, never document content, titles, file paths, or secrets).",
+  "settings.about.syncDiagnostics.exportLabel": "Export local sync logs",
+  "settings.about.syncDiagnostics.exportHelper": "Save compressed local sync trace logs (.jsonl.zst) for offline inspection without uploading.",
+  "settings.about.syncDiagnostics.exportAction": "Export logs",
+  "settings.about.syncDiagnostics.exportFailed": "Failed to export local sync logs."
 }
