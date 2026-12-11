@@ -7,17 +7,23 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 /**
  * The mode this profile's daemon service runs in when nobody names one: a
  * service manager launches `daemon-runner` without arguments at login/boot, and
- * `lody daemon start` may be run without flags. Only an encrypted machine
- * pairing records a mode (its single `account/workspace`); its absence means
- * the ordinary account daemon. The reference is routing data, never a
- * credential; the device credential stays in the workspace custody.
+ * `lody daemon start` may be run without flags. Only encrypted machine pairing
+ * records a mode, as a list of `account/workspace` references; its absence means
+ * the ordinary account daemon. References are routing data, never credentials;
+ * each device credential stays in its workspace custody. The list leaves room
+ * for one daemon serving several paired workspaces; this version runs exactly
+ * one and refuses a longer list rather than dropping entries.
  */
 const PAIRED_WORKSPACE_REFERENCE = /^[^/\s\p{Cc}]{1,256}\/[^/\s\p{Cc}]{1,256}$/u;
 
 const DaemonServiceModeSchema = z
   .object({
     version: z.literal(1),
-    pairedWorkspace: z.string().regex(PAIRED_WORKSPACE_REFERENCE),
+    pairedWorkspaces: z
+      .array(z.string().regex(PAIRED_WORKSPACE_REFERENCE))
+      .min(1)
+      .max(64)
+      .refine((references) => new Set(references).size === references.length),
   })
   .strict();
 
@@ -49,15 +55,25 @@ export function readDaemonServiceMode(
     throw new Error(
       `The daemon service mode record is invalid: ${filePath}. Pair this machine again, or delete the file to run the account daemon.`
     );
+  if (result.data.pairedWorkspaces.length > 1)
+    throw new Error(
+      `The daemon service mode record lists ${result.data.pairedWorkspaces.length} encrypted workspaces, but this version of Lody runs one at a time: ${filePath}. Upgrade Lody.`
+    );
   return result.data;
 }
 
-/** Atomically records that the service runs only this encrypted workspace. */
+/**
+ * Atomically records that the service runs this encrypted workspace. This
+ * version runs one paired workspace, so the new reference replaces the list.
+ */
 export function recordPairedWorkspaceService(
   pairedWorkspace: string,
   filePath: string = daemonServiceModePath()
 ): void {
-  const record = DaemonServiceModeSchema.parse({ version: 1, pairedWorkspace });
+  const record = DaemonServiceModeSchema.parse({
+    version: 1,
+    pairedWorkspaces: [pairedWorkspace],
+  });
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const fd = fs.openSync(temporary, 'wx', 0o600);
@@ -92,7 +108,10 @@ export function applyDaemonServiceMode(
   mode: DaemonServiceMode | null
 ): string[] {
   if (!mode || startArgs.some(namesPairedWorkspace)) return [...startArgs];
-  return [...startArgs, '--paired-workspace', mode.pairedWorkspace];
+  return [
+    ...startArgs,
+    ...mode.pairedWorkspaces.flatMap((reference) => ['--paired-workspace', reference]),
+  ];
 }
 
 /**

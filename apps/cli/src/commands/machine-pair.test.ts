@@ -110,7 +110,7 @@ describe('machine pair command', () => {
 
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
 
-    expect(recordedMode()).toEqual({ version: 1, pairedWorkspace: 'acct-1/ws-1' });
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(state.autostart).toEqual([`/managed/service ${dataDir}`]);
     expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
     expect(output()).toMatch(/Running in the background \(PID 4242\)/);
@@ -124,7 +124,7 @@ describe('machine pair command', () => {
 
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
 
-    expect(recordedMode()).toEqual({ version: 1, pairedWorkspace: 'acct-1/ws-1' });
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(state.runnerArgs).toEqual([]);
     expect(output()).toContain("Run 'lody daemon restart'");
     expect(output()).toMatch(/does not start automatically after a restart/);
@@ -144,7 +144,7 @@ describe('machine pair command', () => {
 
     expect(output()).toMatch(/did not start: the service exited before it became ready/);
     expect(output()).toContain("Check 'lody daemon logs', then run: lody daemon start");
-    expect(recordedMode()).toEqual({ version: 1, pairedWorkspace: 'acct-1/ws-1' });
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(process.exitCode).toBe(1);
   });
 

@@ -92,7 +92,10 @@ describe('daemon start --paired-workspace', () => {
   let dataDir: string;
   const serviceModeFile = () => path.join(dataDir, 'daemon-service.json');
   const recordPairedWorkspace = (pairedWorkspace: string) =>
-    fs.writeFileSync(serviceModeFile(), JSON.stringify({ version: 1, pairedWorkspace }));
+    fs.writeFileSync(
+      serviceModeFile(),
+      JSON.stringify({ version: 1, pairedWorkspaces: [pairedWorkspace] })
+    );
 
   beforeEach(() => {
     vi.resetModules();
@@ -139,7 +142,7 @@ describe('daemon start --paired-workspace', () => {
     expect(state.exitCodes).toEqual([0]);
     expect(JSON.parse(fs.readFileSync(serviceModeFile(), 'utf8'))).toEqual({
       version: 1,
-      pairedWorkspace: 'acct-1/ws-1',
+      pairedWorkspaces: ['acct-1/ws-1'],
     });
   });
 
@@ -191,8 +194,15 @@ describe('daemon start --paired-workspace', () => {
     expect(state.exitCodes).toEqual([0]);
   });
 
-  it('refuses to start when the service mode record is unreadable', async () => {
-    fs.writeFileSync(serviceModeFile(), 'not json');
+  it.each([
+    ['unreadable', 'not json', 'daemon service mode record is invalid'],
+    [
+      'lists more paired workspaces than this version runs',
+      JSON.stringify({ version: 1, pairedWorkspaces: ['acct-1/ws-1', 'acct-1/ws-2'] }),
+      'lists 2 encrypted workspaces, but this version of Lody runs one at a time',
+    ],
+  ])('refuses to start when the service mode record is %s', async (_case, content, message) => {
+    fs.writeFileSync(serviceModeFile(), content);
     const { daemonCommand } = await import('./daemon');
 
     await daemonCommand.parseAsync(['start'], { from: 'user' });
@@ -200,9 +210,7 @@ describe('daemon start --paired-workspace', () => {
     expect(state.preflightCalls).toBe(0);
     expect(state.startedWithArgs).toEqual([]);
     expect(state.exitCodes).toEqual([1]);
-    expect(errorSpy).toHaveBeenCalledWith(
-      expect.stringContaining('daemon service mode record is invalid')
-    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(message));
   });
 
   it('rejects combining --paired-workspace with --auth before login or spawn', async () => {

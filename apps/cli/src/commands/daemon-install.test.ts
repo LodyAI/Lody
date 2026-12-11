@@ -221,7 +221,7 @@ it.skipIf(process.platform === 'win32')(
     const f = await fixture();
     const mode = path.join(f.data, 'daemon-service.json');
     await fs.mkdir(f.data, { recursive: true });
-    await fs.writeFile(mode, JSON.stringify({ version: 1, pairedWorkspace: 'acct-1/ws-1' }));
+    await fs.writeFile(mode, JSON.stringify({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] }));
     ports.preflight.mockResolvedValue({ status: 'failed', message: 'account sign-in required' });
 
     await installManagedDaemon({ start: true });

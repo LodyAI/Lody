@@ -30,9 +30,10 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   See [upgrade contract](../../../../specs/daemon-upgrade-installation.md).
 - A successful encrypted `lody machine pair` runs its workspace as this profile's managed
   daemon, never a foreground process, and never stops a running Host. `daemon-service.json`
-  records only its `account/workspace` reference: flag-less starts, restarts, reinstalls and
-  service-manager launches reopen it, `--paired-workspace` replaces it, a successful `--auth`
-  clears it, and an unreadable record fails the start instead of guessing a mode.
+  lists `account/workspace` references. Flag-less starts, restarts, reinstalls and
+  service-manager launches reopen them; `--paired-workspace` replaces and a successful `--auth`
+  clears them. An unreadable record or an over-long list fails the start: never guess a mode
+  or drop a workspace.
 - `lody daemon start` resolves cloud authentication in the FOREGROUND process before spawning the
   detached runner (`daemon-auth-preflight.ts`): validate the cached credential, and on a
   missing/rejected one run the interactive device-authorization flow there. An unreachable backend
