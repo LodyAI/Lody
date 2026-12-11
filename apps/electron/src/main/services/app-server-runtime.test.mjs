@@ -86,6 +86,12 @@ async function loadRuntimeModules() {
     '../platform': { mainPlatformKind: 'cloud' }
   })
   const runtimeExports = transpileIntoRealm(runtimeSource, {
+    '@lody/shared/node/process': {
+      nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
+      startProcessLegacy: () => {
+        throw new Error('unexpected spawn')
+      }
+    },
     '../../shared/app-server-wire': wire,
     '../app-server-cutover-switch': {
       initAppServerCutoverSwitch: () => ({
@@ -414,4 +420,283 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   assert.equal(brokerUnregistered, true)
   assert.equal(bridgeShutdowns, 1)
   assert.equal(hostClosed, 1)
+})
+
+void test('R4 coalesces concurrent start() calls and preserves Stable zero-exposure when cutover is disabled', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  let discoverCount = 0
+  let hostCreateCount = 0
+
+  const rt = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env_override',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => {
+      discoverCount += 1
+      return {
+        status: 'ready',
+        endpoint: '/tmp/lody-coalesce.sock',
+        ipcPath: '/tmp/lody-coalesce.sock',
+        hostSecret: 'sec',
+        uiToken: 'ui',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.2.0', pid: 111 }
+      }
+    },
+    resolveAppServerBinary: () => null,
+    createHostControl: () => {
+      hostCreateCount += 1
+      return {
+        connect: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15))
+          return {
+            serverInstanceId: 'srv-coal-1',
+            connectionEpoch: 9,
+            assignedConnectionId: 'c9',
+            serverVersion: '0.2.0'
+          }
+        },
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 9,
+            version: '0.2.0',
+            serverInstanceId: 'srv-coal-1',
+            activeAgentTurns: 0
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 9 })
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-c' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => {},
+      shutdown: async () => {},
+      createShutdownResource: () => ({ name: 'b', close: async () => {} })
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  const [r1, r2] = await Promise.all([rt.start(), rt.start()])
+  assert.equal(r1, true)
+  assert.equal(r2, true)
+  assert.equal(discoverCount, 1)
+  assert.equal(hostCreateCount, 1)
+  const status = rt.getStatus()
+  assert.equal(status.ownership, 'attached')
+  assert.equal(status.serverInstanceId, 'srv-coal-1')
+  assert.equal(status.connectionEpoch, 9)
+  await rt.createShutdownResource().close()
+
+  let stableTouched = false
+  const stableRt = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: false,
+      source: 'default',
+      modules: {
+        workspaceMeta: false,
+        roostSessions: false,
+        todayBridge: false,
+        e2eeRuntime: false
+      }
+    }),
+    discoverEndpoint: () => {
+      stableTouched = true
+      return { status: 'missing', reason: 'disabled', dataDir: '/tmp' }
+    }
+  })
+  assert.equal(await stableRt.start(), false)
+  assert.equal(stableTouched, false)
+  assert.equal(stableRt.getStatus().active, false)
+})
+
+void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new vs stays attached when activeAgentTurns > 0', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  let shutdownCalled = 0
+  let spawnCalled = 0
+  let discoveryPhase = 'old'
+  let bridgeReissued = 0
+
+  const makeBridgeMgr = (opts) => ({
+    isReady: true,
+    start: async () => {},
+    updateAccessFence: () => {},
+    reissueActiveWindowPorts: async () => {
+      bridgeReissued += 1
+    },
+    shutdown: async () => {},
+    createShutdownResource: () => ({ name: 'b', close: async () => {} }),
+    triggerRestartedForTest: () => opts.onBridgeRestarted?.({ connectionEpoch: 11 })
+  })
+
+  let capturedMgrIdle = null
+  const idleRt = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env_override',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: () => '0.3.0',
+    discoverEndpoint: () =>
+      discoveryPhase === 'old'
+        ? {
+            status: 'ready',
+            endpoint: '/tmp/lody-old.sock',
+            ipcPath: '/tmp/lody-old.sock',
+            hostSecret: 'sec-old',
+            uiToken: 'ui-old',
+            dataDir: '/tmp/lody-data',
+            metadata: { version: '0.1.0', pid: 4444 }
+          }
+        : {
+            status: 'ready',
+            endpoint: '/tmp/lody-new.sock',
+            ipcPath: '/tmp/lody-new.sock',
+            hostSecret: 'sec-new',
+            uiToken: 'ui-new',
+            dataDir: '/tmp/lody-data',
+            metadata: { version: '0.3.0', pid: 5555 }
+          },
+    waitForServerExit: async () => true,
+    spawnAppServer: async () => {
+      spawnCalled += 1
+      discoveryPhase = 'new'
+      return { pid: 5555, stop: async () => {} }
+    },
+    waitForServerReady: async () => ({
+      status: 'ready',
+      endpoint: '/tmp/lody-new.sock',
+      ipcPath: '/tmp/lody-new.sock',
+      hostSecret: 'sec-new',
+      uiToken: 'ui-new',
+      dataDir: '/tmp/lody-data',
+      metadata: { version: '0.3.0', pid: 5555 }
+    }),
+    createHostControl: (opts) => ({
+      connect: async () =>
+        opts.endpoint.includes('old')
+          ? {
+              serverInstanceId: 'srv-old',
+              connectionEpoch: 1,
+              assignedConnectionId: 'c1',
+              serverVersion: '0.1.0'
+            }
+          : {
+              serverInstanceId: 'srv-new',
+              connectionEpoch: 10,
+              assignedConnectionId: 'c10',
+              serverVersion: '0.3.0'
+            },
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 1,
+          version: '0.1.0',
+          serverInstanceId: 'srv-old',
+          activeAgentTurns: 0,
+          pid: 4444
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+      },
+      shutdownServer: async () => {
+        shutdownCalled += 1
+        return { stopping: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-new' }),
+      close: () => {}
+    }),
+    createBridgeManager: (opts) => {
+      capturedMgrIdle = makeBridgeMgr(opts)
+      return capturedMgrIdle
+    },
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await idleRt.start(), true)
+  assert.equal(shutdownCalled, 1)
+  assert.equal(spawnCalled, 1)
+  const idleStatus = idleRt.getStatus()
+  assert.equal(idleStatus.ownership, 'spawned')
+  assert.equal(idleStatus.upgradeState, 'upgraded')
+  assert.equal(idleStatus.serverInstanceId, 'srv-new')
+  assert.equal(idleStatus.connectionEpoch, 10)
+  capturedMgrIdle.triggerRestartedForTest()
+  assert.equal(bridgeReissued, 1)
+  await idleRt.createShutdownResource().close()
+
+  let busyShutdowns = 0
+  let busySpawns = 0
+  const busyRt = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env_override',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: () => '0.3.0',
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: '/tmp/lody-busy.sock',
+      ipcPath: '/tmp/lody-busy.sock',
+      hostSecret: 'sec-busy',
+      uiToken: 'ui-busy',
+      dataDir: '/tmp/lody-data',
+      metadata: { version: '0.1.0', pid: 6666 }
+    }),
+    spawnAppServer: async () => {
+      busySpawns += 1
+      return { pid: 7777, stop: async () => {} }
+    },
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-busy',
+        connectionEpoch: 3,
+        assignedConnectionId: 'c3',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 3,
+          version: '0.1.0',
+          serverInstanceId: 'srv-busy',
+          activeAgentTurns: 2,
+          pid: 6666
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 3 })
+      },
+      shutdownServer: async () => {
+        busyShutdowns += 1
+        return { stopping: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-busy' }),
+      close: () => {}
+    }),
+    createBridgeManager: makeBridgeMgr,
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await busyRt.start(), true)
+  assert.equal(busyShutdowns, 0)
+  assert.equal(busySpawns, 0)
+  const busyStatus = busyRt.getStatus()
+  assert.equal(busyStatus.ownership, 'attached')
+  assert.equal(busyStatus.upgradeState, 'pending_active_turns')
+  assert.equal(busyStatus.activeAgentTurns, 2)
+  assert.match(busyStatus.upgradeMessage, /2 active agent turn/i)
+  await busyRt.createShutdownResource().close()
 })

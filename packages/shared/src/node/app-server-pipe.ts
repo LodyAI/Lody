@@ -21,6 +21,7 @@ import {
   type InitializeResult,
   type InitializedNotification,
   type JsonRpcNotification,
+  type JsonRpcRequest,
   type JsonRpcRequestId,
   type ReassembledWireMessage,
   type WirePriority,
@@ -39,6 +40,7 @@ export const InitializeResultSchema = z.object({
   role: z.enum(['desktop_host', 'ui_client', 'agent_runner']),
   connectionEpoch: z.number().int().nonnegative(),
   assignedConnectionId: z.string().min(1),
+  serverInstanceId: z.string().min(1).optional(),
   capabilities: z.array(z.string()).default([]),
   boundScope: RunnerInvocationScopeSchema.optional(),
   resumed: z.boolean().optional(),
@@ -56,6 +58,13 @@ export const JsonRpcResponseSchema = z.object({
   id: z.union([z.number(), z.string()]),
   result: z.unknown().optional(),
   error: JsonRpcErrorSchema.optional(),
+});
+
+export const JsonRpcRequestSchema = z.object({
+  jsonrpc: z.literal(JSONRPC_VERSION),
+  id: z.union([z.number(), z.string()]),
+  method: z.string().min(1),
+  params: z.unknown().optional(),
 });
 
 export const JsonRpcNotificationSchema = z.object({
@@ -210,12 +219,27 @@ function removeSocketListener(
   else socket.removeListener?.(event, listener);
 }
 
-/** Write encoded wire frame buffers sequentially, awaiting socket `drain` on backpressure. */
+/** Write encoded wire frame buffers sequentially, awaiting socket `drain` with cancellation support. */
 export async function writeEncodedFrames(
   socket: PipeSocketLike,
-  buffers: readonly Uint8Array[]
+  buffers: readonly Uint8Array[],
+  options: { signal?: AbortSignal } = {}
 ): Promise<void> {
+  const signal = options.signal;
+  const abortError = (): Error => {
+    const reason = signal?.reason;
+    if (reason instanceof Error) return reason;
+    return new AppServerTransportError('TIMEOUT', 'App-server pipe write cancelled', {
+      cause: reason,
+    });
+  };
+  if (signal?.aborted) {
+    throw abortError();
+  }
   for (const buf of buffers) {
+    if (signal?.aborted) {
+      throw abortError();
+    }
     if (socket.destroyed || socket.writable === false) {
       throw new AppServerTransportError('DISCONNECTED', 'App-server pipe socket is not writable');
     }
@@ -225,6 +249,7 @@ export async function writeEncodedFrames(
           removeSocketListener(socket, 'drain', onDrain);
           removeSocketListener(socket, 'error', onError);
           removeSocketListener(socket, 'close', onClose);
+          signal?.removeEventListener('abort', onAbort);
         };
         const onDrain = (): void => {
           cleanup();
@@ -240,9 +265,14 @@ export async function writeEncodedFrames(
             new AppServerTransportError('DISCONNECTED', 'App-server pipe closed during write')
           );
         };
+        const onAbort = (): void => {
+          cleanup();
+          reject(abortError());
+        };
         socket.once('drain', onDrain);
         socket.once('error', onError);
         socket.once('close', onClose);
+        signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
   }
@@ -367,8 +397,10 @@ export interface AppServerPipeConnectionState {
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
 }
+
+export type AppServerPipeRequestHandler = (request: JsonRpcRequest) => Promise<unknown> | unknown;
 
 interface PendingPong {
   resolve: (info: { ackId: number }) => void;
@@ -601,6 +633,8 @@ export class AppServerPipeConnection {
   >();
   private readonly defaultRequestTimeoutMs: number;
 
+  private requestHandler: AppServerPipeRequestHandler | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
   private nextRequestId = 2;
   private state: 'ready' | 'closing' | 'closed' = 'ready';
   private closePromise: Promise<void> | null = null;
@@ -712,15 +746,56 @@ export class AppServerPipeConnection {
     return () => this.notificationListeners.delete(listener);
   }
 
+  /** Register a handler for incoming server-to-client JSON-RPC 2.0 requests. */
+  onRequest(handler: AppServerPipeRequestHandler): () => void {
+    this.requestHandler = handler;
+    return () => {
+      if (this.requestHandler === handler) {
+        this.requestHandler = null;
+      }
+    };
+  }
+
+  setRequestHandler(handler: AppServerPipeRequestHandler | null): void {
+    this.requestHandler = handler;
+  }
+
   onClose(listener: (info: { reason?: string; unexpected: boolean }) => void): () => void {
     this.closeListeners.add(listener);
     return () => this.closeListeners.delete(listener);
   }
 
+  private enqueueSerializedWrite(task: () => Promise<void>, signal?: AbortSignal): Promise<void> {
+    const run = async (): Promise<void> => {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        throw reason instanceof Error
+          ? reason
+          : new AppServerTransportError('TIMEOUT', 'App-server pipe write cancelled', {
+              cause: reason,
+            });
+      }
+      if (this.state !== 'ready') {
+        throw new AppServerTransportError('CLOSED', 'App-server pipe client is not ready', {
+          retryable: false,
+        });
+      }
+      await task();
+    };
+    const op = this.writeQueue.then(run, run);
+    this.writeQueue = op.catch(() => {});
+    return op;
+  }
+
   async request<TResult = unknown>(
     method: string,
     params?: unknown,
-    options: { timeoutMs?: number; schema?: z.ZodType<TResult>; priority?: WirePriority } = {}
+    options: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      schema?: z.ZodType<TResult>;
+      priority?: WirePriority;
+    } = {}
   ): Promise<TResult> {
     if (this.state !== 'ready') {
       throw new AppServerTransportError(
@@ -729,14 +804,56 @@ export class AppServerPipeConnection {
         { retryable: false }
       );
     }
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new AppServerTransportError('TIMEOUT', `App-server RPC "${method}" aborted`, {
+            cause: reason,
+          });
+    }
 
-    const id = this.nextRequestId;
-    this.nextRequestId += 1;
+    const id = `c:${this.nextRequestId++}`;
     const timeoutMs = options.timeoutMs ?? this.defaultRequestTimeoutMs;
-    const responsePromise = new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (!this.pendingRequests.delete(id)) return;
-        reject(
+    const opController = new AbortController();
+
+    const result = await new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onExternalAbort: (() => void) | undefined;
+
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (onExternalAbort && options.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
+          onExternalAbort = undefined;
+        }
+      };
+
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        this.pendingRequests.delete(id);
+        cleanup();
+        if (!opController.signal.aborted) {
+          opController.abort(error);
+        }
+        reject(error);
+      };
+
+      const succeed = (value: unknown): void => {
+        if (settled) return;
+        settled = true;
+        this.pendingRequests.delete(id);
+        cleanup();
+        resolve(value);
+      };
+
+      timer = setTimeout(() => {
+        fail(
           new AppServerTransportError(
             'TIMEOUT',
             `App-server RPC "${method}" timed out after ${timeoutMs}ms`
@@ -744,40 +861,49 @@ export class AppServerPipeConnection {
         );
       }, timeoutMs);
       timer.unref?.();
-      this.pendingRequests.set(id, { resolve, reject, timer });
+
+      if (options.signal) {
+        onExternalAbort = () => {
+          const reason = options.signal!.reason;
+          const err =
+            reason instanceof Error
+              ? reason
+              : new AppServerTransportError('TIMEOUT', `App-server RPC "${method}" aborted`, {
+                  cause: reason,
+                });
+          fail(err);
+        };
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      this.pendingRequests.set(id, { resolve: succeed, reject: fail, cleanup });
+
+      void this.enqueueSerializedWrite(async () => {
+        const { frames, ackId } = buildJsonRpcEncodedFrames({
+          body: {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            method,
+            ...(params !== undefined ? { params } : {}),
+          },
+          streamId: this.seqAck.allocateStreamId(),
+          seqAck: this.seqAck,
+          priority: options.priority,
+        });
+        await writeEncodedFrames(this.socket, frames, { signal: opController.signal });
+        this.seqAck.markAckSent(ackId);
+      }, opController.signal).catch((error) => {
+        fail(this.sanitizeTransportError(error, `Failed to write app-server request "${method}"`));
+      });
     });
 
-    try {
-      const { frames, ackId } = buildJsonRpcEncodedFrames({
-        body: {
-          jsonrpc: JSONRPC_VERSION,
-          id,
-          method,
-          ...(params !== undefined ? { params } : {}),
-        },
-        streamId: this.seqAck.allocateStreamId(),
-        seqAck: this.seqAck,
-        priority: options.priority,
-      });
-      await writeEncodedFrames(this.socket, frames);
-      this.seqAck.markAckSent(ackId);
-    } catch (error) {
-      const pending = this.pendingRequests.get(id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        this.pendingRequests.delete(id);
-      }
-      throw this.sanitizeTransportError(error, `Failed to write app-server request "${method}"`);
-    }
-
-    const result = await responsePromise;
     return options.schema ? options.schema.parse(result) : (result as TResult);
   }
 
   async notify(
     method: string,
     params?: unknown,
-    options: { priority?: WirePriority } = {}
+    options: { priority?: WirePriority; signal?: AbortSignal } = {}
   ): Promise<void> {
     if (this.state !== 'ready') {
       throw new AppServerTransportError(
@@ -786,14 +912,16 @@ export class AppServerPipeConnection {
         { retryable: false }
       );
     }
-    const { frames, ackId } = buildJsonRpcEncodedFrames({
-      body: { jsonrpc: JSONRPC_VERSION, method, ...(params !== undefined ? { params } : {}) },
-      streamId: this.seqAck.allocateStreamId(),
-      seqAck: this.seqAck,
-      priority: options.priority,
-    });
-    await writeEncodedFrames(this.socket, frames);
-    this.seqAck.markAckSent(ackId);
+    await this.enqueueSerializedWrite(async () => {
+      const { frames, ackId } = buildJsonRpcEncodedFrames({
+        body: { jsonrpc: JSONRPC_VERSION, method, ...(params !== undefined ? { params } : {}) },
+        streamId: this.seqAck.allocateStreamId(),
+        seqAck: this.seqAck,
+        priority: options.priority,
+      });
+      await writeEncodedFrames(this.socket, frames, { signal: options.signal });
+      this.seqAck.markAckSent(ackId);
+    }, options.signal);
   }
 
   async ping(timeoutMs: number = 5_000): Promise<{ ackId: number }> {
@@ -802,29 +930,62 @@ export class AppServerPipeConnection {
         retryable: false,
       });
     }
-    const pongPromise = new Promise<{ ackId: number }>((resolve, reject) => {
+    const controller = new AbortController();
+    return await new Promise<{ ackId: number }>((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
-        const idx = this.pendingPongs.findIndex((entry) => entry.resolve === resolve);
+        if (settled) return;
+        settled = true;
+        const idx = this.pendingPongs.findIndex((entry) => entry.resolve === onPong);
         if (idx >= 0) this.pendingPongs.splice(idx, 1);
-        reject(
-          new AppServerTransportError('TIMEOUT', `App-server ping timed out after ${timeoutMs}ms`)
+        const err = new AppServerTransportError(
+          'TIMEOUT',
+          `App-server ping timed out after ${timeoutMs}ms`
         );
+        controller.abort(err);
+        reject(err);
       }, timeoutMs);
       timer.unref?.();
-      this.pendingPongs.push({ resolve, reject, timer });
-    });
 
-    const ackId = this.seqAck.lastReceivedSeqId;
-    await writeEncodedFrames(this.socket, [encodeWireFrame(createControlWireFrame('ping', ackId))]);
-    this.seqAck.markAckSent(ackId);
-    return await pongPromise;
+      const onPong = (info: { ackId: number }): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(info);
+      };
+      const onReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+      this.pendingPongs.push({ resolve: onPong, reject: onReject, timer });
+
+      void this.enqueueSerializedWrite(async () => {
+        const ackId = this.seqAck.lastReceivedSeqId;
+        await writeEncodedFrames(
+          this.socket,
+          [encodeWireFrame(createControlWireFrame('ping', ackId))],
+          { signal: controller.signal }
+        );
+        this.seqAck.markAckSent(ackId);
+      }, controller.signal).catch((error) => {
+        const idx = this.pendingPongs.findIndex((entry) => entry.resolve === onPong);
+        if (idx >= 0) this.pendingPongs.splice(idx, 1);
+        onReject(this.sanitizeTransportError(error, 'Failed to write app-server ping'));
+      });
+    });
   }
 
   async sendAck(): Promise<void> {
     if (this.state !== 'ready') return;
-    const ackId = this.seqAck.lastReceivedSeqId;
-    await writeEncodedFrames(this.socket, [encodeWireFrame(createControlWireFrame('ack', ackId))]);
-    this.seqAck.markAckSent(ackId);
+    await this.enqueueSerializedWrite(async () => {
+      const ackId = this.seqAck.lastReceivedSeqId;
+      await writeEncodedFrames(this.socket, [
+        encodeWireFrame(createControlWireFrame('ack', ackId)),
+      ]);
+      this.seqAck.markAckSent(ackId);
+    });
   }
 
   async close(reason?: string): Promise<void> {
@@ -838,30 +999,44 @@ export class AppServerPipeConnection {
           retryable: false,
         })
       );
-      if (!this.socket.destroyed && this.socket.writable !== false) {
-        try {
-          const closeFrame = createControlWireFrame(
-            'close',
-            this.seqAck.lastReceivedSeqId,
-            reason ? { closeReason: reason } : undefined
-          );
-          await writeEncodedFrames(this.socket, [encodeWireFrame(closeFrame)]);
-        } catch {
-          this.socket.destroy();
-        }
-      }
       if (!this.socket.closed && !this.socket.destroyed) {
         await new Promise<void>((resolve) => {
+          let finished = false;
+          const onClose = (): void => finish();
+          const finish = (): void => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            removeSocketListener(this.socket, 'close', onClose);
+            resolve();
+          };
           const timer = setTimeout(() => {
             this.socket.destroy();
-            resolve();
+            finish();
           }, 500);
           timer.unref?.();
-          this.socket.once('close', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-          this.socket.end();
+          this.socket.once('close', onClose);
+
+          if (this.socket.writable !== false && !this.socket.destroyed) {
+            try {
+              const closeFrame = createControlWireFrame(
+                'close',
+                this.seqAck.lastReceivedSeqId,
+                reason ? { closeReason: reason } : undefined
+              );
+              this.socket.write(encodeWireFrame(closeFrame));
+            } catch {
+              this.socket.destroy();
+              finish();
+              return;
+            }
+          }
+          try {
+            this.socket.end();
+          } catch {
+            this.socket.destroy();
+            finish();
+          }
         });
       }
       this.state = 'closed';
@@ -952,14 +1127,22 @@ export class AppServerPipeConnection {
       return;
     }
     if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) return;
+    const record = decoded as Record<string, unknown>;
+    const hasMethod = typeof record.method === 'string' && record.method.length > 0;
+    const hasId = 'id' in record && record.id !== undefined && record.id !== null;
 
-    if ('id' in decoded && decoded.id !== undefined && decoded.id !== null) {
+    if (hasMethod && hasId) {
+      const req = JsonRpcRequestSchema.safeParse(decoded);
+      if (!req.success) return;
+      void this.dispatchIncomingRequest(req.data);
+      return;
+    }
+
+    if (!hasMethod && hasId) {
       const resp = JsonRpcResponseSchema.safeParse(decoded);
       if (!resp.success) return;
       const pending = this.pendingRequests.get(resp.data.id);
       if (!pending) return;
-      this.pendingRequests.delete(resp.data.id);
-      clearTimeout(pending.timer);
       if (resp.data.error) {
         pending.reject(
           new AppServerRpcError({
@@ -974,15 +1157,78 @@ export class AppServerPipeConnection {
       return;
     }
 
-    const note = JsonRpcNotificationSchema.safeParse(decoded);
-    if (!note.success) return;
-    for (const listener of this.notificationListeners) {
-      try {
-        listener(note.data);
-      } catch {
-        continue;
+    if (hasMethod && !hasId) {
+      const note = JsonRpcNotificationSchema.safeParse(decoded);
+      if (!note.success) return;
+      for (const listener of this.notificationListeners) {
+        try {
+          listener(note.data);
+        } catch {
+          continue;
+        }
       }
     }
+  }
+
+  private async dispatchIncomingRequest(req: JsonRpcRequest): Promise<void> {
+    let body: Record<string, unknown>;
+    if (!this.requestHandler) {
+      body = {
+        jsonrpc: JSONRPC_VERSION,
+        id: req.id,
+        error: {
+          code: JSONRPC_ERROR_CODES.METHOD_NOT_FOUND,
+          message: `Unhandled server request method "${req.method}"`,
+        },
+      };
+    } else {
+      try {
+        const result = await this.requestHandler(req);
+        body = {
+          jsonrpc: JSONRPC_VERSION,
+          id: req.id,
+          result: result ?? null,
+        };
+      } catch (error) {
+        const rpcCode =
+          error instanceof AppServerRpcError
+            ? error.rpcCode
+            : error &&
+                typeof error === 'object' &&
+                'code' in error &&
+                typeof (error as { code?: unknown }).code === 'number'
+              ? (error as { code: number }).code
+              : JSONRPC_ERROR_CODES.INTERNAL_ERROR;
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const data =
+          error instanceof AppServerRpcError
+            ? error.data
+            : error && typeof error === 'object' && 'data' in error
+              ? (error as { data?: unknown }).data
+              : undefined;
+        body = {
+          jsonrpc: JSONRPC_VERSION,
+          id: req.id,
+          error: {
+            code: rpcCode,
+            message: redactSecretStrings(rawMessage, this.#secrets),
+            ...(data !== undefined ? { data } : {}),
+          },
+        };
+      }
+    }
+
+    if (this.state !== 'ready') return;
+    await this.enqueueSerializedWrite(async () => {
+      const { frames, ackId } = buildJsonRpcEncodedFrames({
+        body,
+        streamId: this.seqAck.allocateStreamId(),
+        seqAck: this.seqAck,
+        priority: 'p1',
+      });
+      await writeEncodedFrames(this.socket, frames);
+      this.seqAck.markAckSent(ackId);
+    }).catch(() => {});
   }
 
   private handleSocketFailure(error: Error): void {
@@ -1024,9 +1270,7 @@ export class AppServerPipeConnection {
   }
 
   private rejectAllPending(error: Error): void {
-    for (const [id, pending] of this.pendingRequests) {
-      clearTimeout(pending.timer);
-      this.pendingRequests.delete(id);
+    for (const [, pending] of [...this.pendingRequests.entries()]) {
       pending.reject(error);
     }
     while (this.pendingPongs.length > 0) {

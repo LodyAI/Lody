@@ -13,6 +13,7 @@ import {
   AppServerDocBridgeAdapter,
   createAppServerIpcRouter,
   initRendererAppServerBridge,
+  NATIVE_DOC_IPC_CHANNEL,
   resolveCutoverModuleForIpcChannel
 } from './app-server-doc-bridge.ts'
 
@@ -226,4 +227,122 @@ void test('initRendererAppServerBridge stays idle when cutover switch is disable
 
   assert.equal(session, null)
   assert.equal(acquireCalled, false)
+})
+
+void test('createAppServerIpcRouter emits openDoc snapshot + live updates and verifies commitDoc receipts', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  let nextSeq = 10
+  port2.on('message', (ev) => {
+    const msg = ev.data
+    if (msg.type !== 'rpc-request') return
+    if (msg.method === METHOD_DOC_BRIDGE_OPEN) {
+      port2.postMessage({
+        type: 'binary',
+        kind: 'doc_open_snapshot',
+        header: { streamKey: msg.params.docId, workspaceId: msg.params.workspaceId },
+        payload: new Uint8Array([10, 20, 30]),
+        streamId: 1,
+        seqId: nextSeq++
+      })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: msg.id,
+        result: { ok: true }
+      })
+      return
+    }
+    if (msg.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES) {
+      port2.postMessage({ type: 'rpc-response', id: msg.id, result: { ok: true } })
+      return
+    }
+    if (msg.method === METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE) {
+      if (msg.params.docId === 'doc-fail') {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: msg.id,
+          result: { docId: msg.params.docId, committed: false }
+        })
+      } else {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: msg.id,
+          result: { docId: msg.params.docId, committed: true }
+        })
+      }
+      return
+    }
+    if (msg.method === METHOD_DOC_BRIDGE_CLOSE) {
+      port2.postMessage({ type: 'rpc-response', id: msg.id, result: { closed: true } })
+      return
+    }
+    port2.postMessage({ type: 'rpc-response', id: msg.id, result: {} })
+  })
+
+  const fallbackIpc = {
+    async invoke() {
+      return { via: 'fallback' }
+    },
+    on: () => () => {},
+    send: () => {}
+  }
+
+  const docBridge = new AppServerDocBridgeAdapter({ client })
+  const router = createAppServerIpcRouter({
+    docBridge,
+    fallbackIpc,
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+
+  const docEvents = []
+  const offDoc = router.on(NATIVE_DOC_IPC_CHANNEL, (payload) => docEvents.push(payload))
+
+  const opened = await router.invoke('nativeWorkspaceMeta.openDoc', {
+    workspaceId: 'ws-1',
+    docId: 'doc-1',
+    observationId: 'obs-1'
+  })
+  assert.deepEqual(opened.snapshot, new Uint8Array([10, 20, 30]))
+  assert.equal(docEvents.length, 1)
+  assert.equal(docEvents[0].observationId, 'obs-1')
+  assert.equal(docEvents[0].event.kind, 'snapshot')
+  assert.deepEqual(docEvents[0].event.file, new Uint8Array([10, 20, 30]))
+
+  port2.postMessage({
+    type: 'binary',
+    kind: 'doc_remote_update',
+    header: { streamKey: 'doc-1', workspaceId: 'ws-1' },
+    payload: new Uint8Array([40, 50]),
+    streamId: 2,
+    seqId: nextSeq++
+  })
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(docEvents.length, 2)
+  assert.equal(docEvents[1].event.kind, 'changes')
+  assert.deepEqual(docEvents[1].event.updates, [new Uint8Array([40, 50])])
+
+  const commitOk = await router.invoke('nativeWorkspaceMeta.commitDoc', {
+    workspaceId: 'ws-1',
+    docId: 'doc-1',
+    updates: [new Uint8Array([1, 2])]
+  })
+  assert.equal(commitOk.ok, true)
+
+  await assert.rejects(
+    router.invoke('nativeWorkspaceMeta.commitDoc', {
+      workspaceId: 'ws-1',
+      docId: 'doc-fail',
+      updates: [new Uint8Array([3, 4])]
+    }),
+    /doc_bridge_commit_rejected/i
+  )
+
+  await router.invoke('nativeWorkspaceMeta.release', { observationId: 'obs-1' })
+  offDoc()
+  client.close('test_done')
 })

@@ -888,7 +888,15 @@ export class AppIpc extends ProductWindowIpcService {
       accountEpoch: 0,
       workspaceEpoch: 0,
       source: view.source,
-      modules: view.modules
+      modules: view.modules,
+      ownership: 'none' as const,
+      serverInstanceId: null,
+      connectionEpoch: null,
+      upgradeState: 'idle' as const,
+      upgradeMessage: null,
+      activeAgentTurns: null,
+      runningServerVersion: null,
+      targetServerVersion: null
     }
   }
 

@@ -1,7 +1,11 @@
 import {
+  APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
-  estimatePortServerMessageBytes,
+  CreditChannel,
+  JSONRPC_VERSION,
+  encodeWireText,
+  measurePortMessageBytes,
   parsePortServerMessage,
   type AppServerPortClientMessage,
   type BridgeBinaryInboundKind,
@@ -142,11 +146,6 @@ interface PendingClientRpc {
   timer: ReturnType<typeof setTimeout>
 }
 
-interface QueuedOutboundSend {
-  message: AppServerPortClientMessage
-  bytes: number
-}
-
 interface PartialBinaryChunkAssembly {
   kind: BridgeBinaryInboundKind
   header?: HybridFrameHeader
@@ -179,12 +178,15 @@ export class AppServerBridgeClient {
   private port: RendererMessagePortLike | null = null
   private closed = false
   private nextRpcId = 1
-  private sendCredit: number
-  private inboundBytesSinceCredit = 0
+  private readonly outboundCredit: CreditChannel<
+    Exclude<AppServerPortClientMessage, { type: 'credit' }>
+  >
+  private readonly inboundCredit: CreditChannel<never>
+  private inboundAckScheduled = false
   private readonly pendingRpcs = new Map<string, PendingClientRpc>()
-  private readonly outboundQueue: QueuedOutboundSend[] = []
   private readonly binaryAssemblies = new Map<string, PartialBinaryChunkAssembly>()
   private pendingConnectCleanup: (() => void) | null = null
+  private stopReissueListener: (() => void) | null = null
 
   private readonly readyEmitter = new BufferedEmitter<BridgeReadyEvent>()
   private readonly notificationEmitter = new BufferedEmitter<BridgeNotificationEvent>()
@@ -199,7 +201,16 @@ export class AppServerBridgeClient {
     this.windowBytes = options.windowBytes ?? APP_SERVER_PORT_WINDOW_BYTES
     this.replenishThreshold = options.replenishThreshold ?? APP_SERVER_PORT_REPLENISH_THRESHOLD
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? 30_000
-    this.sendCredit = this.windowBytes
+    this.outboundCredit = new CreditChannel<
+      Exclude<AppServerPortClientMessage, { type: 'credit' }>
+    >({
+      windowBytes: this.windowBytes,
+      replenishThreshold: this.replenishThreshold
+    })
+    this.inboundCredit = new CreditChannel<never>({
+      windowBytes: this.windowBytes,
+      replenishThreshold: this.replenishThreshold
+    })
   }
 
   get isConnected(): boolean {
@@ -207,7 +218,15 @@ export class AppServerBridgeClient {
   }
 
   get availableSendCredit(): number {
-    return this.sendCredit
+    return this.outboundCredit.available
+  }
+
+  get inFlightSendCredit(): number {
+    return this.outboundCredit.inFlight
+  }
+
+  get queuedOutboundCount(): number {
+    return this.outboundCredit.queuedCount
   }
 
   onReady(listener: (event: BridgeReadyEvent) => void): () => void {
@@ -312,7 +331,21 @@ export class AppServerBridgeClient {
     if (this.port) {
       this.port.onmessage = null
       this.port.onmessageerror = null
-      this.port.close()
+      try {
+        this.port.close()
+      } catch {}
+      const replacedError = new BridgePortClosedError(
+        'Bridge port replaced by new connection epoch'
+      )
+      for (const [key, pending] of this.pendingRpcs.entries()) {
+        this.pendingRpcs.delete(key)
+        clearTimeout(pending.timer)
+        pending.reject(replacedError)
+      }
+      this.binaryAssemblies.clear()
+      this.outboundCredit.resetEpoch(0)
+      this.inboundCredit.resetEpoch(0)
+      this.inboundAckScheduled = false
     }
     this.port = port
     port.onmessage = (event) => {
@@ -327,6 +360,44 @@ export class AppServerBridgeClient {
     port.start()
   }
 
+  /** Subscribes to Main-pushed replacement ports after a bridge restart or reconnect. */
+  enablePortReissue(subscribePreload?: () => () => void): () => void {
+    this.stopReissueListener?.()
+    const target = this.targetWindow
+    if (!target || this.closed) return () => {}
+    const stopPreload = subscribePreload?.()
+    const onWindowMessage = (event: {
+      source: unknown
+      data: unknown
+      ports?: readonly unknown[]
+    }): void => {
+      if (event.source !== target || this.closed) return
+      const payload = event.data as { type?: unknown; nonce?: unknown } | null | undefined
+      if (
+        !payload ||
+        typeof payload !== 'object' ||
+        payload.type !== APP_SERVER_BRIDGE_REISSUE_CHANNEL ||
+        typeof payload.nonce !== 'string' ||
+        payload.nonce.length === 0
+      ) {
+        return
+      }
+      const transferred = event.ports?.[0] as RendererMessagePortLike | undefined
+      if (!transferred) return
+      this.attachPort(transferred)
+    }
+    target.addEventListener('message', onWindowMessage)
+    const cleanup = (): void => {
+      target.removeEventListener('message', onWindowMessage)
+      stopPreload?.()
+      if (this.stopReissueListener === cleanup) {
+        this.stopReissueListener = null
+      }
+    }
+    this.stopReissueListener = cleanup
+    return cleanup
+  }
+
   request<TResult = unknown>(
     method: string,
     params?: unknown,
@@ -337,11 +408,22 @@ export class AppServerBridgeClient {
     }
     const id: RequestId = this.nextRpcId++
     const key = String(id)
-    const byteCost = 256
+    const byteCost = Math.max(
+      1,
+      encodeWireText(
+        JSON.stringify({
+          jsonrpc: JSONRPC_VERSION,
+          id,
+          method,
+          ...(params !== undefined ? { params } : {})
+        })
+      ).byteLength
+    )
 
     return new Promise<TResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(key)
+        this.outboundCredit.removeQueuedById(key)
         reject(new Error(`Bridge RPC '${method}' timed out after ${timeoutMs}ms`))
       }, timeoutMs)
 
@@ -351,15 +433,21 @@ export class AppServerBridgeClient {
         timer
       })
 
-      this.enqueueOrSend(
+      const sentOrQueued = this.enqueueOrSend(
         {
           type: 'rpc-request',
           id,
           method,
           ...(params !== undefined ? { params } : {})
         },
-        byteCost
+        byteCost,
+        key
       )
+      if (!sentOrQueued) {
+        this.pendingRpcs.delete(key)
+        clearTimeout(timer)
+        reject(new Error(`Bridge outbound queue overflowed while sending '${method}'`))
+      }
     })
   }
 
@@ -367,13 +455,23 @@ export class AppServerBridgeClient {
     if (this.closed || !this.port) {
       throw new BridgePortClosedError()
     }
+    const byteCost = Math.max(
+      1,
+      encodeWireText(
+        JSON.stringify({
+          jsonrpc: JSONRPC_VERSION,
+          method,
+          ...(params !== undefined ? { params } : {})
+        })
+      ).byteLength
+    )
     this.enqueueOrSend(
       {
         type: 'rpc-notification',
         method,
         ...(params !== undefined ? { params } : {})
       },
-      128
+      byteCost
     )
   }
 
@@ -403,6 +501,7 @@ export class AppServerBridgeClient {
     if (this.closed) return
     this.closed = true
     this.pendingConnectCleanup?.()
+    this.stopReissueListener?.()
 
     const cancelError = new BridgePortClosedError(reason)
     for (const [key, pending] of this.pendingRpcs.entries()) {
@@ -410,7 +509,8 @@ export class AppServerBridgeClient {
       clearTimeout(pending.timer)
       pending.reject(cancelError)
     }
-    this.outboundQueue.length = 0
+    this.outboundCredit.close()
+    this.inboundCredit.close()
     this.binaryAssemblies.clear()
     this.readyEmitter.clear()
     this.notificationEmitter.clear()
@@ -429,23 +529,38 @@ export class AppServerBridgeClient {
     }
   }
 
-  private enqueueOrSend(message: AppServerPortClientMessage, bytes: number): void {
-    if (!this.port || this.closed) return
-    if (this.outboundQueue.length > 0 || this.sendCredit <= 0) {
-      this.outboundQueue.push({ message, bytes })
-      return
+  private enqueueOrSend(
+    message: Exclude<AppServerPortClientMessage, { type: 'credit' }>,
+    bytes: number,
+    queueId?: string
+  ): boolean {
+    if (!this.port || this.closed) return false
+    const outcome = this.outboundCredit.trySendOrEnqueue(message, bytes, queueId)
+    if (outcome.status === 'sent') {
+      this.port.postMessage({
+        ...message,
+        creditBytes: outcome.chargeBytes,
+        creditEpoch: outcome.connectionEpoch
+      })
+      return true
     }
-    this.sendCredit -= bytes
-    this.port.postMessage(message)
+    if (outcome.status === 'queued') {
+      return true
+    }
+    return false
   }
 
-  private flushOutboundQueue(): void {
-    if (!this.port || this.closed) return
-    while (this.outboundQueue.length > 0 && this.sendCredit > 0) {
-      const next = this.outboundQueue.shift()!
-      this.sendCredit -= next.bytes
-      this.port.postMessage(next.message)
-    }
+  private scheduleInboundAckFlush(): void {
+    if (this.closed || this.inboundAckScheduled || !this.port) return
+    this.inboundAckScheduled = true
+    queueMicrotask(() => {
+      this.inboundAckScheduled = false
+      if (this.closed || !this.port) return
+      const ack = this.inboundCredit.flushPendingAck()
+      if (ack) {
+        this.port.postMessage({ type: 'credit', ...ack })
+      }
+    })
   }
 
   private handlePortMessage(raw: unknown): void {
@@ -458,57 +573,69 @@ export class AppServerBridgeClient {
     if (!msg) return
 
     if (msg.type === 'credit') {
-      this.sendCredit = Math.min(this.windowBytes, this.sendCredit + msg.bytes)
-      this.flushOutboundQueue()
+      const drained = this.outboundCredit.applyAck(msg)
+      for (const entry of drained) {
+        if (!this.port || this.closed) break
+        this.port.postMessage({
+          ...entry.item,
+          creditBytes: entry.chargeBytes,
+          creditEpoch: entry.connectionEpoch
+        })
+      }
       return
     }
 
-    this.inboundBytesSinceCredit += estimatePortServerMessageBytes(msg)
-    if (this.inboundBytesSinceCredit >= this.replenishThreshold && this.port) {
-      const granted = this.inboundBytesSinceCredit
-      this.inboundBytesSinceCredit = 0
-      this.port.postMessage({ type: 'credit', bytes: granted })
-    }
-
-    switch (msg.type) {
-      case 'ready':
-        this.readyEmitter.emit({
-          connectionEpoch: msg.connectionEpoch,
-          accountEpoch: msg.accountEpoch,
-          workspaceEpoch: msg.workspaceEpoch
-        })
-        break
-      case 'rpc-response': {
-        const pending = this.pendingRpcs.get(String(msg.id))
-        if (!pending) return
-        this.pendingRpcs.delete(String(msg.id))
-        clearTimeout(pending.timer)
-        if (msg.error) {
-          pending.reject(new BridgeRpcClientError(msg.error))
-        } else {
-          pending.resolve(msg.result)
+    const inboundCost = measurePortMessageBytes(msg)
+    try {
+      switch (msg.type) {
+        case 'ready':
+          this.outboundCredit.adoptEpoch(msg.connectionEpoch)
+          this.inboundCredit.adoptEpoch(msg.connectionEpoch)
+          this.readyEmitter.emit({
+            connectionEpoch: msg.connectionEpoch,
+            accountEpoch: msg.accountEpoch,
+            workspaceEpoch: msg.workspaceEpoch
+          })
+          break
+        case 'rpc-response': {
+          const pending = this.pendingRpcs.get(String(msg.id))
+          if (!pending) return
+          this.pendingRpcs.delete(String(msg.id))
+          clearTimeout(pending.timer)
+          if (msg.error) {
+            pending.reject(new BridgeRpcClientError(msg.error))
+          } else {
+            pending.resolve(msg.result)
+          }
+          break
         }
-        break
+        case 'rpc-notification':
+          this.notificationEmitter.emit({
+            method: msg.method,
+            ...(msg.params !== undefined ? { params: msg.params } : {})
+          })
+          break
+        case 'binary':
+          this.handleBinaryMessage(msg)
+          break
+        case 'fence-updated':
+          this.fenceEmitter.emit({
+            accountEpoch: msg.accountEpoch,
+            workspaceEpoch: msg.workspaceEpoch,
+            ...(msg.reason !== undefined ? { reason: msg.reason } : {})
+          })
+          break
+        case 'error':
+          this.errorEmitter.emit({ code: msg.code, message: msg.message })
+          break
       }
-      case 'rpc-notification':
-        this.notificationEmitter.emit({
-          method: msg.method,
-          ...(msg.params !== undefined ? { params: msg.params } : {})
-        })
-        break
-      case 'binary':
-        this.handleBinaryMessage(msg)
-        break
-      case 'fence-updated':
-        this.fenceEmitter.emit({
-          accountEpoch: msg.accountEpoch,
-          workspaceEpoch: msg.workspaceEpoch,
-          ...(msg.reason !== undefined ? { reason: msg.reason } : {})
-        })
-        break
-      case 'error':
-        this.errorEmitter.emit({ code: msg.code, message: msg.message })
-        break
+    } finally {
+      const ack = this.inboundCredit.recordConsumed(inboundCost, true)
+      if (ack && this.port) {
+        this.port.postMessage({ type: 'credit', ...ack })
+      } else if (this.inboundCredit.hasPendingAck) {
+        this.scheduleInboundAckFlush()
+      }
     }
   }
 

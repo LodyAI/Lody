@@ -9,10 +9,12 @@ import {
   type PipeSocketLike
 } from '@lody/shared/node/app-server-pipe'
 import {
+  JSONRPC_ERROR_CODES,
   METHOD_DAEMON_START,
   METHOD_DAEMON_STATUS,
   METHOD_DAEMON_STOP,
   METHOD_PROFILE_SWITCH,
+  METHOD_SERVER_SHUTDOWN,
   METHOD_UI_MINT_TOKEN,
   type InitializeResult,
   type JsonRpcError
@@ -51,9 +53,23 @@ export interface DaemonStatusResult {
   running: boolean
   state: string
   connectionEpoch: number
+  activeAgentTurns?: number
+  serverInstanceId?: string
+  version?: string
   activeServerId?: string
   activeWorkspaceId?: string
   pid?: number
+}
+
+export interface ServerShutdownParams {
+  reason?: string
+  drainTimeoutMs?: number
+}
+
+export interface ServerShutdownResult {
+  shuttingDown?: boolean
+  stopped?: boolean
+  message?: string
 }
 
 export interface UiMintTokenParams {
@@ -73,6 +89,12 @@ export interface HostPreemptedNotification {
   reason: string
 }
 
+export type HostControlRequestHandler = (params: unknown) => Promise<unknown> | unknown
+export type HostControlFallbackRequestHandler = (
+  method: string,
+  params: unknown
+) => Promise<unknown> | unknown
+
 export interface AppServerHostControlOptions {
   endpoint: string
   hostSecret: string
@@ -80,6 +102,20 @@ export interface AppServerHostControlOptions {
   requestTimeoutMs?: number
   createSocket?: (endpoint: string) => BridgeSocket
   onPreempted?: (notice: HostPreemptedNotification) => void
+  onRequest?: HostControlFallbackRequestHandler
+  requestHandlers?: Readonly<Record<string, HostControlRequestHandler>>
+}
+
+export class AppServerHostPreemptedError extends Error {
+  readonly notice: HostPreemptedNotification
+
+  constructor(notice: HostPreemptedNotification) {
+    super(
+      `DesktopHost control was preempted (epoch ${notice.oldEpoch} -> ${notice.newEpoch}: ${notice.reason})`
+    )
+    this.name = 'AppServerHostPreemptedError'
+    this.notice = notice
+  }
 }
 
 export class AppServerHostRpcError extends Error {
@@ -107,9 +143,12 @@ export class AppServerHostControl {
   private readonly requestTimeoutMs: number
   private readonly createSocket?: (endpoint: string) => BridgeSocket
   private readonly onPreempted?: (notice: HostPreemptedNotification) => void
+  private readonly requestHandlers = new Map<string, HostControlRequestHandler>()
+  private fallbackRequestHandler: HostControlFallbackRequestHandler | null
 
   private connection: AppServerPipeConnection | null = null
   private connectPromise: Promise<InitializeResult> | null = null
+  private preemptedNotice: HostPreemptedNotification | null = null
   private closed = false
 
   readonly agentSubsystem = {
@@ -146,11 +185,41 @@ export class AppServerHostControl {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000
     this.createSocket = options.createSocket
     this.onPreempted = options.onPreempted
+    this.fallbackRequestHandler = options.onRequest ?? null
+    if (options.requestHandlers) {
+      for (const [method, handler] of Object.entries(options.requestHandlers)) {
+        this.requestHandlers.set(method, handler)
+      }
+    }
+  }
+
+  get isPreempted(): boolean {
+    return this.preemptedNotice !== null
+  }
+
+  get preemptedInfo(): HostPreemptedNotification | null {
+    return this.preemptedNotice
+  }
+
+  registerRequestHandler(method: string, handler: HostControlRequestHandler): () => void {
+    this.requestHandlers.set(method, handler)
+    return () => {
+      if (this.requestHandlers.get(method) === handler) {
+        this.requestHandlers.delete(method)
+      }
+    }
+  }
+
+  setRequestHandler(handler: HostControlFallbackRequestHandler | null): void {
+    this.fallbackRequestHandler = handler
   }
 
   async connect(): Promise<InitializeResult> {
     if (this.closed) {
       throw new Error('AppServerHostControl is closed')
+    }
+    if (this.preemptedNotice) {
+      throw new AppServerHostPreemptedError(this.preemptedNotice)
     }
     if (this.connection && !this.connection.closed) {
       return this.connection.handshakeResult
@@ -175,13 +244,37 @@ export class AppServerHostControl {
           void conn.close('host_control_closed').catch(() => {})
           throw new Error('AppServerHostControl is closed')
         }
+        if (this.preemptedNotice) {
+          void conn.close('host_preempted').catch(() => {})
+          throw new AppServerHostPreemptedError(this.preemptedNotice)
+        }
+        conn.onRequest(async (req) => {
+          const direct = this.requestHandlers.get(req.method)
+          if (direct) {
+            return await direct(req.params)
+          }
+          if (this.fallbackRequestHandler) {
+            return await this.fallbackRequestHandler(req.method, req.params)
+          }
+          throw new AppServerRpcError({
+            rpcCode: JSONRPC_ERROR_CODES.METHOD_NOT_FOUND,
+            message: `DesktopHost has no handler for '${req.method}'`
+          })
+        })
         conn.onNotification((note) => {
           if (
             note.method === 'host/preempted' &&
             typeof note.params === 'object' &&
             note.params !== null
           ) {
-            this.onPreempted?.(note.params as HostPreemptedNotification)
+            const notice = note.params as HostPreemptedNotification
+            this.preemptedNotice = notice
+            if (this.connection === conn) {
+              this.connection = null
+              this.connectPromise = null
+            }
+            void conn.close('host_preempted').catch(() => {})
+            this.onPreempted?.(notice)
           }
         })
         conn.onClose(() => {
@@ -209,14 +302,28 @@ export class AppServerHostControl {
     return this.request<ProfileSwitchResult>(METHOD_PROFILE_SWITCH, params)
   }
 
-  async request<TResult>(method: string, params?: unknown): Promise<TResult> {
+  async shutdownServer(params: ServerShutdownParams = {}): Promise<ServerShutdownResult> {
+    return this.request<ServerShutdownResult>(METHOD_SERVER_SHUTDOWN, params)
+  }
+
+  async request<TResult>(
+    method: string,
+    params?: unknown,
+    options?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<TResult> {
+    if (this.preemptedNotice) {
+      throw new AppServerHostPreemptedError(this.preemptedNotice)
+    }
     await this.connect()
+    if (this.preemptedNotice) {
+      throw new AppServerHostPreemptedError(this.preemptedNotice)
+    }
     const conn = this.connection
     if (!conn || conn.closed) {
       throw new Error('DesktopHost control socket is not connected')
     }
     try {
-      return await conn.request<TResult>(method, params)
+      return await conn.request<TResult>(method, params, options)
     } catch (error) {
       if (error instanceof AppServerRpcError) {
         throw new AppServerHostRpcError({
