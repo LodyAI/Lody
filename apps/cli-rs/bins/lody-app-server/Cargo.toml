@@ -14,7 +14,7 @@ path = "src/main.rs"
 async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
-futures-util.workspace = true
+fd-lock.workspace = true
 hex.workspace = true
 lody-app-protocol.workspace = true
 lody-client.workspace = true
@@ -30,7 +30,6 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
-tokio-tungstenite.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

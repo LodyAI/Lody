@@ -14,8 +14,8 @@ pub mod error_codes {
 
     /// Business request sent before completing the 3-step handshake.
     pub const NOT_INITIALIZED: i64 = -32000;
-    /// Authentication failure (must remain opaque during handshake).
-    pub const UNAUTHORIZED: i64 = -32001;
+    /// Connection outbound queue budget exceeded or server overloaded (fail-fast backpressure).
+    pub const BUSY: i64 = -32001;
     /// Caller's bound [`crate::ClientRole`] or scope is forbidden from calling this method.
     pub const FORBIDDEN: i64 = -32002;
     /// Reverse Server→Client or backend operation timed out.
@@ -24,6 +24,8 @@ pub mod error_codes {
     pub const CONFLICT: i64 = -32004;
     /// Required capability or target peer (e.g. `DesktopHost`) is currently unavailable.
     pub const UNAVAILABLE: i64 = -32005;
+    /// Authentication failure (must remain opaque during handshake).
+    pub const UNAUTHORIZED: i64 = -32006;
 }
 
 /// JSON-RPC 2.0 request correlation identifier.

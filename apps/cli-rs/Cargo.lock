@@ -2419,7 +2419,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "clap",
- "futures-util",
+ "fd-lock",
  "hex",
  "lody-app-protocol",
  "lody-client",
@@ -2436,7 +2436,6 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "uuid",
 ]
 

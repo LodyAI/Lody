@@ -8,6 +8,7 @@
 
 pub mod binary;
 pub mod codegen;
+pub mod frame;
 pub mod handshake;
 pub mod jsonrpc;
 pub mod methods;
@@ -20,6 +21,14 @@ pub use binary::{
 pub use codegen::{
     generate_json_schema_bundle, generate_json_schema_document, generate_typescript_bundle,
     generate_typescript_single_file,
+};
+pub use frame::{
+    CAS_BYPASS_THRESHOLD_BYTES, CasBlobRef, HybridFrameHeader, MAX_ACTIVE_REASSEMBLY_STREAMS,
+    MAX_REASSEMBLED_MESSAGE_BYTES, MAX_WIRE_FRAME_HEADER_BYTES, MAX_WIRE_FRAME_PAYLOAD_BYTES,
+    OUTBOUND_BYTE_BUDGET_BYTES, OUTBOUND_MESSAGE_BUDGET, ReassembledWireMessage, WIRE_FLAG_CAS_REF,
+    WIRE_FLAG_COMPRESSED, WIRE_FLAG_CONTINUATION, WIRE_FLAG_CREDIT_ACK, WIRE_FLAG_FIN,
+    WIRE_FLAGS_KNOWN_MASK, WIRE_FRAME_HEADER_BYTES, WireFrame, WireFrameKind, WireFrameReassembler,
+    WirePriority, split_into_wire_chunks,
 };
 pub use handshake::{
     APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, ClientRole, HandshakePhase, HandshakeState,
@@ -60,8 +69,8 @@ pub use methods::{
     ProfileSwitchParams, ProfileSwitchResult, RunnerMintTokenParams, RunnerMintTokenResult,
     SessionCallToolParams, SessionCallToolResult, SessionEventDto, UiMintTokenParams,
     UiMintTokenResult, authorize_agent_runner_machine_rpc, authorize_binary_frame,
-    authorize_role_method, authorize_ui_client_command, is_e2ee_local_only_method,
-    is_handshake_method, normalize_method_name,
+    authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
+    is_e2ee_local_only_method, is_handshake_method, normalize_method_name,
 };
 
 #[cfg(test)]
@@ -91,6 +100,8 @@ mod tests {
             capabilities: vec![],
             client_name: None,
             client_version: None,
+            resume_connection_id: None,
+            last_ack_id: None,
         };
         assert_eq!(
             hs.accept_initialize(
@@ -118,6 +129,8 @@ mod tests {
             capabilities: vec!["ws-uds".to_string()],
             client_name: Some("electron".to_string()),
             client_version: Some("1.0.0".to_string()),
+            resume_connection_id: None,
+            last_ack_id: None,
         };
         let res = hs
             .accept_initialize(
@@ -316,6 +329,11 @@ mod tests {
             "MachineRpcParams",
             "PreviewEndpointReportParams",
             "BinaryFrameHeader",
+            "WireFrameKind",
+            "WirePriority",
+            "CasBlobRef",
+            "HybridFrameHeader",
+            "WireFrameHeader",
         ] {
             assert!(
                 defs.contains_key(required_def),
@@ -333,6 +351,8 @@ mod tests {
             capabilities: vec!["binary-frames".to_string()],
             client_name: None,
             client_version: None,
+            resume_connection_id: None,
+            last_ack_id: None,
         })
         .expect("serialize InitializeParams");
         let init_schema = defs
@@ -354,5 +374,166 @@ mod tests {
                 "serialized InitializeParams key '{key}' missing from schema properties"
             );
         }
+        assert!(ts_a.contains_key("wire.ts"));
+        let wire_ts = ts_a.get("wire.ts").expect("wire.ts");
+        assert!(wire_ts.contains("encodeWireFrame"));
+        assert!(wire_ts.contains("decodeWireFrame"));
+        assert!(wire_ts.contains("WireFrameReassembler"));
+        assert!(wire_ts.contains("BUSY: -32001") || ts_a["jsonrpc.ts"].contains("BUSY: -32001"));
+    }
+
+    #[test]
+    fn wire_frame_18b_codec_chunking_reassembly_and_fail_closed_validation() {
+        let mut seq = 0u32;
+        let mut next_seq = || {
+            seq += 1;
+            seq
+        };
+
+        // 1. Exact 18-byte big-endian layout check with JSON routing header + raw binary tail.
+        let header = HybridFrameHeader {
+            correlation_id: Some("req-99".to_string()),
+            stream_key: Some("doc:today".to_string()),
+            workspace_id: Some("ws-1".to_string()),
+            part_index: Some(2),
+            priority: Some(WirePriority::P2),
+            ..HybridFrameHeader::default()
+        };
+        let payload = vec![0x00, 0xFF, 0xCA, 0xFE, 0xBA, 0xBE];
+        let frame = WireFrame {
+            kind: WireFrameKind::DocOpenSnapshot,
+            flags: WIRE_FLAG_FIN | WIRE_FLAG_CREDIT_ACK,
+            seq_id: 0x0102_0304,
+            ack_id: 0x0506_0708,
+            stream_id: 0x090A,
+            header: Some(header.clone()),
+            payload: payload.clone(),
+        };
+        let encoded = frame.encode().expect("encode 18B wire frame");
+        assert_eq!(encoded[0], WireFrameKind::DocOpenSnapshot as u8);
+        assert_eq!(encoded[1], WIRE_FLAG_FIN | WIRE_FLAG_CREDIT_ACK);
+        assert_eq!(&encoded[2..6], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&encoded[6..10], &[0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(&encoded[10..12], &[0x09, 0x0A]);
+        let hdr_len = u16::from_be_bytes([encoded[12], encoded[13]]) as usize;
+        let pay_len =
+            u32::from_be_bytes([encoded[14], encoded[15], encoded[16], encoded[17]]) as usize;
+        assert_eq!(pay_len, payload.len());
+        assert_eq!(encoded.len(), WIRE_FRAME_HEADER_BYTES + hdr_len + pay_len);
+
+        // Incremental prefix decode across partial buffer slices.
+        assert!(
+            WireFrame::try_decode_prefix(&encoded[..17])
+                .expect("partial header ok")
+                .is_none()
+        );
+        assert!(
+            WireFrame::try_decode_prefix(&encoded[..encoded.len() - 1])
+                .expect("partial payload ok")
+                .is_none()
+        );
+        let decoded = WireFrame::decode(&encoded).expect("decode full wire frame");
+        assert_eq!(decoded, frame);
+
+        // 2. Fail-closed checks: unknown kind, unknown flags, >64 KiB payload, trailing bytes, CAS mismatch.
+        let mut bad_kind = encoded.clone();
+        bad_kind[0] = 250;
+        assert!(WireFrame::decode(&bad_kind).is_err());
+
+        let mut bad_flags = encoded.clone();
+        bad_flags[1] = 0x80;
+        assert!(WireFrame::decode(&bad_flags).is_err());
+
+        let mut oversized_payload_hdr = [0u8; WIRE_FRAME_HEADER_BYTES];
+        oversized_payload_hdr[0] = WireFrameKind::RpcJson as u8;
+        oversized_payload_hdr[1] = WIRE_FLAG_FIN;
+        oversized_payload_hdr[14..18]
+            .copy_from_slice(&((MAX_WIRE_FRAME_PAYLOAD_BYTES as u32) + 1).to_be_bytes());
+        assert!(WireFrame::try_decode_prefix(&oversized_payload_hdr).is_err());
+
+        let mut trailing = encoded.clone();
+        trailing.push(0x00);
+        assert!(WireFrame::decode(&trailing).is_err());
+
+        let bad_cas = WireFrame {
+            kind: WireFrameKind::DocLocalUpdate,
+            flags: WIRE_FLAG_FIN | WIRE_FLAG_CAS_REF,
+            seq_id: 1,
+            ack_id: 0,
+            stream_id: 1,
+            header: Some(HybridFrameHeader {
+                cas_ref: Some(CasBlobRef {
+                    path: "/tmp/blob".to_string(),
+                    sha256: "a".repeat(64),
+                    byte_length: 1024,
+                }),
+                ..HybridFrameHeader::default()
+            }),
+            payload: vec![1, 2, 3], // invalid: inline payload must be empty when CAS_REF is set
+        };
+        assert!(bad_cas.encode().is_err());
+
+        // 3. 64 KiB automatic chunking + interleaved P0 frame without HoL + reassembly.
+        let big_len = MAX_WIRE_FRAME_PAYLOAD_BYTES * 2 + 1234;
+        let big_payload: Vec<u8> = (0..big_len).map(|i| (i % 251) as u8).collect();
+        let chunks = split_into_wire_chunks(
+            WireFrameKind::DocOpenSnapshot,
+            0,
+            7,
+            10,
+            Some(header.clone()),
+            &big_payload,
+            &mut next_seq,
+        )
+        .expect("split 130 KiB payload");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].flags, 0);
+        assert_eq!(chunks[0].payload.len(), MAX_WIRE_FRAME_PAYLOAD_BYTES);
+        assert_eq!(chunks[1].flags, WIRE_FLAG_CONTINUATION);
+        assert_eq!(chunks[1].payload.len(), MAX_WIRE_FRAME_PAYLOAD_BYTES);
+        assert_eq!(chunks[2].flags, WIRE_FLAG_CONTINUATION | WIRE_FLAG_FIN);
+        assert_eq!(chunks[2].payload.len(), 1234);
+
+        let mut reassembler = WireFrameReassembler::new();
+        assert!(
+            reassembler
+                .push(chunks[0].clone())
+                .expect("chunk 0")
+                .is_none()
+        );
+        // Interleave a P0 Ping on stream_id=0 while stream 7 is mid-assembly!
+        let ping = WireFrame::control(WireFrameKind::Ping, 11, None).expect("ping");
+        let ping_msg = reassembler
+            .push(ping)
+            .expect("ping ok")
+            .expect("P0 ping delivers immediately without waiting for P2 chunks");
+        assert_eq!(ping_msg.kind, WireFrameKind::Ping);
+        assert!(
+            reassembler
+                .push(chunks[1].clone())
+                .expect("chunk 1")
+                .is_none()
+        );
+        let done = reassembler
+            .push(chunks[2].clone())
+            .expect("chunk 2")
+            .expect("final chunk completes reassembly");
+        assert_eq!(done.kind, WireFrameKind::DocOpenSnapshot);
+        assert_eq!(done.header, Some(header));
+        assert_eq!(done.payload, big_payload);
+        assert_eq!(reassembler.buffered_bytes(), 0);
+        assert_eq!(reassembler.active_stream_count(), 0);
+
+        // Continuation for unknown stream fails closed.
+        let orphan_cont = WireFrame {
+            kind: WireFrameKind::DocOpenSnapshot,
+            flags: WIRE_FLAG_CONTINUATION | WIRE_FLAG_FIN,
+            seq_id: 99,
+            ack_id: 0,
+            stream_id: 55,
+            header: None,
+            payload: vec![1, 2, 3],
+        };
+        assert!(reassembler.push(orphan_cont).is_err());
     }
 }

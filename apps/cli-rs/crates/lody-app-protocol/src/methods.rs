@@ -1,4 +1,5 @@
 use crate::binary::BinaryFrameKind;
+use crate::frame::WireFrameKind;
 use crate::handshake::{
     ClientRole, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY,
 };
@@ -1254,5 +1255,42 @@ pub fn authorize_binary_frame(role: ClientRole, kind: BinaryFrameKind) -> PortRe
                 kind
             ),
         )),
+    }
+}
+
+/// Enforces role authorization on 18-byte hybrid wire frames (`DocLocalUpdate`,
+/// `EncryptedAttachmentChunk`, `RpcJson`, and transport control frames).
+pub fn authorize_wire_frame(role: ClientRole, kind: WireFrameKind) -> PortResult<()> {
+    match (role, kind) {
+        (_, WireFrameKind::RpcJson)
+        | (_, WireFrameKind::Ack)
+        | (_, WireFrameKind::Ping)
+        | (_, WireFrameKind::Pong)
+        | (_, WireFrameKind::Close) => Ok(()),
+        (ClientRole::UiClient, WireFrameKind::DocLocalUpdate) => Ok(()),
+        (
+            ClientRole::UiClient | ClientRole::DesktopHost,
+            WireFrameKind::EncryptedAttachmentChunk,
+        ) => Ok(()),
+        (_, WireFrameKind::DocOpenSnapshot | WireFrameKind::DocRemoteUpdate) => {
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "role '{}' is forbidden from sending server-outbound frame {:?}",
+                    role.as_str(),
+                    kind
+                ),
+            ))
+        }
+        (_, WireFrameKind::DocLocalUpdate | WireFrameKind::EncryptedAttachmentChunk) => {
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "role '{}' is forbidden from sending binary frame {:?}",
+                    role.as_str(),
+                    kind
+                ),
+            ))
+        }
     }
 }

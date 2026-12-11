@@ -1,6 +1,7 @@
+use crate::queue::OutboundQueue;
 use lody_app_protocol::{
-    ClientRole, HostPreemptedNotification, InitializeParams, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, RequestId, RunnerInvocationScope,
+    ClientRole, HostPreemptedNotification, InitializeParams, JsonRpcRequest, JsonRpcResponse,
+    RequestId, RunnerInvocationScope, WirePriority,
 };
 use lody_ports::{ClockPort, ErrorCode, IdGeneratorPort, PortError, PortErrorKind, PortResult};
 use lody_telemetry::Redacted;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 /// Constant-time SHA-256 token equality check resistant to timing side channels.
 pub fn timing_safe_token_equal(provided: &str, expected: &str) -> bool {
@@ -284,42 +285,11 @@ impl TokenRegistry {
     }
 }
 
-/// Outbound frame queued for an active connection transport writer.
-#[derive(Debug, Clone)]
-pub enum OutboundMessage {
-    JsonText(String),
-    Binary(Vec<u8>),
-    GracefulPreempt(HostPreemptedNotification),
-}
-
-impl OutboundMessage {
-    /// Serializes a JSON-RPC request frame as a queued outbound message.
-    pub fn json_request(req: &JsonRpcRequest) -> PortResult<Self> {
-        let text = serde_json::to_string(req)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        Ok(Self::JsonText(text))
-    }
-
-    /// Serializes a JSON-RPC response frame as a queued outbound message.
-    pub fn json_response(resp: &JsonRpcResponse) -> PortResult<Self> {
-        let text = serde_json::to_string(resp)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        Ok(Self::JsonText(text))
-    }
-
-    /// Serializes a JSON-RPC notification frame as a queued outbound message.
-    pub fn json_notification(note: &JsonRpcNotification) -> PortResult<Self> {
-        let text = serde_json::to_string(note)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        Ok(Self::JsonText(text))
-    }
-}
-
 /// Active `DesktopHost` connection slot supporting reverse Server->Client RPCs.
 pub struct ActiveDesktopHost {
     pub epoch: u64,
     pub connection_id: String,
-    pub outbound_tx: mpsc::UnboundedSender<OutboundMessage>,
+    pub outbound_queue: Arc<OutboundQueue>,
     pub pending_reverse_rpcs: Arc<Mutex<HashMap<RequestId, oneshot::Sender<JsonRpcResponse>>>>,
     pub next_reverse_seq: Arc<AtomicU64>,
 }
@@ -363,12 +333,12 @@ impl DesktopHostCoordinator {
         &self,
         epoch: u64,
         connection_id: String,
-        outbound_tx: mpsc::UnboundedSender<OutboundMessage>,
+        outbound_queue: Arc<OutboundQueue>,
     ) -> Arc<ActiveDesktopHost> {
         let handle = Arc::new(ActiveDesktopHost {
             epoch,
             connection_id,
-            outbound_tx,
+            outbound_queue,
             pending_reverse_rpcs: Arc::new(Mutex::new(HashMap::new())),
             next_reverse_seq: Arc::new(AtomicU64::new(1)),
         });
@@ -379,16 +349,16 @@ impl DesktopHostCoordinator {
                 && current.epoch > epoch
             {
                 // A newer epoch already took ownership; preempt this stale slot immediately.
-                if let Err(err) = handle.outbound_tx.send(OutboundMessage::GracefulPreempt(
-                    HostPreemptedNotification {
+                if !handle
+                    .outbound_queue
+                    .enqueue_graceful_preempt(HostPreemptedNotification {
                         old_epoch: epoch,
                         new_epoch: current.epoch,
                         reason: "superseded by newer DesktopHost epoch".to_string(),
-                    },
-                )) {
+                    })
+                {
                     lody_telemetry::tracing::debug!(
                         epoch,
-                        error = %err,
                         "stale DesktopHost disconnected before receiving preemption notice"
                     );
                 }
@@ -405,14 +375,10 @@ impl DesktopHostCoordinator {
                 new_epoch: epoch,
                 reason: "preempted by newer DesktopHost connection".to_string(),
             };
-            if let Err(err) = old
-                .outbound_tx
-                .send(OutboundMessage::GracefulPreempt(notice))
-            {
+            if !old.outbound_queue.enqueue_graceful_preempt(notice) {
                 lody_telemetry::tracing::debug!(
                     old_epoch = old.epoch,
                     new_epoch = epoch,
-                    error = %err,
                     "previous DesktopHost already disconnected before preemption notice"
                 );
             }
@@ -469,17 +435,16 @@ impl DesktopHostCoordinator {
         let seq = host.next_reverse_seq.fetch_add(1, Ordering::SeqCst);
         let req_id = RequestId::String(format!("srv-{}-{seq}", host.epoch));
         let req = JsonRpcRequest::new(req_id.clone(), method, Some(params));
-        let outbound = OutboundMessage::json_request(&req)?;
 
         let (tx, rx) = oneshot::channel();
         host.pending_reverse_rpcs.lock().insert(req_id.clone(), tx);
 
-        if host.outbound_tx.send(outbound).is_err() {
+        if let Err(err) = host
+            .outbound_queue
+            .try_enqueue_json_request(WirePriority::P1, &req, true)
+        {
             host.pending_reverse_rpcs.lock().remove(&req_id);
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "active DesktopHost outbound channel closed",
-            ));
+            return Err(err);
         }
 
         let response = match tokio::time::timeout(self.reverse_rpc_timeout, rx).await {
@@ -508,6 +473,7 @@ impl DesktopHostCoordinator {
                 lody_app_protocol::error_codes::TIMEOUT => PortErrorKind::Timeout,
                 lody_app_protocol::error_codes::CONFLICT => PortErrorKind::Conflict,
                 lody_app_protocol::error_codes::UNAVAILABLE => PortErrorKind::Unavailable,
+                lody_app_protocol::error_codes::BUSY => PortErrorKind::Unavailable,
                 _ => PortErrorKind::Internal,
             };
             return Err(PortError::with_code(ErrorCode::from(kind), err.message));
