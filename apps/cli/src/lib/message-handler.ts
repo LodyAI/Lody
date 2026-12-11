@@ -9146,7 +9146,6 @@ export class MessageHandler {
       async () => {
         const { params } = request;
         const { authority } = context;
-        // A plain operation here would be readable by every holder of the workspace key.
         if (
           !this.encryptedAttachments ||
           this.acpInteractionStopping ||
@@ -13738,13 +13737,11 @@ export class MessageHandler {
             resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
           });
 
-          if (
-            !(
-              backend.kind === 'roost' &&
-              backend.adoptPermissionOutcome &&
-              this.workspaceDocument.isEncryptedWorkspace?.()
-            )
-          ) {
+          if (!(
+            backend.kind === 'roost' &&
+            backend.adoptPermissionOutcome &&
+            this.workspaceDocument.isEncryptedWorkspace?.()
+          )) {
             try {
               await updatePermissionOutcomeInHistory(
                 doc,

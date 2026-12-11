@@ -1568,7 +1568,6 @@ function resolveInitialTestedCustomKey(
   if (config.cliType !== 'custom' || !config.customAcp) return null;
   const entry = machine.acpCapabilities?.[getAcpCapabilityCacheKey(config.id)];
   if (!isAcpCapabilityCacheEntryCurrent(entry)) return null;
-  // A machine that owns its Agents publishes no command; its entry is for the stored one.
   const testedVersion = mode.edit
     ? PUBLISHED_CUSTOM_SOURCE_VERSION
     : `custom:${serializeCustomAcpLaunchSpec(config.customAcp)}`;
@@ -1583,8 +1582,6 @@ function resolveInitialTestedCustomKey(
 export function AgentConfigDialog(props: AgentConfigDialogProps) {
   const reason = useAgentManagementReason(props.machine);
   const { t } = useTranslation();
-  // The header action and retained dialogs must respect the same boundary as
-  // the provider list.
   if (reason) {
     return (
       <Dialog.Root
@@ -1700,7 +1697,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     if (mode.kind === 'edit') {
       const endpointHidden = mode.edit?.keepEnv.includes(DEEPSEEK_HARNESS_BASE_URL_ENV);
       return hydrateDeepSeekEndpointForm({
-        // A stored endpoint that cannot be shown must be entered again, not replaced silently.
         ...(endpointHidden
           ? { deepseekEndpointMode: 'custom' as const, deepseekCustomBaseUrl: '' }
           : {}),

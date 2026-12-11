@@ -5599,7 +5599,6 @@ function WorkspaceChatLanding({
   };
 
   const handleGoToAgentSettings = () => {
-    // A machine that was just paired has no Agent to select, so name one the reader can set up.
     const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
     openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };

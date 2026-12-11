@@ -43,8 +43,6 @@ export function useAgentConfigMigration(): {
 
   useEffect(() => {
     if (!runtime || !workspaceId) return;
-    // These records are older than encrypted workspaces, and a shared record must not become
-    // an Agent on a machine there.
     if (agentsLiveOnMachine(runtime)) return;
     if (isLoading) return;
     if (inFlightRef.current) return;

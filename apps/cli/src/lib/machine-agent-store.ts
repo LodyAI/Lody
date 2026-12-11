@@ -118,7 +118,6 @@ export class MachineAgentStore {
     try {
       state = this.read();
     } catch {
-      // Parser diagnostics can quote the file, which holds keys, so the cause is dropped.
       this.damaged = true;
     }
     this.state = state ?? EMPTY_STATE;
@@ -258,7 +257,6 @@ export class MachineAgentStore {
     }
     const now = this.options.now();
     let changed = false;
-    // Raw rows, not parsed ones: a row this version cannot read must not survive either.
     for (const family of OWNED_SHARED_FAMILIES)
       for (const row of [...shared.scan({ prefix: [family] })]) {
         if (row.value === undefined) continue;

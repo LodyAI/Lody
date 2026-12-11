@@ -1546,8 +1546,6 @@ export function writeAcpModelConfigOptionsToFlock(
     ) {
       continue;
     }
-    // Current selections are session state, not a distinct static shape.
-    // Reuse an already observed same-runtime shape even on a model's first answer.
     const content = JSON.stringify(stored);
     const baseId = sharedShape ?? getAcpConfigOptionsShapeId(stored);
     let shapeId = baseId;
@@ -2048,7 +2046,6 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   if (typeof value.standaloneVisible === 'boolean') {
     project.standaloneVisible = value.standaloneVisible;
   }
-  // A malformed remote is dropped rather than rejecting the project.
   if (
     typeof value.githubRepoFullName === 'string' &&
     /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)

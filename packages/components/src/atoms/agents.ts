@@ -480,7 +480,6 @@ export const cmdSubmitAgentConfigAtom = atom(
       expectedRevision: edit?.revision ?? null,
       setup,
     });
-    // The machine answers with a revision when the draft's setup has already finished.
     if (setup && revision === undefined)
       set(showMachineAgentRowAtom, {
         key: machineFlockKeys.providerSetup(config.id),

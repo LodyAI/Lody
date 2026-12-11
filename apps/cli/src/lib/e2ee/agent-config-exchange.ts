@@ -81,7 +81,6 @@ export class AgentConfigExchanges {
     } finally {
       exchange.recipient.dispose();
     }
-    // No await between this check and the change: a revocation received meanwhile wins.
     if (this.closed || !request.isCurrent()) throw new Error('This device may no longer do this');
     const outcome = this.options.control(operation);
     return {

@@ -88,7 +88,6 @@ export async function saveMachineAgent(
   const content = {
     action: 'save' as const,
     expectedRevision: input.expectedRevision,
-    // Optional fields that are undefined would not survive the channel either.
     config: JSON.parse(JSON.stringify(input.draft)) as AgentConfigDraft,
     ...(input.setup ? { setup: true } : {}),
   };
