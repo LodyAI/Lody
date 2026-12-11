@@ -325,6 +325,17 @@ import {
   type MessageInlineAttachmentChipItem,
 } from '@/components/mentions/message-text-chips';
 import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
+import {
+  applyQuoteSourceHighlight,
+  findQuoteSourceInMessages,
+  type QuoteSourceCandidate,
+  type QuoteSourceMatch,
+} from './message-quote-navigation';
+import {
+  QuoteSourceNavigatorProvider,
+  useQuoteExpandedTarget,
+  type QuoteSourceNavigationRequest,
+} from './quote-source-context';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { Popover, Tooltip } from '@/ui/armed-overlays';
 import { UserAvatar } from '../user-avatar';
@@ -3202,6 +3213,21 @@ export const SessionChatStreamView = forwardRef<
     );
     const [assistantExpansionVersion, setAssistantExpansionVersion] = useState(0);
     const [hoveredAssistantMessageId, setHoveredAssistantMessageId] = useState<string | null>(null);
+    const [activeQuoteJump, setActiveQuoteJump] = useState<
+      (QuoteSourceMatch & { jumpId: number; snapshot: string }) | null
+    >(null);
+    const quoteJumpCounterRef = useRef(0);
+    const quoteNavRequestRef = useRef(0);
+    const quoteMountedRef = useRef(true);
+    const quoteJumpSuppressAutoScrollRef = useRef(false);
+    const quoteHighlightCleanupRef = useRef<(() => void) | null>(null);
+    const quoteHydrationLeaseRef = useRef<{ release: () => void } | null>(null);
+    const itemsRef = useRef(items);
+    itemsRef.current = items;
+    const sessionIdRef = useRef(sessionId);
+    sessionIdRef.current = sessionId;
+    const conversationViewRef = useRef(conversationView);
+    conversationViewRef.current = conversationView;
     /**
      * Every reason this component has to stop follow-output: native text
      * selection and message selection. A jump needs none: it sets the engine's
@@ -3213,6 +3239,7 @@ export const SessionChatStreamView = forwardRef<
           return (
             nativeTextSelectionActiveRef.current ||
             messageSelection !== null ||
+            quoteJumpSuppressAutoScrollRef.current ||
             Boolean(suppressStickyAutoScrollRef?.current)
           );
         },
@@ -4059,6 +4086,337 @@ export const SessionChatStreamView = forwardRef<
       anchorMessage,
     ]);
 
+    const scrollRowToTopRef = useRef(scrollRowToTop);
+    scrollRowToTopRef.current = scrollRowToTop;
+
+    const ensureAssistantQuoteTargetExpanded = useCallback(
+      (message: SessionHistoryParsed, itemIndices: readonly number[]) => {
+        if (message.role !== 'assistant') return;
+        const { blocks, segments } = getAssistantTurnLayout(message);
+        const wanted = new Set(itemIndices);
+        const cached = getExpandState(message.id);
+        let nextWorked = cached.expandedWorkedGroups;
+        let nextGroups = cached.expandedGroups;
+        let changed = false;
+        for (const segment of segments) {
+          const [start, end] = segment.blockRange;
+          for (let blockIndex = start; blockIndex < end; blockIndex += 1) {
+            const block = blocks[blockIndex];
+            if (!block) continue;
+            const hit =
+              block.kind === 'content'
+                ? wanted.has(block.entry.itemIndex)
+                : block.entries.some((entry) => wanted.has(entry.itemIndex));
+            if (!hit) continue;
+            if (segment.workBlockKeys.has(block.key) && nextWorked[segment.key] !== true) {
+              nextWorked = { ...nextWorked, [segment.key]: true };
+              changed = true;
+            }
+            if (block.kind !== 'content' && nextGroups[block.key] !== true) {
+              nextGroups = { ...nextGroups, [block.key]: true };
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          setExpandState(message.id, {
+            ...cached,
+            expandedWorkedGroups: nextWorked,
+            expandedGroups: nextGroups,
+          });
+          setAssistantExpansionVersion((version) => version + 1);
+        }
+      },
+      []
+    );
+
+    const navigateToQuoteSource = useCallback(
+      ({ snapshot, fromMessageId }: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
+        const requestToken = ++quoteNavRequestRef.current;
+        const requestSessionId = sessionIdRef.current;
+        const hydratedCandidates: QuoteSourceCandidate[] = [];
+        const hydratedById = new Map<string, SessionHistoryParsed>();
+        for (const item of itemsRef.current) {
+          if (item.type !== 'message') continue;
+          hydratedById.set(item.message.id, item.message);
+          hydratedCandidates.push({
+            id: item.message.id,
+            turnIndex: item.turnIndex,
+            role: item.message.role,
+            items: item.message.items,
+          });
+        }
+
+        const commitMatch = (
+          match: QuoteSourceMatch,
+          matchedMessage: SessionHistoryParsed | undefined,
+          lease?: { release: () => void }
+        ): true => {
+          quoteHighlightCleanupRef.current?.();
+          quoteHighlightCleanupRef.current = null;
+          quoteHydrationLeaseRef.current?.release();
+          quoteHydrationLeaseRef.current = lease ?? null;
+          if (matchedMessage) {
+            ensureAssistantQuoteTargetExpanded(matchedMessage, match.itemIndices);
+          }
+          setActiveQuoteJump({
+            ...match,
+            jumpId: ++quoteJumpCounterRef.current,
+            snapshot,
+          });
+          return true;
+        };
+
+        const immediate = findQuoteSourceInMessages(hydratedCandidates, snapshot, fromMessageId);
+        if (immediate) {
+          return commitMatch(immediate, hydratedById.get(immediate.messageId));
+        }
+
+        const view = conversationViewRef.current;
+        if (!view || view.turnCount === 0) return false;
+        const resolvedBeforeIndex = fromMessageId ? view.indexOf(fromMessageId) : view.turnCount;
+        const beforeIndex = resolvedBeforeIndex >= 0 ? resolvedBeforeIndex : view.turnCount;
+        if (beforeIndex <= 0) return false;
+
+        // Only hydrate on demand when older turns were evicted from the LRU window.
+        let hasUnhydrated = false;
+        for (let i = 0; i < beforeIndex; i += 1) {
+          if (!view.turn(i)) {
+            hasUnhydrated = true;
+            break;
+          }
+        }
+        if (!hasUnhydrated) return false;
+
+        return (async () => {
+          const scanLease = view.acquireRange(0, beforeIndex);
+          try {
+            await scanLease.ready;
+            if (
+              !quoteMountedRef.current ||
+              sessionIdRef.current !== requestSessionId ||
+              quoteNavRequestRef.current !== requestToken ||
+              conversationViewRef.current !== view
+            ) {
+              return true;
+            }
+            const fullCandidates: QuoteSourceCandidate[] = [];
+            const fullById = new Map<string, SessionHistoryParsed>();
+            for (let i = 0; i < beforeIndex; i += 1) {
+              const turn = view.turn(i);
+              if (!turn) continue;
+              const parsed = {
+                ...turn,
+                items: Array.isArray(turn.items) ? turn.items : [],
+                read: turn.read ?? false,
+              } as SessionHistoryParsed;
+              fullById.set(parsed.id, parsed);
+              fullCandidates.push({
+                id: parsed.id,
+                turnIndex: i,
+                role: parsed.role,
+                items: parsed.items,
+              });
+            }
+            const match = findQuoteSourceInMessages(fullCandidates, snapshot);
+            if (!match) return false;
+            const keepLease = view.acquireRange(
+              Math.max(0, match.turnIndex - 1),
+              Math.min(view.turnCount, match.turnIndex + 2)
+            );
+            return commitMatch(match, fullById.get(match.messageId), keepLease);
+          } catch {
+            return false;
+          } finally {
+            scanLease.release();
+          }
+        })();
+      },
+      [ensureAssistantQuoteTargetExpanded]
+    );
+
+    useEffect(() => {
+      if (!activeQuoteJump) return undefined;
+
+      let cancelled = false;
+      let attempts = 0;
+      const maxAttempts = 16;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let rafId: number | undefined;
+      let scrolledToRow = false;
+
+      const findTargetRoots = (root: HTMLElement): HTMLElement[] => {
+        const wantedIds = new Set(
+          activeQuoteJump.itemIndices.map((itemIndex) =>
+            getTextSearchBlockId(activeQuoteJump.messageId, itemIndex)
+          )
+        );
+        const byBlock = Array.from(
+          root.querySelectorAll<HTMLElement>('[data-search-block-id]')
+        ).filter((node) => {
+          const id = node.dataset.searchBlockId;
+          return id !== undefined && wantedIds.has(id);
+        });
+        if (byBlock.length > 0) return byBlock;
+        const turnNodes = Array.from(
+          root.querySelectorAll<HTMLElement>('[data-conversation-turn-id]')
+        ).filter((node) => node.dataset.conversationTurnId === activeQuoteJump.messageId);
+        return turnNodes
+          .map((node) => node.querySelector<HTMLElement>('[data-message-quote-text]'))
+          .filter((node): node is HTMLElement => node !== null);
+      };
+
+      const resolveVirtualIndex = (): number => {
+        const rows = virtualRowsRef.current;
+        const firstItemIndex = activeQuoteJump.itemIndices[0];
+        if (firstItemIndex !== undefined) {
+          const exact = rows.findIndex(
+            (row) =>
+              row.type === 'assistant' &&
+              row.messageIndex === activeQuoteJump.turnIndex &&
+              row.itemIndex === firstItemIndex
+          );
+          if (exact >= 0) return exact;
+        }
+        return rows.findIndex(
+          (row) =>
+            row.messageIndex === activeQuoteJump.turnIndex ||
+            (row.type === 'standard' &&
+              row.groupedItems?.some((entry) => entry.turnIndex === activeQuoteJump.turnIndex))
+        );
+      };
+
+      const isVisibleInViewport = (el: HTMLElement): boolean => {
+        const viewport = scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
+        if (!viewport) return true;
+        const viewportRect = viewport.getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        if (viewportRect.height === 0 || rect.height === 0) return true;
+        return rect.top >= viewportRect.top + 16 && rect.bottom <= viewportRect.bottom - 16;
+      };
+
+      const revealAndHighlight = (roots: HTMLElement[], smooth: boolean) => {
+        quoteHighlightCleanupRef.current?.();
+        const jumpId = activeQuoteJump.jumpId;
+        const { matchedRange, clear } = applyQuoteSourceHighlight(roots, activeQuoteJump.snapshot, {
+          onClear: () => {
+            quoteHydrationLeaseRef.current?.release();
+            quoteHydrationLeaseRef.current = null;
+            setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
+          },
+        });
+        quoteHighlightCleanupRef.current = clear;
+
+        const focusElement =
+          matchedRange?.startContainer.nodeType === Node.ELEMENT_NODE
+            ? (matchedRange.startContainer as HTMLElement)
+            : (matchedRange?.startContainer.parentElement ?? roots[0]);
+        if (focusElement) {
+          const viewport = scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
+          const targetRect =
+            matchedRange?.getBoundingClientRect() ?? focusElement.getBoundingClientRect();
+          const viewportRect = viewport?.getBoundingClientRect();
+          const prefersReducedMotion =
+            typeof window !== 'undefined' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          const behavior: ScrollBehavior = smooth && !prefersReducedMotion ? 'smooth' : 'auto';
+          if (viewport && viewportRect && viewportRect.height > 0) {
+            const needsCenter =
+              targetRect.height === 0 ||
+              targetRect.top < viewportRect.top + 32 ||
+              targetRect.bottom > viewportRect.bottom - 32;
+            if (needsCenter) {
+              const targetTopInViewport = viewport.scrollTop + (targetRect.top - viewportRect.top);
+              const centeredTop = Math.max(
+                0,
+                targetTopInViewport - Math.max(0, (viewportRect.height - targetRect.height) / 2)
+              );
+              if (typeof viewport.scrollTo === 'function') {
+                viewport.scrollTo({ top: centeredTop, behavior });
+              } else {
+                viewport.scrollTop = centeredTop;
+              }
+            }
+          } else if (typeof focusElement.scrollIntoView === 'function') {
+            focusElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
+          }
+        }
+        quoteJumpSuppressAutoScrollRef.current = false;
+      };
+
+      const tryReveal = () => {
+        if (cancelled) return;
+        const root = scrollRootRef.current;
+        if (!root) return;
+        const targets = findTargetRoots(root);
+        // If the target row is already mounted only because of overscan, still
+        // go through `scrollRowToTop` so the scroll engine leaves bottom-follow.
+        if (targets.length > 0 && (scrolledToRow || isVisibleInViewport(targets[0]!))) {
+          revealAndHighlight(targets, !scrolledToRow);
+          return;
+        }
+        if (!scrolledToRow) {
+          const virtualIndex = resolveVirtualIndex();
+          if (virtualIndex >= 0) {
+            scrolledToRow = true;
+            quoteJumpSuppressAutoScrollRef.current = true;
+            scrollRowToTopRef.current(virtualIndex, false);
+          } else if (targets.length > 0) {
+            revealAndHighlight(targets, true);
+            return;
+          }
+        }
+        if (attempts >= maxAttempts) {
+          if (targets.length > 0) revealAndHighlight(targets, false);
+          else {
+            quoteJumpSuppressAutoScrollRef.current = false;
+            quoteHydrationLeaseRef.current?.release();
+            quoteHydrationLeaseRef.current = null;
+            setActiveQuoteJump((current) =>
+              current?.jumpId === activeQuoteJump.jumpId ? null : current
+            );
+          }
+          return;
+        }
+        attempts += 1;
+        retryTimer = setTimeout(() => {
+          rafId = requestAnimationFrame(tryReveal);
+        }, 50);
+      };
+
+      quoteJumpSuppressAutoScrollRef.current = true;
+      rafId = requestAnimationFrame(tryReveal);
+
+      return () => {
+        cancelled = true;
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        if (rafId !== undefined) cancelAnimationFrame(rafId);
+        quoteJumpSuppressAutoScrollRef.current = false;
+      };
+    }, [activeQuoteJump]);
+
+    useEffect(() => {
+      quoteNavRequestRef.current += 1;
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
+      quoteHydrationLeaseRef.current?.release();
+      quoteHydrationLeaseRef.current = null;
+      setActiveQuoteJump(null);
+    }, [sessionId]);
+
+    useEffect(() => {
+      quoteMountedRef.current = true;
+      return () => {
+        quoteMountedRef.current = false;
+        quoteNavRequestRef.current += 1;
+        quoteHighlightCleanupRef.current?.();
+        quoteHighlightCleanupRef.current = null;
+        quoteHydrationLeaseRef.current?.release();
+        quoteHydrationLeaseRef.current = null;
+      };
+    }, []);
+
     const noMessagesLabel = t('sessions.noMessages');
     const galleryEntries = useMemo(
       () =>
@@ -4269,187 +4627,200 @@ export const SessionChatStreamView = forwardRef<
         <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
           <LiveTurnContext.Provider value={liveTurnContextValue}>
             <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
-              <ContainerQueryProvider
-                ref={scrollRootRef}
-                {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
+              <QuoteSourceNavigatorProvider
+                navigator={navigateToQuoteSource}
+                expandedTarget={
+                  activeQuoteJump
+                    ? { blockId: activeQuoteJump.blockId, jumpId: activeQuoteJump.jumpId }
+                    : null
+                }
               >
-                <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
-                  <EngineConversationScroller
-                    sessionId={sessionId}
-                    rows={listRows}
-                    rowMeta={engineRowMeta}
-                    item={ConversationVirtualRow}
-                    keepMounted={nativeTextSelection.keepMounted}
-                    initialWindowReady={initialWindowReady}
-                    hidden={!isVisible}
-                    entryAnchor={entryAnchor}
-                    suppressAutoScrollRef={autoScrollSuppressedRef}
-                    onAtBottomChange={onAtBottomChange}
-                    onScroll={handleStreamScroll}
-                    onStateChange={handleListStateChange}
-                    layoutKey={String(conversationFontSize)}
-                    // Keep x overflow explicit: overflow-y:auto otherwise computes
-                    // the untouched x axis to auto too, letting any wide row pan the
-                    // entire conversation instead of its own nested scroller.
-                    // Mobile session page floats a frosted header over the list;
-                    // `--conversation-top-inset` (set by session-detail's mobile
-                    // branch) pads the scroll content so the first message clears the
-                    // header at rest while later content scrolls under it and blurs.
-                    // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
-                    viewportClassName={cn(
-                      'chat-scrollbar',
-                      stylex.props(viewStyles.conversationViewport).className
-                    )}
-                    viewportStyle={CONVERSATION_VIEWPORT_STYLE}
-                    trailing={<MessageSelectionOverlay />}
-                    // Pre-render extra items outside the viewport to reduce blank areas
-                    // during fast scrolling (especially on mobile). This is 4x Virtua's
-                    // default (200px) — generous, but deliberately not the previous 2000px:
-                    // an oversized buffer keeps a huge set of still-resizing rows mounted,
-                    // which widens the window where Virtua's offsets are mid-recompute and
-                    // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
-                    bufferSize={CONVERSATION_OVERSCAN}
-                    handleRef={listRef}
-                  />
-                </NativeSelectionRowsContext.Provider>
-                {/* Top fade into the bg-background canvas above (desktop only),
+                <ContainerQueryProvider
+                  ref={scrollRootRef}
+                  {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
+                >
+                  <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
+                    <EngineConversationScroller
+                      sessionId={sessionId}
+                      rows={listRows}
+                      rowMeta={engineRowMeta}
+                      item={ConversationVirtualRow}
+                      keepMounted={nativeTextSelection.keepMounted}
+                      initialWindowReady={initialWindowReady}
+                      hidden={!isVisible}
+                      entryAnchor={entryAnchor}
+                      suppressAutoScrollRef={autoScrollSuppressedRef}
+                      onAtBottomChange={onAtBottomChange}
+                      onScroll={handleStreamScroll}
+                      onStateChange={handleListStateChange}
+                      layoutKey={String(conversationFontSize)}
+                      // Keep x overflow explicit: overflow-y:auto otherwise computes
+                      // the untouched x axis to auto too, letting any wide row pan the
+                      // entire conversation instead of its own nested scroller.
+                      // Mobile session page floats a frosted header over the list;
+                      // `--conversation-top-inset` (set by session-detail's mobile
+                      // branch) pads the scroll content so the first message clears the
+                      // header at rest while later content scrolls under it and blurs.
+                      // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
+                      viewportClassName={cn(
+                        'chat-scrollbar',
+                        stylex.props(viewStyles.conversationViewport).className
+                      )}
+                      viewportStyle={CONVERSATION_VIEWPORT_STYLE}
+                      trailing={<MessageSelectionOverlay />}
+                      // Pre-render extra items outside the viewport to reduce blank areas
+                      // during fast scrolling (especially on mobile). This is 4x Virtua's
+                      // default (200px) — generous, but deliberately not the previous 2000px:
+                      // an oversized buffer keeps a huge set of still-resizing rows mounted,
+                      // which widens the window where Virtua's offsets are mid-recompute and
+                      // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
+                      bufferSize={CONVERSATION_OVERSCAN}
+                      handleRef={listRef}
+                    />
+                  </NativeSelectionRowsContext.Provider>
+                  {/* Top fade into the bg-background canvas above (desktop only),
                 hinting that the conversation continues past the top edge. */}
-                {!isMobile && isScrolledFromTop ? (
-                  <div {...stylex.props(viewStyles.topFade)} />
-                ) : null}
-                {activeStickyEntry ? (
-                  <div
-                    data-sticky-work-group-header=""
-                    data-sticky-work-group-kind={activeStickyEntry.row.content.kind}
-                    data-sticky-work-group-key={activeStickyEntry.group.rowKey}
-                    {...stylex.props(viewStyles.stickyWorkGroupClip)}
-                    style={scrollbarInsetPx > 0 ? { right: `${scrollbarInsetPx}px` } : undefined}
-                  >
-                    <div ref={stickyInnerRef} {...stylex.props(viewStyles.stickyWorkGroupInner)}>
-                      <div
-                        ref={stickySurfaceRef}
-                        {...stylex.props(viewStyles.stickyWorkGroupSurface)}
-                      >
-                        <ConversationColumn>
-                          <div {...stylex.props(viewStyles.turnShell)}>
-                            <div
-                              {...stylex.props(viewStyles.turnProse, viewStyles.turnProseMuted)}
-                              style={conversationTextFontSizeStyle(conversationFontSize)}
-                            >
-                              {activeStickyEntry.row.content.kind === 'worked_group_header' ? (
-                                <WorkedGroupHeader
-                                  id={activeStickyEntry.headerId}
-                                  durationMs={activeStickyEntry.row.content.durationMs}
-                                  expanded
-                                  isLive={activeStickyEntry.row.content.isLive}
-                                  sticky
-                                  onExpandedChange={() =>
-                                    handleStickyCollapse(
-                                      activeStickyEntry.group,
-                                      activeStickyEntry.row,
-                                      activeStickyEntry.headerId
-                                    )
-                                  }
-                                />
-                              ) : activeStickyEntry.row.content.kind === 'activity_group_header' ? (
-                                <ActivityGroupHeader
-                                  id={activeStickyEntry.headerId}
-                                  summary={activeStickyEntry.row.content.block.summary}
-                                  expanded
-                                  sticky
-                                  onExpandedChange={() =>
-                                    handleStickyCollapse(
-                                      activeStickyEntry.group,
-                                      activeStickyEntry.row,
-                                      activeStickyEntry.headerId
-                                    )
-                                  }
-                                />
-                              ) : null}
+                  {!isMobile && isScrolledFromTop ? (
+                    <div {...stylex.props(viewStyles.topFade)} />
+                  ) : null}
+                  {activeStickyEntry ? (
+                    <div
+                      data-sticky-work-group-header=""
+                      data-sticky-work-group-kind={activeStickyEntry.row.content.kind}
+                      data-sticky-work-group-key={activeStickyEntry.group.rowKey}
+                      {...stylex.props(viewStyles.stickyWorkGroupClip)}
+                      style={scrollbarInsetPx > 0 ? { right: `${scrollbarInsetPx}px` } : undefined}
+                    >
+                      <div ref={stickyInnerRef} {...stylex.props(viewStyles.stickyWorkGroupInner)}>
+                        <div
+                          ref={stickySurfaceRef}
+                          {...stylex.props(viewStyles.stickyWorkGroupSurface)}
+                        >
+                          <ConversationColumn>
+                            <div {...stylex.props(viewStyles.turnShell)}>
+                              <div
+                                {...stylex.props(viewStyles.turnProse, viewStyles.turnProseMuted)}
+                                style={conversationTextFontSizeStyle(conversationFontSize)}
+                              >
+                                {activeStickyEntry.row.content.kind === 'worked_group_header' ? (
+                                  <WorkedGroupHeader
+                                    id={activeStickyEntry.headerId}
+                                    durationMs={activeStickyEntry.row.content.durationMs}
+                                    expanded
+                                    isLive={activeStickyEntry.row.content.isLive}
+                                    sticky
+                                    onExpandedChange={() =>
+                                      handleStickyCollapse(
+                                        activeStickyEntry.group,
+                                        activeStickyEntry.row,
+                                        activeStickyEntry.headerId
+                                      )
+                                    }
+                                  />
+                                ) : activeStickyEntry.row.content.kind ===
+                                  'activity_group_header' ? (
+                                  <ActivityGroupHeader
+                                    id={activeStickyEntry.headerId}
+                                    summary={activeStickyEntry.row.content.block.summary}
+                                    expanded
+                                    sticky
+                                    onExpandedChange={() =>
+                                      handleStickyCollapse(
+                                        activeStickyEntry.group,
+                                        activeStickyEntry.row,
+                                        activeStickyEntry.headerId
+                                      )
+                                    }
+                                  />
+                                ) : null}
+                              </div>
                             </div>
-                          </div>
-                        </ConversationColumn>
+                          </ConversationColumn>
+                        </div>
+                        <div aria-hidden="true" {...stylex.props(viewStyles.stickyWorkGroupFade)} />
                       </div>
-                      <div aria-hidden="true" {...stylex.props(viewStyles.stickyWorkGroupFade)} />
                     </div>
-                  </div>
-                ) : null}
-                {/* Bottom fade into the same canvas over the last 40px above the
+                  ) : null}
+                  {/* Bottom fade into the same canvas over the last 40px above the
                 info bar (desktop only): more conversation below. */}
-                {!isMobile && hasContentBelow ? (
-                  <div data-conversation-bottom-fade="" {...stylex.props(viewStyles.bottomFade)} />
-                ) : null}
-                {/* Round outline. Its visual layer portals to the full-page overlay
+                  {!isMobile && hasContentBelow ? (
+                    <div
+                      data-conversation-bottom-fade=""
+                      {...stylex.props(viewStyles.bottomFade)}
+                    />
+                  ) : null}
+                  {/* Round outline. Its visual layer portals to the full-page overlay
                 when supplied, so composer growth cannot move its centre. It is
                 never a Virtua row or a child of the viewport: sticky scroll
                 takes the content element from that div's `firstElementChild`.
                 Touch has no hover, so mobile is excluded rather than shipped
                 without its preview card. */}
-                {isMobile || !showOutlineRail ? null : (
-                  <ConversationOutlineRail
-                    entries={outlineEntries}
-                    activeIndex={activeOutlineIndex}
-                    onJumpToRound={handleOutlineJump}
-                    onPreviewRound={handleOutlinePreview}
-                    overlayRoot={outlineOverlayRoot}
-                    enableArrivalIntent
-                  />
-                )}
-                {showScrollToLatest && !isSticky && (
-                  /* Full-bleed overlay; ConversationColumn carries the shared
+                  {isMobile || !showOutlineRail ? null : (
+                    <ConversationOutlineRail
+                      entries={outlineEntries}
+                      activeIndex={activeOutlineIndex}
+                      onJumpToRound={handleOutlineJump}
+                      onPreviewRound={handleOutlinePreview}
+                      overlayRoot={outlineOverlayRoot}
+                      enableArrivalIntent
+                    />
+                  )}
+                  {showScrollToLatest && !isSticky && (
+                    /* Full-bleed overlay; ConversationColumn carries the shared
                  horizontal gutter so the button lines up with the composer. */
-                  <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
-                    <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
-                      <Button
-                        variant="secondary"
-                        icon
-                        data-scroll-to-latest=""
-                        xstyle={[
-                          stylex.defaultMarker(),
-                          viewStyles.scrollLatest,
-                          resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
-                        ]}
-                        onClick={scrollToBottom}
-                        aria-label={t('sessions.scrollToLatest')}
-                      >
-                        {agentActivityLabel && agentActivityShimmer ? (
-                          <Spinner
+                    <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
+                      <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
+                        <Button
+                          variant="secondary"
+                          icon
+                          data-scroll-to-latest=""
+                          xstyle={[
+                            stylex.defaultMarker(),
+                            viewStyles.scrollLatest,
+                            resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
+                          ]}
+                          onClick={scrollToBottom}
+                          aria-label={t('sessions.scrollToLatest')}
+                        >
+                          {agentActivityLabel && agentActivityShimmer ? (
+                            <Spinner
+                              {...stylex.props(
+                                scrollToLatestStyles.icon,
+                                scrollToLatestStyles.workingSpinner
+                              )}
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                          <ArrowDown
                             {...stylex.props(
                               scrollToLatestStyles.icon,
-                              scrollToLatestStyles.workingSpinner
+                              !!agentActivityLabel &&
+                                agentActivityShimmer &&
+                                scrollToLatestStyles.workingArrow
                             )}
                             aria-hidden="true"
                           />
-                        ) : null}
-                        <ArrowDown
-                          {...stylex.props(
-                            scrollToLatestStyles.icon,
-                            !!agentActivityLabel &&
-                              agentActivityShimmer &&
-                              scrollToLatestStyles.workingArrow
-                          )}
-                          aria-hidden="true"
-                        />
-                      </Button>
-                    </ConversationColumn>
-                  </div>
-                )}
-                <ImagePreviewDialog
-                  open={
-                    findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
-                  }
-                  onOpenChange={(open) => {
-                    if (!open) {
-                      setActiveImageKey(null);
+                        </Button>
+                      </ConversationColumn>
+                    </div>
+                  )}
+                  <ImagePreviewDialog
+                    open={
+                      findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
                     }
-                  }}
-                  activeImageKey={activeImageKey}
-                  onActiveImageKeyChange={setActiveImageKey}
-                  entries={activeGalleryEntries}
-                  onAnnotateImage={onAnnotateImage}
-                  portalAnchorRef={scrollRootRef}
-                />
-              </ContainerQueryProvider>
+                    onOpenChange={(open) => {
+                      if (!open) {
+                        setActiveImageKey(null);
+                      }
+                    }}
+                    activeImageKey={activeImageKey}
+                    onActiveImageKeyChange={setActiveImageKey}
+                    entries={activeGalleryEntries}
+                    onAnnotateImage={onAnnotateImage}
+                    portalAnchorRef={scrollRootRef}
+                  />
+                </ContainerQueryProvider>
+              </QuoteSourceNavigatorProvider>
             </QueuedUserTurnIdsContext.Provider>
           </LiveTurnContext.Provider>
         </SessionImagePreviewContext.Provider>
@@ -9764,6 +10135,7 @@ const renderUserContent = (
     case 'text':
       return (
         <UserPlainTextBlock
+          messageId={options.messageId}
           text={content.text}
           spans={content.spans}
           fontSize={options.conversationFontSize}
@@ -9976,6 +10348,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
 });
 
 const UserPlainTextBlock = ({
+  messageId,
   text,
   spans,
   fontSize,
@@ -9983,6 +10356,7 @@ const UserPlainTextBlock = ({
   inlineAttachments,
   inlineAttachmentChipDetail,
 }: {
+  messageId?: string;
   text: string;
   spans?: MessageTextSpan[];
   fontSize: ConversationFontSize;
@@ -9997,6 +10371,17 @@ const UserPlainTextBlock = ({
   if (prevText !== text) {
     setPrevText(text);
     setIsExpanded(false);
+  }
+  const quoteExpandedTarget = useQuoteExpandedTarget();
+  const [lastQuoteJumpId, setLastQuoteJumpId] = useState(0);
+  if (
+    searchBlockId &&
+    quoteExpandedTarget &&
+    quoteExpandedTarget.blockId === searchBlockId &&
+    quoteExpandedTarget.jumpId !== lastQuoteJumpId
+  ) {
+    setLastQuoteJumpId(quoteExpandedTarget.jumpId);
+    if (!isExpanded) setIsExpanded(true);
   }
   const searchMatch = useSessionSearchBlock(searchBlockId ?? '');
   const isSearchActive = Boolean(searchMatch?.activeResultId);
@@ -10041,6 +10426,7 @@ const UserPlainTextBlock = ({
               spans={renderedSpans}
               inlineAttachments={inlineAttachments}
               inlineAttachmentChipDetail={inlineAttachmentChipDetail}
+              messageId={messageId}
             />
           )}
         </div>
