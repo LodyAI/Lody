@@ -1,7 +1,8 @@
 //! Inbound ACP `session/update` parser, `_meta` retainer, and quirks router.
 
+use crate::extensions::lody_meta_keys::TOOL_NAME;
 use crate::quirks::ProviderQuirks;
-use lody_ports::{AcpInboundEvent, AcpNativeActivity};
+use lody_ports::{AcpFailure, AcpInboundEvent, AcpNativeActivity};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +16,27 @@ pub(crate) struct ParsedToolCallUpdate {
     pub content: Option<Value>,
     /// Preserved raw `_meta` (including `_meta.claudeCode.toolResponse`, `_meta.lody.toolName`).
     pub meta: Option<Value>,
+    pub locations: Vec<Value>,
+    pub tool_name: Option<String>,
+}
+
+fn resolve_tool_name(update: &Value, meta: Option<&Value>) -> Option<String> {
+    let candidates = [
+        meta.and_then(|m| m.get(TOOL_NAME)).and_then(Value::as_str),
+        meta.and_then(|m| m.pointer("/lody/toolName"))
+            .and_then(Value::as_str),
+        meta.and_then(|m| m.get("toolName")).and_then(Value::as_str),
+        meta.and_then(|m| m.pointer("/claudeCode/toolName"))
+            .and_then(Value::as_str),
+        update.get("toolName").and_then(Value::as_str),
+        update.get("name").and_then(Value::as_str),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +51,9 @@ pub(crate) enum ParsedSessionUpdate {
         state: String,
         activity: Option<AcpNativeActivity>,
         stop_reason: Option<String>,
+        error_code: Option<i64>,
         error_message: Option<String>,
+        error_data: Option<Value>,
     },
     Plan {
         entries: Vec<Value>,
@@ -129,16 +153,22 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .get("stopReason")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let error_message = update
-                .get("error")
+            let error_obj = update.get("error");
+            let error_code = error_obj
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64);
+            let error_message = error_obj
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let error_data = error_obj.and_then(|e| e.get("data")).cloned();
             ParsedSessionUpdate::StateUpdate {
                 state,
                 activity,
                 stop_reason,
+                error_code,
                 error_message,
+                error_data,
             }
         }
         "plan" => ParsedSessionUpdate::Plan {
@@ -149,6 +179,13 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .unwrap_or_default(),
         },
         "tool_call" | "tool_call_update" => {
+            let meta = update.get("_meta").cloned();
+            let tool_name = resolve_tool_name(update, meta.as_ref());
+            let locations = update
+                .get("locations")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             let parsed = ParsedToolCallUpdate {
                 tool_call_id: update
                     .get("toolCallId")
@@ -171,7 +208,9 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 raw_input: update.get("rawInput").cloned(),
                 raw_output: update.get("rawOutput").cloned(),
                 content: update.get("content").cloned(),
-                meta: update.get("_meta").cloned(),
+                meta,
+                locations,
+                tool_name,
             };
             if kind == "tool_call" {
                 ParsedSessionUpdate::ToolCall(parsed)
@@ -228,7 +267,7 @@ pub(crate) struct RouterObservationState {
 
 pub(crate) struct RoutedUpdateResult {
     pub events: Vec<AcpInboundEvent>,
-    pub v2_idle_finish: Option<Result<String, String>>,
+    pub v2_idle_finish: Option<Result<String, AcpFailure>>,
 }
 
 pub(crate) fn route_session_update(
@@ -255,7 +294,9 @@ pub(crate) fn route_session_update(
                 state,
                 activity,
                 stop_reason,
+                error_code,
                 error_message,
+                error_data,
             } => {
                 if let Some(act) = activity {
                     events.push(AcpInboundEvent::SessionActivity { activity: act });
@@ -263,9 +304,13 @@ pub(crate) fn route_session_update(
                 if is_v2 && state == "idle" {
                     let sr = stop_reason.as_deref().unwrap_or("end_turn");
                     if sr == "error" {
-                        v2_idle_finish = Some(Err(
-                            error_message.unwrap_or_else(|| "ACP turn failed".to_string())
-                        ));
+                        let failure = super::classify_prompt_rpc_error(
+                            Some(session_id),
+                            error_code.unwrap_or(-32603),
+                            error_message.unwrap_or_else(|| "ACP turn failed".to_string()),
+                            error_data,
+                        );
+                        v2_idle_finish = Some(Err(failure));
                     } else {
                         v2_idle_finish = Some(Ok(sr.to_string()));
                     }
@@ -292,6 +337,9 @@ pub(crate) fn route_session_update(
                     raw_input: tc.raw_input,
                     raw_output: tc.raw_output,
                     content: tc.content,
+                    meta: tc.meta,
+                    locations: tc.locations,
+                    tool_name: tc.tool_name,
                 });
             }
             ParsedSessionUpdate::UsageUpdate { payload } => {
@@ -375,6 +423,9 @@ pub(crate) fn flush_quirks_turn_end(quirks: &mut ProviderQuirks) -> Vec<AcpInbou
                 raw_input: tc.raw_input,
                 raw_output: tc.raw_output,
                 content: tc.content,
+                meta: tc.meta,
+                locations: tc.locations,
+                tool_name: tc.tool_name,
             });
         }
     }

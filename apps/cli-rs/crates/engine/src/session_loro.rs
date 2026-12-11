@@ -932,6 +932,23 @@ pub(crate) fn update_loro_session_meta_fields(
     Ok(())
 }
 
+fn merge_json_objects(existing: &mut Value, incoming: &Value) {
+    if let (Some(dst), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
+        for (k, v) in src {
+            if let Some(existing_child) = dst.get_mut(k)
+                && existing_child.is_object()
+                && v.is_object()
+            {
+                merge_json_objects(existing_child, v);
+            } else {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *existing = incoming.clone();
+    }
+}
+
 fn append_json_streaming_text(entry: &mut Value, item_type: &str, text: &str) {
     if text.is_empty() {
         return;
@@ -1052,6 +1069,9 @@ fn mutate_roost_session_entries(
             raw_input,
             raw_output,
             content,
+            meta,
+            locations,
+            tool_name,
             permission_request,
             now_ms,
         } => {
@@ -1111,6 +1131,21 @@ fn mutate_roost_session_entries(
                             }
                             if let Some(ct) = content {
                                 item_obj.insert("content".to_string(), ct.clone());
+                            }
+                            if let Some(incoming_meta) = meta {
+                                if let Some(existing_meta) = item_obj.get_mut("_meta") {
+                                    merge_json_objects(existing_meta, incoming_meta);
+                                } else {
+                                    item_obj.insert("_meta".to_string(), incoming_meta.clone());
+                                }
+                            }
+                            if !locations.is_empty() {
+                                item_obj.insert("locations".to_string(), json!(locations));
+                            }
+                            if let Some(tn) = tool_name
+                                && !tn.trim().is_empty()
+                            {
+                                item_obj.insert("toolName".to_string(), json!(tn));
                             }
                             if let Some(pr) = permission_request {
                                 item_obj.insert("permissionRequest".to_string(), pr.clone());
@@ -1316,6 +1351,9 @@ pub(crate) fn mutate_loro_session_doc(
             raw_input,
             raw_output,
             content,
+            meta,
+            locations,
+            tool_name,
             permission_request,
             now_ms,
         } => {
@@ -1390,6 +1428,42 @@ pub(crate) fn mutate_loro_session_doc(
                 if let Some(ct) = content {
                     item_map
                         .insert("content", json_to_loro_value(ct))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(incoming_meta) = meta {
+                    let merged = match item_map.get("_meta") {
+                        Some(ValueOrContainer::Value(v)) => {
+                            let mut existing = loro_to_json(&v);
+                            merge_json_objects(&mut existing, incoming_meta);
+                            existing
+                        }
+                        Some(ValueOrContainer::Container(c)) => match c.into_map() {
+                            Ok(m) => {
+                                let mut existing = loro_to_json(&m.get_deep_value());
+                                merge_json_objects(&mut existing, incoming_meta);
+                                existing
+                            }
+                            Err(_) => incoming_meta.clone(),
+                        },
+                        None => incoming_meta.clone(),
+                    };
+                    item_map
+                        .insert("_meta", json_to_loro_value(&merged))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if !locations.is_empty() {
+                    item_map
+                        .insert(
+                            "locations",
+                            json_to_loro_value(&Value::Array(locations.clone())),
+                        )
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(tn) = tool_name
+                    && !tn.trim().is_empty()
+                {
+                    item_map
+                        .insert("toolName", tn.as_str())
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
                 if let Some(pr) = permission_request {

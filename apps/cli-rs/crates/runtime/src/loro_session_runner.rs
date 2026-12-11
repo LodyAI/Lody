@@ -1,3 +1,4 @@
+use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
 use crate::actor::extract_auto_resolve_at_ms;
 use crate::finalize_runner::{
     FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
@@ -1602,28 +1603,34 @@ impl LoroSessionRunner {
                         ))
                     });
                     if let Err(err) = send_res {
-                        let can_retry = matches!(
-                            &slot.lock().state.phase,
-                            SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                        let (can_retry, already_cancelling) = {
+                            let guard = slot.lock();
+                            let retry = matches!(
+                                &guard.state.phase,
+                                SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                            );
+                            (retry, guard.state.is_cancelling())
+                        };
+                        let (disp, events) = prompt_failure_kernel_events(
+                            err.acp_failure(),
+                            &format!("ACP prompt dispatch failed: {}", err.message),
+                            can_retry,
+                            already_cancelling,
+                            generation,
+                            &workspace_id.0,
+                            session_id,
+                            "loro_runner.send_prompt_failed",
                         );
-                        if can_retry {
-                            actions.extend(self.step_slot(
-                                slot,
-                                session_id,
-                                KernelEvent::AgentDisconnectedBeforeEvents { generation },
-                                "stale_acp_pre_event_retry",
-                            ));
-                        } else {
-                            self.drop_warm_agent(slot).await;
-                            actions.extend(self.step_slot(
-                                slot,
-                                session_id,
-                                KernelEvent::AgentCrashed {
-                                    generation,
-                                    code: format!("ACP prompt dispatch failed: {}", err.message),
-                                },
-                                "prompt_send_failed",
-                            ));
+                        let stage = match disp {
+                            PromptFailureDisposition::Cancelled => "prompt_send_cancelled",
+                            PromptFailureDisposition::RetryPreEvent => "stale_acp_pre_event_retry",
+                            PromptFailureDisposition::Failed { .. } => {
+                                self.drop_warm_agent(slot).await;
+                                "prompt_send_failed"
+                            }
+                        };
+                        for ke in events {
+                            actions.extend(self.step_slot(slot, session_id, ke, stage));
                         }
                     } else {
                         slot.lock().turn_generation_active = Some(generation);
@@ -1873,7 +1880,7 @@ impl LoroSessionRunner {
                                 status,
                             });
                         }
-                        AcpInboundEvent::ToolCallDetail { tool_call_id, title, status, kind, raw_input, raw_output, content } => {
+                        AcpInboundEvent::ToolCallDetail { tool_call_id, title, status, kind, raw_input, raw_output, content, meta, locations, tool_name } => {
                             self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             pending_events.push_back(KernelEvent::AgentToolCallDetail {
                                 generation,
@@ -1884,6 +1891,9 @@ impl LoroSessionRunner {
                                 raw_input,
                                 raw_output,
                                 content,
+                                meta,
+                                locations,
+                                tool_name,
                                 observed_at_ms: now_ms,
                             });
                         }
@@ -1951,12 +1961,27 @@ impl LoroSessionRunner {
                             }
                             pending_events.push_back(KernelEvent::AgentPromptFinished { generation });
                         }
-                        AcpInboundEvent::PromptFailed { message } => {
+                        AcpInboundEvent::PromptFailed { message, failure } => {
                             self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            pending_events.push_back(KernelEvent::AgentCrashed {
+                            let (can_retry, already_cancelling) = {
+                                let guard = slot.lock();
+                                let retry = matches!(
+                                    &guard.state.phase,
+                                    SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                                );
+                                (retry, guard.state.is_cancelling())
+                            };
+                            let (_, events) = prompt_failure_kernel_events(
+                                failure.as_ref(),
+                                &message,
+                                can_retry,
+                                already_cancelling,
                                 generation,
-                                code: message,
-                            });
+                                &workspace_id.0,
+                                session_id,
+                                "loro_runner.acp_prompt_failed",
+                            );
+                            pending_events.extend(events);
                         }
                         AcpInboundEvent::ProcessExited { exit_code, prompt_was_in_flight } => {
                             self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
@@ -2154,6 +2179,9 @@ impl LoroSessionRunner {
                 raw_input,
                 raw_output,
                 content,
+                meta,
+                locations,
+                tool_name,
             } => {
                 sink.upsert_tool_detail(
                     &turn_id,
@@ -2166,6 +2194,9 @@ impl LoroSessionRunner {
                         raw_input,
                         raw_output,
                         content,
+                        meta,
+                        locations,
+                        tool_name,
                         now_ms,
                     },
                 )

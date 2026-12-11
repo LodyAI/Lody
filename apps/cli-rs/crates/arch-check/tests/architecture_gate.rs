@@ -15,7 +15,7 @@ const MAX_PRODUCTION_MAP_ERR_TO_STRING: usize = 2;
 const MAX_PRODUCTION_UNWRAP: usize = 0;
 const MAX_PRODUCTION_EXPECT: usize = 38;
 const MAX_ENTRY_JSON_MACROS: usize = 233;
-const MAX_RUNTIME_MESSAGE_MATCHING: usize = 3;
+const MAX_RUNTIME_MESSAGE_MATCHING: usize = 0;
 
 const DAEMON_CRATES: [&str; 8] = [
     "lody-daemon",
@@ -1478,18 +1478,10 @@ fn i6_error_message_string_matching_ratchet_never_regresses() {
         }
     }
 
-    for (crate_name, count) in &counts_by_crate {
-        if crate_name == "runtime" {
-            assert!(
-                *count <= MAX_RUNTIME_MESSAGE_MATCHING,
-                "I-6 violation: runtime .message string matching exceeded baseline: {count} > {MAX_RUNTIME_MESSAGE_MATCHING}"
-            );
-        } else {
-            panic!(
-                "I-6 violation: crate '{crate_name}' must have 0 production .message string matches, found {count}"
-            );
-        }
-    }
+    assert!(
+        counts_by_crate.is_empty(),
+        "I-6 violation: production code must have {MAX_RUNTIME_MESSAGE_MATCHING} .message string matches, found: {counts_by_crate:?}"
+    );
 }
 
 fn validate_no_test_utils_in_prod_manifest(metadata: &Metadata) -> Vec<String> {

@@ -85,6 +85,28 @@ pub struct AcpAuthMethodSummary {
     pub args: Option<Vec<String>>,
 }
 
+impl AcpAuthMethodSummary {
+    /// Normalizes `method_type` (`env_var` / `terminal` / `agent`) and drops blank descriptions.
+    pub fn normalized(&self) -> Self {
+        let method_type = match self.method_type.as_deref() {
+            Some("env_var") => "env_var",
+            Some("terminal") => "terminal",
+            _ => "agent",
+        };
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self
+                .description
+                .as_ref()
+                .filter(|v| !v.trim().is_empty())
+                .cloned(),
+            method_type: Some(method_type.to_string()),
+            args: self.args.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpModeSummary {
@@ -422,6 +444,12 @@ pub enum AcpInboundEvent {
         raw_input: Option<Value>,
         raw_output: Option<Value>,
         content: Option<Value>,
+        #[serde(default)]
+        meta: Option<Value>,
+        #[serde(default)]
+        locations: Vec<Value>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     PlanUpdated {
         entries: Vec<Value>,
@@ -445,6 +473,8 @@ pub enum AcpInboundEvent {
     },
     PromptFailed {
         message: String,
+        #[serde(default)]
+        failure: Option<crate::acp_failure::AcpFailure>,
     },
     ProcessExited {
         exit_code: Option<i32>,

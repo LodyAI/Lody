@@ -157,6 +157,20 @@ pub enum HistoryBlock {
         tool_call_id: String,
         title: String,
         status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_output: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
     },
     PermissionRequest {
         request_id: String,
@@ -634,6 +648,7 @@ pub struct LoroSessionControlSnapshot {
     pub queued_count: usize,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LoroSessionDocMutation {
     SetUserTurnStatus {
@@ -665,6 +680,12 @@ pub enum LoroSessionDocMutation {
         raw_input: Option<Value>,
         raw_output: Option<Value>,
         content: Option<Value>,
+        #[serde(default)]
+        meta: Option<Value>,
+        #[serde(default)]
+        locations: Vec<Value>,
+        #[serde(default)]
+        tool_name: Option<String>,
         permission_request: Option<Value>,
         now_ms: u64,
     },

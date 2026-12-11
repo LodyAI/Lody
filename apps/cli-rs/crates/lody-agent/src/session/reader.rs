@@ -2,7 +2,7 @@
 
 use super::router::{flush_quirks_turn_end, route_session_update};
 use super::rpc::{JSONRPC_INVALID_REQUEST_CODE, RpcChannel, RpcId, SteerWaiter};
-use super::{ConnEffect, ConnEvent, ConnPhase, execute_effects};
+use super::{ConnEffect, ConnEvent, ConnPhase, classify_prompt_rpc_error, execute_effects};
 use crate::extensions::{normalize_lody_extension_method, parse_session_activity_update};
 use lody_ports::{AcpFailure, AcpInboundEvent, AcpProtocolVersion, SteerVerdict};
 use lody_telemetry::ResultObserveExt as _;
@@ -203,22 +203,26 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
         if !is_active_prompt {
             None
         } else if let Some(err) = msg.get("error") {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
             let message = err
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("ACP prompt failed")
                 .to_string();
+            let data = err.get("data").cloned();
             let stderr_tail = rpc.supervisor.stderr_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %rpc.supervisor.adapter_id(),
                 pid = rpc.supervisor.pid(),
+                code = code,
                 error = %message,
                 stderr_tail = %stderr_tail,
                 "acp prompt returned rpc error"
             );
+            let failure = classify_prompt_rpc_error(st.acp_session_id(), code, message, data);
             st.apply(ConnEvent::FinishTurn {
                 rpc_id: Some(id_num),
-                outcome: Err(message),
+                outcome: Err(failure),
             })
             .ok()
         } else {

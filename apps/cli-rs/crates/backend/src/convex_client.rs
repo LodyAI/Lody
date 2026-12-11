@@ -1,9 +1,10 @@
 use crate::cloud_config::CloudSessionConfig;
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use lody_ports::{
-    BackendNetworkPolicy, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
+    BackendNetworkPolicy, ErrorCode, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
     RemoteCatalogWorkspace,
 };
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -17,10 +18,131 @@ pub struct LoroStreamsAuthToken {
 
 #[derive(Debug, Deserialize)]
 struct ConvexEnvelope {
+    #[serde(default)]
     status: String,
     value: Option<Value>,
     #[serde(rename = "errorMessage")]
     error_message: Option<String>,
+    #[serde(rename = "errorData")]
+    error_data: Option<Value>,
+    #[serde(rename = "errorCode")]
+    error_code: Option<String>,
+    code: Option<String>,
+}
+
+fn extract_convex_error_code(env: &ConvexEnvelope) -> Option<&str> {
+    env.error_code
+        .as_deref()
+        .or(env.code.as_deref())
+        .or_else(|| {
+            env.error_data.as_ref().and_then(|d| {
+                d.as_str().or_else(|| {
+                    d.get("errorCode")
+                        .or_else(|| d.get("code"))
+                        .or_else(|| d.get("kind"))
+                        .or_else(|| d.get("type"))
+                        .and_then(Value::as_str)
+                })
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_convex_http_status(env: &ConvexEnvelope) -> Option<u16> {
+    env.error_data
+        .as_ref()
+        .and_then(|d| {
+            d.get("status")
+                .or_else(|| d.get("statusCode"))
+                .or_else(|| d.get("httpStatus"))
+                .and_then(Value::as_u64)
+        })
+        .and_then(|code| u16::try_from(code).ok())
+}
+
+fn classify_structured_convex_code(code: &str, msg: &str) -> Option<PortError> {
+    match code.to_ascii_uppercase().as_str() {
+        "AUTH_EXPIRED" | "TOKEN_EXPIRED" => Some(PortError::auth_expired(msg)),
+        "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_REVOKED" => Some(PortError::auth_revoked(msg)),
+        "FORBIDDEN" | "NOT_A_MEMBER" => Some(PortError::with_code(ErrorCode::Forbidden, msg)),
+        "NOT_FOUND" => Some(PortError::with_code(ErrorCode::NotFound, msg)),
+        "SESSION_NOT_FOUND" => Some(PortError::with_code(ErrorCode::SessionNotFound, msg)),
+        "SESSION_ARCHIVED" => Some(PortError::with_code(ErrorCode::SessionArchived, msg)),
+        "CONFLICT" => Some(PortError::with_code(ErrorCode::Conflict, msg)),
+        "RATE_LIMITED" | "CAPACITY_EXHAUSTED" => {
+            Some(PortError::with_code(ErrorCode::RateLimited, msg))
+        }
+        "INVALID_INPUT" => Some(PortError::with_code(ErrorCode::InvalidInput, msg)),
+        "ENTITLEMENT_READ_ONLY" => Some(PortError::entitlement_read_only(msg)),
+        "TIMEOUT" => Some(PortError::with_code(ErrorCode::Timeout, msg)),
+        _ => None,
+    }
+}
+
+fn classify_convex_envelope_error(
+    context: &str,
+    http_status: Option<StatusCode>,
+    retry_after_ms: Option<u64>,
+    env: &ConvexEnvelope,
+    default_error_code: ErrorCode,
+) -> PortError {
+    let msg = env
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{context} rejected"));
+    if let Some(code) = extract_convex_error_code(env)
+        && let Some(err) = classify_structured_convex_code(code, &msg)
+    {
+        return err;
+    }
+    if let Some(status_u16) = http_status
+        .map(|s| s.as_u16())
+        .or_else(|| extract_convex_http_status(env))
+        && status_u16 != 200
+        && let Ok(status) = StatusCode::from_u16(status_u16)
+    {
+        return classify_http_status_error(context, status, &msg, retry_after_ms);
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("expired") && (lower.contains("token") || lower.contains("auth")) {
+        return PortError::auth_expired(msg);
+    }
+    if lower.contains("unauthorized")
+        || lower.contains("invalid token")
+        || lower.contains("token is not valid")
+    {
+        return PortError::auth_revoked(msg);
+    }
+    if lower.contains("forbidden") || lower.contains("not_a_member") {
+        return PortError::with_code(ErrorCode::Forbidden, msg);
+    }
+    PortError::with_code(default_error_code, msg)
+}
+
+fn classify_non_success_convex_response(
+    context: &str,
+    status: StatusCode,
+    body: &str,
+    retry_after_ms: Option<u64>,
+) -> PortError {
+    if let Ok(env) = serde_json::from_str::<ConvexEnvelope>(body)
+        && (extract_convex_error_code(&env).is_some()
+            || extract_convex_http_status(&env).is_some()
+            || env.error_message.is_some())
+    {
+        return classify_convex_envelope_error(
+            context,
+            Some(status),
+            retry_after_ms,
+            &env,
+            ErrorCode::UpstreamUnavailable,
+        );
+    }
+    classify_http_status_error(context, status, body, retry_after_ms)
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +293,7 @@ pub fn discover_cloud_catalog_blocking(
         let status = resp.status();
         let retry_after = parse_retry_after_ms(resp.headers());
         let body = resp.text().unwrap_or_default();
-        return Err(classify_http_status_error(
+        return Err(classify_non_success_convex_response(
             "convex workspace query",
             status,
             &body,
@@ -182,9 +304,12 @@ pub fn discover_cloud_catalog_blocking(
         PortError::from_source(PortErrorKind::Internal, format!("convex json: {e}"), e)
     })?;
     if env.status != "success" {
-        return Err(PortError::auth_revoked(
-            env.error_message
-                .unwrap_or_else(|| "convex query rejected".to_string()),
+        return Err(classify_convex_envelope_error(
+            "convex workspace query",
+            None,
+            None,
+            &env,
+            ErrorCode::Unauthorized,
         ));
     }
     let parsed: WorkspaceListResponse = serde_json::from_value(env.value.unwrap_or(Value::Null))
@@ -261,7 +386,7 @@ impl ConvexAsyncClient {
             let status = resp.status();
             let retry_after = parse_retry_after_ms(resp.headers());
             let body = resp.text().await.unwrap_or_default();
-            return Err(classify_http_status_error(
+            return Err(classify_non_success_convex_response(
                 &context,
                 status,
                 &body,
@@ -272,20 +397,13 @@ impl ConvexAsyncClient {
             PortError::from_source(PortErrorKind::Internal, format!("convex json: {e}"), e)
         })?;
         if env.status != "success" {
-            let msg = env
-                .error_message
-                .unwrap_or_else(|| format!("convex {kind} {path} rejected"));
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("unauthorized")
-                || lower.contains("invalid token")
-                || lower.contains("token is not valid")
-            {
-                return Err(PortError::auth_revoked(msg));
-            }
-            if lower.contains("forbidden") || lower.contains("not_a_member") {
-                return Err(PortError::new(PortErrorKind::Forbidden, msg));
-            }
-            return Err(PortError::new(PortErrorKind::Unavailable, msg));
+            return Err(classify_convex_envelope_error(
+                &context,
+                None,
+                None,
+                &env,
+                ErrorCode::UpstreamUnavailable,
+            ));
         }
         Ok(env.value.unwrap_or(Value::Null))
     }
@@ -346,7 +464,7 @@ impl ConvexAsyncClient {
             let status = resp.status();
             let retry_after = parse_retry_after_ms(resp.headers());
             let body = resp.text().await.unwrap_or_default();
-            return Err(classify_http_status_error(
+            return Err(classify_non_success_convex_response(
                 "loro-streams token",
                 status,
                 &body,
@@ -366,5 +484,80 @@ impl ConvexAsyncClient {
             gateway_base_url,
             expires_in_secs: parsed.expires_in,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convex_error_classification_prefers_structured_code_and_http_status() {
+        let expired = classify_non_success_convex_response(
+            "convex query test",
+            StatusCode::UNAUTHORIZED,
+            r#"{"status":"error","errorCode":"AUTH_EXPIRED","errorMessage":"token expired"}"#,
+            None,
+        );
+        assert_eq!(expired.code, ErrorCode::AuthExpired);
+
+        let revoked = classify_non_success_convex_response(
+            "convex query test",
+            StatusCode::UNAUTHORIZED,
+            r#"{"status":"error","errorMessage":"bad token"}"#,
+            None,
+        );
+        assert_eq!(revoked.code, ErrorCode::Unauthorized);
+
+        let forbidden_env = ConvexEnvelope {
+            status: "error".to_string(),
+            value: None,
+            error_message: Some("not allowed".to_string()),
+            error_data: Some(json!({ "code": "NOT_A_MEMBER" })),
+            error_code: None,
+            code: None,
+        };
+        let forbidden = classify_convex_envelope_error(
+            "convex mutation test",
+            None,
+            None,
+            &forbidden_env,
+            ErrorCode::UpstreamUnavailable,
+        );
+        assert_eq!(forbidden.code, ErrorCode::Forbidden);
+
+        let status_only_env = ConvexEnvelope {
+            status: "error".to_string(),
+            value: None,
+            error_message: Some("please sign in".to_string()),
+            error_data: Some(json!({ "status": 401 })),
+            error_code: None,
+            code: None,
+        };
+        let status_only = classify_convex_envelope_error(
+            "convex query test",
+            None,
+            None,
+            &status_only_env,
+            ErrorCode::UpstreamUnavailable,
+        );
+        assert_eq!(status_only.code, ErrorCode::Unauthorized);
+
+        let fallback_expired_env = ConvexEnvelope {
+            status: "error".to_string(),
+            value: None,
+            error_message: Some("auth token expired".to_string()),
+            error_data: None,
+            error_code: None,
+            code: None,
+        };
+        let fallback_expired = classify_convex_envelope_error(
+            "convex query test",
+            None,
+            None,
+            &fallback_expired_env,
+            ErrorCode::UpstreamUnavailable,
+        );
+        assert_eq!(fallback_expired.code, ErrorCode::AuthExpired);
     }
 }

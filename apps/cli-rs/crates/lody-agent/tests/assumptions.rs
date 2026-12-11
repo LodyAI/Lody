@@ -837,7 +837,7 @@ rl.on('line', (line) => {
     let mut err_msg = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(AcpInboundEvent::PromptFailed { message }) =
+        if let Ok(AcpInboundEvent::PromptFailed { message, .. }) =
             rx.recv_timeout(Duration::from_millis(200))
         {
             err_msg = Some(message);

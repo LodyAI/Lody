@@ -149,12 +149,45 @@ pub fn format_history_json(session_id: &str, turns: &[HistoryTurnRecord]) -> Val
                         tool_call_id,
                         title,
                         status,
-                    } => json!({
-                        "type": "tool_call",
-                        "toolCallId": tool_call_id,
-                        "title": title,
-                        "status": status,
-                    }),
+                        tool_kind,
+                        raw_input,
+                        raw_output,
+                        content,
+                        meta,
+                        locations,
+                        tool_name,
+                    } => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_string(), Value::String("tool_call".to_string()));
+                        obj.insert(
+                            "toolCallId".to_string(),
+                            Value::String(tool_call_id.clone()),
+                        );
+                        obj.insert("title".to_string(), Value::String(title.clone()));
+                        obj.insert("status".to_string(), Value::String(status.clone()));
+                        if let Some(kind) = tool_kind {
+                            obj.insert("kind".to_string(), Value::String(kind.clone()));
+                        }
+                        if let Some(ri) = raw_input {
+                            obj.insert("rawInput".to_string(), ri.clone());
+                        }
+                        if let Some(ro) = raw_output {
+                            obj.insert("rawOutput".to_string(), ro.clone());
+                        }
+                        if let Some(ct) = content {
+                            obj.insert("content".to_string(), ct.clone());
+                        }
+                        if let Some(m) = meta {
+                            obj.insert("_meta".to_string(), m.clone());
+                        }
+                        if !locations.is_empty() {
+                            obj.insert("locations".to_string(), Value::Array(locations.clone()));
+                        }
+                        if let Some(tn) = tool_name {
+                            obj.insert("toolName".to_string(), Value::String(tn.clone()));
+                        }
+                        Value::Object(obj)
+                    }
                     HistoryBlock::PermissionRequest {
                         request_id,
                         tool_call_id,
