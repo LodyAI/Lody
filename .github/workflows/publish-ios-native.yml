@@ -296,14 +296,7 @@ jobs:
             archive
       - name: Verify native archive
         shell: bash
-        run: |
-          set -euo pipefail
-          app="${RUNNER_TEMP}/Lody.xcarchive/Products/Applications/Lody.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$IOS_BUNDLE_ID"
-          for bundle in "$app" "$app"/PlugIns/*.appex; do
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundle/Info.plist")" = "$MOBILE_BUILD_NUMBER"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Info.plist")" = "$MOBILE_VERSION_NAME"
-          done
+        run: bash .github/scripts/verify-ios-native-archive.sh "${RUNNER_TEMP}/Lody.xcarchive"
       - name: Export iOS IPA
         shell: bash
         run: |
