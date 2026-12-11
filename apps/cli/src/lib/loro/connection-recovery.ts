@@ -329,7 +329,7 @@ export class LoroConnectionRecoveryController {
     const meta = this.metaSource;
     if (!meta || meta.status === 'detached') return false;
     try {
-      void meta.rejoin({ verifyLive: true, livenessTimeoutMs: 300 }).catch(() => {});
+      void meta.rejoin({ verifyLive: true, livenessTimeoutMs: 1_500 }).catch(() => {});
       return true;
     } catch {
       return false;

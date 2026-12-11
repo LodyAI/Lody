@@ -173,7 +173,8 @@ backoff, and keep cloud side effects running. While a room stays `error`, the 30
 watchdog backs off that room alone, up to 5 minutes; other rooms are not delayed. Never
 reconnect the whole transport for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
 
-Tonbo snapshot resume nudges only the attached Streams Meta binding. Its shared
+Tonbo snapshot resume probes only the attached Streams Meta binding, allowing 1.5 seconds
+for a response across regions. Its shared
 live socket and existing workspace token provider own reconnect and refresh;
 the hook cannot attach a detached workspace, emit readiness, or restart the
 room sweep.

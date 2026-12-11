@@ -3396,7 +3396,8 @@ export const SessionChatInterface = memo(
     const canOpenTargetInApp = useCallback(
       (target: PrLinkTarget) =>
         Boolean(
-          onOpenPrTab && canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+          onOpenPrTab &&
+            canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
         ),
       [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
     );
@@ -6638,7 +6639,12 @@ export const SessionChatInterface = memo(
           }
         } catch (error) {
           if (!latestPrIsGitLab && isGitHubOperationTokenConnectionLostError(error)) return;
-          notifyPrMergeError(latestPrIsGitLab ? 'gitlab' : 'github', targetPrNumber, error, t);
+          notifyPrMergeError(
+            latestPrIsGitLab ? 'gitlab' : 'github',
+            targetPrNumber,
+            error,
+            t
+          );
         }
       },
       [
@@ -8504,7 +8510,10 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
+      <PrLinkProvider
+        onOpenPrTab={markdownPrLinkHandler}
+        canOpenPrTab={canOpenTargetInApp}
+      >
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (

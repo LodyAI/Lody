@@ -3,8 +3,7 @@
 # daemon's local watcher. Do not wait for network or a daemon round-trip here.
 set -eu
 [ -r "${TONBO_RESUMED:-/run/tonbo/resumed}" ] || exit 0
-data_dir=${LODY_DATA_DIR:-"$HOME/.lody"}
-[ -d "$data_dir" ] || exit 0
+data_dir=${LODY_DATA_DIR:-/home/lody/.lody}
 stamp=$(mktemp "$data_dir/.tonbo-resume.XXXXXX")
 trap 'rm -f -- "$stamp"' EXIT
 mv -f -- "$stamp" "$data_dir/tonbo-resume.notify"
