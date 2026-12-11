@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "bins/lody",
+  "bins/lody-app-server",
   "crates/arch-check",
   "crates/env",
   "crates/telemetry",
@@ -17,6 +18,11 @@ members = [
   "crates/worktree",
   "crates/engine",
   "crates/backend",
+  "crates/lody-core",
+  "crates/lody-client",
+  "crates/lody-app-protocol",
+  "crates/lody-mobile-uniffi",
+  "crates/lody-sim",
   "crates/scripted-acp",
   "crates/conformance",
 ]
@@ -52,8 +58,14 @@ lody-sandbox = { path = "crates/sandbox" }
 lody-worktree = { path = "crates/worktree" }
 lody-engine = { path = "crates/engine" }
 lody-backend = { path = "crates/backend" }
+lody-core = { path = "crates/lody-core" }
+lody-client = { path = "crates/lody-client" }
+lody-app-protocol = { path = "crates/lody-app-protocol" }
+lody-mobile-uniffi = { path = "crates/lody-mobile-uniffi" }
+lody-sim = { path = "crates/lody-sim" }
 lody-scripted-acp = { path = "crates/scripted-acp" }
 
+async-trait = "=0.1.92"
 axum = "=0.8.9"
 base64 = "=0.23.1"
 cargo_metadata = "0.19"
@@ -83,6 +95,7 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "m
 tracing = "=0.1.44"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json", "fmt", "registry"] }
+uniffi = "=0.32.2"
 uuid = { version = "=1.29.3", features = ["v4"] }
 zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
