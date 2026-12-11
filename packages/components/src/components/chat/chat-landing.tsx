@@ -21,6 +21,7 @@ import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
 import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
+import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
 import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
@@ -7615,6 +7616,14 @@ function WorkspaceChatLanding({
         accountId={runtime.accountId}
         onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
       >
+        {runtime.accountId ? (
+          <E2eeNewDeviceNotice
+            workspaceId={runtime.workspaceId}
+            accountId={runtime.accountId}
+            runtime={nativeE2ee}
+            onReview={() => openSettings('encryption', { encryptionSection: 'devices' })}
+          />
+        ) : null}
         {runtime.accountId ? (
           <E2eeAddPhoneNotice
             workspaceId={runtime.workspaceId}
