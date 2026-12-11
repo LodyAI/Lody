@@ -23,6 +23,7 @@ lody-env.workspace = true
 lody-ports.workspace = true
 lody-runtime.workspace = true
 lody-telemetry.workspace = true
+loro-repo-client = { workspace = true, features = ["ipc"] }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -2428,6 +2428,7 @@ dependencies = [
  "lody-ports",
  "lody-runtime",
  "lody-telemetry",
+ "loro-repo-client",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2472,13 +2473,17 @@ name = "lody-client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "lody-core",
  "lody-ports",
  "lody-telemetry",
+ "loro-repo-client",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2524,10 +2529,10 @@ dependencies = [
  "lody-ports",
  "lody-telemetry",
  "loro",
- "loro-json-patch",
+ "loro-json-patch 0.1.0",
  "loro-repo-crypto",
  "loro-repo-engine",
- "loro-repo-types",
+ "loro-repo-types 0.1.0",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -2585,6 +2590,7 @@ dependencies = [
  "lody-core",
  "lody-ports",
  "lody-telemetry",
+ "loro-repo-client",
  "serde",
  "serde_json",
  "tokio",
@@ -2788,7 +2794,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee-core"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f7ca4f1c1c88941723bf9ceb66b63a175fd484c7#f7ca4f1c1c88941723bf9ceb66b63a175fd484c7"
+source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
 dependencies = [
  "argon2",
  "ed25519-dalek 3.0.0",
@@ -2860,12 +2866,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "loro-json-patch"
+version = "0.2.0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+dependencies = [
+ "base64 0.22.1",
+ "rmpv",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "loro-json-patch-loro"
 version = "0.1.0"
 source = "git+https://github.com/loro-dev/loro-repo?rev=02db081815a43161f419215603159f298f18cd87#02db081815a43161f419215603159f298f18cd87"
 dependencies = [
  "loro",
- "loro-json-patch",
+ "loro-json-patch 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -2886,6 +2904,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "loro-repo-client"
+version = "0.2.0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "loro-json-patch 0.2.0",
+ "loro-repo-types 0.2.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "loro-repo-crypto"
 version = "0.1.0"
 source = "git+https://github.com/loro-dev/loro-repo?rev=02db081815a43161f419215603159f298f18cd87#02db081815a43161f419215603159f298f18cd87"
@@ -2895,8 +2929,8 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.3.4",
  "hkdf 0.12.4",
- "loro-repo-ports",
- "loro-repo-types",
+ "loro-repo-ports 0.1.0",
+ "loro-repo-types 0.1.0",
  "sha2 0.10.9",
  "zeroize",
 ]
@@ -2911,12 +2945,12 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "loro",
- "loro-json-patch",
+ "loro-json-patch 0.1.0",
  "loro-json-patch-loro",
  "loro-repo-crypto",
- "loro-repo-ports",
+ "loro-repo-ports 0.1.0",
  "loro-repo-storage",
- "loro-repo-types",
+ "loro-repo-types 0.1.0",
  "loro-roost",
  "loro-streams-client 0.1.0 (git+https://github.com/loro-dev/loro-streams?rev=368016d27473bdd038c11a70f909c48521d14e44)",
  "loro-streams-crdt",
@@ -2940,11 +2974,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "loro-repo-ports"
+version = "0.2.0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+dependencies = [
+ "aes-gcm",
+ "getrandom 0.3.4",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "loro-repo-storage"
 version = "0.1.0"
 source = "git+https://github.com/loro-dev/loro-repo?rev=02db081815a43161f419215603159f298f18cd87#02db081815a43161f419215603159f298f18cd87"
 dependencies = [
- "loro-repo-types",
+ "loro-repo-types 0.1.0",
  "loro-roost",
  "loro-streams-crdt",
  "rusqlite",
@@ -2955,8 +2999,20 @@ name = "loro-repo-types"
 version = "0.1.0"
 source = "git+https://github.com/loro-dev/loro-repo?rev=02db081815a43161f419215603159f298f18cd87#02db081815a43161f419215603159f298f18cd87"
 dependencies = [
- "loro-json-patch",
- "loro-repo-ports",
+ "loro-json-patch 0.1.0",
+ "loro-repo-ports 0.1.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "loro-repo-types"
+version = "0.2.0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+dependencies = [
+ "loro-json-patch 0.2.0",
+ "loro-repo-ports 0.2.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

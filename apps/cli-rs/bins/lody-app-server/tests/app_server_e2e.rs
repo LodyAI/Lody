@@ -1427,3 +1427,351 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
     child.kill().expect("kill child");
     child.wait().expect("wait child");
 }
+
+struct SmokeControlBackend {
+    profile: lody_core::ServerProfile,
+    auth: SmokeAuthPort,
+    streams: SmokeStreamsPort,
+}
+
+struct SmokeAuthPort;
+
+#[async_trait::async_trait]
+impl lody_core::AuthAndAccessPort for SmokeAuthPort {
+    async fn verify_machine_access(
+        &self,
+        _check: &lody_ports::MachineAccessCheck,
+    ) -> lody_ports::PortResult<lody_ports::MachineAccessDecision> {
+        Ok(lody_ports::MachineAccessDecision::Allowed)
+    }
+
+    async fn register_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &lody_ports::MachineId,
+    ) -> lody_ports::PortResult<()> {
+        Ok(())
+    }
+
+    async fn current_user_id(&self) -> lody_ports::PortResult<Option<lody_ports::UserId>> {
+        Ok(Some(lody_ports::UserId("desktop-u1".to_string())))
+    }
+}
+
+struct SmokeStreamsPort;
+
+#[async_trait::async_trait]
+impl lody_core::StreamsTokenPort for SmokeStreamsPort {
+    async fn mint_streams_sync_token(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> lody_ports::PortResult<lody_ports::StreamsSyncToken> {
+        Ok(lody_ports::StreamsSyncToken {
+            token: "desktop-streams-tok".to_string(),
+            sync_url: "https://streams.invalid".to_string(),
+            expires_at_epoch_ms: 1_760_000_060_000,
+        })
+    }
+}
+
+impl lody_core::LodyControlBackend for SmokeControlBackend {
+    fn profile(&self) -> &lody_core::ServerProfile {
+        &self.profile
+    }
+
+    fn auth_and_access(&self) -> &dyn lody_core::AuthAndAccessPort {
+        &self.auth
+    }
+
+    fn streams_tokens(&self) -> &dyn lody_core::StreamsTokenPort {
+        &self.streams
+    }
+}
+
+struct SmokeHostBridge;
+
+#[async_trait::async_trait]
+impl lody_client::ClientHostBridge for SmokeHostBridge {
+    async fn current_auth_token(
+        &self,
+        _server_id: &lody_core::ServerId,
+    ) -> lody_ports::PortResult<Option<String>> {
+        Ok(Some("desktop-host-tok".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
+    use base64::Engine as _;
+    use lody_app_server::build_server_state_with_ports;
+    use lody_app_server::ports::{AppServerPorts, DefaultHostControlPort, StubAgentRunnerPort};
+    use lody_client::{LodyClientPort, LodyClientRuntime};
+    use lody_core::{
+        BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile, WellKnownDiscoveryDoc,
+    };
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, FlockReadPage, RpcResult, ServerMessage, TxId, WireValue,
+        decode_json_body, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let repo_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        let mut tx = 1u64;
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            tx += 1;
+            let data = match env.request {
+                ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    bytes_b64: base64::engine::general_purpose::STANDARD.encode([0x10, 0x20, 0x30]),
+                },
+                ClientRequest::FlockSubscribeChanges { .. }
+                | ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                    sub_id: tx,
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    snapshot: WireValue::default(),
+                },
+                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    entries: Vec::new(),
+                },
+                ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    page: FlockReadPage {
+                        entries: Vec::new(),
+                        cursor: None,
+                        eof: true,
+                        examined_rows: 0,
+                        examined_bytes: 0,
+                    },
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg)
+                && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+            {
+                break;
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let profile = ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-app-server-smoke".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+
+    let client_port: Arc<dyn LodyClientPort> = Arc::new(LodyClientRuntime::with_plaintext_stub(
+        repo_client,
+        Arc::new(SmokeControlBackend {
+            profile,
+            auth: SmokeAuthPort,
+            streams: SmokeStreamsPort,
+        }),
+        Arc::new(SmokeHostBridge),
+        clock.clone(),
+    ));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("client-runtime.sock");
+    let host_control = Arc::new(DefaultHostControlPort::new(
+        dir.path().to_path_buf(),
+        Arc::clone(&client_port),
+    ));
+    let agent_port = Arc::new(StubAgentRunnerPort::new(dir.path().to_path_buf()));
+    let ports = Arc::new(AppServerPorts {
+        client_port,
+        host_control,
+        agent_port,
+        clock,
+        ids,
+    });
+    let state = build_server_state_with_ports(
+        "host-sec".to_string(),
+        None,
+        ports,
+        Duration::from_millis(500),
+    )
+    .expect("build server state with LodyClientRuntime");
+    let server = start_uds_websocket_server(&sock_path, state).expect("start server");
+
+    let mut host = connect_uds_ws(&sock_path).await;
+    ws_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-sec",
+        None,
+        "desktop-host",
+    )
+    .await;
+    ws_send_json(
+        &mut host,
+        &JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_DAEMON_START,
+            Some(
+                serde_json::to_value(DaemonStartParams {
+                    workspace_id: None,
+                    read_only_offline: true,
+                })
+                .expect("serialize"),
+            ),
+        ),
+    )
+    .await;
+    let start_resp: JsonRpcResponse =
+        serde_json::from_value(ws_recv_text_json(&mut host).await).expect("start resp");
+    assert!(start_resp.error.is_none());
+
+    ws_send_json(
+        &mut host,
+        &JsonRpcRequest::new(
+            RequestId::Number(10),
+            METHOD_UI_MINT_TOKEN,
+            Some(
+                serde_json::to_value(UiMintTokenParams {
+                    window_label: Some("smoke-window".to_string()),
+                    ttl_ms: Some(60_000),
+                })
+                .expect("serialize"),
+            ),
+        ),
+    )
+    .await;
+    let mint_resp: JsonRpcResponse =
+        serde_json::from_value(ws_recv_text_json(&mut host).await).expect("mint resp");
+    let minted: UiMintTokenResult =
+        serde_json::from_value(mint_resp.result.expect("mint result")).expect("decode");
+
+    let mut ui = connect_uds_ws(&sock_path).await;
+    ws_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &minted.ui_token,
+        None,
+        "ui-smoke",
+    )
+    .await;
+
+    ws_send_json(
+        &mut ui,
+        &JsonRpcRequest::new(
+            RequestId::Number(2),
+            METHOD_CLIENT_EXECUTE,
+            Some(
+                serde_json::to_value(ClientExecuteParams {
+                    command: ClientCommandDto::Workspace {
+                        action: "pin_security_mode".to_string(),
+                        workspace_id: Some(WorkspaceId("ws-desktop".to_string())),
+                        payload: json!({ "mode": "plaintext" }),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        ),
+    )
+    .await;
+    let pin_resp: JsonRpcResponse =
+        serde_json::from_value(ws_recv_text_json(&mut ui).await).expect("pin resp");
+    assert!(pin_resp.error.is_none(), "pin error: {:?}", pin_resp.error);
+
+    ws_send_json(
+        &mut ui,
+        &JsonRpcRequest::new(
+            RequestId::Number(3),
+            METHOD_CLIENT_EXECUTE,
+            Some(
+                serde_json::to_value(ClientExecuteParams {
+                    command: ClientCommandDto::Workspace {
+                        action: "set_active".to_string(),
+                        workspace_id: Some(WorkspaceId("ws-desktop".to_string())),
+                        payload: json!({}),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        ),
+    )
+    .await;
+    let active_resp: JsonRpcResponse =
+        serde_json::from_value(ws_recv_text_json(&mut ui).await).expect("active resp");
+    assert!(active_resp.error.is_none());
+
+    ws_send_json(
+        &mut ui,
+        &JsonRpcRequest::new(
+            RequestId::Number(4),
+            METHOD_DOC_BRIDGE_OPEN,
+            Some(
+                serde_json::to_value(DocBridgeOpenParams {
+                    doc_id: "today-u1-2026-12-11".to_string(),
+                })
+                .expect("serialize"),
+            ),
+        ),
+    )
+    .await;
+    let mut got_bin = false;
+    let mut got_open_ok = false;
+    while !got_bin || !got_open_ok {
+        match ui.next().await.expect("ws msg").expect("ws ok") {
+            Message::Binary(bytes) => {
+                let frame = BinaryFrame::decode(&bytes).expect("decode BinaryFrame");
+                assert_eq!(frame.kind, BinaryFrameKind::DocOpenSnapshot);
+                assert_eq!(frame.payload, vec![0x10, 0x20, 0x30]);
+                got_bin = true;
+            }
+            Message::Text(txt) => {
+                let resp: JsonRpcResponse = serde_json::from_str(txt.as_str()).expect("json resp");
+                assert!(resp.error.is_none());
+                got_open_ok = true;
+            }
+            _ => {}
+        }
+    }
+
+    server.shutdown().await;
+    repo_task.abort();
+}

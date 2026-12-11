@@ -30,6 +30,9 @@ tokio.workspace = true
 tracing.workspace = true
 uniffi.workspace = true
 
+[dev-dependencies]
+loro-repo-client.workspace = true
+
 [lints.rust]
 unused_must_use = "deny"
 
