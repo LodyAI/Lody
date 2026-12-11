@@ -158,8 +158,7 @@ export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
 /**
  * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
- * `rpc-secret` v2 (X-Wing) only. Clients require exactly this version, so a
- * v1 peer on either side refuses instead of falling back to P-256.
+ * `rpc-secret` (X-Wing). Clients require exactly this version.
  */
 export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
@@ -444,9 +443,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
 };
 
 /**
- * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they
- * cannot parse without replying, so a client may send v2 only after this returns
- * true, and never retries a business request under the other version.
+ * Whether the daemon takes part in `rpc-secret`. Released daemons drop requests they
+ * cannot parse without replying, so a client sends only after this returns true.
  */
 export function machineSupportsRpcSecretV2(
   machine: MachineProtocolCapabilityCarrier | null | undefined

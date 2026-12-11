@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createAnyRpcSecretEnvelopeSchema } from './rpc-secret';
+import { createRpcSecretEnvelopeV2Schema } from './rpc-secret';
 import type {
   GitHubCheckRunsSummary,
   GitHubIssueComment,
@@ -163,7 +163,9 @@ export function githubRemoteRepoRef(repoFullName: string): GitHubRepoRef {
 export function isDefaultGitHubRemoteRepo(
   ref: RemoteRepoRef | null | undefined
 ): ref is GitHubRepoRef {
-  return !!ref && ref.provider === 'github' && ref.baseUrl.toLowerCase() === DEFAULT_GITHUB_BASE_URL;
+  return (
+    !!ref && ref.provider === 'github' && ref.baseUrl.toLowerCase() === DEFAULT_GITHUB_BASE_URL
+  );
 }
 
 /** Case-folded unique identity for a remote repository across hosts and providers. */
@@ -204,7 +206,10 @@ export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemoteUrl | null 
     if (protocol !== 'http' && protocol !== 'https' && protocol !== 'ssh') return null;
     const hostname = parsed.hostname.toLowerCase();
     if (!hostname) return null;
-    const path = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+    const path = parsed.pathname
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '')
+      .replace(/\.git$/i, '');
     if (!path) return null;
     return {
       scheme: protocol,
@@ -220,7 +225,10 @@ export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemoteUrl | null 
   const scp = SCP_REMOTE_RE.exec(trimmed);
   if (!scp) return null;
   const host = scp[2]?.toLowerCase();
-  const rawPath = scp[3]?.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+  const rawPath = scp[3]
+    ?.replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
   if (!host || !rawPath) return null;
   return {
     scheme: 'scp',
@@ -432,12 +440,7 @@ const GitHostUpsertInputSchema = z
   .strict();
 export type GitHostUpsertInput = z.infer<typeof GitHostUpsertInputSchema>;
 
-const DiscoveredGitHostSourceSchema = z.enum([
-  'local-project',
-  'glab',
-  'ssh-config',
-  'env',
-]);
+const DiscoveredGitHostSourceSchema = z.enum(['local-project', 'glab', 'ssh-config', 'env']);
 export type DiscoveredGitHostSource = z.infer<typeof DiscoveredGitHostSourceSchema>;
 
 const DiscoveredGitHostProbeStatusSchema = z.enum([
@@ -469,9 +472,8 @@ const DiscoveredGitHostCandidateSchema = z
 export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
 /** Extended sealed envelopes for `machine/git-host-control` (covers large MR diffs and repo lists). */
-export const MachineGitHostRequestSecretEnvelopeSchema =
-  createAnyRpcSecretEnvelopeSchema(131_072);
-export const MachineGitHostResultSecretEnvelopeSchema = createAnyRpcSecretEnvelopeSchema(
+export const MachineGitHostRequestSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(131_072);
+export const MachineGitHostResultSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(
   4 * 1024 * 1024
 );
 
@@ -581,7 +583,9 @@ const GitHostMrActionInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z.object({ kind: z.literal('set-state'), state: z.enum(['open', 'closed']) }).strict(),
   z.object({ kind: z.literal('mark-ready') }).strict(),
-  z.object({ kind: z.literal('delete-branch'), branch: z.string().trim().min(1).max(256) }).strict(),
+  z
+    .object({ kind: z.literal('delete-branch'), branch: z.string().trim().min(1).max(256) })
+    .strict(),
 ]);
 export type GitHostMrActionInput = z.infer<typeof GitHostMrActionInputSchema>;
 

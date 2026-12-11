@@ -1,14 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LoroRepo } from 'loro-repo';
 import {
+  deleteAgentConfigFromFlock,
   machineFlockKeys,
   type AgentConfigMeta,
   type MachineFlockKey,
+  type MachineFlockWritableFlock,
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
 import {
-  deleteMachineAgentConfig,
   findSoleMachineAgentConfig,
   readMachineAgentConfigs,
   readMachineBuiltinAgentOptOuts,
@@ -72,6 +73,10 @@ const customConfig: AgentConfigMeta = {
   env: {},
 } as AgentConfigMeta;
 
+/** The removal the machine's store applies to its own rows. */
+const removeAgent = (flock: unknown, config: AgentConfigMeta) =>
+  deleteAgentConfigFromFlock(flock as MachineFlockWritableFlock, config, 1);
+
 describe('machine flock agent config opt-out', () => {
   it('records an opt-out when a managed builtin config is deleted', async () => {
     const { repo, flock } = createFakeRepo();
@@ -80,7 +85,7 @@ describe('machine flock agent config opt-out', () => {
       1
     );
 
-    await deleteMachineAgentConfig(repo, workspaceId, kimiConfig);
+    removeAgent(flock, kimiConfig);
 
     // Row gone, opt-out kept -- that record is how the next startup auto-registration
     // knows the user removed it.
@@ -93,9 +98,9 @@ describe('machine flock agent config opt-out', () => {
   });
 
   it('clears the opt-out when the same builtin type is added back', async () => {
-    const { repo } = createFakeRepo();
+    const { repo, flock } = createFakeRepo();
     await upsertMachineAgentConfig(repo, workspaceId, kimiConfig);
-    await deleteMachineAgentConfig(repo, workspaceId, kimiConfig);
+    removeAgent(flock, kimiConfig);
     expect(await readMachineBuiltinAgentOptOuts(repo, workspaceId, machineId)).toEqual(
       new Set(['kimi'])
     );
@@ -114,19 +119,19 @@ describe('machine flock agent config opt-out', () => {
   });
 
   it('does not record an opt-out for non-managed configs', async () => {
-    const { repo } = createFakeRepo();
+    const { repo, flock } = createFakeRepo();
     await upsertMachineAgentConfig(repo, workspaceId, customConfig);
-    await deleteMachineAgentConfig(repo, workspaceId, customConfig);
+    removeAgent(flock, customConfig);
 
     // Custom providers are outside startup auto-registration, so no opt-out is needed or wanted.
     expect(await readMachineBuiltinAgentOptOuts(repo, workspaceId, machineId)).toEqual(new Set());
   });
 
   it('records an opt-out even when the config row is already gone', async () => {
-    const { repo } = createFakeRepo();
+    const { repo, flock } = createFakeRepo();
     // The row never existed, so the delete only writes the opt-out -- that change still has
     // to be persisted and must not be swallowed by the "row unchanged" early return.
-    await deleteMachineAgentConfig(repo, workspaceId, kimiConfig);
+    removeAgent(flock, kimiConfig);
 
     expect(await readMachineBuiltinAgentOptOuts(repo, workspaceId, machineId)).toEqual(
       new Set(['kimi'])

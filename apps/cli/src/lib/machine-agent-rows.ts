@@ -20,13 +20,22 @@ export function bindMachineAgentStore(repo: object, store: MachineAgentStore): v
   stores.set(repo, store);
 }
 
-/** The store that owns `machineId`'s Agents in this process, if this process is that machine. */
-export function getMachineAgentStore(
+/** This process's store for `machineId`, also while it still waits for its import. */
+export function getBoundMachineAgentStore(
   repo: object,
   machineId?: MachineId
 ): MachineAgentStore | undefined {
   const store = stores.get(repo);
   return store && (machineId === undefined || store.machineId === machineId) ? store : undefined;
+}
+
+/** The store that owns `machineId`'s Agents in this process, if this process is that machine. */
+export function getMachineAgentStore(
+  repo: object,
+  machineId?: MachineId
+): MachineAgentStore | undefined {
+  const store = getBoundMachineAgentStore(repo, machineId);
+  return store?.ownsRows ? store : undefined;
 }
 
 /**
@@ -51,6 +60,22 @@ export async function openMachineAgentRows<Handle extends { flock: unknown }>(
 
 export class MachineAgentUnavailableError extends Error {}
 
+/** Sessions of ordinary workspaces can be older than Agent ids; they name only a type. */
+function findOnlyAgentOfType(
+  store: MachineAgentStore,
+  request: Pick<SessionConfig, 'agentCliType' | 'agentType'>
+): AgentConfigMeta | undefined {
+  if (!store.importsSharedAgents) return undefined;
+  const matches = Object.values(
+    getMachineFlockAgentConfigs(
+      readMachineFlockRowsFromFlock(store.flock, { families: ['agentConfig'] })
+    )
+  ).filter(
+    (config) => config.cliType === request.agentCliType && config.agentType === request.agentType
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** The stored Agent a launch may use; throws when the request names none of them. */
 function requireMachineAgent(
   store: MachineAgentStore,
@@ -73,7 +98,7 @@ function requireMachineAgent(
     ? getMachineFlockAgentConfigs(
         readMachineFlockRowsFromFlock(store.flock, { prefixes: [machineFlockKeys.agentConfig(id)] })
       )[id]
-    : undefined;
+    : findOnlyAgentOfType(store, request);
   if (!config || config.cliType !== request.agentCliType || config.agentType !== request.agentType)
     throw new MachineAgentUnavailableError(
       "This Agent is not set up on this machine. Choose another Agent, or ask the machine's owner to add it."

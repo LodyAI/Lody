@@ -140,8 +140,9 @@ Metadata idle/Presence loss is not completion; sequence is local.
 ## Agent config output
 
 - `agent-config-output.ts` owns the allowlisted inspection DTO; never spread a stored
-  config into output. Default show emits only `envKeys`; raw values require show-only
-  `--show-secrets`. Mutations emit receipts. Assignment errors never echo input.
+  config into output. Show emits only `envKeys`; stored values never leave the machine.
+  Changes go through `machine-agent-control.ts`, never the Machine Flock.
+  Mutations emit receipts. Assignment errors never echo input.
 
 ## Command loading
 

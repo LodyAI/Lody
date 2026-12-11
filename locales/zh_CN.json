@@ -4149,7 +4149,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "更新 daemon",
   "settings.agent.machineLifecycle.upgradeFailed": "更新请求失败",
   "settings.agent.machineLifecycle.upgradeTimeout": "更新请求超时",
-  "settings.agent.migration.banner": "正在将 Agent 配置迁移至按机器划分…",
   "settings.agent.provider.addProvider": "添加 Provider",
   "settings.agent.provider.empty": "这台机器上暂无 Provider。",
   "settings.agent.provider.envCount": "{{count}} 个环境变量",

@@ -183,10 +183,7 @@ describe("a machine's own Agents ignore shared documents", () => {
         resolveSessionWorktreeCleanupConfig({
           token: '',
           workspaceId,
-          machineId,
-          sessionId,
           sessionMeta: sessionMeta(own, host),
-          workspaceDocument: { repo } as unknown as LoroDocumentManager,
           logger: { debug: () => {} } as unknown as Logger,
         });
       expect(await cleanup()).toBeNull();
@@ -264,5 +261,58 @@ describe("a machine's own Agents ignore shared documents", () => {
       agentType: 'codex',
       env: {},
     });
+  });
+});
+
+describe('an ordinary workspace', () => {
+  const launch = (agentConfigId: AgentConfigId | undefined, agentType = 'shared') => {
+    const request = {
+      agentConfigId,
+      agentCliType: 'custom',
+      agentType,
+      customAcp: { command: 'request-command' },
+    } as SessionConfig;
+    applyMachineAgentLaunch(repo, machineId, request);
+    return request.customAcp?.command;
+  };
+  const listed = async () =>
+    (await listMergedAgentConfigs(repo, workspaceId, [machineId])).map((entry) => entry.id).sort();
+
+  const openStore = () => {
+    store = new MachineAgentStore({
+      file: path.join(directory, 'ordinary.json'),
+      machineId,
+      now: () => 1,
+      importsSharedAgents: true,
+    });
+    bindMachineAgentStore(repo, store);
+  };
+
+  it('keeps working from the document until the import, and only from the file afterwards', async () => {
+    openStore();
+    expect(await listed()).toEqual([own, unsaved].sort());
+    expect(launch(own)).toBe('request-command');
+
+    store.completeMigration(doc(machineId), { localAgentTypes: [], legacyConfigs: [] });
+    write(doc(machineId), config(own, { customAcp: { command: 'later-command' } }));
+    write(doc(machineId), config('late' as AgentConfigId));
+    expect(await listed()).toEqual([own, unsaved].sort());
+    expect(launch(own)).toBe('shared-command');
+    expect(() => launch('late' as AgentConfigId)).toThrow('This Agent is not set up');
+  });
+
+  it('never falls back to the document when the file is damaged', async () => {
+    await writeFile(path.join(directory, 'ordinary.json'), '{');
+    openStore();
+    expect(await listed()).toEqual([]);
+    expect(() => launch(own)).toThrow('damaged');
+  });
+
+  it('continues an old session without an Agent id only when one Agent can be meant', () => {
+    openStore();
+    write(doc(machineId), config('single' as AgentConfigId, { agentType: 'other' }));
+    store.completeMigration(doc(machineId), { localAgentTypes: [], legacyConfigs: [] });
+    expect(launch(undefined, 'other')).toBe('shared-command');
+    expect(() => launch(undefined)).toThrow('This Agent is not set up');
   });
 });

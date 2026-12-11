@@ -107,7 +107,7 @@ import {
   LoroStreamsMachineRpcClient,
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
-  selectRpcSecretVersion,
+  requireRpcSecretPeer,
   type LoroStreamsLiveTransport,
 } from '@lody/loro-streams-rpc';
 import {
@@ -3447,15 +3447,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const response = await (async () => {
         switch (message.action) {
           case 'start':
+            await requireRpcSecretPeer(await getMachineProtocolCapabilities(message.machineId));
             return client.requestMachineAcpAuthenticate({
               ...common,
               action: message.action,
               configId: message.configId,
               ...(message.methodId ? { methodId: message.methodId } : {}),
-              // Input keys for this login follow the version the machine accepts.
-              rpcSecretVersion: await selectRpcSecretVersion(
-                await getMachineProtocolCapabilities(message.machineId)
-              ),
             });
           case 'cancel':
             return client.requestMachineAcpAuthenticate({

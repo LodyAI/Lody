@@ -1494,11 +1494,6 @@ const triggerEditCallbacksFromNotifications = async (
       });
     }
 
-    // Fallback for local-filesystem edit/write tools (such as Sorbet `edit`/`write` and
-    // CodeMode nested effects) that finish `kind: 'edit'` with `rawInput.path` before
-    // emitting ACP `diff` content blocks. Single-edit payloads supply verified fragment
-    // replacements; multi-edit or write payloads supply the touched path for disk + latest
-    // snapshot gap-fill in `persistCodeCollabTurnDiffs`.
     if (evidenceByPath.size === 0 && effectiveKind === 'edit') {
       const effectiveRawInput = rawInputRecord ?? acc?.editRawInput;
       const rawOutput = (update as { readonly rawOutput?: unknown }).rawOutput;

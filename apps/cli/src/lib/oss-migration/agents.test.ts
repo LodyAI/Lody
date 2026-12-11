@@ -65,11 +65,14 @@ describe('Agents of a migrated OSS snapshot', () => {
     return store;
   };
 
-  it('keeps commands and keys out of the rows uploaded to an encrypted workspace', () => {
-    const { manifest, agents } = takeMachineAgents(snapshot('protected'));
-    expect(manifest.flocks).toEqual([{ id: 'cloud:mf:cloud-machine', rows: [project] }]);
-    expect(agents).toEqual([agent]);
-  });
+  it.each(['protected', 'plaintext'] as const)(
+    'keeps commands and keys out of the rows uploaded to a %s workspace',
+    (mode) => {
+      const { manifest, agents } = takeMachineAgents(snapshot(mode));
+      expect(manifest.flocks).toEqual([{ id: 'cloud:mf:cloud-machine', rows: [project] }]);
+      expect(agents).toEqual([agent]);
+    }
+  );
 
   it('adds them to the machine once and does not bring a deleted one back', async () => {
     const { agents } = takeMachineAgents(snapshot('protected'));

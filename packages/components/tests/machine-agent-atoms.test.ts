@@ -15,10 +15,12 @@ import {
 
 import {
   cmdCreateAgentConfigAtom,
+  cmdCreateProviderSetupAtom,
   cmdPatchAgentConfigAtom,
+  cmdRetryProviderSetupAtom,
   cmdSubmitAgentConfigAtom,
-  cmdUpdateAgentConfigAtom,
   deleteAgentConfigAtom,
+  deleteProviderSetupAtom,
   getAllAgentConfigAtom,
   getAllProviderSetupsAtom,
 } from '../src/atoms/agents';
@@ -36,6 +38,7 @@ const SECRET = 'SYNTHETIC_AGENT_KEY';
 function createMachine() {
   const configs = new Map<string, { config: AgentConfigMeta; revision: number }>();
   const pendingReview = new Map<string, { config: AgentConfigMeta; revision: number }>();
+  const setups = new Map<string, number>();
   const answered = new Map<string, AgentConfigControlResult>();
   let beforeSave: (() => void) | undefined;
   let loseAnswer = false;
@@ -63,7 +66,10 @@ function createMachine() {
       if ((current?.revision ?? null) !== operation.expectedRevision) return conflict;
       const config = applyAgentConfigDraft(operation.config, current?.config);
       if (!config) return { ok: false, code: 'invalid', error: 'invalid' };
-      if (operation.setup) return { ok: true, id };
+      if (operation.setup) {
+        setups.set(id, 1);
+        return { ok: true, id };
+      }
       const revision = (current?.revision ?? 0) + 1;
       configs.set(id, { config, revision });
       const outcome = { ok: true, id, revision } as const;
@@ -84,11 +90,16 @@ function createMachine() {
       if (operation.decision === 'keep') configs.set(operation.id, entry);
       return { ok: true, id: operation.id };
     }
-    return { ok: false, code: 'invalid', error: operation.action };
+    const attempt = setups.get(operation.id);
+    if (attempt === undefined) return { ok: false, code: 'not-found', error: 'no setup' };
+    if (operation.action === 'setup-retry') setups.set(operation.id, attempt + 1);
+    else setups.delete(operation.id);
+    return { ok: true, id: operation.id };
   };
   return {
     configs,
     pendingReview,
+    setups,
     control,
     loseNextAnswer: () => {
       loseAnswer = true;
@@ -112,7 +123,7 @@ const agent = (extra: Partial<AgentConfigMeta> = {}): AgentConfigMeta => ({
   ...extra,
 });
 
-describe('Agents of an encrypted workspace', () => {
+describe('Agents kept by their machine', () => {
   let machine: ReturnType<typeof createMachine>;
   let store: ReturnType<typeof createStore>;
   let runtime: WorkspaceRuntime;
@@ -126,7 +137,6 @@ describe('Agents of an encrypted workspace', () => {
     runtime = {
       workspaceId,
       workspaceSlug: 'machine-agents',
-      contentMode: 'e2ee',
       requestMachineAgentConfig: (_machineId: MachineId, operation: AgentConfigControlOperation) =>
         machine.control(operation),
       repo: { openFlockDoc: refuse, getDocMeta: refuse },
@@ -212,7 +222,9 @@ describe('Agents of an encrypted workspace', () => {
   it('refuses to save a displayed Agent as if it were the whole configuration', async () => {
     await store.set(cmdCreateAgentConfigAtom, agent());
     const [shown] = store.get(getAllAgentConfigAtom);
-    await expect(store.set(cmdUpdateAgentConfigAtom, shown!)).rejects.toThrow();
+    await expect(
+      store.set(cmdSubmitAgentConfigAtom, { config: shown!, isNew: false })
+    ).rejects.toThrow();
     expect(stored()?.env).toEqual({ API_KEY: SECRET });
   });
 
@@ -225,6 +237,38 @@ describe('Agents of an encrypted workspace', () => {
     expect(store.get(getAllProviderSetupsAtom)).toMatchObject([
       { id: agentId, status: 'queued', config: { env: {} } },
     ]);
+  });
+
+  it('retries and cancels a setup on the machine', async () => {
+    await store.set(
+      cmdCreateProviderSetupAtom,
+      agent({ cliType: 'builtin', agentType: 'codex', customAcp: undefined })
+    );
+    const key = machineFlockKeys.providerSetup(agentId);
+    await store.set(setMachineFlockRowsForMachineAtom, {
+      workspaceId,
+      machineId,
+      rows: {
+        [serializeMachineFlockKey(key)]: {
+          key,
+          value: {
+            ...store.get(getAllProviderSetupsAtom)[0]!,
+            status: 'failed',
+            failureCode: 'verification-failed',
+          },
+        },
+      },
+      mode: 'merge',
+    });
+    await store.set(cmdRetryProviderSetupAtom, agentId);
+    expect(machine.setups.get(agentId)).toBe(2);
+    const [retried] = store.get(getAllProviderSetupsAtom);
+    expect(retried).toMatchObject({ status: 'queued', attempt: 2 });
+    expect(retried).not.toHaveProperty('failureCode');
+
+    await store.set(deleteProviderSetupAtom, agentId);
+    expect(machine.setups.size).toBe(0);
+    expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
   });
 
   it('deletes through the machine', async () => {

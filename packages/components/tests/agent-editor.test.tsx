@@ -5,19 +5,27 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
+  getMachineRoomId,
+  machineFlockKeys,
+  serializeMachineFlockKey,
   toOwnerAgentConfigView,
   type AgentConfigControlOperation,
   type AgentConfigControlResult,
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineId,
+  type MachineMeta,
   type MachineViewMeta,
   type WorkspaceId,
 } from '@lody/shared';
+import { userAtom } from '../src/atoms';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
+import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import type { AgentConfigDialogMode } from '../src/components/settings/agent-config-dialog';
 import { useAgentEditor } from '../src/components/settings/use-agent-editor';
+import { useAgentPermissionDefault } from '../src/hooks/use-agent-permission-default';
 import { initI18n } from '../src/i18n';
 
 const SECRET = 'SYNTHETIC_AGENT_KEY';
@@ -143,4 +151,39 @@ it('stays open and says why when the decision was not stored', async () => {
   expect(document.querySelector('[role="alert"]')?.textContent).toContain(
     'The machine did not answer'
   );
+});
+
+it("does not ask another member's machine to change a default permission", async () => {
+  store.set(userAtom, { id: 'member' } as never);
+  store.set(machineMetaCacheAtom, {
+    [getMachineRoomId(machineId)]: {
+      id: machineId,
+      name: 'Studio',
+      ownerUserId: 'owner',
+      protocolCapabilities: { machineAgentConfig: 1 },
+    } as MachineMeta,
+  });
+  const key = machineFlockKeys.agentConfig(held.id);
+  store.set(setMachineFlockRowsForMachineAtom, {
+    workspaceId: 'workspace-editor' as WorkspaceId,
+    machineId,
+    rows: { [serializeMachineFlockKey(key)]: { key, value: displayed } },
+  });
+  function PermissionHost() {
+    const permission = useAgentPermissionDefault(held.id);
+    return (
+      <button type="button" onClick={() => permission?.onChange({ kind: 'modeId' }, 'ask')}>
+        Use
+      </button>
+    );
+  }
+  await act(async () =>
+    root.render(
+      <Provider store={store}>
+        <PermissionHost />
+      </Provider>
+    )
+  );
+  await press('Use');
+  expect(operations).toEqual([]);
 });

@@ -21,7 +21,8 @@ import {
   type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
-  type MachineFlockScanRow,
+  type AgentConfigControlOperation,
+  type MachineFlockRow,
   type WorkspaceId,
 } from '@lody/shared';
 import {
@@ -57,7 +58,7 @@ const claudeConfigId = 'claude-config' as AgentConfigId;
 const kimiConfigId = 'kimi-config' as AgentConfigId;
 type RefreshCapabilities = ComponentProps<typeof AgentConfigDialog>['onRefreshCapabilities'];
 
-/** Omits `protocolCapabilities` by default, so the machine reads as legacy. */
+/** Owns its Agents; every other capability is absent unless named. */
 const createMachine = (
   name: string,
   protocolCapabilities?: MachineViewMeta['protocolCapabilities']
@@ -68,7 +69,7 @@ const createMachine = (
   os: 'macOS',
   sessions: [],
   raceLimits: {},
-  ...(protocolCapabilities ? { protocolCapabilities } : {}),
+  protocolCapabilities: { machineAgentConfig: 1, ...protocolCapabilities },
   acpCapabilities: {
     [getAcpCapabilityCacheKey(claudeConfigId)]: {
       cliType: 'builtin',
@@ -189,6 +190,22 @@ const setNativeInputValue = (element: HTMLInputElement, value: string): void => 
   element.dispatchEvent(new Event('input', { bubbles: true }));
 };
 
+const agentDirectories: string[] = [];
+const createAgentStore = () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lody-dialog-store-'));
+  agentDirectories.push(directory);
+  return new MachineAgentStore({ file: join(directory, 'agents.json'), machineId, now: () => 1 });
+};
+/** What the machine does once the new Agent's runtime answered. */
+const finishSetup = (
+  agents: MachineAgentStore,
+  setup: { id: AgentConfigId; config: AgentConfigMeta }
+) => {
+  agents.flock.set(machineFlockKeys.agentConfig(setup.id), setup.config);
+  agents.flock.delete(machineFlockKeys.providerSetup(setup.id));
+  agents.flock.commit();
+};
+
 describe('AgentConfigDialog', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -196,6 +213,7 @@ describe('AgentConfigDialog', () => {
 
   beforeEach(async () => {
     store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     vi.stubGlobal(
       'ResizeObserver',
@@ -234,6 +252,8 @@ describe('AgentConfigDialog', () => {
     container?.remove();
     container = undefined;
     document.body.innerHTML = '';
+    for (const directory of agentDirectories.splice(0))
+      rmSync(directory, { recursive: true, force: true });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -280,22 +300,25 @@ describe('AgentConfigDialog', () => {
 
   const owned = { machineAgentConfig: 1 } as MachineViewMeta['protocolCapabilities'];
   it.each([
-    ['another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
-    ['an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
-    ['an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
-  ])(
-    'explains why %s cannot be managed before any write or probe',
-    async (_name, accountId, protocolCapabilities, reason) => {
+    ['e2ee', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['e2ee', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['e2ee', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+    ['plaintext', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['plaintext', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['plaintext', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+  ] as const)(
+    'explains in a workspace (%s) why %s cannot be managed before any write or probe',
+    async (contentMode, _name, accountId, protocolCapabilities, reason) => {
       store.set(userAtom, { id: accountId } as never);
       store.set(workspaceContentModeAtom, {
         accountId: 'fixture-owner',
         workspaceSlug: 'encrypted-fixture',
         workspaceId: 'encrypted-fixture',
-        descriptor: { contentMode: 'e2ee', contentModeVersion: 1 },
+        descriptor: { contentMode, contentModeVersion: 1 },
       } as never);
       store.set(runtimeAtom, {
-        contentMode: 'e2ee',
-        protectedRpcAvailable: true,
+        contentMode,
+        protectedRpcAvailable: contentMode === 'e2ee',
         accountId: 'fixture-owner',
         workspaceId: 'encrypted-fixture',
         workspaceSlug: 'encrypted-fixture',
@@ -312,7 +335,7 @@ describe('AgentConfigDialog', () => {
             customCommandLine: 'fixture-agent --acp',
           },
         },
-        { ...createMachine('Remote fixture', protocolCapabilities), ownerUserId: 'fixture-owner' },
+        { ...createMachine('Remote fixture'), protocolCapabilities, ownerUserId: 'fixture-owner' },
         async () => {
           effects.push('write');
         },
@@ -402,12 +425,7 @@ describe('AgentConfigDialog', () => {
     it.each(['unfinished', 'finished'] as const)(
       'saves a correction made after testing a new builtin whose setup is %s',
       async (progress) => {
-        const directory = mkdtempSync(join(tmpdir(), 'lody-dialog-store-'));
-        const agents = new MachineAgentStore({
-          file: join(directory, 'agents.json'),
-          machineId,
-          now: () => 1,
-        });
+        const agents = createAgentStore();
         const workspaceId = 'workspace-owned' as WorkspaceId;
         store.set(runtimeAtom, {
           contentMode: 'e2ee',
@@ -415,7 +433,7 @@ describe('AgentConfigDialog', () => {
           workspaceSlug: 'workspace-owned',
           requestMachineAgentConfig: async (
             _machineId: MachineId,
-            operation: Parameters<MachineAgentStore['control']>[0]
+            operation: AgentConfigControlOperation
           ) => agents.control(structuredClone(operation)),
           getMachineAcpBinaryProgress: () => null,
           subscribeMachineAcpBinaryProgress: () => () => {},
@@ -423,56 +441,48 @@ describe('AgentConfigDialog', () => {
         store.set(currentWorkspaceIdAtom, workspaceId);
         store.set(currentWorkspaceSlugAtom, 'workspace-owned');
         const closed: boolean[] = [];
-        try {
-          await renderDialog(
-            {
-              kind: 'create',
-              initialForm: { name: 'First name', cliType: 'builtin', agentType: 'codex' },
-            },
-            createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
-            ({ backgroundSetup, edit, ...config }) =>
-              store.set(cmdSubmitAgentConfigAtom, {
-                config: { ...config, machineId } as AgentConfigMeta,
-                isNew: true,
-                setup: backgroundSetup,
-                edit,
-              }),
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            (open: boolean) => closed.push(open)
-          );
-          const rename = async (name: string) =>
-            act(async () => {
-              setNativeInputValue(
-                document.querySelector<HTMLInputElement>('#agent-config-name')!,
-                name
-              );
-            });
-          await act(async () => buttonNamed('Test agent capabilities')!.click());
-          const [prepared] = [...agents.flock.scan({ prefix: ['providerSetup'] })];
-          const setup = prepared!.value as { id: AgentConfigId; config: AgentConfigMeta };
-          expect(setup.config.name).toBe('First name');
-          if (progress === 'finished') {
-            agents.flock.set(machineFlockKeys.agentConfig(setup.id), setup.config);
-            agents.flock.delete(machineFlockKeys.providerSetup(setup.id));
-            agents.flock.commit();
-          }
-          await rename('Second name');
-          await rename('Corrected name');
-          await act(async () => getPrimaryAction('Create').click());
-          expect(closed).toEqual([false]);
-          const family = progress === 'finished' ? 'agentConfig' : 'providerSetup';
-          const rows = [...agents.flock.scan()].filter((row) => row.value !== undefined);
-          expect(rows.map((row) => row.key)).toEqual([[family, setup.id]]);
-          expect(JSON.stringify(rows[0]!.value)).toContain('Corrected name');
-          expect(store.get(getAllAgentConfigAtom).map((config) => config.name)).toEqual(
-            progress === 'finished' ? ['Corrected name'] : []
-          );
-        } finally {
-          rmSync(directory, { recursive: true, force: true });
-        }
+        await renderDialog(
+          {
+            kind: 'create',
+            initialForm: { name: 'First name', cliType: 'builtin', agentType: 'codex' },
+          },
+          createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
+          ({ backgroundSetup, edit, ...config }) =>
+            store.set(cmdSubmitAgentConfigAtom, {
+              config: { ...config, machineId } as AgentConfigMeta,
+              isNew: true,
+              setup: backgroundSetup,
+              edit,
+            }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (open: boolean) => closed.push(open)
+        );
+        const rename = async (name: string) =>
+          act(async () => {
+            setNativeInputValue(
+              document.querySelector<HTMLInputElement>('#agent-config-name')!,
+              name
+            );
+          });
+        await act(async () => buttonNamed('Test agent capabilities')!.click());
+        const [prepared] = [...agents.flock.scan({ prefix: ['providerSetup'] })];
+        const setup = prepared!.value as { id: AgentConfigId; config: AgentConfigMeta };
+        expect(setup.config.name).toBe('First name');
+        if (progress === 'finished') finishSetup(agents, setup);
+        await rename('Second name');
+        await rename('Corrected name');
+        await act(async () => getPrimaryAction('Create').click());
+        expect(closed).toEqual([false]);
+        const family = progress === 'finished' ? 'agentConfig' : 'providerSetup';
+        const rows = [...agents.flock.scan()].filter((row) => row.value !== undefined);
+        expect(rows.map((row) => row.key)).toEqual([[family, setup.id]]);
+        expect(JSON.stringify(rows[0]!.value)).toContain('Corrected name');
+        expect(store.get(getAllAgentConfigAtom).map((config) => config.name)).toEqual(
+          progress === 'finished' ? ['Corrected name'] : []
+        );
       }
     );
 
@@ -1207,29 +1217,24 @@ describe('AgentConfigDialog', () => {
   it.each(['bub', 'dimcode', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
     const workspaceId = 'workspace-bub-test' as WorkspaceId;
     const workspaceSlug = 'workspace-bub-test';
-    const mirrorRows = new Map<string, MachineFlockScanRow>();
+    const agents = createAgentStore();
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug,
-      repo: { openFlockDoc: async () => ({ flock: { scan: () => mirrorRows.values() } }) },
-      writer: {
-        flockRowPut: async (_docId: string, key: MachineFlockScanRow['key'], value: unknown) => {
-          mirrorRows.set(serializeMachineFlockKey(key), { key, value } as MachineFlockScanRow);
-        },
-        flockRowDelete: async (_docId: string, key: MachineFlockScanRow['key']) => {
-          mirrorRows.delete(serializeMachineFlockKey(key));
-        },
-      },
+      requestMachineAgentConfig: async (
+        _machineId: MachineId,
+        operation: AgentConfigControlOperation
+      ) => agents.control(structuredClone(operation)),
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
     } as unknown as WorkspaceRuntime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceSlug);
-    const publishRows = () =>
+    const publishRow = (key: MachineFlockRow['key'], value: unknown) =>
       store.set(setMachineFlockRowsForMachineAtom, {
         workspaceId,
         machineId,
-        rows: Object.fromEntries(mirrorRows),
+        rows: { [serializeMachineFlockKey(key)]: { key, value } as MachineFlockRow },
       });
     const onSubmit = async (payload: AgentConfigSubmitPayload) => {
       const { backgroundSetup, ...fields } = payload;
@@ -1270,11 +1275,7 @@ describe('AgentConfigDialog', () => {
       document.body.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')!.click();
     });
     expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
-    expect(
-      mirrorRows.has(
-        serializeMachineFlockKey(machineFlockKeys.providerSetupCancellation(cancelledId))
-      )
-    ).toBe(true);
+    expect([...agents.flock.scan({ prefix: ['providerSetup'] })]).toEqual([]);
     expect(getOptionByText('Claude').disabled).toBe(false);
     await act(async () => {
       document.body
@@ -1285,16 +1286,11 @@ describe('AgentConfigDialog', () => {
     expect(setup.id).not.toBe(cancelledId);
 
     await act(async () => {
-      const key = machineFlockKeys.providerSetup(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), {
-        key,
-        value: {
-          ...setup,
-          status: 'failed',
-          failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
-        },
+      publishRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        status: 'failed',
+        failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
       });
-      publishRows();
     });
     if (agentType === 'bub') {
       expect(document.body.textContent).toContain('Bub or its ACP server is not installed');
@@ -1318,10 +1314,8 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).not.toContain('Install it in one step:');
 
     await act(async () => {
-      mirrorRows.delete(serializeMachineFlockKey(machineFlockKeys.providerSetup(setup.id)));
-      const key = machineFlockKeys.agentConfig(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), { key, value: setup.config });
-      publishRows();
+      finishSetup(agents, setup);
+      publishRow(machineFlockKeys.agentConfig(setup.id), setup.config);
     });
     expect(getPrimaryAction('Save').disabled).toBe(false);
     expect(document.body.querySelector('#agent-config-name')?.closest('[hidden]')).toBeNull();
@@ -2104,7 +2098,7 @@ describe('AgentConfigDialog', () => {
           agentType: 'kimi',
         },
       },
-      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      { ...createMachine('Cloud Box'), protocolCapabilities: undefined, hostType: 'cloud' },
       onSubmit,
       onCheckBinaryStatus
     );

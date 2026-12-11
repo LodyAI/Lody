@@ -15,7 +15,7 @@ export class LocalPlatformIpc extends ProductWindowIpcService {
   async getSnapshot() {
     if (!isLocalPlatform()) return null
     const snapshot = await readLocalPlatformSnapshot()
-    if (!snapshot || nativeWorkspaceMetaEnabled) return snapshot
+    if (!snapshot || nativeWorkspaceMetaEnabled()) return snapshot
 
     const directory = getLoroRepoStorageBaseDir(snapshot.workspace.workspaceId, 'local')
     if ((await readNativeMetaWriteBackMarker(directory)) !== null) {

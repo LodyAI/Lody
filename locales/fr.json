@@ -4026,7 +4026,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "Mettre à jour le daemon",
   "settings.agent.machineLifecycle.upgradeFailed": "Échec de la demande de mise à jour",
   "settings.agent.machineLifecycle.upgradeTimeout": "Délai de la demande de mise à jour dépassé",
-  "settings.agent.migration.banner": "Mise à niveau des configurations d'agent par machine…",
   "settings.agent.provider.addProvider": "Ajouter un fournisseur",
   "settings.agent.provider.empty": "Aucun fournisseur sur cette machine pour le moment.",
   "settings.agent.provider.envCount": "{{count}} variables env.",

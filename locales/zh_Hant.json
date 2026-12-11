@@ -4258,7 +4258,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "更新 daemon",
   "settings.agent.machineLifecycle.upgradeFailed": "更新請求失敗",
   "settings.agent.machineLifecycle.upgradeTimeout": "更新請求逾時",
-  "settings.agent.migration.banner": "正在將 Agent 設定升級為依機器區分…",
   "settings.agent.provider.addProvider": "新增 Provider",
   "settings.agent.provider.empty": "此機器上尚未設定任何 Provider。",
   "settings.agent.provider.envCount": "{{count}} 個環境變數",

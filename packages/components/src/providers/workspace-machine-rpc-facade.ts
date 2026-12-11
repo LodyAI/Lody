@@ -11,12 +11,7 @@ import {
   type AndroidEmulatorCommand,
   type AndroidEmulatorResponse,
 } from '@lody/shared';
-import {
-  HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2,
-  rpcSecretKeyVersion,
-  type FileDownloadRequest,
-  type FileDownloadResponse,
-} from '@lody/shared';
+import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/shared';
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
@@ -59,7 +54,7 @@ import {
   createRpcSecretRecipient,
   encryptRpcSecret,
   requestSealedAgentConfig,
-  selectRpcSecretVersion,
+  requireRpcSecretPeer,
 } from '@lody/loro-streams-rpc';
 import type { PreviewControlOperation } from '@lody/shared';
 import { mintPreviewControlProof } from '@/lib/preview-control-api';
@@ -225,8 +220,6 @@ export type WorkspaceMachineRpcFacadeDeps = {
   getMachineProtocolCapabilities: (
     machineId: MachineId
   ) => Promise<MachineProtocolCapabilities | undefined>;
-  /** Defaults to `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2`; tests set both states. */
-  hostedBackendAcceptsRpcSecretV2?: boolean;
   getMachineRpcClient: (machineId: MachineId) => Promise<LoroStreamsMachineRpcClient>;
 };
 
@@ -241,11 +234,9 @@ const getPlatformLocalMachineRpcSender = (): LocalMachineRpcSender | undefined =
   getIpcServices()?.machineRpc.send;
 
 export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeDeps) {
-  /** The `responseKey` version for intents the hosted backend signs (automation, preview). */
-  const hostedSignedSecretVersion = async (machineId: MachineId) =>
-    (deps.hostedBackendAcceptsRpcSecretV2 ?? HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2)
-      ? await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
-      : (1 as const);
+  /** Refuses with an update message when the machine cannot take part in `rpc-secret`. */
+  const requireMachineRpcSecret = async (machineId: MachineId) =>
+    await requireRpcSecretPeer(await deps.getMachineProtocolCapabilities(machineId));
   const { workspaceId, targetRouter, getMachineRpcClient } = deps;
   const getLocalMachineRpcSender = (): LocalMachineRpcSender | undefined => {
     const sender = getPlatformLocalMachineRpcSender();
@@ -1553,10 +1544,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let runtime = await getRuntimeNonce();
     let current = operation;
     const waits: Extract<RemoteAutomationResult, { type: 'list' }>['waits'] = [];
-    const secretVersion = await hostedSignedSecretVersion(machineId);
+    await requireMachineRpcSecret(machineId);
     while (true) {
       const sendOnce = async (nonce: string) => {
-        const responseRecipient = await createRpcSecretRecipient(secretVersion);
+        const responseRecipient = await createRpcSecretRecipient();
         try {
           const intent = {
             workspaceId,
@@ -1938,9 +1929,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (result.sessionId !== sessionId) throw new Error('Simulator Session mismatch.');
         return result;
       }
-      const responseRecipient = await createRpcSecretRecipient(
-        await hostedSignedSecretVersion(machineId)
-      );
+      await requireMachineRpcSecret(machineId);
+      const responseRecipient = await createRpcSecretRecipient();
       let response: Awaited<ReturnType<LoroStreamsMachineRpcClient['requestIosSimulatorControl']>>;
       try {
         response = await runWithPreviewProof(
@@ -2046,9 +2036,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (result.sessionId !== sessionId) throw new Error('Simulator Session mismatch.');
         return result;
       }
-      const responseRecipient = await createRpcSecretRecipient(
-        await hostedSignedSecretVersion(machineId)
-      );
+      await requireMachineRpcSecret(machineId);
+      const responseRecipient = await createRpcSecretRecipient();
       let response: Awaited<
         ReturnType<LoroStreamsMachineRpcClient['requestAndroidEmulatorControl']>
       >;
@@ -2676,7 +2665,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     send: (
       client: LoroStreamsMachineRpcClient,
       params:
-        | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
+        | { action: 'prepare'; requestId: string; rpcSecretVersion: 2 }
         | {
             action: 'execute';
             requestId: string;
@@ -2710,23 +2699,16 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
   }): Promise<TResult> => {
     const client = await getMachineRpcClient(args.machineId);
     const requestId = crypto.randomUUID();
-    const secretVersion = await selectRpcSecretVersion(
-      await deps.getMachineProtocolCapabilities(args.machineId)
-    );
+    await requireMachineRpcSecret(args.machineId);
     const prepared = await args.send(client, {
       action: 'prepare',
       requestId,
-      ...(secretVersion === 2 ? { rpcSecretVersion: 2 as const } : {}),
+      rpcSecretVersion: 2 as const,
     });
-    if (
-      !prepared ||
-      prepared.action !== 'prepare' ||
-      prepared.machineId !== args.machineId ||
-      rpcSecretKeyVersion(prepared.operationPublicKey) !== secretVersion
-    ) {
+    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
       throw new Error(`${args.label} remote request could not be prepared.`);
     }
-    const responseRecipient = await createRpcSecretRecipient(secretVersion);
+    const responseRecipient = await createRpcSecretRecipient();
     try {
       const context = JSON.stringify([
         args.method,
@@ -2872,7 +2854,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           : unavailable('The machine answered a different Agent request.');
       }
       const sendEncrypted = deps.requestEncryptedFeature;
-      if (!sendEncrypted) return unavailable(workspaceFeatureUnavailableMessage('rpc'));
+      if (!sendEncrypted) {
+        if (deps.protectedContent) return unavailable(workspaceFeatureUnavailableMessage('rpc'));
+        return await (await getMachineRpcClient(machineId)).requestMachineAgentConfig(parsed);
+      }
       return await requestSealedAgentConfig({
         workspaceId,
         machineId,

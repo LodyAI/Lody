@@ -1,6 +1,7 @@
 import { requestSealedAgentConfig } from '@lody/loro-streams-rpc';
 import {
   AgentConfigRpcResultSchema,
+  isWorkspaceServicePrincipalForWorkspace,
   machineOwnsAgentConfig,
   type AgentConfigControlOperation,
   type AgentConfigControlResult,
@@ -10,7 +11,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LocalMachineRpcRequest } from '@lody/shared/local-machine-rpc';
-import { localMachineRpc, type AuthContext } from '@/lib/command-runtime';
+import { localMachineRpc, withMachineRpcClient, type AuthContext } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { WorkspaceSummary } from '@/lib/workspace';
 
@@ -21,18 +22,14 @@ export type MachineAgentControl = (
 
 const TIMEOUT_MS = 30_000;
 
-/**
- * How a command changes `machine`'s Agents: through the machine, which alone stores them.
- * Undefined in an ordinary workspace, where they are rows of the shared document.
- */
+/** How a command changes `machine`'s Agents: through the machine, which alone stores them. */
 export function openMachineAgentControl(args: {
   auth: AuthContext;
   workspace: WorkspaceSummary;
   manager: LoroDocumentManager;
   machine: MachineMeta;
-}): MachineAgentControl | undefined {
+}): MachineAgentControl {
   const { auth, workspace, manager, machine } = args;
-  if (workspace.contentMode !== 'e2ee') return undefined;
   const request = (
     params: AgentConfigControlOperation | AgentConfigExchangeParams
   ): LocalMachineRpcRequest => ({
@@ -48,7 +45,9 @@ export function openMachineAgentControl(args: {
     const outcome =
       machine.id === auth.machineId
         ? await requestLocally(request(operation))
-        : await requestRemotely(manager, workspace.id as WorkspaceId, machine, operation, request);
+        : workspace.contentMode === 'e2ee'
+          ? await requestRemotely(manager, workspace.id as WorkspaceId, machine, operation, request)
+          : await requestOrdinary(auth, workspace.id as WorkspaceId, machine, operation);
     if (!outcome.ok) throw new Error(outcome.error);
     return outcome;
   };
@@ -72,6 +71,28 @@ async function requestLocally(request: LocalMachineRpcRequest): Promise<AgentCon
   );
   if (result.action !== 'operation') throw new Error('The daemon answered a different request.');
   return result.outcome;
+}
+
+/** The machine cannot tell who asks on this route; the owner check only explains the rule early. */
+async function requestOrdinary(
+  auth: AuthContext,
+  workspaceId: WorkspaceId,
+  machine: MachineMeta,
+  operation: AgentConfigControlOperation
+): Promise<AgentConfigControlResult> {
+  if (
+    machine.ownerUserId &&
+    machine.ownerUserId !== auth.userId &&
+    !isWorkspaceServicePrincipalForWorkspace(machine.ownerUserId, workspaceId)
+  )
+    throw new Error(`Only the owner of ${machine.name} can change its Agents.`);
+  return await withMachineRpcClient({ auth, workspaceId, machineId: machine.id }, (client) =>
+    client.requestMachineAgentConfig(operation)
+  ).catch((error: unknown) => {
+    throw new Error(`${machine.name} did not answer. It must be online to change its Agents.`, {
+      cause: error,
+    });
+  });
 }
 
 async function requestRemotely(

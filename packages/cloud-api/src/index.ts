@@ -15,11 +15,6 @@ import type {
   E2eeAutomaticPairingCommand,
 } from './e2ee-automatic-pairing';
 export type * from './e2ee-automatic-pairing';
-/**
- * The remote native engine switch. `disabled: true` sends every cloud desktop
- * back to the legacy path on its next start, over any local setting.
- */
-export type NativeEngineRemoteSwitch = { disabled: boolean };
 export type SubscriptionPaymentStatus = {
   billingInterval: BillingInterval;
   effectiveAt: number | null;
@@ -748,9 +743,6 @@ export type CloudApi = {
       SessionShareView
     >;
     revoke: Mutation<{ shareId: string; expectedRevision: number }, SessionShareView>;
-  };
-  nativeEngine: {
-    getSwitch: Query<Record<string, never>, NativeEngineRemoteSwitch>;
   };
   analytics: {
     getUsageSharing: Query<{ accountId?: string }, boolean>;

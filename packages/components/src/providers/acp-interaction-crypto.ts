@@ -8,7 +8,7 @@ import {
 /** Memory-only response key and target-key input sealing for one interaction.
  * Encrypted workspaces use `rpc-secret` v2 only; v1 keys and envelopes are refused. */
 export async function createAcpInteractionCrypto() {
-  const recipient = await createRpcSecretRecipient(2);
+  const recipient = await createRpcSecretRecipient();
   return {
     responseRecipient: {
       publicKey: recipient.publicKey,
