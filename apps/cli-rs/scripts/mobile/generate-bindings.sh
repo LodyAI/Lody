@@ -7,10 +7,28 @@ CLI_RS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR=""
 KEEP_OUT_DIR=0
 TARGET=""
+LIBRARY_PATH=""
+LANGUAGE="all"
+RELEASE_MODE=0
+LOCKED_MODE=0
+SKIP_SMOKE=0
+KOTLIN_CONFIG="$SCRIPT_DIR/uniffi-android.toml"
 
 usage() {
   cat <<'EOF'
-Usage: generate-bindings.sh [--out-dir <dir>] [--keep-out-dir] [--target <rust-triple>]
+Usage: generate-bindings.sh [options]
+
+Options:
+  --out-dir <dir>         Output directory for generated Swift and Kotlin bindings
+  --keep-out-dir          Keep generated temporary output directory
+  --target <rust-triple>  Target triple passed to cargo build
+  --library <path>        Use an existing compiled library instead of building
+  --language <lang>       Bindings language: all (default), swift, or kotlin
+  --release               Build lody-mobile-uniffi in --release profile
+  --locked                Pass --locked to cargo commands
+  --kotlin-config <path>  Optional UniFFI TOML config for Kotlin bindings
+  --skip-smoke            Skip host .dylib Swift runtime smoke test
+  -h, --help              Show this help message
 
 Generates UniFFI 0.32.2 Swift and Kotlin bindings for lody-mobile-uniffi,
 verifies generated files are non-empty and contain expected exported symbols,
@@ -33,6 +51,30 @@ while [[ $# -gt 0 ]]; do
       TARGET="$2"
       shift 2
       ;;
+    --library)
+      LIBRARY_PATH="$2"
+      shift 2
+      ;;
+    --language)
+      LANGUAGE="$2"
+      shift 2
+      ;;
+    --release)
+      RELEASE_MODE=1
+      shift
+      ;;
+    --locked)
+      LOCKED_MODE=1
+      shift
+      ;;
+    --kotlin-config)
+      KOTLIN_CONFIG="$2"
+      shift 2
+      ;;
+    --skip-smoke)
+      SKIP_SMOKE=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -45,8 +87,38 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$LANGUAGE" in
+  all|swift|kotlin) ;;
+  *)
+    echo "ERROR: unsupported --language '$LANGUAGE' (expected all, swift, or kotlin)" >&2
+    exit 2
+    ;;
+esac
+
+resolve_abs_path() {
+  local target="$1"
+  local dir
+  dir="$(cd "$(dirname "$target")" && pwd)"
+  echo "$dir/$(basename "$target")"
+}
+
 if [[ -z "$OUT_DIR" ]]; then
   OUT_DIR="$(mktemp -d)"
+else
+  mkdir -p "$OUT_DIR"
+  OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+fi
+
+if [[ -n "$LIBRARY_PATH" ]]; then
+  if [[ ! -f "$LIBRARY_PATH" ]]; then
+    echo "ERROR: provided --library does not exist: $LIBRARY_PATH" >&2
+    exit 1
+  fi
+  LIBRARY_PATH="$(resolve_abs_path "$LIBRARY_PATH")"
+fi
+
+if [[ -n "$KOTLIN_CONFIG" && -f "$KOTLIN_CONFIG" ]]; then
+  KOTLIN_CONFIG="$(resolve_abs_path "$KOTLIN_CONFIG")"
 fi
 
 cleanup() {
@@ -58,64 +130,109 @@ trap cleanup EXIT
 
 SWIFT_DIR="$OUT_DIR/swift"
 KOTLIN_DIR="$OUT_DIR/kotlin"
-mkdir -p "$SWIFT_DIR" "$KOTLIN_DIR"
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "swift" ]]; then
+  mkdir -p "$SWIFT_DIR"
+fi
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "kotlin" ]]; then
+  mkdir -p "$KOTLIN_DIR"
+fi
 
 cd "$CLI_RS_DIR"
 
-BUILD_ARGS=(-p lody-mobile-uniffi)
-LIB_DIR="target/debug"
-if [[ -n "$TARGET" ]]; then
-  BUILD_ARGS+=(--target "$TARGET")
-  LIB_DIR="target/$TARGET/debug"
+CARGO_LOCKED_ARGS=()
+if [[ "$LOCKED_MODE" -eq 1 ]]; then
+  CARGO_LOCKED_ARGS+=(--locked)
 fi
 
-echo "==> Building lody-mobile-uniffi (${TARGET:-host})..."
-cargo build "${BUILD_ARGS[@]}"
-
-LIB_PATH=""
-for candidate in \
-  "$LIB_DIR/liblody_mobile_uniffi.dylib" \
-  "$LIB_DIR/liblody_mobile_uniffi.so" \
-  "$LIB_DIR/lody_mobile_uniffi.dll" \
-  "$LIB_DIR/liblody_mobile_uniffi.a"; do
-  if [[ -f "$candidate" ]]; then
-    LIB_PATH="$candidate"
-    break
+LIB_PATH="$LIBRARY_PATH"
+LIB_DIR=""
+if [[ -z "$LIB_PATH" ]]; then
+  BUILD_ARGS=(-p lody-mobile-uniffi)
+  if [[ "$LOCKED_MODE" -eq 1 ]]; then
+    BUILD_ARGS+=(--locked)
   fi
-done
+  PROFILE_SUBDIR="debug"
+  if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    BUILD_ARGS+=(--release)
+    PROFILE_SUBDIR="release"
+  fi
+  LIB_DIR="target/$PROFILE_SUBDIR"
+  if [[ -n "$TARGET" ]]; then
+    BUILD_ARGS+=(--target "$TARGET")
+    LIB_DIR="target/$TARGET/$PROFILE_SUBDIR"
+  fi
+
+  echo "==> Building lody-mobile-uniffi (${TARGET:-host}, $PROFILE_SUBDIR)..."
+  cargo build "${BUILD_ARGS[@]}"
+
+  for candidate in \
+    "$LIB_DIR/liblody_mobile_uniffi.dylib" \
+    "$LIB_DIR/liblody_mobile_uniffi.so" \
+    "$LIB_DIR/lody_mobile_uniffi.dll" \
+    "$LIB_DIR/liblody_mobile_uniffi.a"; do
+    if [[ -f "$candidate" ]]; then
+      LIB_PATH="$candidate"
+      break
+    fi
+  done
+else
+  if [[ ! -f "$LIB_PATH" ]]; then
+    echo "ERROR: provided --library does not exist: $LIB_PATH" >&2
+    exit 1
+  fi
+  LIB_DIR="$(cd "$(dirname "$LIB_PATH")" && pwd)"
+fi
 
 if [[ -z "$LIB_PATH" ]]; then
   echo "ERROR: could not find built lody_mobile_uniffi library in $LIB_DIR" >&2
   exit 1
 fi
 
-echo "==> Generating Swift bindings into $SWIFT_DIR..."
-cargo run -p lody-mobile-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
-  generate \
-  --library "$LIB_PATH" \
-  --language swift \
-  --out-dir "$SWIFT_DIR" \
-  --no-format
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "swift" ]]; then
+  echo "==> Generating Swift bindings into $SWIFT_DIR..."
+  cargo run ${CARGO_LOCKED_ARGS[@]+"${CARGO_LOCKED_ARGS[@]}"} -p lody-mobile-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+    generate \
+    --library "$LIB_PATH" \
+    --language swift \
+    --out-dir "$SWIFT_DIR" \
+    --no-format
+fi
 
-echo "==> Generating Kotlin bindings into $KOTLIN_DIR..."
-cargo run -p lody-mobile-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
-  generate \
-  --library "$LIB_PATH" \
-  --language kotlin \
-  --out-dir "$KOTLIN_DIR" \
-  --no-format
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "kotlin" ]]; then
+  echo "==> Generating Kotlin bindings into $KOTLIN_DIR..."
+  KOTLIN_CONFIG_ARGS=()
+  if [[ -n "$KOTLIN_CONFIG" && -f "$KOTLIN_CONFIG" ]]; then
+    KOTLIN_CONFIG_ARGS+=(--config "$KOTLIN_CONFIG")
+  fi
+  cargo run ${CARGO_LOCKED_ARGS[@]+"${CARGO_LOCKED_ARGS[@]}"} -p lody-mobile-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+    generate \
+    --library "$LIB_PATH" \
+    --language kotlin \
+    ${KOTLIN_CONFIG_ARGS[@]+"${KOTLIN_CONFIG_ARGS[@]}"} \
+    --out-dir "$KOTLIN_DIR" \
+    --no-format
+fi
 
 SWIFT_FILE="$SWIFT_DIR/lody_mobile_uniffi.swift"
 HEADER_FILE="$SWIFT_DIR/lody_mobile_uniffiFFI.h"
 MODULEMAP_FILE="$SWIFT_DIR/lody_mobile_uniffiFFI.modulemap"
 KOTLIN_FILE="$KOTLIN_DIR/uniffi/lody_mobile_uniffi/lody_mobile_uniffi.kt"
 
-for f in "$SWIFT_FILE" "$HEADER_FILE" "$MODULEMAP_FILE" "$KOTLIN_FILE"; do
-  if [[ ! -s "$f" ]]; then
-    echo "ERROR: expected non-empty binding artifact missing: $f" >&2
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "swift" ]]; then
+  for f in "$SWIFT_FILE" "$HEADER_FILE" "$MODULEMAP_FILE"; do
+    if [[ ! -s "$f" ]]; then
+      echo "ERROR: expected non-empty binding artifact missing: $f" >&2
+      exit 1
+    fi
+  done
+fi
+
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "kotlin" ]]; then
+  if [[ ! -s "$KOTLIN_FILE" ]]; then
+    echo "ERROR: expected non-empty binding artifact missing: $KOTLIN_FILE" >&2
     exit 1
   fi
-done
+fi
 
 REQUIRED_SYMBOLS=(
   "MobileLodyClient"
@@ -144,38 +261,47 @@ REQUIRED_SYMBOLS=(
 )
 
 for sym in "${REQUIRED_SYMBOLS[@]}"; do
-  if ! grep -q "$sym" "$SWIFT_FILE"; then
-    echo "ERROR: missing symbol '$sym' in $SWIFT_FILE" >&2
-    exit 1
+  if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "swift" ]]; then
+    if ! grep -q "$sym" "$SWIFT_FILE"; then
+      echo "ERROR: missing symbol '$sym' in $SWIFT_FILE" >&2
+      exit 1
+    fi
   fi
-  if ! grep -q "$sym" "$KOTLIN_FILE"; then
-    echo "ERROR: missing symbol '$sym' in $KOTLIN_FILE" >&2
-    exit 1
+  if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "kotlin" ]]; then
+    if ! grep -q "$sym" "$KOTLIN_FILE"; then
+      echo "ERROR: missing symbol '$sym' in $KOTLIN_FILE" >&2
+      exit 1
+    fi
   fi
 done
 
-if ! grep -q "MobileClientError" "$SWIFT_FILE"; then
-  echo "ERROR: missing MobileClientError in $SWIFT_FILE" >&2
-  exit 1
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "swift" ]]; then
+  if ! grep -q "MobileClientError" "$SWIFT_FILE"; then
+    echo "ERROR: missing MobileClientError in $SWIFT_FILE" >&2
+    exit 1
+  fi
 fi
-if ! grep -q "MobileClientException" "$KOTLIN_FILE"; then
-  echo "ERROR: missing MobileClientException in $KOTLIN_FILE" >&2
-  exit 1
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "kotlin" ]]; then
+  if ! grep -q "MobileClientException" "$KOTLIN_FILE"; then
+    echo "ERROR: missing MobileClientException in $KOTLIN_FILE" >&2
+    exit 1
+  fi
 fi
 
-echo "==> Verified Swift and Kotlin bindings contain all required decision-2A symbols."
+echo "==> Verified generated bindings contain all required decision-2A symbols ($LANGUAGE)."
 
-if command -v swiftc >/dev/null 2>&1; then
-  echo "==> Running swiftc -typecheck on generated Swift bindings..."
-  swiftc -typecheck \
-    -I "$SWIFT_DIR" \
-    -Xcc -fmodule-map-file="$MODULEMAP_FILE" \
-    "$SWIFT_FILE"
+if [[ "$LANGUAGE" == "all" || "$LANGUAGE" == "swift" ]]; then
+  if command -v swiftc >/dev/null 2>&1; then
+    echo "==> Running swiftc -typecheck on generated Swift bindings..."
+    swiftc -typecheck \
+      -I "$SWIFT_DIR" \
+      -Xcc -fmodule-map-file="$MODULEMAP_FILE" \
+      "$SWIFT_FILE"
 
-  if [[ -z "$TARGET" && "$LIB_PATH" == *.dylib ]]; then
-    SMOKE_SRC="$OUT_DIR/smoke.swift"
-    SMOKE_BIN="$OUT_DIR/smoke_bin"
-    cat <<'EOF' > "$SMOKE_SRC"
+    if [[ "$SKIP_SMOKE" -eq 0 && -z "$TARGET" && "$LIB_PATH" == *.dylib ]]; then
+      SMOKE_SRC="$OUT_DIR/smoke.swift"
+      SMOKE_BIN="$OUT_DIR/smoke_bin"
+      cat <<'EOF' > "$SMOKE_SRC"
 import Foundation
 
 final class SmokeAuth: MobileAuthBridge, @unchecked Sendable {
@@ -228,20 +354,21 @@ struct SmokeRunner {
     }
 }
 EOF
-    echo "==> Compiling and executing Swift FFI runtime smoke test..."
-    swiftc -parse-as-library \
-      -I "$SWIFT_DIR" \
-      -Xcc -fmodule-map-file="$MODULEMAP_FILE" \
-      -L "$CLI_RS_DIR/$LIB_DIR" \
-      -llody_mobile_uniffi \
-      -Xlinker -rpath -Xlinker "$CLI_RS_DIR/$LIB_DIR" \
-      "$SWIFT_FILE" \
-      "$SMOKE_SRC" \
-      -o "$SMOKE_BIN"
-    "$SMOKE_BIN"
+      echo "==> Compiling and executing Swift FFI runtime smoke test..."
+      swiftc -parse-as-library \
+        -I "$SWIFT_DIR" \
+        -Xcc -fmodule-map-file="$MODULEMAP_FILE" \
+        -L "$LIB_DIR" \
+        -llody_mobile_uniffi \
+        -Xlinker -rpath -Xlinker "$LIB_DIR" \
+        "$SWIFT_FILE" \
+        "$SMOKE_SRC" \
+        -o "$SMOKE_BIN"
+      "$SMOKE_BIN"
+    fi
+  else
+    echo "==> swiftc not found; skipping Swift syntax/runtime check."
   fi
-else
-  echo "==> swiftc not found; skipping Swift syntax/runtime check."
 fi
 
 if [[ "$KEEP_OUT_DIR" -eq 1 ]]; then

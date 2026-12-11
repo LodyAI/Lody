@@ -1,0 +1,407 @@
+name: Publish mobile UniFFI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag name (defaults to mobile-uniffi-<shortsha>)
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: Build and verify archives and manifest without creating a GitHub Release
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'mobile-uniffi-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-mobile-uniffi-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  build-ios:
+    name: Build iOS staticlib XCFramework
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              tag="$GITHUB_REF_NAME"
+            else
+              short_sha="$(git rev-parse --short=12 HEAD)"
+              tag="mobile-uniffi-${short_sha}"
+            fi
+          fi
+          if [[ ! "$tag" =~ ^mobile-uniffi-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid mobile-uniffi release tag: $tag"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Check loro-dev App credential availability
+        id: loro-app-creds
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+
+      - name: Configure git credentials for loro-dev repositories
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        run: |
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust dependencies and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/cli-rs
+          key: ios-mobile-uniffi
+
+      - name: Package iOS staticlib XCFramework and dSYMs
+        shell: bash
+        run: |
+          bash apps/cli-rs/scripts/mobile/package-mobile-uniffi.sh ios \
+            --tag "${{ steps.resolve.outputs.tag }}" \
+            --out-dir dist/mobile-uniffi
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-uniffi-ios-${{ github.run_id }}
+          path: dist/mobile-uniffi/lody-mobile-uniffi-ios-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up git credential rewrite
+        if: always()
+        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
+
+  build-android:
+    name: Build Android NDK jniLibs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              tag="$GITHUB_REF_NAME"
+            else
+              short_sha="$(git rev-parse --short=12 HEAD)"
+              tag="mobile-uniffi-${short_sha}"
+            fi
+          fi
+          if [[ ! "$tag" =~ ^mobile-uniffi-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid mobile-uniffi release tag: $tag"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Check loro-dev App credential availability
+        id: loro-app-creds
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+
+      - name: Configure git credentials for loro-dev repositories
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        run: |
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+
+      - name: Ensure Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "$GITHUB_ENV"
+          elif [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            ndk_version="27.2.12479018"
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk_version}" >/dev/null || \
+              "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk_version}"
+            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ndk_version}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Rust and cargo-ndk
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          if ! cargo ndk --version >/dev/null 2>&1; then
+            cargo install --locked cargo-ndk
+          fi
+          rustc --version
+          cargo --version
+          cargo ndk --version
+
+      - name: Cache Rust dependencies and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/cli-rs
+          key: android-mobile-uniffi
+
+      - name: Package Android jniLibs, unstripped symbols, and Kotlin bindings
+        shell: bash
+        run: |
+          bash apps/cli-rs/scripts/mobile/package-mobile-uniffi.sh android \
+            --tag "${{ steps.resolve.outputs.tag }}" \
+            --out-dir dist/mobile-uniffi
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-uniffi-android-${{ github.run_id }}
+          path: dist/mobile-uniffi/lody-mobile-uniffi-android-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up git credential rewrite
+        if: always()
+        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
+
+  publish:
+    name: Verify manifest & publish release
+    needs:
+      - build-ios
+      - build-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.23.4'
+
+      - name: Run packaging and manifest unit tests
+        run: node --test apps/cli-rs/scripts/mobile/package-mobile-uniffi.test.mjs
+
+      - name: Download iOS and Android build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mobile-uniffi-*-${{ github.run_id }}
+          path: dist/mobile-uniffi
+          merge-multiple: true
+
+      - name: Generate and verify immutable manifest.json
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          if [ "$source_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Checked-out SHA ($source_sha) != GITHUB_SHA ($GITHUB_SHA)"
+            exit 1
+          fi
+          tree_hash="$(git rev-parse "${source_sha}:apps/cli-rs")"
+          tag="${INPUT_TAG}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              tag="$GITHUB_REF_NAME"
+            else
+              short_sha="$(git rev-parse --short=12 "$source_sha")"
+              tag="mobile-uniffi-${short_sha}"
+            fi
+          fi
+          if [[ ! "$tag" =~ ^mobile-uniffi-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid mobile-uniffi release tag: $tag"
+            exit 1
+          fi
+
+          bash apps/cli-rs/scripts/mobile/package-mobile-uniffi.sh manifest \
+            --tag "$tag" \
+            --source-sha "$source_sha" \
+            --tree-hash "$tree_hash" \
+            --artifacts-dir dist/mobile-uniffi \
+            --out dist/mobile-uniffi/manifest.json
+
+          bash apps/cli-rs/scripts/mobile/package-mobile-uniffi.sh verify \
+            --manifest dist/mobile-uniffi/manifest.json \
+            --artifacts-dir dist/mobile-uniffi \
+            --expected-tag "$tag" \
+            --expected-source-sha "$source_sha" \
+            --expected-tree-hash "$tree_hash" \
+            --verify-git-tree true
+
+          {
+            echo "tag=${tag}"
+            echo "source_sha=${source_sha}"
+            echo "tree_hash=${tree_hash}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified release bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-uniffi-release-${{ steps.meta.outputs.tag }}-${{ github.run_id }}
+          path: dist/mobile-uniffi/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish immutable GitHub Release
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_SHA: ${{ steps.meta.outputs.source_sha }}
+          TREE_HASH: ${{ steps.meta.outputs.tree_hash }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE_DIR="dist/mobile-uniffi"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Immutable release '$TAG' already exists; refusing to overwrite or mutate."
+            exit 1
+          fi
+
+          if EXISTING_OBJ_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null)"; then
+            OBJ_TYPE="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type')"
+            EXISTING_COMMIT_SHA="$EXISTING_OBJ_SHA"
+            if [ "$OBJ_TYPE" = "tag" ]; then
+              EXISTING_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${EXISTING_OBJ_SHA}" --jq '.object.sha')"
+            fi
+            if [ "$EXISTING_COMMIT_SHA" != "$SOURCE_SHA" ]; then
+              echo "::error::Tag '$TAG' already points to $EXISTING_COMMIT_SHA != $SOURCE_SHA; refusing to mutate."
+              exit 1
+            fi
+            TAG_FLAG=(--verify-tag)
+          else
+            TAG_FLAG=(--target "$SOURCE_SHA")
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          Immutable \`lody-mobile-uniffi\` release \`${TAG}\`.
+
+          - \`sourceSha\`: \`${SOURCE_SHA}\`
+          - \`cliRsTreeHash\`: \`${TREE_HASH}\`
+          - \`uniffiVersion\`: \`0.32.2\`
+
+          Checksums and archive metadata are recorded in \`manifest.json\`.
+          EOF
+
+          gh release create "$TAG" \
+            "${TAG_FLAG[@]}" \
+            --draft \
+            --title "lody-mobile-uniffi ${TAG}" \
+            --notes-file "$NOTES_FILE" \
+            "${ARCHIVE_DIR}/lody-mobile-uniffi-ios-${TAG}.tar.gz" \
+            "${ARCHIVE_DIR}/lody-mobile-uniffi-ios-dsym-${TAG}.tar.gz" \
+            "${ARCHIVE_DIR}/lody-mobile-uniffi-android-${TAG}.tar.gz" \
+            "${ARCHIVE_DIR}/lody-mobile-uniffi-android-symbols-${TAG}.tar.gz" \
+            "${ARCHIVE_DIR}/manifest.json"
+
+          gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const manifest = JSON.parse(readFileSync(process.argv[1], "utf8"));
+            const { assets } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+            const byName = new Map(assets.map((a) => [a.name, a]));
+            for (const entry of Object.values(manifest.artifacts)) {
+              const asset = byName.get(entry.file);
+              assert.ok(asset, `Missing uploaded release asset: ${entry.file}`);
+              assert.equal(asset.size, entry.bytes, `Uploaded size mismatch for ${entry.file}`);
+              if (asset.digest) {
+                assert.equal(asset.digest, `sha256:${entry.sha256}`, `Uploaded digest mismatch for ${entry.file}`);
+              }
+            }
+            assert.ok(byName.has("manifest.json"), "Missing uploaded manifest.json");
+          ' "${ARCHIVE_DIR}/manifest.json" "$RUNNER_TEMP/release-assets.json"
+
+          gh release edit "$TAG" --draft=false
