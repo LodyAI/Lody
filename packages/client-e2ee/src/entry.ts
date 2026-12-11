@@ -1,3 +1,4 @@
+import { browserDeviceLabel } from '@lody/shared/e2ee-device-notes';
 import { memberPairingOffer } from '@lody/e2ee-client/member';
 import { Cause, Effect, Exit, Result, Scope, Semaphore, type Layer } from 'effect';
 import {
@@ -87,7 +88,10 @@ export interface PersonalEntryOptions {
   readonly accountPairing?: {
     readonly store: (accountId: string) => AccountPairingStore;
     readonly relay: AccountPairingRelay;
+    /** Fallback when neither `deviceLabel` nor the browser can name this device. */
     readonly deviceName: string;
+    /** A native shell's model and OS, read when a request is created. */
+    readonly deviceLabel?: () => string | undefined;
     readonly appendRecord: (request: E2eeAppendRecordRequest) => Promise<unknown>;
     readonly historyBatch?: (
       items: E2eeWorkspaceHistoryRequest[]
@@ -1369,7 +1373,13 @@ export function personalEntry(options: PersonalEntryOptions) {
         const effects = makeAccountPairing({
           store: configured.store(owner),
           account: owner,
-          deviceName: configured.deviceName,
+          get deviceName() {
+            return (
+              (configured.deviceLabel
+                ? configured.deviceLabel()
+                : browserDeviceLabel(globalThis.navigator)) ?? configured.deviceName
+            );
+          },
           relay: configured.relay,
           // Every workspace this account is ready in on this device, opened or not.
           approverWorkspaces: (filter?: {

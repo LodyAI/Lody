@@ -1,3 +1,4 @@
+import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
 import { offerAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
 import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
@@ -161,6 +162,7 @@ export function E2eeWorkspaceConsole({
   const workspaces = usePlatformWorkspaces();
   const accountId = useE2eeAccountId();
   const port = platform.e2eeWorkspaces;
+  const deviceNotes = useE2eeDeviceNotes(workspaceId);
   const navigate = useNavigate();
   const clearWorkspace = useSetAtom(setWorkspaceContextAtom);
   const setRuntimeInitializing = useSetAtom(runtimeInitializingAtom);
@@ -1202,6 +1204,7 @@ export function E2eeWorkspaceConsole({
       failure={current?.failure ?? null}
       unavailable={!port || !accountId}
       memberProfiles={authenticated && directory?.scope === scope ? directory.profiles : undefined}
+      deviceNotes={deviceNotes}
       diagnostics={diagnostics}
       onRepairLocal={() => {
         if (!accountId) return;

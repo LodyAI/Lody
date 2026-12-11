@@ -6,6 +6,7 @@ import type {
 } from 'loro-repo';
 import type { FlockRegisterEntry } from '@loro-dev/loro-repo-client';
 import type { WorkspaceId } from './ids';
+import { getE2eeDeviceNotesFlockDocId } from './e2ee-device-notes';
 import { hasUnsafePrototypeOrProtoKey } from './e2ee-execution-intent';
 import { SESSION_HISTORY_READ_MAX_PAGE } from './message-schemas';
 import type { SessionDataChange } from './session-data/types';
@@ -73,12 +74,14 @@ export const fileIndexSessionDocId = (workspaceId: string, flockDocId: string) =
   return index?.workspaceId === workspaceId ? `session-${index.sessionId}` : undefined;
 };
 
-/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut and file index rooms. */
+/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut, file index
+ * and device note rooms. Device notes are opened on demand and never kept live. */
 export const isNativeFlockDocId = (workspaceId: string, flockDocId: string): boolean => {
   const machinePrefix = `${workspaceId}:${MACHINE_FLOCK_DOC_STREAM_SEGMENT}:`;
   return (
     nativeFlockDocIds(workspaceId).includes(flockDocId) ||
     (flockDocId.startsWith(machinePrefix) && flockDocId.length > machinePrefix.length) ||
+    flockDocId === getE2eeDeviceNotesFlockDocId(workspaceId) ||
     isNativeShortcutFlockDocId(workspaceId, flockDocId) ||
     isNativeFileIndexFlockDocId(workspaceId, flockDocId)
   );

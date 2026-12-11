@@ -45,6 +45,13 @@ export function accountPairingErrorCode(error: unknown): E2eeAccountPairingError
 }
 
 export type E2eeAccountPairingWorkspace = { workspaceId: string; name: string };
+/** `deviceId`: the ledger identity the new device asks to add in this workspace, lowercase
+ * hex, from its authenticated request. Absent on an older host. `admitted`: the approver's
+ * verified ledger already contains it, so approving only delivers the admission again. */
+export type E2eeAccountPairingApprovableWorkspace = E2eeAccountPairingWorkspace & {
+  deviceId?: string;
+  admitted?: true;
+};
 
 /** The new device's own retained request. */
 export type E2eeAccountPairingRequestState = {
@@ -79,7 +86,7 @@ export type E2eeAccountPairingPreview = {
   requestedAt: number;
   expiresAt: number;
   /** Requested workspaces where this device is an active personal device. */
-  workspaces: E2eeAccountPairingWorkspace[];
+  workspaces: E2eeAccountPairingApprovableWorkspace[];
   /** Requested workspaces this device cannot sign for; they stay pending. */
   unavailable: E2eeAccountPairingWorkspace[];
 };
@@ -166,9 +173,11 @@ export type E2eeAutomaticPairingState = {
 export type E2eeAutomaticPairingReview = Omit<E2eeAutomaticPairingState, 'pairingString'> & {
   /** The host-verified account pairing request, present once a matching code was entered. */
   requestId?: string;
+  /** When that request was made. Display only. */
+  requestedAt?: number;
   /** Requested workspaces this device can approve, the request's own `workspaceId`
    * first. Present only after `verifyAutomaticPairingCode` accepted the entered code. */
-  workspaces?: readonly { workspaceId: string; name: string }[];
+  workspaces?: readonly E2eeAccountPairingApprovableWorkspace[];
 };
 /** Optional real runtime capability. Discovery alone never grants access. */
 export interface E2eeAutomaticPairingRuntime {

@@ -1,3 +1,5 @@
+import { cleanE2eeDeviceLabel, type E2eeDeviceNotes } from '@lody/shared/e2ee-device-notes';
+import { formatE2eeApprovalTime } from '../e2ee/e2ee-device-note';
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
 import { E2eeMemberActions, type E2eeMemberManagement } from './e2ee-member-actions';
@@ -434,13 +436,19 @@ function useMemberNames(
     const name: ResolveMember = (member) =>
       member === null
         ? t('e2ee.summary.unknownSigner')
-        : (merged.get(member.membershipId)?.name ?? fallback(member));
+        : (cleanE2eeDeviceLabel(merged.get(member.membershipId)?.name) ?? fallback(member));
     return { name, profile: (id: string) => merged.get(id), self, fallback };
   }, [history, overview, profiles, you, t]);
 }
 
-function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSummary): string {
+function eventSentence(
+  t: TFunction,
+  name: ResolveMember,
+  notes: E2eeDeviceNotes | undefined,
+  event: LedgerEventSummary
+): string {
   const actor = name(event.actor);
+  const device = (id: string) => notes?.get(id)?.label ?? shortId(id);
   switch (event.type) {
     case 'genesis':
       return t('e2ee.summary.genesis', { actor });
@@ -453,18 +461,20 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
         role: t(`e2ee.values.${event.role}`),
       });
     case 'admitDevice':
+      if (event.kind === 'personal' && notes?.get(event.device)?.label)
+        return t('e2ee.summary.admitNamedDevice', { actor, device: device(event.device) });
       return t('e2ee.summary.admitDevice', {
         actor,
-        device: shortId(event.device),
+        device: device(event.device),
         kind: t(`e2ee.values.${event.kind}`),
       });
     case 'revokeDevice':
       return event.owner === null
-        ? t('e2ee.summary.revokeUnknownDevice', { actor, device: shortId(event.device) })
+        ? t('e2ee.summary.revokeUnknownDevice', { actor, device: device(event.device) })
         : t('e2ee.summary.revokeDevice', {
             actor,
             owner: name(event.owner),
-            device: shortId(event.device),
+            device: device(event.device),
           });
     case 'transferOwner':
       return t('e2ee.summary.transferOwner', { actor, member: name(event.member) });
@@ -482,14 +492,14 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
       return t(event.rekey ? 'e2ee.summary.rekeyCloudMachine' : 'e2ee.summary.admitCloudMachine', {
         actor,
         machine: event.machineId,
-        device: shortId(event.machine),
+        device: device(event.machine),
       });
     case 'revokeCloudMachine':
-      return t('e2ee.summary.revokeCloudMachine', { actor, device: shortId(event.machine) });
+      return t('e2ee.summary.revokeCloudMachine', { actor, device: device(event.machine) });
     case 'revokeCloudMachineAndPublishEpoch':
       return t('e2ee.summary.revokeCloudMachineAndPublishEpoch', {
         actor,
-        device: shortId(event.machine),
+        device: device(event.machine),
       });
     case 'removeMemberAndPublishEpoch':
       return t('e2ee.summary.removeMemberAndPublishEpoch', {
@@ -501,12 +511,12 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
       return event.owner === null
         ? t('e2ee.summary.revokeUnknownDeviceAndPublishEpoch', {
             actor,
-            device: shortId(event.device),
+            device: device(event.device),
           })
         : t('e2ee.summary.revokeDeviceAndPublishEpoch', {
             actor,
             owner: name(event.owner),
-            device: shortId(event.device),
+            device: device(event.device),
           });
     case 'checkpoint':
       return t('e2ee.summary.checkpoint', { actor, position: event.parentPosition });
@@ -516,8 +526,18 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
   }
 }
 
+/** The device a record is about, in the order its note is worth showing. */
+const eventDevice = (event: LedgerEventSummary): string | undefined =>
+  'device' in event ? event.device : 'machine' in event ? event.machine : undefined;
+/** Only records that add a device happened at its approval time. */
+const addsDevice = (event: LedgerEventSummary) =>
+  event.type === 'admitDevice' ||
+  event.type === 'admitMember' ||
+  event.type === 'admitCloudMachine';
+
 function MembersSection(props: {
   overview: LedgerOverview;
+  deviceNotes?: E2eeDeviceNotes | undefined;
   names: ReturnType<typeof useMemberNames>;
   management?: E2eeMemberManagement;
   description?: string;
@@ -560,7 +580,15 @@ function MembersSection(props: {
                 </p>
                 <p
                   title={member.devices
-                    .map((device) => `${shortId(device.key)} · ${t(`e2ee.values.${device.kind}`)}`)
+                    .map((device) =>
+                      [
+                        props.deviceNotes?.get(device.key)?.label,
+                        shortId(device.key),
+                        t(`e2ee.values.${device.kind}`),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    )
                     .join('\n')}
                   {...stylex.props(surface.rowHelper)}
                 >
@@ -613,6 +641,9 @@ export interface E2eeWorkspaceControlPageProps {
   you?: E2eeMemberProfile;
   /** Server-provided display profiles by crypto user ID. Display only: verify with the ledger code. */
   memberProfiles?: ReadonlyMap<string, E2eeMemberProfile>;
+  /** Device notes from the open workspace's encrypted content. Display only; absent or
+   * empty when the workspace is not open, and rows then show device IDs. */
+  deviceNotes?: E2eeDeviceNotes;
   /** Builds the support report on demand; it contains no keys or record bodies. */
   diagnostics: () => string;
   /** Deletes only unreadable optional caches, then refreshes. */
@@ -639,7 +670,7 @@ export interface E2eeWorkspaceControlPageProps {
  * Members, and the full-screen page for a workspace this device cannot open. It never
  * mounts a workspace document or execution runtime. */
 export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { history } = props;
   const overview = useMemo(() => (history ? ledgerOverview(history) : null), [history]);
   const names = useMemberNames(history, overview, props.memberProfiles, props.you);
@@ -789,13 +820,23 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
             <Accordion.Root multiple>
               {history.records.map((record, position) => {
                 const event = overview.events[position];
+                const note = props.deviceNotes?.get(eventDevice(event) ?? '');
+                const approvedAt = addsDevice(event) ? note?.approvedAt : undefined;
                 return (
                   <Accordion.Item key={record.hash} value={record.hash}>
                     <Accordion.Trigger>
                       <span {...stylex.props(styles.eventRow)}>
                         <span {...stylex.props(styles.eventIndex)}>{record.index + 1}</span>
                         <span {...stylex.props(styles.eventText)}>
-                          {eventSentence(t, names.name, event)}
+                          {eventSentence(t, names.name, props.deviceNotes, event)}
+                          {approvedAt !== undefined && (
+                            <span {...stylex.props(styles.muted)}>
+                              {' · '}
+                              <time dateTime={new Date(approvedAt).toISOString()}>
+                                {formatE2eeApprovalTime(approvedAt, i18n?.language)}
+                              </time>
+                            </span>
+                          )}
                         </span>
                       </span>
                     </Accordion.Trigger>
@@ -804,6 +845,16 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
                         <dl {...stylex.props(styles.fields)}>
                           <dt {...stylex.props(styles.fieldName)}>{t('e2ee.control.operation')}</dt>
                           <dd {...stylex.props(styles.muted)}>{t(`e2ee.events.${event.type}`)}</dd>
+                          {note?.label && (
+                            <div {...stylex.props(styles.fieldPair)}>
+                              <dt {...stylex.props(styles.fieldName)}>
+                                {t('e2ee.deviceIdentity.note')}
+                              </dt>
+                              <dd dir="auto" {...stylex.props(styles.muted)}>
+                                {note.label}
+                              </dd>
+                            </div>
+                          )}
                           <dt {...stylex.props(styles.fieldName)}>{t('e2ee.fields.hash')}</dt>
                           <dd {...stylex.props(styles.value)}>{record.hash}</dd>
                           {Object.entries(ledgerRecordFields(record.body)).map(([key, value]) => (
@@ -904,6 +955,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
         {history && overview ? (
           <MembersSection
             overview={overview}
+            deviceNotes={props.deviceNotes}
             names={names}
             management={props.memberManagement}
             replaceKey={replaceKeyAfterRemoval}

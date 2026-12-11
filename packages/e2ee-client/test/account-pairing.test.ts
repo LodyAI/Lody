@@ -13,6 +13,8 @@ import {
   encodePairingSecret,
   formatPairingString,
   pairingApprovalTag,
+  deviceIdOf,
+  evidenceKeyBundle,
 } from '@lody/e2ee-core/protocol';
 import pairingV2 from '../../e2ee-core/test/pairing-v2-vector.json';
 import { Deferred, Effect, Result } from 'effect';
@@ -102,6 +104,9 @@ function memoryStore(): AccountPairingStore {
       Effect.sync(() => [...admissions.values()].filter((item) => item.lookupId === id).length),
   };
 }
+
+const evidenceDeviceId = (evidence: Uint8Array) =>
+  Buffer.from(deviceIdOf(Result.getOrThrow(evidenceKeyBundle(evidence)))).toString('hex');
 
 describe('account pairing store contract (reference)', () => {
   for (const [name, check] of accountPairingStoreChecks(async () => memoryStore())) it(name, check);
@@ -759,8 +764,12 @@ describe('portable account pairing workflow', () => {
             expect((await phone.automaticPairingState('w1'))?.phase).toBe('waiting');
           }
           const verified = await desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown);
-          expect(verified.workspaces).toEqual([{ workspaceId: 'w1', name: 'Alpha' }]);
+          expect(verified.workspaces).toEqual([
+            { workspaceId: 'w1', name: 'Alpha', deviceId: evidenceDeviceId(pairingEvidence(0x30)) },
+          ]);
           expect(verified.deviceName).toBe('Synthetic browser');
+          expect(verified.requestedAt).toEqual(expect.any(Number));
+          expect(reviews[0]).not.toHaveProperty('requestedAt');
           await expect(desktop.approveAutomaticPairing(reviews[0]!.id)).rejects.toThrow(
             'synthetic lost approval reply'
           );
@@ -776,7 +785,9 @@ describe('portable account pairing workflow', () => {
       }
       const state = await Effect.runPromise(requester.requestAccountPairing({}));
       const preview = await Effect.runPromise(approver.inspectAccountPairing(state.pairingString!));
-      expect(preview?.workspaces).toEqual([{ workspaceId: 'w1', name: 'Alpha' }]);
+      expect(preview?.workspaces).toEqual([
+        { workspaceId: 'w1', name: 'Alpha', deviceId: evidenceDeviceId(pairingEvidence(0x30)) },
+      ]);
       const result = await Effect.runPromise(
         approver.approveAccountPairing({
           pairingString: state.pairingString!,
@@ -1621,7 +1632,7 @@ describe('approval coverage across workspaces', () => {
     const pair = automatic(setup({ approverHas: ['w1', 'w2'] }), { onlyRequest: 'w1' });
     try {
       const { review, shown } = await pair.review();
-      expect(review.workspaces).toEqual([{ workspaceId: 'w1', name: 'w1' }]);
+      expect(review.workspaces).toMatchObject([{ workspaceId: 'w1', name: 'w1' }]);
       await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
       expect(pair.signed).toEqual([['w1']]);
     } finally {
@@ -1635,7 +1646,7 @@ describe('approval coverage across workspaces', () => {
     const pair = automatic(harness);
     try {
       const { review, shown } = await pair.review();
-      expect(review.workspaces).toEqual([
+      expect(review.workspaces).toMatchObject([
         { workspaceId: 'w1', name: 'w1' },
         { workspaceId: 'w2', name: 'w2' },
       ]);

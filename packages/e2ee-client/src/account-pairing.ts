@@ -459,7 +459,7 @@ export interface AccountPairingPreview {
   approximateLocation: string | null;
   requestedAt: number;
   expiresAt: number;
-  workspaces: { workspaceId: string; name: string }[];
+  workspaces: { workspaceId: string; name: string; deviceId: string; admitted?: true }[];
   unavailable: { workspaceId: string; name: string }[];
 }
 export interface AccountPairingApproval {
@@ -1201,12 +1201,18 @@ export function makeAccountPairing(input: {
               const workspace = workspaces.find(
                 (candidate) => hex(candidate.genesis) === hex(item.genesis)
               );
-              if (workspace)
+              if (workspace) {
+                // Display only: approval reads it again and decides on its own.
+                const original = workspace.original
+                  ? yield* Effect.orElseSucceed(workspace.original(item), () => null)
+                  : null;
                 preview.workspaces.push({
                   workspaceId: workspace.workspaceId,
                   name: workspace.name,
+                  deviceId: hex(rowDeviceId(item)),
+                  ...(original ? { admitted: true as const } : {}),
                 });
-              else {
+              } else {
                 const hint = found.relayed?.workspaces.find(
                   (hinted) => hinted.genesisHash === hex(item.genesis)
                 );
