@@ -4,6 +4,7 @@ import { decodeRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 import { Bytes } from '@lody/e2ee-core';
+import { deviceIdOf } from '@lody/e2ee-core/protocol';
 import { makeLabWorkspaceCreation } from '../src/platform/workspace-creation';
 import { makeLabWorkspaceRegistry } from '../src/platform/workspace-registry';
 const [path, registryPath, baseUrl, original, head, length, keysPath] = process.argv.slice(2);
@@ -32,7 +33,7 @@ const output = await Effect.runPromise(
           path: keysPath,
           mode: 'open',
           genesis: owner.genesis,
-          recipient: Result.getOrThrow(Bytes.signingPublicKey(body.keyBundle.transportPublicKey)),
+          recipient: Result.getOrThrow(Bytes.deviceId(deviceIdOf(body.keyBundle))),
           ledger: () => Effect.succeed(current.view),
           protector: labSyntheticProtector,
         });

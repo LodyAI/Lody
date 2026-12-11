@@ -100,7 +100,7 @@ it('creates through the public facade only after protected initial-key readback,
                 path: keysPath,
                 mode: 'create',
                 genesis: generated.genesis,
-                recipient: device.publicKey,
+                recipient: device.deviceId,
                 ledger: () => Effect.succeed(view),
                 protector: labSyntheticProtector,
               });

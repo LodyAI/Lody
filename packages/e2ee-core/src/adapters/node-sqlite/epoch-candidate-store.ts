@@ -1,4 +1,5 @@
 import { Effect, Layer, Schema } from 'effect';
+import * as Bytes from '../../internal/foundation/bytes';
 import { bytesEqual, MAX_CANDIDATE_ENVELOPES_BYTES } from '../../internal/foundation/cbor';
 import { keyId } from '../../internal/foundation/identifiers';
 import { LocalStoreError } from '../../services/errors';
@@ -55,7 +56,10 @@ export const sqliteEpochCandidateStore = (options: SqliteFileOptions) =>
     EpochCandidateStore,
     Effect.gen(function* () {
       const genesis = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const publisher = keyId((yield* DeviceIdentity).signer.publicKey.toBytes());
+      const deviceId = yield* Effect.fromResult(
+        Bytes.deviceId((yield* DeviceIdentity).ledgerSigner?.deviceId)
+      ).pipe(Effect.mapError(() => fail('corrupt')));
+      const publisher = keyId(deviceId.toBytes());
       const db = yield* openSqliteStore({
         ...options,
         applicationId: APPLICATION_ID,
