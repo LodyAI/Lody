@@ -1,9 +1,18 @@
 // @vitest-environment jsdom
+import { createStore, Provider } from 'jotai';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeAccountPairingRequestState, E2eeWorkspaceRuntime } from '@lody/platform';
+import { e2eeRecoveryVaultEnabledAtom } from '../src/atoms/settings';
+import { formatE2eeApprovalTime } from '../src/components/e2ee/e2ee-device-note';
 import { E2eeAddPhoneNotice } from '../src/components/e2ee-add-phone-notice';
+import { E2eeRecoveryNotice } from '../src/components/e2ee-recovery-notice';
+import {
+  E2eeRecoveryHostContext,
+  type RecoveryPlan,
+  type RecoveryPort,
+} from '../src/components/settings/e2ee/recovery-port';
 import { E2eeAddPhoneDialog } from '../src/components/pages/e2ee-add-phone';
 import {
   E2eeAutomaticPairingInbox,
@@ -116,6 +125,75 @@ describe('computer: add a phone', () => {
     await show(host, false);
     await tick();
     expect(host.declined).toEqual([]);
+  });
+
+  it('shows what the phone says it is and when it asked, and notes exactly that on Allow', async () => {
+    const host = approverHost();
+    const [alpha, beta] = preview.workspaces;
+    host.request = {
+      ...preview,
+      deviceName: 'iPhone 16 Pro\u202e · iOS 26.1\n',
+      workspaces: [
+        { ...alpha!, deviceId: 'a1'.repeat(32) },
+        { ...beta!, deviceId: 'b2'.repeat(32), admitted: true },
+      ],
+    };
+    await show(host);
+    await tick();
+    expect(find('e2ee-add-phone-device')!.textContent).toBe('iPhone 16 Pro · iOS 26.1');
+    expect(document.body.textContent).toContain('e2ee.addPhone.confirm.device');
+    expect(find('e2ee-add-phone-requested')!.textContent).toContain(
+      formatE2eeApprovalTime(NOW, undefined)
+    );
+    expect(localStorage).toHaveLength(0);
+    const allowedAt = Date.now();
+    await click('e2ee-add-phone-allow');
+    const notes = () =>
+      Object.entries({ ...localStorage }).map(([key, value]) => [key, JSON.parse(String(value))]);
+    expect(notes()).toEqual([
+      [
+        expect.stringContaining('a1'.repeat(32)),
+        { label: 'iPhone 16 Pro · iOS 26.1', at: allowedAt },
+      ],
+    ]);
+  });
+
+  it('keeps the first approval time when only delivery is retried', async () => {
+    const host = approverHost();
+    host.request = {
+      ...preview,
+      workspaces: preview.workspaces.map((item, index) => ({
+        ...item,
+        deviceId: ['a1', 'b2', 'c3'][index]!.repeat(32),
+      })),
+    };
+    const approve = host.runtime.approveAccountPairing!;
+    let outcome = 'not-admitted' as 'not-admitted' | 'awaiting-delivery';
+    host.runtime.approveAccountPairing = async (input) => {
+      const result = await approve(input);
+      return {
+        workspaces: result.workspaces.map((item, index) =>
+          index === 1 ? { ...item, outcome } : { ...item, outcome: 'awaiting-delivery' as const }
+        ),
+      };
+    };
+    const times = () =>
+      Object.keys({ ...localStorage })
+        .sort()
+        .map((key) => JSON.parse(localStorage.getItem(key)!).at);
+    await show(host);
+    await tick();
+    const first = Date.now();
+    await click('e2ee-add-phone-allow');
+    expect(times()).toEqual([first, first]);
+    await tick(60_000);
+    outcome = 'awaiting-delivery';
+    const second = Date.now();
+    await click('e2ee-add-phone-retry');
+    expect(times()).toEqual([first, second]);
+    await tick(60_000);
+    await click('e2ee-add-phone-retry');
+    expect(times()).toEqual([first, second]);
   });
 
   it('refuses the phone on request and signs nothing', async () => {
@@ -437,6 +515,67 @@ describe('phone: scan to join', () => {
     expect(phase()).toBe('scan');
   });
 
+  it('keeps its announcement until a request arrived, however late the retry', async () => {
+    const host = phoneHost();
+    await show(host);
+    const send = host.runtime.requestAccountPairing!;
+    let arrive = () => {};
+    host.failure = new TypeError('Failed to fetch');
+    await scan();
+    expect(phase()).toBe('failed');
+    await tick(45_000);
+    expect(host.withdrawn).toEqual([]);
+    host.failure = null;
+    host.runtime.requestAccountPairing = async (input) => {
+      await new Promise<void>((resolve) => (arrive = resolve));
+      return send(input);
+    };
+    await click('e2ee-scan-join-retry');
+    await tick(20_000);
+    expect(phase()).toBe('submitting');
+    expect(host.withdrawn).toEqual([]);
+    await act(async () => arrive());
+    await tick(0);
+    expect(phase()).toBe('waiting');
+    expect(host.withdrawn).toEqual(['w1', 'w2']);
+  });
+
+  it.each(['closes', 'leaves the page'])(
+    'withdraws its announcement once when the person %s before the request arrived',
+    async (how) => {
+      const host = phoneHost();
+      const giveUp = () => (how === 'closes' ? show(host, false) : render(null));
+      await show(host);
+      await giveUp();
+      await tick(0);
+      // Nothing was sent: the phone's own code is still good.
+      expect(host.withdrawn).toEqual([]);
+      await show(host);
+      host.failure = new TypeError('Failed to fetch');
+      await scan();
+      await giveUp();
+      await tick(0);
+      expect(host.withdrawn).toEqual(['w1', 'w2']);
+      host.failure = null;
+      const send = host.runtime.requestAccountPairing!;
+      let arrive = () => {};
+      host.runtime.requestAccountPairing = async (input) => {
+        await new Promise<void>((resolve) => (arrive = resolve));
+        return send(input);
+      };
+      await show(host);
+      await scan();
+      await giveUp();
+      await tick(0);
+      expect(host.withdrawn).toHaveLength(4);
+      // A late arrival is cancelled and must not withdraw what the page announced since.
+      await act(async () => arrive());
+      await tick(0);
+      expect(host.cancelled.at(-1)).toEqual({ expectedLookupId: LOOKUP });
+      expect(host.withdrawn).toHaveLength(4);
+    }
+  );
+
   it('reopening after a cancel scans again instead of reporting the cancelled code', async () => {
     const host = phoneHost();
     await show(host);
@@ -546,8 +685,15 @@ describe('phone: scan to join', () => {
     );
     await tick(0);
     await click('e2ee-scan-join');
+    let withdrawn = () => {};
+    host.runtime.cancelAutomaticPairing = () =>
+      new Promise<void>((resolve) => (withdrawn = resolve));
     await scan();
     await click('e2ee-scan-join-cancel');
+    await tick();
+    // A new announcement never races the withdrawal of the old one.
+    expect(host.started).toBe(1);
+    await act(async () => withdrawn());
     await tick();
     expect(host.cancelled).toEqual([{ expectedLookupId: LOOKUP }]);
     expect(host.started).toBeGreaterThan(1);
@@ -607,6 +753,32 @@ describe("computer: a phone's own request arrives first", () => {
     expect(host.approved).toEqual([]);
     await click('e2ee-add-phone-allow');
     expect(host.approved).toEqual([['w1', 'w2']]);
+  });
+
+  it.each(['iPhone 16 Pro · iOS 26.1', 'Pixel 9 · Android 16', 'Safari · iPadOS'])(
+    'recognises %s as a device that scans, and shows its name cleaned',
+    async (name) => {
+      await show(inboxHost(`${name}\u202e`));
+      expect(dialog()!.dataset.phase).toBe('showing');
+      expect(dialog()!.textContent).toContain(JSON.stringify({ device: name, workspace: 'Alpha' }));
+    }
+  );
+
+  it('takes a late request while the phone is still announced, in one window', async () => {
+    const host = inboxHost('Lody iOS');
+    await show(host);
+    await tick(90_000);
+    host.request = preview;
+    await tick();
+    expect(dialog()!.dataset.phase).toBe('confirm');
+    await click('e2ee-add-phone-allow');
+    expect(dialog()!.dataset.phase).toBe('done');
+    await click('e2ee-add-phone-finish');
+    // The withdrawal may reach this computer later, or never.
+    await tick(30_000);
+    expect(dialog()).toBeNull();
+    expect(find('e2ee-approval-code')).toBeNull();
+    expect(host.approved).toHaveLength(1);
   });
 
   it('closes once the phone stopped asking and nothing arrived under the code', async () => {
@@ -700,6 +872,38 @@ describe('prompt inside the workspace', () => {
       </ForceDesktopLayoutProvider>
     );
     expect(find('e2ee-add-phone-notice')).toBeNull();
+  });
+  it.each([
+    ['no backup exists', 'missing'],
+    ['the backup cannot be read', 'unreadable'],
+  ])('never shows beside the recovery reminder when %s', async (_, outcome) => {
+    const host = approverHost();
+    const plan = Promise.withResolvers<RecoveryPlan>();
+    const port = { plan: () => plan.promise } as unknown as RecoveryPort;
+    const store = createStore();
+    store.set(e2eeRecoveryVaultEnabledAtom, true);
+    offerAddPhonePrompt(localStorage, 'a1', 'w1');
+    await render(
+      <Provider store={store}>
+        <E2eeRecoveryHostContext.Provider value={{ port }}>
+          <E2eeRecoveryNotice workspaceId="w1" accountId="a1" onSetup={() => {}}>
+            {notice(host, 0)}
+          </E2eeRecoveryNotice>
+        </E2eeRecoveryHostContext.Provider>
+      </Provider>
+    );
+    const prompts = () =>
+      ['e2ee-chat-recovery-notice', 'e2ee-add-phone-notice'].filter((id) => find(id));
+    expect(prompts()).toEqual([]);
+    await act(async () => {
+      if (outcome === 'unreadable') plan.reject(new Error('offline'));
+      else plan.resolve({ hasVault: false, covered: [], methods: [] } as unknown as RecoveryPlan);
+    });
+    if (outcome === 'missing') {
+      expect(prompts()).toEqual(['e2ee-chat-recovery-notice']);
+      await click('e2ee-chat-recovery-dismiss');
+    }
+    expect(prompts()).toEqual(['e2ee-add-phone-notice']);
   });
   it('is finished once a phone was added', async () => {
     const host = approverHost();

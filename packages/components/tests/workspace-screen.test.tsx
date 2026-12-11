@@ -378,7 +378,7 @@ describe('WorkspaceScreen write recovery', () => {
     expect(errorToast).not.toHaveBeenCalled();
   });
 
-  it('opens encrypted workspace control with hash routing without leaving the desktop document', async () => {
+  it('opens an encrypted workspace with hash routing without leaving the desktop document', async () => {
     vi.restoreAllMocks();
     const platform = encryptionAwarePlatform(
       { id: 'workspace-e', name: 'Vault', slug: 'vault', contentMode: 'e2ee' },
@@ -409,8 +409,8 @@ describe('WorkspaceScreen write recovery', () => {
         }),
         createRoute({
           getParentRoute: () => rootRoute,
-          path: '/workspace/e2ee/$workspaceId',
-          component: () => <div>Encrypted workspace control</div>,
+          path: '/$workspaceName/chat',
+          component: () => <div>Encrypted workspace chat</div>,
         }),
       ]),
     });
@@ -431,8 +431,8 @@ describe('WorkspaceScreen write recovery', () => {
       await router.load();
     });
     expect(window.location.pathname).toBe(pathname);
-    expect(window.location.hash).toBe('#/workspace/e2ee/workspace-e');
-    expect(container.textContent).toContain('Encrypted workspace control');
+    expect(window.location.hash).toBe('#/vault/chat');
+    expect(container.textContent).toContain('Encrypted workspace chat');
     expect(onNext).not.toHaveBeenCalled();
     router.history.destroy();
     window.location.hash = '';

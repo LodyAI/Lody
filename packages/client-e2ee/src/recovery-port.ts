@@ -91,7 +91,7 @@ const setupResult = (row: RecoveryWorkspaceResult | undefined) =>
     : { outcome: row?.outcome ?? 'Failed', recoverable: false };
 
 /**
- * The encryption console's recovery port over the shared per-workspace engine, for
+ * The encryption settings' recovery port over the shared per-workspace engine, for
  * browser-shaped hosts. The adapter owns the unlock: the recovery file is read here
  * and wiped after the command, and only outcomes, names and IDs are returned. File
  * replacement is not offered (the engine has none); creation needs the host's `saveFile`.

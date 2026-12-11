@@ -1247,6 +1247,173 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(refreshes).toBe(before + 1);
   });
 
+  it('keeps an open encrypted workspace through network loss and every online edge', async () => {
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    let reachable = true;
+    const readers = new Set<string>();
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => {
+        readers.add('window');
+        return status;
+      },
+      status: async () => status,
+      refresh: async () => {
+        if (!reachable) throw new Error('synthetic network unavailable');
+        return status;
+      },
+      close: async () => {
+        readers.clear();
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    await render();
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    for (const online of [false, true]) {
+      reachable = online;
+      await act(async () => window.dispatchEvent(new Event('offline')));
+      await act(async () => window.dispatchEvent(new Event('online')));
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      expect(store.get(runtimeInitializingAtom)).toBe(false);
+    }
+    expect(store.get(workspaceRuntimeInitFailureAtom)).toBeNull();
+    expect(prepared.disposed).toBe(false);
+    expect(readers).toEqual(new Set(['window']));
+  });
+
+  it('applies a revocation made during an offline open once the same account signs in again', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    ordinaryCloud();
+    retainWorkspaceModeProof(
+      localStorage,
+      'local:user',
+      'local',
+      encryptedDescriptor('local:workspace')
+    );
+    environment.session.set({ status: 'loading', localAccountId: 'local:user' });
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      length: 1,
+      headHash: '33'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    let revoked = false;
+    let watching = false;
+    const signedIn = () => environment.session.get().status === 'authenticated';
+    environment.e2eeWorkspaces!.subscribeLedgerHead = () => {
+      if (!signedIn()) throw new Error('synthetic authentication required');
+      watching = true;
+      return () => {
+        watching = false;
+      };
+    };
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => status,
+      status: async () => status,
+      refresh: async () => {
+        if (!signedIn()) throw new Error('synthetic network unavailable');
+        if (revoked) throw new Error('e2ee_device_revoked');
+        return status;
+      },
+      close: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+    await render();
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(watching).toBe(false);
+
+    await act(async () =>
+      environment.session.set({ status: 'authenticated', user: { id: 'local:user' } })
+    );
+    expect(watching).toBe(true);
+    expect(store.get(runtimeAtom)).toBe(prepared);
+
+    await act(async () =>
+      environment.session.set({ status: 'loading', localAccountId: 'local:user' })
+    );
+    await act(async () => window.dispatchEvent(new Event('online')));
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    revoked = true;
+    await act(async () =>
+      environment.session.set({ status: 'authenticated', user: { id: 'local:user' } })
+    );
+    expect(store.get(runtimeAtom)).toBeNull();
+    expect(prepared.disposed).toBe(true);
+    expect(watching).toBe(false);
+    expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
+      errorType: 'e2ee_device_revoked',
+      workspaceId: 'local:workspace',
+    });
+    await resumeEncryptedWorkspaceCleanup({
+      accountId: 'local:user',
+      workspaceId: 'local:workspace',
+      windowId: 'test-window',
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+    });
+  });
+
+  it.each(['before', 'after'] as const)(
+    'retries a workspace this device could not open offline when login settles %s React observes the refusal',
+    async (order) => {
+      ordinaryCloud();
+      retainWorkspaceModeProof(
+        localStorage,
+        'local:user',
+        'local',
+        encryptedDescriptor('local:workspace')
+      );
+      environment.session.set({ status: 'loading', localAccountId: 'local:user' });
+      const status = {
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
+      const login = () =>
+        environment.session.set({ status: 'authenticated', user: { id: 'local:user' } });
+      const refusal = Promise.withResolvers<never>();
+      const refuse = () =>
+        refusal.reject(
+          Object.assign(new Error('offline'), { _tag: 'PersonalHostError', code: 'network' })
+        );
+      environment.e2eeWorkspaces!.runtime = {
+        open: async () =>
+          environment.session.get().status === 'authenticated' ? status : refusal.promise,
+        status: async () => status,
+        refresh: async () => status,
+        close: async () => {},
+      } as unknown as E2eeWorkspaceRuntime;
+      await render();
+      expect(store.get(runtimeAtom)).toBeNull();
+      if (order === 'after') {
+        await act(async () => refuse());
+        expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({ awaitingLogin: true });
+        expect(createWorkspaceRuntime).not.toHaveBeenCalled();
+        await act(async () => login());
+      } else {
+        await act(async () => {
+          refuse();
+          await vi.waitUntil(() => store.get(workspaceRuntimeInitFailureAtom) !== null);
+          login();
+        });
+      }
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      expect(store.get(workspaceRuntimeInitFailureAtom)).toBeNull();
+    }
+  );
+
   it('binds the protected reader to its authenticated account and releases only that lease', async () => {
     ordinaryCloud();
     listEncrypted();

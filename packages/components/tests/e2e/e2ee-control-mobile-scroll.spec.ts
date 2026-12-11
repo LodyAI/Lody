@@ -67,10 +67,13 @@ test('the encrypted workspace control page scrolls inside the phone shell', asyn
   browserName,
 }) => {
   test.skip(browserName !== 'chromium', 'safe-area emulation is Chromium-only');
-  await openInPhoneShell(page, 'pages-encryptedworkspace--team-history-ready-to-open');
+  // A phone on its side: the page no longer fits and must scroll to its end.
+  await openInPhoneShell(page, 'pages-encryptedworkspace--team-history-ready-to-open', {
+    width: 844,
+    height: 390,
+  });
   await expect(page.getByTestId('e2ee-workspace-control')).toBeVisible();
   await expectHittable(page, /Open workspace/);
-  // The ledger runs past the fold on a phone; the page must still reach its end.
   const tall = await page
     .locator('main')
     .first()

@@ -5,14 +5,24 @@ import {
   importLegacyRoom,
   isLegacyRoomPublished,
   isNativeEncryptedWorkspaceEnabled,
+  isNativeRoostRepoClient,
   isNativeWorkspaceMetaEnabled,
   nativeRepoDataDir,
+  nativeSupportsRoost,
   readLegacyBacklogProgress,
   resetLegacyBacklogProgress,
   settleLegacyBacklogItem,
   nativeRemoteReady,
   pullNativeRooms
 } from '@lody/shared/node/native-repo'
+import { RepoRoostNativeClient } from '@lody/shared/node/native-roost-client'
+import {
+  createNativeRoostSessionHandle,
+  loadOrCreateNativeRoostDesktopSeed,
+  type NativeRoostSessionHandle
+} from '@lody/shared/node/native-roost-session'
+import type { PermissionOutcome, SessionId, WorkspaceId } from '@lody/shared'
+import type { SessionTurn } from '@lody/shared/session-data'
 import {
   finishPendingNativeWipes,
   nativeEncryptedPendingUpload,
@@ -80,6 +90,7 @@ import {
   NativeFlockCommitSchema,
   NativeFlockOpenSchema,
   fileIndexSessionDocId,
+  getSessionRoomId,
   isNativeFileIndexFlockDocId,
   isNativeFlockDocId,
   isNativePreviewCommentDocId,
@@ -87,7 +98,20 @@ import {
   isNativeSharedShortcutRoom,
   isNativeShortcutDocId,
   NATIVE_FILE_INDEX_CHANNEL,
+  NATIVE_ROOST_CHANNEL,
   NativeFileIndexObserveSchema,
+  NativeRoostAcceptUserTurnSchema,
+  NativeRoostCompareTurnOrderSchema,
+  NativeRoostLookupUserTurnSchema,
+  NativeRoostObserveSchema,
+  NativeRoostReadPageSchema,
+  NativeRoostReadTurnOutputSchema,
+  NativeRoostReadTurnsSchema,
+  NativeRoostReplaceTurnSchema,
+  NativeRoostRespondPermissionSchema,
+  NativeRoostSessionSchema,
+  NativeRoostSupportedSchema,
+  NativeRoostSyncSchema,
   isNativeShortcutFlockDocId,
   isNativeTodayDocId,
   NativeShortcutHandoffAckSchema,
@@ -240,6 +264,94 @@ async function admitDoc(
   }
   check()
   return access
+}
+
+/** Admission for a Roost session: enforces session read/write rules and verifies Roost backend. */
+async function admitRoostSession(
+  workspaceId: string,
+  sessionId: string,
+  mode: 'read' | 'write',
+  check: () => void
+) {
+  const docId = getSessionRoomId(sessionId as SessionId)
+  if (!isNativeSessionDocId(docId)) throw new Error('native_meta_scope_denied')
+  const access = await admit(workspaceId)
+  check()
+  if (mode === 'write') assertNativeWriteAllowed(access)
+  const meta = await workspaceMeta(workspaceId, check)
+  check()
+  const row = await meta.readDoc(docId)
+  check()
+  const backend = (row?.meta as { historyBackend?: unknown } | undefined)?.historyBackend
+  if (row && !row.deleted && backend === 'roost') {
+    if (access) {
+      await authorizeNativeSessionAccess(access, meta, workspaceId, docId, mode)
+      check()
+    }
+    return access
+  }
+  if (row && !row.deleted && backend === 'loro') {
+    if (access) {
+      await authorizeNativeSessionAccess(access, meta, workspaceId, docId, mode)
+      check()
+    }
+    throw new Error('native_roost_session_mismatch')
+  }
+  const localFresh = await meta.readDocFresh(docId)
+  check()
+  const localBackend = (localFresh?.meta as { historyBackend?: unknown } | undefined)
+    ?.historyBackend
+  if (localFresh && !localFresh.deleted && localBackend === 'roost') {
+    if (access) {
+      await authorizeNativeSessionAccess(access, meta, workspaceId, docId, mode, localFresh)
+      check()
+    }
+    return access
+  }
+  if (localFresh && !localFresh.deleted && localBackend === 'loro') {
+    if (access) {
+      await authorizeNativeSessionAccess(access, meta, workspaceId, docId, mode, localFresh)
+      check()
+    }
+    throw new Error('native_roost_session_mismatch')
+  }
+  if (!access) {
+    throw new Error('native_roost_session_mismatch')
+  }
+  if (access.kind !== 'cloud' && access.upgradeRequired) {
+    throw new Error('e2ee_upgrade_required')
+  }
+  const { client } = await connect()
+  check()
+  const metaPulled = await pullNativeRooms(client, workspaceId, [{ kind: 'meta', id: 'meta' }])
+  check()
+  if (!metaPulled) throw new Error('native_roost_meta_unpulled')
+  const fresh = await meta.readDocFresh(docId)
+  check()
+  if (!fresh || fresh.deleted) throw new Error('native_roost_session_mismatch')
+  await authorizeNativeSessionAccess(access, meta, workspaceId, docId, mode, fresh)
+  check()
+  if ((fresh.meta as { historyBackend?: unknown } | undefined)?.historyBackend === 'roost') {
+    return access
+  }
+  throw new Error('native_roost_session_mismatch')
+}
+
+function translateRoostIpcError(error: unknown): never {
+  if (error instanceof Error) {
+    if (error.name === 'StoreError') {
+      const code = (error as Error & { code?: unknown }).code
+      if (code === 'conflict') throw new Error(`native_roost_conflict: ${error.message}`)
+      if (code === 'invalid') throw new Error(`native_roost_invalid: ${error.message}`)
+      if (code === 'unauthorized') throw new Error(`native_roost_unauthorized: ${error.message}`)
+      if (code === 'sealed') throw new Error(`native_roost_sealed: ${error.message}`)
+      if (code === 'closed') throw new Error(`native_roost_closed: ${error.message}`)
+    }
+    if (error.name === 'RoostCloudHistoryTransportError') {
+      throw new Error(`native_roost_transport_unavailable: ${error.message}`)
+    }
+  }
+  throw error
 }
 
 /** A renderer never holds or writes a file index replica: it reads through `observeFileIndex`. */
@@ -421,6 +533,31 @@ function releaseBacklogClaimsForWorkspace(workspaceId: string) {
   }
 }
 
+function closeRoostWorkspace(workspaceId: string) {
+  for (const [key, entry] of [...roostSessions]) {
+    if (key.startsWith(`${workspaceId}\0`)) {
+      roostSessions.delete(key)
+      try {
+        entry.handle.close()
+      } catch {}
+    }
+  }
+  for (const [key, clientPromise] of [...roostClients]) {
+    if (key.startsWith(`${workspaceId}\0`)) {
+      roostClients.delete(key)
+      void clientPromise.then((adapter) => adapter.closeAsync()).catch(() => {})
+    }
+  }
+  const activeScopes = new Set<string>()
+  for (const key of roostClients.keys()) {
+    activeScopes.add(key.slice(key.indexOf('\0') + 1))
+  }
+  for (const key of [...roostSeeds.keys()]) {
+    const scope = key.slice(key.indexOf('\0') + 1)
+    if (!activeScopes.has(scope)) roostSeeds.delete(key)
+  }
+}
+
 /** Window-owned views and the access fence. */
 const views = createNativeViews<WebContents>()
 onNativeAccessLost((workspaceId) => {
@@ -431,6 +568,7 @@ onNativeAccessLost((workspaceId) => {
   void Promise.resolve(existingMeta?.close()).catch(() => {})
   for (const key of remoteDocs.keys())
     if (key.startsWith(`${workspaceId}\0`)) remoteDocs.delete(key)
+  closeRoostWorkspace(workspaceId)
 })
 const senderStates = new WeakMap<
   WebContents,
@@ -1275,6 +1413,186 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     }
     return { enabled: nextEnabled }
   }
+
+  /** Whether the connected native engine host serves Roost streams (`roost_v04` + `roost_sync`). */
+  @IpcMethod()
+  async roostSupported(input: unknown) {
+    const { workspaceId } = NativeRoostSupportedSchema.parse(input)
+    const { isAlive } = viewOwner(workspaceId)
+    return views.fenced(
+      workspaceId,
+      async (check) => {
+        await admit(workspaceId)
+        check()
+        const { client } = await connect()
+        check()
+        return await nativeSupportsRoost(client)
+      },
+      isAlive
+    )
+  }
+
+  /** Live change observation of one admitted Roost session directly from the native engine. */
+  @IpcMethod()
+  async roostObserve(input: unknown) {
+    const { workspaceId, sessionId, observationId } = NativeRoostObserveSchema.parse(input)
+    const { sender, isAlive } = viewOwner(workspaceId)
+    const generation = views.generation(workspaceId)
+    const check = makeViewCheck(workspaceId, generation, isAlive)
+    const access = await admitRoostSession(workspaceId, sessionId, 'read', check)
+    const accountScope = access?.accountId
+    try {
+      await views.establish({
+        owner: sender,
+        workspaceId,
+        generation,
+        observationId,
+        bucket: 'roost',
+        limit: 64,
+        isOwnerAlive: isAlive,
+        start: async () => {
+          check()
+          const entry = await acquireRoostSession(workspaceId, sessionId, accountScope, check)
+          try {
+            check()
+            const observation = entry.handle.observe((change) => {
+              sendEvent(sender, NATIVE_ROOST_CHANNEL, { observationId, change })
+            })
+            return {
+              release: (reason) => {
+                observation.close()
+                if (entry.inFlight === 0 && roostSessions.size > MAX_CACHED_ROOST_SESSIONS) {
+                  evictIdleRoostSessions(MAX_CACHED_ROOST_SESSIONS)
+                }
+                if (reason === 'invalidated') {
+                  sendEvent(sender, NATIVE_ROOST_CHANNEL, { observationId, invalidated: true })
+                }
+              },
+              ready: observation.ready,
+              value: undefined
+            }
+          } finally {
+            releaseRoostSession(entry)
+          }
+        }
+      })
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.name === 'StoreError' || error.message === 'native_roost_closed')
+      ) {
+        check()
+      }
+      translateRoostIpcError(error)
+    }
+  }
+
+  @IpcMethod()
+  async roostReadPage(input: unknown) {
+    const { workspaceId, sessionId, direction, cursor, limit } =
+      NativeRoostReadPageSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) =>
+      session.readPage({ direction, ...(cursor ? { cursor } : {}), limit })
+    )
+  }
+
+  @IpcMethod()
+  async roostReadTurns(input: unknown) {
+    const { workspaceId, sessionId, turnIds } = NativeRoostReadTurnsSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) => session.readTurns(turnIds))
+  }
+
+  @IpcMethod()
+  async roostReadSnapshot(input: unknown) {
+    const { workspaceId, sessionId } = NativeRoostSessionSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) => session.readSnapshot())
+  }
+
+  @IpcMethod()
+  async roostReadMetadata(input: unknown) {
+    const { workspaceId, sessionId } = NativeRoostSessionSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) => session.readMetadata())
+  }
+
+  @IpcMethod()
+  async roostCount(input: unknown) {
+    const { workspaceId, sessionId } = NativeRoostSessionSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) => session.count())
+  }
+
+  @IpcMethod()
+  async roostCompareTurnOrder(input: unknown) {
+    const { workspaceId, sessionId, leftTurnId, rightTurnId } =
+      NativeRoostCompareTurnOrderSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) =>
+      session.compareTurnOrder(leftTurnId, rightTurnId)
+    )
+  }
+
+  @IpcMethod()
+  async roostReadTurnOutput(input: unknown) {
+    const { workspaceId, sessionId, userTurnId } = NativeRoostReadTurnOutputSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) =>
+      session.readTurnOutput(userTurnId)
+    )
+  }
+
+  @IpcMethod()
+  async roostAcceptUserTurn(input: unknown) {
+    const { workspaceId, sessionId, entry } = NativeRoostAcceptUserTurnSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'write', async (session, access, check) => {
+      const userId = access?.accountId ?? (await readLocalPlatformSnapshot())?.userId
+      if (!userId) throw new Error('native_meta_scope_denied')
+      check()
+      return await session.acceptUserTurn(entry as SessionTurn, { expectedUserId: userId })
+    })
+  }
+
+  @IpcMethod()
+  async roostLookupUserTurn(input: unknown) {
+    const { workspaceId, sessionId, entry } = NativeRoostLookupUserTurnSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) =>
+      session.lookupUserTurn(entry as SessionTurn)
+    )
+  }
+
+  @IpcMethod()
+  async roostReplaceTurn(input: unknown) {
+    const { workspaceId, sessionId, turnId, turn } = NativeRoostReplaceTurnSchema.parse(input)
+    await withRoostSession(workspaceId, sessionId, 'write', (session) =>
+      session.replaceTurn(turnId, turn as SessionTurn)
+    )
+  }
+
+  @IpcMethod()
+  async roostRespondPermission(input: unknown) {
+    const { workspaceId, sessionId, requestId, outcome, turnId } =
+      NativeRoostRespondPermissionSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'write', (session) =>
+      session.respondPermission(
+        requestId,
+        outcome as PermissionOutcome,
+        turnId ? { turnId } : undefined
+      )
+    )
+  }
+
+  @IpcMethod()
+  async roostSync(input: unknown) {
+    const { workspaceId, sessionId, pullOnly, timeoutMs } = NativeRoostSyncSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) =>
+      session.sync({
+        ...(pullOnly !== undefined ? { pullOnly } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {})
+      })
+    )
+  }
+
+  @IpcMethod()
+  async roostSyncState(input: unknown) {
+    const { workspaceId, sessionId } = NativeRoostSessionSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'read', (session) => session.getSyncState())
+  }
 }
 
 /** One port per document on main's shared connection. */
@@ -1291,4 +1609,164 @@ async function remoteDoc(workspaceId: string, docId: string, check: () => void) 
     remoteDocs.set(key, port)
   }
   return port
+}
+
+const roostSeeds = new Map<string, Promise<Uint8Array>>()
+function desktopRoostSeed(dataDir: string, accountScope?: string): Promise<Uint8Array> {
+  const key = `${dataDir}\0${accountScope ?? ''}`
+  let seed = roostSeeds.get(key)
+  if (!seed) {
+    seed = loadOrCreateNativeRoostDesktopSeed(dataDir, accountScope)
+    roostSeeds.set(key, seed)
+    seed.catch(() => {
+      if (roostSeeds.get(key) === seed) roostSeeds.delete(key)
+    })
+  }
+  return seed
+}
+
+const roostClients = new Map<string, Promise<RepoRoostNativeClient>>()
+function roostClient(
+  workspaceId: string,
+  accountScope: string | undefined,
+  check: () => void
+): Promise<RepoRoostNativeClient> {
+  check()
+  const clientKey = `${workspaceId}\0${accountScope ?? ''}`
+  let pending = roostClients.get(clientKey)
+  if (!pending) {
+    const generation = views.generation(workspaceId)
+    const workspaceCheck = () => views.check(workspaceId, generation)
+    let created!: Promise<RepoRoostNativeClient>
+    created = (async () => {
+      const { client, dataDir } = await connect()
+      workspaceCheck()
+      if (!isNativeRoostRepoClient(client) || !(await nativeSupportsRoost(client))) {
+        throw new Error('native_roost_unsupported')
+      }
+      const seed = await desktopRoostSeed(dataDir, accountScope)
+      workspaceCheck()
+      const adapter = new RepoRoostNativeClient(client, workspaceId, seed)
+      try {
+        workspaceCheck()
+        if (roostClients.get(clientKey) !== created) {
+          throw new Error('native_roost_closed')
+        }
+      } catch (error) {
+        if (roostClients.get(clientKey) === created) roostClients.delete(clientKey)
+        await adapter.closeAsync().catch(() => {})
+        throw error
+      }
+      return adapter
+    })()
+    roostClients.set(clientKey, created)
+    created.catch(() => {
+      if (roostClients.get(clientKey) === created) roostClients.delete(clientKey)
+    })
+    pending = created
+  }
+  return pending
+}
+
+/** Bounded LRU cache of native Roost session handles per (workspaceId, accountScope, sessionId). */
+const MAX_CACHED_ROOST_SESSIONS = 128
+type CachedRoostSession = {
+  readonly clientPromise: Promise<RepoRoostNativeClient>
+  readonly handle: NativeRoostSessionHandle
+  inFlight: number
+}
+const roostSessions = new Map<string, CachedRoostSession>()
+function evictIdleRoostSessions(maxSize: number) {
+  if (roostSessions.size <= maxSize) return
+  for (const [entryKey, entry] of [...roostSessions]) {
+    if (roostSessions.size <= maxSize) break
+    if (entry.inFlight > 0 || entry.handle.activeObserverCount() > 0) continue
+    roostSessions.delete(entryKey)
+    try {
+      entry.handle.close()
+    } catch {}
+  }
+}
+function releaseRoostSession(entry: CachedRoostSession) {
+  entry.inFlight -= 1
+  if (entry.inFlight === 0 && roostSessions.size > MAX_CACHED_ROOST_SESSIONS) {
+    evictIdleRoostSessions(MAX_CACHED_ROOST_SESSIONS)
+  }
+}
+async function acquireRoostSession(
+  workspaceId: string,
+  sessionId: string,
+  accountScope: string | undefined,
+  check: () => void
+): Promise<CachedRoostSession> {
+  check()
+  const clientKey = `${workspaceId}\0${accountScope ?? ''}`
+  const key = `${workspaceId}\0${accountScope ?? ''}\0${sessionId}`
+  const clientPromise = roostClient(workspaceId, accountScope, check)
+  const adapter = await clientPromise
+  check()
+  if (roostClients.get(clientKey) !== clientPromise || adapter.isClosed()) {
+    if (roostClients.get(clientKey) === clientPromise) roostClients.delete(clientKey)
+    for (const [entryKey, entry] of [...roostSessions]) {
+      if (entryKey.startsWith(`${clientKey}\0`) && entry.clientPromise === clientPromise) {
+        roostSessions.delete(entryKey)
+        try {
+          entry.handle.close()
+        } catch {}
+      }
+    }
+    throw new Error('native_roost_closed')
+  }
+  const existing = roostSessions.get(key)
+  if (existing && existing.clientPromise === clientPromise) {
+    roostSessions.delete(key)
+    roostSessions.set(key, existing)
+    existing.inFlight += 1
+    return existing
+  }
+  if (existing) {
+    roostSessions.delete(key)
+    try {
+      existing.handle.close()
+    } catch {}
+  }
+  evictIdleRoostSessions(MAX_CACHED_ROOST_SESSIONS - 1)
+  const handle = createNativeRoostSessionHandle(
+    adapter,
+    workspaceId as WorkspaceId,
+    sessionId as SessionId
+  )
+  const entry: CachedRoostSession = { clientPromise, handle, inFlight: 1 }
+  roostSessions.set(key, entry)
+  return entry
+}
+function withRoostSession<T>(
+  workspaceId: string,
+  sessionId: string,
+  mode: 'read' | 'write',
+  work: (
+    session: NativeRoostSessionHandle,
+    access: NativeSessionAccess | undefined,
+    check: () => void
+  ) => Promise<T>
+): Promise<T> {
+  const { isAlive } = viewOwner(workspaceId)
+  return views.fenced(
+    workspaceId,
+    async (check) => {
+      const access = await admitRoostSession(workspaceId, sessionId, mode, check)
+      check()
+      const entry = await acquireRoostSession(workspaceId, sessionId, access?.accountId, check)
+      try {
+        check()
+        return await work(entry.handle, access, check)
+      } catch (error) {
+        check()
+        translateRoostIpcError(error)
+      } finally {
+        releaseRoostSession(entry)
+      }
+    },
+    isAlive
+  )
 }

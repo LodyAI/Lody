@@ -8,6 +8,7 @@ Rules bind callers too. [Background](../../../../.agents/docs/components-package
 - Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
 - Remote Roost uses Streams exclusively. Refusal ends access and preserves encrypted replicas and pending writes.
 
+- A sign-out or account switch in any tab withholds this tab's session from every consumer, never the stored login. Store the account snapshot before its token. [Flow](../../../../.agents/docs/e2ee-workspace-bootstrap.md).
 - Markdown caches hold bounded raw ASTs per grammar; clone per use; skip streams.
 
 Organization queries require matching authenticated sessions.

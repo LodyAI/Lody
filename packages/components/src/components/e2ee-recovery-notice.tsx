@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -80,21 +80,26 @@ const styles = stylex.create({
   },
 });
 
-/** Dismissible card on the encrypted chat landing while no recovery backup is verified yet. */
+/** Dismissible card on the encrypted chat landing while no recovery backup is verified yet.
+ * One prompt at a time: `children` is the next prompt, shown only while this one is not. */
 export function E2eeRecoveryNotice({
   workspaceId,
   accountId,
   onSetup,
+  children,
 }: {
   workspaceId: string;
   accountId?: string | null;
   onSetup: () => void;
+  children?: ReactNode;
 }) {
   const { t } = useTranslation();
   const recoveryReady = useWorkspaceRecoveryReady(workspaceId, accountId);
   const [dismissed, setDismissed] = useState(() => readDismissed(accountId, workspaceId));
 
-  if (recoveryReady !== false || dismissed) return null;
+  // Wait for the answer: the next prompt must not appear and then be replaced by this one.
+  if (recoveryReady === 'loading' && !dismissed) return null;
+  if (recoveryReady !== 'missing' || dismissed) return children ?? null;
 
   return (
     <section

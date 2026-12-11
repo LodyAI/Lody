@@ -4,6 +4,8 @@ import { expect, fn, userEvent, within } from 'storybook/test';
 import { useState } from 'react';
 import { E2eeLedgerAudit } from '@/components/pages/e2ee-ledger-audit';
 import { E2eeWorkspaceControlPage } from '@/components/pages/e2ee-workspace-control-page';
+import type { E2eeDeviceNote } from '@lody/shared/e2ee-device-notes';
+import { ledgerOverview } from '@/lib/e2ee-ledger-overview';
 import { appendLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 
 // Synthetic ledger v2 vector signed by fixed test keys. No user history or private device key.
@@ -61,10 +63,6 @@ export const VerifiedLocalGenesis: Story = {
     }),
   },
 };
-// Right after creation on the creating device: the getting-started list leads the overview.
-export const GettingStarted: Story = {
-  args: { ...VerifiedLocalGenesis.args, workspaceName: 'Cipher Lab', recoveryReady: false },
-};
 export const UnconfirmedGenesis: Story = {
   args: {
     history: appendLedgerHistory(null, page, {
@@ -109,6 +107,30 @@ export const TeamHistory: Story = {
     history: vectorHistory(15),
   },
 };
+export const TeamHistoryWithDeviceNotes: Story = {
+  args: {
+    ...TeamHistory.args,
+    workspaceName: 'Cipher Lab',
+    deviceNotes: new Map(
+      ledgerOverview(vectorHistory(15)).events.flatMap(
+        (event, index): [string, E2eeDeviceNote][] => {
+          if (event.type !== 'admitDevice' && event.type !== 'admitMember') return [];
+          const at = Date.UTC(2026, 11, 10, 11, 47 + index);
+          if (event.type === 'admitMember')
+            return [[event.device, { label: 'Chrome · Windows', approvedAt: at }]];
+          return event.kind === 'machine'
+            ? [[event.device, { label: 'build-01 · Ubuntu 24.04.1 LTS' }]]
+            : event.kind === 'personal'
+              ? [[event.device, { label: 'iPhone 16 Pro · iOS 26.1', approvedAt: at }]]
+              : [];
+        }
+      )
+    ),
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-history-toggle'));
+  },
+};
 // A phone that just received its keys: the full team history, ready to open.
 export const TeamHistoryReadyToOpen: Story = {
   args: { ...TeamHistory.args, onOpen: fn() },
@@ -122,13 +144,15 @@ export const OwnerMemberControls: Story = {
     genesisHash: vectorGenesis,
     history: vectorHistory(6, 'synthetic-workspace'),
     ...teamProfiles,
+    workspaceName: 'Cipher Lab',
+    presentation: 'members',
     memberManagement: { actorRole: 'owner', remove: fn(), setRole: fn() },
   },
 };
 
 // The first key update after a member change fails and the retry succeeds.
 export const RemovalKeyUpdateFailed: Story = {
-  args: { ...OwnerMemberControls.args, workspaceName: 'Cipher Lab', initialTab: 'members' },
+  args: { ...OwnerMemberControls.args },
   render: function Render(args) {
     const [history, setHistory] = useState<VerifiedLedgerHistory>(() =>
       vectorHistory(4, 'synthetic-workspace')
@@ -158,6 +182,7 @@ export const RemovalKeyUpdateFailed: Story = {
 const keyReplacement = (rotate: () => Promise<void>): Story['args'] => ({
   ...TeamHistory.args,
   workspaceName: 'Cipher Lab',
+  presentation: 'members',
   history: vectorHistory(10),
   memberManagement: { actorRole: 'owner', remove: fn(), setRole: fn(), rotate },
 });
@@ -189,29 +214,17 @@ export const CustodyIndeterminate: Story = {
   args: { failure: { kind: 'custody-indeterminate', code: 'indeterminate' } },
 };
 
-// The console as Settings opens it: the same frame inside a 1000×760 dialog.
-export const ConsoleInSettings: Story = {
-  args: { ...TeamHistory.args, workspaceName: 'Cipher Lab', presentation: 'modal' },
-  render: (args) => (
-    <div style={{ width: 1000, height: 760, margin: 24, borderRadius: 16, overflow: 'hidden' }}>
-      <E2eeWorkspaceControlPage {...args} />
-    </div>
-  ),
-};
-// A member without administrator permission: same tabs, one sentence instead of controls.
+// A member without administrator permission: one sentence instead of controls.
 export const MemberView: Story = {
   args: {
     ...TeamHistory.args,
     workspaceName: 'Cipher Lab',
     memberRole: 'member',
-    initialTab: 'members',
+    presentation: 'members',
   },
 };
-export const OwnerMembersTab: Story = {
-  args: { ...OwnerMemberControls.args, workspaceName: 'Cipher Lab', initialTab: 'members' },
-};
 export const MemberRemoveConfirm: Story = {
-  args: { ...OwnerMembersTab.args },
+  args: { ...OwnerMemberControls.args },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByTestId('e2ee-member-manage'));
@@ -222,7 +235,7 @@ export const MemberRemoveConfirm: Story = {
 };
 export const OwnershipTransferConfirm: Story = {
   args: {
-    ...OwnerMembersTab.args,
+    ...OwnerMemberControls.args,
     memberManagement: {
       actorRole: 'owner',
       remove: fn(),
@@ -271,10 +284,4 @@ export const LedgerAuditFailed: Story = {
     await userEvent.click(canvas.getByRole('button'));
     await expect(await canvas.findByRole('alert')).toBeVisible();
   },
-};
-export const SecurityCodeTab: Story = {
-  args: { ...TeamHistory.args, workspaceName: 'Cipher Lab', initialTab: 'security' },
-};
-export const MobileMenu: Story = {
-  args: { ...TeamHistory.args, workspaceName: 'Cipher Lab', initialMobileView: 'menu' },
 };

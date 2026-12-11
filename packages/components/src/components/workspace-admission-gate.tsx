@@ -185,7 +185,11 @@ export function WorkspaceAdmissionGate({
         description={t('e2ee.devices.revoked')}
         actionLabel={t('e2ee.devices.pairAgain')}
         onRetry={() =>
-          void navigate({ to: '/workspace/e2ee/$workspaceId', params: { workspaceId } })
+          void navigate({
+            to: '/workspace/e2ee/$workspaceId',
+            params: { workspaceId },
+            search: { blocked: true },
+          })
         }
       />
     );
@@ -213,6 +217,16 @@ export function WorkspaceAdmissionGate({
         description={t('e2ee.failure.wasmUnavailable.body')}
         actionLabel={t('e2ee.lostAccess.back')}
         onRetry={backToWorkspaces}
+      />
+    );
+  if (failure?.workspaceSlug === workspaceName && failure.awaitingLogin)
+    return (
+      <RouteMessage
+        gate={null}
+        testId="workspace-offline-unavailable"
+        title={t('e2ee.mode.offlineUnavailable')}
+        description={t('e2ee.mode.offlineUnavailableHelp')}
+        onRetry={() => retryAdmission((value) => value + 1)}
       />
     );
   if (!platform.e2eeWorkspaces) return children;
@@ -338,6 +352,7 @@ export function WorkspaceAdmissionGate({
       <BootNavigate
         to="/workspace/e2ee/$workspaceId"
         params={{ workspaceId: mode.workspaceId }}
+        search={{ blocked: true }}
         replace
       />
     );
