@@ -5,6 +5,7 @@ mod acp_helpers;
 pub mod actor;
 mod attachments;
 pub mod automation_runner;
+pub mod e2ee_gateway;
 pub mod github_poller;
 mod loro_session_runner;
 pub mod machine_monitor;
@@ -14,12 +15,22 @@ pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
 pub mod schedule_runner;
+pub mod sorbet_bridge;
 pub mod system_effects;
 pub mod workspace;
 mod workspace_bundle;
 
+pub use e2ee_gateway::{
+    AuthorizedRemoteE2eeRequest, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
+    E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
+    UnavailableE2eeWorkspaceTrust,
+};
 pub use github_poller::HttpGithubPollerClient;
 pub use pty::PortablePtyManager;
+pub use sorbet_bridge::{
+    DaemonStoreMirrorSink, SORBET_MIRROR_STAMP_RENEWAL_MS, assert_json_has_no_secret_fields,
+    assert_sorbet_mirror_has_no_secrets, sorbet_rpc_secret_context,
+};
 pub use system_effects::{SystemClock, SystemIdGenerator};
 
 use acp_helpers::{
@@ -118,6 +129,11 @@ pub struct DaemonRuntime {
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
+    push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
+    store_mirror_sink: Arc<DaemonStoreMirrorSink>,
+    store_mirror_sub: Arc<parking_lot::Mutex<Option<lody_agent::StoreMirrorSubscription>>>,
+    e2ee_gateway: Arc<E2eeRemoteRpcGateway>,
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
@@ -167,18 +183,43 @@ impl DaemonRuntime {
             deps.machine_id.0.clone(),
             Arc::clone(&deps.clock),
         ));
+        let deps = Arc::new(deps);
+        let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
+        let data_plane_slot = Arc::new(RwLock::new(None));
+        let push_sink_slot = Arc::new(RwLock::new(None));
+        let store_mirror_sink = Arc::new(DaemonStoreMirrorSink::new(
+            deps.machine_id.clone(),
+            Arc::clone(&deps.clock),
+            Arc::clone(&workspaces),
+            Arc::clone(&data_plane_slot),
+            Arc::clone(&push_sink_slot),
+        ));
+        let e2ee_gateway = Arc::new(E2eeRemoteRpcGateway::new(
+            deps.machine_id.clone(),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.engine),
+            Arc::clone(&data_plane_slot),
+            Arc::new(UnavailableE2eeWorkspaceTrust),
+            Arc::new(lody_agent::UnavailableSorbetControl),
+            Arc::clone(&store_mirror_sink),
+        ));
         Self {
-            deps: Arc::new(deps),
+            deps,
             machine_monitor,
             roost_history,
             attachments,
             workspace_bundle,
             data_plane: None,
+            data_plane_slot,
+            push_sink_slot,
+            store_mirror_sink,
+            store_mirror_sub: Arc::new(parking_lot::Mutex::new(None)),
+            e2ee_gateway,
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
-            workspaces: Arc::new(RwLock::new(FleetWorkspaceTable::default())),
+            workspaces,
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
             owned_tokio,
@@ -223,10 +264,52 @@ impl DaemonRuntime {
             .attach_data_plane(Arc::clone(&data_plane));
         self.workspace_bundle
             .attach_data_plane(Arc::clone(&data_plane));
+        *self.data_plane_slot.write() = Some(Arc::clone(&data_plane));
         let runner = self.build_loro_runner(Arc::clone(&data_plane));
         self.data_plane = Some(data_plane);
         self.loro_runner = Some(runner);
         self
+    }
+
+    pub fn with_sorbet_control(self, sorbet: Arc<dyn lody_agent::SorbetControlPort>) -> Self {
+        self.e2ee_gateway.set_sorbet_control(sorbet);
+        self
+    }
+
+    pub fn with_e2ee_trust(self, trust: Arc<dyn E2eeWorkspaceTrustPort>) -> Self {
+        self.e2ee_gateway.set_trust_port(trust);
+        self
+    }
+
+    pub fn with_e2ee_remote_control(self, enabled: bool) -> Self {
+        self.e2ee_gateway.set_remote_control_enabled(enabled);
+        self
+    }
+
+    pub fn store_mirror_sink(&self) -> &Arc<DaemonStoreMirrorSink> {
+        &self.store_mirror_sink
+    }
+
+    pub fn e2ee_gateway(&self) -> &Arc<E2eeRemoteRpcGateway> {
+        &self.e2ee_gateway
+    }
+
+    pub async fn start_sorbet_store_mirror(&self) -> PortResult<()> {
+        let sorbet = self.e2ee_gateway.sorbet_control();
+        let sink: Arc<dyn lody_agent::StoreMirrorSink> = Arc::clone(&self.store_mirror_sink) as _;
+        let sub = sorbet.subscribe_store_mirror(Arc::clone(&sink)).await?;
+        *self.store_mirror_sub.lock() = Some(sub);
+        if let Some(mirror) = sorbet.read_store_mirror().await? {
+            sink.on_store_mirror_changed(mirror);
+        }
+        Ok(())
+    }
+
+    pub async fn execute_remote_e2ee_rpc_async(
+        &self,
+        request: lody_app::RemoteE2eeRpcEnvelope,
+    ) -> PortResult<Value> {
+        self.e2ee_gateway.authorize_and_execute_async(request).await
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
@@ -588,6 +671,8 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         erase_local_state: bool,
     ) -> PortResult<usize> {
+        self.store_mirror_sink.unregister_workspace(workspace_id);
+        self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
 
         match disposition {
@@ -2126,6 +2211,8 @@ impl DaemonRuntime {
     }
 
     pub async fn shutdown(&self) {
+        *self.store_mirror_sub.lock() = None;
+        self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
             runner.shutdown();
         }
@@ -2742,6 +2829,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
+        *self.push_sink_slot.write() = Some(Arc::clone(&sink));
         self.roost_history.attach_push_sink(Arc::clone(&sink));
         if let Some(runner) = &self.loro_runner {
             runner.set_push_sink(sink);
@@ -2819,5 +2907,25 @@ impl ApplicationService for DaemonRuntime {
 
     fn ids(&self) -> Arc<dyn IdGeneratorPort> {
         Arc::clone(&self.deps.ids)
+    }
+
+    fn execute_remote_e2ee_rpc(
+        &self,
+        request: lody_app::RemoteE2eeRpcEnvelope,
+    ) -> PortResult<Value> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.execute_remote_e2ee_rpc_async(request))
+            });
+        }
+        if let Some(rt) = &self.owned_tokio {
+            return rt.block_on(self.execute_remote_e2ee_rpc_async(request));
+        }
+        Err(PortError::new(
+            PortErrorKind::Internal,
+            "tokio runtime unavailable for remote E2EE RPC",
+        ))
     }
 }

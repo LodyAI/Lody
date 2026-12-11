@@ -1317,5 +1317,7 @@ fn pty_cap_never_exceeds_max_per_session() {
     assert!(pty.list_session_terminals(&sid).is_empty());
 }
 
+#[path = "assumptions/e2ee_sorbet.rs"]
+mod e2ee_sorbet;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;

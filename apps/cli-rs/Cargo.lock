@@ -2493,11 +2493,26 @@ dependencies = [
 name = "lody-conformance"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "flock-rs",
+ "hex",
+ "lody-agent",
+ "lody-app",
+ "lody-core",
+ "lody-engine",
+ "lody-entry",
  "lody-env",
+ "lody-ports",
+ "lody-runtime",
  "lody-scripted-acp",
+ "lody-sqlite",
+ "loro-e2ee-core",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2615,22 +2630,30 @@ dependencies = [
 name = "lody-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "chrono",
+ "flock-rs",
  "hex",
+ "lody-agent",
  "lody-app",
+ "lody-core",
+ "lody-engine",
  "lody-kernel",
  "lody-ports",
  "lody-telemetry",
+ "loro-e2ee-core",
  "parking_lot",
  "portable-pty",
  "reqwest 0.13.5",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "sysinfo",
  "tempfile",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

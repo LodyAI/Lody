@@ -290,3 +290,901 @@ fn runs_live_target_and_optional_differential_conformance_when_configured() {
             .expect("shared LODY_DATA_DIR Node->Rust->Node handoff failed");
     }
 }
+
+#[cfg(unix)]
+mod e2ee_sorbet_ipc_conformance {
+    use async_trait::async_trait;
+    use lody_agent::{
+        SorbetAvailableModel, SorbetControlCommand, SorbetControlPort, SorbetControlResult,
+        SorbetCredentialSummary, SorbetCustomProvider, SorbetCustomProviderProtocol,
+        SorbetHostSettings, SorbetPermissionModeCeiling, SorbetSandboxMode, SorbetStoreMirror,
+        StoreMirrorSink, StoreMirrorSubscription,
+    };
+    use lody_app::{ApplicationService, RemoteE2eeRpcEnvelope};
+    use lody_core::{
+        E2EE_LOCAL_ONLY_METHODS, ExecutionIntentSubject, IntentKind, MACHINE_SHARING_V4_DOMAIN,
+        MACHINE_SHARING_V4_VERSION, MachineSharingHead, MachineSharingHeadStatus,
+        MachineSharingOuterEnvelope, MachineSharingPolicyBody, MachineSharingReadHeadReply,
+        MachineSharingScope, MachineSharingV4, RpcSecretRecipientV2, canonical_intent_digest,
+        encrypt_rpc_secret_v2,
+    };
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_data_plane};
+    use lody_ports::{
+        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
+        AdmittedTurnInput, ArtifactRegistryPort, ClockPort, DataPlaneDelta, DataPlaneRoom,
+        DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort, HistoryTurnRecord,
+        InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineId,
+        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
+        SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
+        SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId,
+        VirtualClock, WorkspaceId, WorktreeLease, WorktreePort,
+    };
+    use lody_runtime::{
+        DaemonDependencies, DaemonRuntime, E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState,
+        InMemoryE2eeWorkspaceTrust, sorbet_rpc_secret_context,
+    };
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::pq_sig::{
+        RND_LEN, composite_sign, derive_control_public_key, derive_device_id,
+        derive_device_p384_key, ed25519_public_key,
+    };
+    use loro_e2ee_core::xwing_hpke::derive_public_key as xwing_derive_pk;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct ConfInbox;
+    impl InboxStorePort for ConfInbox {
+        fn store_name(&self) -> &'static str {
+            "conf"
+        }
+        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+            Ok(AdmissionVerdict::Admitted)
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: SubmissionStage,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ConfHistory;
+    impl HistoryPort for ConfHistory {
+        fn backend_name(&self) -> &'static str {
+            "conf"
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Ok(Vec::new())
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ConfProjects;
+    impl ProjectStorePort for ConfProjects {
+        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
+            Err(PortError::capability_unavailable("projects"))
+        }
+        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct ConfDiffs;
+    impl DiffStorePort for ConfDiffs {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+
+    struct ConfArtifacts(ManagedArtifactSource);
+    impl ArtifactRegistryPort for ConfArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.0
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::capability_unavailable("artifacts"))
+        }
+    }
+
+    struct ConfSession;
+    impl AcpSessionPort for ConfSession {
+        fn acp_session_id(&self) -> &str {
+            "conf"
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ConfAcp;
+    impl AcpLauncherPort for ConfAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Ok(Box::new(ConfSession))
+        }
+    }
+
+    struct ConfWorktree;
+    impl WorktreePort for ConfWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                session_id: sid.clone(),
+                project_id: pid.clone(),
+                branch_name: "main".to_string(),
+                base_branch: base.map(ToOwned::to_owned),
+                worktree_path: root.to_path_buf(),
+            })
+        }
+        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ConfSorbetControl {
+        commands: Mutex<Vec<SorbetControlCommand>>,
+        mirror: Mutex<Option<SorbetStoreMirror>>,
+        sinks: Mutex<Vec<Arc<dyn StoreMirrorSink>>>,
+    }
+
+    impl ConfSorbetControl {
+        fn recorded(&self) -> Vec<SorbetControlCommand> {
+            self.commands.lock().expect("commands").clone()
+        }
+    }
+
+    #[async_trait]
+    impl SorbetControlPort for ConfSorbetControl {
+        async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+            let serialized =
+                serde_json::to_string(&command).expect("serialize SorbetControlCommand");
+            assert!(
+                !serialized.contains("configId") && !serialized.contains("config_id"),
+                "SorbetControlCommand must never carry config_id: {serialized}"
+            );
+            self.commands
+                .lock()
+                .expect("commands")
+                .push(command.clone());
+            match command {
+                SorbetControlCommand::ProvidersCreate { provider } => {
+                    let created = SorbetCustomProvider {
+                        id: "custom-conf-1".to_string(),
+                        name: provider.name,
+                        protocol: provider.protocol,
+                        base_url: provider.base_url,
+                        models: provider.models,
+                    };
+                    let snapshot = SorbetStoreMirror {
+                        credentials: vec![SorbetCredentialSummary {
+                            provider_id: "custom-conf-1".to_string(),
+                            credential_type: "api_key".to_string(),
+                        }],
+                        providers: vec![created.clone()],
+                        models: vec![SorbetAvailableModel {
+                            selector: "custom-conf-1/gpt-5".to_string(),
+                            provider_id: "custom-conf-1".to_string(),
+                            model_id: "gpt-5".to_string(),
+                            display_name: "GPT-5".to_string(),
+                        }],
+                    };
+                    *self.mirror.lock().expect("mirror") = Some(snapshot.clone());
+                    let sinks = self.sinks.lock().expect("sinks").clone();
+                    for sink in sinks {
+                        sink.on_store_mirror_changed(snapshot.clone());
+                    }
+                    Ok(SorbetControlResult::ProvidersCreate { provider: created })
+                }
+                SorbetControlCommand::HostSettingsGet { .. } => {
+                    Ok(SorbetControlResult::HostSettingsGet {
+                        settings: SorbetHostSettings {
+                            sandbox_mode: Some(SorbetSandboxMode::WorkspaceWrite),
+                            permission_mode_ceiling: Some(SorbetPermissionModeCeiling::Auto),
+                            ..Default::default()
+                        },
+                    })
+                }
+                other => Err(PortError::capability_unavailable(&format!(
+                    "unexpected test command: {other:?}"
+                ))),
+            }
+        }
+
+        async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
+            Ok(self.mirror.lock().expect("mirror").clone())
+        }
+
+        async fn subscribe_store_mirror(
+            &self,
+            sink: Arc<dyn StoreMirrorSink>,
+        ) -> PortResult<StoreMirrorSubscription> {
+            self.sinks.lock().expect("sinks").push(sink);
+            Ok(StoreMirrorSubscription::noop())
+        }
+    }
+
+    struct Keys {
+        seed: [u8; 32],
+        device_id: [u8; 32],
+        signing_pk: Vec<u8>,
+        ctrl_pk: Vec<u8>,
+        enc_pk: Vec<u8>,
+        tr_pk: Vec<u8>,
+    }
+
+    fn make_keys(byte: u8) -> Keys {
+        let profile = ProtocolProfile::lody_v1();
+        let seed = [byte; 32];
+        let enc_seed = [byte.wrapping_add(0x40); 32];
+        let tr_seed = [byte.wrapping_add(0x80); 32];
+        let ctrl_pk = derive_control_public_key(&seed, &profile);
+        let p384 = derive_device_p384_key(&seed, &profile);
+        let enc_pk = xwing_derive_pk(&enc_seed).expect("xwing pk");
+        let tr_pk = ed25519_public_key(&tr_seed);
+        let device_id = derive_device_id(&profile, &ctrl_pk, p384.public_key(), &enc_pk, &tr_pk);
+        Keys {
+            seed,
+            device_id,
+            signing_pk: p384.public_key().to_vec(),
+            ctrl_pk: ctrl_pk.to_vec(),
+            enc_pk: enc_pk.to_vec(),
+            tr_pk: tr_pk.to_vec(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_intent(
+        keys: &Keys,
+        genesis: [u8; 32],
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+        scope: &str,
+        request_id: &str,
+        method: &str,
+        params: &Value,
+        ledger_position: u64,
+        ledger_head: [u8; 32],
+    ) -> String {
+        let profile = ProtocolProfile::lody_v1();
+        let content_digest = canonical_intent_digest(&json!({
+            "v": 1,
+            "method": method,
+            "params": params,
+        }))
+        .expect("canonical digest");
+        ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: workspace_id.0.clone(),
+            target_machine_id: machine_id.0.clone(),
+            scope: scope.to_string(),
+            message_id: request_id.to_string(),
+            content_digest,
+            ledger_position,
+            ledger_head,
+        }
+        .sign_record_with_device_seed(&keys.seed, keys.device_id, &profile)
+        .expect("sign intent")
+        .encode_base64url()
+        .expect("encode intent")
+    }
+
+    fn signed_policy(
+        owner: &Keys,
+        scope: &MachineSharingScope,
+        revision: u64,
+        previous_digest: Option<String>,
+        shared_with_team: bool,
+    ) -> (MachineSharingHead, MachineSharingV4) {
+        let profile = ProtocolProfile::lody_v1();
+        let req_id = hex::encode([revision as u8; 16]);
+        let body = MachineSharingPolicyBody {
+            scope: scope.clone(),
+            revision,
+            previous_digest: previous_digest.clone(),
+            shared_with_team,
+            projects: Vec::new(),
+            signer: hex::encode(owner.device_id),
+            issued_at: 1_760_000_000_000 + revision,
+            request_id: req_id.clone(),
+            sessions: Vec::new(),
+        };
+        let policy_bytes = body.encode_cbor().expect("cbor");
+        let sig = composite_sign(
+            &owner.seed,
+            &profile,
+            &[0u8; RND_LEN],
+            MACHINE_SHARING_V4_DOMAIN,
+            &policy_bytes,
+        )
+        .expect("sign policy");
+        let frame = MachineSharingOuterEnvelope {
+            policy_bytes,
+            control_public_key: owner.ctrl_pk.clone(),
+            device_signing_public_key: owner.signing_pk.clone(),
+            encryption_public_key: owner.enc_pk.clone(),
+            transport_public_key: owner.tr_pk.clone(),
+            composite_signature: sig.to_vec(),
+        }
+        .encode_cbor()
+        .expect("outer cbor");
+        let digest = hex::encode(Sha256::digest(&frame));
+        (
+            MachineSharingHead {
+                scope: scope.clone(),
+                status: MachineSharingHeadStatus::Active,
+                revision,
+                digest: Some(digest.clone()),
+            },
+            MachineSharingV4 {
+                version: MACHINE_SHARING_V4_VERSION,
+                scope: scope.clone(),
+                revision,
+                digest,
+                previous_digest,
+                request_id: req_id,
+                frame_hex: hex::encode(frame),
+            },
+        )
+    }
+
+    pub fn e2ee_remote_rpc_sorbet_ipc_conformance_end_to_end() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio mt runtime");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+
+        let machine_id = MachineId("machine-conf-e2ee".to_string());
+        let workspace_id = WorkspaceId("ws-conf-e2ee".to_string());
+        let hub = LoroEngineHub::open_dir(&data_dir, machine_id.clone()).expect("open hub");
+        let genesis = [0xAA; 32];
+        let hub_seed = [0x09u8; 32];
+        hub.configure_workspace_e2ee(&workspace_id, genesis, hub_seed, &[])
+            .expect("configure workspace e2ee");
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        let owner = make_keys(0x21);
+        let member = make_keys(0x22);
+        let owner_membership_id = hex::encode([0x22u8; 16]);
+        let member_membership_id = hex::encode([0x33u8; 16]);
+        let ledger_position = 11;
+        let ledger_head = [0xBB; 32];
+        let generation = hex::encode([0xACu8; 32]);
+
+        let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+        trust.set_workspace_trust(E2eeWorkspaceTrustState {
+            workspace_id: workspace_id.clone(),
+            genesis,
+            owner_membership_id: owner_membership_id.clone(),
+            generation: generation.clone(),
+            protocol_profile: ProtocolProfile::lody_v1(),
+        });
+        trust.upsert_device(
+            workspace_id.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id: owner.device_id,
+                membership_id: owner_membership_id.clone(),
+                user_id: UserId("u-owner".to_string()),
+                is_owner: true,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: owner.signing_pk.clone(),
+            },
+        );
+        trust.upsert_device(
+            workspace_id.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id: member.device_id,
+                membership_id: member_membership_id,
+                user_id: UserId("u-member".to_string()),
+                is_owner: false,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: member.signing_pk.clone(),
+            },
+        );
+        trust.insert_ledger_head(workspace_id.clone(), ledger_position, ledger_head);
+
+        let rpc_seed = [0x6D; 32];
+        let recipient =
+            RpcSecretRecipientV2::from_seed_and_key_id(rpc_seed, "rpc-k-conf".to_string())
+                .expect("create recipient");
+        trust.insert_rpc_secret_seed(
+            workspace_id.clone(),
+            recipient.public_key().key_id.clone(),
+            zeroize::Zeroizing::new(rpc_seed),
+        );
+
+        let scope = MachineSharingScope {
+            workspace_id: workspace_id.clone(),
+            genesis_hash: hex::encode(genesis),
+            machine_id: machine_id.clone(),
+            owner_membership_id,
+            generation: generation.clone(),
+        };
+        let (head, policy) = signed_policy(&owner, &scope, 1, None, false);
+        trust
+            .set_machine_sharing_head(
+                &scope,
+                MachineSharingReadHeadReply::Active {
+                    scope: scope.clone(),
+                    revision: head.revision,
+                    digest: head.digest.expect("digest"),
+                    inline_version: Some(Box::new(policy)),
+                },
+            )
+            .expect("set machine sharing head");
+
+        // Seed Machine Flock with a valid Sorbet configId bound to this machine.
+        let mut seed_flock = flock::Flock::create_v2_native("seed").expect("flock");
+        seed_flock
+            .put(
+                vec![json!("agentConfig"), json!("cfg-conf-1")],
+                json!({
+                    "id": "cfg-conf-1",
+                    "machineId": machine_id.0,
+                    "cliType": "builtin",
+                    "agentType": "sorbet",
+                    "name": "Sorbet",
+                }),
+                None,
+            )
+            .expect("put config");
+        let seed_bundle = seed_flock.export_json(None, None, None);
+        hub.import_room_delta(
+            &workspace_id,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
+            },
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(&seed_bundle).expect("seed bundle json"),
+            },
+        )
+        .expect("import seed flock");
+
+        let sorbet = Arc::new(ConfSorbetControl::default());
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let runtime = DaemonRuntime::new(DaemonDependencies {
+            machine_id: machine_id.clone(),
+            identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
+            default_cwd: tmp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine,
+            history: Arc::new(ConfHistory),
+            inbox: Arc::new(ConfInbox),
+            projects: Arc::new(ConfProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(ConfDiffs),
+            artifacts: Arc::new(ConfArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(ConfAcp),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(ConfWorktree),
+            backend: None,
+            clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+            ids: Arc::new(SequentialIdGenerator::default()),
+        })
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+        .with_e2ee_trust(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>)
+        .with_sorbet_control(Arc::clone(&sorbet) as Arc<dyn SorbetControlPort>);
+        runtime
+            .store_mirror_sink()
+            .register_workspace(workspace_id.clone());
+
+        let service: Arc<dyn ApplicationService> = Arc::new(runtime.clone());
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&hub) as _;
+        let runtime_bg = runtime.clone();
+        let data_dir_srv = data_dir.clone();
+        let home_dir_srv = home_dir.clone();
+        let srv_handle = rt.spawn(async move {
+            rt_start_mirror(&runtime_bg).await;
+            serve_local_daemon_with_data_plane(
+                &data_dir_srv,
+                &home_dir_srv,
+                "default",
+                "0.1.0-conf",
+                false,
+                service,
+                Some(dp),
+            )
+            .await
+        });
+
+        // Wait up to 3s for daemon.json to appear.
+        let mut meta = None;
+        for _ in 0..150 {
+            if let Some(m) = DaemonRunMetadata::read(&data_dir) {
+                meta = Some(m);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let meta = meta.expect("daemon.json must be written");
+        let ctrl_sock = PathBuf::from(&meta.control_socket_path);
+        let token = meta.token.as_deref();
+
+        // 1. Happy path: POST /e2ee-remote-rpc sorbet/providers-create with valid ExecutionIntentV2 + rpc-secret v2.
+        let req_id = "conf-req-create-1";
+        let method = "sorbet/providers-create";
+        let ctx = sorbet_rpc_secret_context(&workspace_id.0, &machine_id.0, method, req_id)
+            .expect("rpc context");
+        let sealed =
+            encrypt_rpc_secret_v2(recipient.public_key(), "sk-ant-conformance-secret", &ctx)
+                .expect("seal secret");
+        let create_params = json!({
+            "configId": "cfg-conf-1",
+            "provider": {
+                "name": "ConfProxy",
+                "protocol": "anthropic-messages",
+                "baseUrl": "https://api.conf.example/v1",
+                "models": [{ "id": "gpt-5", "name": "GPT-5" }]
+            },
+            "apiKey": sealed,
+        });
+        let intent = sign_intent(
+            &owner,
+            genesis,
+            &workspace_id,
+            &machine_id,
+            &machine_id.0,
+            req_id,
+            method,
+            &create_params,
+            ledger_position,
+            ledger_head,
+        );
+        let envelope = RemoteE2eeRpcEnvelope {
+            workspace_id: workspace_id.clone(),
+            machine_id: machine_id.clone(),
+            request_id: req_id.to_string(),
+            method: method.to_string(),
+            params: create_params.clone(),
+            requester_device_id_hex: hex::encode(owner.device_id),
+            e2ee_intent: Some(intent),
+        };
+        let (status, body) = send_unix_http(
+            &ctrl_sock,
+            "POST",
+            "/e2ee-remote-rpc",
+            token,
+            Some(&serde_json::to_value(&envelope).expect("envelope json")),
+        )
+        .expect("http request");
+        assert_eq!(status, 200, "expected 200 OK, got {status}: {body}");
+        let parsed: Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["type"], "sorbet/providers-create");
+        assert_eq!(parsed["result"]["provider"]["id"], "custom-conf-1");
+
+        let cmds = sorbet.recorded();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            SorbetControlCommand::ProvidersCreate { provider } => {
+                assert_eq!(provider.name, "ConfProxy");
+                assert_eq!(
+                    provider.protocol,
+                    SorbetCustomProviderProtocol::AnthropicMessages
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Verify Machine Flock now has sanitized sorbetStore providers without any secret fields.
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
+        };
+        let delta = hub
+            .export_room_delta(&workspace_id, &room, None)
+            .expect("export room");
+        let Some(DataPlaneDelta::FlockJson { bundle }) = delta.payload else {
+            panic!("expected FlockJson");
+        };
+        let bundle_str = serde_json::to_string(&bundle).expect("bundle str");
+        assert!(bundle_str.contains("custom-conf-1"));
+        assert!(!bundle_str.contains("sk-ant-conformance-secret"));
+        assert!(!bundle_str.contains("apiKey"));
+
+        // 2. Reject invalid configId over HTTP IPC.
+        let bad_cfg_params = json!({
+            "configId": "missing-cfg",
+            "provider": create_params["provider"],
+        });
+        let bad_cfg_intent = sign_intent(
+            &owner,
+            genesis,
+            &workspace_id,
+            &machine_id,
+            &machine_id.0,
+            "conf-bad-cfg",
+            "sorbet/providers-create",
+            &bad_cfg_params,
+            ledger_position,
+            ledger_head,
+        );
+        let (st_cfg, _) = send_unix_http(
+            &ctrl_sock,
+            "POST",
+            "/e2ee-remote-rpc",
+            token,
+            Some(
+                &serde_json::to_value(&RemoteE2eeRpcEnvelope {
+                    workspace_id: workspace_id.clone(),
+                    machine_id: machine_id.clone(),
+                    request_id: "conf-bad-cfg".to_string(),
+                    method: "sorbet/providers-create".to_string(),
+                    params: bad_cfg_params,
+                    requester_device_id_hex: hex::encode(owner.device_id),
+                    e2ee_intent: Some(bad_cfg_intent),
+                })
+                .expect("json"),
+            ),
+        )
+        .expect("http");
+        assert!(st_cfg >= 400, "invalid configId must fail, got {st_cfg}");
+
+        // 3. Reject legacy v1 rpc-secret envelope over HTTP IPC.
+        let v1_params = json!({
+            "configId": "cfg-conf-1",
+            "provider": {
+                "name": "ConfProxy",
+                "protocol": "anthropic-messages",
+                "baseUrl": "https://api.conf.example/v1",
+                "models": []
+            },
+            "apiKey": {
+                "type": "rpc-secret-envelope-v1",
+                "algorithm": "ECDH-P256-AES-256-GCM",
+                "keyId": "k1",
+                "ephemeralPublicKey": { "kty": "EC", "crv": "P-256", "x": "AA", "y": "BB" },
+                "ciphertext": "AAAA"
+            }
+        });
+        let v1_intent = sign_intent(
+            &owner,
+            genesis,
+            &workspace_id,
+            &machine_id,
+            &machine_id.0,
+            "conf-v1",
+            "sorbet/providers-create",
+            &v1_params,
+            ledger_position,
+            ledger_head,
+        );
+        let (st_v1, _) = send_unix_http(
+            &ctrl_sock,
+            "POST",
+            "/e2ee-remote-rpc",
+            token,
+            Some(
+                &serde_json::to_value(&RemoteE2eeRpcEnvelope {
+                    workspace_id: workspace_id.clone(),
+                    machine_id: machine_id.clone(),
+                    request_id: "conf-v1".to_string(),
+                    method: "sorbet/providers-create".to_string(),
+                    params: v1_params,
+                    requester_device_id_hex: hex::encode(owner.device_id),
+                    e2ee_intent: Some(v1_intent),
+                })
+                .expect("json"),
+            ),
+        )
+        .expect("http");
+        assert!(st_v1 >= 400, "legacy v1 rpc-secret must fail, got {st_v1}");
+
+        // 4. Reject tampered ExecutionIntentV2 over HTTP IPC.
+        let mut bad_intent = envelope.clone();
+        bad_intent.request_id = "conf-tampered".to_string();
+        let (st_intent, _) = send_unix_http(
+            &ctrl_sock,
+            "POST",
+            "/e2ee-remote-rpc",
+            token,
+            Some(&serde_json::to_value(&bad_intent).expect("json")),
+        )
+        .expect("http");
+        assert!(
+            st_intent >= 400,
+            "tampered ExecutionIntentV2 must fail, got {st_intent}"
+        );
+
+        // 5. Reject all 10 E2eeLocalOnlyMethod methods over HTTP IPC.
+        for (idx, local_method) in E2EE_LOCAL_ONLY_METHODS.iter().enumerate() {
+            let m = local_method.as_str();
+            let rid = format!("conf-local-only-{idx}");
+            let sig = sign_intent(
+                &owner,
+                genesis,
+                &workspace_id,
+                &machine_id,
+                &machine_id.0,
+                &rid,
+                m,
+                &json!({}),
+                ledger_position,
+                ledger_head,
+            );
+            let (st_local, _) = send_unix_http(
+                &ctrl_sock,
+                "POST",
+                "/e2ee-remote-rpc",
+                token,
+                Some(
+                    &serde_json::to_value(&RemoteE2eeRpcEnvelope {
+                        workspace_id: workspace_id.clone(),
+                        machine_id: machine_id.clone(),
+                        request_id: rid,
+                        method: m.to_string(),
+                        params: json!({}),
+                        requester_device_id_hex: hex::encode(owner.device_id),
+                        e2ee_intent: Some(sig),
+                    })
+                    .expect("json"),
+                ),
+            )
+            .expect("http");
+            assert!(st_local >= 400, "{m} must fail closed, got {st_local}");
+        }
+
+        // 6. Reject non-owner member host-settings-get call under owner-only MachineSharingV4.
+        let member_intent = sign_intent(
+            &member,
+            genesis,
+            &workspace_id,
+            &machine_id,
+            &machine_id.0,
+            "conf-member-deny",
+            "sorbet/host-settings-get",
+            &json!({ "configId": "cfg-conf-1" }),
+            ledger_position,
+            ledger_head,
+        );
+        let (st_mem, _) = send_unix_http(
+            &ctrl_sock,
+            "POST",
+            "/e2ee-remote-rpc",
+            token,
+            Some(
+                &serde_json::to_value(&RemoteE2eeRpcEnvelope {
+                    workspace_id: workspace_id.clone(),
+                    machine_id: machine_id.clone(),
+                    request_id: "conf-member-deny".to_string(),
+                    method: "sorbet/host-settings-get".to_string(),
+                    params: json!({ "configId": "cfg-conf-1" }),
+                    requester_device_id_hex: hex::encode(member.device_id),
+                    e2ee_intent: Some(member_intent),
+                })
+                .expect("json"),
+            ),
+        )
+        .expect("http");
+        assert_eq!(
+            st_mem, 403,
+            "member call under owner-only policy must return 403"
+        );
+
+        srv_handle.abort();
+        rt.block_on(runtime.shutdown());
+    }
+
+    async fn rt_start_mirror(runtime: &DaemonRuntime) {
+        runtime
+            .start_sorbet_store_mirror()
+            .await
+            .expect("start sorbet store mirror");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runs_e2ee_remote_rpc_sorbet_ipc_conformance() {
+    e2ee_sorbet_ipc_conformance::e2ee_remote_rpc_sorbet_ipc_conformance_end_to_end();
+}
