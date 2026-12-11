@@ -11,4 +11,5 @@ disallowed-methods = [
   { path = "std::time::Instant::now", reason = "Read monotonic clock exclusively through injected ClockPort" },
   { path = "chrono::Utc::now", reason = "Read wall clock exclusively through injected ClockPort", allow-invalid = true },
   { path = "tokio::time::Instant::now", reason = "Read monotonic clock exclusively through injected ClockPort", allow-invalid = true },
+  { path = "tokio::sync::Notify::notify_waiters", reason = "Use level-triggered tokio::sync::watch or CancellationToken instead of edge-triggered Notify::notify_waiters", allow-invalid = true },
 ]

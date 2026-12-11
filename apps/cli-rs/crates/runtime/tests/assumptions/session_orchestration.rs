@@ -8,13 +8,47 @@ use lody_ports::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-use tokio::sync::Notify;
+use tokio::sync::watch;
+
+struct WatchSignal {
+    tx: watch::Sender<u64>,
+}
+
+impl Default for WatchSignal {
+    fn default() -> Self {
+        Self {
+            tx: watch::channel(0).0,
+        }
+    }
+}
+
+impl WatchSignal {
+    fn signal(&self) {
+        self.tx.send_modify(|n| *n += 1);
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    fn subscribe_next(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.tx.subscribe();
+        let target = *rx.borrow() + 1;
+        async move {
+            while *rx.borrow() < target {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct RecordingInbox {
     inner: MemoryInbox,
     delegated: Mutex<Vec<DelegatedResultRecord>>,
-    delegated_notify: Notify,
+    delegated_notify: WatchSignal,
 }
 
 impl InboxStorePort for RecordingInbox {
@@ -48,7 +82,7 @@ impl InboxStorePort for RecordingInbox {
     }
     fn record_delegated_result(&self, rec: &DelegatedResultRecord) -> PortResult<bool> {
         self.delegated.lock().expect("delegated").push(rec.clone());
-        self.delegated_notify.notify_waiters();
+        self.delegated_notify.signal();
         Ok(true)
     }
     fn erase_workspace_inbox(&self, ws: &WorkspaceId) -> PortResult<()> {
@@ -58,10 +92,10 @@ impl InboxStorePort for RecordingInbox {
 
 struct RecordingAcpState {
     actions: Mutex<Vec<String>>,
-    reply_notify: Notify,
-    cancel_notify: Notify,
-    sink_notify: Notify,
-    prompt_notify: Notify,
+    reply_notify: WatchSignal,
+    cancel_notify: WatchSignal,
+    sink_notify: WatchSignal,
+    prompt_notify: WatchSignal,
     sinks: Mutex<VecDeque<Arc<dyn AcpEventSink>>>,
 }
 
@@ -69,10 +103,10 @@ impl Default for RecordingAcpState {
     fn default() -> Self {
         Self {
             actions: Mutex::new(Vec::new()),
-            reply_notify: Notify::new(),
-            cancel_notify: Notify::new(),
-            sink_notify: Notify::new(),
-            prompt_notify: Notify::new(),
+            reply_notify: WatchSignal::default(),
+            cancel_notify: WatchSignal::default(),
+            sink_notify: WatchSignal::default(),
+            prompt_notify: WatchSignal::default(),
             sinks: Mutex::new(VecDeque::new()),
         }
     }
@@ -94,7 +128,7 @@ impl AcpSessionPort for RecordingAcpSession {
             .lock()
             .expect("actions")
             .push(format!("send_prompt:{prompt}"));
-        self.state.prompt_notify.notify_waiters();
+        self.state.prompt_notify.signal();
         Ok(())
     }
 
@@ -116,7 +150,7 @@ impl AcpSessionPort for RecordingAcpSession {
             .lock()
             .expect("actions")
             .push(format!("reply_permission:{}:{tag}", decision.request_id));
-        self.state.reply_notify.notify_waiters();
+        self.state.reply_notify.signal();
         Ok(())
     }
 
@@ -126,7 +160,7 @@ impl AcpSessionPort for RecordingAcpSession {
             .lock()
             .expect("actions")
             .push("cancel_turn".to_string());
-        self.state.cancel_notify.notify_waiters();
+        self.state.cancel_notify.signal();
         self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "cancelled".to_string(),
         });
@@ -157,7 +191,7 @@ impl AcpLauncherPort for RecordingAcpLauncher {
             .lock()
             .expect("sinks")
             .push_back(Arc::clone(&sink));
-        self.state.sink_notify.notify_waiters();
+        self.state.sink_notify.signal();
         Ok(Box::new(RecordingAcpSession {
             state: Arc::clone(&self.state),
             sink,
@@ -242,15 +276,15 @@ struct StubDataPlane {
     meta_fields: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     loro_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
-    idle_notify: Notify,
-    meta_fields_notify: Notify,
+    idle_notify: WatchSignal,
+    meta_fields_notify: WatchSignal,
 }
 
 impl StubDataPlane {
     async fn wait_for_session_idle_handled(&self, ws: &str, sid: &str, turn_id: &str) {
         tokio::time::timeout(Duration::from_secs(2), async {
+            let mut rx = self.meta_fields_notify.subscribe();
             loop {
-                let notified = self.meta_fields_notify.notified();
                 let done = {
                     let guard = self.meta_fields.lock().expect("meta_fields");
                     guard
@@ -266,7 +300,9 @@ impl StubDataPlane {
                 if done {
                     return;
                 }
-                notified.await;
+                if rx.changed().await.is_err() {
+                    return;
+                }
             }
         })
         .await
@@ -430,14 +466,14 @@ impl DataPlaneSyncPort for StubDataPlane {
                 meta.latest_user_msg_id = Some(v.to_string());
             }
         }
-        self.meta_fields_notify.notify_waiters();
+        self.meta_fields_notify.signal();
         if fields
             .get("status")
             .and_then(|s| s.get("type"))
             .and_then(Value::as_str)
             == Some("idle")
         {
-            self.idle_notify.notify_waiters();
+            self.idle_notify.signal();
         }
         Ok(())
     }
@@ -657,12 +693,14 @@ fn build_recording_runtime(
 
 async fn wait_for_acp_sink(state: &RecordingAcpState) -> Arc<dyn AcpEventSink> {
     tokio::time::timeout(Duration::from_secs(2), async {
+        let mut rx = state.sink_notify.subscribe();
         loop {
-            let notified = state.sink_notify.notified();
             if let Some(sink) = state.sinks.lock().expect("sinks").pop_front() {
                 return sink;
             }
-            notified.await;
+            if rx.changed().await.is_err() {
+                panic!("sink watch closed");
+            }
         }
     })
     .await
@@ -814,7 +852,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
     let acp_sink = wait_for_acp_sink(&acp_state).await;
 
     // autoResolveAt already in the past relative to wall clock -> fires immediately without waiting 60s.
-    let notified = acp_state.reply_notify.notified();
+    let notified = acp_state.reply_notify.subscribe_next();
     acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
         request_id: "perm_auto".to_string(),
         tool_call_id: "tc_auto".to_string(),
@@ -1052,7 +1090,7 @@ async fn manual_stop_child_never_sends_receipt_and_background_activity_defers_co
         "delegation receipt must stay deferred while native background work is running"
     );
 
-    let delegated_wait = inbox.delegated_notify.notified();
+    let delegated_wait = inbox.delegated_notify.subscribe_next();
     bg_child
         .send_event(KernelEvent::AgentNativeActivityUpdated {
             generation: Generation(1),
@@ -1147,7 +1185,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         "secret before crash",
     );
 
-    let enc_idle_wait = dp.idle_notify.notified();
+    let enc_idle_wait = dp.idle_notify.subscribe_next();
     runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(2), enc_idle_wait)
         .await
@@ -1174,7 +1212,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         "encrypted crash recovery must NOT auto-enqueue continuation"
     );
 
-    let plain_idle_wait = dp.idle_notify.notified();
+    let plain_idle_wait = dp.idle_notify.subscribe_next();
     runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(2), plain_idle_wait)
         .await
@@ -1335,8 +1373,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         options: Vec::new(),
     });
     tokio::time::timeout(Duration::from_secs(2), async {
+        let mut rx = dp.meta_fields_notify.subscribe();
         loop {
-            let notified = dp.meta_fields_notify.notified();
             let status: SessionLiveStatus = runtime
                 .session_live_status(
                     &caller,
@@ -1348,7 +1386,9 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             if status.state == "waiting" {
                 break;
             }
-            notified.await;
+            if rx.changed().await.is_err() {
+                break;
+            }
         }
     })
     .await

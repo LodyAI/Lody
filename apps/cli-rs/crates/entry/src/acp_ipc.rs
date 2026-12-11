@@ -14,25 +14,6 @@ fn to_value_or_null<T: serde::Serialize>(val: &T) -> Value {
     serde_json::to_value(val).unwrap_or(Value::Null)
 }
 
-fn normalize_auth_method(m: &AcpAuthMethodSummary) -> AcpAuthMethodSummary {
-    let method_type = match m.method_type.as_deref() {
-        Some("env_var") => "env_var",
-        Some("terminal") => "terminal",
-        _ => "agent",
-    };
-    AcpAuthMethodSummary {
-        id: m.id.clone(),
-        name: m.name.clone(),
-        description: m
-            .description
-            .as_ref()
-            .filter(|v| !v.trim().is_empty())
-            .cloned(),
-        method_type: Some(method_type.to_string()),
-        args: m.args.clone(),
-    }
-}
-
 pub(crate) fn format_acp_binary_status_response(machine_id: &str, st: &AcpBinaryStatus) -> Value {
     to_value_or_null(&MachineAcpBinaryStatusResponse {
         kind: "machine/acp-binary-status_response".to_string(),
@@ -122,8 +103,12 @@ pub(crate) fn format_acp_capabilities_refresh_response(
     };
     let available_commands =
         (!out.available_commands.is_empty()).then(|| out.available_commands.clone());
-    let auth_methods = (!out.auth_methods.is_empty())
-        .then(|| out.auth_methods.iter().map(normalize_auth_method).collect());
+    let auth_methods = (!out.auth_methods.is_empty()).then(|| {
+        out.auth_methods
+            .iter()
+            .map(AcpAuthMethodSummary::normalized)
+            .collect()
+    });
 
     to_value_or_null(&MachineAcpCapabilitiesRefreshResponse {
         kind: "machine/acp-capabilities-refresh_response".to_string(),
@@ -180,7 +165,7 @@ pub(crate) fn format_acp_authentication_progress(
         auth_methods: prog
             .auth_methods
             .as_ref()
-            .map(|ms| ms.iter().map(normalize_auth_method).collect()),
+            .map(|ms| ms.iter().map(AcpAuthMethodSummary::normalized).collect()),
         interaction_id: prog.interaction_id.clone(),
         message: prog.message.clone(),
         form: prog.form.clone(),
@@ -218,7 +203,7 @@ pub(crate) fn format_acp_authenticate_response(
         auth_methods: out
             .auth_methods
             .as_ref()
-            .map(|ms| ms.iter().map(normalize_auth_method).collect()),
+            .map(|ms| ms.iter().map(AcpAuthMethodSummary::normalized).collect()),
         error: out.error.clone(),
     })
 }

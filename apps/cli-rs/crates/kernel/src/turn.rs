@@ -35,6 +35,12 @@ pub enum BufferedTurnOutput {
         raw_input: Option<Value>,
         raw_output: Option<Value>,
         content: Option<Value>,
+        #[serde(default)]
+        meta: Option<Value>,
+        #[serde(default)]
+        locations: Vec<Value>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     PlanUpdate {
         entries: Vec<Value>,

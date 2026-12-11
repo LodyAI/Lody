@@ -1,3 +1,4 @@
+use crate::acp_helpers::prompt_failure_kernel_events;
 use crate::finalize_runner::{
     FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
     run_finalization_pipeline, trace_kernel_step,
@@ -103,6 +104,11 @@ pub enum ControlCommand {
 enum ActorEvent {
     WakeInbox,
     Kernel(KernelEvent),
+    AcpPromptFailed {
+        generation: Generation,
+        message: String,
+        failure: Option<lody_ports::AcpFailure>,
+    },
     PrepareCompleted {
         generation: Generation,
         adapter_id: String,
@@ -329,6 +335,9 @@ impl AcpEventSink for ActorAcpSink {
                 raw_input,
                 raw_output,
                 content,
+                meta,
+                locations,
+                tool_name,
             } => Some(KernelEvent::AgentToolCallDetail {
                 generation,
                 tool_call_id,
@@ -338,6 +347,9 @@ impl AcpEventSink for ActorAcpSink {
                 raw_input,
                 raw_output,
                 content,
+                meta,
+                locations,
+                tool_name,
                 observed_at_ms: now_ms,
             }),
             AcpInboundEvent::PlanUpdated { entries } => Some(KernelEvent::AgentPlanUpdated {
@@ -383,12 +395,34 @@ impl AcpEventSink for ActorAcpSink {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
                 Some(KernelEvent::AgentPromptFinished { generation })
             }
-            AcpInboundEvent::PromptFailed { message } => {
+            AcpInboundEvent::PromptFailed { message, failure } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
-                Some(KernelEvent::AgentCrashed {
+                let ev = ActorEvent::AcpPromptFailed {
                     generation,
-                    code: message,
-                })
+                    message,
+                    failure,
+                };
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    match self.event_tx.try_send(ev) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                            let tx = self.event_tx.clone();
+                            self.spawner.spawn(async move {
+                                tx.send(msg)
+                                    .await
+                                    .log_debug_if_err("actor.acp_prompt_failed_send_async");
+                            });
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            lody_telemetry::tracing::debug!("actor.acp_prompt_failed_send_closed");
+                        }
+                    }
+                } else {
+                    self.event_tx
+                        .blocking_send(ev)
+                        .log_debug_if_err("actor.acp_prompt_failed_send");
+                }
+                return;
             }
             AcpInboundEvent::ProcessExited {
                 exit_code,
@@ -738,6 +772,32 @@ impl SessionActor {
             }
             ActorEvent::Kernel(ev) => {
                 self.process_event_loop(ev).await;
+                self.maybe_claim_from_durable_inbox().await;
+            }
+            ActorEvent::AcpPromptFailed {
+                generation,
+                message,
+                failure,
+            } => {
+                let can_retry = matches!(
+                    &self.state.phase,
+                    SessionPhase::Running(r)
+                        if r.generation == generation
+                            && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
+                );
+                let (_, events) = prompt_failure_kernel_events(
+                    failure.as_ref(),
+                    &message,
+                    can_retry,
+                    self.state.is_cancelling(),
+                    generation,
+                    &self.opts.workspace_id.0,
+                    &self.opts.session_id.0,
+                    "actor.acp_prompt_failed",
+                );
+                for ev in events {
+                    self.process_event_loop(ev).await;
+                }
                 self.maybe_claim_from_durable_inbox().await;
             }
             ActorEvent::PrepareCompleted {
@@ -1486,16 +1546,17 @@ impl SessionActor {
                             &self.state.phase,
                             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
                         );
-                        if can_retry {
-                            follow_ups.push_back(KernelEvent::AgentDisconnectedBeforeEvents {
-                                generation,
-                            });
-                        } else {
-                            follow_ups.push_back(KernelEvent::AgentCrashed {
-                                generation,
-                                code: err.message,
-                            });
-                        }
+                        let (_, events) = prompt_failure_kernel_events(
+                            err.acp_failure(),
+                            &err.message,
+                            can_retry,
+                            self.state.is_cancelling(),
+                            generation,
+                            &self.opts.workspace_id.0,
+                            &self.opts.session_id.0,
+                            "actor.send_prompt_failed",
+                        );
+                        follow_ups.extend(events);
                     }
                 }
             }
@@ -1529,6 +1590,9 @@ impl SessionActor {
                 raw_input,
                 raw_output,
                 content,
+                meta,
+                locations,
+                tool_name,
             } => {
                 let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                 self.history_sink
@@ -1543,6 +1607,9 @@ impl SessionActor {
                             raw_input,
                             raw_output,
                             content,
+                            meta,
+                            locations,
+                            tool_name,
                             now_ms,
                         },
                     )

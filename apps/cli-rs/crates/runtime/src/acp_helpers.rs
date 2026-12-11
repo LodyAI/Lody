@@ -1,8 +1,162 @@
 use lody_app::CustomCommandSpec;
-use lody_ports::{AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AgentConfigRecord};
+use lody_kernel::{Generation, KernelEvent};
+use lody_ports::{
+    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpFailure, AcpUserAction, AgentConfigRecord,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PromptFailureDisposition {
+    Cancelled,
+    RetryPreEvent,
+    Failed {
+        reason_code: &'static str,
+        user_action: Option<AcpUserAction>,
+        formatted_message: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prompt_failure_kernel_events(
+    failure: Option<&AcpFailure>,
+    message: &str,
+    can_retry_pre_event: bool,
+    already_cancelling: bool,
+    generation: Generation,
+    workspace_id: &str,
+    session_id: &str,
+    context_label: &str,
+) -> (PromptFailureDisposition, Vec<KernelEvent>) {
+    let disposition = classify_prompt_failure(failure, message, can_retry_pre_event);
+    let mut events = Vec::new();
+    match &disposition {
+        PromptFailureDisposition::Cancelled => {
+            if !already_cancelling {
+                events.push(KernelEvent::CancelRequested {
+                    pause_inbox: false,
+                    marker: None,
+                });
+            }
+            events.push(KernelEvent::AgentPromptFinished { generation });
+        }
+        PromptFailureDisposition::RetryPreEvent => {
+            events.push(KernelEvent::AgentDisconnectedBeforeEvents { generation });
+        }
+        PromptFailureDisposition::Failed {
+            reason_code,
+            user_action,
+            formatted_message,
+        } => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = workspace_id,
+                session_id = session_id,
+                reason_code = *reason_code,
+                user_action = ?user_action,
+                error = %formatted_message,
+                "{context_label}"
+            );
+            events.push(KernelEvent::AgentCrashed {
+                generation,
+                code: formatted_message.clone(),
+            });
+        }
+    }
+    (disposition, events)
+}
+
+pub(crate) fn classify_prompt_failure(
+    failure: Option<&AcpFailure>,
+    message: &str,
+    can_retry_pre_event: bool,
+) -> PromptFailureDisposition {
+    let Some(f) = failure else {
+        return PromptFailureDisposition::Failed {
+            reason_code: "session_chat_failed",
+            user_action: None,
+            formatted_message: message.to_string(),
+        };
+    };
+
+    if matches!(f, AcpFailure::TurnCancelled) {
+        return PromptFailureDisposition::Cancelled;
+    }
+
+    let action = f.user_action();
+    if can_retry_pre_event
+        && action == AcpUserAction::Retry
+        && matches!(
+            f,
+            AcpFailure::ProcessCrashed { .. } | AcpFailure::TransportIo { .. }
+        )
+    {
+        return PromptFailureDisposition::RetryPreEvent;
+    }
+
+    let (reason_code, formatted_message) = match action {
+        AcpUserAction::SignIn => {
+            let formatted = match f {
+                AcpFailure::AuthRequired {
+                    method_hint: Some(method),
+                    detail,
+                } => {
+                    let body = if detail.trim().is_empty() {
+                        message
+                    } else {
+                        detail.as_str()
+                    };
+                    format!("auth_required ({method}): {body}")
+                }
+                AcpFailure::AuthRequired { detail, .. } => {
+                    let body = if detail.trim().is_empty() {
+                        message
+                    } else {
+                        detail.as_str()
+                    };
+                    format!("auth_required: {body}")
+                }
+                _ => format!("auth_required: {message}"),
+            };
+            ("auth_required", formatted)
+        }
+        AcpUserAction::StartNewSession => {
+            let formatted = match f {
+                AcpFailure::SessionNotFound { session_id, detail } if !session_id.is_empty() => {
+                    let body = if detail.trim().is_empty() {
+                        message
+                    } else {
+                        detail.as_str()
+                    };
+                    format!("session_not_found ({session_id}): {body}")
+                }
+                _ => format!("session_not_found: {message}"),
+            };
+            ("session_not_found", formatted)
+        }
+        AcpUserAction::InstallRuntime => ("install_runtime", format!("install_runtime: {message}")),
+        AcpUserAction::InstallNode => ("install_node", format!("install_node: {message}")),
+        AcpUserAction::ReinstallLody => ("reinstall_lody", format!("reinstall_lody: {message}")),
+        AcpUserAction::FixConfig => ("fix_config", format!("fix_config: {message}")),
+        AcpUserAction::Report => ("agent_error", message.to_string()),
+        AcpUserAction::Retry => {
+            let code = match f {
+                AcpFailure::ProcessCrashed { .. } => "agent_crash",
+                AcpFailure::Timeout { .. } => "timeout",
+                AcpFailure::TransportIo { .. } => "transport_io",
+                _ => "acp_rpc_error",
+            };
+            (code, message.to_string())
+        }
+        _ => ("agent_error", message.to_string()),
+    };
+
+    PromptFailureDisposition::Failed {
+        reason_code,
+        user_action: Some(action),
+        formatted_message,
+    }
+}
 
 const ACP_CAPABILITY_CACHE_VERSION: u64 = 14;
 
@@ -101,25 +255,22 @@ pub(crate) fn normalize_auth_methods_json(methods: &[AcpAuthMethodSummary]) -> V
     methods
         .iter()
         .map(|m| {
+            let norm = m.normalized();
             let mut obj = serde_json::Map::new();
-            let method_type = match m.method_type.as_deref() {
-                Some("env_var") => "env_var",
-                Some("terminal") => "terminal",
-                _ => "agent",
-            };
-            obj.insert("type".to_string(), json!(method_type));
-            if !m.id.trim().is_empty() {
-                obj.insert("id".to_string(), json!(m.id));
+            obj.insert(
+                "type".to_string(),
+                json!(norm.method_type.as_deref().unwrap_or("agent")),
+            );
+            if !norm.id.trim().is_empty() {
+                obj.insert("id".to_string(), json!(norm.id));
             }
-            if !m.name.trim().is_empty() {
-                obj.insert("name".to_string(), json!(m.name));
+            if !norm.name.trim().is_empty() {
+                obj.insert("name".to_string(), json!(norm.name));
             }
-            if let Some(desc) = &m.description
-                && !desc.trim().is_empty()
-            {
+            if let Some(desc) = norm.description {
                 obj.insert("description".to_string(), json!(desc));
             }
-            if let Some(args) = &m.args {
+            if let Some(args) = norm.args {
                 obj.insert("args".to_string(), json!(args));
             }
             Value::Object(obj)
@@ -171,4 +322,80 @@ pub(crate) fn build_acp_capability_cache_entry(
     }
     entry.insert("fetchedAt".to_string(), json!(fetched_at_ms));
     Value::Object(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::AcpPhase;
+
+    #[test]
+    fn classify_prompt_failure_routes_cancel_auth_and_crash_precisely() {
+        assert_eq!(
+            classify_prompt_failure(Some(&AcpFailure::TurnCancelled), "cancelled", true),
+            PromptFailureDisposition::Cancelled
+        );
+
+        let auth = AcpFailure::AuthRequired {
+            method_hint: Some("oauth".to_string()),
+            detail: "please sign in".to_string(),
+        };
+        assert_eq!(
+            classify_prompt_failure(Some(&auth), "auth required", true),
+            PromptFailureDisposition::Failed {
+                reason_code: "auth_required",
+                user_action: Some(AcpUserAction::SignIn),
+                formatted_message: "auth_required (oauth): please sign in".to_string(),
+            }
+        );
+
+        let missing_sess = AcpFailure::SessionNotFound {
+            session_id: "s-1".to_string(),
+            detail: "expired".to_string(),
+        };
+        assert_eq!(
+            classify_prompt_failure(Some(&missing_sess), "not found", true),
+            PromptFailureDisposition::Failed {
+                reason_code: "session_not_found",
+                user_action: Some(AcpUserAction::StartNewSession),
+                formatted_message: "session_not_found (s-1): expired".to_string(),
+            }
+        );
+
+        let crash = AcpFailure::ProcessCrashed {
+            exit: Some(1),
+            phase: AcpPhase::Prompt,
+            stderr_tail: "boom".to_string(),
+        };
+        assert_eq!(
+            classify_prompt_failure(Some(&crash), "boom", true),
+            PromptFailureDisposition::RetryPreEvent
+        );
+        assert_eq!(
+            classify_prompt_failure(Some(&crash), "boom", false),
+            PromptFailureDisposition::Failed {
+                reason_code: "agent_crash",
+                user_action: Some(AcpUserAction::Retry),
+                formatted_message: "boom".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn normalize_auth_methods_uses_single_source_normalization() {
+        let methods = vec![AcpAuthMethodSummary {
+            id: "env-key".to_string(),
+            name: "API Key".to_string(),
+            description: Some("   ".to_string()),
+            method_type: Some("unknown".to_string()),
+            args: None,
+        }];
+        let json_methods = normalize_auth_methods_json(&methods);
+        assert_eq!(json_methods.len(), 1);
+        assert_eq!(
+            json_methods[0].get("type").and_then(Value::as_str),
+            Some("agent")
+        );
+        assert!(json_methods[0].get("description").is_none());
+    }
 }

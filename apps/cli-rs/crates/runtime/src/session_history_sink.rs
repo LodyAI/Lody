@@ -38,7 +38,27 @@ pub(crate) struct ToolCallDetailInput {
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     pub content: Option<Value>,
+    pub meta: Option<Value>,
+    pub locations: Vec<Value>,
+    pub tool_name: Option<String>,
     pub now_ms: u64,
+}
+
+fn merge_json_objects(existing: &mut Value, incoming: &Value) {
+    if let (Some(dst), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
+        for (k, v) in src {
+            if let Some(existing_child) = dst.get_mut(k)
+                && existing_child.is_object()
+                && v.is_object()
+            {
+                merge_json_objects(existing_child, v);
+            } else {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *existing = incoming.clone();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +341,9 @@ impl SessionHistorySink for LoroHistorySink {
             raw_input: None,
             raw_output: None,
             content: None,
+            meta: None,
+            locations: Vec::new(),
+            tool_name: None,
             permission_request: None,
             now_ms,
         })
@@ -343,6 +366,9 @@ impl SessionHistorySink for LoroHistorySink {
             raw_input: detail.raw_input,
             raw_output: detail.raw_output,
             content: detail.content,
+            meta: detail.meta,
+            locations: detail.locations,
+            tool_name: detail.tool_name,
             permission_request: None,
             now_ms: detail.now_ms,
         })
@@ -378,6 +404,9 @@ impl SessionHistorySink for LoroHistorySink {
             raw_input: None,
             raw_output: None,
             content: None,
+            meta: None,
+            locations: Vec::new(),
+            tool_name: None,
             permission_request: Some(pr),
             now_ms: req.now_ms,
         })
@@ -428,6 +457,9 @@ impl SessionHistorySink for LoroHistorySink {
             raw_input: None,
             raw_output: None,
             content: None,
+            meta: None,
+            locations: Vec::new(),
+            tool_name: None,
             permission_request: Some(pr),
             now_ms,
         })
@@ -819,6 +851,13 @@ impl SessionHistorySink for PortHistorySink {
                     tool_call_id: tool_call_id.to_string(),
                     title: title.to_string(),
                     status: status.to_string(),
+                    tool_kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
                 });
             }
             buf.dirty = true;
@@ -828,18 +867,16 @@ impl SessionHistorySink for PortHistorySink {
     async fn upsert_tool_detail(
         &self,
         turn_id: &str,
-        assistant_id: &str,
+        _assistant_id: &str,
         detail: ToolCallDetailInput,
     ) {
-        self.upsert_tool_status(
-            turn_id,
-            assistant_id,
-            &detail.tool_call_id,
-            detail.title.as_deref().unwrap_or(""),
-            &detail.status,
-            detail.now_ms,
-        )
-        .await;
+        let mut guard = self.active_turn.lock();
+        if let Some(buf) = &mut *guard
+            && buf.record.turn_id.0 == turn_id
+        {
+            apply_tool_detail_to_blocks(&mut buf.record.assistant_blocks, detail);
+            buf.dirty = true;
+        }
     }
 
     async fn upsert_plan(&self, _turn_id: &str, _assistant_id: &str, _entries: Vec<Value>) {}
@@ -1026,6 +1063,75 @@ impl SessionHistorySink for PortHistorySink {
 
     async fn flush(&self) {
         self.flush_sync();
+    }
+}
+
+pub(crate) fn apply_tool_detail_to_blocks(
+    blocks: &mut Vec<HistoryBlock>,
+    detail: ToolCallDetailInput,
+) {
+    if let Some(HistoryBlock::ToolCall {
+        title,
+        status,
+        tool_kind,
+        raw_input,
+        raw_output,
+        content,
+        meta,
+        locations,
+        tool_name,
+        ..
+    }) = blocks.iter_mut().find(|b| {
+        matches!(b, HistoryBlock::ToolCall { tool_call_id: id, .. } if id == &detail.tool_call_id)
+    }) {
+        *status = detail.status;
+        if let Some(t) = detail.title
+            && !t.is_empty()
+        {
+            *title = t;
+        }
+        if let Some(k) = detail.kind
+            && !k.is_empty()
+        {
+            *tool_kind = Some(k);
+        }
+        if detail.raw_input.is_some() {
+            *raw_input = detail.raw_input;
+        }
+        if detail.raw_output.is_some() {
+            *raw_output = detail.raw_output;
+        }
+        if detail.content.is_some() {
+            *content = detail.content;
+        }
+        if let Some(incoming_meta) = detail.meta {
+            if let Some(existing) = meta.as_mut() {
+                merge_json_objects(existing, &incoming_meta);
+            } else {
+                *meta = Some(incoming_meta);
+            }
+        }
+        if !detail.locations.is_empty() {
+            *locations = detail.locations;
+        }
+        if let Some(tn) = detail.tool_name
+            && !tn.trim().is_empty()
+        {
+            *tool_name = Some(tn);
+        }
+    } else {
+        blocks.push(HistoryBlock::ToolCall {
+            tool_call_id: detail.tool_call_id,
+            title: detail.title.unwrap_or_default(),
+            status: detail.status,
+            tool_kind: detail.kind.filter(|k| !k.is_empty()),
+            raw_input: detail.raw_input,
+            raw_output: detail.raw_output,
+            content: detail.content,
+            meta: detail.meta,
+            locations: detail.locations,
+            tool_name: detail.tool_name.filter(|tn| !tn.trim().is_empty()),
+        });
     }
 }
 
@@ -1403,4 +1509,422 @@ pub(crate) async fn resolve_loro_session_cwd(
         }
     }
     default_cwd.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_agent::StdioAcpLauncher;
+    use lody_engine::LoroEngineHub;
+    use lody_kernel::{
+        FrozenTurnInvocation, Generation, KernelAction, KernelEvent, SessionState, TurnSourceKind,
+        WarmAgentHandle, step,
+    };
+    use lody_ports::{AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSpawnSpec, VirtualClock};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn drive_tool_call_events_through_kernel_and_sink<'a>(
+        state: &mut SessionState,
+        events: impl IntoIterator<Item = AcpInboundEvent>,
+        generation: Generation,
+        sink: &'a LoroHistorySink,
+        turn_id: &'a str,
+        assistant_id: &'a str,
+    ) -> impl std::future::Future<Output = ()> + 'a {
+        let mut actions_to_run = Vec::new();
+        for ev in events {
+            if let AcpInboundEvent::ToolCallDetail {
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+                meta,
+                locations,
+                tool_name,
+            } = ev
+            {
+                let (next_state, actions) = step(
+                    state.clone(),
+                    KernelEvent::AgentToolCallDetail {
+                        generation,
+                        tool_call_id,
+                        title,
+                        status,
+                        kind,
+                        raw_input,
+                        raw_output,
+                        content,
+                        meta,
+                        locations,
+                        tool_name,
+                        observed_at_ms: 2_000,
+                    },
+                );
+                *state = next_state;
+                actions_to_run.extend(actions);
+            }
+        }
+        async move {
+            for action in actions_to_run {
+                if let KernelAction::RecordToolCallDetail {
+                    tool_call_id,
+                    title,
+                    status,
+                    kind,
+                    raw_input,
+                    raw_output,
+                    content,
+                    meta,
+                    locations,
+                    tool_name,
+                    ..
+                } = action
+                {
+                    sink.upsert_tool_detail(
+                        turn_id,
+                        assistant_id,
+                        ToolCallDetailInput {
+                            tool_call_id,
+                            title,
+                            status,
+                            kind,
+                            raw_input,
+                            raw_output,
+                            content,
+                            meta,
+                            locations,
+                            tool_name,
+                            now_ms: 2_000,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_call_meta_claude_tool_response_survives_agent_kernel_sink_to_session_loro() {
+        let temp = tempfile::tempdir().unwrap();
+        let script_path = temp.path().join("mock-claude-tool-meta.mjs");
+        let script = r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: {} }
+    }) + "\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-claude-meta-1" }
+    }) + "\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp-claude-meta-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-claude-1",
+          title: "Read src/main.rs",
+          status: "in_progress",
+          kind: "read",
+          locations: [{ path: "src/main.rs", line: 42 }],
+          _meta: { lody: { toolName: "Read" } }
+        }
+      }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp-claude-meta-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-claude-1",
+          status: "completed",
+          rawOutput: { ok: true },
+          _meta: {
+            claudeCode: {
+              toolResponse: { file: { filePath: "src/main.rs", numLines: 10 } }
+            }
+          }
+        }
+      }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" }
+    }) + "\n");
+  }
+});
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        struct ChanSink(mpsc::Sender<AcpInboundEvent>);
+        impl AcpEventSink for ChanSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                drop(self.0.send(event));
+            }
+        }
+
+        let (tx, rx) = mpsc::channel::<AcpInboundEvent>();
+        let launcher = StdioAcpLauncher::new(1);
+        let session = launcher
+            .launch_session(
+                &AcpSpawnSpec {
+                    adapter_id: "claude".to_string(),
+                    command: PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    env: BTreeMap::new(),
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: None,
+                },
+                Arc::new(ChanSink(tx)),
+            )
+            .expect("launch mock acp");
+
+        session.send_prompt("read main.rs").expect("send prompt");
+        let mut inbound = Vec::new();
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            let done = matches!(ev, AcpInboundEvent::PromptFinished { .. });
+            inbound.push(ev);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            inbound
+                .iter()
+                .any(|e| matches!(e, AcpInboundEvent::ToolCallDetail { .. })),
+            "expected ToolCallDetail events from lody-agent"
+        );
+        drop(session.terminate());
+
+        let hub = LoroEngineHub::open_dir(temp.path().join("engine"), MachineId("m1".to_string()))
+            .unwrap();
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let ws = WorkspaceId("local".to_string());
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(2_000));
+
+        for is_roost in [true, false] {
+            let sid = if is_roost {
+                "sess-meta-roost"
+            } else {
+                "sess-meta-loro"
+            };
+            let turn_id = "turn-1";
+            let assistant_id = "assistant-turn-1";
+            if is_roost {
+                dp.roost_upsert_raw_entry(
+                    &ws,
+                    sid,
+                    &json!({
+                        "id": turn_id,
+                        "role": "user",
+                        "status": "pending",
+                        "items": [{ "type": "text", "text": "read main.rs" }]
+                    }),
+                )
+                .unwrap();
+            }
+
+            let sink = LoroHistorySink {
+                data_plane: Arc::clone(&dp),
+                push_sink: Arc::new(RwLock::new(None)),
+                roost_mutated: Arc::new(RwLock::new(None)),
+                clock: Arc::clone(&clock),
+                workspace_id: ws.clone(),
+                session_id: sid.to_string(),
+                is_roost,
+            };
+            sink.mark_turn_processing(turn_id, assistant_id, 2_000, "2026-12-12T00:00:00Z", None)
+                .await;
+
+            let state = SessionState::new(sid, false, 0);
+            let (next_state, _) = step(
+                state,
+                KernelEvent::SubmitInput {
+                    invocation: FrozenTurnInvocation {
+                        turn_id: turn_id.to_string(),
+                        requester_user_id: "u1".to_string(),
+                        prompt_text: "read main.rs".to_string(),
+                        source: TurnSourceKind::Human,
+                        adapter_id: "claude".to_string(),
+                        mcp_selection_digest: String::new(),
+                        signed_intent_verified: true,
+                        from_inbox: false,
+                    },
+                },
+            );
+            let (next_state, _) = step(
+                next_state,
+                KernelEvent::UserTurnBecameDurable {
+                    turn_id: turn_id.to_string(),
+                },
+            );
+            let (mut next_state, _) = step(
+                next_state,
+                KernelEvent::AgentPrepared {
+                    generation: Generation(1),
+                    agent: WarmAgentHandle {
+                        agent_instance_id: "agent-1".to_string(),
+                        adapter_id: "claude".to_string(),
+                        mcp_selection_digest: String::new(),
+                        owner_user_id: "u1".to_string(),
+                        advertises_session_activity: false,
+                    },
+                },
+            );
+
+            drive_tool_call_events_through_kernel_and_sink(
+                &mut next_state,
+                inbound.clone(),
+                Generation(1),
+                &sink,
+                turn_id,
+                assistant_id,
+            )
+            .await;
+
+            let entries = if is_roost {
+                dp.roost_read_raw_entries(&ws, sid).unwrap()
+            } else {
+                dp.read_loro_session_history_entries(&ws, sid).unwrap()
+            };
+            let assistant_entry = entries
+                .iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id))
+                .expect("persisted assistant rawEntry");
+            let tc_item = assistant_entry
+                .get("items")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|it| {
+                        it.get("toolCallId").and_then(Value::as_str) == Some("tc-claude-1")
+                    })
+                })
+                .expect("persisted tool_call item");
+            assert_eq!(
+                tc_item.get("status").and_then(Value::as_str),
+                Some("completed")
+            );
+            assert_eq!(
+                tc_item.get("toolName").and_then(Value::as_str),
+                Some("Read")
+            );
+            assert_eq!(
+                tc_item.pointer("/locations/0/path").and_then(Value::as_str),
+                Some("src/main.rs")
+            );
+            assert_eq!(
+                tc_item.pointer("/rawOutput/ok").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                tc_item
+                    .pointer("/_meta/lody/toolName")
+                    .and_then(Value::as_str),
+                Some("Read")
+            );
+            assert_eq!(
+                tc_item
+                    .pointer("/_meta/claudeCode/toolResponse/file/filePath")
+                    .and_then(Value::as_str),
+                Some("src/main.rs")
+            );
+            assert_eq!(
+                tc_item
+                    .pointer("/_meta/claudeCode/toolResponse/file/numLines")
+                    .and_then(Value::as_i64),
+                Some(10)
+            );
+        }
+    }
+
+    #[test]
+    fn port_history_sink_block_merge_preserves_raw_output_locations_and_meta() {
+        let mut blocks = Vec::new();
+        apply_tool_detail_to_blocks(
+            &mut blocks,
+            ToolCallDetailInput {
+                tool_call_id: "tc-1".to_string(),
+                title: Some("Read".to_string()),
+                status: "in_progress".to_string(),
+                kind: Some("read".to_string()),
+                raw_input: Some(json!({ "path": "a.rs" })),
+                raw_output: None,
+                content: None,
+                meta: Some(json!({ "lody": { "toolName": "Read" } })),
+                locations: vec![json!({ "path": "a.rs", "line": 1 })],
+                tool_name: Some("Read".to_string()),
+                now_ms: 100,
+            },
+        );
+        apply_tool_detail_to_blocks(
+            &mut blocks,
+            ToolCallDetailInput {
+                tool_call_id: "tc-1".to_string(),
+                title: None,
+                status: "completed".to_string(),
+                kind: None,
+                raw_input: None,
+                raw_output: Some(json!({ "ok": true })),
+                content: None,
+                meta: Some(json!({ "claudeCode": { "toolResponse": { "lines": 5 } } })),
+                locations: Vec::new(),
+                tool_name: None,
+                now_ms: 200,
+            },
+        );
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            HistoryBlock::ToolCall {
+                status,
+                raw_output,
+                meta,
+                locations,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(status, "completed");
+                assert_eq!(
+                    raw_output
+                        .as_ref()
+                        .and_then(|v| v.get("ok"))
+                        .and_then(Value::as_bool),
+                    Some(true)
+                );
+                assert_eq!(
+                    meta.as_ref()
+                        .and_then(|m| m.pointer("/claudeCode/toolResponse/lines"))
+                        .and_then(Value::as_i64),
+                    Some(5)
+                );
+                assert_eq!(
+                    meta.as_ref()
+                        .and_then(|m| m.pointer("/lody/toolName"))
+                        .and_then(Value::as_str),
+                    Some("Read")
+                );
+                assert_eq!(locations.len(), 1);
+                assert_eq!(tool_name.as_deref(), Some("Read"));
+            }
+            other => panic!("expected ToolCall block, got {other:?}"),
+        }
+    }
 }

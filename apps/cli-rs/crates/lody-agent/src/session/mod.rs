@@ -111,6 +111,26 @@ impl ConnPhase {
     }
 }
 
+pub(crate) fn classify_prompt_rpc_error(
+    session_id: Option<&str>,
+    code: i64,
+    message: String,
+    data: Option<Value>,
+) -> AcpFailure {
+    match AcpFailure::from_rpc_error("session/prompt", code, message, data) {
+        AcpFailure::AgentRpc {
+            code: -32001,
+            message,
+            ..
+        } => AcpFailure::SessionNotFound {
+            session_id: session_id.unwrap_or("").to_string(),
+            detail: message,
+        },
+        AcpFailure::AgentRpc { code: -32800, .. } => AcpFailure::TurnCancelled,
+        other => other,
+    }
+}
+
 pub(crate) enum ConnEvent {
     BeginNegotiating,
     NegotiationSucceeded {
@@ -156,7 +176,7 @@ pub(crate) enum ConnEvent {
     CancelTurn,
     FinishTurn {
         rpc_id: Option<u64>,
-        outcome: Result<String, String>,
+        outcome: Result<String, AcpFailure>,
     },
     BeginClosing,
     FinishClose,
@@ -616,6 +636,7 @@ impl ConnState {
             }
             ConnEvent::FinishTurn { rpc_id, outcome } => {
                 let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                let was_cancelling = matches!(current, ConnPhase::Cancelling { .. });
                 match current {
                     ConnPhase::InTurn {
                         version,
@@ -646,9 +667,21 @@ impl ConnState {
                                     AcpInboundEvent::PromptFinished { stop_reason },
                                 ));
                             }
-                            Err(message) => {
+                            Err(mut failure) => {
+                                if was_cancelling
+                                    && !matches!(failure, AcpFailure::AuthRequired { .. })
+                                {
+                                    failure = AcpFailure::TurnCancelled;
+                                }
+                                let message = match &failure {
+                                    AcpFailure::AgentRpc { message, .. } => message.clone(),
+                                    other => other.to_string(),
+                                };
                                 effects.push(ConnEffect::EmitEvent(
-                                    AcpInboundEvent::PromptFailed { message },
+                                    AcpInboundEvent::PromptFailed {
+                                        message,
+                                        failure: Some(failure),
+                                    },
                                 ));
                             }
                         }

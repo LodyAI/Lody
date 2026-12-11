@@ -290,6 +290,12 @@ pub enum KernelEvent {
         raw_input: Option<Value>,
         raw_output: Option<Value>,
         content: Option<Value>,
+        #[serde(default)]
+        meta: Option<Value>,
+        #[serde(default)]
+        locations: Vec<Value>,
+        #[serde(default)]
+        tool_name: Option<String>,
         observed_at_ms: u64,
     },
     AgentPlanUpdated {
@@ -418,6 +424,12 @@ pub enum KernelAction {
         raw_input: Option<Value>,
         raw_output: Option<Value>,
         content: Option<Value>,
+        #[serde(default)]
+        meta: Option<Value>,
+        #[serde(default)]
+        locations: Vec<Value>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     RecordPlanUpdate {
         turn_id: String,
@@ -630,6 +642,9 @@ fn flush_buffered_outputs(running: &mut RunningTurnState, actions: &mut Vec<Kern
                 raw_input,
                 raw_output,
                 content,
+                meta,
+                locations,
+                tool_name,
             } => {
                 actions.push(KernelAction::RecordToolCallDetail {
                     turn_id: turn_id.clone(),
@@ -640,6 +655,9 @@ fn flush_buffered_outputs(running: &mut RunningTurnState, actions: &mut Vec<Kern
                     raw_input,
                     raw_output,
                     content,
+                    meta,
+                    locations,
+                    tool_name,
                 });
             }
             BufferedTurnOutput::PlanUpdate { entries } => {
@@ -1245,6 +1263,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             raw_input,
             raw_output,
             content,
+            meta,
+            locations,
+            tool_name,
             observed_at_ms,
         } => {
             state.last_observed_clock_ms = state.last_observed_clock_ms.max(observed_at_ms);
@@ -1274,6 +1295,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                             raw_input,
                             raw_output,
                             content,
+                            meta,
+                            locations,
+                            tool_name,
                         });
                     } else {
                         running
@@ -1286,6 +1310,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                                 raw_input,
                                 raw_output,
                                 content,
+                                meta,
+                                locations,
+                                tool_name,
                             });
                     }
                 }
@@ -1317,6 +1344,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         raw_input,
                         raw_output,
                         content,
+                        meta,
+                        locations,
+                        tool_name,
                     });
                 }
                 _ => {}

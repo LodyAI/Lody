@@ -510,14 +510,10 @@ impl DaemonRuntime {
                         adapter_id: adapter_id.clone(),
                     })
                     .map_err(|_| {
-                        PortError::new(
-                            PortErrorKind::Unavailable,
-                            "E2EE_MACHINE_SIGNING_UNAVAILABLE",
-                        )
+                        PortError::machine_signing_unavailable("E2EE_MACHINE_SIGNING_UNAVAILABLE")
                     })?;
                 if signed.signature_hex.trim().is_empty() {
-                    return Err(PortError::new(
-                        PortErrorKind::Unavailable,
+                    return Err(PortError::machine_signing_unavailable(
                         "E2EE_MACHINE_SIGNING_UNAVAILABLE",
                     ));
                 }

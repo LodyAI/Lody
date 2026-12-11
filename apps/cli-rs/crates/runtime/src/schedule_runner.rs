@@ -9,7 +9,7 @@ use lody_kernel::{
     schedule_run_key,
 };
 use lody_ports::{
-    InboxCategory, ScheduleCursorRecord, ScheduleDestination, ScheduleLedgerRunRecord,
+    ErrorCode, InboxCategory, ScheduleCursorRecord, ScheduleDestination, ScheduleLedgerRunRecord,
     ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRecord, ScheduleRunState,
     SessionRunStatus, StorageLeaseMode, WorkspaceSecurityMode,
 };
@@ -798,7 +798,7 @@ async fn process_single_active_run(
                 error = %err.message,
                 "scheduled run dispatch failed"
             );
-            if err.message.contains("SESSION_ARCHIVED") {
+            if err.code == ErrorCode::SessionArchived {
                 mark_run_state(
                     runtime,
                     &run.run_key,
@@ -810,7 +810,7 @@ async fn process_single_active_run(
                 )?;
                 return Ok(());
             }
-            if err.message.contains("E2EE_MACHINE_SIGNING_UNAVAILABLE") {
+            if err.code == ErrorCode::MachineSigningUnavailable {
                 let retry_at = now_ms.saturating_add(AUTH_RETRY_DELAY_MS);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("nextAttemptAt".to_string(), json!(retry_at));
@@ -827,7 +827,7 @@ async fn process_single_active_run(
                 )?;
                 return Ok(());
             }
-            let is_cap = err.message.contains("CAPACITY_EXHAUSTED");
+            let is_cap = err.code == ErrorCode::RateLimited;
             let other_cap = active_runs.iter().any(|other| {
                 other.run_key != run.run_key
                     && other.schedule_id == run.schedule_id
@@ -980,10 +980,7 @@ async fn dispatch_scheduled_turn(
     turn_id: &TurnId,
 ) -> PortResult<()> {
     if is_session_archived_or_deleted(runtime, workspace_id, session_id) {
-        return Err(lody_app::PortError::new(
-            PortErrorKind::Conflict,
-            "SESSION_ARCHIVED",
-        ));
+        return Err(lody_app::PortError::session_archived(&session_id.0));
     }
     let admitted = runtime.prepare_host_admitted_turn(
         workspace_id,

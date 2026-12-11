@@ -920,8 +920,8 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
     struct BlockingScheduleRepo {
         schedules: Vec<ScheduleRecord>,
         block_first_pass: AtomicBool,
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
+        entered: tokio::sync::watch::Sender<u64>,
+        release: tokio::sync::watch::Sender<u64>,
     }
 
     impl ScheduleRepoPort for BlockingScheduleRepo {
@@ -933,10 +933,17 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             _: usize,
         ) -> PortResult<Vec<ScheduleRecord>> {
             if self.block_first_pass.swap(false, Ordering::SeqCst) {
-                self.entered.notify_waiters();
-                let rel = Arc::clone(&self.release);
+                let mut rel = self.release.subscribe();
+                let target = *rel.borrow() + 1;
+                self.entered.send_modify(|n| *n += 1);
                 tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(rel.notified());
+                    tokio::runtime::Handle::current().block_on(async {
+                        while *rel.borrow() < target {
+                            if rel.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
                 });
             }
             Ok(self.schedules.clone())
@@ -1028,8 +1035,8 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
 
     let base_slot_iso = "2099-05-01T00:00:00Z";
     let base_slot_ms = lody_kernel::parse_rfc3339_millis(base_slot_iso).unwrap();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered, _) = tokio::sync::watch::channel(0u64);
+    let (release, _) = tokio::sync::watch::channel(0u64);
     let sched_repo = Arc::new(BlockingScheduleRepo {
         schedules: vec![ScheduleRecord {
             schedule_id: "sched_enc_interval".to_string(),
@@ -1054,8 +1061,8 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             content_revision: 1,
         }],
         block_first_pass: AtomicBool::new(false),
-        entered: Arc::clone(&entered),
-        release: Arc::clone(&release),
+        entered: entered.clone(),
+        release: release.clone(),
     });
 
     let workdir_root = temp.path().join("project_workdir");
@@ -1474,19 +1481,22 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
     );
 
     let ws_detach = WorkspaceId("ws_mid_pass_detach".to_string());
+    let mut entered_rx = entered.subscribe();
+    let entered_target = *entered_rx.borrow() + 1;
     sched_repo.block_first_pass.store(true, Ordering::SeqCst);
-    let entered_waiter = entered.notified();
     runtime
         .attach_workspace(&ws_detach, Some(WorkspaceSecurityMode::Plaintext))
         .unwrap();
-    entered_waiter.await;
+    while *entered_rx.borrow() < entered_target {
+        entered_rx.changed().await.unwrap();
+    }
 
     let rt_for_detach = runtime.clone();
     let ws_for_detach = ws_detach.clone();
     let detach_task =
         tokio::spawn(async move { rt_for_detach.detach_workspace(&ws_for_detach, false).await });
     tokio::task::yield_now().await;
-    release.notify_waiters();
+    release.send_modify(|n| *n += 1);
 
     let detach_res = tokio::time::timeout(Duration::from_secs(2), detach_task)
         .await
