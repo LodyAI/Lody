@@ -1,0 +1,1480 @@
+//! Modular ACP stdio session lifecycle, single-lock `ConnPhase` FSM, and `AcpSessionPort`.
+
+pub mod handshake;
+pub mod process;
+pub mod reader;
+pub mod router;
+pub mod rpc;
+
+use crate::extensions::{AcknowledgedSteerCapability, SteerTransport};
+use crate::protocol::ProtocolVersionCache;
+use crate::quirks::ProviderQuirks;
+use handshake::{NegotiateOptions, negotiate, open_session, source_version_hint};
+use lody_ports::{
+    AcpEventSink, AcpFailure, AcpInboundEvent, AcpPhase, AcpPromptBlock, AcpProtocolVersion,
+    AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind, PortResult,
+    SteerVerdict,
+};
+use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
+use process::ProcessSupervisor;
+use reader::{ReaderCallbacks, spawn_stdout_reader};
+use router::RouterObservationState;
+use rpc::{
+    HttpMcpBridgeTarget, PendingRpcTable, PendingRpcWaiter, PendingSteerTable, RpcChannel, RpcId,
+    STEER_WAIT_TIMEOUT, SteerWaiter,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Illegal {
+    pub from: &'static str,
+    pub event: &'static str,
+}
+
+impl fmt::Display for Illegal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "illegal ACP connection transition from '{}' on '{}'",
+            self.from, self.event
+        )
+    }
+}
+
+impl std::error::Error for Illegal {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnPhase {
+    Spawned,
+    Negotiating,
+    Negotiated {
+        version: AcpProtocolVersion,
+        supports_resume: bool,
+        supports_load: bool,
+    },
+    Authenticating {
+        version: AcpProtocolVersion,
+        supports_resume: bool,
+        supports_load: bool,
+        method_id: String,
+    },
+    Opening {
+        version: AcpProtocolVersion,
+        supports_resume: bool,
+        supports_load: bool,
+    },
+    Ready {
+        version: AcpProtocolVersion,
+        session_id: String,
+    },
+    InTurn {
+        version: AcpProtocolVersion,
+        session_id: String,
+        prompt_rpc_id: u64,
+        v2_prompt_accepted: bool,
+    },
+    Cancelling {
+        version: AcpProtocolVersion,
+        session_id: String,
+        prompt_rpc_id: u64,
+        v2_prompt_accepted: bool,
+    },
+    Closing {
+        version: Option<AcpProtocolVersion>,
+        session_id: Option<String>,
+        was_in_flight: bool,
+    },
+    Closed {
+        reason: AcpFailure,
+    },
+}
+
+impl ConnPhase {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Spawned => "spawned",
+            Self::Negotiating => "negotiating",
+            Self::Negotiated { .. } => "negotiated",
+            Self::Authenticating { .. } => "authenticating",
+            Self::Opening { .. } => "opening",
+            Self::Ready { .. } => "ready",
+            Self::InTurn { .. } => "in_turn",
+            Self::Cancelling { .. } => "cancelling",
+            Self::Closing { .. } => "closing",
+            Self::Closed { .. } => "closed",
+        }
+    }
+}
+
+pub(crate) enum ConnEvent {
+    BeginNegotiating,
+    NegotiationSucceeded {
+        version: AcpProtocolVersion,
+        supports_resume: bool,
+        supports_load: bool,
+        agent_info_name: Option<String>,
+        advertises_session_activity: bool,
+        steer_capability: Option<AcknowledgedSteerCapability>,
+    },
+    BeginAuthenticating {
+        method_id: String,
+    },
+    AuthSucceeded,
+    BeginOpening,
+    SessionOpened {
+        session_id: String,
+    },
+    StartPrompt {
+        rpc_id: u64,
+        payload: Value,
+    },
+    PromptWriteFailed {
+        rpc_id: u64,
+    },
+    V2PromptAccepted {
+        rpc_id: u64,
+    },
+    PermissionRequested {
+        request_id: String,
+        raw_id: Value,
+        tool_call_id: String,
+        title: String,
+        options: Vec<Value>,
+    },
+    ReplyPermission {
+        request_id: String,
+        outcome_json: Value,
+    },
+    RemoteCancelRequest {
+        request_id: String,
+    },
+    CancelTurn,
+    FinishTurn {
+        rpc_id: Option<u64>,
+        outcome: Result<String, String>,
+    },
+    BeginClosing,
+    FinishClose,
+    ProcessExited {
+        exit_code: Option<i32>,
+        stderr_tail: String,
+    },
+}
+
+pub(crate) enum ConnEffect {
+    WriteJson(Value),
+    SendCancelNotification {
+        session_id: String,
+    },
+    ReplyPermissionCancelled {
+        raw_id: Value,
+    },
+    ReplyElicitationCancelled {
+        raw_id: Value,
+    },
+    FailPendingRpcs {
+        waiters: Vec<PendingRpcWaiter>,
+        failure: AcpFailure,
+    },
+    FailPendingSteers {
+        waiters: Vec<SteerWaiter>,
+        failure: AcpFailure,
+    },
+    SettleSteersUnknown {
+        waiters: Vec<SteerWaiter>,
+    },
+    EmitEvent(AcpInboundEvent),
+}
+
+pub(crate) struct ConnState {
+    pub phase: ConnPhase,
+    pub last_op_phase: AcpPhase,
+    pub pending_rpc: PendingRpcTable,
+    pub steer_waiters: PendingSteerTable,
+    pub pending_permissions: HashMap<String, Value>,
+    pub pending_elicitations: HashMap<String, Value>,
+    pub quirks: ProviderQuirks,
+    pub router_obs: RouterObservationState,
+    pub advertises_session_activity: bool,
+    pub steer_capability: Option<AcknowledgedSteerCapability>,
+    pub mcp_http_bridges: HashMap<String, HttpMcpBridgeTarget>,
+}
+
+impl ConnState {
+    pub(crate) fn new(adapter_id: &str) -> Self {
+        Self {
+            phase: ConnPhase::Spawned,
+            last_op_phase: AcpPhase::Initialize,
+            pending_rpc: PendingRpcTable::default(),
+            steer_waiters: PendingSteerTable::default(),
+            pending_permissions: HashMap::new(),
+            pending_elicitations: HashMap::new(),
+            quirks: ProviderQuirks::from_adapter_id(adapter_id),
+            router_obs: RouterObservationState::default(),
+            advertises_session_activity: false,
+            steer_capability: None,
+            mcp_http_bridges: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn protocol_version(&self) -> Option<AcpProtocolVersion> {
+        match &self.phase {
+            ConnPhase::Negotiated { version, .. }
+            | ConnPhase::Authenticating { version, .. }
+            | ConnPhase::Opening { version, .. }
+            | ConnPhase::Ready { version, .. }
+            | ConnPhase::InTurn { version, .. }
+            | ConnPhase::Cancelling { version, .. } => Some(*version),
+            ConnPhase::Closing { version, .. } => *version,
+            ConnPhase::Spawned | ConnPhase::Negotiating | ConnPhase::Closed { .. } => None,
+        }
+    }
+
+    pub(crate) fn acp_session_id(&self) -> Option<&str> {
+        match &self.phase {
+            ConnPhase::Ready { session_id, .. }
+            | ConnPhase::InTurn { session_id, .. }
+            | ConnPhase::Cancelling { session_id, .. } => Some(session_id.as_str()),
+            ConnPhase::Closing { session_id, .. } => session_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn closed_error_for_method(&self, method: &str) -> Option<AcpFailure> {
+        match &self.phase {
+            ConnPhase::Closed { reason } => Some(reason.clone()),
+            ConnPhase::Closing { .. } if method != "session/close" => {
+                Some(AcpFailure::TransportIo {
+                    operation: "acp_process".to_string(),
+                    detail: "ACP process closing".to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn drain_cancelled_interactions(&mut self, effects: &mut Vec<ConnEffect>) {
+        for (_, raw_id) in self.pending_permissions.drain() {
+            effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
+        }
+        for (_, raw_id) in self.pending_elicitations.drain() {
+            effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
+        }
+    }
+
+    fn drain_terminal(&mut self, failure: &AcpFailure, effects: &mut Vec<ConnEffect>) {
+        self.pending_permissions.clear();
+        self.pending_elicitations.clear();
+        let rpc_waiters = self.pending_rpc.drain_all();
+        if !rpc_waiters.is_empty() {
+            effects.push(ConnEffect::FailPendingRpcs {
+                waiters: rpc_waiters,
+                failure: failure.clone(),
+            });
+        }
+        let steer_waiters = self.steer_waiters.drain_all();
+        if !steer_waiters.is_empty() {
+            effects.push(ConnEffect::FailPendingSteers {
+                waiters: steer_waiters,
+                failure: failure.clone(),
+            });
+        }
+    }
+
+    fn collect_turn_end_steers(&mut self, finished_prompt_id: u64) -> Vec<SteerWaiter> {
+        let mut ready_keys = Vec::new();
+        for (key, waiter) in self.steer_waiters.waiters.iter_mut() {
+            if !waiter.is_prompt_transport && waiter.target_prompt_id == finished_prompt_id {
+                waiter.turn_completed = true;
+                if waiter.submission_settled {
+                    ready_keys.push(key.clone());
+                }
+            }
+        }
+        ready_keys
+            .into_iter()
+            .filter_map(|k| self.steer_waiters.waiters.remove(&k))
+            .collect()
+    }
+
+    pub(crate) fn apply(&mut self, ev: ConnEvent) -> Result<Vec<ConnEffect>, Illegal> {
+        let mut effects = Vec::new();
+        match ev {
+            ConnEvent::BeginNegotiating => match self.phase {
+                ConnPhase::Spawned => {
+                    self.phase = ConnPhase::Negotiating;
+                    self.last_op_phase = AcpPhase::Initialize;
+                    Ok(effects)
+                }
+                _ => Err(Illegal {
+                    from: self.phase.name(),
+                    event: "BeginNegotiating",
+                }),
+            },
+            ConnEvent::NegotiationSucceeded {
+                version,
+                supports_resume,
+                supports_load,
+                agent_info_name,
+                advertises_session_activity,
+                steer_capability,
+            } => match self.phase {
+                ConnPhase::Negotiating => {
+                    self.quirks.on_agent_info(agent_info_name.as_deref());
+                    self.advertises_session_activity = advertises_session_activity;
+                    self.steer_capability = steer_capability;
+                    self.phase = ConnPhase::Negotiated {
+                        version,
+                        supports_resume,
+                        supports_load,
+                    };
+                    self.last_op_phase = AcpPhase::Running;
+                    Ok(effects)
+                }
+                _ => Err(Illegal {
+                    from: self.phase.name(),
+                    event: "NegotiationSucceeded",
+                }),
+            },
+            ConnEvent::BeginAuthenticating { method_id } => match self.phase {
+                ConnPhase::Negotiated {
+                    version,
+                    supports_resume,
+                    supports_load,
+                } => {
+                    self.phase = ConnPhase::Authenticating {
+                        version,
+                        supports_resume,
+                        supports_load,
+                        method_id,
+                    };
+                    self.last_op_phase = AcpPhase::Authenticate;
+                    Ok(effects)
+                }
+                _ => Err(Illegal {
+                    from: self.phase.name(),
+                    event: "BeginAuthenticating",
+                }),
+            },
+            ConnEvent::AuthSucceeded => {
+                let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                match current {
+                    ConnPhase::Authenticating {
+                        version,
+                        supports_resume,
+                        supports_load,
+                        ..
+                    } => {
+                        self.phase = ConnPhase::Negotiated {
+                            version,
+                            supports_resume,
+                            supports_load,
+                        };
+                        self.last_op_phase = AcpPhase::Running;
+                        Ok(effects)
+                    }
+                    other => {
+                        let from = other.name();
+                        self.phase = other;
+                        Err(Illegal {
+                            from,
+                            event: "AuthSucceeded",
+                        })
+                    }
+                }
+            }
+            ConnEvent::BeginOpening => match self.phase {
+                ConnPhase::Negotiated {
+                    version,
+                    supports_resume,
+                    supports_load,
+                } => {
+                    self.phase = ConnPhase::Opening {
+                        version,
+                        supports_resume,
+                        supports_load,
+                    };
+                    self.last_op_phase = AcpPhase::SessionOpen;
+                    Ok(effects)
+                }
+                _ => Err(Illegal {
+                    from: self.phase.name(),
+                    event: "BeginOpening",
+                }),
+            },
+            ConnEvent::SessionOpened { session_id } => {
+                if session_id.trim().is_empty() {
+                    return Err(Illegal {
+                        from: self.phase.name(),
+                        event: "SessionOpened(empty)",
+                    });
+                }
+                let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                match current {
+                    ConnPhase::Opening { version, .. } | ConnPhase::Negotiated { version, .. } => {
+                        self.phase = ConnPhase::Ready {
+                            version,
+                            session_id,
+                        };
+                        self.last_op_phase = AcpPhase::Running;
+                        Ok(effects)
+                    }
+                    other => {
+                        let from = other.name();
+                        self.phase = other;
+                        Err(Illegal {
+                            from,
+                            event: "SessionOpened",
+                        })
+                    }
+                }
+            }
+            ConnEvent::StartPrompt { rpc_id, payload } => {
+                let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                match current {
+                    ConnPhase::Ready {
+                        version,
+                        session_id,
+                    } => {
+                        self.phase = ConnPhase::InTurn {
+                            version,
+                            session_id,
+                            prompt_rpc_id: rpc_id,
+                            v2_prompt_accepted: false,
+                        };
+                        self.last_op_phase = AcpPhase::Prompt;
+                        effects.push(ConnEffect::WriteJson(payload));
+                        Ok(effects)
+                    }
+                    other => {
+                        let from = other.name();
+                        self.phase = other;
+                        Err(Illegal {
+                            from,
+                            event: "StartPrompt",
+                        })
+                    }
+                }
+            }
+            ConnEvent::PromptWriteFailed { rpc_id } => {
+                let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                match current {
+                    ConnPhase::InTurn {
+                        version,
+                        session_id,
+                        prompt_rpc_id,
+                        ..
+                    }
+                    | ConnPhase::Cancelling {
+                        version,
+                        session_id,
+                        prompt_rpc_id,
+                        ..
+                    } if prompt_rpc_id == rpc_id => {
+                        self.phase = ConnPhase::Ready {
+                            version,
+                            session_id,
+                        };
+                        self.last_op_phase = AcpPhase::Running;
+                        Ok(effects)
+                    }
+                    other => {
+                        self.phase = other;
+                        Ok(effects)
+                    }
+                }
+            }
+            ConnEvent::V2PromptAccepted { rpc_id } => {
+                match &mut self.phase {
+                    ConnPhase::InTurn {
+                        prompt_rpc_id,
+                        v2_prompt_accepted,
+                        ..
+                    }
+                    | ConnPhase::Cancelling {
+                        prompt_rpc_id,
+                        v2_prompt_accepted,
+                        ..
+                    } if *prompt_rpc_id == rpc_id => {
+                        *v2_prompt_accepted = true;
+                    }
+                    _ => {}
+                }
+                Ok(effects)
+            }
+            ConnEvent::PermissionRequested {
+                request_id,
+                raw_id,
+                tool_call_id,
+                title,
+                options,
+            } => {
+                match &self.phase {
+                    ConnPhase::Cancelling { .. } | ConnPhase::Closing { .. } => {
+                        effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
+                    }
+                    ConnPhase::Closed { .. } => {}
+                    _ => {
+                        self.pending_permissions.insert(request_id.clone(), raw_id);
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                            request_id: request_id.clone(),
+                            tool_call_id: tool_call_id.clone(),
+                            title: title.clone(),
+                        }));
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionOptions {
+                            request_id,
+                            tool_call_id,
+                            title,
+                            options,
+                        }));
+                    }
+                }
+                Ok(effects)
+            }
+            ConnEvent::ReplyPermission {
+                request_id,
+                outcome_json,
+            } => {
+                if let Some(raw_id) = self.pending_permissions.remove(&request_id) {
+                    effects.push(ConnEffect::WriteJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": { "outcome": outcome_json },
+                    })));
+                }
+                Ok(effects)
+            }
+            ConnEvent::RemoteCancelRequest { request_id } => {
+                if let Some(raw_id) = self.pending_permissions.remove(&request_id) {
+                    effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
+                }
+                if let Some(raw_id) = self.pending_elicitations.remove(&request_id) {
+                    effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
+                }
+                Ok(effects)
+            }
+            ConnEvent::CancelTurn => {
+                let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                match current {
+                    ConnPhase::InTurn {
+                        version,
+                        session_id,
+                        prompt_rpc_id,
+                        v2_prompt_accepted,
+                    } => {
+                        let sid = session_id.clone();
+                        self.phase = ConnPhase::Cancelling {
+                            version,
+                            session_id,
+                            prompt_rpc_id,
+                            v2_prompt_accepted,
+                        };
+                        self.last_op_phase = AcpPhase::Cancel;
+                        self.drain_cancelled_interactions(&mut effects);
+                        effects.push(ConnEffect::SendCancelNotification { session_id: sid });
+                        Ok(effects)
+                    }
+                    ConnPhase::Cancelling {
+                        version,
+                        session_id,
+                        prompt_rpc_id,
+                        v2_prompt_accepted,
+                    } => {
+                        self.phase = ConnPhase::Cancelling {
+                            version,
+                            session_id,
+                            prompt_rpc_id,
+                            v2_prompt_accepted,
+                        };
+                        self.drain_cancelled_interactions(&mut effects);
+                        Ok(effects)
+                    }
+                    ConnPhase::Ready {
+                        version,
+                        session_id,
+                    } => {
+                        self.phase = ConnPhase::Ready {
+                            version,
+                            session_id,
+                        };
+                        Ok(effects)
+                    }
+                    other => {
+                        let from = other.name();
+                        self.phase = other;
+                        Err(Illegal {
+                            from,
+                            event: "CancelTurn",
+                        })
+                    }
+                }
+            }
+            ConnEvent::FinishTurn { rpc_id, outcome } => {
+                let current = std::mem::replace(&mut self.phase, ConnPhase::Spawned);
+                match current {
+                    ConnPhase::InTurn {
+                        version,
+                        session_id,
+                        prompt_rpc_id,
+                        ..
+                    }
+                    | ConnPhase::Cancelling {
+                        version,
+                        session_id,
+                        prompt_rpc_id,
+                        ..
+                    } if rpc_id.is_none_or(|id| id == prompt_rpc_id) => {
+                        self.phase = ConnPhase::Ready {
+                            version,
+                            session_id,
+                        };
+                        self.last_op_phase = AcpPhase::Running;
+                        let settled_steers = self.collect_turn_end_steers(prompt_rpc_id);
+                        if !settled_steers.is_empty() {
+                            effects.push(ConnEffect::SettleSteersUnknown {
+                                waiters: settled_steers,
+                            });
+                        }
+                        match outcome {
+                            Ok(stop_reason) => {
+                                effects.push(ConnEffect::EmitEvent(
+                                    AcpInboundEvent::PromptFinished { stop_reason },
+                                ));
+                            }
+                            Err(message) => {
+                                effects.push(ConnEffect::EmitEvent(
+                                    AcpInboundEvent::PromptFailed { message },
+                                ));
+                            }
+                        }
+                        Ok(effects)
+                    }
+                    other => {
+                        self.phase = other;
+                        Ok(effects)
+                    }
+                }
+            }
+            ConnEvent::BeginClosing => {
+                if matches!(
+                    self.phase,
+                    ConnPhase::Closing { .. } | ConnPhase::Closed { .. }
+                ) {
+                    return Ok(effects);
+                }
+                let version = self.protocol_version();
+                let session_id = self.acp_session_id().map(ToOwned::to_owned);
+                let was_in_flight = matches!(
+                    self.phase,
+                    ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+                );
+                self.phase = ConnPhase::Closing {
+                    version,
+                    session_id,
+                    was_in_flight,
+                };
+                self.drain_cancelled_interactions(&mut effects);
+                let closing_err = AcpFailure::TransportIo {
+                    operation: "acp_process".to_string(),
+                    detail: "ACP process terminated".to_string(),
+                };
+                let rpc_waiters = self.pending_rpc.drain_all();
+                if !rpc_waiters.is_empty() {
+                    effects.push(ConnEffect::FailPendingRpcs {
+                        waiters: rpc_waiters,
+                        failure: closing_err.clone(),
+                    });
+                }
+                let steer_waiters = self.steer_waiters.drain_all();
+                if !steer_waiters.is_empty() {
+                    effects.push(ConnEffect::FailPendingSteers {
+                        waiters: steer_waiters,
+                        failure: closing_err,
+                    });
+                }
+                Ok(effects)
+            }
+            ConnEvent::FinishClose => {
+                if matches!(self.phase, ConnPhase::Closed { .. }) {
+                    return Ok(effects);
+                }
+                let reason = AcpFailure::TransportIo {
+                    operation: "acp_process".to_string(),
+                    detail: "ACP process terminated".to_string(),
+                };
+                self.phase = ConnPhase::Closed {
+                    reason: reason.clone(),
+                };
+                self.drain_terminal(&reason, &mut effects);
+                Ok(effects)
+            }
+            ConnEvent::ProcessExited {
+                exit_code,
+                stderr_tail,
+            } => {
+                if matches!(self.phase, ConnPhase::Closed { .. }) {
+                    return Ok(effects);
+                }
+                if matches!(self.phase, ConnPhase::Closing { .. }) {
+                    let reason = AcpFailure::TransportIo {
+                        operation: "acp_process".to_string(),
+                        detail: "ACP process terminated".to_string(),
+                    };
+                    self.phase = ConnPhase::Closed {
+                        reason: reason.clone(),
+                    };
+                    self.drain_terminal(&reason, &mut effects);
+                    return Ok(effects);
+                }
+                let was_in_flight = matches!(
+                    self.phase,
+                    ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+                );
+                let reason = AcpFailure::ProcessCrashed {
+                    exit: exit_code,
+                    phase: self.last_op_phase,
+                    stderr_tail,
+                };
+                self.phase = ConnPhase::Closed {
+                    reason: reason.clone(),
+                };
+                self.drain_terminal(&reason, &mut effects);
+                effects.push(ConnEffect::EmitEvent(AcpInboundEvent::ProcessExited {
+                    exit_code,
+                    prompt_was_in_flight: was_in_flight,
+                }));
+                Ok(effects)
+            }
+        }
+    }
+}
+
+pub(crate) fn execute_effects(
+    supervisor: &ProcessSupervisor,
+    sink: &dyn AcpEventSink,
+    effects: Vec<ConnEffect>,
+) {
+    for eff in effects {
+        match eff {
+            ConnEffect::WriteJson(payload) => {
+                supervisor
+                    .write_json(&payload)
+                    .log_warn_if_err("acp.effect_write_json");
+            }
+            ConnEffect::SendCancelNotification { session_id } => {
+                supervisor
+                    .write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id }
+                    }))
+                    .log_warn_if_err("acp.effect_cancel_notification");
+            }
+            ConnEffect::ReplyPermissionCancelled { raw_id } => {
+                supervisor
+                    .write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": { "outcome": { "outcome": "cancelled" } }
+                    }))
+                    .log_trace_if_err("acp.effect_permission_cancelled");
+            }
+            ConnEffect::ReplyElicitationCancelled { raw_id } => {
+                supervisor
+                    .write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": { "action": "cancel" }
+                    }))
+                    .log_trace_if_err("acp.effect_elicitation_cancelled");
+            }
+            ConnEffect::FailPendingRpcs { waiters, failure } => {
+                for w in waiters {
+                    w.tx.send(Err(failure.clone()))
+                        .log_trace_if_err("acp.pending_rpc_close_send");
+                }
+            }
+            ConnEffect::FailPendingSteers { waiters, failure } => {
+                for w in waiters {
+                    w.verdict_tx
+                        .send(Err(failure.clone()))
+                        .log_trace_if_err("acp.steer_close_send");
+                }
+            }
+            ConnEffect::SettleSteersUnknown { waiters } => {
+                for w in waiters {
+                    w.verdict_tx
+                        .send(Ok(SteerVerdict::Unknown))
+                        .log_trace_if_err("acp.steer_verdict_send");
+                }
+            }
+            ConnEffect::EmitEvent(ev) => sink.on_acp_event(ev),
+        }
+    }
+}
+
+enum PermissionReply {
+    Selected(String),
+    Cancelled,
+}
+
+impl TryFrom<&PermissionDecision> for PermissionReply {
+    type Error = AcpFailure;
+
+    fn try_from(decision: &PermissionDecision) -> Result<Self, Self::Error> {
+        if decision.cancelled {
+            return Ok(Self::Cancelled);
+        }
+        match decision
+            .selected_option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(option_id) => Ok(Self::Selected(option_id.to_string())),
+            None => Err(AcpFailure::LaunchConfig {
+                agent_type: "acp".to_string(),
+                detail: format!(
+                    "Invalid permission decision for '{}': selected_option_id is required when cancelled is false",
+                    decision.request_id
+                ),
+            }),
+        }
+    }
+}
+
+fn is_keyed_prompt_unsupported(err: &AcpFailure) -> bool {
+    matches!(
+        err,
+        AcpFailure::AgentRpc {
+            code: -32602,
+            data: Some(Value::String(detail)),
+            ..
+        } if detail == "Keyed prompts are not supported"
+    ) || matches!(
+        err,
+        AcpFailure::AgentRpc {
+            code: -32602,
+            message,
+            ..
+        } if message == "Keyed prompts are not supported"
+    )
+}
+
+pub struct StdioAcpSession {
+    acp_session_id: String,
+    protocol_version: AcpProtocolVersion,
+    advertises_session_activity: bool,
+    steer_capability: Option<AcknowledgedSteerCapability>,
+    pub(crate) rpc: Arc<RpcChannel>,
+}
+
+impl StdioAcpSession {
+    pub fn spawn(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+    ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_cache(spec, sink, handshake_timeout, None)
+    }
+
+    pub fn spawn_with_cache(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+    ) -> Result<Self, AcpFailure> {
+        let (supervisor, stdout) = ProcessSupervisor::spawn(
+            &spec.command,
+            &spec.args,
+            Some(&spec.cwd),
+            &spec.env,
+            &spec.adapter_id,
+        )?;
+        let state = Arc::new(Mutex::new(ConnState::new(&spec.adapter_id)));
+        let rpc = RpcChannel::new(supervisor, state, sink);
+        drop(spawn_stdout_reader(
+            stdout,
+            Arc::clone(&rpc),
+            ReaderCallbacks::default(),
+        ));
+
+        let ver_hint = source_version_hint(spec);
+        let cache_tuple =
+            version_cache.map(|c| (c, spec.adapter_id.as_str(), Some(ver_hint.as_str())));
+
+        let handshake =
+            (|| -> Result<(String, handshake::NegotiatedAcpCapabilities), AcpFailure> {
+                let negotiated = negotiate(
+                    &rpc,
+                    &NegotiateOptions {
+                        include_auth_elicitation: false,
+                        session_hint: spec.resume_session_id.as_deref(),
+                        timeout: handshake_timeout,
+                    },
+                    cache_tuple,
+                )?;
+                let sid = open_session(&rpc, spec, &negotiated, handshake_timeout)?;
+                Ok((sid, negotiated))
+            })();
+
+        match handshake {
+            Ok((acp_session_id, negotiated)) => {
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    acp_session_id = %acp_session_id,
+                    protocol_version = ?negotiated.protocol_version,
+                    "acp session handshake ready"
+                );
+                Ok(Self {
+                    acp_session_id,
+                    protocol_version: negotiated.protocol_version,
+                    advertises_session_activity: negotiated.advertises_session_activity,
+                    steer_capability: negotiated.steer_capability,
+                    rpc,
+                })
+            }
+            Err(err) => {
+                let stderr_tail = rpc.supervisor.stderr_summary();
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    error = %err,
+                    stderr_tail = %stderr_tail,
+                    "acp session handshake failed"
+                );
+                rpc.shutdown();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn steer_internal(&self, prompt_text: &str) -> Result<SteerVerdict, AcpFailure> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            let is_in_turn = {
+                let mut st = self.rpc.state.lock();
+                if let Some(closed_err) = st.closed_error_for_method("session/prompt") {
+                    return Err(closed_err);
+                }
+                st.last_op_phase = AcpPhase::Steer;
+                matches!(st.phase, ConnPhase::InTurn { .. })
+            };
+            if !is_in_turn {
+                return Ok(SteerVerdict::NotApplied);
+            }
+            let req_id = self.rpc.allocate_id();
+            let idempotency_key = format!("v2-steer-{}-{req_id}", self.rpc.supervisor.pid());
+            let mut res = self.rpc.call_blocking_with_phase(
+                RpcId::Uint(req_id),
+                "session/prompt",
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "idempotencyKey": idempotency_key,
+                    "steer": true,
+                }),
+                STEER_WAIT_TIMEOUT,
+                AcpPhase::Steer,
+            );
+            if let Err(ref err) = res
+                && is_keyed_prompt_unsupported(err)
+            {
+                let retry_id = self.rpc.allocate_id();
+                res = self.rpc.call_blocking_with_phase(
+                    RpcId::Uint(retry_id),
+                    "session/prompt",
+                    json!({
+                        "sessionId": self.acp_session_id,
+                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "steer": true,
+                    }),
+                    STEER_WAIT_TIMEOUT,
+                    AcpPhase::Steer,
+                );
+            }
+            return match res {
+                Ok(_) => Ok(SteerVerdict::Applied),
+                Err(
+                    err @ (AcpFailure::ProcessCrashed { .. }
+                    | AcpFailure::Timeout { .. }
+                    | AcpFailure::TransportIo { .. }
+                    | AcpFailure::AuthRequired { .. }
+                    | AcpFailure::ProtocolNegotiation { .. }),
+                ) => Err(err),
+                Err(_) => Ok(SteerVerdict::NotApplied),
+            };
+        }
+
+        let Some(cap) = &self.steer_capability else {
+            return Ok(SteerVerdict::NotApplied);
+        };
+
+        let req_id = self.rpc.allocate_id();
+        let steer_id = format!("steer-{}-{req_id}", self.rpc.supervisor.pid());
+        let (verdict_tx, verdict_rx) = mpsc::channel();
+        let is_prompt_transport = matches!(cap.transport, SteerTransport::Prompt { .. });
+
+        {
+            let mut st = self.rpc.state.lock();
+            if let Some(closed_err) = st.closed_error_for_method("session/steer") {
+                return Err(closed_err);
+            }
+            let target_prompt_id = match st.phase {
+                ConnPhase::InTurn { prompt_rpc_id, .. } => prompt_rpc_id,
+                _ => return Ok(SteerVerdict::NotApplied),
+            };
+            st.last_op_phase = AcpPhase::Steer;
+            st.steer_waiters.waiters.insert(
+                steer_id.clone(),
+                SteerWaiter {
+                    session_id: self.acp_session_id.clone(),
+                    applied_notification_method: cap.applied_notification_method.clone(),
+                    rpc_id: req_id,
+                    target_prompt_id,
+                    is_prompt_transport,
+                    submission_settled: false,
+                    turn_completed: false,
+                    verdict_tx,
+                },
+            );
+        }
+
+        let payload = match &cap.transport {
+            SteerTransport::Request { method } => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": {
+                    "sessionId": self.acp_session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "steerId": steer_id,
+                }
+            }),
+            SteerTransport::Prompt { meta_namespace } => {
+                let mut meta = serde_json::Map::new();
+                meta.insert(
+                    (*meta_namespace).to_string(),
+                    json!({ "steer": { "id": steer_id } }),
+                );
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": self.acp_session_id,
+                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "_meta": Value::Object(meta),
+                    }
+                })
+            }
+        };
+
+        if let Err(err) = self.rpc.write_json(&payload) {
+            let mut st = self.rpc.state.lock();
+            drop(st.steer_waiters.waiters.remove(&steer_id));
+            if let ConnPhase::Closed { ref reason } = st.phase {
+                return Err(reason.clone());
+            }
+            return Err(err);
+        }
+
+        match verdict_rx.recv_timeout(STEER_WAIT_TIMEOUT) {
+            Ok(Ok(verdict)) => Ok(verdict),
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let st = self.rpc.state.lock();
+                if let ConnPhase::Closed { ref reason } = st.phase {
+                    Err(reason.clone())
+                } else {
+                    Err(AcpFailure::ProcessCrashed {
+                        exit: None,
+                        phase: AcpPhase::Steer,
+                        stderr_tail: self.rpc.supervisor.stderr_summary(),
+                    })
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut st = self.rpc.state.lock();
+                drop(st.steer_waiters.waiters.remove(&steer_id));
+                if let ConnPhase::Closed { ref reason } = st.phase {
+                    return Err(reason.clone());
+                }
+                Err(AcpFailure::Timeout {
+                    operation: "steer".to_string(),
+                    timeout_ms: u64::try_from(STEER_WAIT_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                })
+            }
+        }
+    }
+}
+
+impl Drop for StdioAcpSession {
+    fn drop(&mut self) {
+        self.rpc.shutdown();
+    }
+}
+
+impl AcpSessionPort for StdioAcpSession {
+    fn acp_session_id(&self) -> &str {
+        &self.acp_session_id
+    }
+
+    fn advertises_session_activity(&self) -> bool {
+        self.advertises_session_activity
+    }
+
+    fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            let params = if let Some(b) = value.as_bool() {
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "configId": config_id,
+                    "type": "boolean",
+                    "value": b,
+                })
+            } else {
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "configId": config_id,
+                    "type": "id",
+                    "value": value,
+                })
+            };
+            let res = self
+                .rpc
+                .call_blocking("session/set_config_option", params, Duration::from_secs(10))
+                .map_err(PortError::from)?;
+            if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+                self.rpc.state.lock().quirks.update_config_options(opts);
+            }
+            return Ok(());
+        }
+
+        let codex_set_mode_only = self
+            .rpc
+            .state
+            .lock()
+            .quirks
+            .uses_legacy_set_mode_only(config_id);
+        if codex_set_mode_only && let Some(mode_id) = value.as_str() {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modeId": mode_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            self.rpc.state.lock().quirks.update_current_mode(mode_id);
+            return Ok(());
+        }
+
+        let res = self.rpc.call_blocking(
+            "session/set_config_option",
+            json!({
+                "sessionId": self.acp_session_id,
+                "configId": config_id,
+                "value": value,
+            }),
+            Duration::from_secs(10),
+        );
+        if let Ok(ref ok_val) = res {
+            if let Some(opts) = ok_val.get("configOptions").and_then(Value::as_array) {
+                self.rpc.state.lock().quirks.update_config_options(opts);
+            }
+            return Ok(());
+        }
+        if config_id == "mode"
+            && let Some(mode_id) = value.as_str()
+        {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modeId": mode_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            self.rpc.state.lock().quirks.update_current_mode(mode_id);
+            return Ok(());
+        }
+        if config_id == "model"
+            && let Some(model_id) = value.as_str()
+        {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        "session/set_model",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modelId": model_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            return Ok(());
+        }
+        res.map(|_| ()).map_err(PortError::from)
+    }
+
+    fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
+        AcpSessionPort::send_prompt_blocks(
+            self,
+            &[AcpPromptBlock::Text {
+                text: prompt_text.to_string(),
+            }],
+        )
+    }
+
+    fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+        let req_id = self.rpc.allocate_id();
+        let prompt_items: Vec<Value> = if blocks.is_empty() {
+            vec![json!({ "type": "text", "text": "" })]
+        } else {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    AcpPromptBlock::Text { text } => json!({
+                        "type": "text",
+                        "text": text,
+                    }),
+                    AcpPromptBlock::Image { data, mime_type } => json!({
+                        "type": "image",
+                        "data": data,
+                        "mimeType": mime_type,
+                    }),
+                })
+                .collect()
+        };
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": self.acp_session_id,
+                "prompt": prompt_items,
+            }
+        });
+
+        let effects = self
+            .rpc
+            .state
+            .lock()
+            .apply(ConnEvent::StartPrompt {
+                rpc_id: req_id,
+                payload,
+            })
+            .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))?;
+
+        for eff in effects {
+            if let ConnEffect::WriteJson(p) = eff
+                && let Err(write_err) = self.rpc.write_json(&p)
+            {
+                drop(
+                    self.rpc
+                        .apply_and_run(ConnEvent::PromptWriteFailed { rpc_id: req_id }),
+                );
+                return Err(PortError::from(write_err));
+            }
+        }
+        Ok(())
+    }
+
+    fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {
+        match self.steer_internal(prompt_text) {
+            Ok(verdict) => Ok(verdict),
+            Err(
+                AcpFailure::ProcessCrashed { .. }
+                | AcpFailure::Timeout { .. }
+                | AcpFailure::TransportIo { .. },
+            ) => Ok(SteerVerdict::Unknown),
+            Err(err) => Err(PortError::from(err)),
+        }
+    }
+
+    fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        let reply = PermissionReply::try_from(decision).map_err(PortError::from)?;
+        let outcome = match reply {
+            PermissionReply::Cancelled => json!({ "outcome": "cancelled" }),
+            PermissionReply::Selected(option_id) => json!({
+                "outcome": "selected",
+                "optionId": option_id,
+            }),
+        };
+        self.rpc
+            .apply_and_run(ConnEvent::ReplyPermission {
+                request_id: decision.request_id.clone(),
+                outcome_json: outcome,
+            })
+            .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))
+    }
+
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.rpc
+            .apply_and_run(ConnEvent::CancelTurn)
+            .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))
+    }
+
+    fn terminate(&self) -> PortResult<()> {
+        self.rpc.shutdown();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conn_phase_enforces_i1_i2_and_i3_invariants() {
+        let mut st = ConnState::new("custom:test");
+        assert_eq!(st.phase.name(), "spawned");
+        assert!(st.apply(ConnEvent::BeginNegotiating).is_ok());
+        assert!(
+            st.apply(ConnEvent::NegotiationSucceeded {
+                version: AcpProtocolVersion::V2,
+                supports_resume: true,
+                supports_load: false,
+                agent_info_name: None,
+                advertises_session_activity: true,
+                steer_capability: None,
+            })
+            .is_ok()
+        );
+        assert!(st.apply(ConnEvent::BeginOpening).is_ok());
+        assert!(
+            st.apply(ConnEvent::SessionOpened {
+                session_id: "sid-1".to_string(),
+            })
+            .is_ok()
+        );
+
+        // I1: at most one prompt_rpc at a time.
+        let effs1 = st
+            .apply(ConnEvent::StartPrompt {
+                rpc_id: 10,
+                payload: json!({ "id": 10 }),
+            })
+            .expect("first prompt succeeds");
+        assert_eq!(effs1.len(), 1);
+        let err_second = st
+            .apply(ConnEvent::StartPrompt {
+                rpc_id: 11,
+                payload: json!({ "id": 11 }),
+            })
+            .err()
+            .expect("concurrent prompt must fail I1");
+        assert_eq!(err_second.from, "in_turn");
+
+        // Register pending permission and pending RPC.
+        let _ = st
+            .apply(ConnEvent::PermissionRequested {
+                request_id: "perm-1".to_string(),
+                raw_id: json!("perm-1"),
+                tool_call_id: "tc-1".to_string(),
+                title: "Approve".to_string(),
+                options: vec![],
+            })
+            .unwrap();
+        assert_eq!(st.pending_permissions.len(), 1);
+
+        // I3: entering Cancelling auto-replies all pending permissions as cancelled.
+        let cancel_effs = st.apply(ConnEvent::CancelTurn).expect("cancel succeeds");
+        assert_eq!(st.phase.name(), "cancelling");
+        assert!(st.pending_permissions.is_empty());
+        assert!(cancel_effs.iter().any(|e| matches!(
+            e,
+            ConnEffect::ReplyPermissionCancelled { raw_id } if raw_id == &json!("perm-1")
+        )));
+        assert!(cancel_effs.iter().any(|e| matches!(
+            e,
+            ConnEffect::SendCancelNotification { session_id } if session_id == "sid-1"
+        )));
+
+        // Late permission arriving in Cancelling is auto-cancelled too.
+        let late_effs = st
+            .apply(ConnEvent::PermissionRequested {
+                request_id: "perm-2".to_string(),
+                raw_id: json!(99),
+                tool_call_id: "tc-2".to_string(),
+                title: "Late".to_string(),
+                options: vec![],
+            })
+            .unwrap();
+        assert!(st.pending_permissions.is_empty());
+        assert!(matches!(
+            late_effs.as_slice(),
+            [ConnEffect::ReplyPermissionCancelled { raw_id }] if raw_id == &json!(99)
+        ));
+
+        // I2: entering Closed drains pending_rpc, permissions, and steers with terminal outcomes.
+        let (tx, rx) = mpsc::channel();
+        st.pending_rpc.waiters.insert(
+            RpcId::Uint(55),
+            PendingRpcWaiter {
+                method: "custom/op".to_string(),
+                tx,
+            },
+        );
+        let (stx, srx) = mpsc::channel();
+        st.steer_waiters.waiters.insert(
+            "steer-1".to_string(),
+            SteerWaiter {
+                session_id: "sid-1".to_string(),
+                applied_notification_method: "lody/session/steer_applied".to_string(),
+                rpc_id: 56,
+                target_prompt_id: 10,
+                is_prompt_transport: false,
+                submission_settled: false,
+                turn_completed: false,
+                verdict_tx: stx,
+            },
+        );
+        let close_effs = st
+            .apply(ConnEvent::ProcessExited {
+                exit_code: Some(9),
+                stderr_tail: "boom".to_string(),
+            })
+            .unwrap();
+        assert_eq!(st.phase.name(), "closed");
+        assert!(st.pending_rpc.waiters.is_empty());
+        assert!(st.pending_permissions.is_empty());
+        assert!(st.steer_waiters.waiters.is_empty());
+        execute_effects(
+            &ProcessSupervisor::spawn(
+                std::path::Path::new("true"),
+                &[],
+                None,
+                &std::collections::BTreeMap::new(),
+                "test",
+            )
+            .unwrap()
+            .0,
+            &crate::NoopAcpEventSink,
+            close_effs,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Err(AcpFailure::ProcessCrashed { exit: Some(9), .. })
+        ));
+        assert!(matches!(
+            srx.try_recv().unwrap(),
+            Err(AcpFailure::ProcessCrashed { exit: Some(9), .. })
+        ));
+    }
+}

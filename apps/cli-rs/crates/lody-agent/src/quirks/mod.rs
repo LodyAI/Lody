@@ -1,174 +1,514 @@
+//! Isolated provider-specific ACP compatibility quirks (`quirks/`).
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+pub mod devin;
+pub mod grok;
+pub mod kimi_pi;
+
+use crate::extensions::{
+    build_v1_auth_extension_meta, build_v1_client_extension_meta, build_v2_auth_extension_meta,
+    build_v2_client_extension_meta, lody_meta_keys,
+};
+use lody_ports::AcpProtocolVersion;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 
-pub(crate) struct AntigravityPlanTracker {
-    tracked: VecDeque<(String, String)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderId {
+    Claude,
+    Codex,
+    Grok,
+    Devin,
+    Antigravity,
+    Kimi,
+    Pi,
+    Generic,
 }
 
-impl AntigravityPlanTracker {
-    pub(crate) fn new() -> Self {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenPreference {
+    Default,
+    PreferResume,
+}
+
+impl ProviderId {
+    /// Resolves a provider strictly from builtin/explicit registry IDs or the exact
+    /// `"Antigravity ACP Server"` `agentInfo.name`, preventing custom configs from
+    /// accidentally activating provider-specific workarounds.
+    pub fn resolve(cli_type: &str, agent_type: &str, agent_info_name: Option<&str>) -> Self {
+        if agent_info_name == Some(antigravity::ANTIGRAVITY_ACP_SERVER_NAME) {
+            return Self::Antigravity;
+        }
+        match (cli_type, agent_type) {
+            ("builtin", "antigravity") => Self::Antigravity,
+            ("builtin", "grok") => Self::Grok,
+            ("builtin", "codex") | ("registry", "codex-acp") => Self::Codex,
+            ("builtin", "devin") | ("registry", "devin") => Self::Devin,
+            ("builtin", "claude") | ("registry", "claude-acp" | "claude-p") => Self::Claude,
+            ("builtin", "kimi") | ("registry", "kimi" | "kimi-code") => Self::Kimi,
+            ("builtin", "pi") | ("registry", "pi-acp") => Self::Pi,
+            _ => Self::Generic,
+        }
+    }
+
+    pub fn from_adapter_id(adapter_id: &str, agent_info_name: Option<&str>) -> Self {
+        let (cli_type, agent_type) = adapter_id.split_once(':').unwrap_or(("custom", adapter_id));
+        Self::resolve(cli_type, agent_type, agent_info_name)
+    }
+}
+
+pub(crate) struct ProviderQuirks {
+    cli_type: String,
+    agent_type: String,
+    provider_id: ProviderId,
+    antigravity: antigravity::AntigravityPlanTracker,
+    devin: devin::DevinSubagentFilter,
+    codex: codex::CodexRetryTracker,
+    config_options: Vec<Value>,
+}
+
+impl ProviderQuirks {
+    pub(crate) fn from_adapter_id(adapter_id: &str) -> Self {
+        let (cli_type, agent_type) = adapter_id.split_once(':').unwrap_or(("custom", adapter_id));
+        let provider_id = ProviderId::resolve(cli_type, agent_type, None);
         Self {
-            tracked: VecDeque::new(),
+            cli_type: cli_type.to_string(),
+            agent_type: agent_type.to_string(),
+            provider_id,
+            antigravity: antigravity::AntigravityPlanTracker::new(),
+            devin: devin::DevinSubagentFilter::default(),
+            codex: codex::CodexRetryTracker::default(),
+            config_options: Vec::new(),
         }
     }
 
-    fn get_fingerprint(&self, tool_call_id: &str) -> Option<&str> {
-        self.tracked
-            .iter()
-            .find(|(id, _)| id == tool_call_id)
-            .map(|(_, fp)| fp.as_str())
+    pub(crate) fn on_agent_info(&mut self, agent_info_name: Option<&str>) {
+        self.provider_id = ProviderId::resolve(&self.cli_type, &self.agent_type, agent_info_name);
     }
 
-    fn remove(&mut self, tool_call_id: &str) {
-        self.tracked.retain(|(id, _)| id != tool_call_id);
+    pub(crate) fn default_terminal_enabled(&self) -> bool {
+        self.provider_id != ProviderId::Grok
     }
 
-    fn record(&mut self, tool_call_id: String, fingerprint: String) {
-        self.remove(&tool_call_id);
-        if self.tracked.len() >= 128 {
-            self.tracked.pop_front();
+    pub(crate) fn open_preference(&self) -> OpenPreference {
+        match self.provider_id {
+            ProviderId::Kimi | ProviderId::Pi => kimi_pi::open_preference(),
+            _ => OpenPreference::Default,
         }
-        self.tracked.push_back((tool_call_id, fingerprint));
+    }
+
+    pub(crate) fn uses_legacy_set_mode_only(&self, config_id: &str) -> bool {
+        self.provider_id == ProviderId::Codex && codex::uses_legacy_set_mode_only(config_id)
+    }
+
+    pub(crate) fn grok_client_identifier(&self, session_id: &str) -> Option<String> {
+        (self.provider_id == ProviderId::Grok).then(|| grok::client_identifier(session_id))
+    }
+
+    pub(crate) fn session_setup_meta(
+        &self,
+        protocol_version: AcpProtocolVersion,
+        session_id: Option<&str>,
+    ) -> Option<Value> {
+        if protocol_version == AcpProtocolVersion::V1
+            && let Some(sid) = session_id
+            && let Some(cid) = self.grok_client_identifier(sid)
+        {
+            return Some(json!({ "clientIdentifier": cid }));
+        }
+        None
+    }
+
+    pub(crate) fn v1_initialize_params(
+        &self,
+        include_auth_elicitation: bool,
+        session_hint: Option<&str>,
+    ) -> Value {
+        let terminal = self.default_terminal_enabled();
+        let mut client_caps = serde_json::Map::new();
+        client_caps.insert("terminal".to_string(), json!(terminal));
+        client_caps.insert("plan".to_string(), json!({}));
+        client_caps.insert(
+            "fs".to_string(),
+            json!({ "readTextFile": false, "writeTextFile": false }),
+        );
+        client_caps.insert(
+            "session".to_string(),
+            json!({ "configOptions": { "boolean": {} } }),
+        );
+
+        if include_auth_elicitation {
+            client_caps.insert(
+                "auth".to_string(),
+                json!({
+                    "terminal": terminal,
+                    "_meta": build_v1_auth_extension_meta(),
+                }),
+            );
+            client_caps.insert("elicitation".to_string(), json!({ "form": {}, "url": {} }));
+        } else {
+            client_caps.insert("elicitation".to_string(), json!({ "form": {} }));
+        }
+
+        let mut caps_meta = match build_v1_client_extension_meta() {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        if self.provider_id == ProviderId::Devin
+            && let Value::Object(devin_meta) = devin::client_capabilities_meta()
+        {
+            for (k, v) in devin_meta {
+                caps_meta.insert(k, v);
+            }
+        }
+        client_caps.insert("_meta".to_string(), Value::Object(caps_meta));
+
+        let mut root = serde_json::Map::new();
+        root.insert("protocolVersion".to_string(), json!(1));
+        root.insert("clientCapabilities".to_string(), Value::Object(client_caps));
+        root.insert(
+            "clientInfo".to_string(),
+            json!({
+                "name": "lody",
+                "title": "Lody",
+                "version": "1",
+            }),
+        );
+        if let Some(sid) = session_hint
+            && let Some(cid) = self.grok_client_identifier(sid)
+        {
+            root.insert("_meta".to_string(), json!({ "clientIdentifier": cid }));
+        }
+        Value::Object(root)
+    }
+
+    pub(crate) fn v2_initialize_params(
+        &self,
+        include_auth_elicitation: bool,
+        session_hint: Option<&str>,
+    ) -> Value {
+        let terminal = self.default_terminal_enabled();
+        let mut caps = serde_json::Map::new();
+        let mut auth = serde_json::Map::new();
+        if terminal {
+            auth.insert("terminal".to_string(), json!({}));
+        }
+        if include_auth_elicitation {
+            auth.insert("_meta".to_string(), build_v2_auth_extension_meta());
+            caps.insert("elicitation".to_string(), json!({ "form": {}, "url": {} }));
+        } else {
+            caps.insert("elicitation".to_string(), json!({ "form": {} }));
+        }
+        if !auth.is_empty() {
+            caps.insert("auth".to_string(), Value::Object(auth));
+        }
+        caps.insert(
+            "mcpTransports".to_string(),
+            json!({ "acp": true, "http": true, "stdio": true }),
+        );
+        caps.insert(
+            "session".to_string(),
+            json!({
+                "promptSuggestions": {},
+                "commands": { "skill": {} },
+            }),
+        );
+        let mut v2_meta = match build_v2_client_extension_meta() {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        if !include_auth_elicitation {
+            v2_meta.insert(
+                lody_meta_keys::ELICITATION.to_string(),
+                json!({ "version": 1, "answerNotes": true }),
+            );
+        }
+        caps.insert("_meta".to_string(), Value::Object(v2_meta));
+
+        let v1_compat = self.v1_initialize_params(include_auth_elicitation, session_hint);
+        let mut root = serde_json::Map::new();
+        root.insert("protocolVersion".to_string(), json!(2));
+        root.insert(
+            "info".to_string(),
+            json!({
+                "name": "lody",
+                "title": "Lody",
+                "version": "2.0.0",
+            }),
+        );
+        root.insert("capabilities".to_string(), Value::Object(caps));
+        if let Some(v1_caps) = v1_compat.get("clientCapabilities") {
+            root.insert("clientCapabilities".to_string(), v1_caps.clone());
+        }
+        if let Some(v1_info) = v1_compat.get("clientInfo") {
+            root.insert("clientInfo".to_string(), v1_info.clone());
+        }
+        if let Some(v1_meta) = v1_compat.get("_meta") {
+            root.insert("_meta".to_string(), v1_meta.clone());
+        }
+        Value::Object(root)
+    }
+
+    pub(crate) fn update_config_options(&mut self, options: &[Value]) {
+        self.config_options = options.to_vec();
+    }
+
+    pub(crate) fn update_current_mode(&mut self, mode_id: &str) {
+        for opt in &mut self.config_options {
+            let is_mode = opt.get("category").and_then(Value::as_str) == Some("mode")
+                || opt
+                    .get("id")
+                    .or_else(|| opt.get("configId"))
+                    .and_then(Value::as_str)
+                    == Some("mode");
+            if is_mode && let Some(obj) = opt.as_object_mut() {
+                obj.insert("currentValue".to_string(), json!(mode_id));
+            }
+        }
+    }
+
+    pub(crate) fn auto_permission_outcome(&self, request: &Value, pending: bool) -> Option<Value> {
+        if self.provider_id == ProviderId::Grok {
+            return grok::auto_permission_outcome(&self.config_options, request, pending);
+        }
+        None
+    }
+
+    /// Runs the provider-specific notification pipeline over a single `session/update` payload.
+    /// Returns zero, one, or multiple normalized `update` objects to emit in order.
+    pub(crate) fn transform_session_update(
+        &mut self,
+        session_id: &str,
+        update: &Value,
+    ) -> Vec<Value> {
+        if self.provider_id == ProviderId::Devin && self.devin.should_drop_update(update) {
+            return Vec::new();
+        }
+
+        let mut prefix = Vec::new();
+        if self.provider_id == ProviderId::Codex {
+            let (handled, synth) = self.codex.handle_session_info_retry(session_id, update);
+            if handled {
+                if let Some(s) = synth {
+                    prefix.push(s);
+                }
+                return prefix;
+            }
+            if let Some((_, recovered)) = self.codex.check_recovery(update) {
+                prefix.push(recovered);
+            }
+        }
+
+        if self.provider_id == ProviderId::Antigravity {
+            let kind = update
+                .get("sessionUpdate")
+                .or_else(|| update.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match self.antigravity.translate(kind, update) {
+                antigravity::PlanTranslation::Drop => return prefix,
+                antigravity::PlanTranslation::Plan(entries) => {
+                    prefix.push(json!({
+                        "sessionUpdate": "plan",
+                        "entries": entries,
+                    }));
+                    return prefix;
+                }
+                antigravity::PlanTranslation::Pass(normalized) => {
+                    prefix.push(normalized);
+                    return prefix;
+                }
+            }
+        }
+
+        prefix.push(update.clone());
+        prefix
+    }
+
+    pub(crate) fn flush_turn_end(&mut self) -> Vec<Value> {
+        if self.provider_id == ProviderId::Codex
+            && let Some((_, completed)) = self.codex.complete_active()
+        {
+            return vec![completed];
+        }
+        Vec::new()
     }
 }
 
-pub(crate) enum PlanTranslation {
-    Pass,
-    Drop,
-    Plan(Vec<Value>),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn extract_antigravity_steps(update: &Value) -> Option<Vec<Value>> {
-    let raw = update
-        .get("rawInput")
-        .and_then(|v| v.get("steps"))
-        .or_else(|| update.get("input").and_then(|v| v.get("steps")))
-        .or_else(|| update.get("steps"))?;
-    let arr = raw.as_array()?;
-    let mut entries = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = item.as_object()?;
-        let title = obj
-            .get("title")
-            .or_else(|| obj.get("content"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let raw_status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("pending");
-        let (content, priority, status) = match raw_status {
-            "in_progress" | "running" => (title.to_string(), "high", "in_progress"),
-            "done" | "completed" => (title.to_string(), "medium", "completed"),
-            "failed" => (
-                if title.starts_with("[failed] ") {
-                    title.to_string()
-                } else {
-                    format!("[failed] {title}")
-                },
-                "high",
-                "pending",
+    #[test]
+    fn provider_id_resolve_rejects_custom_spoofing_and_legacy_antigravity_acp() {
+        assert_eq!(
+            ProviderId::resolve("builtin", "antigravity", None),
+            ProviderId::Antigravity
+        );
+        assert_eq!(
+            ProviderId::resolve("custom", "my-agy", Some("Antigravity ACP Server")),
+            ProviderId::Antigravity
+        );
+        assert_eq!(
+            ProviderId::resolve("registry", "antigravity-acp", Some("antigravity-acp")),
+            ProviderId::Generic
+        );
+        assert_eq!(
+            ProviderId::resolve("custom", "antigravity", None),
+            ProviderId::Generic
+        );
+        assert_eq!(
+            ProviderId::resolve("custom", "grok", None),
+            ProviderId::Generic
+        );
+        assert_eq!(
+            ProviderId::resolve("custom", "codex", None),
+            ProviderId::Generic
+        );
+        assert_eq!(
+            ProviderId::resolve("custom", "devin", None),
+            ProviderId::Generic
+        );
+        assert_eq!(
+            ProviderId::resolve("builtin", "grok", None),
+            ProviderId::Grok
+        );
+        assert_eq!(
+            ProviderId::resolve("registry", "codex-acp", None),
+            ProviderId::Codex
+        );
+        assert_eq!(
+            ProviderId::resolve("builtin", "kimi", None),
+            ProviderId::Kimi
+        );
+        assert_eq!(ProviderId::resolve("builtin", "pi", None), ProviderId::Pi);
+    }
+
+    #[test]
+    fn grok_disables_terminal_and_omits_v2_auth_terminal() {
+        let grok = ProviderQuirks::from_adapter_id("builtin:grok");
+        let v1 = grok.v1_initialize_params(true, Some("sess-1"));
+        assert_eq!(v1["clientCapabilities"]["terminal"], false);
+        assert_eq!(v1["clientCapabilities"]["auth"]["terminal"], false);
+        assert_eq!(v1["_meta"]["clientIdentifier"], "lody:sess-1");
+
+        let v2 = grok.v2_initialize_params(true, Some("sess-1"));
+        assert!(v2["capabilities"]["auth"].get("terminal").is_none());
+        assert_eq!(v2["clientCapabilities"]["terminal"], false);
+
+        let claude = ProviderQuirks::from_adapter_id("builtin:claude");
+        let claude_v2 = claude.v2_initialize_params(true, None);
+        assert!(claude_v2["capabilities"]["auth"]["terminal"].is_object());
+        assert_eq!(claude_v2["clientCapabilities"]["terminal"], true);
+    }
+
+    #[test]
+    fn antigravity_tracker_respects_256_cap_and_run_update_steps_title() {
+        let mut tracker = antigravity::AntigravityPlanTracker::new();
+        for i in 0..260 {
+            let update = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("tc-{i}"),
+                "title": "Run update_steps",
+                "status": "in_progress",
+                "rawInput": { "steps": [{ "title": format!("Step {i}"), "status": "in_progress" }] }
+            });
+            match tracker.translate("tool_call", &update) {
+                antigravity::PlanTranslation::Plan(entries) => {
+                    assert_eq!(entries[0]["priority"], "medium");
+                    assert_eq!(entries[0]["status"], "in_progress");
+                }
+                other => panic!("expected Plan for {i}, got {other:?}"),
+            }
+        }
+        // tc-0..tc-3 evicted by 256 cap, tc-4 still tracked -> identical update drops.
+        let dup_4 = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-4",
+            "status": "in_progress",
+            "rawInput": { "steps": [{ "title": "Step 4", "status": "in_progress" }] }
+        });
+        assert!(matches!(
+            tracker.translate("tool_call_update", &dup_4),
+            antigravity::PlanTranslation::Drop
+        ));
+
+        let dup_0 = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-0",
+            "status": "in_progress",
+            "rawInput": { "steps": [{ "title": "Step 0", "status": "in_progress" }] }
+        });
+        assert!(matches!(
+            tracker.translate("tool_call_update", &dup_0),
+            antigravity::PlanTranslation::Pass(_)
+        ));
+    }
+
+    #[test]
+    fn replays_all_synthetic_provider_quirks_jsonl_fixtures() {
+        let parse_rows = |raw: &str| -> Vec<(Value, Vec<Value>)> {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|line| {
+                    let v: Value = serde_json::from_str(line).expect("valid fixture json");
+                    let inp = v["in"].clone();
+                    let out = v["out"].as_array().expect("out array").clone();
+                    (inp, out)
+                })
+                .collect()
+        };
+
+        for (adapter_id, raw) in [
+            (
+                "builtin:devin",
+                include_str!(
+                    "../../../../../../packages/shared/src/acp/__fixtures__/provider-quirks/devin.jsonl"
+                ),
             ),
-            "skipped" => (
-                if title.starts_with("[skipped] ") {
-                    title.to_string()
-                } else {
-                    format!("[skipped] {title}")
-                },
-                "low",
-                "completed",
+            (
+                "builtin:antigravity",
+                include_str!(
+                    "../../../../../../packages/shared/src/acp/__fixtures__/provider-quirks/antigravity.jsonl"
+                ),
             ),
-            _ => (title.to_string(), "medium", "pending"),
-        };
-        entries.push(json!({
-            "content": content,
-            "priority": priority,
-            "status": status,
-        }));
-    }
-    Some(entries)
-}
+            (
+                "builtin:codex",
+                include_str!(
+                    "../../../../../../packages/shared/src/acp/__fixtures__/provider-quirks/codex.jsonl"
+                ),
+            ),
+        ] {
+            let mut quirks = ProviderQuirks::from_adapter_id(adapter_id);
+            for (idx, (inp, expected_out)) in parse_rows(raw).into_iter().enumerate() {
+                let sid = inp["sessionId"].as_str().expect("sessionId");
+                let actual_updates = quirks.transform_session_update(sid, &inp["update"]);
+                let actual_notifications: Vec<Value> = actual_updates
+                    .into_iter()
+                    .map(|u| json!({ "sessionId": sid, "update": u }))
+                    .collect();
+                assert_eq!(
+                    actual_notifications, expected_out,
+                    "fixture mismatch for {adapter_id} row {idx}"
+                );
+            }
+        }
 
-fn is_antigravity_update_steps_call(update: &Value) -> bool {
-    let tool_name = update.get("name").and_then(Value::as_str).or_else(|| {
-        update
-            .pointer("/_meta/lody/toolName")
-            .and_then(Value::as_str)
-    });
-    if tool_name == Some("update_steps") {
-        return true;
+        let grok_raw = include_str!(
+            "../../../../../../packages/shared/src/acp/__fixtures__/provider-quirks/grok.jsonl"
+        );
+        let mut grok_quirks = ProviderQuirks::from_adapter_id("builtin:grok");
+        for (idx, (inp, expected_out)) in parse_rows(grok_raw).into_iter().enumerate() {
+            let config_options = inp["configOptions"].as_array().expect("configOptions");
+            let pending = inp["pending"].as_bool().expect("pending");
+            grok_quirks.update_config_options(config_options);
+            let actual: Vec<Value> = grok_quirks
+                .auto_permission_outcome(&inp["request"], pending)
+                .into_iter()
+                .collect();
+            assert_eq!(actual, expected_out, "grok fixture mismatch row {idx}");
+        }
     }
-    tool_name.is_none()
-        && update.get("title").and_then(Value::as_str) == Some("Update Steps")
-        && update
-            .get("rawInput")
-            .and_then(|v| v.get("steps"))
-            .is_some()
-}
-
-pub(crate) fn translate_antigravity_plan_update(
-    kind: &str,
-    update: &Value,
-    tracker: &mut AntigravityPlanTracker,
-) -> PlanTranslation {
-    let tool_call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let is_terminal = matches!(
-        update.get("status").and_then(Value::as_str),
-        Some("completed" | "failed")
-    );
-    if kind == "tool_call" {
-        if !is_antigravity_update_steps_call(update) {
-            if let Some(id) = tool_call_id {
-                tracker.remove(id);
-            }
-            return PlanTranslation::Pass;
-        }
-        let Some(entries) = extract_antigravity_steps(update) else {
-            if let Some(id) = tool_call_id {
-                tracker.remove(id);
-            }
-            return PlanTranslation::Pass;
-        };
-        let fingerprint = serde_json::to_string(&entries).unwrap_or_default();
-        let prev = tool_call_id.and_then(|id| tracker.get_fingerprint(id).map(ToOwned::to_owned));
-        if is_terminal {
-            if let Some(id) = tool_call_id {
-                tracker.remove(id);
-            }
-        } else if let Some(id) = tool_call_id {
-            tracker.record(id.to_string(), fingerprint.clone());
-        }
-        if prev.as_deref() == Some(fingerprint.as_str()) {
-            return PlanTranslation::Drop;
-        }
-        return PlanTranslation::Plan(entries);
-    }
-    if kind == "tool_call_update" {
-        let Some(id) = tool_call_id else {
-            return PlanTranslation::Pass;
-        };
-        let Some(prev) = tracker.get_fingerprint(id).map(ToOwned::to_owned) else {
-            return PlanTranslation::Pass;
-        };
-        let mut replacement = None;
-        if let Some(entries) = extract_antigravity_steps(update) {
-            let fingerprint = serde_json::to_string(&entries).unwrap_or_default();
-            if fingerprint != prev {
-                tracker.record(id.to_string(), fingerprint);
-                replacement = Some(entries);
-            }
-        }
-        if is_terminal {
-            tracker.remove(id);
-        }
-        return match replacement {
-            Some(entries) => PlanTranslation::Plan(entries),
-            None => PlanTranslation::Drop,
-        };
-    }
-    PlanTranslation::Pass
 }

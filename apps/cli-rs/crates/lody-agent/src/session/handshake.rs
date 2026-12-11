@@ -1,0 +1,726 @@
+//! Unified V2-first ACP handshake negotiation, version caching, and session open/resume/load.
+
+use super::ConnEvent;
+use super::rpc::{HttpMcpBridgeTarget, RpcChannel};
+use crate::extensions::{
+    AcknowledgedSteerCapability, has_acknowledged_steer_flag, lody_extension_methods,
+    lody_meta_keys, parse_goal_actions, parse_lody_extension_capabilities,
+    read_lody_extension_meta,
+};
+use crate::protocol::ProtocolVersionCache;
+use crate::quirks::OpenPreference;
+use lody_ports::{
+    AcpAuthMethodSummary, AcpFailure, AcpProtocolVersion, AcpSessionArchiveMode,
+    AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedAcpCapabilities {
+    pub protocol_version: AcpProtocolVersion,
+    pub agent_name: Option<String>,
+    pub agent_version: Option<String>,
+    pub auth_methods: Vec<AcpAuthMethodSummary>,
+    pub options_probe: bool,
+    pub session_fork: bool,
+    pub session_archive: bool,
+    pub session_native_archive: bool,
+    pub session_set_title: bool,
+    pub session_resume: bool,
+    pub session_load_legacy: bool,
+    pub mcp_acp_channel: bool,
+    pub mcp_http: bool,
+    pub mcp_stdio: bool,
+    pub acknowledged_steer: bool,
+    pub goal_actions: Vec<String>,
+    pub advertises_session_activity: bool,
+    pub steer_capability: Option<AcknowledgedSteerCapability>,
+    pub archive_mode: Option<AcpSessionArchiveMode>,
+    pub raw_init_result: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct NegotiateOptions<'a> {
+    pub include_auth_elicitation: bool,
+    pub session_hint: Option<&'a str>,
+    pub timeout: Duration,
+}
+
+pub fn is_valid_v2_init_result(result: &Value) -> bool {
+    let Some(obj) = result.as_object() else {
+        return false;
+    };
+    if obj.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
+        return false;
+    }
+    let Some(info) = obj.get("info").and_then(Value::as_object) else {
+        return false;
+    };
+    info.get("name").and_then(Value::as_str).is_some()
+        && info.get("version").and_then(Value::as_str).is_some()
+}
+
+pub fn is_v2_downgrade_error(code: i64, data: Option<&Value>) -> bool {
+    if code == -32022 {
+        if let Some(supported) = data
+            .and_then(|d| d.get("supported"))
+            .and_then(Value::as_array)
+            && supported.iter().any(|v| v.as_u64() == Some(2))
+        {
+            return false;
+        }
+        return true;
+    }
+    matches!(code, -32602 | -32600)
+}
+
+pub fn parse_auth_methods(raw: Option<&Value>) -> Vec<AcpAuthMethodSummary> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("methodId")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let method_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let args = obj.get("args").and_then(Value::as_array).map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        });
+        out.push(AcpAuthMethodSummary {
+            id: id.to_string(),
+            name,
+            description,
+            method_type,
+            args,
+        });
+    }
+    out
+}
+
+pub fn extract_negotiated_capabilities(
+    protocol_version: AcpProtocolVersion,
+    init_res: &Value,
+) -> NegotiatedAcpCapabilities {
+    let auth_methods = parse_auth_methods(init_res.get("authMethods"));
+    let lody_ext = parse_lody_extension_capabilities(protocol_version, init_res);
+    let acknowledged_steer = has_acknowledged_steer_flag(protocol_version, init_res);
+
+    if protocol_version == AcpProtocolVersion::V2 {
+        let info = init_res.get("info");
+        let agent_name = info
+            .and_then(|i| i.get("name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let agent_version = info
+            .and_then(|i| i.get("version"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let caps = init_res.get("capabilities");
+        let session = caps.and_then(|c| c.get("session"));
+        let mcp = caps
+            .and_then(|c| c.get("mcpTransports"))
+            .or_else(|| session.and_then(|s| s.get("mcp")));
+        let meta = caps.and_then(|c| c.get("_meta"));
+
+        let bool_or_obj = |v: Option<&Value>| match v {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Object(_)) => true,
+            _ => false,
+        };
+
+        let session_native_archive = bool_or_obj(session.and_then(|s| s.get("archive")));
+        let session_archive = session_native_archive || lody_ext.archive_mode.is_some();
+        let session_resume = session.is_some()
+            && session
+                .and_then(|s| s.get("resume"))
+                .and_then(Value::as_bool)
+                != Some(false);
+
+        return NegotiatedAcpCapabilities {
+            protocol_version,
+            agent_name,
+            agent_version,
+            auth_methods,
+            options_probe: bool_or_obj(session.and_then(|s| s.get("options"))),
+            session_fork: bool_or_obj(session.and_then(|s| s.get("fork"))),
+            session_archive,
+            session_native_archive,
+            session_set_title: bool_or_obj(
+                session.and_then(|s| s.get("setTitle").or_else(|| s.get("title"))),
+            ) || lody_ext.session_title,
+            session_resume,
+            session_load_legacy: false,
+            mcp_acp_channel: bool_or_obj(mcp.and_then(|m| m.get("acp"))),
+            mcp_http: bool_or_obj(mcp.and_then(|m| m.get("http"))),
+            mcp_stdio: mcp
+                .and_then(|m| m.get("stdio"))
+                .map(|v| bool_or_obj(Some(v)))
+                .unwrap_or(true),
+            acknowledged_steer,
+            goal_actions: parse_goal_actions(meta),
+            advertises_session_activity: true,
+            steer_capability: lody_ext.acknowledged_steer,
+            archive_mode: lody_ext.archive_mode,
+            raw_init_result: init_res.clone(),
+        };
+    }
+
+    let info = init_res.get("agentInfo");
+    let agent_name = info
+        .and_then(|i| i.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let agent_version = info
+        .and_then(|i| i.get("version"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let caps = init_res.get("agentCapabilities");
+    let session_caps = caps.and_then(|c| c.get("sessionCapabilities"));
+    let mcp_caps = caps.and_then(|c| c.get("mcpCapabilities"));
+    let meta = caps.and_then(|c| c.get("_meta"));
+
+    let session_fork = session_caps.and_then(|s| s.get("fork")).is_some()
+        || meta
+            .and_then(|m| read_lody_extension_meta(m, lody_meta_keys::FORK_AT_TURN, "forkAtTurn"))
+            .is_some();
+    let session_archive = lody_ext.archive_mode.is_some();
+    let session_set_title = lody_ext.session_title;
+    let session_load_legacy = caps
+        .and_then(|c| c.get("loadSession"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let session_resume = session_caps.and_then(|s| s.get("resume")).is_some();
+
+    NegotiatedAcpCapabilities {
+        protocol_version,
+        agent_name,
+        agent_version,
+        auth_methods,
+        options_probe: false,
+        session_fork,
+        session_archive,
+        session_native_archive: false,
+        session_set_title,
+        session_resume,
+        session_load_legacy,
+        mcp_acp_channel: false,
+        mcp_http: mcp_caps
+            .and_then(|m| m.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mcp_stdio: true,
+        acknowledged_steer,
+        goal_actions: parse_goal_actions(meta),
+        advertises_session_activity: lody_ext.session_activity,
+        steer_capability: lody_ext.acknowledged_steer,
+        archive_mode: lody_ext.archive_mode,
+        raw_init_result: init_res.clone(),
+    }
+}
+
+/// Single unified V2-first handshake negotiation used by session startup,
+/// capability probing, authentication flows, and standalone archive RPCs.
+pub(crate) fn negotiate(
+    rpc: &RpcChannel,
+    options: &NegotiateOptions<'_>,
+    cache: Option<(&ProtocolVersionCache, &str, Option<&str>)>,
+) -> Result<NegotiatedAcpCapabilities, AcpFailure> {
+    rpc.apply_and_run(ConnEvent::BeginNegotiating)
+        .map_err(|e| AcpFailure::ProtocolNegotiation {
+            detail: e.to_string(),
+        })?;
+
+    let cached = cache.and_then(|(c, id, ver)| c.get(id, ver));
+    let (v1_params, v2_params) = {
+        let st = rpc.state.lock();
+        (
+            st.quirks
+                .v1_initialize_params(options.include_auth_elicitation, options.session_hint),
+            st.quirks
+                .v2_initialize_params(options.include_auth_elicitation, options.session_hint),
+        )
+    };
+
+    let (protocol_version, init_res) = if cached == Some(AcpProtocolVersion::V1) {
+        let res = rpc
+            .call_blocking("initialize", v1_params, options.timeout)
+            .map_err(|e| match e {
+                AcpFailure::AgentRpc { code, message, .. } => AcpFailure::ProtocolNegotiation {
+                    detail: format!("ACP V1 initialize error ({code}): {message}"),
+                },
+                other => other,
+            })?;
+        (AcpProtocolVersion::V1, res)
+    } else {
+        match rpc.call_blocking("initialize", v2_params, options.timeout) {
+            Ok(res) => {
+                if is_valid_v2_init_result(&res) {
+                    if let Some((c, id, ver)) = cache {
+                        c.set(id, ver, AcpProtocolVersion::V2);
+                    }
+                    (AcpProtocolVersion::V2, res)
+                } else if matches!(
+                    res.get("protocolVersion").and_then(Value::as_u64),
+                    Some(1 | 2)
+                ) || res.get("protocolVersion").is_none()
+                {
+                    if let Some((c, id, ver)) = cache {
+                        c.set(id, ver, AcpProtocolVersion::V1);
+                    }
+                    (AcpProtocolVersion::V1, res)
+                } else {
+                    return Err(AcpFailure::ProtocolNegotiation {
+                        detail: format!("invalid initialize response: {res}"),
+                    });
+                }
+            }
+            Err(AcpFailure::AgentRpc {
+                code,
+                ref message,
+                ref data,
+                ..
+            }) if is_v2_downgrade_error(code, data.as_ref()) => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    code = code,
+                    message = %message,
+                    "acp v2 initialize downgraded to v1"
+                );
+                let v1_res = rpc
+                    .call_blocking("initialize", v1_params, options.timeout)
+                    .map_err(|e| match e {
+                        AcpFailure::AgentRpc { code, message, .. } => {
+                            AcpFailure::ProtocolNegotiation {
+                                detail: format!(
+                                    "ACP V1 fallback initialize error ({code}): {message}"
+                                ),
+                            }
+                        }
+                        other => other,
+                    })?;
+                if let Some((c, id, ver)) = cache {
+                    c.set(id, ver, AcpProtocolVersion::V1);
+                }
+                (AcpProtocolVersion::V1, v1_res)
+            }
+            Err(AcpFailure::AgentRpc { code, message, .. }) => {
+                return Err(AcpFailure::ProtocolNegotiation {
+                    detail: format!("ACP initialize error ({code}): {message}"),
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    };
+
+    let negotiated = extract_negotiated_capabilities(protocol_version, &init_res);
+    rpc.apply_and_run(ConnEvent::NegotiationSucceeded {
+        version: negotiated.protocol_version,
+        supports_resume: negotiated.session_resume,
+        supports_load: negotiated.session_load_legacy,
+        agent_info_name: negotiated.agent_name.clone(),
+        advertises_session_activity: negotiated.advertises_session_activity,
+        steer_capability: negotiated.steer_capability.clone(),
+    })
+    .map_err(|e| AcpFailure::ProtocolNegotiation {
+        detail: e.to_string(),
+    })?;
+
+    Ok(negotiated)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionOpenPlan {
+    Resume { session_id: String },
+    Load { session_id: String },
+    New,
+}
+
+pub(crate) fn select_session_open_plan(
+    protocol_version: AcpProtocolVersion,
+    can_resume: bool,
+    can_load_v1: bool,
+    provider_prefers_resume: bool,
+    resume_session_id: Option<&str>,
+) -> SessionOpenPlan {
+    let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SessionOpenPlan::New;
+    };
+    let can_load = protocol_version == AcpProtocolVersion::V1 && can_load_v1;
+    let should_resume = can_resume
+        && (protocol_version == AcpProtocolVersion::V2 || provider_prefers_resume || !can_load);
+    let should_load = can_load && !should_resume;
+    if should_resume {
+        SessionOpenPlan::Resume {
+            session_id: sid.to_string(),
+        }
+    } else if should_load {
+        SessionOpenPlan::Load {
+            session_id: sid.to_string(),
+        }
+    } else {
+        SessionOpenPlan::New
+    }
+}
+
+fn build_mcp_servers_and_bridges(
+    spec: &AcpSpawnSpec,
+    negotiated: &NegotiatedAcpCapabilities,
+) -> (Vec<Value>, HashMap<String, HttpMcpBridgeTarget>) {
+    let use_acp_mcp_bridge = negotiated.protocol_version == AcpProtocolVersion::V2
+        && !negotiated.mcp_http
+        && negotiated.mcp_acp_channel;
+
+    let mut bridges = HashMap::new();
+    let mut servers = Vec::new();
+
+    for m in &spec.mcp_mounts {
+        match &m.transport {
+            McpServerTransport::Http {
+                url,
+                bearer_token,
+                headers,
+            } => {
+                if use_acp_mcp_bridge {
+                    bridges.insert(
+                        m.name.clone(),
+                        HttpMcpBridgeTarget {
+                            url: url.clone(),
+                            bearer_token: bearer_token.clone(),
+                            headers: headers.clone(),
+                        },
+                    );
+                    servers.push(json!({
+                        "type": "acp",
+                        "name": m.name,
+                        "serverId": m.name,
+                    }));
+                } else {
+                    let mut headers_json: Vec<Value> = headers
+                        .iter()
+                        .map(|h| json!({ "name": h.name, "value": h.value }))
+                        .collect();
+                    let has_auth = headers
+                        .iter()
+                        .any(|h| h.name.eq_ignore_ascii_case("authorization"));
+                    if !has_auth
+                        && let Some(tok) = bearer_token
+                        && !tok.trim().is_empty()
+                    {
+                        headers_json.push(json!({
+                            "name": "Authorization",
+                            "value": format!("Bearer {tok}"),
+                        }));
+                    }
+                    servers.push(json!({
+                        "name": m.name,
+                        "type": "http",
+                        "url": url,
+                        "headers": headers_json,
+                    }));
+                }
+            }
+            McpServerTransport::Stdio { command, args, env } => {
+                if negotiated.protocol_version == AcpProtocolVersion::V2 && !negotiated.mcp_stdio {
+                    continue;
+                }
+                let env_json: Vec<Value> = env
+                    .iter()
+                    .map(|e| json!({ "name": e.name, "value": e.value }))
+                    .collect();
+                if negotiated.protocol_version == AcpProtocolVersion::V2 {
+                    servers.push(json!({
+                        "type": "stdio",
+                        "name": m.name,
+                        "command": command,
+                        "args": args,
+                        "env": env_json,
+                    }));
+                } else {
+                    servers.push(json!({
+                        "name": m.name,
+                        "command": command,
+                        "args": args,
+                        "env": env_json,
+                    }));
+                }
+            }
+        }
+    }
+
+    (servers, bridges)
+}
+
+pub(crate) fn open_session(
+    rpc: &RpcChannel,
+    spec: &AcpSpawnSpec,
+    negotiated: &NegotiatedAcpCapabilities,
+    timeout: Duration,
+) -> Result<String, AcpFailure> {
+    rpc.apply_and_run(ConnEvent::BeginOpening)
+        .map_err(|e| AcpFailure::ProtocolNegotiation {
+            detail: e.to_string(),
+        })?;
+
+    let (mcp_servers, bridges) = build_mcp_servers_and_bridges(spec, negotiated);
+    let provider_prefers_resume = {
+        let mut st = rpc.state.lock();
+        st.mcp_http_bridges = bridges;
+        st.quirks.open_preference() == OpenPreference::PreferResume
+    };
+
+    let open_plan = select_session_open_plan(
+        negotiated.protocol_version,
+        negotiated.session_resume,
+        negotiated.session_load_legacy,
+        provider_prefers_resume,
+        spec.resume_session_id.as_deref(),
+    );
+
+    let setup_meta = |sid_hint: Option<&str>| {
+        rpc.state
+            .lock()
+            .quirks
+            .session_setup_meta(negotiated.protocol_version, sid_hint)
+    };
+
+    let try_existing = |method: &str,
+                        existing_sid: &str,
+                        is_v2_resume: bool|
+     -> Result<Option<(String, Value)>, AcpFailure> {
+        let mut params = serde_json::Map::new();
+        params.insert("sessionId".to_string(), json!(existing_sid));
+        params.insert("cwd".to_string(), json!(spec.cwd));
+        params.insert("mcpServers".to_string(), json!(mcp_servers));
+        if is_v2_resume {
+            params.insert("replayFrom".to_string(), json!({ "type": "start" }));
+        }
+        if let Some(meta) = setup_meta(Some(existing_sid)) {
+            params.insert("_meta".to_string(), meta);
+        }
+
+        match rpc.call_blocking(method, Value::Object(params), timeout) {
+            Ok(res) => {
+                let sid = res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(existing_sid)
+                    .to_string();
+                Ok(Some((sid, res)))
+            }
+            // AuthRequired MUST NEVER fall back silently to session/new!
+            Err(err @ AcpFailure::AuthRequired { .. }) => Err(err),
+            Err(err)
+                if matches!(
+                    err,
+                    AcpFailure::AgentRpc { .. }
+                        | AcpFailure::SessionNotFound { .. }
+                        | AcpFailure::Unsupported(_)
+                ) =>
+            {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    method = method,
+                    resume_session_id = %existing_sid,
+                    error = %err,
+                    "acp session open fallback to session/new"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    let restored = match &open_plan {
+        SessionOpenPlan::Resume { session_id } => try_existing(
+            "session/resume",
+            session_id,
+            negotiated.protocol_version == AcpProtocolVersion::V2,
+        )?,
+        SessionOpenPlan::Load { session_id } => try_existing("session/load", session_id, false)?,
+        SessionOpenPlan::New => None,
+    };
+
+    let (sid, session_resp) = match restored {
+        Some(pair) => pair,
+        None => {
+            let mut params = serde_json::Map::new();
+            params.insert("cwd".to_string(), json!(spec.cwd));
+            params.insert("mcpServers".to_string(), json!(mcp_servers));
+            if let Some(meta) = setup_meta(Some(&rpc.supervisor.pid().to_string())) {
+                params.insert("_meta".to_string(), meta);
+            }
+            let new_res = rpc.call_blocking("session/new", Value::Object(params), timeout)?;
+            let sid = new_res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AcpFailure::ProtocolNegotiation {
+                    detail: format!("missing sessionId in session/new response: {new_res}"),
+                })?
+                .to_string();
+            (sid, new_res)
+        }
+    };
+
+    if let Some(opts) = session_resp.get("configOptions").and_then(Value::as_array) {
+        rpc.state.lock().quirks.update_config_options(opts);
+    }
+
+    rpc.apply_and_run(ConnEvent::SessionOpened {
+        session_id: sid.clone(),
+    })
+    .map_err(|e| AcpFailure::ProtocolNegotiation {
+        detail: e.to_string(),
+    })?;
+
+    Ok(sid)
+}
+
+pub(crate) fn set_session_archived_over_channel(
+    rpc: &RpcChannel,
+    native_session_id: &str,
+    archived: bool,
+    timeout: Duration,
+    cache: Option<(&ProtocolVersionCache, &str, Option<&str>)>,
+) -> Result<AcpSessionArchiveOutcome, AcpFailure> {
+    let negotiated = negotiate(
+        rpc,
+        &NegotiateOptions {
+            include_auth_elicitation: false,
+            session_hint: Some(native_session_id),
+            timeout,
+        },
+        cache,
+    )?;
+
+    if negotiated.protocol_version == AcpProtocolVersion::V2 && negotiated.session_native_archive {
+        let method = if archived {
+            "session/archive"
+        } else {
+            "session/unarchive"
+        };
+        drop(rpc.call_blocking(method, json!({ "sessionId": native_session_id }), timeout)?);
+        return Ok(AcpSessionArchiveOutcome::Native);
+    }
+
+    let Some(mode) = negotiated.archive_mode else {
+        return Ok(AcpSessionArchiveOutcome::Unsupported);
+    };
+
+    let method = if archived {
+        lody_extension_methods::SESSION_ARCHIVE
+    } else {
+        lody_extension_methods::SESSION_UNARCHIVE
+    };
+    drop(rpc.call_blocking(method, json!({ "sessionId": native_session_id }), timeout)?);
+    Ok(match mode {
+        AcpSessionArchiveMode::Native => AcpSessionArchiveOutcome::Native,
+        AcpSessionArchiveMode::TitleMarker => AcpSessionArchiveOutcome::TitleMarker,
+    })
+}
+
+pub(crate) fn source_version_hint(spec: &AcpSpawnSpec) -> String {
+    format!("{}:{}", spec.command.display(), spec.args.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downgrade_error_matches_only_unsupported_v2_codes() {
+        assert!(is_v2_downgrade_error(-32602, None));
+        assert!(is_v2_downgrade_error(-32600, None));
+        assert!(is_v2_downgrade_error(
+            -32022,
+            Some(&json!({ "supported": [1] }))
+        ));
+        assert!(!is_v2_downgrade_error(
+            -32022,
+            Some(&json!({ "supported": [1, 2] }))
+        ));
+        assert!(!is_v2_downgrade_error(-32601, None));
+    }
+
+    #[test]
+    fn session_open_selection_matches_ts_agent_client_contract() {
+        // V2 prefers resume even if load were hypothetically set.
+        assert_eq!(
+            select_session_open_plan(AcpProtocolVersion::V2, true, true, false, Some("s1")),
+            SessionOpenPlan::Resume {
+                session_id: "s1".to_string()
+            }
+        );
+        // V1 Kimi/Pi prefers resume over load.
+        assert_eq!(
+            select_session_open_plan(AcpProtocolVersion::V1, true, true, true, Some("s1")),
+            SessionOpenPlan::Resume {
+                session_id: "s1".to_string()
+            }
+        );
+        // V1 default prefers load when both load and resume exist.
+        assert_eq!(
+            select_session_open_plan(AcpProtocolVersion::V1, true, true, false, Some("s1")),
+            SessionOpenPlan::Load {
+                session_id: "s1".to_string()
+            }
+        );
+        // V1 load-only uses load.
+        assert_eq!(
+            select_session_open_plan(AcpProtocolVersion::V1, false, true, false, Some("s1")),
+            SessionOpenPlan::Load {
+                session_id: "s1".to_string()
+            }
+        );
+        // V1 resume-only uses resume.
+        assert_eq!(
+            select_session_open_plan(AcpProtocolVersion::V1, true, false, false, Some("s1")),
+            SessionOpenPlan::Resume {
+                session_id: "s1".to_string()
+            }
+        );
+        // Empty id opens new.
+        assert_eq!(
+            select_session_open_plan(AcpProtocolVersion::V1, true, true, false, Some("  ")),
+            SessionOpenPlan::New
+        );
+    }
+}
