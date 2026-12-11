@@ -1,12 +1,12 @@
 #![allow(clippy::let_underscore_must_use)]
 
-use lody_acp::{ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher};
+use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveOutcome,
     AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, CustomCommandSpec,
-    ManagedArtifactSource, McpServerMount, McpServerTransport, PortErrorKind, PtyPort, SessionId,
-    SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalOpenSpec, WorkspaceId,
+    ManagedArtifactSource, McpServerMount, McpServerTransport, PortErrorKind, SteerVerdict,
+    WorkspaceId,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -139,7 +139,7 @@ fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces
 }
 
 #[test]
-fn pty_cap_never_exceeds_max_per_session_and_offline_bundle_rejects_sha256_mismatch() {
+fn offline_bundle_rejects_sha256_mismatch() {
     let temp = tempfile::tempdir().unwrap();
     let bundle_dir = temp.path().join("bundle");
     let pkg_dir = bundle_dir.join("claude-acp").join("1.0.0");
@@ -157,41 +157,6 @@ fn pty_cap_never_exceeds_max_per_session_and_offline_bundle_rejects_sha256_misma
         .ensure_installed("claude-acp", "1.0.0")
         .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::Conflict);
-
-    #[cfg(unix)]
-    {
-        let pty = PortablePtyManager::new();
-        let sid = SessionId("sess-pty-cap".to_string());
-        for _ in 0..TERMINAL_MAX_PER_SESSION {
-            pty.open_terminal(TerminalOpenSpec {
-                session_id: sid.clone(),
-                cwd: temp.path().to_path_buf(),
-                cols: 80,
-                rows: 24,
-                shell_program: "/bin/sh".to_string(),
-                shell_args: vec!["-c".to_string(), "read _line".to_string()],
-                env: BTreeMap::new(),
-            })
-            .expect("within per-session PTY bound");
-        }
-
-        let ninth = pty
-            .open_terminal(TerminalOpenSpec {
-                session_id: sid.clone(),
-                cwd: temp.path().to_path_buf(),
-                cols: 80,
-                rows: 24,
-                shell_program: "/bin/sh".to_string(),
-                shell_args: vec!["-c".to_string(), "read _line".to_string()],
-                env: BTreeMap::new(),
-            })
-            .unwrap_err();
-        assert_eq!(ninth.kind, PortErrorKind::Conflict);
-        assert!(ninth.message.starts_with("terminal_limit_exceeded:"));
-
-        pty.close_session_terminals(&sid);
-        assert!(pty.list_session_terminals(&sid).is_empty());
-    }
 }
 
 #[test]

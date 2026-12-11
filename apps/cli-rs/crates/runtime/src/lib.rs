@@ -5,10 +5,12 @@ mod acp_helpers;
 pub mod actor;
 mod attachments;
 pub mod automation_runner;
+pub mod github_poller;
 mod loro_session_runner;
 pub mod machine_monitor;
 pub mod pr_poller_runner;
 mod project_ops;
+pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
 pub mod schedule_runner;
@@ -16,6 +18,8 @@ pub mod system_effects;
 pub mod workspace;
 mod workspace_bundle;
 
+pub use github_poller::HttpGithubPollerClient;
+pub use pty::PortablePtyManager;
 pub use system_effects::{SystemClock, SystemIdGenerator};
 
 use acp_helpers::{
@@ -32,15 +36,15 @@ use automation_runner::{
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, AttachedWorkspaceView, CapabilitySet,
     CustomCommandSpec, DaemonStatusView, HistoryTurnRecord, LocalProjectId, MachineId,
-    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch, SessionId, SessionRuntimeStatus, StorageLeaseMode, TerminalEventSink,
-    TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch,
+    SessionId, SessionRuntimeStatus, StorageLeaseMode, TerminalEventSink, TurnId, UserId,
+    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
     enforce_query_policy,
 };
 use lody_kernel::{
     ChildRejectReason, FrozenTurnInvocation, SessionPhase, TurnSourceKind,
     next_supervisor_wake_deadline_ms,
 };
-use lody_telemetry::ResultObserveExt as _;
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
@@ -55,6 +59,8 @@ use lody_ports::{
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
+use lody_telemetry::ResultObserveExt as _;
+use parking_lot::RwLock;
 pub use pr_poller_runner::{PrPollPassSummary, PrPollTargetSpec, poll_github_targets};
 pub use remote_sync_runner::{
     DEFAULT_CLOUD_REMOTE_ID, WorkspaceRemoteSyncState, tick_workspace_remote_sync,
@@ -63,7 +69,6 @@ use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -145,13 +150,12 @@ impl DaemonRuntime {
                 .ok()
                 .map(Arc::new)
         });
-        let machine_monitor: Arc<dyn MachineMonitorSampler> = Arc::new(
-            machine_monitor::HostMachineMonitorSampler::new(
+        let machine_monitor: Arc<dyn MachineMonitorSampler> =
+            Arc::new(machine_monitor::HostMachineMonitorSampler::new(
                 deps.machine_id.0.clone(),
                 Arc::clone(&deps.clock),
                 Arc::clone(&deps.ids),
-            ),
-        );
+            ));
         let roost_history = Arc::new(roost_history::RoostHistoryService::new());
         let attachments = Arc::new(attachments::LocalSessionAttachmentStore::new(
             deps.machine_id.0.clone(),
@@ -543,16 +547,13 @@ impl DaemonRuntime {
             let mut guard = self.workspaces.write();
             drop(guard.get_or_insert_mount(workspace_id, mode));
         }
-        self.workspaces
-            .read()
-            .get_mount(workspace_id)
-            .map(|m| {
-                (
-                    Arc::clone(&m.managed_runs),
-                    Arc::clone(&m.active_automation_checks),
-                    Arc::clone(&m.supervisor_wake),
-                )
-            })
+        self.workspaces.read().get_mount(workspace_id).map(|m| {
+            (
+                Arc::clone(&m.managed_runs),
+                Arc::clone(&m.active_automation_checks),
+                Arc::clone(&m.supervisor_wake),
+            )
+        })
     }
 
     fn erase_local_workspace_stores(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
@@ -587,10 +588,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         erase_local_state: bool,
     ) -> PortResult<usize> {
-        let disposition = self
-            .workspaces
-            .write()
-            .begin_detach(workspace_id);
+        let disposition = self.workspaces.write().begin_detach(workspace_id);
 
         match disposition {
             DetachDisposition::Absent => {
@@ -631,9 +629,7 @@ impl DaemonRuntime {
                     Ok(())
                 };
 
-                self.workspaces
-                    .write()
-                    .finish_detach(workspace_id);
+                self.workspaces.write().finish_detach(workspace_id);
                 notify.notify_waiters();
 
                 erase_res?;
@@ -1740,7 +1736,8 @@ impl DaemonRuntime {
                 workspace_id,
                 now_ms,
             } => {
-                let effective_now = now_ms.unwrap_or_else(|| self.deps.clock.now_epoch_ms().as_i64());
+                let effective_now =
+                    now_ms.unwrap_or_else(|| self.deps.clock.now_epoch_ms().as_i64());
                 let sched_next =
                     tick_workspace_schedules(self, &workspace_id, effective_now).await?;
                 let auto_next = if let Some((runs, active_checks, wake)) =
@@ -1844,12 +1841,10 @@ impl DaemonRuntime {
                 if candidate.reported_at_ms <= 0 {
                     candidate.reported_at_ms = self.deps.clock.now_epoch_ms().as_i64();
                 }
-                self.preview_candidates
-                    .write()
-                    .insert(
-                        (workspace_id, candidate.session_id.clone()),
-                        candidate.clone(),
-                    );
+                self.preview_candidates.write().insert(
+                    (workspace_id, candidate.session_id.clone()),
+                    candidate.clone(),
+                );
                 Ok(AppResponse::PreviewCandidateReported(candidate))
             }
         }
@@ -2135,17 +2130,15 @@ impl DaemonRuntime {
             runner.shutdown();
         }
         self.deps.pty.close_all_terminals();
-        let (handles, supervisors) = self
-            .workspaces
-            .write()
-            .drain_all();
+        let (handles, supervisors) = self.workspaces.write().drain_all();
         for sup in supervisors {
             sup.managed_runs.stop_all();
             sup.shutdown_tx
                 .send(true)
                 .log_trace_if_err("runtime.shutdown_supervisor_send");
             if let Some(task) = sup.task {
-                task.await.log_debug_if_err("runtime.shutdown_supervisor_join");
+                task.await
+                    .log_debug_if_err("runtime.shutdown_supervisor_join");
             }
         }
         for handle in handles {
@@ -2183,10 +2176,7 @@ impl DaemonRuntime {
                 machine_id: self.deps.machine_id.clone(),
             }),
             AppQuery::ListAttachedWorkspaces => {
-                let workspaces = self
-                    .workspaces
-                    .read()
-                    .list_views();
+                let workspaces = self.workspaces.read().list_views();
                 Ok(AppResponse::AttachedWorkspacesListed { workspaces })
             }
             AppQuery::ListProjects => {

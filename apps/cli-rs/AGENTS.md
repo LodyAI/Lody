@@ -7,7 +7,7 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 
 - Keep `apps/cli-rs` outside `pnpm-workspace.yaml` until release synchronization is explicitly enabled for the Rust executable.
 - `crates/kernel` must remain a pure deterministic state machine with zero I/O, zero wall-clock reads, zero async runtime dependencies, and zero internal crate dependencies.
-- `crates/ports` defines traits and domain value types only; leaf implementation crates (`sqlite`, `acp`, `worktree`, `engine`, `backend`) depend on `lody-ports` and never on `lody-kernel`, `lody-runtime`, `lody-entry`, or each other.
+- `crates/ports` defines traits and domain value types only; leaf implementation crates (`sqlite`, `lody-agent`, `worktree`, `engine`, `backend`) depend on `lody-ports` and never on `lody-kernel`, `lody-runtime`, `lody-entry`, or each other.
 - `crates/entry` depends on `lody-app` only; `bins/lody` is the sole composition root, and its default build must not link `lody-backend` (`connected` Cargo feature only).
 - Define and read all environment variable keys and values exclusively inside `crates/env` (`lody-env`); direct calls to `std::env::var*` or `std::env::set_var` outside `lody-env` are forbidden and rejected by `clippy.toml`.
 - Keep `[lints] workspace = true` (and `#![forbid(unsafe_code)]`) on every workspace crate except `lody-mobile-uniffi` (UniFFI FFI glue, which still retains workspace Clippy lints and `unused_must_use = "deny"`), and keep `cargo test -p lody-arch-check` green; it mechanically enforces the four-layer and hexagonal dependency DAG, `forbid(unsafe_code)` isolation, file-size ceiling, no direct stdio in library crates, and the side-effect/error-swallow ratchets.

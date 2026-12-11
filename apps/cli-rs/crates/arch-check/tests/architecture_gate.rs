@@ -38,23 +38,31 @@ struct DagModel {
     workspace_names: BTreeSet<String>,
     normal_deps: BTreeMap<String, Vec<DepEdge>>,
     dev_deps: BTreeMap<String, Vec<DepEdge>>,
+    workspace_pkg_ids: BTreeMap<String, String>,
+    resolved_id_to_name: BTreeMap<String, String>,
+    resolved_normal_by_id: BTreeMap<String, Vec<String>>,
 }
 
 impl DagModel {
     fn from_metadata(metadata: &Metadata) -> Self {
         let mut id_to_name: BTreeMap<&PackageId, String> = BTreeMap::new();
         let mut workspace_names = BTreeSet::new();
+        let mut workspace_pkg_ids = BTreeMap::new();
+        let mut resolved_id_to_name = BTreeMap::new();
         let workspace_members: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
 
         for pkg in &metadata.packages {
             id_to_name.insert(&pkg.id, pkg.name.to_string());
+            resolved_id_to_name.insert(pkg.id.repr.clone(), pkg.name.to_string());
             if workspace_members.contains(&pkg.id) {
                 workspace_names.insert(pkg.name.to_string());
+                workspace_pkg_ids.insert(pkg.name.to_string(), pkg.id.repr.clone());
             }
         }
 
         let mut normal_deps: BTreeMap<String, Vec<DepEdge>> = BTreeMap::new();
         let mut dev_deps: BTreeMap<String, Vec<DepEdge>> = BTreeMap::new();
+        let mut resolved_normal_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         for pkg in &metadata.packages {
             let pkg_name = pkg.name.to_string();
@@ -103,6 +111,9 @@ impl DagModel {
                     continue;
                 };
                 let entry = normal_deps.entry(pkg_name.clone()).or_default();
+                let id_entry = resolved_normal_by_id
+                    .entry(node.id.repr.clone())
+                    .or_default();
                 for dep in &node.deps {
                     let is_normal = dep.dep_kinds.is_empty()
                         || dep
@@ -123,6 +134,7 @@ impl DagModel {
                         target: target_name.clone(),
                         optional,
                     });
+                    id_entry.push(dep.pkg.repr.clone());
                 }
             }
         }
@@ -131,10 +143,45 @@ impl DagModel {
             workspace_names,
             normal_deps,
             dev_deps,
+            workspace_pkg_ids,
+            resolved_id_to_name,
+            resolved_normal_by_id,
         }
     }
 
     fn transitive_normal_closure(&self, root: &str) -> BTreeSet<String> {
+        if let Some(root_id) = self.workspace_pkg_ids.get(root) {
+            let mut visited_ids = BTreeSet::new();
+            let mut visited_names = BTreeSet::new();
+            let mut queue = VecDeque::new();
+
+            if let Some(edges) = self.resolved_normal_by_id.get(root_id) {
+                for target_id in edges {
+                    if visited_ids.insert(target_id.clone()) {
+                        if let Some(name) = self.resolved_id_to_name.get(target_id) {
+                            visited_names.insert(name.clone());
+                        }
+                        queue.push_back(target_id.clone());
+                    }
+                }
+            }
+
+            while let Some(current_id) = queue.pop_front() {
+                if let Some(edges) = self.resolved_normal_by_id.get(&current_id) {
+                    for target_id in edges {
+                        if visited_ids.insert(target_id.clone()) {
+                            if let Some(name) = self.resolved_id_to_name.get(target_id) {
+                                visited_names.insert(name.clone());
+                            }
+                            queue.push_back(target_id.clone());
+                        }
+                    }
+                }
+            }
+
+            return visited_names;
+        }
+
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
 
@@ -216,7 +263,6 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     );
     for leaf in [
         "lody-sqlite",
-        "lody-acp",
         "lody-sandbox",
         "lody-worktree",
         "lody-engine",
@@ -309,7 +355,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
         }
     }
 
-    // Rule 1: `lody-agent` transitive dependency tree must exclude core/loro/e2ee/daemon/client.
+    // Rule 1: `lody-agent` transitive dependency tree must exclude core/loro/e2ee/daemon/client/pty/quickjs/axum/native-tls.
     if model.normal_deps.contains_key("lody-agent") || model.workspace_names.contains("lody-agent")
     {
         for dep in model.transitive_normal_closure("lody-agent") {
@@ -317,7 +363,11 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                 || dep == "lody-client"
                 || dep.starts_with("loro")
                 || dep.contains("e2ee")
-                || DAEMON_CRATES.contains(&dep.as_str());
+                || DAEMON_CRATES.contains(&dep.as_str())
+                || matches!(
+                    dep.as_str(),
+                    "portable-pty" | "rquickjs" | "axum" | "native-tls"
+                );
             if forbidden {
                 violations.push(format!(
                     "rule 1 violation: lody-agent transitive tree must not contain {dep}"
@@ -599,6 +649,10 @@ fn negative_rule_1_rejects_lody_agent_forbidden_transitive_deps() {
         "lody-daemon",
         "lody-kernel",
         "lody-client",
+        "portable-pty",
+        "rquickjs",
+        "axum",
+        "native-tls",
     ] {
         let mut model = DagModel::default();
         model.workspace_names.insert("lody-agent".to_string());

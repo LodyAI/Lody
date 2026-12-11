@@ -1,11 +1,11 @@
 use lody_ports::{
     AcpAuthMethodSummary, AcpProtocolVersion, McpHttpHeader, PortError, PortErrorKind, PortResult,
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin};
-use parking_lot::Mutex;
 use std::time::Duration;
 
 #[derive(Debug, Default)]
@@ -24,10 +24,7 @@ impl ProtocolVersionCache {
         version_key: Option<&str>,
     ) -> Option<AcpProtocolVersion> {
         let key = Self::cache_key(agent_identity_key, version_key);
-        self.entries
-            .lock()
-            .get(&key)
-            .copied()
+        self.entries.lock().get(&key).copied()
     }
 
     pub fn set(
@@ -37,9 +34,7 @@ impl ProtocolVersionCache {
         version: AcpProtocolVersion,
     ) {
         let key = Self::cache_key(agent_identity_key, version_key);
-        self.entries
-            .lock()
-            .insert(key, version);
+        self.entries.lock().insert(key, version);
     }
 }
 

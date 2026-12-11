@@ -2071,7 +2071,7 @@ dependencies = [
 name = "lody"
 version = "0.1.0"
 dependencies = [
- "lody-acp",
+ "lody-agent",
  "lody-app",
  "lody-backend",
  "lody-engine",
@@ -2089,15 +2089,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "lody-acp"
+name = "lody-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "hex",
  "lody-ports",
  "lody-telemetry",
  "parking_lot",
  "percent-encoding",
- "portable-pty",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -2297,6 +2297,8 @@ dependencies = [
  "lody-ports",
  "lody-telemetry",
  "parking_lot",
+ "portable-pty",
+ "reqwest 0.13.5",
  "serde_json",
  "sha2 0.11.1",
  "sysinfo",

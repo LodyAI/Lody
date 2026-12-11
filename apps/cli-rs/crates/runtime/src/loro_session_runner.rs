@@ -166,11 +166,15 @@ impl LoroSessionRunner {
         session_id: &str,
         turn: LoroPendingUserTurn,
     ) -> String {
-        if let Ok(Some(meta)) = self.data_plane.read_session_meta_entry(workspace_id, session_id) {
+        if let Ok(Some(meta)) = self
+            .data_plane
+            .read_session_meta_entry(workspace_id, session_id)
+        {
             if meta.machine_id != self.deps.machine_id.0 {
                 return "not-owned".to_string();
             }
-            if meta.is_archived || meta.last_handled_user_msg_id.as_deref() == Some(turn.turn_id.as_str())
+            if meta.is_archived
+                || meta.last_handled_user_msg_id.as_deref() == Some(turn.turn_id.as_str())
             {
                 return "already-terminal".to_string();
             }
@@ -286,33 +290,37 @@ impl LoroSessionRunner {
             }
         };
 
-        let (resolved_ws, state, reason, turn_started_at, last_output_at, current_action, cached_queued) =
-            if let Some((ws, slot)) = slot_opt {
-                let guard = slot.lock();
-                let snap = guard.fsm.live_snapshot();
-                (
-                    ws,
-                    snap.state.to_string(),
-                    None,
-                    snap.turn_started_at,
-                    snap.last_output_at,
-                    snap.current_action,
-                    Some(guard.queued_inputs),
-                )
-            } else {
-                (
-                    workspace_id.clone(),
-                    "unknown".to_string(),
-                    Some(
-                        "No active session presence or pending daemon work was observed."
-                            .to_string(),
-                    ),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            };
+        let (
+            resolved_ws,
+            state,
+            reason,
+            turn_started_at,
+            last_output_at,
+            current_action,
+            cached_queued,
+        ) = if let Some((ws, slot)) = slot_opt {
+            let guard = slot.lock();
+            let snap = guard.fsm.live_snapshot();
+            (
+                ws,
+                snap.state.to_string(),
+                None,
+                snap.turn_started_at,
+                snap.last_output_at,
+                snap.current_action,
+                Some(guard.queued_inputs),
+            )
+        } else {
+            (
+                workspace_id.clone(),
+                "unknown".to_string(),
+                Some("No active session presence or pending daemon work was observed.".to_string()),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
 
         let activity = if include_activity {
             let queued_inputs = match cached_queued {
@@ -377,7 +385,10 @@ impl LoroSessionRunner {
                 let publish_running = effects
                     .iter()
                     .any(|e| matches!(e, LoroRunnerEffect::PublishRunningMeta));
-                (guard.warm.as_ref().map(|w| Arc::clone(&w.port)), publish_running)
+                (
+                    guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+                    publish_running,
+                )
             };
             if let Some(p) = port {
                 let ok = p.reply_permission(decision).is_ok();
@@ -817,9 +828,7 @@ impl LoroSessionRunner {
                 let mut guard = slot.lock();
                 guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
             }
-            if is_roost
-                && let Some(cb) = self.roost_mutated.read().clone()
-            {
+            if is_roost && let Some(cb) = self.roost_mutated.read().clone() {
                 cb(workspace_id, session_id);
             }
             let mut fields = BTreeMap::new();
@@ -1148,7 +1157,10 @@ impl LoroSessionRunner {
         let mut run_meta = BTreeMap::new();
         run_meta.insert("status".to_string(), running_status.clone());
         run_meta.insert("acpSessionId".to_string(), json!(acp_sid));
-        run_meta.insert("lastRunningSeen".to_string(), json!(self.deps.clock.now_epoch_ms().as_u64()));
+        run_meta.insert(
+            "lastRunningSeen".to_string(),
+            json!(self.deps.clock.now_epoch_ms().as_u64()),
+        );
         self.update_meta(workspace_id, session_id, run_meta).await;
         self.push_presence(&workspace_id.0, session_id, Some(running_status));
         self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
@@ -1160,16 +1172,15 @@ impl LoroSessionRunner {
             .build_prompt_blocks(workspace_id, session_id, &turn)
             .await;
         let port_for_prompt = Arc::clone(&port);
-        let send_res = tokio::task::spawn_blocking(move || {
-            port_for_prompt.send_prompt_blocks(&prompt_blocks)
-        })
-        .await
-        .unwrap_or_else(|e| {
-            Err(lody_ports::PortError::new(
-                lody_ports::PortErrorKind::Internal,
-                e.to_string(),
-            ))
-        });
+        let send_res =
+            tokio::task::spawn_blocking(move || port_for_prompt.send_prompt_blocks(&prompt_blocks))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::Internal,
+                        e.to_string(),
+                    ))
+                });
         if let Err(err) = send_res {
             sink_router.set_sender(None);
             self.drop_warm_agent(slot);

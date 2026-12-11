@@ -1277,5 +1277,45 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
     runtime.shutdown().await;
 }
 
+#[cfg(unix)]
+#[test]
+fn pty_cap_never_exceeds_max_per_session() {
+    use lody_ports::{PtyPort, TERMINAL_MAX_PER_SESSION, TerminalOpenSpec};
+    use lody_runtime::PortablePtyManager;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let pty = PortablePtyManager::new();
+    let sid = SessionId("sess-pty-cap".to_string());
+    for _ in 0..TERMINAL_MAX_PER_SESSION {
+        pty.open_terminal(TerminalOpenSpec {
+            session_id: sid.clone(),
+            cwd: temp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            shell_program: "/bin/sh".to_string(),
+            shell_args: vec!["-c".to_string(), "read _line".to_string()],
+            env: std::collections::BTreeMap::new(),
+        })
+        .expect("within per-session PTY bound");
+    }
+
+    let ninth = pty
+        .open_terminal(TerminalOpenSpec {
+            session_id: sid.clone(),
+            cwd: temp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            shell_program: "/bin/sh".to_string(),
+            shell_args: vec!["-c".to_string(), "read _line".to_string()],
+            env: std::collections::BTreeMap::new(),
+        })
+        .unwrap_err();
+    assert_eq!(ninth.kind, PortErrorKind::Conflict);
+    assert!(ninth.message.starts_with("terminal_limit_exceeded:"));
+
+    pty.close_session_terminals(&sid);
+    assert!(pty.list_session_terminals(&sid).is_empty());
+}
+
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;

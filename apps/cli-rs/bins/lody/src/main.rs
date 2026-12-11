@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-use lody_acp::{
-    HttpGithubPollerClient, ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher,
-};
+use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
 use lody_app::ApplicationService;
 use lody_engine::{
     EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
@@ -22,7 +20,10 @@ use lody_ports::{
     RemoteSyncBridge, ScheduleLedgerPort, ScheduleRepoPort, SessionId, StorageLeaseMode,
     StorageLeasePort, WorkspaceId,
 };
-use lody_runtime::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
+use lody_runtime::{
+    DaemonDependencies, DaemonRuntime, HttpGithubPollerClient, PortablePtyManager, SystemClock,
+    SystemIdGenerator,
+};
 use lody_sandbox::QuickJsAutomationSandbox;
 use lody_sqlite::{
     FileStorageLease, LocalMachineIdentityStore, MachineIdentityConfig, SqliteAutomationStore,
@@ -188,8 +189,9 @@ fn compose_runtime(
         as Arc<dyn ScheduleLedgerPort>;
     let automation_store =
         Arc::new(SqliteAutomationStore::new(layout.clone())) as Arc<dyn AutomationStorePort>;
-    let automation_sandbox = Arc::new(QuickJsAutomationSandbox::default().with_clock(Arc::clone(&clock)))
-        as Arc<dyn AutomationSandboxPort>;
+    let automation_sandbox =
+        Arc::new(QuickJsAutomationSandbox::default().with_clock(Arc::clone(&clock)))
+            as Arc<dyn AutomationSandboxPort>;
     let pr_poller_store =
         Arc::new(SqlitePrPollerStore::open(layout.pr_poller_db())?) as Arc<dyn PrPollerStorePort>;
     let sqlite = Arc::new(SqliteStore::open(layout)?);
@@ -330,13 +332,7 @@ fn main() -> ExitCode {
                     std::process::id()
                 ),
             };
-            lody_telemetry::append_daily_log_sync(
-                log_dir,
-                now_ms,
-                &level,
-                process_scope,
-                &msg,
-            );
+            lody_telemetry::append_daily_log_sync(log_dir, now_ms, &level, process_scope, &msg);
         }
     };
 

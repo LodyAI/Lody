@@ -222,10 +222,7 @@ impl AcpProtocolMachine {
             }
             _ => Err(PortError::new(
                 PortErrorKind::Conflict,
-                format!(
-                    "cannot open ACP session from phase '{}'",
-                    self.phase.name()
-                ),
+                format!("cannot open ACP session from phase '{}'", self.phase.name()),
             )),
         }
     }
