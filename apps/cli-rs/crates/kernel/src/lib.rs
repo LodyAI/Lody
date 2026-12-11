@@ -3,7 +3,6 @@
 pub mod automation;
 pub mod error;
 pub mod inbox;
-pub mod loro_runner_fsm;
 pub mod pr_poller;
 pub mod schedule;
 pub mod session;
@@ -22,9 +21,6 @@ pub use automation::{
 };
 pub use error::KernelError;
 pub use inbox::{InboxAdmitOutcome, InboxEntry, InboxState};
-pub use loro_runner_fsm::{
-    LoroRunnerEffect, LoroRunnerEvent, LoroRunnerLiveSnapshot, LoroRunnerMachine, LoroRunnerPhase,
-};
 pub use pr_poller::{
     PR_POLLER_BASE_COOLDOWN_MS, PR_POLLER_DEFAULT_CAPACITY, PR_POLLER_DEFAULT_REFILL_PER_SEC,
     PR_POLLER_MAX_COOLDOWN_MS, PollTargetCandidate, RepoCooldownState, TokenBucketConfig,
@@ -42,15 +38,24 @@ pub use schedule::{
     schedule_run_key, schedule_uuid_v8, sha256_hex_bytes, validate_iana_time_zone,
     validate_trigger,
 };
-pub use session::{KernelAction, KernelEvent, SessionPhase, SessionState, step};
+pub use session::{
+    AcpOutputObservation, CANCEL_TAIL, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
+    DEFAULT_PERMISSION_TIMEOUT_MS, FinalizationContext, FinalizationStage,
+    INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT, KernelAction,
+    KernelEvent, QueuePromotionAllocator, SessionLiveSnapshot, SessionPhase, SessionState,
+    StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, TurnOutcome,
+    allows_stale_acp_pre_event_retry, can_accept_steer, deterministic_delegation_receipt_batch_id,
+    deterministic_delegation_receipt_id, effective_permission_timeout_ms, is_visible_acp_update,
+    plan_delegated_receipt, plan_finalization, plan_startup_processing_recovery, step,
+};
 pub use turn::{
-    BufferedTurnOutput, ChildDelegationState, ChildRejectReason, GoalControlState,
-    PendingPermissionRequest, RunningTurnState, SteerFlightState,
+    BufferedTurnOutput, ChildDelegationState, ChildRejectReason, PendingPermissionRequest,
+    RunningTurnState, SteerFlightState,
 };
 pub use types::{
     DelegatedReceipt, FailureClassification, FrozenTurnInvocation, Generation,
     LATE_STREAM_ACTIVITY_TTL_MS, MAX_BATCHED_RECEIPTS_PER_WAKE, MAX_CHILD_DELEGATION_DEPTH,
-    MAX_GOAL_CONTINUATION_TURNS, MAX_STALE_ACP_RETRIES_PER_TURN, NativeSessionActivity,
-    PresencePublishReason, RetainedTurn, SteerOutcome, SubmissionFence, TurnSourceKind,
-    TurnTerminalReason, WarmAgentHandle, classify_turn_failure,
+    MAX_STALE_ACP_RETRIES_PER_TURN, NativeSessionActivity, PresencePublishReason, RetainedTurn,
+    SteerOutcome, SubmissionFence, TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
+    classify_turn_failure,
 };

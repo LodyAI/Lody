@@ -1,27 +1,43 @@
 #![forbid(unsafe_code)]
 
-use crate::types::{
-    FrozenTurnInvocation, Generation, MAX_CHILD_DELEGATION_DEPTH, MAX_GOAL_CONTINUATION_TURNS,
-    MAX_STALE_ACP_RETRIES_PER_TURN, TurnSourceKind, WarmAgentHandle,
-};
+use crate::session::policy::allows_stale_acp_pre_event_retry;
+use crate::types::{FrozenTurnInvocation, Generation, MAX_CHILD_DELEGATION_DEPTH, WarmAgentHandle};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermissionRequest {
     pub request_id: String,
     pub tool_call_id: String,
+    pub requested_at_ms: u64,
+    pub deadline_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BufferedTurnOutput {
     TextChunk {
+        text: String,
+    },
+    ThoughtChunk {
         text: String,
     },
     ToolStatus {
         tool_call_id: String,
         title: String,
         status: String,
+    },
+    ToolCallDetail {
+        tool_call_id: String,
+        title: Option<String>,
+        status: String,
+        kind: Option<String>,
+        raw_input: Option<Value>,
+        raw_output: Option<Value>,
+        content: Option<Value>,
+    },
+    PlanUpdate {
+        entries: Vec<Value>,
     },
 }
 
@@ -31,13 +47,19 @@ pub enum SteerFlightState {
     WaitingVerdict { replacement: FrozenTurnInvocation },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunningTurnState {
     pub invocation: FrozenTurnInvocation,
     pub agent: WarmAgentHandle,
     pub generation: Generation,
+    pub started_at_ms: u64,
+    pub last_output_at_ms: u64,
+    pub current_action: Option<String>,
     pub user_turn_durable: bool,
+    pub prompt_started: bool,
     pub produced_visible_output: bool,
+    pub any_events_observed: bool,
+    pub cancelling: bool,
     pub stale_acp_retries_used: u8,
     pub pending_permissions: BTreeMap<String, PendingPermissionRequest>,
     pub buffered_outputs: Vec<BufferedTurnOutput>,
@@ -49,6 +71,7 @@ impl RunningTurnState {
         invocation: FrozenTurnInvocation,
         agent: WarmAgentHandle,
         generation: Generation,
+        started_at_ms: u64,
         user_turn_durable: bool,
         stale_acp_retries_used: u8,
     ) -> Self {
@@ -56,8 +79,14 @@ impl RunningTurnState {
             invocation,
             agent,
             generation,
+            started_at_ms,
+            last_output_at_ms: started_at_ms,
+            current_action: Some("running".to_string()),
             user_turn_durable,
+            prompt_started: true,
             produced_visible_output: false,
+            any_events_observed: false,
+            cancelling: false,
             stale_acp_retries_used,
             pending_permissions: BTreeMap::new(),
             buffered_outputs: Vec::new(),
@@ -65,65 +94,19 @@ impl RunningTurnState {
         }
     }
 
-    pub fn can_retry_stale_acp_before_events(&self) -> bool {
-        !self.produced_visible_output
-            && self.pending_permissions.is_empty()
-            && self.buffered_outputs.is_empty()
-            && self.stale_acp_retries_used < MAX_STALE_ACP_RETRIES_PER_TURN
-            && self.invocation.source.allows_stale_acp_pre_event_retry()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalControlState {
-    pub goal_id: String,
-    pub continuation_prompt: String,
-    pub requester_user_id: String,
-    pub adapter_id: String,
-    pub mcp_selection_digest: String,
-    pub max_turns: u32,
-    pub executed_turns: u32,
-    pub satisfied: bool,
-}
-
-impl GoalControlState {
-    pub fn new(
-        goal_id: String,
-        continuation_prompt: String,
-        requester_user_id: String,
-        adapter_id: String,
-        mcp_selection_digest: String,
-        requested_max_turns: u32,
-    ) -> Self {
-        Self {
-            goal_id,
-            continuation_prompt,
-            requester_user_id,
-            adapter_id,
-            mcp_selection_digest,
-            max_turns: requested_max_turns.clamp(1, MAX_GOAL_CONTINUATION_TURNS),
-            executed_turns: 0,
-            satisfied: false,
-        }
-    }
-
-    pub fn next_continuation_invocation(
-        &mut self,
-        workspace_encrypted: bool,
-    ) -> Option<FrozenTurnInvocation> {
-        if self.satisfied || self.executed_turns >= self.max_turns {
-            return None;
-        }
-        self.executed_turns += 1;
-        Some(FrozenTurnInvocation {
-            turn_id: format!("goal-{}-step-{}", self.goal_id, self.executed_turns),
-            requester_user_id: self.requester_user_id.clone(),
-            prompt_text: self.continuation_prompt.clone(),
-            source: TurnSourceKind::Human,
-            adapter_id: self.adapter_id.clone(),
-            mcp_selection_digest: self.mcp_selection_digest.clone(),
-            signed_intent_verified: !workspace_encrypted || !self.requester_user_id.is_empty(),
-        })
+    pub fn can_retry_stale_acp_before_events(&self, workspace_encrypted: bool) -> bool {
+        let events_observed = self.any_events_observed
+            || self.produced_visible_output
+            || !self.pending_permissions.is_empty()
+            || !self.buffered_outputs.is_empty();
+        allows_stale_acp_pre_event_retry(
+            self.invocation.source,
+            workspace_encrypted,
+            self.invocation.from_inbox,
+            events_observed,
+            self.stale_acp_retries_used,
+            self.cancelling,
+        )
     }
 }
 

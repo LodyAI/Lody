@@ -460,8 +460,13 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 })
             }
             "respond_permission" => {
-                let count = before_count;
-                let revision = self.bump_revision(workspace_id, session_id, count);
+                let req_id = payload
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let outcome_val = payload.get("outcome").cloned();
                 let id_opt = payload
                     .get("turnId")
                     .or_else(|| payload.get("id"))
@@ -469,12 +474,49 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                if let (Some(rid), Some(outcome)) = (&req_id, &outcome_val) {
+                    let mut updated_entry: Option<Value> = None;
+                    for candidate in before.iter().rev() {
+                        if let Some(tid) = &id_opt
+                            && candidate.get("id").and_then(Value::as_str) != Some(tid.as_str())
+                        {
+                            continue;
+                        }
+                        let mut cloned = candidate.clone();
+                        let mut matched = false;
+                        if let Some(items) = cloned.get_mut("items").and_then(Value::as_array_mut) {
+                            for item in items {
+                                if let Some(pr) = item.get_mut("permissionRequest")
+                                    && pr.get("requestId").and_then(Value::as_str)
+                                        == Some(rid.as_str())
+                                    && let Some(pr_obj) = pr.as_object_mut()
+                                {
+                                    pr_obj.insert("outcome".to_string(), outcome.clone());
+                                    matched = true;
+                                }
+                            }
+                        }
+                        if matched {
+                            updated_entry = Some(cloned);
+                            break;
+                        }
+                    }
+                    if let Some(entry) = updated_entry {
+                        dp.roost_upsert_raw_entry(workspace_id, &session_id.0, &entry)?;
+                    }
+                }
+                let after = dp.roost_read_raw_entries(workspace_id, &session_id.0)?;
+                let count = after.len().max(before_count);
+                let revision = self.bump_revision(workspace_id, session_id, count);
                 let ids: Vec<String> = id_opt.into_iter().collect();
                 let change = json!({
                     "kind": "changed",
                     "ids": ids,
                 });
                 self.publish_revision(workspace_id, session_id, revision);
+                if let Some(notifier) = self.dispatch_notifier.read().clone() {
+                    notifier(workspace_id, &session_id.0);
+                }
                 Ok(SessionHistoryWriteResult {
                     operation: operation.to_string(),
                     result: None,

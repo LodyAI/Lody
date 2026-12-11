@@ -1,34 +1,43 @@
+use crate::finalize_runner::{
+    FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
+    run_finalization_pipeline, trace_kernel_step,
+};
+use crate::session_history_sink::{
+    BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
+    ToolCallDetailInput,
+};
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
-    ChildRejectReason, DelegatedReceipt, FrozenTurnInvocation, Generation, KernelAction,
-    KernelEvent, NativeSessionActivity, SessionPhase, SessionState, SteerOutcome, TurnSourceKind,
-    TurnTerminalReason, WarmAgentHandle, step,
+    ChildRejectReason, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS,
+    DelegatedReceipt, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
+    NativeSessionActivity, SessionPhase, SessionState, SteerOutcome, TurnOutcome, TurnSourceKind,
+    TurnTerminalReason, WarmAgentHandle, plan_delegated_receipt, step,
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
     AdmittedTurnInput, ClockPort, CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope,
     HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId, McpHttpHeader, McpServerMount,
     McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
-    SteerVerdict, SubmissionStage, TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
+    SteerVerdict, SubmissionStage, TurnId, UserId, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, ResultOpaqueObserveExt as _, emit_parity_event,
     session_turn_span,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
-const STREAM_FLUSH_BYTES: usize = 4096;
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const PRESENCE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const SUMMARY_PREVIEW_MAX_CHARS: usize = 1000;
@@ -259,28 +268,40 @@ impl SessionHandle {
     }
 }
 
+pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
+    for opt in options {
+        if let Some(ts) = opt
+            .get("autoResolveAt")
+            .or_else(|| opt.pointer("/_meta/autoResolveAt"))
+            .and_then(Value::as_u64)
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
 struct ActorAcpSink {
     event_tx: mpsc::Sender<ActorEvent>,
     active_generation: Arc<AtomicU64>,
     clock: Arc<dyn ClockPort>,
+    prompt_in_flight: Arc<AtomicBool>,
 }
 
 impl AcpEventSink for ActorAcpSink {
     fn on_acp_event(&self, event: AcpInboundEvent) {
         let generation = Generation(self.active_generation.load(Ordering::SeqCst));
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let mapped = match event {
             AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
                 generation,
                 text,
-                observed_at_ms: self.clock.now_epoch_ms().as_u64(),
+                observed_at_ms: now_ms,
             }),
-            AcpInboundEvent::ThoughtChunk { .. }
-            | AcpInboundEvent::ToolCallDetail { .. }
-            | AcpInboundEvent::PlanUpdated { .. }
-            | AcpInboundEvent::PermissionOptions { .. } => None,
-            AcpInboundEvent::PromptFailed { message } => Some(KernelEvent::AgentCrashed {
+            AcpInboundEvent::ThoughtChunk { text } => Some(KernelEvent::AgentThoughtChunk {
                 generation,
-                code: message,
+                text,
+                observed_at_ms: now_ms,
             }),
             AcpInboundEvent::ToolStatus {
                 tool_call_id,
@@ -292,6 +313,30 @@ impl AcpEventSink for ActorAcpSink {
                 title,
                 status,
             }),
+            AcpInboundEvent::ToolCallDetail {
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+            } => Some(KernelEvent::AgentToolCallDetail {
+                generation,
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+                observed_at_ms: now_ms,
+            }),
+            AcpInboundEvent::PlanUpdated { entries } => Some(KernelEvent::AgentPlanUpdated {
+                generation,
+                entries,
+                observed_at_ms: now_ms,
+            }),
             AcpInboundEvent::PermissionRequest {
                 request_id,
                 tool_call_id,
@@ -300,6 +345,20 @@ impl AcpEventSink for ActorAcpSink {
                 generation,
                 request_id,
                 tool_call_id,
+                requested_at_ms: now_ms,
+                auto_resolve_at_ms: None,
+            }),
+            AcpInboundEvent::PermissionOptions {
+                request_id,
+                tool_call_id,
+                options,
+                ..
+            } => Some(KernelEvent::AgentRequestedPermission {
+                generation,
+                request_id,
+                tool_call_id,
+                requested_at_ms: now_ms,
+                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options),
             }),
             AcpInboundEvent::SessionActivity { activity } => {
                 let mapped_act = match activity {
@@ -312,20 +371,57 @@ impl AcpEventSink for ActorAcpSink {
                     activity: mapped_act,
                 })
             }
-            AcpInboundEvent::PromptFinished { stop_reason } => (stop_reason != "cancelled")
-                .then_some(KernelEvent::AgentPromptFinished { generation }),
+            AcpInboundEvent::PromptFinished { .. } => {
+                self.prompt_in_flight.store(false, Ordering::SeqCst);
+                Some(KernelEvent::AgentPromptFinished { generation })
+            }
+            AcpInboundEvent::PromptFailed { message } => {
+                self.prompt_in_flight.store(false, Ordering::SeqCst);
+                Some(KernelEvent::AgentCrashed {
+                    generation,
+                    code: message,
+                })
+            }
             AcpInboundEvent::ProcessExited {
                 exit_code,
                 prompt_was_in_flight,
-            } => prompt_was_in_flight.then(|| KernelEvent::AgentCrashed {
-                generation,
-                code: format!("exit_{}", exit_code.unwrap_or(-1)),
-            }),
+            } => {
+                let was_in_flight =
+                    self.prompt_in_flight.swap(false, Ordering::SeqCst) || prompt_was_in_flight;
+                if was_in_flight {
+                    Some(KernelEvent::AgentCrashed {
+                        generation,
+                        code: format!("exit_{}", exit_code.unwrap_or(-1)),
+                    })
+                } else {
+                    Some(KernelEvent::NativeWorkProcessExited {
+                        generation,
+                        exit_code,
+                    })
+                }
+            }
         };
         if let Some(ev) = mapped {
-            self.event_tx
-                .blocking_send(ActorEvent::Kernel(ev))
-                .log_debug_if_err("actor.acp_event_send");
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                match self.event_tx.try_send(ActorEvent::Kernel(ev)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                        let tx = self.event_tx.clone();
+                        handle.spawn(async move {
+                            tx.send(msg)
+                                .await
+                                .log_debug_if_err("actor.acp_event_send_async");
+                        });
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        lody_telemetry::tracing::debug!("actor.acp_event_send_closed");
+                    }
+                }
+            } else {
+                self.event_tx
+                    .blocking_send(ActorEvent::Kernel(ev))
+                    .log_debug_if_err("actor.acp_event_send");
+            }
         }
     }
 }
@@ -342,19 +438,21 @@ pub struct SessionSpawnOptions {
     pub custom_acp: Option<CustomCommandSpec>,
     pub parent_delegation: Option<ParentDelegationTarget>,
     pub settling_timeout: Duration,
+    pub permission_timeout: Duration,
+    pub cancel_drain_timeout: Duration,
     pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct LiveAgentSlot {
     instance_id: String,
     active_generation: Arc<AtomicU64>,
+    prompt_in_flight: Arc<AtomicBool>,
     port: Box<dyn AcpSessionPort>,
 }
 
-struct ActiveTurnBuffer {
-    record: HistoryTurnRecord,
-    dirty: bool,
-    unflushed_bytes: usize,
+struct PendingNativeWork {
+    outcome: TurnOutcome,
+    reason: TurnTerminalReason,
 }
 
 struct SessionActor {
@@ -368,7 +466,12 @@ struct SessionActor {
     last_acp_archive_target: Option<(AcpSpawnSpec, String)>,
     prepare_abort: Option<AbortHandle>,
     worktree_lease: Option<WorktreeLease>,
-    active_turn: Option<ActiveTurnBuffer>,
+    active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
+    history_sink: Arc<PortHistorySink>,
+    cancel_signal: AtomicBool,
+    cancel_drain_deadline_ms: Option<u64>,
+    pending_cancel_replies: Vec<oneshot::Sender<()>>,
+    pending_native_work: Option<PendingNativeWork>,
     event_tx: mpsc::Sender<ActorEvent>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<ActorEvent>,
@@ -384,11 +487,22 @@ pub fn spawn_session_actor(
 ) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
     let (event_tx, event_rx) = mpsc::channel(512);
-    let state = SessionState::new(
+    let mut state = SessionState::new(
         opts.session_id.0.clone(),
         opts.workspace_encrypted,
         opts.depth,
     );
+    let perm_ms =
+        u64::try_from(opts.permission_timeout.as_millis()).unwrap_or(DEFAULT_PERMISSION_TIMEOUT_MS);
+    state.permission_timeout_ms = perm_ms;
+    state.has_worktree_or_project = opts.use_worktree || opts.project_root.is_some();
+    let active_turn = Arc::new(Mutex::new(None));
+    let history_sink = Arc::new(PortHistorySink::new(
+        Arc::clone(&deps),
+        opts.workspace_id.clone(),
+        opts.session_id.clone(),
+        Arc::clone(&active_turn),
+    ));
 
     let actor = SessionActor {
         opts,
@@ -401,7 +515,12 @@ pub fn spawn_session_actor(
         last_acp_archive_target: None,
         prepare_abort: None,
         worktree_lease: None,
-        active_turn: None,
+        active_turn,
+        history_sink,
+        cancel_signal: AtomicBool::new(false),
+        cancel_drain_deadline_ms: None,
+        pending_cancel_replies: Vec::new(),
+        pending_native_work: None,
         event_tx: event_tx.clone(),
         control_rx,
         event_rx,
@@ -444,35 +563,26 @@ fn extract_turn_summary_preview(record: &HistoryTurnRecord, fallback: &str) -> S
     trimmed.chars().take(SUMMARY_PREVIEW_MAX_CHARS).collect()
 }
 
+fn active_turn_id_of_state(state: &SessionState) -> Option<&str> {
+    match &state.phase {
+        SessionPhase::Preparing { invocation, .. } => Some(invocation.turn_id.as_str()),
+        SessionPhase::Running(r) => Some(r.invocation.turn_id.as_str()),
+        SessionPhase::Settling { invocation, .. } => Some(invocation.turn_id.as_str()),
+        SessionPhase::Idle {
+            retained_turn: Some(r),
+            ..
+        } => Some(r.invocation.turn_id.as_str()),
+        _ => None,
+    }
+}
+
 impl SessionActor {
     fn has_dirty_turn(&self) -> bool {
-        self.active_turn.as_ref().is_some_and(|b| b.dirty)
+        self.active_turn.lock().as_ref().is_some_and(|b| b.dirty)
     }
 
     fn flush_active_turn(&mut self) -> bool {
-        let Some(buf) = &mut self.active_turn else {
-            return true;
-        };
-        if !buf.dirty {
-            return true;
-        }
-        match self.deps.history.upsert_turn_record(
-            &self.opts.workspace_id,
-            &self.opts.session_id,
-            &buf.record,
-        ) {
-            Ok(()) => {
-                buf.dirty = false;
-                buf.unflushed_bytes = 0;
-                true
-            }
-            Err(err) if err.kind == PortErrorKind::Unavailable => {
-                buf.dirty = false;
-                buf.unflushed_bytes = 0;
-                true
-            }
-            Err(_) => false,
-        }
+        self.history_sink.flush_sync()
     }
 
     fn abort_pending_prepare(&mut self) {
@@ -482,16 +592,7 @@ impl SessionActor {
     }
 
     fn active_or_retained_turn_id(&self) -> Option<TurnId> {
-        match &self.state.phase {
-            SessionPhase::Preparing { invocation, .. } => Some(TurnId(invocation.turn_id.clone())),
-            SessionPhase::Running(running) => Some(TurnId(running.invocation.turn_id.clone())),
-            SessionPhase::Settling { invocation, .. } => Some(TurnId(invocation.turn_id.clone())),
-            SessionPhase::Idle {
-                retained_turn: Some(retained),
-                ..
-            } => Some(TurnId(retained.invocation.turn_id.clone())),
-            _ => None,
-        }
+        active_turn_id_of_state(&self.state).map(|id| TurnId(id.to_string()))
     }
 
     fn has_pending_late_activity_timer(&self) -> bool {
@@ -502,6 +603,32 @@ impl SessionActor {
                 ..
             } if retained.late_activity_until_ms.is_some()
         )
+    }
+
+    fn next_deadline_sleep(&self) -> Option<(u64, bool)> {
+        let perm_dl = self.state.earliest_permission_deadline_ms();
+        let cancel_dl = self.cancel_drain_deadline_ms;
+        match (perm_dl, cancel_dl) {
+            (Some(p), Some(c)) => {
+                if c <= p {
+                    Some((c, true))
+                } else {
+                    Some((p, false))
+                }
+            }
+            (Some(p), None) => Some((p, false)),
+            (None, Some(c)) => Some((c, true)),
+            (None, None) => None,
+        }
+    }
+
+    fn resolve_cancel_waiters_if_idle(&mut self) {
+        if !self.state.is_busy() && !self.pending_cancel_replies.is_empty() {
+            self.cancel_drain_deadline_ms = None;
+            for reply in self.pending_cancel_replies.drain(..) {
+                reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+            }
+        }
     }
 
     async fn run(mut self) {
@@ -516,6 +643,12 @@ impl SessionActor {
         loop {
             let dirty = self.has_dirty_turn();
             let late_timer = self.has_pending_late_activity_timer();
+            let deadline = self.next_deadline_sleep();
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            let deadline_dur = deadline
+                .map(|(dl, _)| Duration::from_millis(dl.saturating_sub(now_ms)))
+                .unwrap_or(Duration::from_secs(86_400));
+
             tokio::select! {
                 biased;
                 ctrl = self.control_rx.recv() => {
@@ -534,6 +667,21 @@ impl SessionActor {
                         None => break,
                     }
                 }
+                _ = tokio::time::sleep(deadline_dur), if deadline.is_some() => {
+                    if let Some((dl_ms, is_cancel_drain)) = deadline {
+                        if is_cancel_drain {
+                            self.cancel_drain_deadline_ms = None;
+                            if let SessionPhase::Running(ref running) = self.state.phase {
+                                let active_gen = running.generation;
+                                self.process_event_loop(KernelEvent::CancelDrainTimedOut { generation: active_gen }).await;
+                            }
+                        } else {
+                            let effective_now = dl_ms.max(self.deps.clock.now_epoch_ms().as_u64());
+                            self.process_event_loop(KernelEvent::AdvanceClock { now_ms: effective_now }).await;
+                        }
+                        self.maybe_claim_from_durable_inbox().await;
+                    }
+                }
                 _ = flush_interval.tick(), if dirty => {
                     self.flush_active_turn();
                 }
@@ -545,6 +693,7 @@ impl SessionActor {
                     self.maybe_claim_from_durable_inbox().await;
                 }
             }
+            self.resolve_cancel_waiters_if_idle();
         }
         self.flush_active_turn();
         self.cleanup_resources();
@@ -597,6 +746,7 @@ impl SessionActor {
                         self.live_agent = Some(LiveAgentSlot {
                             instance_id,
                             active_generation,
+                            prompt_in_flight: Arc::new(AtomicBool::new(false)),
                             port,
                         });
                         self.process_event_loop(KernelEvent::AgentPrepared {
@@ -645,17 +795,20 @@ impl SessionActor {
             self.opts.custom_acp = Some(custom);
         }
 
-        self.active_turn = Some(ActiveTurnBuffer {
-            record: HistoryTurnRecord {
-                turn_id: admitted.turn_id.clone(),
-                author_user_id: Some(admitted.verified_requester.clone()),
-                user_prompt: admitted.prompt_text.clone(),
-                assistant_blocks: Vec::new(),
-                outcome: None,
-            },
-            dirty: false,
-            unflushed_bytes: 0,
-        });
+        {
+            let mut guard = self.active_turn.lock();
+            *guard = Some(BufferedPortTurn {
+                record: HistoryTurnRecord {
+                    turn_id: admitted.turn_id.clone(),
+                    author_user_id: Some(admitted.verified_requester.clone()),
+                    user_prompt: admitted.prompt_text.clone(),
+                    assistant_blocks: Vec::new(),
+                    outcome: None,
+                },
+                dirty: false,
+                unflushed_bytes: 0,
+            });
+        }
 
         if check_user_turn_durable_or_unwired(
             &self.deps,
@@ -685,6 +838,10 @@ impl SessionActor {
         } else {
             admitted.adapter_id
         };
+        let from_inbox = !matches!(
+            source,
+            TurnSourceKind::Human | TurnSourceKind::AgentDelegationChat
+        );
         let invocation = FrozenTurnInvocation {
             turn_id: admitted.turn_id.0,
             requester_user_id: admitted.verified_requester.0,
@@ -693,6 +850,7 @@ impl SessionActor {
             adapter_id: effective_adapter_id,
             mcp_selection_digest: "default".to_string(),
             signed_intent_verified: admitted.signed_intent_verified,
+            from_inbox,
         };
         self.process_event_loop(KernelEvent::SubmitInput { invocation })
             .await;
@@ -701,34 +859,51 @@ impl SessionActor {
     async fn handle_control(&mut self, cmd: ControlCommand) -> bool {
         match cmd {
             ControlCommand::Cancel { pause_inbox, reply } => {
+                self.cancel_signal.store(true, Ordering::SeqCst);
                 self.abort_pending_prepare();
                 self.deps
                     .inbox
                     .set_inbox_paused(&self.opts.workspace_id, &self.opts.session_id, pause_inbox)
                     .log_warn_if_err("actor.set_inbox_paused");
-                self.process_event_loop(KernelEvent::CancelRequested { pause_inbox })
-                    .await;
+                self.process_event_loop(KernelEvent::CancelRequested {
+                    pause_inbox,
+                    marker: None,
+                })
+                .await;
                 self.flush_active_turn();
-                self.maybe_claim_from_durable_inbox().await;
-                reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+                if self.state.is_busy() {
+                    if matches!(self.state.phase, SessionPhase::Running(_))
+                        && self.cancel_drain_deadline_ms.is_none()
+                    {
+                        let drain_ms = u64::try_from(self.opts.cancel_drain_timeout.as_millis())
+                            .unwrap_or(DEFAULT_CANCEL_DRAIN_TIMEOUT_MS);
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        self.cancel_drain_deadline_ms = Some(now_ms.saturating_add(drain_ms));
+                    }
+                    self.pending_cancel_replies.push(reply);
+                } else {
+                    self.maybe_claim_from_durable_inbox().await;
+                    reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+                }
                 false
             }
             ControlCommand::ReplyPermission { decision, reply } => {
-                if let Some(buf) = &mut self.active_turn {
-                    for block in &mut buf.record.assistant_blocks {
-                        if let HistoryBlock::PermissionRequest {
-                            request_id,
-                            resolved_option_id,
-                            ..
-                        } = block
-                            && request_id == &decision.request_id
-                        {
-                            *resolved_option_id = decision.selected_option_id.clone();
-                            buf.dirty = true;
-                        }
-                    }
-                }
-                self.flush_active_turn();
+                let turn_id = active_turn_id_of_state(&self.state)
+                    .unwrap_or("")
+                    .to_string();
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .resolve_permission_outcome(
+                        &turn_id,
+                        "",
+                        &decision.request_id,
+                        None,
+                        &[],
+                        decision.selected_option_id.as_deref(),
+                        decision.cancelled,
+                        now_ms,
+                    )
+                    .await;
                 self.process_event_loop(KernelEvent::UserRepliedPermission {
                     request_id: decision.request_id,
                     selected_option_id: decision.selected_option_id,
@@ -750,17 +925,9 @@ impl SessionActor {
                 reply,
             } => {
                 let active_turn_id = self.active_or_retained_turn_id();
-                let cur = std::mem::replace(
-                    &mut self.state,
-                    SessionState::new(
-                        self.opts.session_id.0.clone(),
-                        self.opts.workspace_encrypted,
-                        self.opts.depth,
-                    ),
-                );
-                let (next_state, actions) = step(
-                    cur,
+                let (next_state, actions) = self.step_with_trace(
                     KernelEvent::RequestChildSessionCreate { child_session_id },
+                    "admit_child_delegation",
                 );
                 self.state = next_state;
 
@@ -787,9 +954,9 @@ impl SessionActor {
                 false
             }
             ControlCommand::Archive { reply } => {
+                self.cancel_signal.store(true, Ordering::SeqCst);
                 self.abort_pending_prepare();
-                self.process_event_loop(KernelEvent::CancelRequested { pause_inbox: true })
-                    .await;
+                self.process_event_loop(KernelEvent::ArchiveRequested).await;
                 self.flush_active_turn();
                 self.cleanup_resources();
                 if let Some((spec, native_sid)) = self.last_acp_archive_target.take() {
@@ -843,21 +1010,29 @@ impl SessionActor {
                 false
             }
             ControlCommand::Shutdown { reply } => {
+                self.cancel_signal.store(true, Ordering::SeqCst);
                 self.abort_pending_prepare();
-                self.process_event_loop(KernelEvent::CancelRequested { pause_inbox: false })
+                self.process_event_loop(KernelEvent::ShutdownRequested)
                     .await;
                 self.flush_active_turn();
                 self.cleanup_resources();
+                for r in self.pending_cancel_replies.drain(..) {
+                    r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                }
                 reply.send(()).log_trace_opaque("actor.shutdown_reply_send");
                 true
             }
         }
     }
 
-    async fn execute_steer(
+    fn step_with_trace(
         &mut self,
-        invocation: FrozenTurnInvocation,
-    ) -> PortResult<SteerVerdict> {
+        event: KernelEvent,
+        stage_label: &'static str,
+    ) -> (SessionState, Vec<KernelAction>) {
+        let phase_before = self.state.phase.name();
+        let turn_id_before = active_turn_id_of_state(&self.state).map(ToOwned::to_owned);
+        let t0 = self.deps.clock.now_monotonic_ms().as_u64();
         let cur = std::mem::replace(
             &mut self.state,
             SessionState::new(
@@ -866,38 +1041,80 @@ impl SessionActor {
                 self.opts.depth,
             ),
         );
-        let (next_state, actions) = step(cur, KernelEvent::RequestSteer { invocation });
+        let (next_state, actions) = step(cur, event);
+        let phase_after = next_state.phase.name();
+        let turn_id_after = active_turn_id_of_state(&next_state)
+            .map(ToOwned::to_owned)
+            .or(turn_id_before);
+        let duration_ms = self
+            .deps
+            .clock
+            .now_monotonic_ms()
+            .as_u64()
+            .saturating_sub(t0);
+        trace_kernel_step(
+            &self.opts.session_id.0,
+            turn_id_after.as_deref(),
+            phase_before,
+            phase_after,
+            stage_label,
+            "ok",
+            duration_ms,
+        );
+        (next_state, actions)
+    }
+
+    async fn execute_steer(
+        &mut self,
+        invocation: FrozenTurnInvocation,
+    ) -> PortResult<SteerVerdict> {
+        let (next_state, actions) =
+            self.step_with_trace(KernelEvent::RequestSteer { invocation }, "request_steer");
         self.state = next_state;
 
         let mut verdict = SteerVerdict::NotApplied;
         let mut follow_ups = VecDeque::new();
         for action in actions {
-            if let KernelAction::SendAgentSteer {
-                generation,
-                prompt_text,
-                ..
-            } = action
-            {
-                let res = match &self.live_agent {
-                    Some(slot) => slot.port.steer(&prompt_text),
-                    None => Ok(SteerVerdict::NotApplied),
-                };
-                let (v, outcome) = match res {
-                    Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
-                    Ok(SteerVerdict::NotApplied) => {
-                        (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
-                    }
-                    Ok(SteerVerdict::Unknown) | Err(_) => {
-                        (SteerVerdict::Unknown, SteerOutcome::Unknown)
-                    }
-                };
-                verdict = v;
-                follow_ups.push_back(KernelEvent::SteerVerdictReceived {
+            match action {
+                KernelAction::SendAgentSteer {
                     generation,
-                    outcome,
-                });
-            } else {
-                self.execute_single_action(action, &mut follow_ups).await;
+                    prompt_text,
+                    ..
+                } => {
+                    let res = match &self.live_agent {
+                        Some(slot) => slot.port.steer(&prompt_text),
+                        None => Ok(SteerVerdict::NotApplied),
+                    };
+                    let (v, outcome) = match res {
+                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
+                        Ok(SteerVerdict::NotApplied) => {
+                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
+                        }
+                        Ok(SteerVerdict::Unknown) | Err(_) => {
+                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
+                        }
+                    };
+                    verdict = v;
+                    follow_ups.push_back(KernelEvent::SteerVerdictReceived {
+                        generation,
+                        outcome,
+                    });
+                }
+                KernelAction::SteerRejected {
+                    steer_turn_id,
+                    reason,
+                } => {
+                    lody_telemetry::tracing::warn!(
+                        session_id = %self.opts.session_id.0,
+                        turn_id = %steer_turn_id,
+                        reason = reason,
+                        "steer rejected"
+                    );
+                    return Err(PortError::new(PortErrorKind::Conflict, reason));
+                }
+                other => {
+                    self.execute_single_action(other, &mut follow_ups).await;
+                }
             }
         }
         while let Some(ev) = follow_ups.pop_front() {
@@ -909,130 +1126,100 @@ impl SessionActor {
     async fn process_event_loop(&mut self, initial: KernelEvent) {
         let mut queue = VecDeque::from([initial]);
         while let Some(event) = queue.pop_front() {
-            if let KernelEvent::SubmitInput { invocation } = &event
-                && self
+            if let KernelEvent::SubmitInput { invocation } = &event {
+                let matches_active = self
                     .active_turn
+                    .lock()
                     .as_ref()
-                    .is_none_or(|b| b.record.turn_id.0 != invocation.turn_id)
-            {
-                let cat = match invocation.source {
-                    TurnSourceKind::DelegatedReceiptBatch => InboxCategory::DelegatedReceiptBatch,
-                    TurnSourceKind::Schedule => InboxCategory::Schedule,
-                    TurnSourceKind::HostAutomation => InboxCategory::Automation,
-                    _ => InboxCategory::Human,
-                };
-                self.deps
-                    .inbox
-                    .admit_turn(&AdmittedTurnInput {
-                        workspace_id: self.opts.workspace_id.clone(),
-                        session_id: self.opts.session_id.clone(),
-                        turn_id: TurnId(invocation.turn_id.clone()),
-                        category: cat,
-                        verified_requester: UserId(invocation.requester_user_id.clone()),
-                        prompt_text: invocation.prompt_text.clone(),
-                        adapter_id: invocation.adapter_id.clone(),
-                        custom_acp: self.opts.custom_acp.clone(),
-                        signed_intent_verified: invocation.signed_intent_verified,
-                        signature_hex: None,
-                    })
-                    .log_warn_if_err("actor.admit_turn");
-                let rec = HistoryTurnRecord {
-                    turn_id: TurnId(invocation.turn_id.clone()),
-                    author_user_id: Some(UserId(invocation.requester_user_id.clone())),
-                    user_prompt: invocation.prompt_text.clone(),
-                    assistant_blocks: Vec::new(),
-                    outcome: None,
-                };
-                self.deps
-                    .history
-                    .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
-                    .log_debug_if_err("actor.upsert_turn_record");
-                self.active_turn = Some(ActiveTurnBuffer {
-                    record: rec,
-                    dirty: false,
-                    unflushed_bytes: 0,
-                });
-                if check_user_turn_durable_or_unwired(
-                    &self.deps,
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    &TurnId(invocation.turn_id.clone()),
-                ) {
-                    self.state
-                        .durable_user_turn_ids
-                        .insert(invocation.turn_id.clone());
+                    .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
+                if !matches_active {
+                    self.admit_turn_record(invocation, false);
                 }
             }
 
             let prev_phase_was_idle = matches!(self.state.phase, SessionPhase::Idle { .. });
-            let cur = std::mem::replace(
-                &mut self.state,
-                SessionState::new(
-                    self.opts.session_id.0.clone(),
-                    self.opts.workspace_encrypted,
-                    self.opts.depth,
-                ),
-            );
-            let (next_state, actions) = step(cur, event);
+            let (next_state, actions) = self.step_with_trace(event, "kernel_event");
             self.state = next_state;
 
             if prev_phase_was_idle
                 && let SessionPhase::Preparing { invocation, .. } = &self.state.phase
-                && self
-                    .active_turn
-                    .as_ref()
-                    .is_none_or(|b| b.record.turn_id.0 != invocation.turn_id)
             {
-                let cat = match invocation.source {
-                    TurnSourceKind::DelegatedReceiptBatch => InboxCategory::DelegatedReceiptBatch,
-                    TurnSourceKind::Schedule => InboxCategory::Schedule,
-                    TurnSourceKind::HostAutomation => InboxCategory::Automation,
-                    _ => InboxCategory::Human,
-                };
-                self.deps
-                    .inbox
-                    .admit_turn(&AdmittedTurnInput {
-                        workspace_id: self.opts.workspace_id.clone(),
-                        session_id: self.opts.session_id.clone(),
-                        turn_id: TurnId(invocation.turn_id.clone()),
-                        category: cat,
-                        verified_requester: UserId(invocation.requester_user_id.clone()),
-                        prompt_text: invocation.prompt_text.clone(),
-                        adapter_id: invocation.adapter_id.clone(),
-                        custom_acp: self.opts.custom_acp.clone(),
-                        signed_intent_verified: invocation.signed_intent_verified,
-                        signature_hex: None,
-                    })
-                    .log_warn_if_err("actor.admit_turn");
-                let rec = HistoryTurnRecord {
-                    turn_id: TurnId(invocation.turn_id.clone()),
-                    author_user_id: Some(UserId(invocation.requester_user_id.clone())),
-                    user_prompt: invocation.prompt_text.clone(),
-                    assistant_blocks: Vec::new(),
-                    outcome: None,
-                };
-                self.deps
-                    .history
-                    .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
-                    .log_debug_if_err("actor.upsert_turn_record");
-                self.active_turn = Some(ActiveTurnBuffer {
-                    record: rec,
-                    dirty: false,
-                    unflushed_bytes: 0,
-                });
-                self.state
-                    .durable_user_turn_ids
-                    .insert(invocation.turn_id.clone());
-                if let SessionPhase::Preparing {
-                    user_turn_durable, ..
-                } = &mut self.state.phase
-                {
-                    *user_turn_durable = true;
+                let matches_active = self
+                    .active_turn
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
+                if !matches_active {
+                    let inv = invocation.clone();
+                    self.admit_turn_record(&inv, true);
                 }
             }
 
             for action in actions {
                 self.execute_single_action(action, &mut queue).await;
+            }
+        }
+    }
+
+    fn admit_turn_record(&mut self, invocation: &FrozenTurnInvocation, mark_durable: bool) {
+        self.cancel_signal.store(false, Ordering::SeqCst);
+        let cat = match invocation.source {
+            TurnSourceKind::DelegatedReceiptBatch => InboxCategory::DelegatedReceiptBatch,
+            TurnSourceKind::Schedule => InboxCategory::Schedule,
+            TurnSourceKind::HostAutomation => InboxCategory::Automation,
+            _ => InboxCategory::Human,
+        };
+        self.deps
+            .inbox
+            .admit_turn(&AdmittedTurnInput {
+                workspace_id: self.opts.workspace_id.clone(),
+                session_id: self.opts.session_id.clone(),
+                turn_id: TurnId(invocation.turn_id.clone()),
+                category: cat,
+                verified_requester: UserId(invocation.requester_user_id.clone()),
+                prompt_text: invocation.prompt_text.clone(),
+                adapter_id: invocation.adapter_id.clone(),
+                custom_acp: self.opts.custom_acp.clone(),
+                signed_intent_verified: invocation.signed_intent_verified,
+                signature_hex: None,
+            })
+            .log_warn_if_err("actor.admit_turn");
+        let rec = HistoryTurnRecord {
+            turn_id: TurnId(invocation.turn_id.clone()),
+            author_user_id: Some(UserId(invocation.requester_user_id.clone())),
+            user_prompt: invocation.prompt_text.clone(),
+            assistant_blocks: Vec::new(),
+            outcome: None,
+        };
+        self.deps
+            .history
+            .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
+            .log_debug_if_err("actor.upsert_turn_record");
+        {
+            let mut guard = self.active_turn.lock();
+            *guard = Some(BufferedPortTurn {
+                record: rec,
+                dirty: false,
+                unflushed_bytes: 0,
+            });
+        }
+        if mark_durable
+            || check_user_turn_durable_or_unwired(
+                &self.deps,
+                &self.opts.workspace_id,
+                &self.opts.session_id,
+                &TurnId(invocation.turn_id.clone()),
+            )
+        {
+            self.state
+                .durable_user_turn_ids
+                .insert(invocation.turn_id.clone());
+            if mark_durable
+                && let SessionPhase::Preparing {
+                    user_turn_durable, ..
+                } = &mut self.state.phase
+            {
+                *user_turn_durable = true;
             }
         }
     }
@@ -1093,6 +1280,15 @@ impl SessionActor {
         follow_ups: &mut VecDeque<KernelEvent>,
     ) {
         match action {
+            KernelAction::InputRejected { turn_id, outcome } => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    turn_id = %turn_id,
+                    outcome = ?outcome,
+                    "session input rejected"
+                );
+            }
             KernelAction::PrepareNewAgent {
                 adapter_id,
                 mcp_selection_digest,
@@ -1127,10 +1323,12 @@ impl SessionActor {
                 };
                 let spec_for_launch = spec.clone();
                 let active_generation = Arc::new(AtomicU64::new(generation.0));
+                let prompt_in_flight = Arc::new(AtomicBool::new(false));
                 let sink = Arc::new(ActorAcpSink {
                     event_tx: self.event_tx.clone(),
                     active_generation: Arc::clone(&active_generation),
                     clock: Arc::clone(&self.deps.clock),
+                    prompt_in_flight,
                 });
                 let sem = Arc::clone(&self.acp_start_semaphore);
                 let deps = Arc::clone(&self.deps);
@@ -1194,6 +1392,25 @@ impl SessionActor {
                         .log_debug_if_err("actor.retire_agent_terminate");
                 }
             }
+            KernelAction::PublishRunningPresence { reason } => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    reason = ?reason,
+                    "actor.publish_running_presence"
+                );
+                let turn_id = active_turn_id_of_state(&self.state)
+                    .unwrap_or("")
+                    .to_string();
+                self.history_sink
+                    .mark_turn_processing(&turn_id, "", 0, "", None)
+                    .await;
+            }
+            KernelAction::ClearRunningPresence => {
+                self.history_sink
+                    .set_idle_meta_and_presence(self.deps.clock.now_epoch_ms().as_u64(), false)
+                    .await;
+            }
             KernelAction::StartAgentPrompt {
                 turn_id,
                 prompt_text,
@@ -1217,37 +1434,36 @@ impl SessionActor {
                         SubmissionStage::Submitted,
                     )
                     .log_warn_if_err("actor.mark_submitted");
-                if let Some(slot) = &self.live_agent
-                    && let Err(err) = slot.port.send_prompt(&prompt_text)
-                {
-                    follow_ups.push_back(KernelEvent::AgentCrashed {
-                        generation,
-                        code: err.message,
-                    });
+                if let Some(slot) = &self.live_agent {
+                    slot.prompt_in_flight.store(true, Ordering::SeqCst);
+                    if let Err(err) = slot.port.send_prompt(&prompt_text) {
+                        slot.prompt_in_flight.store(false, Ordering::SeqCst);
+                        let can_retry = matches!(
+                            &self.state.phase,
+                            SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
+                        );
+                        if can_retry {
+                            follow_ups.push_back(KernelEvent::AgentDisconnectedBeforeEvents {
+                                generation,
+                            });
+                        } else {
+                            follow_ups.push_back(KernelEvent::AgentCrashed {
+                                generation,
+                                code: err.message,
+                            });
+                        }
+                    }
                 }
             }
             KernelAction::AppendAssistantOutput { turn_id, text } => {
-                let should_flush = if let Some(buf) = &mut self.active_turn
-                    && buf.record.turn_id.0 == turn_id
-                {
-                    buf.unflushed_bytes += text.len();
-                    if let Some(HistoryBlock::Text { text: prev }) =
-                        buf.record.assistant_blocks.last_mut()
-                    {
-                        prev.push_str(&text);
-                    } else {
-                        buf.record
-                            .assistant_blocks
-                            .push(HistoryBlock::Text { text });
-                    }
-                    buf.dirty = true;
-                    buf.unflushed_bytes >= STREAM_FLUSH_BYTES
-                } else {
-                    false
-                };
-                if should_flush {
-                    self.flush_active_turn();
-                }
+                self.history_sink
+                    .append_assistant_text(&turn_id, "", &text)
+                    .await;
+            }
+            KernelAction::AppendAssistantThought { turn_id, text } => {
+                self.history_sink
+                    .append_assistant_thought(&turn_id, "", &text)
+                    .await;
             }
             KernelAction::RecordToolStatus {
                 turn_id,
@@ -1255,49 +1471,67 @@ impl SessionActor {
                 title,
                 status,
             } => {
-                if let Some(buf) = &mut self.active_turn
-                    && buf.record.turn_id.0 == turn_id
-                {
-                    if let Some(HistoryBlock::ToolCall {
-                        status: existing_status,
-                        ..
-                    }) = buf.record.assistant_blocks.iter_mut().find(|b| {
-                        matches!(b, HistoryBlock::ToolCall { tool_call_id: id, .. } if id == &tool_call_id)
-                    }) {
-                        *existing_status = status;
-                    } else {
-                        buf.record.assistant_blocks.push(HistoryBlock::ToolCall {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .upsert_tool_status(&turn_id, "", &tool_call_id, &title, &status, now_ms)
+                    .await;
+            }
+            KernelAction::RecordToolCallDetail {
+                turn_id,
+                tool_call_id,
+                title,
+                status,
+                kind,
+                raw_input,
+                raw_output,
+                content,
+            } => {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .upsert_tool_detail(
+                        &turn_id,
+                        "",
+                        ToolCallDetailInput {
                             tool_call_id,
                             title,
                             status,
-                        });
-                    }
-                    buf.dirty = true;
-                }
+                            kind,
+                            raw_input,
+                            raw_output,
+                            content,
+                            now_ms,
+                        },
+                    )
+                    .await;
+            }
+            KernelAction::RecordPlanUpdate { turn_id, entries } => {
+                self.history_sink.upsert_plan(&turn_id, "", entries).await;
             }
             KernelAction::PublishPermissionPrompt {
                 turn_id,
                 request_id,
                 tool_call_id,
+                deadline_ms: _,
             } => {
                 emit_parity_event(&ParityTraceEvent::PermissionRequested {
                     workspace_id: self.opts.workspace_id.0.clone(),
                     session_id: self.opts.session_id.0.clone(),
                     request_id: request_id.clone(),
                 });
-                if let Some(buf) = &mut self.active_turn
-                    && buf.record.turn_id.0 == turn_id
-                {
-                    buf.record
-                        .assistant_blocks
-                        .push(HistoryBlock::PermissionRequest {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .publish_permission_prompt(
+                        &turn_id,
+                        "",
+                        PermissionPromptInput {
                             request_id,
                             tool_call_id,
-                            resolved_option_id: None,
-                        });
-                    buf.dirty = true;
-                }
-                self.flush_active_turn();
+                            title: None,
+                            options: Vec::new(),
+                            now_ms,
+                        },
+                    )
+                    .await;
             }
             KernelAction::ForwardPermissionReply {
                 request_id,
@@ -1324,6 +1558,41 @@ impl SessionActor {
                         .log_warn_if_err("actor.reply_permission");
                 }
             }
+            KernelAction::CancelPendingPermission {
+                turn_id,
+                request_id,
+                ..
+            } => {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.history_sink
+                    .resolve_permission_outcome(
+                        &turn_id,
+                        "",
+                        &request_id,
+                        None,
+                        &[],
+                        None,
+                        true,
+                        now_ms,
+                    )
+                    .await;
+                emit_parity_event(&ParityTraceEvent::PermissionResolved {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    request_id: request_id.clone(),
+                    option_id: "cancelled".to_string(),
+                });
+                if let Some(slot) = &self.live_agent {
+                    slot.port
+                        .reply_permission(&PermissionDecision {
+                            request_id,
+                            selected_option_id: None,
+                            cancelled: true,
+                            notes: None,
+                        })
+                        .log_warn_if_err("actor.cancel_pending_permission");
+                }
+            }
             KernelAction::InterruptAgent { .. } => {
                 if let Some(slot) = &self.live_agent {
                     slot.port
@@ -1331,16 +1600,24 @@ impl SessionActor {
                         .log_debug_if_err("actor.interrupt_agent");
                 }
             }
+            KernelAction::PersistEarlyCancelOutcome { turn_id, .. } => {
+                self.history_sink
+                    .persist_user_turn_outcome(&turn_id, "canceled", false)
+                    .await;
+            }
             KernelAction::BeginSettling {
                 turn_id,
                 generation,
-                ..
+                reason,
+                outcome,
+                mut finalization_ctx,
             } => {
-                let deps = Arc::clone(&self.deps);
-                let workspace_id = self.opts.workspace_id.clone();
-                let session_id = self.opts.session_id.clone();
+                self.cancel_drain_deadline_ms = None;
+                finalization_ctx.is_delegated_child = self.opts.parent_delegation.is_some();
+                finalization_ctx.has_worktree_or_project = self.current_workdir().is_some();
+
                 let workdir = self.current_workdir();
-                let scope = match &self.worktree_lease {
+                let diff_scope = match &self.worktree_lease {
                     Some(lease) => DiffCaptureScope::WorktreeBranch {
                         base_branch: lease
                             .base_branch
@@ -1349,89 +1626,118 @@ impl SessionActor {
                     },
                     None => DiffCaptureScope::UncommittedOnly,
                 };
-                let timeout_dur = self.opts.settling_timeout;
-                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                let res = tokio::time::timeout(timeout_dur, async move {
-                    if let Some(dir) = workdir
-                        && let Some(cap_res) = tokio::task::spawn_blocking(move || {
-                            deps.diff_store.capture_turn_snapshot(
-                                &workspace_id,
-                                &session_id,
-                                &TurnId(turn_id),
-                                &dir,
-                                &scope,
-                                now_ms,
-                            )
-                        })
-                        .await
-                        .warn_on_err("actor.diff_capture_join")
-                    {
-                        cap_res.log_debug_if_err("actor.diff_capture_snapshot");
-                    }
-                })
-                .await;
-                match res {
-                    Ok(()) => follow_ups.push_back(KernelEvent::SettlingCompleted { generation }),
-                    Err(_) => follow_ups.push_back(KernelEvent::SettlingTimedOut { generation }),
-                }
-            }
-            KernelAction::FinalizeTurn { turn_id, reason } => {
-                let outcome = match &reason {
-                    TurnTerminalReason::Completed => TurnTerminalOutcome::Finished,
-                    TurnTerminalReason::Canceled => TurnTerminalOutcome::Canceled,
-                    TurnTerminalReason::AgentFailed { .. }
-                    | TurnTerminalReason::SilentNoOutput
-                    | TurnTerminalReason::StartupInterruptedUnknown => TurnTerminalOutcome::Failed,
+                let error_text = match &reason {
+                    TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
+                    _ => None,
                 };
-                emit_parity_event(&ParityTraceEvent::TurnFinished {
-                    workspace_id: self.opts.workspace_id.0.clone(),
-                    session_id: self.opts.session_id.0.clone(),
-                    turn_id: turn_id.clone(),
-                    outcome: format!("{outcome:?}").to_ascii_lowercase(),
-                });
-                if let Some(buf) = &mut self.active_turn
-                    && buf.record.turn_id.0 == turn_id
-                {
-                    buf.record.outcome = Some(outcome);
-                    buf.dirty = true;
+                let budgets = FinalizationStageBudgets {
+                    diff_capture: self.opts.settling_timeout,
+                    drain_acp: self.opts.cancel_drain_timeout,
+                    ..Default::default()
+                };
+
+                let has_native_bg = finalization_ctx.has_native_background_work;
+                let sink_ref: &dyn SessionHistorySink = self.history_sink.as_ref();
+                drop(
+                    run_finalization_pipeline(
+                        FinalizationRunnerInput {
+                            workspace_id: &self.opts.workspace_id,
+                            session_id: &self.opts.session_id.0,
+                            turn_id: &turn_id,
+                            assistant_id: "",
+                            outcome,
+                            reason: &reason,
+                            finalization_ctx,
+                            error_text,
+                            workdir,
+                            diff_scope,
+                            diff_store: &self.deps.diff_store,
+                            clock: &self.deps.clock,
+                            sink: sink_ref,
+                            cancel_signal: Some(&self.cancel_signal),
+                            phase_before: "settling",
+                            phase_after: "idle",
+                            budgets,
+                        },
+                        FinalizationHooks::default(),
+                    )
+                    .await,
+                );
+                if has_native_bg && outcome == TurnOutcome::Completed {
+                    self.pending_native_work = Some(PendingNativeWork { outcome, reason });
                 }
+                follow_ups.push_back(KernelEvent::SettlingCompleted { generation });
+            }
+            KernelAction::FinalizeTurn {
+                turn_id,
+                reason,
+                outcome,
+            } => {
                 if self.flush_active_turn() {
                     self.deps
                         .inbox
                         .update_submission_stage(
                             &self.opts.workspace_id,
                             &self.opts.session_id,
-                            &TurnId(turn_id.clone()),
+                            &TurnId(turn_id),
                             SubmissionStage::Settled,
                         )
                         .log_warn_if_err("actor.mark_settled");
-                    self.notify_parent_if_delegated(outcome, &reason);
+                    let defer_for_native = self
+                        .pending_native_work
+                        .as_ref()
+                        .is_some_and(|w| w.outcome == TurnOutcome::Completed);
+                    if !defer_for_native {
+                        self.notify_parent_if_delegated(outcome, &reason);
+                    }
                 }
                 if let Some(wake) = &self.opts.supervisor_wake {
                     wake.notify_one();
                 }
             }
-            KernelAction::PublishRunningPresence { .. }
-            | KernelAction::ClearRunningPresence
-            | KernelAction::CancelPendingPermission { .. }
-            | KernelAction::SendAgentSteer { .. }
+            KernelAction::CompleteNativeBackgroundWork {
+                turn_id,
+                interrupted,
+            } => {
+                if let Some(pending) = self.pending_native_work.take() {
+                    if interrupted {
+                        self.history_sink
+                            .record_chat_failed_notice(
+                                &turn_id,
+                                "",
+                                &format!("native-work-interrupted-{turn_id}"),
+                                "native_work_interrupted",
+                                "Background agent work ended before returning to idle; result is unknown.",
+                            )
+                            .await;
+                        self.notify_parent_if_delegated(
+                            TurnOutcome::Interrupted,
+                            &TurnTerminalReason::StartupInterruptedUnknown,
+                        );
+                    } else {
+                        self.notify_parent_if_delegated(pending.outcome, &pending.reason);
+                    }
+                }
+            }
+            KernelAction::PersistSessionRuntimeConfig {
+                available_commands,
+                config_options,
+            } => {
+                self.history_sink
+                    .persist_runtime_config(available_commands, config_options)
+                    .await;
+            }
+            KernelAction::SendAgentSteer { .. }
             | KernelAction::SteerRejected { .. }
-            | KernelAction::InputRejected { .. }
-            | KernelAction::PrepareEditAndResendFork { .. }
             | KernelAction::ChildSessionAdmitted { .. }
             | KernelAction::ChildSessionRejected { .. } => {}
         }
     }
 
-    fn notify_parent_if_delegated(
-        &self,
-        outcome: TurnTerminalOutcome,
-        reason: &TurnTerminalReason,
-    ) {
+    fn notify_parent_if_delegated(&self, outcome: TurnOutcome, reason: &TurnTerminalReason) {
         let Some(target) = &self.opts.parent_delegation else {
             return;
         };
-        let succeeded = matches!(outcome, TurnTerminalOutcome::Finished);
         let fallback = match reason {
             TurnTerminalReason::Completed => "completed".to_string(),
             TurnTerminalReason::Canceled => "canceled".to_string(),
@@ -1439,9 +1745,21 @@ impl SessionActor {
             TurnTerminalReason::SilentNoOutput => "failed: silent_no_output".to_string(),
             TurnTerminalReason::StartupInterruptedUnknown => "failed: interrupted".to_string(),
         };
-        let summary_preview = match &self.active_turn {
-            Some(buf) => extract_turn_summary_preview(&buf.record, &fallback),
-            None => fallback,
+        let summary_preview = {
+            let guard = self.active_turn.lock();
+            match &*guard {
+                Some(buf) => extract_turn_summary_preview(&buf.record, &fallback),
+                None => fallback,
+            }
+        };
+        let Some(receipt) = plan_delegated_receipt(
+            &target.parent_session_id.0,
+            &target.operation_id,
+            &self.opts.session_id.0,
+            outcome,
+            &summary_preview,
+        ) else {
+            return;
         };
         let requester_id = if self.state.default_requester_user_id.is_empty() {
             "local-host".to_string()
@@ -1455,26 +1773,21 @@ impl SessionActor {
                 workspace_id: self.opts.workspace_id.clone(),
                 parent_session_id: target.parent_session_id.clone(),
                 user_id: UserId(requester_id),
-                operation_id: target.operation_id.clone(),
+                operation_id: receipt.operation_id.clone(),
                 child_session_id: self.opts.session_id.clone(),
                 source_turn_id: target.source_turn_id.clone(),
                 chain_depth: self.opts.depth,
-                succeeded,
-                summary_preview: summary_preview.clone(),
+                succeeded: receipt.succeeded,
+                summary_preview: receipt.summary_preview.clone(),
             })
             .unwrap_or(true);
 
         if recorded {
             let parent_handle = target.parent_handle.clone();
-            let receipt = DelegatedReceipt {
-                operation_id: target.operation_id.clone(),
-                child_session_id: self.opts.session_id.0.clone(),
-                summary_preview,
-                succeeded,
-            };
+            let outbound: DelegatedReceipt = receipt;
             tokio::spawn(async move {
                 parent_handle
-                    .send_event(KernelEvent::EnqueueDelegationReceipt { receipt })
+                    .send_event(KernelEvent::EnqueueDelegationReceipt { receipt: outbound })
                     .await
                     .log_warn_if_err("actor.send_delegation_receipt");
             });
