@@ -3,10 +3,12 @@
 
 use crate::types::{MobileClientError, MobileClientEvent, MobileExternalDocUpdate};
 use async_trait::async_trait;
-use lody_client::{ClientHostBridge, PasskeyAssertionPort};
+use lody_client::{ClientHostBridge, HostBridgeKekAdapter, KekCustodyPort, PasskeyAssertionPort};
 use lody_core::ServerId;
-use lody_ports::PortResult;
+use lody_ports::{PortError, PortResult};
+use loro_e2ee::{KekCustody, KekError, WrappedKekBlob};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Host authentication token callback implemented by iOS / Android shells.
 #[uniffi::export(callback_interface)]
@@ -102,19 +104,157 @@ impl PasskeyAssertionPort for PasskeyBridgeAdapter {
     }
 }
 
+/// Internal adapter exposing [`MobileKekCustodyBridge`] through [`KekCustodyPort`]
+/// without ever logging or retaining raw KEK material in plaintext.
+pub(crate) struct MobileKekCustodyAdapter {
+    inner: Arc<dyn MobileKekCustodyBridge>,
+}
+
+impl MobileKekCustodyAdapter {
+    pub(crate) fn new(inner: Arc<dyn MobileKekCustodyBridge>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl KekCustodyPort for MobileKekCustodyAdapter {
+    async fn load_kek(&self, _namespace: &str, _key_id: &str) -> PortResult<Option<Vec<u8>>> {
+        Err(PortError::capability_unavailable("mobile_raw_kek_storage"))
+    }
+
+    async fn store_kek(
+        &self,
+        _namespace: &str,
+        _key_id: &str,
+        _wrapped_kek: &[u8],
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("mobile_raw_kek_storage"))
+    }
+
+    async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
+        self.inner
+            .delete_kek(namespace.to_string(), key_id.to_string())
+            .map_err(Into::into)
+    }
+
+    async fn wrap_kek(
+        &self,
+        namespace: &str,
+        key_id: &str,
+        plaintext_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        let mut owned = Zeroizing::new(plaintext_kek.to_vec());
+        let wrapped = self
+            .inner
+            .wrap_kek(
+                namespace.to_string(),
+                key_id.to_string(),
+                std::mem::take(&mut *owned),
+            )
+            .map_err(PortError::from)?;
+        Ok(Some(wrapped))
+    }
+
+    async fn unwrap_kek(
+        &self,
+        namespace: &str,
+        key_id: &str,
+        wrapped_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        let unwrapped = self
+            .inner
+            .unwrap_kek(
+                namespace.to_string(),
+                key_id.to_string(),
+                wrapped_kek.to_vec(),
+            )
+            .map_err(PortError::from)?;
+        Ok(Some(unwrapped))
+    }
+}
+
+struct SingleKekHostBridge {
+    adapter: MobileKekCustodyAdapter,
+}
+
+#[async_trait]
+impl ClientHostBridge for SingleKekHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
+    fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+        Some(&self.adapter)
+    }
+}
+
+/// Public [`loro_e2ee::KekCustody`] adapter backed directly by [`MobileKekCustodyBridge`],
+/// binding `aad` (`CustodyScope` + `device_id`) via [`HostBridgeKekAdapter`].
+pub struct MobileLoroKekCustody {
+    inner: HostBridgeKekAdapter,
+}
+
+impl MobileLoroKekCustody {
+    /// Wraps `bridge` scoped to `namespace` as a [`loro_e2ee::KekCustody`] provider.
+    pub fn new(
+        bridge: Arc<dyn MobileKekCustodyBridge>,
+        namespace: impl Into<String>,
+        provider_id: impl Into<String>,
+    ) -> Self {
+        let host = Arc::new(SingleKekHostBridge {
+            adapter: MobileKekCustodyAdapter::new(bridge),
+        });
+        Self {
+            inner: HostBridgeKekAdapter::new(host, namespace, provider_id),
+        }
+    }
+}
+
+#[async_trait]
+impl KekCustody for MobileLoroKekCustody {
+    fn provider_id(&self) -> &str {
+        self.inner.provider_id()
+    }
+
+    async fn wrap_kek(
+        &self,
+        key_id: &str,
+        aad: &[u8],
+        plaintext_dek: &[u8; 32],
+    ) -> Result<WrappedKekBlob, KekError> {
+        self.inner.wrap_kek(key_id, aad, plaintext_dek).await
+    }
+
+    async fn unwrap_kek(
+        &self,
+        key_id: &str,
+        aad: &[u8],
+        blob: &WrappedKekBlob,
+    ) -> Result<Zeroizing<[u8; 32]>, KekError> {
+        self.inner.unwrap_kek(key_id, aad, blob).await
+    }
+
+    async fn delete_kek(&self, key_id: &str) -> Result<(), KekError> {
+        self.inner.delete_kek(key_id).await
+    }
+}
+
 /// Internal adapter implementing [`ClientHostBridge`] over UniFFI callback interfaces.
 pub(crate) struct MobileHostBridgeAdapter {
     auth_bridge: Arc<dyn MobileAuthBridge>,
+    kek_adapter: Option<MobileKekCustodyAdapter>,
     passkey_adapter: Option<PasskeyBridgeAdapter>,
 }
 
 impl MobileHostBridgeAdapter {
     pub(crate) fn new(
         auth_bridge: Arc<dyn MobileAuthBridge>,
+        kek_bridge: Option<Arc<dyn MobileKekCustodyBridge>>,
         passkey_bridge: Option<Arc<dyn MobilePasskeyBridge>>,
     ) -> Self {
         Self {
             auth_bridge,
+            kek_adapter: kek_bridge.map(MobileKekCustodyAdapter::new),
             passkey_adapter: passkey_bridge.map(|inner| PasskeyBridgeAdapter { inner }),
         }
     }
@@ -126,6 +266,12 @@ impl ClientHostBridge for MobileHostBridgeAdapter {
         self.auth_bridge
             .current_auth_token(server_id.as_str().to_string())
             .map_err(Into::into)
+    }
+
+    fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+        self.kek_adapter
+            .as_ref()
+            .map(|adapter| adapter as &dyn KekCustodyPort)
     }
 
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {

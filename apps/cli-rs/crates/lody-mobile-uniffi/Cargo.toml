@@ -17,6 +17,7 @@ required-features = ["bindgen-cli"]
 
 [features]
 bindgen-cli = ["uniffi/cli"]
+sqlite-store = ["loro-e2ee/sqlite", "lody-client/sqlite-store"]
 
 [dependencies]
 async-trait.workspace = true
@@ -24,11 +25,13 @@ lody-client.workspace = true
 lody-core.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+loro-e2ee.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uniffi.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 loro-repo-client.workspace = true

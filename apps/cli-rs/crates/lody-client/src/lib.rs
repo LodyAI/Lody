@@ -8,6 +8,8 @@ pub mod auth;
 mod commands;
 pub mod doc_bridge;
 pub mod e2ee;
+pub mod e2ee_adapter;
+pub mod e2ee_runtime;
 mod error;
 mod event_bus;
 pub mod host_bridge;
@@ -19,7 +21,13 @@ pub mod today;
 
 pub use auth::LodyAuthTokenProvider;
 pub use doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
-pub use e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
+pub use e2ee::{
+    ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
+    E2EE_REASON_PAIRING, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
+    E2EE_REASON_UPGRADE_REQUIRED, PlaintextStubE2eeEngine,
+};
+pub use e2ee_adapter::{ClockPortE2eeClock, ControlBackendE2eeAdapter, HostBridgeKekAdapter};
+pub use e2ee_runtime::{LoroE2eeRuntimeEngine, encode_key_bundle_cbor};
 pub use host_bridge::{ClientHostBridge, KekCustodyPort, PasskeyAssertionPort};
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,

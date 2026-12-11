@@ -1819,31 +1819,51 @@ async fn execute_e2ee(
     workspace_id: WorkspaceId,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    if is_forbidden_zero_key_action(action) {
+    if action != "rewrap_kek" && is_forbidden_zero_key_action(action) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             format!("e2ee action '{action}' is forbidden on zero-key client"),
         ));
     }
     match action {
-        "status" => {
-            let mode = runtime.e2ee_engine().workspace_security_mode(&workspace_id);
-            json_reply(json!({
-                "workspaceId": workspace_id.0,
-                "securityMode": mode,
-            }))
-        }
         "pin_security_mode" => {
             let mode = parse_security_mode(&payload)?;
             runtime.pin_workspace_mode(&workspace_id, &mode)?;
             Ok(ClientReply::Accepted)
         }
-        _ => {
-            let mode = runtime.e2ee_engine().workspace_security_mode(&workspace_id);
-            if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
-                drop(runtime.enforce_workspace_gate(&workspace_id).await?);
+        "status" => {
+            match runtime
+                .e2ee_engine()
+                .execute_e2ee_command(&workspace_id, action, payload)
+                .await
+            {
+                Ok(reply) => Ok(reply),
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                    let mode = runtime.e2ee_engine().workspace_security_mode(&workspace_id);
+                    json_reply(json!({
+                        "workspaceId": workspace_id.0,
+                        "securityMode": mode,
+                    }))
+                }
+                Err(err) => Err(err),
             }
-            Err(PortError::capability_unavailable("e2ee_engine"))
+        }
+        _ => {
+            match runtime
+                .e2ee_engine()
+                .execute_e2ee_command(&workspace_id, action, payload)
+                .await
+            {
+                Ok(reply) => Ok(reply),
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                    let mode = runtime.e2ee_engine().workspace_security_mode(&workspace_id);
+                    if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+                        drop(runtime.enforce_workspace_gate(&workspace_id).await?);
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            }
         }
     }
 }
@@ -2154,7 +2174,7 @@ async fn execute_client_meta(
             "active": runtime.is_foreground_active(),
             "activeWorkspace": runtime.active_workspace(),
             "ready": runtime.is_started(),
-            "e2eeMode": "plaintext_stub",
+            "e2eeMode": runtime.e2ee_engine().engine_mode_name(),
         })),
         "set_foreground_active" => {
             let active = payload
