@@ -13,6 +13,30 @@ pub trait KekCustodyPort: Send + Sync {
 
     /// Deletes a stored KEK blob scoped to `(namespace, key_id)`.
     async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()>;
+
+    /// Optional native key-wrapping operation (e.g. mobile Keychain / Keystore).
+    ///
+    /// Returns `Ok(None)` when the host bridge only implements `load_kek`/`store_kek`.
+    async fn wrap_kek(
+        &self,
+        _namespace: &str,
+        _key_id: &str,
+        _plaintext_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Optional native key-unwrapping operation (e.g. mobile Keychain / Keystore).
+    ///
+    /// Returns `Ok(None)` when the host bridge only implements `load_kek`/`store_kek`.
+    async fn unwrap_kek(
+        &self,
+        _namespace: &str,
+        _key_id: &str,
+        _wrapped_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 /// Platform WebAuthn / Passkey assertion bridge used for E2EE recovery vaults.

@@ -51,6 +51,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2473,16 +2474,22 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "chacha20poly1305 0.10.1",
  "chrono",
+ "getrandom 0.3.4",
+ "hex",
  "lody-core",
  "lody-ports",
  "lody-telemetry",
  "loro",
+ "loro-e2ee",
+ "loro-e2ee-core",
  "loro-repo-client",
  "parking_lot",
  "percent-encoding",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
@@ -2592,12 +2599,14 @@ dependencies = [
  "lody-core",
  "lody-ports",
  "lody-telemetry",
+ "loro-e2ee",
  "loro-repo-client",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "uniffi",
+ "zeroize",
 ]
 
 [[package]]
@@ -2794,17 +2803,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "loro-e2ee"
+version = "0.2.0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=2aaf444071f6c656097529fc6ce8d2fa5ae96e4a#2aaf444071f6c656097529fc6ce8d2fa5ae96e4a"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chacha20poly1305 0.11.0",
+ "getrandom 0.4.3",
+ "loro-e2ee-core",
+ "loro-repo-client",
+ "loro-repo-types 0.2.0",
+ "rand_core 0.10.1",
+ "rusqlite",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "loro-e2ee-core"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+source = "git+https://github.com/loro-dev/loro-repo?rev=2aaf444071f6c656097529fc6ce8d2fa5ae96e4a#2aaf444071f6c656097529fc6ce8d2fa5ae96e4a"
 dependencies = [
+ "aes-gcm",
  "argon2",
+ "chacha20poly1305 0.11.0",
+ "curve25519-dalek 5.1.0",
  "ed25519-dalek 3.0.0",
  "hkdf 0.13.0",
  "hpke",
  "ml-dsa",
  "p384",
  "sha2 0.11.1",
+ "unicode-normalization",
  "x-wing",
  "zeroize",
 ]
@@ -2870,7 +2903,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+source = "git+https://github.com/loro-dev/loro-repo?rev=2aaf444071f6c656097529fc6ce8d2fa5ae96e4a#2aaf444071f6c656097529fc6ce8d2fa5ae96e4a"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -2908,7 +2941,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-client"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+source = "git+https://github.com/loro-dev/loro-repo?rev=2aaf444071f6c656097529fc6ce8d2fa5ae96e4a#2aaf444071f6c656097529fc6ce8d2fa5ae96e4a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2978,7 +3011,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-ports"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+source = "git+https://github.com/loro-dev/loro-repo?rev=2aaf444071f6c656097529fc6ce8d2fa5ae96e4a#2aaf444071f6c656097529fc6ce8d2fa5ae96e4a"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3011,7 +3044,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-types"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=843228334db33902a2e11161a13601fd6f70e3ec#843228334db33902a2e11161a13601fd6f70e3ec"
+source = "git+https://github.com/loro-dev/loro-repo?rev=2aaf444071f6c656097529fc6ce8d2fa5ae96e4a#2aaf444071f6c656097529fc6ce8d2fa5ae96e4a"
 dependencies = [
  "loro-json-patch 0.2.0",
  "loro-repo-ports 0.2.0",
@@ -5319,6 +5352,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-width"

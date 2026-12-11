@@ -1,7 +1,24 @@
+use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+/// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 3 (`upgrade_required`).
+pub const E2EE_REASON_UPGRADE_REQUIRED: &str = "upgrade_required:";
+/// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 5 (`pending_wipe`).
+pub const E2EE_REASON_PENDING_WIPE: &str = "pending_wipe:";
+/// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 5 (`revoked`).
+pub const E2EE_REASON_REVOKED: &str = "revoked:";
+/// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 2 (`sealing_held`).
+pub const E2EE_REASON_SEALING_HELD: &str = "sealing_held:";
+/// Canonical `E2eeState::PinRejected.reason` prefix for Pairing (`pairing`).
+pub const E2EE_REASON_PAIRING: &str = "pairing:";
+/// Canonical `E2eeState::PinRejected.reason` prefix for Pairing approval (`awaiting_approval`).
+pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
+/// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
+pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
 
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
@@ -36,6 +53,24 @@ pub trait ClientE2eeEngine: Send + Sync {
         workspace_id: &WorkspaceId,
         payload: &[u8],
     ) -> PortResult<Vec<u8>>;
+
+    /// Machine-readable engine identifier (`"plaintext_stub"` or `"loro_e2ee"`).
+    fn engine_mode_name(&self) -> &'static str {
+        "plaintext_stub"
+    }
+
+    /// Registers a callback invoked whenever E2EE state transitions occur.
+    fn attach_event_sink(&self, _sink: Arc<dyn Fn(E2eeState) + Send + Sync>) {}
+
+    /// Executes a workspace-scoped E2EE command (`ClientCommand::E2ee`).
+    async fn execute_e2ee_command(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _action: &str,
+        _payload: Value,
+    ) -> PortResult<ClientReply> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
 }
 
 /// Plaintext-only stub implementation of [`ClientE2eeEngine`] for Phase 1

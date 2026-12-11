@@ -7,7 +7,8 @@ pub mod today;
 pub mod types;
 
 pub use callbacks::{
-    MobileAuthBridge, MobileEventListener, MobileKekCustodyBridge, MobilePasskeyBridge,
+    MobileAuthBridge, MobileEventListener, MobileKekCustodyBridge, MobileLoroKekCustody,
+    MobilePasskeyBridge,
 };
 pub use command_json::{
     MOBILE_JSON_SCHEMA_VERSION, MobileJsonCommandEnvelope, MobileJsonReplyEnvelope,
@@ -161,11 +162,59 @@ impl MobileLodyClient {
         &self,
         port: Arc<dyn LodyClientPort>,
     ) -> Result<(), MobileClientError> {
-        let mut guard = self
-            .client_port
-            .write()
-            .map_err(|_| MobileClientError::internal("client port lock poisoned"))?;
-        *guard = Some(port);
+        {
+            let mut guard = self
+                .client_port
+                .write()
+                .map_err(|_| MobileClientError::internal("client port lock poisoned"))?;
+            *guard = Some(Arc::clone(&port));
+        }
+        self.spawn_event_forwarder_if_started(&port)
+    }
+
+    fn spawn_event_forwarder_if_started(
+        &self,
+        port: &Arc<dyn LodyClientPort>,
+    ) -> Result<(), MobileClientError> {
+        let listener = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
+            state
+                .bridges
+                .as_ref()
+                .map(|bridges| Arc::clone(&bridges.event_listener))
+        };
+        let Some(listener_for_task) = listener else {
+            return Ok(());
+        };
+        let mut rx = self.tokio_runtime.block_on(port.subscribe_events())?;
+        let task = self.tokio_runtime.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        listener_for_task.on_client_event(event.into());
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "mobile client event listener lagged behind broadcast stream"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
+        if let Some(prev) = state.event_forwarder.replace(task) {
+            prev.abort();
+        }
         Ok(())
     }
 
@@ -203,6 +252,42 @@ impl MobileLodyClient {
             .read()
             .map_err(|_| MobileClientError::internal("client port lock poisoned"))?;
         Ok(guard.as_ref().map(Arc::clone))
+    }
+
+    pub(crate) fn check_inbound_gate(
+        &self,
+        ws_id: &WorkspaceId,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, MobileClientError> {
+        if let Some(port) = self.attached_port()?
+            && let Some(engine) = port.e2ee_engine()
+        {
+            return self
+                .tokio_runtime
+                .block_on(engine.open_inbound_bytes(ws_id, bytes))
+                .map_err(Into::into);
+        }
+        self.tokio_runtime
+            .block_on(self.e2ee_stub.open_inbound_bytes(ws_id, bytes))
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn seal_outbound_gate(
+        &self,
+        ws_id: &WorkspaceId,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, MobileClientError> {
+        if let Some(port) = self.attached_port()?
+            && let Some(engine) = port.e2ee_engine()
+        {
+            return self
+                .tokio_runtime
+                .block_on(engine.seal_outbound_bytes(ws_id, bytes))
+                .map_err(Into::into);
+        }
+        self.tokio_runtime
+            .block_on(self.e2ee_stub.seal_outbound_bytes(ws_id, bytes))
+            .map_err(Into::into)
     }
 
     fn emit_event(&self, kind: MobileClientEventKind) -> Result<(), MobileClientError> {
@@ -353,7 +438,11 @@ impl MobileLodyClient {
         let passkey_arc: Option<Arc<dyn MobilePasskeyBridge>> = passkey_bridge.map(Arc::from);
         let listener_arc: Arc<dyn MobileEventListener> = Arc::from(event_listener);
 
-        let host_bridge = Arc::new(MobileHostBridgeAdapter::new(auth_arc, passkey_arc));
+        let host_bridge = Arc::new(MobileHostBridgeAdapter::new(
+            auth_arc,
+            kek_arc.clone(),
+            passkey_arc,
+        ));
 
         let active_workspace = {
             let mut state = self
@@ -375,32 +464,9 @@ impl MobileLodyClient {
         };
 
         if let Some(port) = self.attached_port()? {
-            let mut rx = self.tokio_runtime.block_on(port.subscribe_events())?;
-            let listener_for_task = Arc::clone(&listener_arc);
-            let task = self.tokio_runtime.spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(event) => {
-                            listener_for_task.on_client_event(event.into());
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(
-                                skipped,
-                                "mobile client event listener lagged behind broadcast stream"
-                            );
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            break;
-                        }
-                    }
-                }
-            });
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            state.event_forwarder = Some(task);
+            self.spawn_event_forwarder_if_started(&port)?;
         }
+        drop(listener_arc);
 
         let ready_status = MobileClientStatus::Ready {
             active_workspace: active_workspace.map(|w| w.0),
@@ -571,14 +637,6 @@ impl MobileLodyClient {
         self.ensure_ready()?;
         let command = parse_command_envelope(&command_json)?;
         if let Some(port) = self.attached_port()? {
-            if let Some(ws_id) = command_workspace_id(&command)
-                && matches!(
-                    self.e2ee_stub.pinned_mode(ws_id),
-                    Some(WorkspaceSecurityMode::Encrypted { .. })
-                )
-            {
-                return Err(PortError::capability_unavailable("e2ee_engine").into());
-            }
             let reply = self.tokio_runtime.block_on(port.execute(command))?;
             return encode_reply_envelope(reply);
         }
@@ -603,9 +661,8 @@ impl MobileLodyClient {
         }
 
         let ws_id = WorkspaceId(workspace_id.clone());
-        // Fail closed unless the workspace is verified as plaintext.
-        self.tokio_runtime
-            .block_on(self.e2ee_stub.open_inbound_bytes(&ws_id, &[]))?;
+        // Fail closed unless the workspace is verified and unlocked for inbound reads.
+        drop(self.check_inbound_gate(&ws_id, &[])?);
 
         let (handle_id, listener) = {
             let mut state = self
@@ -624,9 +681,7 @@ impl MobileLodyClient {
             let raw_snapshot = self
                 .tokio_runtime
                 .block_on(port.doc_bridge().open_doc(&doc_id))?;
-            let snapshot_bytes = self
-                .tokio_runtime
-                .block_on(self.e2ee_stub.open_inbound_bytes(&ws_id, &raw_snapshot))?;
+            let snapshot_bytes = self.check_inbound_gate(&ws_id, &raw_snapshot)?;
             let mut rx = self
                 .tokio_runtime
                 .block_on(port.doc_bridge().subscribe_updates(&doc_id))?;
@@ -706,9 +761,7 @@ impl MobileLodyClient {
             (entry.workspace_id.clone(), entry.doc_id.clone())
         };
 
-        let sealed_bytes = self
-            .tokio_runtime
-            .block_on(self.e2ee_stub.seal_outbound_bytes(&ws_id, &update_bytes))?;
+        let sealed_bytes = self.seal_outbound_gate(&ws_id, &update_bytes)?;
         if let Some(port) = self.attached_port()? {
             self.tokio_runtime
                 .block_on(port.doc_bridge().apply_local_update(&doc_id, sealed_bytes))?;
@@ -775,10 +828,15 @@ impl MobileLodyClient {
         &self,
         workspace_id: String,
     ) -> Result<(), MobileClientError> {
-        self.e2ee_stub.verify_and_pin_mode(
-            &WorkspaceId(workspace_id),
-            &WorkspaceSecurityMode::Plaintext,
-        )?;
+        let ws_id = WorkspaceId(workspace_id);
+        if let Some(port) = self.attached_port()?
+            && let Some(engine) = port.e2ee_engine()
+        {
+            engine.verify_and_pin_mode(&ws_id, &WorkspaceSecurityMode::Plaintext)?;
+            return Ok(());
+        }
+        self.e2ee_stub
+            .verify_and_pin_mode(&ws_id, &WorkspaceSecurityMode::Plaintext)?;
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 use crate::doc_bridge::ExternalDocBridgePort;
+use crate::e2ee::ClientE2eeEngine;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
 use lody_ports::{
@@ -216,4 +217,9 @@ pub trait LodyClientPort: Send + Sync {
 
     /// Exposes the raw-byte external document bridge for host-rendered CRDT projections.
     fn doc_bridge(&self) -> &dyn ExternalDocBridgePort;
+
+    /// Returns the active [`ClientE2eeEngine`] when exposed by the runtime.
+    fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
+        None
+    }
 }

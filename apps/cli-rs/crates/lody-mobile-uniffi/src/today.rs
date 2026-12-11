@@ -3,7 +3,6 @@
 
 use crate::MobileLodyClient;
 use crate::types::MobileClientError;
-use lody_client::ClientE2eeEngine;
 use lody_client::today::{
     TodayAppendSessionResult, TodayBreadcrumb, TodayCommand, TodayCommandResult,
     TodayDatesChangedEvent, TodayEvent, TodayExtractResult, TodayFocusIntent, TodayListDatesResult,
@@ -737,8 +736,7 @@ impl MobileLodyClient {
             ));
         }
         let ws_id = WorkspaceId(workspace_id.to_string());
-        self.tokio_runtime
-            .block_on(self.e2ee_stub.open_inbound_bytes(&ws_id, &[]))?;
+        drop(self.check_inbound_gate(&ws_id, &[])?);
         Ok(())
     }
 }

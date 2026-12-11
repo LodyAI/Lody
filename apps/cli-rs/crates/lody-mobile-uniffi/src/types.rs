@@ -2,7 +2,8 @@
 //! high-frequency core mobile ABI (decision 2A).
 
 use lody_client::{
-    CatalogEvent, ClientEvent, ClientEventKind, ClientStatus, E2eeState, SessionEvent,
+    CatalogEvent, ClientEvent, ClientEventKind, ClientStatus, E2EE_REASON_AWAITING_APPROVAL,
+    E2EE_REASON_PAIRING, E2EE_REASON_UPGRADE_REQUIRED, E2eeState, SessionEvent,
 };
 use lody_ports::{ErrorCode, PortError, PortErrorKind, WorkspaceSecurityMode};
 use std::fmt;
@@ -206,10 +207,30 @@ impl From<E2eeState> for MobileE2eeState {
             E2eeState::PinRejected {
                 workspace_id,
                 reason,
-            } => Self::PinRejected {
-                workspace_id: workspace_id.0,
-                reason,
-            },
+            } => {
+                if let Some(detail) = reason.strip_prefix(E2EE_REASON_UPGRADE_REQUIRED) {
+                    Self::UpgradeBlocked {
+                        workspace_id: workspace_id.0,
+                        required_at_ms: None,
+                        reason: detail.to_string(),
+                    }
+                } else if let Some(lookup) = reason.strip_prefix(E2EE_REASON_PAIRING) {
+                    Self::Pairing {
+                        workspace_id: workspace_id.0,
+                        lookup_id: (!lookup.trim().is_empty()).then(|| lookup.to_string()),
+                    }
+                } else if let Some(req) = reason.strip_prefix(E2EE_REASON_AWAITING_APPROVAL) {
+                    Self::PendingApproval {
+                        workspace_id: workspace_id.0,
+                        request_id: (!req.trim().is_empty()).then(|| req.to_string()),
+                    }
+                } else {
+                    Self::PinRejected {
+                        workspace_id: workspace_id.0,
+                        reason,
+                    }
+                }
+            }
         }
     }
 }

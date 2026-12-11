@@ -2,6 +2,7 @@ use crate::auth::LodyAuthTokenProvider;
 use crate::commands;
 use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
 use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
+use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::host_bridge::ClientHostBridge;
@@ -75,6 +76,10 @@ impl LodyClientRuntime {
             Arc::clone(&clock),
             CLIENT_EVENT_CHANNEL_CAPACITY,
         ));
+        let bus_for_e2ee = Arc::clone(&event_bus);
+        e2ee_engine.attach_event_sink(Arc::new(move |state| {
+            drop(bus_for_e2ee.emit(ClientEventKind::E2ee(state)));
+        }));
         let doc_bridge = LodyExternalDocBridge::new(
             Arc::clone(&repo_client),
             Arc::clone(&e2ee_engine),
@@ -109,6 +114,25 @@ impl LodyClientRuntime {
             Arc::new(PlaintextStubE2eeEngine::new()),
             clock,
         )
+    }
+
+    /// One-line production constructor backed by [`LoroE2eeRuntimeEngine`] and an
+    /// injected [`loro_e2ee::E2eeStore`] (`MemE2eeStore` or `SqliteE2eeStore`).
+    pub fn with_e2ee_runtime(
+        repo_client: Arc<RepoClient>,
+        control_backend: Arc<dyn LodyControlBackend>,
+        host_bridge: Arc<dyn ClientHostBridge>,
+        e2ee_store: Arc<dyn loro_e2ee::E2eeStore>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        let engine = Arc::new(LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&control_backend),
+            Arc::clone(&host_bridge),
+            e2ee_store,
+            Arc::clone(&clock),
+        ));
+        Self::new(repo_client, control_backend, host_bridge, engine, clock)
     }
 
     /// Returns a reference to the underlying [`LodyExternalDocBridge`].
@@ -537,5 +561,9 @@ impl LodyClientPort for LodyClientRuntime {
 
     fn doc_bridge(&self) -> &dyn ExternalDocBridgePort {
         &self.doc_bridge
+    }
+
+    fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
+        Some(self.e2ee_engine.as_ref())
     }
 }
