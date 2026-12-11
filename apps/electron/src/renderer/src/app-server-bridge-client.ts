@@ -257,7 +257,6 @@ export class AppServerBridgeClient {
         cleanup()
         reject(new Error(`Timed out waiting for bridge MessagePort after ${timeoutMs}ms`))
       }, timeoutMs)
-      timer.unref?.()
 
       const onWindowMessage = (event: {
         source: unknown
@@ -345,7 +344,6 @@ export class AppServerBridgeClient {
         this.pendingRpcs.delete(key)
         reject(new Error(`Bridge RPC '${method}' timed out after ${timeoutMs}ms`))
       }, timeoutMs)
-      timer.unref?.()
 
       this.pendingRpcs.set(key, {
         resolve: resolve as (value: unknown) => void,

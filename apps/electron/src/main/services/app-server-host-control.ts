@@ -331,7 +331,6 @@ export class AppServerHostControl {
         this.pending.delete(id)
         reject(new Error(`DesktopHost RPC '${method}' timed out after ${this.requestTimeoutMs}ms`))
       }, this.requestTimeoutMs)
-      timer.unref?.()
 
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,

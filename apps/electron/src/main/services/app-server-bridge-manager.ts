@@ -513,7 +513,6 @@ export class AppServerBridgeManager {
         if (idx >= 0) this.readyWaiters.splice(idx, 1)
         rejectReady(new Error(`app-server-bridge readiness timed out after ${timeoutMs}ms`))
       }, timeoutMs)
-      timer.unref?.()
       this.readyWaiters.push({ resolve: resolveReady, reject: rejectReady, timer })
     })
   }
@@ -671,7 +670,6 @@ export class AppServerBridgeManager {
       exitPromise,
       new Promise<void>((resolveTimeout) => {
         timer = setTimeout(resolveTimeout, graceMs)
-        timer.unref?.()
       })
     ])
     if (timer !== undefined) clearTimeout(timer)
@@ -680,13 +678,14 @@ export class AppServerBridgeManager {
       try {
         terminateUtilityChild(instance.child)
       } catch {}
+      let fallbackTimer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
         exitPromise,
         new Promise<void>((resolveWait) => {
-          const fallbackTimer = setTimeout(resolveWait, Math.min(500, graceMs))
-          fallbackTimer.unref?.()
+          fallbackTimer = setTimeout(resolveWait, Math.min(500, graceMs))
         })
       ])
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
     }
 
     if (capturedPid !== undefined && this.zombieProbeDelayMs > 0) {
