@@ -227,15 +227,23 @@ export const MemoryProviderResponseSchema = z
 export type MemoryProviderResponse = z.infer<typeof MemoryProviderResponseSchema>;
 
 /**
- * What a provider can do beyond listing identities. The three are independent:
- * a provider may be installable long before Lody can sign in to it, and a
- * hosted one may be signed in to without ever being installed.
+ * How a memory provider divides memory on a machine.
+ * - `role`: named identities bound per Agent Role (e.g. Nowledge Mem).
+ * - `global`: one machine/account-wide memory connected directly to Agent Providers (e.g. EverMe, PowerContext).
  */
-type MemoryProviderCapabilities = {
+export type MemoryProviderScope = 'role' | 'global';
+
+/**
+ * Single capability surface shared by every memory provider.
+ * The UI reads this descriptor instead of branching on provider IDs.
+ */
+export type MemoryProviderCapabilities = {
+  /** Whether memory is divided per Agent Role or shared globally across connected agents. */
+  readonly scope: MemoryProviderScope;
   /**
    * Attaches to the agents already on a machine instead of managing named
-   * identities: one account holds one memory, and connecting an agent only
-   * decides who may reach it. It renders an agent list, never an identity editor.
+   * identities: one account/server holds one memory, and connecting an agent only
+   * decides who may reach it.
    */
   readonly connectsAgents: boolean;
   /** Lody drives its sign-in, so a first-time user never has to leave for a terminal. */
@@ -250,11 +258,20 @@ type MemoryProviderCapabilities = {
   readonly confirmsEveryChange: boolean;
 };
 
+/** Unified UI descriptor for a memory provider; daemon adapters own commands and env mapping. */
+export type MemoryProviderDescriptor = MemoryProviderCapabilities & {
+  readonly id: string;
+  readonly name: string;
+  readonly installUrl?: string;
+  readonly createFields: readonly (keyof MemoryCreateInput)[];
+};
+
 /** UI metadata only. Commands and environment mapping belong to the daemon adapter. */
 export const MEMORY_PROVIDERS = [
   {
     id: 'nowledge-mem',
     name: 'Nowledge Mem',
+    scope: 'role',
     installUrl: 'https://mem.nowledge.co/en',
     createFields: ['name', 'id', 'description', 'role'],
     connectsAgents: false,
@@ -265,6 +282,7 @@ export const MEMORY_PROVIDERS = [
   {
     id: 'everme',
     name: 'EverMe',
+    scope: 'global',
     installUrl: 'https://evermind.ai/everme',
     createFields: [],
     connectsAgents: true,
@@ -275,6 +293,7 @@ export const MEMORY_PROVIDERS = [
   {
     id: 'powercontext',
     name: 'PowerContext',
+    scope: 'global',
     installUrl: 'https://powercontext.oceanbase.io/en/docs/get-started/install-and-run/',
     createFields: [],
     connectsAgents: true,
@@ -282,17 +301,24 @@ export const MEMORY_PROVIDERS = [
     installs: false,
     confirmsEveryChange: true,
   },
-] as const;
+] as const satisfies readonly MemoryProviderDescriptor[];
+
+export const getMemoryProvider = (providerId: string): MemoryProviderDescriptor | undefined =>
+  MEMORY_PROVIDERS.find((entry) => entry.id === providerId);
+
+export const getMemoryProviderScope = (providerId: string): MemoryProviderScope =>
+  getMemoryProvider(providerId)?.scope ?? 'role';
+
+export const isRoleScopedMemoryProvider = (providerId: string): boolean =>
+  getMemoryProviderScope(providerId) === 'role';
+
+export const isGlobalMemoryProvider = (providerId: string): boolean =>
+  getMemoryProviderScope(providerId) === 'global';
 
 const hasCapability = (
   providerId: string,
-  capability: keyof MemoryProviderCapabilities
-): boolean => {
-  const provider: MemoryProviderCapabilities | undefined = MEMORY_PROVIDERS.find(
-    (entry) => entry.id === providerId
-  );
-  return provider?.[capability] ?? false;
-};
+  capability: Exclude<keyof MemoryProviderCapabilities, 'scope'>
+): boolean => getMemoryProvider(providerId)?.[capability] ?? false;
 export const isAgentConnectProvider = (providerId: string): boolean =>
   hasCapability(providerId, 'connectsAgents');
 export const providerSignsIn = (providerId: string): boolean =>
