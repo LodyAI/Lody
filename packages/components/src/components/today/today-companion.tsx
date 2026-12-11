@@ -27,17 +27,33 @@ export function TodayCompanion({
       .catch(console.error);
   };
   const [pinned, setPinned] = useState(false);
-  const ready = useRef(false);
-  const show = useCallback(() => {
-    if (ready.current) return;
-    ready.current = true;
-    void getIpcServices()?.app.updateTodayCompanion(name, { type: 'show' }).catch(console.error);
-  }, [name]);
+  const readinessRef = useRef<{
+    popup: Window;
+    dayReady: boolean;
+    stylesReady: boolean;
+    shown: boolean;
+  } | null>(null);
+  const markReady = useCallback(
+    (part: 'dayReady' | 'stylesReady') => {
+      if (readinessRef.current?.popup !== popup) {
+        readinessRef.current = { popup, dayReady: false, stylesReady: false, shown: false };
+      }
+      const state = readinessRef.current;
+      state[part] = true;
+      if (state.shown || popup.closed || !state.dayReady || !state.stylesReady) return;
+      state.shown = true;
+      void getIpcServices()?.app.updateTodayCompanion(name, { type: 'show' }).catch(console.error);
+    },
+    [name, popup]
+  );
+  const handleDayReady = useCallback(() => markReady('dayReady'), [markReady]);
+  const handleStylesReady = useCallback(() => markReady('stylesReady'), [markReady]);
 
   return (
     <PopupWindowShell
       target={{ host: 'electron', windowName: name, popup }}
       title={t('today.nav', 'Today')}
+      onStylesReady={handleStylesReady}
     >
       <div id="root">
         <TodayWindowFrame>
@@ -46,7 +62,7 @@ export function TodayCompanion({
             onNavigate={navigate}
             standalone
             ownerWindow={popup}
-            onDayReady={show}
+            onDayReady={handleDayReady}
             pinned={pinned}
             onTogglePin={() => {
               void getIpcServices()
