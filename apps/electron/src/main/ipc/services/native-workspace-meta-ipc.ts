@@ -167,12 +167,12 @@ const encryptedMode = (workspaceId?: string) =>
   !isLocalPlatform() &&
   (isNativeEncryptedWorkspaceEnabled() || (!!workspaceId && uploading.has(workspaceId)))
 const enabled = (workspaceId?: string) =>
-  nativeWorkspaceMetaEnabled ||
+  nativeWorkspaceMetaEnabled() ||
   isNativeWorkspaceMetaEnabled() ||
   (!isLocalPlatform() && !!workspaceId && uploading.has(workspaceId))
 
 async function canFallbackToPlaintextCloud(workspaceId: string, error: unknown): Promise<boolean> {
-  if (!isNativeWorkspaceMetaEnabled() && !nativeWorkspaceMetaEnabled) return false
+  if (!isNativeWorkspaceMetaEnabled() && !nativeWorkspaceMetaEnabled()) return false
   if (isNativeWorkspaceWiping(workspaceId)) return false
   const message = (error as Error | null)?.message
   if (!message) return false
@@ -218,7 +218,7 @@ async function admit(
         if (!(await canFallbackToPlaintextCloud(workspaceId, error))) throw error
       }
     }
-    if (!isNativeWorkspaceMetaEnabled() && !nativeWorkspaceMetaEnabled)
+    if (!isNativeWorkspaceMetaEnabled() && !nativeWorkspaceMetaEnabled())
       throw new Error('native_meta_disabled')
     if (isNativeWorkspaceWiping(workspaceId)) throw new Error('native_access_lost')
     return admitNativeCloudReader(workspaceId, await connect())

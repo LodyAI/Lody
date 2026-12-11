@@ -50,7 +50,7 @@ export const IPC_SERVICE_CONSTRUCTORS = [
 function createRegisteredIpcServices() {
   return createServices(
     IPC_SERVICE_CONSTRUCTORS.filter(
-      (service) => nativeWorkspaceMetaEnabled || service !== NativeWorkspaceMetaIpc
+      (service) => nativeWorkspaceMetaEnabled() || service !== NativeWorkspaceMetaIpc
     )
   )
 }
