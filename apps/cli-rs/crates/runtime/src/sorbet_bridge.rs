@@ -732,8 +732,7 @@ pub async fn execute_sorbet_control_command(
     unsealed_secrets: BTreeMap<String, Zeroizing<String>>,
 ) -> PortResult<Value> {
     let (cmd, is_mutating) = build_sorbet_control_command(method, params)?;
-    let _held_secrets_in_memory = unsealed_secrets;
-    let result: SorbetControlResult = sorbet.execute(cmd).await?;
+    let result: SorbetControlResult = sorbet.execute_with_secrets(cmd, unsealed_secrets).await?;
     if is_mutating && let Ok(Some(mirror)) = sorbet.read_store_mirror().await {
         mirror_sink
             .sync_workspace_mirror(workspace_id, &mirror)
@@ -745,4 +744,134 @@ pub async fn execute_sorbet_control_command(
             format!("failed to serialize sorbet control result: {err}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use lody_agent::{SorbetCustomProvider, StoreMirrorSubscription};
+    use lody_core::{RpcSecretRecipientV2, encrypt_rpc_secret_v2};
+    use lody_ports::VirtualClock;
+
+    #[derive(Default)]
+    struct CapturingSorbetControl {
+        commands: Mutex<Vec<SorbetControlCommand>>,
+        secrets: Mutex<Vec<BTreeMap<String, String>>>,
+    }
+
+    #[async_trait]
+    impl SorbetControlPort for CapturingSorbetControl {
+        async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+            self.execute_with_secrets(command, BTreeMap::new()).await
+        }
+
+        async fn execute_with_secrets(
+            &self,
+            command: SorbetControlCommand,
+            secrets: BTreeMap<String, Zeroizing<String>>,
+        ) -> PortResult<SorbetControlResult> {
+            self.commands.lock().push(command.clone());
+            self.secrets.lock().push(
+                secrets
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().to_string()))
+                    .collect(),
+            );
+            match command {
+                SorbetControlCommand::ProvidersCreate { provider } => {
+                    Ok(SorbetControlResult::ProvidersCreate {
+                        provider: SorbetCustomProvider {
+                            id: "custom-1".to_string(),
+                            name: provider.name,
+                            protocol: provider.protocol,
+                            base_url: provider.base_url,
+                            models: provider.models,
+                        },
+                    })
+                }
+                _ => Ok(SorbetControlResult::ProvidersRefresh),
+            }
+        }
+
+        async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
+            Ok(None)
+        }
+
+        async fn subscribe_store_mirror(
+            &self,
+            _sink: Arc<dyn StoreMirrorSink>,
+        ) -> PortResult<StoreMirrorSubscription> {
+            Ok(StoreMirrorSubscription::noop())
+        }
+    }
+
+    #[tokio::test]
+    async fn unsealed_rpc_secret_reaches_sorbet_control_port_without_config_id() {
+        let ws = WorkspaceId("ws-sorbet-1".to_string());
+        let machine = MachineId("m-sorbet-1".to_string());
+        let req_id = "req-1";
+        let method = "sorbet/providers-create";
+        let seed = [0x31u8; 32];
+        let recipient =
+            RpcSecretRecipientV2::from_seed_and_key_id(seed, "k-1".to_string()).expect("recipient");
+        let ctx = sorbet_rpc_secret_context(&ws.0, &machine.0, method, req_id).expect("ctx");
+        let sealed = encrypt_rpc_secret_v2(
+            recipient.public_key(),
+            "sk-synthetic-sorbet-secret-77",
+            &ctx,
+        )
+        .expect("encrypt");
+        let params = json!({
+            "configId": "cfg-1",
+            "provider": {
+                "name": "Local Proxy",
+                "protocol": "openai-responses",
+                "baseUrl": "http://127.0.0.1:4000/v1",
+                "models": []
+            },
+            "apiKey": sealed,
+        });
+        let unsealed = unseal_sorbet_rpc_secrets(&ws, &machine, method, req_id, &params, |id| {
+            Ok((id == "k-1").then(|| Zeroizing::new(seed)))
+        })
+        .expect("unseal");
+        assert_eq!(
+            unsealed.get("apiKey").map(|s| s.as_str()),
+            Some("sk-synthetic-sorbet-secret-77")
+        );
+
+        let sorbet = Arc::new(CapturingSorbetControl::default());
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let sink = DaemonStoreMirrorSink::new(
+            machine,
+            clock,
+            Arc::new(RwLock::new(FleetWorkspaceTable::default())),
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(None)),
+        );
+        let out = execute_sorbet_control_command(
+            Arc::clone(&sorbet) as Arc<dyn SorbetControlPort>,
+            &sink,
+            &ws,
+            method,
+            &params,
+            unsealed,
+        )
+        .await
+        .expect("execute sorbet command");
+        assert_eq!(out["type"], "sorbet/providers-create");
+
+        let commands = sorbet.commands.lock();
+        assert_eq!(commands.len(), 1);
+        let cmd_json = serde_json::to_string(&commands[0]).expect("serialize cmd");
+        assert!(!cmd_json.contains("configId"));
+        assert!(!cmd_json.contains("sk-synthetic-sorbet-secret-77"));
+        let received_secrets = sorbet.secrets.lock();
+        assert_eq!(received_secrets.len(), 1);
+        assert_eq!(
+            received_secrets[0].get("apiKey").map(String::as_str),
+            Some("sk-synthetic-sorbet-secret-77")
+        );
+    }
 }

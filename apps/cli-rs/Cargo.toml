@@ -110,12 +110,12 @@ zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 loro = "=1.20.0"
 flock-rs = { git = "https://github.com/loro-dev/flock", rev = "3a158a0f93fd3d783de63d2e28cfd67c4853d02c" }
-loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "0ef813681d2119416be2cd7d9da948caaa5c2de3", default-features = false }
-loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "0ef813681d2119416be2cd7d9da948caaa5c2de3" }
-loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "0ef813681d2119416be2cd7d9da948caaa5c2de3", default-features = false }
-loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "0ef813681d2119416be2cd7d9da948caaa5c2de3" }
-loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "0ef813681d2119416be2cd7d9da948caaa5c2de3" }
-loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "0ef813681d2119416be2cd7d9da948caaa5c2de3" }
+loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "19da87794625144bf6209624aaaa5b88a44a44b2", default-features = false }
+loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "19da87794625144bf6209624aaaa5b88a44a44b2" }
+loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "19da87794625144bf6209624aaaa5b88a44a44b2", default-features = false }
+loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "19da87794625144bf6209624aaaa5b88a44a44b2" }
+loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "19da87794625144bf6209624aaaa5b88a44a44b2" }
+loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "19da87794625144bf6209624aaaa5b88a44a44b2" }
 
 [profile.release]
 opt-level = 3

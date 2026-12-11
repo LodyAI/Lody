@@ -1,9 +1,11 @@
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileEventListener, MobileExternalDocUpdate, MobileTodayCommand, MobileTodayEvent,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
+    MobileExternalDocUpdate, MobileProductionConfig, MobileTodayCommand, MobileTodayEvent,
     MobileTodayEventListener, MobileTodayPasteKind, MobileTodaySetTodoState,
-    create_mobile_lody_client,
+    open_mobile_lody_client_production,
 };
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct DummyAuth;
@@ -30,15 +32,34 @@ impl MobileTodayEventListener for RecordingTodayListener {
     }
 }
 
-#[test]
-fn uniffi_today_enforces_lifecycle_and_plaintext_workspace_gates() {
-    let client = create_mobile_lody_client(MobileClientConfig {
+fn prod_today_client(label: &str) -> (Arc<lody_mobile_uniffi::MobileLodyClient>, PathBuf) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "lody-mobile-uniffi-today-{}-{label}-{id}",
+        std::process::id()
+    ));
+    if dir.exists() {
+        let _rm = std::fs::remove_dir_all(&dir);
+    }
+    let client = open_mobile_lody_client_production(MobileProductionConfig {
         server_id: String::new(),
-        base_data_dir: "/tmp/lody-uniffi-today-test".to_string(),
+        base_data_dir: dir.to_string_lossy().into_owned(),
         initial_workspace_id: Some("ws-plain".to_string()),
         read_only_offline: false,
+        instance_id: "inst-today-uniffi".to_string(),
+        control_api_url: "https://api.lody.ai/api".to_string(),
+        auth_issuer_url: "https://lody.ai".to_string(),
+        streams_sync_url: None,
+        user_id: Some("u1".to_string()),
     })
-    .expect("create client");
+    .expect("open production today client");
+    (client, dir)
+}
+
+#[test]
+fn uniffi_today_enforces_lifecycle_and_plaintext_workspace_gates() {
+    let (client, dir) = prod_today_client("gates");
 
     let pre_start = client
         .today_list_dates("ws-plain".to_string(), "u1".to_string())
@@ -83,17 +104,12 @@ fn uniffi_today_enforces_lifecycle_and_plaintext_workspace_gates() {
     ));
     client.resume().expect("resume");
     client.stop().expect("stop");
+    let _rm = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn uniffi_today_exercises_all_8_commands_and_2_events() {
-    let client = create_mobile_lody_client(MobileClientConfig {
-        server_id: String::new(),
-        base_data_dir: "/tmp/lody-uniffi-today-test-2".to_string(),
-        initial_workspace_id: Some("ws-plain".to_string()),
-        read_only_offline: false,
-    })
-    .expect("create client");
+    let (client, dir) = prod_today_client("commands");
     client
         .start(Box::new(DummyAuth), None, None, Box::new(DummyListener))
         .expect("start");
@@ -247,4 +263,5 @@ fn uniffi_today_exercises_all_8_commands_and_2_events() {
     );
 
     client.stop().expect("stop");
+    let _rm = std::fs::remove_dir_all(&dir);
 }

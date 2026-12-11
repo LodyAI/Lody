@@ -11,6 +11,7 @@ use lody_core::{
     MachineSharingHead, MachineSharingHeadStatus, MachineSharingOuterEnvelope,
     MachineSharingPolicyBody, MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
     RpcSecretRecipientV2, canonical_intent_digest, encrypt_rpc_secret_v2,
+    seal_machine_sharing_frame_v1_with_nonce,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
@@ -30,6 +31,7 @@ use lody_runtime::{
 };
 use lody_sim::SimClock;
 use loro_e2ee_core::ProtocolProfile;
+use loro_e2ee_core::content::CONTENT_NONCE_BYTES;
 use loro_e2ee_core::pq_sig::{
     RND_LEN, composite_sign, derive_control_public_key, derive_device_id, derive_device_p384_key,
     ed25519_public_key,
@@ -452,7 +454,18 @@ fn build_signed_machine_sharing_version(
         transport_public_key: owner_keys.tr_pk.clone(),
         composite_signature: sig.to_vec(),
     };
-    let frame = outer.encode_cbor().expect("encode outer cbor");
+    let p384 = derive_device_p384_key(&owner_keys.seed, &profile);
+    let epoch_key = [0x42u8; 32];
+    let frame = seal_machine_sharing_frame_v1_with_nonce(
+        scope,
+        1,
+        &epoch_key,
+        &owner_keys.device_id,
+        p384.private_scalar().as_slice(),
+        &outer,
+        &[revision as u8; CONTENT_NONCE_BYTES],
+    )
+    .expect("seal machine sharing frame content-v1");
     let digest = hex::encode(Sha256::digest(&frame));
     let head = MachineSharingHead {
         scope: scope.clone(),
@@ -580,6 +593,7 @@ fn build_daemon_harness() -> DaemonSimHarness {
         generation: generation.clone(),
         protocol_profile: ProtocolProfile::lody_v1(),
     });
+    trust.insert_epoch_key(workspace_id.clone(), 1, Zeroizing::new([0x42u8; 32]));
 
     let owner_keys = derive_keys(0x01);
     let member_keys = derive_keys(0x02);

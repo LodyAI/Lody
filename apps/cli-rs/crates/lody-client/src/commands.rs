@@ -108,20 +108,59 @@ fn parse_security_mode(payload: &Value) -> PortResult<WorkspaceSecurityMode> {
     })
 }
 
-fn is_forbidden_zero_key_action(action: &str) -> bool {
-    let lower = action.trim().to_ascii_lowercase();
-    lower.contains("kek")
-        || lower.contains("private_key")
-        || lower.contains("private-key")
-        || lower.contains("secret")
-        || lower.contains("custody")
-        || lower.contains("credential")
-        || lower.contains("unwrap")
-        || lower.contains("wrap")
-        || lower.contains("passkey")
-        || lower.contains("sign")
-        || lower.starts_with("local_only")
-        || lower.starts_with("local-only")
+const ADMITTED_MACHINE_ACTIONS: &[&str] = &[
+    "register",
+    "verify_access",
+    "read_agent_configs",
+    "read_acp_capabilities",
+    "list_state",
+    "read_presence",
+    "set_presence",
+];
+
+const ADMITTED_E2EE_ACTIONS: &[&str] = &[
+    "pin_security_mode",
+    "status",
+    "get_state",
+    "create_group",
+    "sync_ledger",
+    "sync_envelopes",
+    "pair_initiate",
+    "pair_approve",
+    "pair_complete",
+    "pair_list_pending",
+    "pair_withdraw",
+    "pair_decline",
+    "invite_member",
+    "admit_member",
+    "rotate_epoch",
+    "resume_pending_rotations",
+    "revoke_device",
+    "remove_member",
+    "list_devices",
+    "write_device_note",
+    "export_notification_keys",
+    "rpc_secret_send",
+    "agent_config",
+    "vault_create",
+    "vault_unlock",
+    "vault_add_slot",
+    "vault_remove_slot",
+    "rewrap_kek",
+    "lock",
+    "unlock",
+    "complete_pending_wipe",
+    "security_code",
+];
+
+fn authorize_zero_key_action(surface: &str, action: &str, allowlist: &[&str]) -> PortResult<()> {
+    if allowlist.contains(&action) {
+        return Ok(());
+    }
+    Err(PortError::new(
+        PortErrorKind::Forbidden,
+        format!("{surface} action '{action}' is forbidden on zero-key client"),
+    ))
 }
 
 pub(crate) async fn execute_command(
@@ -1686,12 +1725,7 @@ async fn execute_machine(
     machine_id: Option<MachineId>,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    if is_forbidden_zero_key_action(action) {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("machine action '{action}' is forbidden on zero-key client"),
-        ));
-    }
+    authorize_zero_key_action("machine", action, ADMITTED_MACHINE_ACTIONS)?;
     match action {
         "register" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
@@ -1819,12 +1853,7 @@ async fn execute_e2ee(
     workspace_id: WorkspaceId,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    if action != "rewrap_kek" && is_forbidden_zero_key_action(action) {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("e2ee action '{action}' is forbidden on zero-key client"),
-        ));
-    }
+    authorize_zero_key_action("e2ee", action, ADMITTED_E2EE_ACTIONS)?;
     match action {
         "pin_security_mode" => {
             let mode = parse_security_mode(&payload)?;

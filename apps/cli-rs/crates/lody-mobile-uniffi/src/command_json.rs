@@ -3,7 +3,6 @@
 
 use crate::types::MobileClientError;
 use lody_client::{ClientCommand, ClientReply};
-use lody_ports::WorkspaceId;
 use serde::{Deserialize, Serialize};
 
 /// Current version of the `execute_json` command/reply envelope.
@@ -52,19 +51,4 @@ pub(crate) fn encode_reply_envelope(reply: ClientReply) -> Result<String, Mobile
         reply,
     };
     serde_json::to_string(&envelope).map_err(Into::into)
-}
-
-/// Extracts the target [`WorkspaceId`] when a [`ClientCommand`] is workspace-scoped.
-pub(crate) fn command_workspace_id(command: &ClientCommand) -> Option<&WorkspaceId> {
-    match command {
-        ClientCommand::Workspace { workspace_id, .. }
-        | ClientCommand::Machine { workspace_id, .. } => workspace_id.as_ref(),
-        ClientCommand::Session { workspace_id, .. }
-        | ClientCommand::History { workspace_id, .. }
-        | ClientCommand::Project { workspace_id, .. }
-        | ClientCommand::Schedule { workspace_id, .. }
-        | ClientCommand::Automation { workspace_id, .. }
-        | ClientCommand::E2ee { workspace_id, .. } => Some(workspace_id),
-        ClientCommand::Auth { .. } | ClientCommand::Extended { .. } => None,
-    }
 }

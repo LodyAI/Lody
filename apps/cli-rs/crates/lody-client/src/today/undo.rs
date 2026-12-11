@@ -404,7 +404,9 @@ where
     T: TodayMovablePage + ?Sized,
 {
     let fragments = source.outline().extract(ids);
-    if fragments.is_empty() || fragments.len() != ids.len() {
+    // `extract` returns empty if `ids` is empty or any ID is missing, and deduplicates
+    // duplicates/descendants covered by a selected ancestor in `ids`.
+    if fragments.is_empty() {
         return Ok(Vec::new());
     }
     if let Some(ref pid) = at.parent_id

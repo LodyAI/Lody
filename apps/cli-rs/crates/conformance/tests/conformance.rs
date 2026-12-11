@@ -306,7 +306,7 @@ mod e2ee_sorbet_ipc_conformance {
         MACHINE_SHARING_V4_VERSION, MachineSharingHead, MachineSharingHeadStatus,
         MachineSharingOuterEnvelope, MachineSharingPolicyBody, MachineSharingReadHeadReply,
         MachineSharingScope, MachineSharingV4, RpcSecretRecipientV2, canonical_intent_digest,
-        encrypt_rpc_secret_v2,
+        encrypt_rpc_secret_v2, seal_machine_sharing_frame_v1_with_nonce,
     };
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_data_plane};
@@ -327,6 +327,7 @@ mod e2ee_sorbet_ipc_conformance {
         InMemoryE2eeWorkspaceTrust, sorbet_rpc_secret_context,
     };
     use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::content::CONTENT_NONCE_BYTES;
     use loro_e2ee_core::pq_sig::{
         RND_LEN, composite_sign, derive_control_public_key, derive_device_id,
         derive_device_p384_key, ed25519_public_key,
@@ -692,16 +693,26 @@ mod e2ee_sorbet_ipc_conformance {
             &policy_bytes,
         )
         .expect("sign policy");
-        let frame = MachineSharingOuterEnvelope {
+        let outer = MachineSharingOuterEnvelope {
             policy_bytes,
             control_public_key: owner.ctrl_pk.clone(),
             device_signing_public_key: owner.signing_pk.clone(),
             encryption_public_key: owner.enc_pk.clone(),
             transport_public_key: owner.tr_pk.clone(),
             composite_signature: sig.to_vec(),
-        }
-        .encode_cbor()
-        .expect("outer cbor");
+        };
+        let p384 = derive_device_p384_key(&owner.seed, &profile);
+        let epoch_key = [0x42u8; 32];
+        let frame = seal_machine_sharing_frame_v1_with_nonce(
+            scope,
+            1,
+            &epoch_key,
+            &owner.device_id,
+            p384.private_scalar().as_slice(),
+            &outer,
+            &[revision as u8; CONTENT_NONCE_BYTES],
+        )
+        .expect("seal machine sharing frame content-v1");
         let digest = hex::encode(Sha256::digest(&frame));
         (
             MachineSharingHead {
@@ -759,6 +770,11 @@ mod e2ee_sorbet_ipc_conformance {
             generation: generation.clone(),
             protocol_profile: ProtocolProfile::lody_v1(),
         });
+        trust.insert_epoch_key(
+            workspace_id.clone(),
+            1,
+            zeroize::Zeroizing::new([0x42u8; 32]),
+        );
         trust.upsert_device(
             workspace_id.clone(),
             E2eeLedgerDeviceRecord {

@@ -1,3 +1,5 @@
+use crate::e2ee::ClientE2eeEngine;
+use crate::error::map_client_err;
 use crate::today::outline::TodayOutline;
 use crate::today::rich_text::{
     configure_today_text_styles, diff_minimal_rich_text, hydrate_session_links_in_fragments,
@@ -18,11 +20,17 @@ use crate::today::undo::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
+use lody_ports::{
+    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+};
 use lody_telemetry::tracing;
-use loro::{ExportMode, LoroDoc};
+use loro::{ExportMode, LoroDoc, Subscription};
+use loro_repo_client::loro_repo_types::EncryptionPolicy;
+use loro_repo_client::{DocHandle, NamespaceConfig, Observed, RepoClient};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 /// Persistence/index port for registered non-empty Today dates per `(workspace, user)`.
 pub trait TodayMetaPort: Send + Sync {
@@ -179,6 +187,27 @@ impl OpenTodayPage {
     }
 }
 
+struct TodayPageSyncHandle {
+    inbound_task: JoinHandle<()>,
+    outbound_task: JoinHandle<()>,
+    local_sub: Subscription,
+}
+
+impl TodayPageSyncHandle {
+    fn stop(self) {
+        self.local_sub.unsubscribe();
+        self.inbound_task.abort();
+        self.outbound_task.abort();
+    }
+}
+
+struct TodayRepoBinding {
+    repo_client: Arc<RepoClient>,
+    e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
+    remote_id: Option<String>,
+    sync_handles: HashMap<PageKey, TodayPageSyncHandle>,
+}
+
 /// High-level Today manager mirroring the 8 commands + 2 events of `runtime/today.ts`.
 pub struct TodayManager {
     clock: Arc<dyn ClockPort>,
@@ -187,6 +216,7 @@ pub struct TodayManager {
     pages: Mutex<HashMap<PageKey, Arc<OpenTodayPage>>>,
     linked: Mutex<TodayLinkedHistory<PageKey>>,
     listeners: Arc<Mutex<(u64, HashMap<u64, TodayEventCallback>)>>,
+    repo_binding: Mutex<Option<TodayRepoBinding>>,
 }
 
 impl TodayManager {
@@ -212,6 +242,36 @@ impl TodayManager {
             pages: Mutex::new(HashMap::new()),
             linked: Mutex::new(TodayLinkedHistory::new()),
             listeners: Arc::new(Mutex::new((1u64, HashMap::new()))),
+            repo_binding: Mutex::new(None),
+        }
+    }
+
+    /// Binds a [`RepoClient`] so Today pages persist and sync directly over `loro-repo-client`.
+    #[must_use]
+    pub fn with_repo_client(self, repo_client: Arc<RepoClient>) -> Self {
+        self.attach_repo_client(repo_client, None, None);
+        self
+    }
+
+    /// Configures `RepoClient`, optional E2EE content gate, and optional remote sync ID.
+    pub fn attach_repo_client(
+        &self,
+        repo_client: Arc<RepoClient>,
+        e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
+        remote_id: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.repo_binding.lock() {
+            if let Some(prev) = guard.take() {
+                for (_, h) in prev.sync_handles {
+                    h.stop();
+                }
+            }
+            *guard = Some(TodayRepoBinding {
+                repo_client,
+                e2ee_engine,
+                remote_id,
+                sync_handles: HashMap::new(),
+            });
         }
     }
 
@@ -435,6 +495,12 @@ impl TodayManager {
     /// Command 3: `todayClosePage` — closes one open Today page and clears any linked cross-day undo involving it.
     pub fn close_page(&self, workspace_id: &str, user_id: &str, date: &str) -> PortResult<()> {
         let key = PageKey::new(workspace_id, user_id, date);
+        if let Ok(mut guard) = self.repo_binding.lock()
+            && let Some(binding) = guard.as_mut()
+            && let Some(sync_handle) = binding.sync_handles.remove(&key)
+        {
+            sync_handle.stop();
+        }
         let removed = {
             let mut guard = self.pages.lock().map_err(|_| {
                 PortError::new(PortErrorKind::Internal, "today pages lock poisoned")
@@ -454,6 +520,13 @@ impl TodayManager {
 
     /// Command 4: `todayCloseAll` — closes all open Today pages and clears linked undo history.
     pub fn close_all(&self) -> PortResult<()> {
+        if let Ok(mut guard) = self.repo_binding.lock()
+            && let Some(binding) = guard.as_mut()
+        {
+            for (_, sync_handle) in binding.sync_handles.drain() {
+                sync_handle.stop();
+            }
+        }
         if let Ok(mut linked) = self.linked.lock() {
             linked.clear();
         }
@@ -1176,10 +1249,276 @@ impl TodayManager {
             )
         })
     }
+
+    /// Returns whether a real `RepoClient` is currently bound to this manager.
+    pub fn has_repo_client(&self) -> bool {
+        self.repo_binding.lock().is_ok_and(|g| g.is_some())
+    }
+
+    fn resolve_repo_doc_handle(
+        &self,
+        workspace_id: &str,
+        doc_id: &str,
+    ) -> PortResult<(DocHandle, Option<Arc<dyn ClientE2eeEngine>>)> {
+        let guard = self.repo_binding.lock().map_err(|_| {
+            PortError::new(PortErrorKind::Internal, "today repo binding lock poisoned")
+        })?;
+        let binding = guard
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("today_repo_client"))?;
+        let ws = WorkspaceId(workspace_id.to_string());
+        let encryption = match binding
+            .e2ee_engine
+            .as_ref()
+            .map(|e| e.workspace_security_mode(&ws))
+        {
+            Some(WorkspaceSecurityMode::Encrypted { .. }) => EncryptionPolicy::Encrypted,
+            _ => EncryptionPolicy::Plaintext,
+        };
+        let config = NamespaceConfig {
+            encryption,
+            writer: None,
+            remote_id: binding.remote_id.clone(),
+            ..NamespaceConfig::default()
+        };
+        let handle = binding
+            .repo_client
+            .namespace(workspace_id, config)
+            .doc(doc_id, None);
+        Ok((handle, binding.e2ee_engine.clone()))
+    }
+
+    /// Opens a Today page backed directly by `RepoClient`, reading its initial baseline and
+    /// subsequent incremental updates from the same `Observation`, hydrating CRDT state, and
+    /// persisting future local commits automatically to `RepoClient`.
+    pub async fn open_page_synced(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+    ) -> PortResult<TodayPageSnapshotPayload> {
+        let parsed_date = parse_today_date(date).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid_today_date: '{date}'"),
+            )
+        })?;
+        let doc_id = get_today_doc_id(user_id, &parsed_date)?;
+        let (handle, e2ee_engine) = self.resolve_repo_doc_handle(workspace_id, &doc_id)?;
+
+        let ws = WorkspaceId(workspace_id.to_string());
+        if let Some(ref e2ee) = e2ee_engine {
+            drop(e2ee.open_inbound_bytes(&ws, &[]).await?);
+        }
+
+        let mut obs = handle.observe_updates(None);
+        let mut pre_deltas = Vec::new();
+        let baseline = loop {
+            match obs.next().await {
+                Some(Observed::Snapshot(snap)) => break snap,
+                Some(Observed::Delta(delta)) => pre_deltas.push(delta),
+                Some(Observed::Invalidated) => pre_deltas.clear(),
+                None => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("today doc '{doc_id}' observation closed before initial snapshot"),
+                    ));
+                }
+            }
+        };
+
+        drop(self.open_page(workspace_id, user_id, date, None)?);
+        let baseline_bytes = if let Some(ref e2ee) = e2ee_engine {
+            if baseline.bytes.is_empty() {
+                Vec::new()
+            } else {
+                e2ee.open_inbound_bytes(&ws, &baseline.bytes).await?
+            }
+        } else {
+            baseline.bytes
+        };
+        if !baseline_bytes.is_empty() {
+            drop(self.apply_remote_update(workspace_id, user_id, date, &baseline_bytes)?);
+        }
+        for delta in pre_deltas {
+            for frame in delta.updates {
+                let bytes = if let Some(ref e2ee) = e2ee_engine {
+                    e2ee.open_inbound_bytes(&ws, &frame).await?
+                } else {
+                    frame
+                };
+                if !bytes.is_empty() {
+                    drop(self.apply_remote_update(workspace_id, user_id, date, &bytes)?);
+                }
+            }
+        }
+
+        let key = PageKey::new(workspace_id, user_id, parsed_date.as_str());
+        let page = self.require_open_page(workspace_id, user_id, date)?;
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let local_sub = page.doc.subscribe_local_update(Box::new(move |bytes| {
+            drop(local_tx.send(bytes.to_vec()));
+            true
+        }));
+
+        let mgr_out = Arc::clone(self);
+        let ws_out = ws.clone();
+        let uid_out = user_id.to_string();
+        let date_out = parsed_date.as_str().to_string();
+        let handle_out = handle.clone();
+        let e2ee_out = e2ee_engine.clone();
+        let outbound_task = tokio::spawn(async move {
+            while let Some(raw_bytes) = local_rx.recv().await {
+                if raw_bytes.is_empty() {
+                    continue;
+                }
+                let frame = match e2ee_out {
+                    Some(ref e2ee) => match e2ee.seal_outbound_bytes(&ws_out, &raw_bytes).await {
+                        Ok(b) => b,
+                        Err(_) => {
+                            drop(mgr_out.set_sync_state(
+                                &ws_out.0,
+                                &uid_out,
+                                &date_out,
+                                TodaySyncState::Offline,
+                            ));
+                            continue;
+                        }
+                    },
+                    None => raw_bytes,
+                };
+                if handle_out.import_raw(&frame).await.is_err() {
+                    drop(mgr_out.set_sync_state(
+                        &ws_out.0,
+                        &uid_out,
+                        &date_out,
+                        TodaySyncState::Offline,
+                    ));
+                } else {
+                    drop(mgr_out.set_sync_state(
+                        &ws_out.0,
+                        &uid_out,
+                        &date_out,
+                        TodaySyncState::Live,
+                    ));
+                }
+            }
+        });
+
+        let mgr_in = Arc::clone(self);
+        let ws_in = ws.clone();
+        let uid_in = user_id.to_string();
+        let date_in = parsed_date.as_str().to_string();
+        let e2ee_in = e2ee_engine;
+        let inbound_task = tokio::spawn(async move {
+            while let Some(ev) = obs.next().await {
+                match ev {
+                    Observed::Invalidated => {
+                        drop(mgr_in.set_sync_state(
+                            &ws_in.0,
+                            &uid_in,
+                            &date_in,
+                            TodaySyncState::Syncing,
+                        ));
+                    }
+                    Observed::Snapshot(snap) => {
+                        if snap.bytes.is_empty() {
+                            continue;
+                        }
+                        let bytes = match e2ee_in {
+                            Some(ref e2ee) => {
+                                match e2ee.open_inbound_bytes(&ws_in, &snap.bytes).await {
+                                    Ok(b) => b,
+                                    Err(_) => break,
+                                }
+                            }
+                            None => snap.bytes,
+                        };
+                        drop(mgr_in.apply_remote_update(&ws_in.0, &uid_in, &date_in, &bytes));
+                        drop(mgr_in.set_sync_state(
+                            &ws_in.0,
+                            &uid_in,
+                            &date_in,
+                            TodaySyncState::Live,
+                        ));
+                    }
+                    Observed::Delta(delta) => {
+                        for frame in delta.updates {
+                            let bytes = match e2ee_in {
+                                Some(ref e2ee) => {
+                                    match e2ee.open_inbound_bytes(&ws_in, &frame).await {
+                                        Ok(b) => b,
+                                        Err(_) => return,
+                                    }
+                                }
+                                None => frame,
+                            };
+                            if !bytes.is_empty() {
+                                drop(
+                                    mgr_in.apply_remote_update(&ws_in.0, &uid_in, &date_in, &bytes),
+                                );
+                            }
+                        }
+                        drop(mgr_in.set_sync_state(
+                            &ws_in.0,
+                            &uid_in,
+                            &date_in,
+                            TodaySyncState::Live,
+                        ));
+                    }
+                }
+            }
+        });
+
+        if let Ok(mut guard) = self.repo_binding.lock()
+            && let Some(binding) = guard.as_mut()
+            && let Some(prev) = binding.sync_handles.insert(
+                key,
+                TodayPageSyncHandle {
+                    inbound_task,
+                    outbound_task,
+                    local_sub,
+                },
+            )
+        {
+            prev.stop();
+        }
+
+        self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Live)
+    }
+
+    /// Flushes local page updates directly to the attached `RepoClient` handle.
+    pub async fn sync_page(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+    ) -> PortResult<TodayPageSnapshotPayload> {
+        let page = self.require_open_page(workspace_id, user_id, date)?;
+        let (handle, e2ee_engine) = self.resolve_repo_doc_handle(workspace_id, &page.doc_id)?;
+        let updates = self.export_all_updates_bytes(workspace_id, user_id, date)?;
+        let frame = if let Some(ref e2ee) = e2ee_engine {
+            e2ee.seal_outbound_bytes(&WorkspaceId(workspace_id.to_string()), &updates)
+                .await?
+        } else {
+            updates
+        };
+        if !frame.is_empty() {
+            handle.import_raw(&frame).await.map_err(map_client_err)?;
+        }
+        self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Live)
+    }
 }
 
 impl Drop for TodayManager {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.repo_binding.lock()
+            && let Some(binding) = guard.take()
+        {
+            for (_, sync_handle) in binding.sync_handles {
+                sync_handle.stop();
+            }
+        }
         if let Ok(mut guard) = self.pages.lock() {
             for (_, page) in guard.drain() {
                 page.dispose();

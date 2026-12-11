@@ -6,9 +6,13 @@ use lody_core::{E2eeControlPort, LodyControlBackend};
 use lody_ports::{IrohRelaySet, PortError, PortResult, StreamsSyncToken, WorkspaceId};
 use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId};
 use loro_e2ee::{
-    AppendLedgerReceipt, BackendError, ClockSample, E2eeBackend, E2eeClock, EnvelopePage,
-    KekCustody, KekError, LedgerPage, PairingWireMsg, RecoveryVaultRecord, RuntimeError,
-    SignedSnapshotRecord, StageToken, StagedEpochBundle, WrappedKekBlob,
+    AccountPairingClaimReply, AccountPairingDeclineReply, AccountPairingPublishReply,
+    AccountPairingPublishRequest, AccountPairingRequestRecord, AccountPairingSubmitRequest,
+    AccountPairingSummary, AccountPairingWithdrawReply, AppendLedgerReceipt, BackendError,
+    ClockSample, E2eeBackend, E2eeClock, EnvelopePage, EpochStagedGroupDto, KekCustody, KekError,
+    LedgerPage, PairingWireMsg, RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto,
+    RecoveryVaultIndexVersionDto, RecoveryVaultRecord, RuntimeError, SignedSnapshotRecord,
+    StageToken, StagedEpochBundle, WrappedKekBlob,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -226,6 +230,16 @@ impl E2eeBackend for ControlBackendE2eeAdapter {
             .await
     }
 
+    async fn stage_epoch_group(
+        &self,
+        group: &GroupId,
+        staged: EpochStagedGroupDto,
+    ) -> Result<StageToken, BackendError> {
+        self.require_blind("stage_epoch_group")?
+            .stage_epoch_group(group, staged)
+            .await
+    }
+
     async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
         self.require_blind("pairing")?
             .pairing_post(channel_id, msg_cbor)
@@ -239,6 +253,66 @@ impl E2eeBackend for ControlBackendE2eeAdapter {
     ) -> Result<Vec<PairingWireMsg>, BackendError> {
         self.require_blind("pairing")?
             .pairing_poll(channel_id, after_seq)
+            .await
+    }
+
+    async fn pairing_submit(
+        &self,
+        req: AccountPairingSubmitRequest,
+    ) -> Result<AccountPairingSummary, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_submit(req)
+            .await
+    }
+
+    async fn pairing_list_pending(&self) -> Result<Vec<AccountPairingSummary>, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_list_pending()
+            .await
+    }
+
+    async fn pairing_read(
+        &self,
+        lookup_id: &str,
+    ) -> Result<Option<AccountPairingRequestRecord>, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_read(lookup_id)
+            .await
+    }
+
+    async fn pairing_withdraw(
+        &self,
+        lookup_id: &str,
+    ) -> Result<AccountPairingWithdrawReply, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_withdraw(lookup_id)
+            .await
+    }
+
+    async fn pairing_decline(
+        &self,
+        request_id: &str,
+    ) -> Result<AccountPairingDeclineReply, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_decline(request_id)
+            .await
+    }
+
+    async fn pairing_publish(
+        &self,
+        req: AccountPairingPublishRequest,
+    ) -> Result<AccountPairingPublishReply, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_publish(req)
+            .await
+    }
+
+    async fn pairing_claim(
+        &self,
+        lookup_id: &str,
+    ) -> Result<Option<AccountPairingClaimReply>, BackendError> {
+        self.require_blind("account_pairing")?
+            .pairing_claim(lookup_id)
             .await
     }
 
@@ -256,6 +330,79 @@ impl E2eeBackend for ControlBackendE2eeAdapter {
     ) -> Result<String, BackendError> {
         self.require_blind("recovery_vault")?
             .vault_put(vault_id, expected_etag, record)
+            .await
+    }
+
+    async fn vault_put_entry(
+        &self,
+        vault_id: &str,
+        entry: RecoveryVaultCiphertextDto,
+    ) -> Result<(), BackendError> {
+        self.require_blind("recovery_vault_v1")?
+            .vault_put_entry(vault_id, entry)
+            .await
+    }
+
+    async fn vault_read_entry(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+    ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+        self.require_blind("recovery_vault_v1")?
+            .vault_read_entry(vault_id, entry_id)
+            .await
+    }
+
+    async fn vault_read_index(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+        self.require_blind("recovery_vault_v1")?
+            .vault_read_index(vault_id)
+            .await
+    }
+
+    async fn vault_cas_index(
+        &self,
+        vault_id: &str,
+        expected: Option<RecoveryVaultIndexVersionDto>,
+        next: RecoveryVaultCiphertextDto,
+        referenced_entry_ids: Vec<String>,
+    ) -> Result<RecoveryVaultCasOutcome, BackendError> {
+        self.require_blind("recovery_vault_v1")?
+            .vault_cas_index(vault_id, expected, next, referenced_entry_ids)
+            .await
+    }
+
+    async fn vault_delete_entry(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        expected_index: RecoveryVaultIndexVersionDto,
+    ) -> Result<(), BackendError> {
+        self.require_blind("recovery_vault_v1")?
+            .vault_delete_entry(vault_id, entry_id, expected_index)
+            .await
+    }
+
+    async fn vault_replace_entry(
+        &self,
+        vault_id: &str,
+        old_entry_id: Option<&str>,
+        new_entry: RecoveryVaultCiphertextDto,
+        expected: Option<RecoveryVaultIndexVersionDto>,
+        next_index: RecoveryVaultCiphertextDto,
+        referenced_entry_ids: Vec<String>,
+    ) -> Result<RecoveryVaultCasOutcome, BackendError> {
+        self.require_blind("recovery_vault_v1")?
+            .vault_replace_entry(
+                vault_id,
+                old_entry_id,
+                new_entry,
+                expected,
+                next_index,
+                referenced_entry_ids,
+            )
             .await
     }
 }

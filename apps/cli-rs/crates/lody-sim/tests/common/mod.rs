@@ -7,7 +7,7 @@ use lody_client::today::{TodayManager, TodayOutline};
 use lody_client::{
     ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply, ClientStartConfig,
     HostBridgeKekAdapter, KekCustodyPort, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
-    PasskeyAssertionPort,
+    PasskeyAssertionOutcome, PasskeyAssertionPort, PasskeyRegistrationOutcome,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
@@ -143,6 +143,43 @@ impl PasskeyAssertionPort for MockPasskeyPort {
         _allow_credential_ids: &[Vec<u8>],
     ) -> PortResult<Vec<u8>> {
         Ok(challenge.to_vec())
+    }
+
+    async fn create_credential_typed(
+        &self,
+        challenge: &[u8],
+        _rp_id: &str,
+        _user_id: &str,
+    ) -> PortResult<PasskeyRegistrationOutcome> {
+        Ok(PasskeyRegistrationOutcome {
+            credential_id: challenge.to_vec(),
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some([0x7Au8; 32]),
+            attestation_object: None,
+            client_data_json: None,
+        })
+    }
+
+    async fn get_assertion_typed(
+        &self,
+        challenge: &[u8],
+        _rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<PasskeyAssertionOutcome> {
+        let credential_id = allow_credential_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| challenge.to_vec());
+        Ok(PasskeyAssertionOutcome {
+            credential_id,
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some([0x7Au8; 32]),
+            authenticator_data: None,
+            client_data_json: None,
+            signature: None,
+        })
     }
 }
 
@@ -1003,6 +1040,7 @@ impl SimClientNode {
             member_id: membership_id,
             user_id,
             encrypted_device_blob,
+            encrypted_credential_blob: None,
             installed_epochs: Vec::new(),
         };
         let custody_blob = container.encode().expect("encode CustodyContainer");
