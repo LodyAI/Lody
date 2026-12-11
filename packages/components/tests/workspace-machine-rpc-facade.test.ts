@@ -3191,6 +3191,24 @@ describe('Agent configuration control', () => {
     expect(frames.join()).not.toContain(secret);
   });
 
+  it('uses the machine client of an ordinary workspace, which seals the operation itself', async () => {
+    const received: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => owningMachine,
+      getMachineRpcClient: async (machineId) =>
+        ({
+          requestMachineAgentConfig: async (sent: unknown) => {
+            received.push([machineId, sent]);
+            return outcome;
+          },
+        }) as never,
+    });
+    expect(await facade.requestMachineAgentConfig(remoteMachineId, operation)).toEqual(outcome);
+    expect(received).toEqual([[remoteMachineId, operation]]);
+  });
+
   it('hands the operation to this computer without the network', async () => {
     const sent: unknown[] = [];
     vi.stubGlobal('window', {

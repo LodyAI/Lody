@@ -148,7 +148,8 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 ## Access
 
 - Never write per-session `sessionLaunchConfig`: the first `session/create` payload is transient,
-  resume and dispatch resolve from agent config/project, and the legacy row is fallback only.
+  and resume and dispatch resolve only from this machine's Agents and the project. Session
+  metadata names the Agent; never take launch settings or scripts from it.
 - Dispatch access: local policy, then optional-cloud three-state. The owner cache or a member
   allow confirmed <1h ago may allow offline; `remote_missing`/definitive `denied` fail the turn;
   `indeterminate` stays pending behind `verifyMachineAccessWithRetry()`. A throw is never denial.

@@ -3434,7 +3434,6 @@ export class SessionExecutionService {
     return {
       sessionId,
       machineId: this.deps.machineId,
-      workspaceId: this.deps.workspaceId,
       workspaceDocument: this.deps.workspaceDocument,
       logger: this.deps.logger,
       getSessionHistoryQuery: () => this.getSessionHistoryQuery(sessionDoc),
@@ -7920,7 +7919,6 @@ export class SessionExecutionService {
         const storedLaunchConfig = yield* self.tryPromise(() =>
           resolveSessionLaunchConfig({
             workspaceDocument: self.deps.workspaceDocument,
-            workspaceId: self.deps.workspaceId,
             machineId: self.deps.machineId,
             sessionId,
             sessionMeta: meta ?? undefined,

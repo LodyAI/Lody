@@ -53,11 +53,9 @@ import {
   FREE_SESSION_LIMIT_PER_WORKSPACE,
   getServerNow,
   isLegacyPiProvider,
-  migratePiProvider,
+  machineOwnsAgentConfig,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  getMachineFlockDocId,
-  machineFlockKeys,
   hashAnalyticsId,
   type SessionStartFailureReason,
   InFlightDedupe,
@@ -111,7 +109,6 @@ import {
   type WorkdirMode,
 } from '@/components/shared';
 import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
-import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
@@ -7575,12 +7572,13 @@ function WorkspaceChatLanding({
   const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const [piMigrationBusy, setPiMigrationBusy] = useState(false);
   const [piMigrationError, setPiMigrationError] = useState(false);
-  const migratablePiProviders = legacyPiProviders.filter((config) =>
-    machineSupportsProtocolCapability(
-      machines.get(config.machineId),
-      MACHINE_PROTOCOL_CAPABILITIES.builtinPi
-    )
-  );
+  const migratablePiProviders = legacyPiProviders.filter(({ machineId }) => {
+    const machine = machines.get(machineId);
+    return (
+      machineOwnsAgentConfig(machine) &&
+      machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.builtinPi)
+    );
+  });
   const canMigratePi = migratablePiProviders.length > 0;
   const confirmPiMigration = async () => {
     if (!runtime || piMigrationBusy || !canMigratePi) return;
@@ -7588,23 +7586,10 @@ function WorkspaceChatLanding({
     setPiMigrationError(false);
     try {
       for (const config of migratablePiProviders) {
-        if (agentsLiveOnMachine(runtime)) {
-          await patchAgentConfig({
-            config,
-            patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
-          });
-          continue;
-        }
-        await runtime.writer.flockRowUpdate(
-          getMachineFlockDocId(runtime.workspaceId, config.machineId),
-          machineFlockKeys.agentConfig(config.id),
-          (current) =>
-            isLegacyPiProvider(current) &&
-            current.id === config.id &&
-            current.machineId === config.machineId
-              ? migratePiProvider(current)
-              : undefined
-        );
+        await patchAgentConfig({
+          config,
+          patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
+        });
       }
     } catch {
       setPiMigrationError(true);

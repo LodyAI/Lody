@@ -18,6 +18,8 @@ import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
 import {
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
+  type MachineFlockWritableFlock,
+  type MachineId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -30,6 +32,8 @@ import {
   type Journal,
   type Manifest,
 } from './model';
+import { MachineAgentStore, ordinaryAgentFile } from '../machine-agent-store';
+import { takeMachineAgents } from './agents';
 import { freezeSource, loadJournal, sourceDocumentPath } from './source';
 import { migrateSnapshot, migrationStep, MigrationRuntime } from './engine';
 import { openMigrationTarget } from './target';
@@ -390,6 +394,60 @@ describe('OSS migration', () => {
     expect(first(frozen.documents).meta.isArchived).toBe(true);
     expect(hashBytes(await fs.readFile(dbPath))).toBe(before);
   });
+  it('reads Agents from the OSS machine’s own storage, not from its displayed copy', async () => {
+    const { manifest, root } = await sourceWithToday('local:owner');
+    const file = ordinaryAgentFile(root, manifest.sourceWorkspaceId, manifest.sourceMachineId);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const machineId = manifest.sourceMachineId as MachineId;
+    const agents = new MachineAgentStore({
+      file,
+      machineId,
+      now: () => 1,
+      importsSharedAgents: true,
+    });
+    agents.completeMigration(new Flock() as unknown as MachineFlockWritableFlock, {
+      localAgentTypes: [],
+      legacyConfigs: [],
+    });
+    const config = {
+      id: 'agent-1',
+      machineId,
+      name: 'Own endpoint',
+      cliType: 'custom' as const,
+      agentType: 'custom',
+      customAcp: { command: '/opt/agent', args: [] },
+      env: { EXAMPLE_API_KEY: 'synthetic-key' },
+    };
+    agents.control({
+      action: 'save',
+      operationId: '11111111-1111-4111-8111-111111111111',
+      expectedRevision: null,
+      config,
+    });
+    const before = await fs.readFile(file, 'utf8');
+    const dbPath = path.join(root, 'loro-repo', manifest.sourceWorkspaceId, 'repo.sqlite3');
+    const store = new SqliteRepoStore({ path: dbPath });
+    const repo = await LoroRepo.create({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
+    const flockId = `${manifest.sourceWorkspaceId}:mf:${machineId}`;
+    const shared = await repo.openFlockDoc(flockId);
+    agents.publish(shared.flock as unknown as MachineFlockWritableFlock);
+    await repo.persistFlockDocNow(flockId, shared.flock);
+    await repo.flush();
+    await repo.destroy();
+    store.close();
+
+    const frozen = await freezeSource({ ...manifest, sourcePath: root }, path.join(root, 'backup'));
+    expect(takeMachineAgents(frozen).agents).toEqual([
+      { ...config, machineId: manifest.targetMachineId },
+    ]);
+    expect(await fs.readFile(file, 'utf8')).toBe(before);
+
+    await fs.writeFile(file, '{');
+    await expect(
+      freezeSource({ ...manifest, sourcePath: root }, path.join(root, 'second'))
+    ).rejects.toThrow('Nothing has been uploaded');
+  });
+
   async function sourceWithToday(userId: string) {
     const { manifest } = fixture();
     const root = await temporary();

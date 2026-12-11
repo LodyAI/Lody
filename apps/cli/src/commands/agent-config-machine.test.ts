@@ -20,6 +20,9 @@ const state = vi.hoisted(() => ({
   shared: undefined as unknown,
   handle: undefined as unknown as (request: unknown) => unknown,
   capabilities: {} as Record<string, number>,
+  contentMode: 'e2ee' as 'e2ee' | undefined,
+  ownerUserId: 'owner',
+  thisMachine: 'machine-id',
   written: 0,
 }));
 
@@ -28,8 +31,8 @@ vi.mock('@/utils/file-lock', () => ({
 }));
 vi.mock('@/lib/command-runtime', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/command-runtime')>()),
-  getAuthContextOrThrow: () => ({ machineId: 'machine-id', userId: 'owner' }),
-  resolveWorkspaceOrThrow: async () => ({ id: 'workspace-id', contentMode: 'e2ee' }),
+  getAuthContextOrThrow: () => ({ machineId: state.thisMachine, userId: 'owner' }),
+  resolveWorkspaceOrThrow: async () => ({ id: 'workspace-id', contentMode: state.contentMode }),
   withWorkspaceManager: async (
     _auth: unknown,
     _workspace: unknown,
@@ -48,12 +51,27 @@ vi.mock('@/lib/command-runtime', async (importOriginal) => ({
       syncMachineFlockDoc: async () => true,
     }),
   listAliveDocMetas: async () => [
-    { meta: { id: 'machine-id', name: 'Box', protocolCapabilities: state.capabilities } },
+    {
+      meta: {
+        id: 'machine-id',
+        name: 'Box',
+        ownerUserId: state.ownerUserId,
+        protocolCapabilities: state.capabilities,
+      },
+    },
   ],
   runOneShotCommand: async (_name: string, _options: unknown, action: () => Promise<void>) =>
     action(),
   ensureWorkspaceMetaSynced: async () => void state.written++,
   localMachineRpc: async (request: unknown) => state.handle(request),
+  withMachineRpcClient: async (
+    target: { machineId: string },
+    action: (client: object) => Promise<unknown>
+  ) =>
+    action({
+      requestMachineAgentConfig: async (params: unknown) =>
+        (state.handle({ machineId: target.machineId, params }) as { outcome: unknown }).outcome,
+    }),
 }));
 
 let directory: string;
@@ -75,6 +93,9 @@ beforeEach(async () => {
   Object.assign(state, {
     shared,
     written: 0,
+    contentMode: 'e2ee',
+    ownerUserId: 'owner',
+    thisMachine: 'machine-id',
     capabilities: { machineAgentConfig: 1, magpieImport: 1, providerSetup: 1, builtinPi: 1 },
     handle: (request: LocalMachineRpcRequest) => ({
       type: 'machine/agent-config',
@@ -89,6 +110,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -113,7 +135,13 @@ const create = async () =>
     'OTHER=1'
   )) as AgentConfigId;
 
-it('creates, edits and deletes through the machine and keeps values it was not given', async () => {
+it.each([
+  ['an encrypted workspace', 'e2ee', 'machine-id'],
+  ['an ordinary workspace', undefined, 'machine-id'],
+  ['another machine of an ordinary workspace', undefined, 'laptop'],
+] as const)('creates, edits and deletes through the machine in %s', async (_name, mode, from) => {
+  Object.assign(state, { contentMode: mode, thisMachine: from });
+  vi.stubEnv('LODY_MACHINE_ID', 'machine-id');
   const id = await create();
   expect(stored()[id]?.env).toEqual({ ANTHROPIC_API_KEY: SECRET, OTHER: '1' });
 
@@ -153,4 +181,26 @@ it('asks for an update instead of writing the shared document for an older machi
   await expect(create()).rejects.toThrow('Update Lody on Box');
   await expect(run('import-magpie', '--targets', 'pi')).rejects.toThrow('Update Lody on Box');
   expect([...shared.scan()]).toEqual([]);
+});
+
+it("names the owner's right before it contacts another member's machine", async () => {
+  Object.assign(state, {
+    contentMode: undefined,
+    thisMachine: 'laptop',
+    ownerUserId: 'someone-else',
+  });
+  vi.stubEnv('LODY_MACHINE_ID', 'machine-id');
+  await expect(create()).rejects.toThrow('Only the owner of Box can change its Agents');
+  expect(stored()).toEqual({});
+});
+
+it("changes the workspace's own cloud machine for a member", async () => {
+  Object.assign(state, {
+    contentMode: undefined,
+    thisMachine: 'laptop',
+    ownerUserId: 'svc_ws_workspace-id',
+  });
+  vi.stubEnv('LODY_MACHINE_ID', 'machine-id');
+  await create();
+  expect(Object.values(stored())).toHaveLength(1);
 });

@@ -50,14 +50,14 @@ JSON array aliases remain. The local daemon project listing, trusted Agent confi
 `show`, and explicit legacy detailed machine output remain available.
 
 Configuration inspection has a separate presentation contract: `show` exposes sorted
-`envKeys` by default, including keys whose value is empty, with no `env` values. Only
-explicit `show --show-secrets` includes `env`. JSON create/update acknowledge the
+`envKeys` by default, including keys whose value is empty, with no `env` values. Values
+stay on the machine and [cannot be read back](machine-owned-agent-config.md). JSON create/update acknowledge the
 `agentConfigId` and `changedFields` (initialized/requested field names), never the full stored
 configuration. The stored launch values remain intact. Invalid assignments report
 positions without raw input. This deliberately changes scripts that consumed the
 old full configuration JSON: use the receipt id and explicitly inspect when needed.
 Presentation fields are allowlisted; runtime/auth/custom-launch and future fields
-are not implicitly exported, even with the reveal flag. This is accidental-disclosure
+are not implicitly exported. This is accidental-disclosure
 prevention, not a new authorization boundary or a full backup format.
 
 The existing cloud workspace runtime supplies the initial integration. New CLI

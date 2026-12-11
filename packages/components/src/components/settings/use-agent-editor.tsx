@@ -5,7 +5,6 @@ import type { AgentConfigMeta, MachineViewMeta, OwnerAgentConfigView } from '@lo
 import { cmdReviewMachineAgentAtom } from '@/atoms/agents';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
-  agentsLiveOnMachine,
   loadMachineAgentForEdit,
   machineAgentErrorMessage,
   readMachineAgentView,
@@ -15,8 +14,8 @@ import type { AgentConfigDialogMode } from './agent-config-dialog';
 import { MachineAgentReviewDialog } from './machine-agent-review-dialog';
 
 /**
- * Opens an Agent for editing. When its machine owns it, the displayed row lacks the command and
- * keys, so the edit starts from the machine's copy; an Agent waiting for review opens that first.
+ * Opens an Agent for editing. The displayed row lacks the command and keys, so the edit starts
+ * from the machine's copy; an Agent waiting for review opens that first.
  */
 export function useAgentEditor(
   onOpen: (machine: MachineViewMeta, mode: AgentConfigDialogMode) => void
@@ -37,10 +36,7 @@ export function useAgentEditor(
   const openEditor = useCallback(
     async (machine: MachineViewMeta, config: AgentConfigMeta) => {
       const request = ++requestRef.current;
-      if (!runtime || !agentsLiveOnMachine(runtime)) {
-        onOpen(machine, { kind: 'edit', config });
-        return;
-      }
+      if (!runtime) return;
       try {
         if (config.needsReview) {
           const view = await readMachineAgentView(runtime, config, 'pendingReview');

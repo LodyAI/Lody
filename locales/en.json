@@ -4149,7 +4149,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "Update daemon",
   "settings.agent.machineLifecycle.upgradeFailed": "Update request failed",
   "settings.agent.machineLifecycle.upgradeTimeout": "Update request timed out",
-  "settings.agent.migration.banner": "Upgrading agent configs to be per-machine…",
   "settings.agent.provider.addProvider": "Add provider",
   "settings.agent.provider.empty": "No providers on this machine yet.",
   "settings.agent.provider.envCount": "{{count}} envs",

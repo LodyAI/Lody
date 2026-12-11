@@ -231,6 +231,12 @@ import {
   type SorbetRemoteControlResponse,
   MachineGitHostRemoteControlResponseSchema,
   type MachineGitHostRemoteControlResponse,
+  AgentConfigExchangeParamsSchema,
+  AgentConfigRpcResultSchema,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
+  type AgentConfigExchangeParams,
+  type AgentConfigRpcResult,
 } from '@lody/shared';
 import {
   encryptRpcSecret,
@@ -245,6 +251,7 @@ import type {
   LoroStreamsLiveRequestMode,
   LoroStreamsLiveTransport,
 } from './live-mode-policy';
+import { requestSealedAgentConfig } from './agent-config-exchange';
 import { LoroStreamsLiveModePolicy } from './live-mode-policy';
 import {
   isTransientGatewayStatus,
@@ -336,6 +343,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-authenticate',
   'machine/sorbet-control',
   'machine/git-host-control',
+  'machine/agent-config',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
   'machine/memory',
@@ -581,6 +589,12 @@ export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.ext
 export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/git-host-control'),
   params: GitHostSealedControlRpcParamsSchema,
+}).strict();
+
+/** Ordinary workspaces send only the sealed exchange; a plain operation does not parse here. */
+export const LoroMachineAgentConfigRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/agent-config'),
+  params: AgentConfigExchangeParamsSchema,
 }).strict();
 
 export const LoroMachineAcpBinaryStatusRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -1015,6 +1029,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpAuthenticateRpcRequestSchema,
   LoroMachineSorbetControlRpcRequestSchema,
   LoroMachineGitHostControlRpcRequestSchema,
+  LoroMachineAgentConfigRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
   LoroMemoryProviderRpcRequestSchema,
@@ -2064,6 +2079,7 @@ export type LoroMachineRpcResult =
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
+  | AgentConfigRpcResult
   | SessionCancelResponse
   | LoroSessionLiveStatusRpcResponse
   | SessionWithdrawInputResponse
@@ -2545,6 +2561,10 @@ const parseRpcSuccessResult = async (
   }
   if (response.method === 'machine/git-host-control') {
     const parsed = MachineGitHostRemoteControlResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'machine/agent-config') {
+    const parsed = AgentConfigRpcResultSchema.safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
   if (response.method === 'machine/acp-binary-status') {
@@ -3734,6 +3754,32 @@ export class LoroStreamsMachineRpcClient {
     })) as MachineGitHostRemoteControlResponse | null;
   }
 
+  /** This route names no requesting device, so both sides bind an empty one. */
+  async requestMachineAgentConfig(
+    operation: AgentConfigControlOperation
+  ): Promise<AgentConfigControlResult> {
+    return await requestSealedAgentConfig({
+      workspaceId: this.options.workspaceId,
+      machineId: this.options.machineId,
+      operation,
+      send: async (params) => {
+        const result = await this.sendRequest({
+          method: 'machine/agent-config',
+          params,
+          timeoutMs: 30_000,
+        });
+        if (!result) throw new Error('The machine did not answer.');
+        return {
+          requesterDevice: '',
+          response:
+            'success' in result && !result.success
+              ? { ok: false, error: 'The machine refused this Agent request.' }
+              : { ok: true, result },
+        };
+      },
+    });
+  }
+
   async requestMachineAcpCapabilitiesRefresh(options: {
     configId: AgentConfigId;
     force?: boolean;
@@ -4800,6 +4846,11 @@ export class LoroStreamsMachineRpcClient {
           params: SealedControlRpcParams;
         }
       | {
+          method: 'machine/agent-config';
+          timeoutMs: number;
+          params: AgentConfigExchangeParams;
+        }
+      | {
           method: 'machine/acp-binary-status';
           timeoutMs: number;
           params: {
@@ -5370,6 +5421,9 @@ export class LoroStreamsMachineRpcClient {
           break;
         case 'machine/sorbet-control':
         case 'machine/git-host-control':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'machine/agent-config':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/acp-binary-status':

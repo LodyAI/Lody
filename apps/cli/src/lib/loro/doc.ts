@@ -221,7 +221,7 @@ import {
 } from '@/lib/agent-config-machine-flock';
 import {
   bindMachineAgentStore,
-  getMachineAgentStore,
+  getBoundMachineAgentStore,
   openMachineAgentRows,
 } from '@/lib/machine-agent-rows';
 import type { MachineAgentStore } from '@/lib/machine-agent-store';
@@ -4546,7 +4546,7 @@ export class LoroDocumentManager {
   }
 
   getMachineAgentStore(): MachineAgentStore | undefined {
-    return getMachineAgentStore(this.repo);
+    return getBoundMachineAgentStore(this.repo);
   }
 
   /** Runs after every store change and whenever someone else changed the published rows. */
@@ -4567,10 +4567,17 @@ export class LoroDocumentManager {
     }
   }
 
-  /** One import of Agents saved before this machine owned them; needs a synchronized document. */
+  /**
+   * One import of Agents saved before this machine owned them; needs a synchronized document.
+   * Returns those whose model list did not come along and has to be read again.
+   */
   async migrateMachineAgents(localAgentTypes: readonly string[]): Promise<AgentConfigId[]> {
     const store = this.getMachineAgentStore();
-    if (!store || store.migrated) return [];
+    if (!store) return [];
+    if (store.migrated) {
+      await this.removeImportedAgentRecords();
+      return [];
+    }
     const handle = await this.repo.openFlockDoc(
       getMachineFlockDocId(this.workspaceId, store.machineId)
     );
@@ -4578,6 +4585,7 @@ export class LoroDocumentManager {
     store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
     await this.publishMachineAgents();
     await this.removeImportedAgentRecords();
+    if (store.importsSharedAgents) return [];
     return Object.values(
       await readMachineAgentConfigs(this.repo, this.workspaceId, store.machineId)
     ).map((config) => config.id);

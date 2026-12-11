@@ -1,11 +1,9 @@
 import {
-  deleteAgentConfigFromFlock,
   getAcpCapabilityCacheKey,
   getAgentConfigRoomId,
   getMachineFlockAcpCapabilities,
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
-  getServerNow,
   isAgentConfigDocRoomId,
   isLoroRepoDocDeleted,
   isMachineDocRoomId,
@@ -225,30 +223,6 @@ export async function unselectPiExtensions(
       options
     );
   }
-}
-
-export async function deleteMachineAgentConfig(
-  repo: LoroRepo,
-  workspaceId: WorkspaceId,
-  config: AgentConfigMeta,
-  options: { sync?: MachineFlockSyncScheduler; reason?: string } = {}
-): Promise<void> {
-  const handle = await openMachineAgentRows(repo, workspaceId, config.machineId);
-  // Deleting the row also records an opt-out when needed, both in one commit (see deleteAgentConfigFromFlock).
-  const changed = deleteAgentConfigFromFlock(handle.flock, config, getServerNow());
-  if (!changed) {
-    await deleteLoroRepoMetaAgentConfigIfPresent(repo, config.id);
-    return;
-  }
-  await repo.flush();
-  if (options.sync) {
-    options.sync.markMachineFlockDocDirty(config.machineId, {
-      reason: options.reason ?? 'agent-config-delete',
-    });
-  } else {
-    await handle.syncOnce().catch(() => undefined);
-  }
-  await deleteLoroRepoMetaAgentConfigIfPresent(repo, config.id);
 }
 
 export async function listMachineAgentConfigs(

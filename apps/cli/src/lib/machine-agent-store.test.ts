@@ -5,7 +5,9 @@ import path from 'node:path';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   AgentConfigControlResultSchema,
+  getMachineFlockAcpCapabilities,
   getMachineFlockAgentConfigs,
+  getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockProviderSetups,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
@@ -412,5 +414,83 @@ describe('configurations from before the machine owned them', () => {
     writeShared(shared, row('keyed', { env: { OPENAI_API_KEY: SECRET } }));
     expect(open().publish(shared)).toBe(false);
     expect(configs(shared)['keyed' as AgentConfigId]?.env).toEqual({ OPENAI_API_KEY: SECRET });
+  });
+});
+
+describe('configurations of an ordinary workspace from before the machine owned them', () => {
+  const ordinary = () =>
+    new MachineAgentStore({ file, machineId, now: () => 1_000, importsSharedAgents: true });
+  const migrate = (store: MachineAgentStore, shared: MachineFlockWritableFlock) =>
+    store.completeMigration(shared, {
+      localAgentTypes: [],
+      legacyConfigs: [row('older', { env: { KEY: SECRET } })],
+    });
+
+  it('keeps every Agent, unfinished setup, removal and model list without a review', () => {
+    const shared = sharedFlock();
+    writeShared(shared, row('keyed', { env: { OPENAI_API_KEY: SECRET } }));
+    writeShared(
+      shared,
+      row('command', { cliType: 'custom', agentType: 'x', customAcp: { command: 'run-me' } })
+    );
+    const preparing = row('preparing', { env: { KEY: SECRET } });
+    writeMachineFlockRowToFlock(shared, {
+      key: machineFlockKeys.providerSetup(preparing.id),
+      value: {
+        v: 1,
+        id: preparing.id,
+        machineId,
+        config: preparing,
+        status: 'queued',
+        attempt: 2,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    });
+    writeMachineFlockRowToFlock(shared, {
+      key: machineFlockKeys.builtinAgentOptOut('grok'),
+      value: { v: 1, removedAt: 1 },
+    });
+    const capability = {
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      modes: [],
+      models: [{ modelId: 'model-1', name: 'Model 1' }],
+      fetchedAt: 1,
+    };
+    writeMachineFlockRowToFlock(shared, {
+      key: machineFlockKeys.acpCapability('keyed' as AgentConfigId),
+      value: capability,
+    });
+    migrate(ordinary(), shared);
+
+    const store = ordinary();
+    const rows = readMachineFlockRowsFromFlock(store.flock);
+    expect(getMachineFlockAgentConfigs(rows)).toMatchObject({
+      keyed: { env: { OPENAI_API_KEY: SECRET } },
+      command: { customAcp: { command: 'run-me' } },
+      older: { env: { KEY: SECRET } },
+    });
+    expect(getMachineFlockProviderSetups(rows)).toMatchObject({
+      preparing: { status: 'queued', attempt: 2, config: { env: { KEY: SECRET } } },
+    });
+    expect([...getMachineFlockBuiltinAgentOptOuts(rows)]).toEqual(['grok']);
+    expect(Object.values(getMachineFlockAcpCapabilities(rows))).toMatchObject([
+      { models: capability.models },
+    ]);
+    expect(store.control({ action: 'list' })).toMatchObject({ ok: true, pendingReview: [] });
+
+    store.publish(shared);
+    expect(JSON.stringify([...shared.scan()])).not.toMatch(/run-me|synthetic-secret/);
+    expect(Object.keys(configs(shared)).sort()).toEqual(['command', 'keyed', 'older']);
+  });
+
+  it('accepts no change before the import, so that an edit cannot miss an existing Agent', () => {
+    const shared = sharedFlock();
+    const store = ordinary();
+    expect(store.control({ action: 'list' })).toMatchObject({ ok: false, code: 'unavailable' });
+    expect(store.control(save(draft('a')))).toMatchObject({ ok: false, code: 'unavailable' });
+    migrate(store, shared);
+    expect(store.control(save(draft('a'))).ok).toBe(true);
   });
 });

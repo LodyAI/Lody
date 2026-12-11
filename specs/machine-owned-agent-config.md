@@ -5,13 +5,14 @@ Translation: current
 
 [中文](machine-owned-agent-config.zh.md)
 
-Someone pairs a server with an encrypted workspace and then, from a browser or another
+Someone connects a server to a workspace and then, from a browser or another
 computer, adds an Agent to it, enters an API key and starts a conversation. Other
 members can see that the Agent exists and, where the machine is shared with them, use
 it. They cannot change what it runs or read its key.
 
-This Spec covers end-to-end encrypted workspaces. Ordinary workspaces keep their
-configuration in the shared machine document.
+This applies to end-to-end encrypted and ordinary workspaces. They share the storage, the
+request and the interface; they differ in how the machine knows who is asking and in how
+existing Agents are taken over.
 
 ## Who holds what
 
@@ -27,13 +28,18 @@ the command, environment and account always come from the machine's file.
 
 ## Who may change it
 
-Only the machine's owner, from a currently authorized device. The machine checks both
-itself, so a hidden button is never the protection. A workspace admin who does not own
-the machine is refused. The owner's app and CLI use the encrypted channel, or local IPC
-on the same computer; both reach the same handler. There is no plaintext route.
+The machine's owner. On the same computer the app and CLI use local IPC; every route
+reaches the same handler, and a change and its result are sealed to one-time keys of the
+machine and the requester.
 
-Every member holds the workspace key, so a change and its result are additionally sealed
-to one-time keys of the machine and the requesting device.
+In an encrypted workspace the owner must use a currently authorized device. The machine
+checks both itself, so a hidden button is never the protection. A workspace admin who
+does not own the machine is refused. There is no plaintext route.
+
+In an ordinary workspace the request uses the existing machine RPC route, which does not
+tell the machine who is asking. The app and CLI offer the change only to the owner; the
+machine relies on that route's own access control. Signed-in members may manage a cloud
+machine that belongs to the workspace, as before.
 
 - The machine must be online and run a version that supports this. Nothing is queued in
   the shared document for later.
@@ -46,12 +52,17 @@ to one-time keys of the machine and the requesting device.
 
 ## Agents that already exist
 
-A row in the shared document does not prove who wrote it. On its first confirmed sync
-after the update, the machine keeps an Agent without asking only if it is a built-in
+**Ordinary workspaces.** On its first confirmed sync after the update, the machine takes
+over every Agent, unfinished setup and model list without asking, because the previous
+version already ran them. Until then it keeps using the shared document, and changes are
+refused with a message. A machine without a cloud takes them over at startup.
+
+**Encrypted workspaces.** A row in the shared document does not prove who wrote it. On its
+first confirmed sync after the update, the machine keeps an Agent without asking only if it is a built-in
 type the machine itself detects and the row adds nothing to it. Every other Agent stays
 visible as "needs review" and cannot run until the owner keeps or removes it once.
 
-The machine then removes commands and environment values from the shared document.
+In both, the machine then removes commands and environment values from the shared document.
 Earlier copies can remain in its history, so the owner should replace keys that were
 stored there.
 
@@ -61,8 +72,10 @@ stored there.
   as the same operating system user.
 - The prompt and session defaults in the display copy can differ from the machine's
   version until the machine restores them.
-- The file belongs to one device identity. A machine paired again with a new identity
-  starts without its custom Agents.
+- In an encrypted workspace the file belongs to one device identity. A machine paired again
+  with a new identity starts without its custom Agents.
+- An older app still writes to the shared document. The machine undoes such an edit.
+- A CLI downgraded after the takeover finds Agents without commands or keys.
 
 Evidence: [decision note](../.agents/notes/implemented/architecture/2026-12-10-machine-owned-agent-config.md),
 [store tests](../apps/cli/src/lib/machine-agent-store.test.ts),

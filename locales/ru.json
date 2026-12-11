@@ -4026,7 +4026,6 @@
   "settings.agent.machineLifecycle.upgradeButton": "Обновить демон",
   "settings.agent.machineLifecycle.upgradeFailed": "Запрос на обновление не удался",
   "settings.agent.machineLifecycle.upgradeTimeout": "Истекло время ожидания запроса на обновление",
-  "settings.agent.migration.banner": "Обновление конфигураций агентов для привязки к машинам…",
   "settings.agent.provider.addProvider": "Добавить провайдер",
   "settings.agent.provider.empty": "На этой машине пока нет провайдеров.",
   "settings.agent.provider.envCount": "{{count}} перем. окружения",
