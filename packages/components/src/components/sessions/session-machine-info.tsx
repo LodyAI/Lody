@@ -1,15 +1,18 @@
 import * as stylex from '@stylexjs/stylex';
 import { Cloud, Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { MachineId } from '@lody/shared';
+import type { LodyMachinePresenceResources, MachineId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
+import { Separator } from '@lody/ui/separator';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   CloudMachineSpecBadge,
   CloudMachineStatusIndicator,
 } from '@/components/shared/cloud-machine-status';
+import { MachineResourceSummary } from '@/components/shared/machine-resource-summary';
+import { useMachinePresenceResources } from '@/hooks/use-machine-online-status';
 import {
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineShapeLabel,
@@ -25,6 +28,11 @@ export type SessionMachineInfo = {
   isCurrent?: boolean;
   onlineStatus: 'online' | 'offline' | 'unknown';
   cloud?: CloudMachineDisplayInfo | null;
+  /**
+   * Optional snapshot of machine resource usage. Omit to read live presence
+   * metrics while the popover is open; pass `null` to explicitly hide them.
+   */
+  resources?: LodyMachinePresenceResources | null;
 };
 
 const styles = stylex.create({
@@ -62,7 +70,32 @@ const styles = stylex.create({
   row: { display: 'flex', alignItems: 'baseline', gap: space[4] },
   label: { color: colors.secondaryLabel, flexShrink: 0 },
   value: { margin: 0, marginLeft: 'auto', textAlign: 'right' },
+  resourcesSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    marginTop: space[3],
+  },
+  resources: {
+    rowGap: space[1.5],
+  },
 });
+
+function MachineResourcesSection({ resources }: { resources: LodyMachinePresenceResources }) {
+  return (
+    <div {...stylex.props(styles.resourcesSection)}>
+      <Separator />
+      <MachineResourceSummary resources={resources} xstyle={styles.resources} />
+    </div>
+  );
+}
+
+/** Mounted only inside the open popover so heartbeats do not re-render the resting bar. */
+function LiveMachineResourcesSection({ machineId }: { machineId: MachineId }) {
+  const resources = useMachinePresenceResources(machineId);
+  if (!resources) return null;
+  return <MachineResourcesSection resources={resources} />;
+}
 
 /** Execution target stays visible; ownership is disclosed only in its card. */
 export function SessionMachineInfo({
@@ -76,6 +109,9 @@ export function SessionMachineInfo({
   const name = machine.name.trim();
   if (!name) return null;
   const offline = !machine.cloud && machine.onlineStatus === 'offline';
+  const canShowResources = machine.cloud
+    ? machine.cloud.displayState === 'awake'
+    : machine.onlineStatus === 'online';
   const owner = machine.isOwn
     ? t('sessions.machineInfo.you', 'You')
     : machine.ownerName?.trim() || t('sessions.machineInfo.unknownOwner', 'Unknown owner');
@@ -158,6 +194,15 @@ export function SessionMachineInfo({
               <dd {...stylex.props(styles.value, offline && styles.offline)}>{status}</dd>
             </div>
           </dl>
+          {canShowResources ? (
+            machine.resources !== undefined ? (
+              machine.resources ? (
+                <MachineResourcesSection resources={machine.resources} />
+              ) : null
+            ) : (
+              <LiveMachineResourcesSection machineId={machine.machineId} />
+            )
+          ) : null}
         </div>
       </Popover.Content>
     </Popover.Root>
