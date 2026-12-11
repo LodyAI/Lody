@@ -3,9 +3,19 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { McpServerId, MachineId, SessionId, WorkspaceId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadSessionMcpCatalog } from '@/agent/session-mcp-resolver';
+import {
+  loadSessionMcpCatalog,
+  readSessionMcpConfigFingerprint,
+} from '@/agent/session-mcp-resolver';
+import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
 import { scriptApprovalItem, stdioApprovalItem } from '@/lib/execution-approval';
 import { MachineAgentStore } from '@/lib/machine-agent-store';
+
+vi.mock('@/lib/workspace', () => ({
+  listWorkspaceGitHubRepositoriesForCliToken: async () => [
+    { fullName: 'acme/app', worktreeCleanup: { scripts: { bash: 'rm -rf build' } } },
+  ],
+}));
 
 const machineId = 'machine-1' as MachineId;
 const serverId = 'server-1' as McpServerId;
@@ -106,5 +116,51 @@ describe('owner approval of shared commands', () => {
     const item = stdioApprovalItem(entry)!;
     store.control({ action: 'approve', operationId: operationId(), hash: item.hash });
     expect((await load())({ http: true }).servers).toMatchObject([{ command: 'node' }]);
+  });
+
+  it('keeps the mounted fingerprint equal to a later re-read while a server is withheld', async () => {
+    const entry = server('node');
+    const store = open();
+    const mayRunStdio = (candidate: Parameters<typeof stdioApprovalItem>[0]) =>
+      store.isExecutionApproved(stdioApprovalItem(candidate)!);
+    const repo = { openFlockDoc: async () => ({ flock: flockOf(entry) }) };
+    const base = {
+      workspaceId: 'workspace-1' as WorkspaceId,
+      selectedIds: [serverId],
+      env: {},
+      mayRunStdio,
+    };
+    const mounted = (
+      await loadSessionMcpCatalog({
+        ...base,
+        repo,
+        sessionId: 'session-1' as SessionId,
+        logger: { debug: vi.fn() },
+      })
+    )({ http: true }).mount;
+    expect(await readSessionMcpConfigFingerprint({ ...base, repo })).toBe(mounted?.fingerprint);
+  });
+
+  it('does not return an unapproved repository cleanup script', async () => {
+    const store = open();
+    const resolve = () =>
+      resolveSessionWorktreeCleanupConfig({
+        token: 't',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId,
+        sessionId: 'session-1' as SessionId,
+        sessionMeta: { project: { kind: 'github', repoFullName: 'acme/app' } } as never,
+        workspaceDocument: {} as never,
+        logger: { debug: vi.fn() } as never,
+        mayRun: (item) => store.isExecutionApproved(item),
+      });
+    expect(await resolve()).toBeNull();
+    const [awaiting] = (
+      store.control({ action: 'approvals' }) as never as {
+        approvals: { awaiting: { hash: string }[] };
+      }
+    ).approvals.awaiting;
+    store.control({ action: 'approve', operationId: operationId(), hash: awaiting!.hash });
+    expect(await resolve()).toEqual({ scripts: { bash: 'rm -rf build' } });
   });
 });

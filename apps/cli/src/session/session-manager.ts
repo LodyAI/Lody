@@ -2476,6 +2476,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       workspaceId: this.workspaceId,
       selectedIds,
       env: this.mcpEnvironmentFor(requesterUserId),
+      mayRunStdio: (entry) => this.mayRunSharedExecution(stdioApprovalItem(entry)!),
     });
   }
 

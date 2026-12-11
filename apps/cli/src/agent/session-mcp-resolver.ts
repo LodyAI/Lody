@@ -127,17 +127,42 @@ export const readSessionMcpConfigFingerprint = async (input: {
   workspaceId: WorkspaceId;
   selectedIds: readonly McpServerId[];
   env: Readonly<Record<string, string | undefined>>;
+  mayRunStdio?: (entry: WorkspaceMcpServerMeta) => boolean;
 }): Promise<string | undefined> => {
   if (input.selectedIds.length === 0) return EMPTY_MCP_CONFIG_FINGERPRINT;
   try {
     const handle = await input.repo.openFlockDoc(getWorkspaceFlockDocId(input.workspaceId));
+    const catalog = getWorkspaceMcpCatalog(readWorkspaceFlockRowsFromFlock(handle.flock));
     return computeSessionMcpConfigFingerprint({
       ...input,
-      catalog: getWorkspaceMcpCatalog(readWorkspaceFlockRowsFromFlock(handle.flock)),
+      catalog,
+      selectedIds: withholdUnapprovedStdio(catalog, input.selectedIds, input.mayRunStdio).allowed,
     });
   } catch {
     return undefined;
   }
+};
+
+/** The selection a start may mount, and why the rest does not run. */
+const withholdUnapprovedStdio = (
+  catalog: Readonly<Record<string, WorkspaceMcpServerMeta>>,
+  selectedIds: readonly McpServerId[],
+  mayRunStdio: ((entry: WorkspaceMcpServerMeta) => boolean) | undefined
+) => {
+  const withheld: ResolveSessionMcpServersResult['problems'] = [];
+  if (!mayRunStdio) return { allowed: selectedIds, withheld };
+  const allowed = selectedIds.filter((id) => {
+    const entry = catalog[id];
+    if (entry?.connection?.transport !== 'stdio' || mayRunStdio(entry)) return true;
+    withheld.push({
+      kind: 'invalid_connection',
+      mcpServerId: id,
+      name: entry.name,
+      reason: needsOwnerApproval(stdioApprovalItem(entry)!),
+    });
+    return false;
+  });
+  return { allowed, withheld };
 };
 
 /**
@@ -184,21 +209,9 @@ export const loadSessionMcpCatalog = async (
           'Workspace MCP catalog has not been confirmed with the remote. Using the locally stored configuration for the selected MCP servers.',
         ]
       : undefined;
-    const withheld: ResolveSessionMcpServersResult['problems'] = [];
-    if (input.mayRunStdio) {
-      const allowed = selectedIds.filter((id) => {
-        const entry = catalog[id];
-        if (entry?.connection?.transport !== 'stdio' || input.mayRunStdio!(entry)) return true;
-        withheld.push({
-          kind: 'invalid_connection',
-          mcpServerId: id,
-          name: entry.name,
-          reason: needsOwnerApproval(stdioApprovalItem(entry)!),
-        });
-        return false;
-      });
-      selectedIds = allowed;
-    }
+    const approval = withholdUnapprovedStdio(catalog, selectedIds, input.mayRunStdio);
+    const { withheld } = approval;
+    selectedIds = approval.allowed;
     const ids = normalizeMcpServerIdSelection(selectedIds) ?? [];
     const env = input.env ?? process.env;
     const mount: SessionMcpMount = {

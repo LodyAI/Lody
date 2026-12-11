@@ -65,7 +65,9 @@ export function MachineExecutionApprovals({ machineId }: { machineId: MachineId 
       <ul {...stylex.props(styles.list)}>
         {state.awaiting.map((item) => (
           <li key={item.hash} {...stylex.props(styles.item)}>
-            <strong>{item.id}</strong>
+            <strong>
+              {item.id} · {item.kind}
+            </strong>
             {item.command ? (
               <pre {...stylex.props(styles.code)}>
                 {[item.command, ...(item.args ?? [])].join(' ')}
@@ -80,7 +82,7 @@ export function MachineExecutionApprovals({ machineId }: { machineId: MachineId 
             ) : null}
             {Object.entries(item.scripts ?? {}).map(([shell, script]) => (
               <pre key={shell} {...stylex.props(styles.code)}>
-                {script}
+                {`${shell}:\n${script}`}
               </pre>
             ))}
             <Button size="small" onClick={() => void decide('approve', item.hash)}>
