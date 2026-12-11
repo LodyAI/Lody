@@ -91,9 +91,7 @@ import {
 } from '../../native-engine-switch'
 import {
   appServerCutoverSwitchView,
-  setAppServerCloudKillSwitch,
   setAppServerCutoverSetting,
-  type AppServerCloudKillSwitchState,
   type AppServerCutoverModuleMap
 } from '../../app-server-cutover-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
@@ -146,44 +144,6 @@ function parseSetCutoverInput(
   const modules = parseCutoverModuleMap(record.modules)
   if (!modules) return null
   return { enabled: record.enabled, modules }
-}
-
-function parseCloudKillSwitchInput(raw: unknown): AppServerCloudKillSwitchState {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new TypeError('Expected cloud kill-switch object')
-  }
-  const record = raw as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    if (!['disabled', 'disabledModules', 'reason', 'updatedAt'].includes(key)) {
-      throw new TypeError(`Unexpected kill-switch field: ${key}`)
-    }
-  }
-  if (typeof record.disabled !== 'boolean') {
-    throw new TypeError('Expected boolean kill-switch disabled flag')
-  }
-  let disabledModules: Partial<AppServerCutoverModuleMap> | undefined
-  if (record.disabledModules !== undefined) {
-    disabledModules = parseCutoverModuleMap(record.disabledModules)
-    if (!disabledModules) throw new TypeError('Invalid kill-switch disabledModules')
-  }
-  if (
-    record.reason !== undefined &&
-    (typeof record.reason !== 'string' || record.reason.length > 500)
-  ) {
-    throw new TypeError('Invalid kill-switch reason')
-  }
-  if (
-    record.updatedAt !== undefined &&
-    (typeof record.updatedAt !== 'number' || !Number.isFinite(record.updatedAt))
-  ) {
-    throw new TypeError('Invalid kill-switch updatedAt')
-  }
-  return {
-    disabled: record.disabled,
-    ...(disabledModules ? { disabledModules } : {}),
-    ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
-    ...(typeof record.updatedAt === 'number' ? { updatedAt: record.updatedAt } : {})
-  }
 }
 
 function getAutoLaunchStatus() {
@@ -911,13 +871,6 @@ export class AppIpc extends ProductWindowIpcService {
     const parsed = parseSetCutoverInput(input)
     if (!parsed) return appServerCutoverSwitchView()
     return setAppServerCutoverSetting(parsed.enabled, parsed.modules)
-  }
-
-  /** Applies an emergency Cloud Kill-Switch fallback for `lody-app-server`. */
-  @IpcMethod()
-  async syncAppServerCloudKillSwitch(input: unknown) {
-    assertProductWindowSender(getIpcContext().event)
-    return setAppServerCloudKillSwitch(parseCloudKillSwitchInput(input))
   }
 
   @IpcMethod()
