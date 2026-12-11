@@ -1,0 +1,197 @@
+use async_trait::async_trait;
+use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+/// Client-side E2EE content engine contract with workspace security-mode pinning.
+#[async_trait]
+pub trait ClientE2eeEngine: Send + Sync {
+    /// Returns the pinned [`WorkspaceSecurityMode`] for `workspace_id`, if known.
+    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode>;
+
+    /// Pins or verifies a transition to `next_mode` for `workspace_id`, rejecting downgrades.
+    fn verify_and_pin_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        next_mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()>;
+
+    /// Seals outbound bytes according to the workspace's pinned security mode.
+    async fn seal_outbound_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        plaintext: &[u8],
+    ) -> PortResult<Vec<u8>>;
+
+    /// Opens inbound bytes according to the workspace's pinned security mode.
+    async fn open_inbound_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &[u8],
+    ) -> PortResult<Vec<u8>>;
+}
+
+/// Plaintext-only stub implementation of [`ClientE2eeEngine`] for Phase 1
+/// WebView-removal acceleration.
+///
+/// Enforces fail-closed anti-downgrade pinning: once a workspace is observed or
+/// pinned as `Encrypted`, both downgrades to `Plaintext`/`Unknown` and any
+/// encrypted payload I/O are explicitly rejected.
+#[derive(Debug, Default)]
+pub struct PlaintextStubE2eeEngine {
+    pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+}
+
+impl PlaintextStubE2eeEngine {
+    /// Creates an empty plaintext stub engine with no pinned workspaces.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-pins an expected [`WorkspaceSecurityMode`] (for example from retained local metadata).
+    pub fn seed_pin(
+        &self,
+        workspace_id: WorkspaceId,
+        mode: WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        self.verify_and_pin_mode(&workspace_id, &mode)
+    }
+
+    fn require_plaintext_allowed(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let guard = self
+            .pins
+            .read()
+            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee pin lock poisoned"))?;
+        match guard.get(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { .. }) => Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                format!(
+                    "workspace '{}' is pinned as encrypted; PlaintextStubE2eeEngine refuses access",
+                    workspace_id.0
+                ),
+            )),
+            Some(WorkspaceSecurityMode::Plaintext) => Ok(()),
+            Some(WorkspaceSecurityMode::Unknown) | None => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; plaintext egress blocked",
+                    workspace_id.0
+                ),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl ClientE2eeEngine for PlaintextStubE2eeEngine {
+    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+        self.pins
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(workspace_id).cloned())
+    }
+
+    fn verify_and_pin_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        next_mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        let mut guard = self
+            .pins
+            .write()
+            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee pin lock poisoned"))?;
+
+        if let Some(current) = guard.get(workspace_id) {
+            current
+                .validate_transition(next_mode)
+                .map_err(|reason| PortError::new(PortErrorKind::Forbidden, reason))?;
+            if matches!(next_mode, WorkspaceSecurityMode::Encrypted { .. }) {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    format!(
+                        "workspace '{}' requires E2EE engine; PlaintextStubE2eeEngine cannot open encrypted workspaces",
+                        workspace_id.0
+                    ),
+                ));
+            }
+            if matches!(current, WorkspaceSecurityMode::Unknown) {
+                guard.insert(workspace_id.clone(), next_mode.clone());
+            }
+            return Ok(());
+        }
+
+        if matches!(next_mode, WorkspaceSecurityMode::Encrypted { .. }) {
+            // Retain the encrypted pin so subsequent Plaintext/Unknown calls still fail-closed as downgrades.
+            guard.insert(workspace_id.clone(), next_mode.clone());
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                format!(
+                    "workspace '{}' requires E2EE engine; PlaintextStubE2eeEngine cannot open encrypted workspaces",
+                    workspace_id.0
+                ),
+            ));
+        }
+
+        guard.insert(workspace_id.clone(), next_mode.clone());
+        Ok(())
+    }
+
+    async fn seal_outbound_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        plaintext: &[u8],
+    ) -> PortResult<Vec<u8>> {
+        self.require_plaintext_allowed(workspace_id)?;
+        Ok(plaintext.to_vec())
+    }
+
+    async fn open_inbound_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &[u8],
+    ) -> PortResult<Vec<u8>> {
+        self.require_plaintext_allowed(workspace_id)?;
+        Ok(payload.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plaintext_stub_allows_plaintext_and_rejects_encrypted_or_downgrade() {
+        let engine = PlaintextStubE2eeEngine::new();
+        let plain_ws = WorkspaceId("ws-plain".to_string());
+        engine
+            .verify_and_pin_mode(&plain_ws, &WorkspaceSecurityMode::Plaintext)
+            .expect("plaintext pin succeeds");
+        let sealed = engine
+            .seal_outbound_bytes(&plain_ws, b"hello")
+            .await
+            .expect("plaintext seal");
+        assert_eq!(sealed, b"hello");
+
+        let enc_ws = WorkspaceId("ws-e2ee".to_string());
+        let enc_mode = WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "a".repeat(64),
+        };
+        let err = engine
+            .verify_and_pin_mode(&enc_ws, &enc_mode)
+            .expect_err("encrypted workspace must be rejected by plaintext stub");
+        assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+
+        // Attempted downgrade after encrypted pin must fail as Forbidden.
+        let downgrade_err = engine
+            .verify_and_pin_mode(&enc_ws, &WorkspaceSecurityMode::Plaintext)
+            .expect_err("downgrade from encrypted to plaintext must be rejected");
+        assert_eq!(downgrade_err.kind, PortErrorKind::Forbidden);
+
+        // Sealed/inbound I/O on encrypted-pinned workspace must also fail closed.
+        let io_err = engine
+            .seal_outbound_bytes(&enc_ws, b"secret")
+            .await
+            .expect_err("seal on encrypted workspace must fail");
+        assert_eq!(io_err.kind, PortErrorKind::CapabilityUnavailable);
+    }
+}
