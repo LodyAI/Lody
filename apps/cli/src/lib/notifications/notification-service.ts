@@ -18,6 +18,7 @@ export type TurnOutcomeNotificationInput = {
   occurrenceId: string;
   outcome?: TerminalOutcome;
   presentation?: NotificationPresentation;
+  sealed?: { frame: string; eventId: string };
   sessionTitle: string | null | undefined;
   pullRequests?: SessionPullRequestMeta[];
   workspaceId: WorkspaceId;
@@ -37,6 +38,7 @@ export type PermissionRequestNotificationInput = {
   toolKind: string | null | undefined;
   requestKind?: PermissionRequestKind;
   presentation?: NotificationPresentation;
+  sealed?: { frame: string; eventId: string };
 };
 
 export type LiveActivitySummaryNotificationInput = {
@@ -93,6 +95,7 @@ export class NotificationService {
         occurrenceId: input.occurrenceId,
         outcome: input.outcome ?? 'succeeded',
         ...(input.presentation ? { presentation: input.presentation } : {}),
+        ...(input.sealed ? { sealed: input.sealed } : {}),
         workspaceId: input.workspaceId,
         workspaceSlug: input.workspaceSlug,
         userId: input.userId,
@@ -112,6 +115,7 @@ export class NotificationService {
         cliToken: this.cliToken,
         deliveryVersion: 1,
         ...(input.presentation ? { presentation: input.presentation } : {}),
+        ...(input.sealed ? { sealed: input.sealed } : {}),
         sessionId: input.sessionId,
         requestId: input.requestId,
         toolCallId: input.toolCallId,

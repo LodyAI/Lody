@@ -1,4 +1,4 @@
-import { Effect, Result } from 'effect';
+import { Result } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
 import {
   formatNotification,
@@ -36,32 +36,26 @@ function truncateUtf8(value: string, maxBytes: number): string {
   return `${out}…`;
 }
 
-export type SealPushNotificationInput = {
-  scope: Pick<P.DocumentScope, 'genesis' | 'epoch'>;
-  epochKey: P.Bytes.EpochKey;
-  signer: Parameters<typeof P.sealNotificationContent>[0]['signer'];
+/** Seals plaintext for the workspace's current epoch (binding + ledger checks live in the E2EE runtime). */
+export type NotificationSealer = (
+  plaintext: Uint8Array,
+  additionalData: Uint8Array
+) => Promise<Uint8Array>;
+
+export type SealedPush = { frame: string; eventId: string };
+
+/** Seal one notification and return the unpadded base64url frame the relay forwards. Throws
+ * (never falls back to plaintext) when the text exceeds the caps or sealing fails. */
+export async function sealPushNotification(input: {
+  sealer: NotificationSealer;
   recipientUserId: string;
   eventId: string;
   content: P.NotificationBody;
-};
-
-/** Seal one notification and return the unpadded base64url frame the relay forwards.
- * Fails (never falls back to plaintext) when the text exceeds the caps or sealing fails. */
-export function sealPushNotification(
-  input: SealPushNotificationInput
-): Effect.Effect<string, Error> {
-  return Effect.gen(function* () {
-    const plaintext = Result.getOrThrow(P.encodeNotificationBody(input.content));
-    const additionalData = Result.getOrThrow(
-      P.notificationBinding(input.recipientUserId, input.eventId)
-    );
-    const frame = yield* P.sealNotificationContent({
-      scope: P.notificationScope(input.scope),
-      epochKey: input.epochKey,
-      signer: input.signer,
-      plaintext,
-      additionalData,
-    });
-    return Buffer.from(frame).toString('base64url');
-  }).pipe(Effect.mapError(() => new Error('notification-seal-failed')));
+}): Promise<SealedPush> {
+  const plaintext = Result.getOrThrow(P.encodeNotificationBody(input.content));
+  const additionalData = Result.getOrThrow(
+    P.notificationBinding(input.recipientUserId, input.eventId)
+  );
+  const frame = await input.sealer(plaintext, additionalData);
+  return { frame: Buffer.from(frame).toString('base64url'), eventId: input.eventId };
 }

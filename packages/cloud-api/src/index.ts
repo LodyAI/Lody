@@ -1326,6 +1326,7 @@ export type CloudApi = {
         occurrenceId: string;
         outcome?: TerminalOutcome;
         presentation?: NotificationPresentation;
+        sealed?: { frame: string; eventId: string };
         cliToken: string;
         workspaceSlug: string;
       },
@@ -1344,6 +1345,7 @@ export type CloudApi = {
         cliToken: string;
         workspaceSlug: string;
         deliveryVersion?: 1;
+        sealed?: { frame: string; eventId: string };
         requestId: string;
         toolCallId: string;
       },

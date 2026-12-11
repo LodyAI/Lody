@@ -2932,6 +2932,15 @@ async function openWorkspaceOwned(
     }) => run(opened.executionAuthorization.listForkConflicts(filter)),
     resolveVerifiedExecutionOriginal,
     verifyPermissionResponse,
+    /** Seals one push-notification frame (content purpose 11) for the workspace's current epoch. */
+    sealNotification: (plaintext: Uint8Array, additionalData: Uint8Array) =>
+      run(
+        Effect.scoped(
+          Effect.flatMap(opened.runtime.realtimeBinding('notification'), (binding) =>
+            binding.sealNotification(plaintext, additionalData)
+          )
+        )
+      ),
     ledgerIdentity: {
       ownsDevice: (device: string) =>
         opened.runtime.executionLedger().pipe(

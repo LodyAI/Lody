@@ -275,6 +275,8 @@ export interface CloudPermissionRequestNotificationInput {
   toolKind?: string | null;
   requestKind?: PermissionRequestKind;
   presentation?: NotificationPresentation;
+  /** Encrypted workspaces: the text sealed for the recipient's devices; replaces every plaintext field. */
+  sealed?: { frame: string; eventId: string };
 }
 
 export interface CloudPermissionRequestResolutionInput {
@@ -296,6 +298,7 @@ export interface CloudNotificationsPort {
     workspaceId: WorkspaceId;
     workspaceSlug: string;
     userId: string;
+    sealed?: { frame: string; eventId: string };
   }): Promise<void>;
   notifyPermissionRequested(input: CloudPermissionRequestNotificationInput): Promise<void>;
   recordPermissionRequested(input: CloudPermissionRequestNotificationInput): Promise<void>;
