@@ -6,6 +6,7 @@ pub mod backend;
 pub mod data_plane;
 pub mod effects;
 pub mod error;
+pub mod error_map;
 pub mod execution;
 pub mod identity;
 pub mod machine_monitor;
@@ -48,6 +49,7 @@ pub use effects::{
     encode_uri_component,
 };
 pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
+pub use error_map::ErrorClass;
 pub use execution::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,

@@ -42,7 +42,7 @@ impl<T> NdjsonResponseFrame<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachinePingRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -53,7 +53,7 @@ pub struct MachinePingRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachinePingResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -80,7 +80,7 @@ impl MachinePingResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineResourceInfoWire {
     #[serde(rename = "totalMemoryGB")]
     pub total_memory_gb: f64,
@@ -93,7 +93,7 @@ pub struct MachineResourceInfoWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineLifecycleCapabilityWire {
     pub launch_mode: String,
     pub can_remote_restart: bool,
@@ -103,7 +103,7 @@ pub struct MachineLifecycleCapabilityWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineStatusRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -113,7 +113,7 @@ pub struct MachineStatusRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineStatusResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -145,14 +145,14 @@ impl MachineStatusResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DshProviderItemWire {
     pub id: String,
     pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineDshProvidersRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -160,7 +160,7 @@ pub struct MachineDshProvidersRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineDshProvidersResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -168,7 +168,7 @@ pub struct MachineDshProvidersResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryStatusRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -178,7 +178,7 @@ pub struct MachineAcpBinaryStatusRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryStatusResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -203,7 +203,7 @@ pub struct MachineAcpBinaryStatusResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryInstallResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -221,7 +221,7 @@ pub struct MachineAcpBinaryInstallResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryProgressEvent {
     #[serde(rename = "type")]
     pub kind: String,
@@ -259,7 +259,7 @@ pub struct MachineAcpBinaryProgressEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpCapabilitiesRefreshRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -317,7 +317,7 @@ pub struct MachineAcpCapabilitiesRefreshResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpAuthenticateRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -340,7 +340,7 @@ pub struct MachineAcpAuthenticateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpAuthenticateResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -360,7 +360,7 @@ pub struct MachineAcpAuthenticateResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MachineAcpAuthenticationProgressEvent {
     #[serde(rename = "type")]
     pub kind: String,
@@ -399,7 +399,7 @@ pub struct MachineAcpAuthenticationProgressEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionCancelResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -437,7 +437,7 @@ pub enum SessionImagePrepareSourceWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionImagePrepareLocalRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -451,7 +451,7 @@ pub struct SessionImagePrepareLocalRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionImagePrepareLocalResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -466,7 +466,7 @@ pub struct SessionImagePrepareLocalResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionImageResolveLocalRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -477,7 +477,7 @@ pub struct SessionImageResolveLocalRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionImageResolveLocalResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -492,7 +492,7 @@ pub struct SessionImageResolveLocalResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionAttachmentPrepareRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -507,7 +507,7 @@ pub struct SessionAttachmentPrepareRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionAttachmentPrepareResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -522,7 +522,7 @@ pub struct SessionAttachmentPrepareResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionFileSendLocalRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -534,7 +534,7 @@ pub struct SessionFileSendLocalRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionFileSendLocalResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -553,7 +553,7 @@ pub struct SessionFileSendLocalResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewTargetWire {
     pub protocol: String,
     pub host: String,
@@ -563,7 +563,7 @@ pub struct SessionPreviewTargetWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewSourceWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
@@ -578,7 +578,7 @@ pub struct SessionPreviewSourceWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewCandidateWire {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -590,7 +590,7 @@ pub struct SessionPreviewCandidateWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewConnectionWire {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -606,7 +606,7 @@ pub struct SessionPreviewConnectionWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewCandidateReportRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -619,7 +619,7 @@ pub struct SessionPreviewCandidateReportRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewCandidateReportResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -636,7 +636,7 @@ pub struct SessionPreviewCandidateReportResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewStatusRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -649,7 +649,7 @@ pub struct SessionPreviewStatusRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewStatusResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -666,7 +666,7 @@ pub struct SessionPreviewStatusResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewRevokeRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -681,7 +681,7 @@ pub struct SessionPreviewRevokeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionPreviewRevokeResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -698,7 +698,7 @@ pub struct SessionPreviewRevokeResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionHistoryReadRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -710,7 +710,7 @@ pub struct SessionHistoryReadRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionHistoryReadResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -733,7 +733,7 @@ pub struct SessionHistoryReadResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionHistoryWriteRequest {
     #[serde(rename = "type")]
     pub kind: String,
@@ -745,7 +745,7 @@ pub struct SessionHistoryWriteRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionHistoryWriteResponse {
     #[serde(rename = "type")]
     pub kind: String,
@@ -767,7 +767,7 @@ pub struct SessionHistoryWriteResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionHistorySubscriptionResponse {
     #[serde(rename = "type")]
     pub kind: String,

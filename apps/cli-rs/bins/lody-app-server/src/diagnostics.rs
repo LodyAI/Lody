@@ -2,8 +2,10 @@ use crate::queue::OutboundQueue;
 use lody_app_protocol::{
     ActiveConnectionSnapshot, ClientRole, RecentDiagnosticEvent, SyncLogFileEntry, error_codes,
 };
+use lody_ports::{ClockPort, PortError};
 use lody_telemetry::{ErrorClass, redact_log_text};
 use parking_lot::Mutex;
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -153,8 +155,23 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{head}...")
 }
 
-/// Maps a JSON-RPC 2.0 error code into `retryable | actionable | invariant`.
-pub fn classify_jsonrpc_error(code: i64) -> ErrorClass {
+/// Converts `lody_ports::ErrorClass` from the single-source error map into `lody_telemetry::ErrorClass`.
+pub fn telemetry_error_class(class: lody_ports::ErrorClass) -> ErrorClass {
+    match class {
+        lody_ports::ErrorClass::Retryable => ErrorClass::Retryable,
+        lody_ports::ErrorClass::Actionable => ErrorClass::Actionable,
+        lody_ports::ErrorClass::Invariant => ErrorClass::Invariant,
+    }
+}
+
+/// Derives diagnostic [`ErrorClass`] directly from [`PortError::code`] via `lody_ports::error_map`.
+pub fn port_error_class(err: &PortError) -> ErrorClass {
+    telemetry_error_class(err.code().log_class())
+}
+
+/// Maps wire-only JSON-RPC 2.0 protocol error codes (e.g., parse error, busy, payload too large)
+/// into `retryable | actionable | invariant` when no `PortError` exists.
+pub fn rpc_protocol_error_class(code: i64) -> ErrorClass {
     match code {
         error_codes::BUSY | error_codes::TIMEOUT | error_codes::UNAVAILABLE => {
             ErrorClass::Retryable
@@ -162,6 +179,61 @@ pub fn classify_jsonrpc_error(code: i64) -> ErrorClass {
         error_codes::INTERNAL_ERROR => ErrorClass::Invariant,
         _ => ErrorClass::Actionable,
     }
+}
+
+/// Builds the canonical JSON-RPC `error.data` payload `{ code, retryAfterMs? }` for a [`PortError`].
+pub fn port_error_data(err: &PortError) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "code".to_string(),
+        Value::String(err.code().as_str().to_string()),
+    );
+    if let Some(retry_after_ms) = err.retry_after_ms() {
+        map.insert("retryAfterMs".to_string(), json!(retry_after_ms));
+    }
+    Value::Object(map)
+}
+
+/// Emits a structured warning log and diagnostic ring-buffer event for an RPC failure.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_rpc_error_diagnostic(
+    diagnostics: &DiagnosticTracker,
+    clock: &dyn ClockPort,
+    connection_id: &str,
+    role: Option<ClientRole>,
+    req_id: &str,
+    method: &str,
+    workspace_id: Option<&str>,
+    start_ms: i64,
+    error_class: ErrorClass,
+    error_code: i64,
+    summary: &str,
+) {
+    let now_ms = clock.now_epoch_ms().as_i64();
+    let duration_ms = u64::try_from(now_ms.saturating_sub(start_ms).max(0)).unwrap_or(0);
+    let role_str = role.map_or("unknown", ClientRole::as_str);
+    lody_telemetry::tracing::warn!(
+        conn_id = %connection_id,
+        role = role_str,
+        req_id = %req_id,
+        method = %method,
+        workspace_id = workspace_id.unwrap_or(""),
+        duration_ms,
+        error_class = error_class.as_str(),
+        error_code,
+        error = %redact_log_text(summary),
+        "rpc failed"
+    );
+    diagnostics.record_event(
+        now_ms,
+        "rpc",
+        "rpc_error",
+        workspace_id,
+        Some(connection_id),
+        Some(error_class),
+        Some(error_code),
+        &format!("{method}: {summary}"),
+    );
 }
 
 /// Lists `.jsonl` / `.jsonl.zst` files in `sync_log_dir` modified within the last 7 days.
@@ -209,4 +281,29 @@ pub fn collect_recent_sync_logs(sync_log_dir: &Path, now_ms: i64) -> Vec<SyncLog
             .then_with(|| a.name.cmp(&b.name))
     });
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::{ErrorCode, PortError};
+
+    #[test]
+    fn port_error_class_uses_error_code_not_rpc_integer_guessing() {
+        let cap = PortError::with_code(ErrorCode::CapabilityUnavailable, "missing binary");
+        let upstream = PortError::with_code(ErrorCode::UpstreamUnavailable, "503 bad gateway");
+        assert_eq!(cap.code().app_rpc_code(), upstream.code().app_rpc_code());
+        assert_eq!(port_error_class(&cap), ErrorClass::Actionable);
+        assert_eq!(port_error_class(&upstream), ErrorClass::Retryable);
+
+        let not_found = PortError::with_code(ErrorCode::NotFound, "missing");
+        assert_eq!(port_error_class(&not_found), ErrorClass::Actionable);
+        assert_eq!(
+            rpc_protocol_error_class(not_found.code().app_rpc_code()),
+            ErrorClass::Actionable
+        );
+
+        let internal = PortError::with_code(ErrorCode::Internal, "boom");
+        assert_eq!(port_error_class(&internal), ErrorClass::Invariant);
+    }
 }

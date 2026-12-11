@@ -24,13 +24,23 @@ pub enum PortErrorKind {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidInput,
+    PathInvalid,
     Unauthorized,
+    AuthExpired,
     Forbidden,
     MachineIdMismatch,
     NotFound,
+    SessionNotFound,
+    TerminalNotFound,
     Conflict,
     SessionArchived,
+    SessionDeleted,
+    SessionParentCycle,
+    SessionAmbiguous,
+    TerminalLimitExceeded,
     CapabilityUnavailable,
+    WorkdirUnavailable,
+    MachineSigningUnavailable,
     EntitlementReadOnly,
     Timeout,
     UpstreamUnavailable,
@@ -39,16 +49,52 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub fn as_str(&self) -> &'static str {
+    pub const ALL: &'static [Self] = &[
+        Self::InvalidInput,
+        Self::PathInvalid,
+        Self::Unauthorized,
+        Self::AuthExpired,
+        Self::Forbidden,
+        Self::MachineIdMismatch,
+        Self::NotFound,
+        Self::SessionNotFound,
+        Self::TerminalNotFound,
+        Self::Conflict,
+        Self::SessionArchived,
+        Self::SessionDeleted,
+        Self::SessionParentCycle,
+        Self::SessionAmbiguous,
+        Self::TerminalLimitExceeded,
+        Self::CapabilityUnavailable,
+        Self::WorkdirUnavailable,
+        Self::MachineSigningUnavailable,
+        Self::EntitlementReadOnly,
+        Self::Timeout,
+        Self::UpstreamUnavailable,
+        Self::RateLimited,
+        Self::Internal,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::InvalidInput => "invalid_input",
+            Self::PathInvalid => "path_invalid",
             Self::Unauthorized => "unauthorized",
+            Self::AuthExpired => "auth_expired",
             Self::Forbidden => "forbidden",
             Self::MachineIdMismatch => "machine_id_mismatch",
             Self::NotFound => "not_found",
+            Self::SessionNotFound => "session_not_found",
+            Self::TerminalNotFound => "terminal_not_found",
             Self::Conflict => "conflict",
             Self::SessionArchived => "session_archived",
+            Self::SessionDeleted => "session_deleted",
+            Self::SessionParentCycle => "session_parent_cycle",
+            Self::SessionAmbiguous => "session_ambiguous",
+            Self::TerminalLimitExceeded => "terminal_limit_exceeded",
             Self::CapabilityUnavailable => "capability_unavailable",
+            Self::WorkdirUnavailable => "workdir_unavailable",
+            Self::MachineSigningUnavailable => "machine_signing_unavailable",
             Self::EntitlementReadOnly => "entitlement_read_only",
             Self::Timeout => "timeout",
             Self::UpstreamUnavailable => "upstream_unavailable",
@@ -57,38 +103,58 @@ impl ErrorCode {
         }
     }
 
-    pub fn default_kind(self) -> PortErrorKind {
+    pub const fn default_kind(self) -> PortErrorKind {
         match self {
-            Self::InvalidInput => PortErrorKind::InvalidInput,
-            Self::Unauthorized => PortErrorKind::Unauthorized,
+            Self::InvalidInput
+            | Self::PathInvalid
+            | Self::SessionParentCycle
+            | Self::SessionAmbiguous => PortErrorKind::InvalidInput,
+            Self::Unauthorized | Self::AuthExpired => PortErrorKind::Unauthorized,
             Self::Forbidden => PortErrorKind::Forbidden,
-            Self::MachineIdMismatch | Self::Conflict | Self::SessionArchived => {
-                PortErrorKind::Conflict
-            }
-            Self::NotFound => PortErrorKind::NotFound,
+            Self::MachineIdMismatch
+            | Self::Conflict
+            | Self::SessionArchived
+            | Self::TerminalLimitExceeded => PortErrorKind::Conflict,
+            Self::NotFound
+            | Self::SessionNotFound
+            | Self::TerminalNotFound
+            | Self::SessionDeleted => PortErrorKind::NotFound,
             Self::CapabilityUnavailable => PortErrorKind::CapabilityUnavailable,
             Self::EntitlementReadOnly => PortErrorKind::EntitlementReadOnly,
             Self::Timeout => PortErrorKind::Timeout,
-            Self::UpstreamUnavailable | Self::RateLimited => PortErrorKind::Unavailable,
+            Self::WorkdirUnavailable
+            | Self::MachineSigningUnavailable
+            | Self::UpstreamUnavailable
+            | Self::RateLimited => PortErrorKind::Unavailable,
             Self::Internal => PortErrorKind::Internal,
         }
     }
 
-    pub fn default_disposition(self) -> ErrorDisposition {
+    pub const fn default_disposition(self) -> ErrorDisposition {
         match self {
-            Self::InvalidInput | Self::NotFound | Self::Forbidden | Self::EntitlementReadOnly => {
-                ErrorDisposition::ClientInvalid
-            }
+            Self::InvalidInput
+            | Self::PathInvalid
+            | Self::NotFound
+            | Self::SessionNotFound
+            | Self::TerminalNotFound
+            | Self::SessionDeleted
+            | Self::SessionParentCycle
+            | Self::SessionAmbiguous
+            | Self::Forbidden
+            | Self::EntitlementReadOnly => ErrorDisposition::ClientInvalid,
             Self::Unauthorized => ErrorDisposition::AuthRevoked,
-            Self::MachineIdMismatch | Self::Conflict | Self::SessionArchived => {
-                ErrorDisposition::Conflict
-            }
-            Self::CapabilityUnavailable => ErrorDisposition::Unavailable,
-            Self::Timeout | Self::UpstreamUnavailable | Self::RateLimited => {
-                ErrorDisposition::Retryable {
-                    retry_after_ms: None,
-                }
-            }
+            Self::AuthExpired => ErrorDisposition::AuthExpired,
+            Self::MachineIdMismatch
+            | Self::Conflict
+            | Self::SessionArchived
+            | Self::TerminalLimitExceeded => ErrorDisposition::Conflict,
+            Self::CapabilityUnavailable | Self::WorkdirUnavailable => ErrorDisposition::Unavailable,
+            Self::Timeout
+            | Self::UpstreamUnavailable
+            | Self::RateLimited
+            | Self::MachineSigningUnavailable => ErrorDisposition::Retryable {
+                retry_after_ms: None,
+            },
             Self::Internal => ErrorDisposition::Fatal,
         }
     }
@@ -115,6 +181,7 @@ impl From<PortErrorKind> for ErrorCode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ErrorDisposition {
     Retryable { retry_after_ms: Option<u64> },
+    AuthExpired,
     AuthRevoked,
     ClientInvalid,
     Conflict,
@@ -125,6 +192,10 @@ pub enum ErrorDisposition {
 impl ErrorDisposition {
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Retryable { .. })
+    }
+
+    pub fn is_auth_expired(&self) -> bool {
+        matches!(self, Self::AuthExpired)
     }
 
     pub fn is_auth_revoked(&self) -> bool {
@@ -139,6 +210,8 @@ pub struct PortError {
     pub code: ErrorCode,
     pub disposition: ErrorDisposition,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
     #[source]
     #[serde(skip)]
     pub source: Option<Arc<dyn std::error::Error + Send + Sync>>,
@@ -151,6 +224,7 @@ impl PartialEq for PortError {
         self.kind == other.kind
             && self.code == other.code
             && self.disposition == other.disposition
+            && self.retry_after_ms == other.retry_after_ms
             && self.message == other.message
     }
 }
@@ -166,6 +240,7 @@ impl PortError {
             code,
             disposition,
             message: message.into(),
+            retry_after_ms: None,
             source: None,
             acp_failure: None,
         }
@@ -177,13 +252,67 @@ impl PortError {
             code,
             disposition: code.default_disposition(),
             message: message.into(),
+            retry_after_ms: None,
             source: None,
             acp_failure: None,
         }
     }
 
+    /// Returns the error category derived from `self.code`.
+    pub fn kind(&self) -> PortErrorKind {
+        self.code.default_kind()
+    }
+
+    /// Returns the canonical structured error code.
+    pub fn code(&self) -> ErrorCode {
+        self.code
+    }
+
+    /// Returns the disposition derived from `self.code` (preserving `retry_after_ms` override).
+    pub fn disposition(&self) -> ErrorDisposition {
+        match self.code.default_disposition() {
+            ErrorDisposition::Retryable { .. } => ErrorDisposition::Retryable {
+                retry_after_ms: self.retry_after_ms,
+            },
+            other => other,
+        }
+    }
+
+    /// Returns the human-readable error message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Returns the optional retry-after hint in milliseconds for retryable errors.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
+    }
+
+    /// Overrides `retry_after_ms` for retryable error codes; non-retryable dispositions remain derived from `code`.
     pub fn with_disposition(mut self, disposition: ErrorDisposition) -> Self {
-        self.disposition = disposition;
+        if let ErrorDisposition::Retryable { retry_after_ms } = disposition
+            && matches!(
+                self.code.default_disposition(),
+                ErrorDisposition::Retryable { .. }
+            )
+        {
+            self.retry_after_ms = retry_after_ms;
+            self.disposition = ErrorDisposition::Retryable { retry_after_ms };
+        }
+        self
+    }
+
+    /// Attaches an explicit `retry_after_ms` hint to a retryable error.
+    pub fn with_retry_after(mut self, retry_after_ms: u64) -> Self {
+        if matches!(
+            self.code.default_disposition(),
+            ErrorDisposition::Retryable { .. }
+        ) {
+            self.retry_after_ms = Some(retry_after_ms);
+            self.disposition = ErrorDisposition::Retryable {
+                retry_after_ms: Some(retry_after_ms),
+            };
+        }
         self
     }
 
@@ -256,6 +385,22 @@ impl PortError {
     pub fn entitlement_read_only(reason: impl Into<String>) -> Self {
         Self::with_code(ErrorCode::EntitlementReadOnly, reason)
     }
+
+    pub fn auth_expired(message: impl Into<String>) -> Self {
+        Self::with_code(ErrorCode::AuthExpired, message)
+    }
+
+    pub fn machine_signing_unavailable(message: impl Into<String>) -> Self {
+        Self::with_code(ErrorCode::MachineSigningUnavailable, message)
+    }
+
+    pub fn workdir_unavailable(message: impl Into<String>) -> Self {
+        Self::with_code(ErrorCode::WorkdirUnavailable, message)
+    }
+
+    pub fn path_invalid(message: impl Into<String>) -> Self {
+        Self::with_code(ErrorCode::PathInvalid, message)
+    }
 }
 
 pub type PortResult<T> = Result<T, PortError>;
@@ -315,5 +460,31 @@ mod tests {
         let ro = PortError::entitlement_read_only("expired");
         assert_eq!(ro.code, ErrorCode::EntitlementReadOnly);
         assert_eq!(ro.disposition, ErrorDisposition::ClientInvalid);
+
+        let expired = PortError::auth_expired("jwt expired");
+        assert_eq!(expired.code(), ErrorCode::AuthExpired);
+        assert_eq!(expired.kind(), PortErrorKind::Unauthorized);
+        assert!(expired.disposition().is_auth_expired());
+        assert!(!expired.disposition().is_auth_revoked());
+
+        let signing = PortError::machine_signing_unavailable("key locked").with_retry_after(1500);
+        assert_eq!(signing.code(), ErrorCode::MachineSigningUnavailable);
+        assert_eq!(signing.kind(), PortErrorKind::Unavailable);
+        assert_eq!(signing.retry_after_ms(), Some(1500));
+        assert!(signing.disposition().is_retryable());
+
+        let workdir = PortError::workdir_unavailable("/missing/dir");
+        assert_eq!(workdir.code(), ErrorCode::WorkdirUnavailable);
+        assert_eq!(workdir.disposition(), ErrorDisposition::Unavailable);
+
+        let path_err = PortError::path_invalid("must be absolute");
+        assert_eq!(path_err.code(), ErrorCode::PathInvalid);
+        assert_eq!(path_err.kind(), PortErrorKind::InvalidInput);
+        assert_eq!(path_err.disposition(), ErrorDisposition::ClientInvalid);
+
+        // Non-retryable code ignores non-retryable disposition overrides; code stays single source of truth.
+        let non_retry = PortError::with_code(ErrorCode::Forbidden, "denied")
+            .with_disposition(ErrorDisposition::AuthRevoked);
+        assert_eq!(non_retry.disposition(), ErrorDisposition::ClientInvalid);
     }
 }

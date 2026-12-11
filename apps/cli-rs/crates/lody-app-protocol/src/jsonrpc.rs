@@ -28,6 +28,8 @@ pub mod error_codes {
     pub const UNAUTHORIZED: i64 = -32006;
     /// Single logical message exceeds the non-retryable 16 MiB wire budget.
     pub const PAYLOAD_TOO_LARGE: i64 = -32007;
+    /// Requested resource (workspace, session, file, endpoint, etc.) was not found.
+    pub const NOT_FOUND: i64 = -32008;
 }
 
 /// JSON-RPC 2.0 request correlation identifier.

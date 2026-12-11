@@ -5964,3 +5964,300 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
         .expect("DataDirLock must succeed after daemon exits");
     drop(reacquired);
 }
+
+fn drain_last_rpc_json_response(outbound: &OutboundQueue) -> JsonRpcResponse {
+    let mut last = None;
+    while let Some((action, _, _)) = outbound.pop_next_action() {
+        if let lody_app_server::queue::QueuedOutboundAction::Wire(frame) = action
+            && frame.kind == WireFrameKind::RpcJson
+        {
+            let resp: JsonRpcResponse =
+                serde_json::from_slice(&frame.payload).expect("decode JsonRpcResponse");
+            last = Some(resp);
+        }
+    }
+    last.expect("expected at least one JsonRpcResponse frame")
+}
+
+#[tokio::test]
+async fn i8_method_catalog_all_client_to_server_methods_dispatch_without_drift() {
+    use lody_app_protocol::{METHOD_CATALOG, MethodDirection, is_handshake_method};
+    use lody_app_server::router::{ConnectionDirective, ConnectionSession};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let server = build_default_server_state(
+        dir.path().to_path_buf(),
+        "host-secret".to_string(),
+        None,
+        clock.clone(),
+        ids.clone(),
+        Duration::from_secs(1),
+    )
+    .expect("server state");
+
+    let (ui_tok, _) = server
+        .tokens
+        .mint_ui_token(ids.as_ref(), clock.as_ref(), None, None);
+    let (runner_tok, _, _) =
+        server
+            .tokens
+            .mint_runner_token(ids.as_ref(), clock.as_ref(), None, None);
+
+    for (role, token) in [
+        (ClientRole::DesktopHost, "host-secret".to_string()),
+        (ClientRole::UiClient, ui_tok),
+        (ClientRole::AgentRunner, runner_tok),
+    ] {
+        let outbound = Arc::new(OutboundQueue::new(OutboundQueueConfig::default()));
+        let mut session = ConnectionSession::new(
+            Arc::clone(&server),
+            format!("conn-i8-{}", role.as_str()),
+            false,
+            Arc::clone(&outbound),
+        );
+
+        let init_req = serde_json::to_string(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_INITIALIZE,
+            Some(
+                serde_json::to_value(InitializeParams {
+                    protocol_version: APP_PROTOCOL_VERSION,
+                    role,
+                    token,
+                    client_instance_id: format!("inst-{}", role.as_str()),
+                    invocation_token: None,
+                    capabilities: vec![],
+                    client_name: None,
+                    client_version: None,
+                    resume_connection_id: None,
+                    last_ack_id: None,
+                })
+                .expect("init params"),
+            ),
+        ))
+        .expect("init req json");
+        assert_eq!(
+            session.handle_text(&init_req).await,
+            ConnectionDirective::Continue
+        );
+        let init_resp = drain_last_rpc_json_response(&outbound);
+        assert!(init_resp.error.is_none());
+
+        let initialized_note = serde_json::to_string(&JsonRpcNotification::new(
+            METHOD_INITIALIZED,
+            Some(
+                serde_json::to_value(InitializedNotification::new(APP_PROTOCOL_VERSION, role))
+                    .expect("initialized note"),
+            ),
+        ))
+        .expect("initialized json");
+        assert_eq!(
+            session.handle_text(&initialized_note).await,
+            ConnectionDirective::Continue
+        );
+
+        let mut req_num = 10i64;
+        for desc in METHOD_CATALOG.iter().filter(|d| {
+            matches!(d.direction, MethodDirection::ClientToServerRequest)
+                && !is_handshake_method(d.method)
+                && d.allowed_roles.contains(&role)
+        }) {
+            req_num += 1;
+            let frame = serde_json::to_string(&JsonRpcRequest::new(
+                RequestId::Number(req_num),
+                desc.method,
+                Some(json!({})),
+            ))
+            .expect("serialize request");
+            let _ = session.handle_text(&frame).await;
+            let resp = drain_last_rpc_json_response(&outbound);
+            assert_eq!(resp.id, RequestId::Number(req_num));
+            if let Some(err) = resp.error {
+                assert_ne!(
+                    err.code,
+                    error_codes::METHOD_NOT_FOUND,
+                    "method '{}' for {role:?} fell through to METHOD_NOT_FOUND",
+                    desc.method
+                );
+                assert_ne!(
+                    err.code,
+                    error_codes::FORBIDDEN,
+                    "catalog method '{}' for {role:?} was unexpectedly FORBIDDEN",
+                    desc.method
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn port_error_not_found_and_retry_after_ms_propagate_through_router() {
+    use lody_app_server::router::{ConnectionDirective, ConnectionSession};
+    use lody_client::{
+        ClientCommand, ClientEvent, ClientReply, ClientStartConfig, ExternalDocBridgePort,
+    };
+    use lody_ports::{ErrorCode, PortError, PortResult};
+
+    struct ErrorInjectingClientPort {
+        inner: StubLodyClientPort,
+    }
+
+    #[async_trait::async_trait]
+    impl LodyClientPort for ErrorInjectingClientPort {
+        async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
+            self.inner.start(config).await
+        }
+        async fn set_active(&self, workspace_id: Option<WorkspaceId>) -> PortResult<()> {
+            self.inner.set_active(workspace_id).await
+        }
+        async fn stop(&self) -> PortResult<()> {
+            self.inner.stop().await
+        }
+        async fn execute(&self, command: ClientCommand) -> PortResult<ClientReply> {
+            match &command {
+                ClientCommand::Session { action, .. } if action == "missing" => {
+                    Err(PortError::new(PortErrorKind::NotFound, "session not found"))
+                }
+                ClientCommand::Session { action, .. } if action == "rate_limit" => {
+                    Err(PortError::with_code(ErrorCode::RateLimited, "slow down")
+                        .with_retry_after(2500))
+                }
+                ClientCommand::Session { action, .. } if action == "archived" => {
+                    Err(PortError::session_archived("sess-9"))
+                }
+                _ => self.inner.execute(command).await,
+            }
+        }
+        async fn subscribe_events(
+            &self,
+        ) -> PortResult<tokio::sync::broadcast::Receiver<ClientEvent>> {
+            self.inner.subscribe_events().await
+        }
+        fn doc_bridge(&self) -> &dyn ExternalDocBridgePort {
+            self.inner.doc_bridge()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let client_port: Arc<dyn LodyClientPort> = Arc::new(ErrorInjectingClientPort {
+        inner: StubLodyClientPort::new(clock.clone()),
+    });
+    let ports = Arc::new(AppServerPorts {
+        client_port: Arc::clone(&client_port),
+        host_control: Arc::new(DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            client_port,
+        )),
+        agent_port: Arc::new(StubAgentRunnerPort::new(dir.path().to_path_buf())),
+        clock: clock.clone(),
+        ids: ids.clone(),
+    });
+    let server = lody_app_server::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "host-secret".to_string(),
+        None,
+        ports,
+        Duration::from_secs(1),
+    )
+    .expect("server state");
+    let (ui_tok, _) = server
+        .tokens
+        .mint_ui_token(ids.as_ref(), clock.as_ref(), None, None);
+
+    let outbound = Arc::new(OutboundQueue::new(OutboundQueueConfig::default()));
+    let mut session = ConnectionSession::new(
+        Arc::clone(&server),
+        "conn-err-e2e".to_string(),
+        false,
+        Arc::clone(&outbound),
+    );
+    let init_req = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_INITIALIZE,
+        Some(
+            serde_json::to_value(InitializeParams {
+                protocol_version: APP_PROTOCOL_VERSION,
+                role: ClientRole::UiClient,
+                token: ui_tok,
+                client_instance_id: "inst-ui".to_string(),
+                invocation_token: None,
+                capabilities: vec![],
+                client_name: None,
+                client_version: None,
+                resume_connection_id: None,
+                last_ack_id: None,
+            })
+            .expect("init params"),
+        ),
+    ))
+    .expect("init json");
+    assert_eq!(
+        session.handle_text(&init_req).await,
+        ConnectionDirective::Continue
+    );
+    let _ = drain_last_rpc_json_response(&outbound);
+    let note = serde_json::to_string(&JsonRpcNotification::new(
+        METHOD_INITIALIZED,
+        Some(
+            serde_json::to_value(InitializedNotification::new(
+                APP_PROTOCOL_VERSION,
+                ClientRole::UiClient,
+            ))
+            .expect("note"),
+        ),
+    ))
+    .expect("note json");
+    assert_eq!(
+        session.handle_text(&note).await,
+        ConnectionDirective::Continue
+    );
+
+    let call = |id: i64, action: &str| {
+        serde_json::to_string(&JsonRpcRequest::new(
+            RequestId::Number(id),
+            METHOD_CLIENT_EXECUTE,
+            Some(
+                serde_json::to_value(ClientExecuteParams {
+                    command: ClientCommandDto::Session {
+                        action: action.to_string(),
+                        workspace_id: WorkspaceId("ws-1".to_string()),
+                        session_id: None,
+                        turn_id: None,
+                        payload: json!({}),
+                    },
+                })
+                .expect("params"),
+            ),
+        ))
+        .expect("req json")
+    };
+
+    let _ = session.handle_text(&call(10, "missing")).await;
+    let err10 = drain_last_rpc_json_response(&outbound)
+        .error
+        .expect("err10");
+    assert_eq!(err10.code, error_codes::NOT_FOUND);
+    assert_ne!(err10.code, error_codes::METHOD_NOT_FOUND);
+    assert_eq!(err10.data, Some(json!({ "code": "not_found" })));
+
+    let _ = session.handle_text(&call(11, "rate_limit")).await;
+    let err11 = drain_last_rpc_json_response(&outbound)
+        .error
+        .expect("err11");
+    assert_eq!(err11.code, error_codes::BUSY);
+    assert_eq!(
+        err11.data,
+        Some(json!({ "code": "rate_limited", "retryAfterMs": 2500 }))
+    );
+
+    let _ = session.handle_text(&call(12, "archived")).await;
+    let err12 = drain_last_rpc_json_response(&outbound)
+        .error
+        .expect("err12");
+    assert_eq!(err12.code, error_codes::CONFLICT);
+    assert_eq!(err12.data, Some(json!({ "code": "session_archived" })));
+}

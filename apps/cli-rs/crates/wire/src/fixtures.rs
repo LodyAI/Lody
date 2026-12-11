@@ -1230,4 +1230,66 @@ mod tests {
         let errs = validate_ts_fixtures(&mutated).expect_err("mutated fixture must fail");
         assert!(errs.iter().any(|e| e.contains("machineMonitorSnapshot")));
     }
+
+    #[test]
+    fn forward_compat_allows_unknown_fields_on_wire_structs_during_rolling_upgrades() {
+        let mut mutated = export_contract_fixtures();
+        if let Some(obj) = mutated
+            .get_mut("sessionLiveStatusOk")
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("futureRollingField".to_string(), json!("v2-extra"));
+        }
+        if let Some(obj) = mutated
+            .get_mut("scheduleControlResponseOk")
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("futureTraceId".to_string(), json!("trace-9"));
+        }
+        if let Some(obj) = mutated
+            .get_mut("presenceMachine")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut("r"))
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("gpuTempC".to_string(), json!(61));
+        }
+        if let Some(obj) = mutated
+            .get_mut("sessionControlRequests")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut("previewStatus"))
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("futureHint".to_string(), json!(true));
+        }
+        if let Some(obj) = mutated
+            .get_mut("sessionControlResponses")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut("historyRead"))
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("futureCursor".to_string(), json!("cur-2"));
+        }
+
+        let count = validate_ts_fixtures(&mutated)
+            .expect("wire structs must tolerate unknown fields for rolling-upgrade compatibility");
+        assert_eq!(count, 52);
+
+        let health_val = json!({
+            "ok": true,
+            "machineId": "m-1",
+            "pid": 123,
+            "cliVersion": "0.1.0",
+            "homeDir": "/tmp",
+            "protocolCapabilities": {
+                "localProjectFileSearch": true,
+                "localProjectBranchPagination": true,
+                "futureCapabilityFlag": true
+            },
+            "futureHealthField": "ok"
+        });
+        let health: crate::health::HealthzResponse =
+            serde_json::from_value(health_val).expect("healthz ignores unknown fields");
+        assert!(health.ok);
+    }
 }

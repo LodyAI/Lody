@@ -1,6 +1,6 @@
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, PortError, PortErrorKind, PortResult,
-    SessionId, TerminalEventSink, TerminalOutboundEvent, VerifiedPrincipal,
+    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, PortError, PortErrorKind,
+    PortResult, SessionId, TerminalEventSink, TerminalOutboundEvent, VerifiedPrincipal,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -111,26 +111,32 @@ pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Res
 }
 
 fn classify_terminal_error(err: &PortError) -> (&'static str, String) {
-    let msg = err.message.clone();
-    for prefix in [
-        "session_not_found",
-        "session_archived",
-        "session_deleted",
-        "session_machine_mismatch",
-        "session_parent_cycle",
-        "session_ambiguous",
-        "terminal_not_found",
-        "terminal_limit_exceeded",
-        "workdir_unavailable",
-    ] {
-        if msg.starts_with(prefix) {
-            return (prefix, msg);
-        }
-    }
-    if msg.contains("workdir") || msg.contains("directory") || msg.contains("ENOENT") {
-        return ("workdir_unavailable", msg);
-    }
-    ("terminal_error", msg)
+    let code = match err.code() {
+        ErrorCode::SessionNotFound => "session_not_found",
+        ErrorCode::SessionArchived => "session_archived",
+        ErrorCode::SessionDeleted => "session_deleted",
+        ErrorCode::MachineIdMismatch => "session_machine_mismatch",
+        ErrorCode::SessionParentCycle => "session_parent_cycle",
+        ErrorCode::SessionAmbiguous => "session_ambiguous",
+        ErrorCode::TerminalNotFound => "terminal_not_found",
+        ErrorCode::TerminalLimitExceeded => "terminal_limit_exceeded",
+        ErrorCode::WorkdirUnavailable => "workdir_unavailable",
+        ErrorCode::InvalidInput
+        | ErrorCode::PathInvalid
+        | ErrorCode::Unauthorized
+        | ErrorCode::AuthExpired
+        | ErrorCode::Forbidden
+        | ErrorCode::NotFound
+        | ErrorCode::Conflict
+        | ErrorCode::CapabilityUnavailable
+        | ErrorCode::MachineSigningUnavailable
+        | ErrorCode::EntitlementReadOnly
+        | ErrorCode::Timeout
+        | ErrorCode::UpstreamUnavailable
+        | ErrorCode::RateLimited
+        | ErrorCode::Internal => "terminal_error",
+    };
+    (code, err.message().to_string())
 }
 
 fn event_terminal_id(ev: &TerminalOutboundEvent) -> &str {
@@ -744,4 +750,31 @@ pub async fn start_local_terminal_server(
     });
 
     Ok((socket_path, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_terminal_error_maps_typed_error_codes_without_string_matching() {
+        let cases = [
+            (ErrorCode::SessionNotFound, "session_not_found"),
+            (ErrorCode::SessionArchived, "session_archived"),
+            (ErrorCode::SessionDeleted, "session_deleted"),
+            (ErrorCode::MachineIdMismatch, "session_machine_mismatch"),
+            (ErrorCode::SessionParentCycle, "session_parent_cycle"),
+            (ErrorCode::SessionAmbiguous, "session_ambiguous"),
+            (ErrorCode::TerminalNotFound, "terminal_not_found"),
+            (ErrorCode::TerminalLimitExceeded, "terminal_limit_exceeded"),
+            (ErrorCode::WorkdirUnavailable, "workdir_unavailable"),
+            (ErrorCode::Internal, "terminal_error"),
+        ];
+        for (code, expected) in cases {
+            let err = PortError::with_code(code, "arbitrary text ENOENT workdir");
+            let (mapped, msg) = classify_terminal_error(&err);
+            assert_eq!(mapped, expected);
+            assert_eq!(msg, "arbitrary text ENOENT workdir");
+        }
+    }
 }

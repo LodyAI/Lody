@@ -49,22 +49,25 @@ pub use methods::{
     METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
     METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
     METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
-    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL,
-    METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP,
-    METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
-    METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
-    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
-    METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult, McpCallToolParams, McpCallToolResult,
-    McpListToolsParams, McpListToolsResult, McpToolDescriptor, MethodDescriptor, MethodDirection,
-    PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
-    PreviewEndpointRevokeParams, PreviewEndpointRevokeResult, PreviewEndpointStatusParams,
-    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent,
-    RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams,
-    ServerShutdownReason, ServerShutdownResult, SessionCallToolParams, SessionCallToolResult,
-    SessionEventDto, SyncLogFileEntry, UiMintTokenParams, UiMintTokenResult,
-    authorize_agent_runner_machine_rpc, authorize_role_method, authorize_ui_client_command,
-    authorize_wire_frame, is_app_server_ui_forbidden_method, is_handshake_method,
+    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_E2EE_APPROVE_DEVICE,
+    METHOD_E2EE_EXPORT_PRIVATE_KEY, METHOD_E2EE_PAIR_DEVICE, METHOD_E2EE_READ_KEK,
+    METHOD_E2EE_READ_MACHINE_CREDENTIALS, METHOD_E2EE_RECOVER_VAULT, METHOD_E2EE_UNWRAP_KEK,
+    METHOD_E2EE_WRAP_KEK, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
+    METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
+    METHOD_HOST_PREEMPTED, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE,
+    METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE,
+    METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN,
+    METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
+    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    McpToolDescriptor, MethodDescriptor, MethodDirection, PreviewEndpointInfo,
+    PreviewEndpointReportParams, PreviewEndpointReportResult, PreviewEndpointRevokeParams,
+    PreviewEndpointRevokeResult, PreviewEndpointStatusParams, PreviewEndpointStatusResult,
+    ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent, RunnerMintTokenParams,
+    RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason,
+    ServerShutdownResult, SessionCallToolParams, SessionCallToolResult, SessionEventDto,
+    SyncLogFileEntry, UiMintTokenParams, UiMintTokenResult, authorize_agent_runner_machine_rpc,
+    authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
+    is_app_server_ui_forbidden_method, is_handshake_method,
 };
 
 #[cfg(test)]
@@ -378,6 +381,92 @@ mod tests {
         assert!(wire_ts.contains("WireFrameReassembler"));
         assert!(ts_a["jsonrpc.ts"].contains("BUSY: -32001"));
         assert!(ts_a["jsonrpc.ts"].contains("PAYLOAD_TOO_LARGE: -32007"));
+        assert!(ts_a["jsonrpc.ts"].contains("NOT_FOUND: -32008"));
+        assert!(defs.contains_key("McpInitializeParams"));
+        assert!(defs.contains_key("McpInitializeResult"));
+    }
+
+    #[test]
+    fn method_catalog_is_single_source_of_truth_for_role_authorization_and_error_codes_align() {
+        use lody_ports::ErrorCode;
+        use std::collections::BTreeSet;
+
+        let mut seen_methods = BTreeSet::new();
+        for desc in METHOD_CATALOG {
+            assert!(
+                seen_methods.insert(desc.method),
+                "duplicate method in METHOD_CATALOG: {}",
+                desc.method
+            );
+            assert!(!desc.allowed_roles.is_empty());
+            for role in [
+                ClientRole::DesktopHost,
+                ClientRole::UiClient,
+                ClientRole::AgentRunner,
+            ] {
+                let res = authorize_role_method(role, desc.method);
+                let expected_allowed = matches!(
+                    desc.direction,
+                    MethodDirection::ClientToServerRequest
+                        | MethodDirection::ClientToServerNotification
+                ) && !is_handshake_method(desc.method)
+                    && desc.allowed_roles.contains(&role);
+                assert_eq!(
+                    res.is_ok(),
+                    expected_allowed,
+                    "authorize_role_method({role:?}, {}) mismatch",
+                    desc.method
+                );
+            }
+        }
+
+        let mut seen_forbidden = BTreeSet::new();
+        for &forbidden in APP_SERVER_UI_FORBIDDEN_METHODS {
+            assert!(
+                seen_forbidden.insert(forbidden),
+                "duplicate forbidden method: {forbidden}"
+            );
+            for role in [
+                ClientRole::DesktopHost,
+                ClientRole::UiClient,
+                ClientRole::AgentRunner,
+            ] {
+                assert!(
+                    authorize_role_method(role, forbidden).is_err(),
+                    "forbidden method '{forbidden}' must be rejected for {role:?}"
+                );
+            }
+        }
+
+        for &code in ErrorCode::ALL {
+            let rpc = code.app_rpc_code();
+            assert_ne!(rpc, error_codes::METHOD_NOT_FOUND);
+        }
+        assert_eq!(ErrorCode::NotFound.app_rpc_code(), error_codes::NOT_FOUND);
+        assert_eq!(
+            ErrorCode::InvalidInput.app_rpc_code(),
+            error_codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            ErrorCode::Unauthorized.app_rpc_code(),
+            error_codes::UNAUTHORIZED
+        );
+        assert_eq!(ErrorCode::Forbidden.app_rpc_code(), error_codes::FORBIDDEN);
+        assert_eq!(ErrorCode::Conflict.app_rpc_code(), error_codes::CONFLICT);
+        assert_eq!(
+            ErrorCode::SessionArchived.app_rpc_code(),
+            error_codes::CONFLICT
+        );
+        assert_eq!(
+            ErrorCode::UpstreamUnavailable.app_rpc_code(),
+            error_codes::UNAVAILABLE
+        );
+        assert_eq!(ErrorCode::RateLimited.app_rpc_code(), error_codes::BUSY);
+        assert_eq!(ErrorCode::Timeout.app_rpc_code(), error_codes::TIMEOUT);
+        assert_eq!(
+            ErrorCode::Internal.app_rpc_code(),
+            error_codes::INTERNAL_ERROR
+        );
     }
 
     #[test]

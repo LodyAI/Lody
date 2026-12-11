@@ -48,6 +48,16 @@ pub const METHOD_PREVIEW_ENDPOINT_REPORT: &str = "preview-endpoint/report";
 pub const METHOD_PREVIEW_ENDPOINT_STATUS: &str = "preview-endpoint/status";
 pub const METHOD_PREVIEW_ENDPOINT_REVOKE: &str = "preview-endpoint/revoke";
 
+/// Host-custody / E2EE-local methods strictly forbidden on app-server UI / AgentRunner surfaces.
+pub const METHOD_E2EE_READ_KEK: &str = "e2ee/read-kek";
+pub const METHOD_E2EE_UNWRAP_KEK: &str = "e2ee/unwrap-kek";
+pub const METHOD_E2EE_WRAP_KEK: &str = "e2ee/wrap-kek";
+pub const METHOD_E2EE_EXPORT_PRIVATE_KEY: &str = "e2ee/export-private-key";
+pub const METHOD_E2EE_READ_MACHINE_CREDENTIALS: &str = "e2ee/read-machine-credentials";
+pub const METHOD_E2EE_PAIR_DEVICE: &str = "e2ee/pair-device";
+pub const METHOD_E2EE_RECOVER_VAULT: &str = "e2ee/recover-vault";
+pub const METHOD_E2EE_APPROVE_DEVICE: &str = "e2ee/approve-device";
+
 /// Methods strictly forbidden on the `lody-app-server` `UiClient` / `AgentRunner` surfaces
 /// (host custody, KEK wrap/unwrap, passkey assertion, device pairing/recovery).
 pub const APP_SERVER_UI_FORBIDDEN_METHODS: &[&str] = &[
@@ -55,14 +65,14 @@ pub const APP_SERVER_UI_FORBIDDEN_METHODS: &[&str] = &[
     METHOD_HOST_KEK_UNWRAP,
     METHOD_HOST_PASSKEY_ASSERT,
     METHOD_HOST_AUTH_TOKEN,
-    "e2ee/read-kek",
-    "e2ee/unwrap-kek",
-    "e2ee/wrap-kek",
-    "e2ee/export-private-key",
-    "e2ee/read-machine-credentials",
-    "e2ee/pair-device",
-    "e2ee/recover-vault",
-    "e2ee/approve-device",
+    METHOD_E2EE_READ_KEK,
+    METHOD_E2EE_UNWRAP_KEK,
+    METHOD_E2EE_WRAP_KEK,
+    METHOD_E2EE_EXPORT_PRIVATE_KEY,
+    METHOD_E2EE_READ_MACHINE_CREDENTIALS,
+    METHOD_E2EE_PAIR_DEVICE,
+    METHOD_E2EE_RECOVER_VAULT,
+    METHOD_E2EE_APPROVE_DEVICE,
 ];
 
 /// Wire direction of a protocol method.
@@ -243,6 +253,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "MachineRpcParams",
         result_type: Some("MachineRpcResult"),
         summary: "Execute a machine-scoped RPC without personal identity or E2EE authority (AgentRunner only).",
+    },
+    MethodDescriptor {
+        method: METHOD_MCP_INITIALIZE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::AgentRunner],
+        params_type: "McpInitializeParams",
+        result_type: Some("McpInitializeResult"),
+        summary: "Initialize MCP session metadata and capabilities for AgentRunner (AgentRunner only).",
     },
     MethodDescriptor {
         method: METHOD_MCP_LIST_TOOLS,
@@ -1213,43 +1231,16 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
         ));
     }
 
-    let allowed = match role {
-        ClientRole::DesktopHost => matches!(
-            method,
-            METHOD_PROFILE_SWITCH
-                | METHOD_DAEMON_START
-                | METHOD_DAEMON_STOP
-                | METHOD_DAEMON_STATUS
-                | METHOD_DAEMON_DEBUG_SNAPSHOT
-                | METHOD_SERVER_SHUTDOWN
-                | METHOD_UI_MINT_TOKEN
-                | METHOD_RUNNER_MINT_TOKEN
-        ),
-        ClientRole::UiClient => matches!(
-            method,
-            METHOD_CLIENT_EXECUTE
-                | METHOD_CLIENT_SUBSCRIBE_EVENTS
-                | METHOD_CLIENT_UNSUBSCRIBE_EVENTS
-                | METHOD_DOC_BRIDGE_OPEN
-                | METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE
-                | METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
-                | METHOD_DOC_BRIDGE_CLOSE
-                | METHOD_DAEMON_DEBUG_SNAPSHOT
-        ),
-        ClientRole::AgentRunner => matches!(
-            method,
-            METHOD_MACHINE_RPC
-                | METHOD_MCP_INITIALIZE
-                | METHOD_MCP_LIST_TOOLS
-                | METHOD_MCP_CALL_TOOL
-                | METHOD_SESSION_CALL_TOOL
-                | METHOD_FILE_RESOLVE_LOCAL
-                | METHOD_PREVIEW_ENDPOINT_REPORT
-                | METHOD_PREVIEW_ENDPOINT_STATUS
-                | METHOD_PREVIEW_ENDPOINT_REVOKE
-                | METHOD_DAEMON_DEBUG_SNAPSHOT
-        ),
-    };
+    let allowed = METHOD_CATALOG.iter().any(|desc| {
+        desc.method == method
+            && matches!(
+                desc.direction,
+                MethodDirection::ClientToServerRequest
+                    | MethodDirection::ClientToServerNotification
+            )
+            && !is_handshake_method(desc.method)
+            && desc.allowed_roles.contains(&role)
+    });
 
     if !allowed {
         return Err(PortError::new(

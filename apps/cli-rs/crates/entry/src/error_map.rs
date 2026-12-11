@@ -7,31 +7,18 @@ use lody_app::{ErrorCode, PortError};
 use serde_json::{Value, json};
 
 pub fn http_status_for(err: &PortError) -> StatusCode {
-    match err.code {
-        ErrorCode::InvalidInput => StatusCode::BAD_REQUEST,
-        ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
-        ErrorCode::Forbidden | ErrorCode::EntitlementReadOnly | ErrorCode::MachineIdMismatch => {
-            StatusCode::FORBIDDEN
-        }
-        ErrorCode::NotFound => StatusCode::NOT_FOUND,
-        ErrorCode::Conflict | ErrorCode::SessionArchived => StatusCode::CONFLICT,
-        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
-        ErrorCode::CapabilityUnavailable | ErrorCode::UpstreamUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    StatusCode::from_u16(err.code().http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub fn log_if_server_error(err: &PortError) {
     let status = http_status_for(err);
     if status.is_server_error() {
         lody_telemetry::tracing::warn!(
-            error_code = err.code.as_str(),
+            error_code = err.code().app_rpc_code(),
+            error_name = err.code().as_str(),
             status = status.as_u16(),
-            kind = ?err.kind,
-            message = %err.message,
+            kind = ?err.kind(),
+            message = %err.message(),
             "entry ipc server or upstream error"
         );
     }
@@ -43,8 +30,8 @@ pub fn http_json_error(err: &PortError) -> Response {
     (
         status,
         Json(lody_wire::ControlErrResponse::new(
-            err.message.clone(),
-            Some(err.code),
+            err.message().to_string(),
+            Some(err.code()),
         )),
     )
         .into_response()
@@ -55,7 +42,7 @@ pub fn ok_false_envelope(err: &PortError) -> Response {
     (
         StatusCode::OK,
         Json(lody_wire::ControlErrResponse::new(
-            err.message.clone(),
+            err.message().to_string(),
             None,
         )),
     )
@@ -72,74 +59,84 @@ pub fn session_control_err_envelope(
         "type": response_type,
         "sessionId": session_id,
         "success": false,
-        "error": err.message,
+        "error": err.message(),
     })
 }
 
 pub fn project_control_error_code(err: &PortError) -> (&'static str, String) {
     log_if_server_error(err);
-    if let Some(stripped) = err.message.strip_prefix("path_invalid:") {
-        return ("path_invalid", stripped.trim().to_string());
-    }
-    let code = match err.code {
-        ErrorCode::InvalidInput => "invalid_request",
-        ErrorCode::Unauthorized | ErrorCode::Forbidden | ErrorCode::EntitlementReadOnly => {
-            "access_denied"
+    let code = match err.code() {
+        ErrorCode::PathInvalid => "path_invalid",
+        ErrorCode::InvalidInput | ErrorCode::SessionParentCycle | ErrorCode::SessionAmbiguous => {
+            "invalid_request"
         }
-        ErrorCode::NotFound => "local_project_not_found",
-        ErrorCode::Conflict | ErrorCode::SessionArchived | ErrorCode::MachineIdMismatch => {
-            "already_exists"
-        }
+        ErrorCode::Unauthorized
+        | ErrorCode::AuthExpired
+        | ErrorCode::Forbidden
+        | ErrorCode::EntitlementReadOnly => "access_denied",
+        ErrorCode::NotFound
+        | ErrorCode::SessionNotFound
+        | ErrorCode::TerminalNotFound
+        | ErrorCode::SessionDeleted => "local_project_not_found",
+        ErrorCode::Conflict
+        | ErrorCode::SessionArchived
+        | ErrorCode::MachineIdMismatch
+        | ErrorCode::TerminalLimitExceeded => "already_exists",
         ErrorCode::UpstreamUnavailable
         | ErrorCode::CapabilityUnavailable
+        | ErrorCode::WorkdirUnavailable
+        | ErrorCode::MachineSigningUnavailable
         | ErrorCode::Timeout
         | ErrorCode::RateLimited => "daemon_unavailable",
         ErrorCode::Internal => "execution_failed",
     };
-    (code, err.message.clone())
+    (code, err.message().to_string())
 }
 
 pub fn mcp_tool_error_code(err: &PortError) -> &'static str {
     log_if_server_error(err);
-    match err.code {
-        ErrorCode::InvalidInput => "INVALID_INPUT",
-        ErrorCode::Unauthorized => "UNAUTHORIZED",
-        ErrorCode::Forbidden => "FORBIDDEN",
-        ErrorCode::MachineIdMismatch => "MACHINE_ID_MISMATCH",
-        ErrorCode::NotFound => "NOT_FOUND",
-        ErrorCode::Conflict => "CONFLICT",
-        ErrorCode::SessionArchived => "SESSION_ARCHIVED",
-        ErrorCode::CapabilityUnavailable => "CAPABILITY_UNAVAILABLE",
-        ErrorCode::EntitlementReadOnly => "ENTITLEMENT_READ_ONLY",
-        ErrorCode::Timeout => "TIMEOUT",
-        ErrorCode::UpstreamUnavailable => "UNAVAILABLE",
-        ErrorCode::RateLimited => "RATE_LIMITED",
-        ErrorCode::Internal => "INTERNAL",
-    }
+    err.code().mcp_tool_code()
 }
 
 pub fn mcp_jsonrpc_error(id: Value, err: &PortError) -> Value {
     log_if_server_error(err);
-    let rpc_code = match err.code {
-        ErrorCode::InvalidInput => -32602,
-        ErrorCode::NotFound => -32601,
-        ErrorCode::Unauthorized | ErrorCode::Forbidden | ErrorCode::EntitlementReadOnly => -32001,
-        ErrorCode::Conflict | ErrorCode::SessionArchived | ErrorCode::MachineIdMismatch => -32009,
+    let rpc_code = match err.code() {
+        ErrorCode::InvalidInput
+        | ErrorCode::PathInvalid
+        | ErrorCode::SessionParentCycle
+        | ErrorCode::SessionAmbiguous => -32602,
+        ErrorCode::NotFound
+        | ErrorCode::SessionNotFound
+        | ErrorCode::TerminalNotFound
+        | ErrorCode::SessionDeleted => -32601,
+        ErrorCode::Unauthorized
+        | ErrorCode::AuthExpired
+        | ErrorCode::Forbidden
+        | ErrorCode::EntitlementReadOnly => -32001,
+        ErrorCode::Conflict
+        | ErrorCode::SessionArchived
+        | ErrorCode::MachineIdMismatch
+        | ErrorCode::TerminalLimitExceeded => -32009,
         ErrorCode::RateLimited => -32029,
-        ErrorCode::Timeout | ErrorCode::CapabilityUnavailable | ErrorCode::UpstreamUnavailable => {
-            -32003
-        }
+        ErrorCode::Timeout
+        | ErrorCode::CapabilityUnavailable
+        | ErrorCode::WorkdirUnavailable
+        | ErrorCode::MachineSigningUnavailable
+        | ErrorCode::UpstreamUnavailable => -32003,
         ErrorCode::Internal => -32603,
     };
+    let mut data = serde_json::Map::new();
+    data.insert("code".to_string(), json!(err.code()));
+    if let Some(retry_after_ms) = err.retry_after_ms() {
+        data.insert("retryAfterMs".to_string(), json!(retry_after_ms));
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": {
             "code": rpc_code,
-            "message": err.message,
-            "data": {
-                "code": err.code,
-            }
+            "message": err.message(),
+            "data": Value::Object(data),
         }
     })
 }
@@ -151,32 +148,19 @@ mod tests {
 
     #[test]
     fn http_status_for_maps_all_error_codes_exhaustively() {
-        let cases = [
-            (ErrorCode::InvalidInput, StatusCode::BAD_REQUEST),
-            (ErrorCode::Unauthorized, StatusCode::UNAUTHORIZED),
-            (ErrorCode::Forbidden, StatusCode::FORBIDDEN),
-            (ErrorCode::MachineIdMismatch, StatusCode::FORBIDDEN),
-            (ErrorCode::NotFound, StatusCode::NOT_FOUND),
-            (ErrorCode::Conflict, StatusCode::CONFLICT),
-            (ErrorCode::SessionArchived, StatusCode::CONFLICT),
-            (
-                ErrorCode::CapabilityUnavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-            (ErrorCode::EntitlementReadOnly, StatusCode::FORBIDDEN),
-            (ErrorCode::Timeout, StatusCode::GATEWAY_TIMEOUT),
-            (
-                ErrorCode::UpstreamUnavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-            (ErrorCode::RateLimited, StatusCode::TOO_MANY_REQUESTS),
-            (ErrorCode::Internal, StatusCode::INTERNAL_SERVER_ERROR),
-        ];
-
-        for (code, expected_status) in cases {
+        for &code in ErrorCode::ALL {
             let err = PortError::with_code(code, format!("msg for {}", code.as_str()));
-            assert_eq!(http_status_for(&err), expected_status);
+            assert_eq!(http_status_for(&err).as_u16(), code.http_status());
+            assert_eq!(mcp_tool_error_code(&err), code.mcp_tool_code());
+            let _ = project_control_error_code(&err);
+            let _ = mcp_jsonrpc_error(json!(1), &err);
         }
+
+        let path_err = PortError::path_invalid("must be absolute");
+        assert_eq!(
+            project_control_error_code(&path_err),
+            ("path_invalid", "must be absolute".to_string())
+        );
     }
 
     #[test]

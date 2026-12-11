@@ -917,24 +917,10 @@ const rustNegativeCases: Array<{
     },
   },
   {
-    name: "unknown extra field in deny_unknown_fields sessionLiveStatusOk",
-    mutate: (b) => {
-      (b.sessionLiveStatusOk as Record<string, unknown>).bogusExtraField = 123;
-    },
-  },
-  {
     name: "invalid discriminator method in machineRpcRequestPing",
     mutate: (b) => {
       (b.machineRpcRequestPing as Record<string, unknown>).method =
         "machine/nonexistent";
-    },
-  },
-  {
-    name: "unknown extra field in sessionControlRequests.previewStatus",
-    mutate: (b) => {
-      (
-        b.sessionControlRequests.previewStatus as Record<string, unknown>
-      ).extraNoise = "bad";
     },
   },
 ];
@@ -951,7 +937,40 @@ for (const rc of rustNegativeCases) {
   negativeChecksPassed += 1;
 }
 
+const rustForwardCompatCases: Array<{
+  name: string;
+  mutate: (b: FixtureBundle) => void;
+}> = [
+  {
+    name: "unknown extra field tolerated in sessionLiveStatusOk",
+    mutate: (b) => {
+      (b.sessionLiveStatusOk as Record<string, unknown>).bogusExtraField = 123;
+    },
+  },
+  {
+    name: "unknown extra field tolerated in sessionControlRequests.previewStatus",
+    mutate: (b) => {
+      (
+        b.sessionControlRequests.previewStatus as Record<string, unknown>
+      ).extraNoise = "bad";
+    },
+  },
+];
+
+let forwardCompatChecksPassed = 0;
+for (const fc of rustForwardCompatCases) {
+  const mutated = structuredClone(tsFixtures);
+  fc.mutate(mutated);
+  const res = runWireContractValidate(mutated);
+  if (res.status !== 0 || res.parsed.ok !== true) {
+    throw new Error(
+      `[ForwardCompat Rust] expected wire-contract acceptance for: ${fc.name}`,
+    );
+  }
+  forwardCompatChecksPassed += 1;
+}
+
 const elapsedMs = Math.round(performance.now() - startedAt);
 console.log(
-  `[contract-gate] PASS: Rust->TS=${rustToTsCount} fixtures, TS->Rust=${tsToRust.parsed.validated} fixtures, negative_mutations=${negativeChecksPassed} (${elapsedMs}ms)`,
+  `[contract-gate] PASS: Rust->TS=${rustToTsCount} fixtures, TS->Rust=${tsToRust.parsed.validated} fixtures, negative_mutations=${negativeChecksPassed}, forward_compat=${forwardCompatChecksPassed} (${elapsedMs}ms)`,
 );
