@@ -51,12 +51,14 @@ import {
   splitBreadcrumbs,
   splitPathForTailPriority,
   useRemoteDirectoryPicker,
+  type RemoteDirectoryBrowseErrorView,
   type RemoteDirectoryBrowseStatus,
   type RemoteDirectoryOps,
   type RemoteDirectoryPickerArgs,
   type RemoteDirectoryPickerMachine,
 } from './use-remote-directory-picker';
 import { formatLocalProjectMachineSubtitle } from './local-project-machine-options';
+import { LocalAgentDisabledActions } from './local-agent-disabled-actions';
 import { MobileAddLocalProjectFlow } from './mobile-add-local-project-flow';
 import {
   RemoteDirectoryNewFolderAction,
@@ -646,7 +648,7 @@ function BrowseStep({
   visibleEntries: readonly LocalProjectBrowseDirectoryEntry[];
   onEntryQueryChange: (query: string) => void;
   status: RemoteDirectoryBrowseStatus;
-  errorView: { icon: LucideIcon; title: string; description: string } | null;
+  errorView: RemoteDirectoryBrowseErrorView | null;
   loadingMore: boolean;
   editingPath: boolean;
   pathDraft: string;
@@ -818,10 +820,14 @@ function BrowseStep({
             title={errorView.title}
             description={errorView.description}
             action={
-              <Button type="button" variant="secondary" size="small" onClick={onRetry}>
-                <RefreshCw {...stylex.props(styles.icon14)} />
-                {t('common.retry', 'Retry')}
-              </Button>
+              errorView.localAgentDisabled ? (
+                <LocalAgentDisabledActions onRetry={onRetry} />
+              ) : (
+                <Button type="button" variant="secondary" size="small" onClick={onRetry}>
+                  <RefreshCw {...stylex.props(styles.icon14)} />
+                  {t('common.retry', 'Retry')}
+                </Button>
+              )
             }
           />
         ) : current ? (

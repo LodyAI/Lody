@@ -149,6 +149,63 @@ describe('RemoteDirectoryPicker machine ownership', () => {
     }
   );
 
+  it('turns the local agent on from the error panel and repeats the listing', async () => {
+    const { ops, listRoots } = createOps();
+    listRoots.mockResolvedValueOnce({
+      ok: false,
+      errorCode: 'local_agent_disabled',
+      message: 'The local agent is turned off.',
+    });
+    const invoked: string[] = [];
+    (window as unknown as { ipc?: unknown }).ipc = {
+      invoke: async (channel: string) => {
+        invoked.push(channel);
+        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+        if (channel === 'cli.getState') {
+          return {
+            phase: 'running',
+            desiredState: 'running',
+            localAgentEnabled: true,
+            updatedAtMs: 0,
+            preventSleepEnabled: false,
+            startupStage: 'ready',
+            runtime: {
+              phase: 'running',
+              machineId: ownMachineId,
+              pid: 1,
+              updatedAtMs: 0,
+              issues: [],
+            },
+          };
+        }
+        throw new Error(`Unexpected ${channel}`);
+      },
+      on: () => () => undefined,
+      send: () => undefined,
+    };
+    try {
+      await act(async () =>
+        root?.render(
+          <RemoteDirectoryPicker
+            machines={machines}
+            initialMachineId={ownMachineId}
+            ops={ops}
+            onAdded={vi.fn()}
+            onClose={vi.fn()}
+          />
+        )
+      );
+      expect(container!.textContent).toContain('Local agent is off');
+      expect(container!.textContent).toContain('Open settings');
+      await act(async () => findMachineButton('Turn on local agent').click());
+      expect(invoked).toEqual(['cli.setAutoStartEnabled', 'cli.getState']);
+      expect(listRoots).toHaveBeenCalledTimes(2);
+      expect(container!.textContent).not.toContain('Local agent is off');
+    } finally {
+      delete (window as unknown as { ipc?: unknown }).ipc;
+    }
+  });
+
   it('hides creation for an older daemon while retaining Add', async () => {
     const { ops } = createOps();
     await act(async () =>

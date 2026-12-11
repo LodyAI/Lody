@@ -1,5 +1,18 @@
 import type { LocalProjectControlRequest } from '@lody/shared/message'
+import type { CliService } from '../services/cli-service'
 import { getIpcServiceDeps } from './ipc-service-deps'
+
+/** `local_agent_disabled` lets the renderer offer to turn **Run local agent** back on. */
+export function describeLocalAgentUnavailable(
+  cliService: Pick<CliService, 'getCliAutoStartEnabled'>
+) {
+  return cliService.getCliAutoStartEnabled()
+    ? ({
+        error: 'daemon_unavailable',
+        message: 'The local agent is not running yet. Try again in a moment.'
+      } as const)
+    : ({ error: 'local_agent_disabled', message: 'The local agent is turned off.' } as const)
+}
 
 type LocalProjectControlRequestWithoutMachine = LocalProjectControlRequest extends infer T
   ? T extends { machineId: unknown }
@@ -11,17 +24,10 @@ export async function sendLocalProjectControl(
   request: LocalProjectControlRequest | LocalProjectControlRequestWithoutMachine,
   knownMachineId?: string
 ) {
-  const unavailableResponse = {
-    ok: false,
-    type: request.type,
-    error: 'daemon_unavailable',
-    message: 'Local CLI daemon is unavailable. Run `npx lody start`.'
-  } as const
-
   const { cliService } = getIpcServiceDeps()
   const machineId = knownMachineId ?? (await cliService.getLocalMachineId())
   if (!machineId) {
-    return unavailableResponse
+    return { ok: false, type: request.type, ...describeLocalAgentUnavailable(cliService) } as const
   }
 
   const requestWithMachineId = {

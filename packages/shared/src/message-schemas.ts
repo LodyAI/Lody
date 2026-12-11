@@ -3190,6 +3190,7 @@ const LocalProjectControlErrorCodeSchema = z.enum([
   'workspace_required',
   'workspace_not_found',
   'daemon_unavailable',
+  'local_agent_disabled',
   'access_denied',
   'local_project_not_found',
   'path_invalid',

@@ -415,7 +415,12 @@ import { compareSidebarMachineOrder } from './sidebar-machine-order';
 import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { resolveMachineAccess } from '@/lib/machine-access';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
-import { selectAndWriteLocalProject } from '@/lib/local-project-import';
+import {
+  LocalAgentDisabledError,
+  selectAndWriteLocalProject,
+  writeSelectedLocalProject,
+} from '@/lib/local-project-import';
+import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import {
@@ -2699,6 +2704,7 @@ export function LoroAppSidebar({
     [t]
   );
 
+  const { offer: offerLocalAgent } = useEnableLocalAgent();
   const handleImportLocalProject = useCallback(async () => {
     if (!isElectron || !runtime) return;
     const selectDirectory = getIpcServices()?.localProjects.selectDirectory.bind(
@@ -2706,20 +2712,30 @@ export function LoroAppSidebar({
     );
     if (!selectDirectory) return;
 
+    const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
     try {
       await importSidebarLocalProject({
         importProject: () =>
-          selectAndWriteLocalProject({
-            runtime,
-            selectDirectory,
-            timeoutMessage: t('localProjects.add.timeout', 'The machine did not respond in time.'),
-          }),
+          selectAndWriteLocalProject({ runtime, selectDirectory, timeoutMessage }),
         navigateToProject: handleNavigateToProject,
       });
     } catch (error) {
+      if (error instanceof LocalAgentDisabledError) {
+        const { rootPath } = error;
+        offerLocalAgent({
+          title: t('localAgent.disabled.addFolderTitle', "Couldn't add the folder"),
+          retry: (machineId) =>
+            importSidebarLocalProject({
+              importProject: () =>
+                writeSelectedLocalProject({ runtime, machineId, rootPath, timeoutMessage }),
+              navigateToProject: handleNavigateToProject,
+            }),
+        });
+        return;
+      }
       toast.error(error instanceof Error ? error.message : String(error));
     }
-  }, [handleNavigateToProject, runtime, t]);
+  }, [handleNavigateToProject, offerLocalAgent, runtime, t]);
 
   const handleRequestRemoval = useCallback(
     async (pending: LocalProjectRemovalRequest) => {
