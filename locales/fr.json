@@ -55,6 +55,8 @@
   "e2ee.deviceIdentity.requestedAt": "Demandé : {{time}}",
   "e2ee.deviceIdentity.approvedAt": "Approuvé : {{time}}",
   "e2ee.deviceIdentity.note": "Note de l’appareil",
+  "e2ee.deviceIdentity.noteMarker": "note",
+  "e2ee.deviceIdentity.noteHelp": "Lu depuis une note de cet espace de travail. Un autre membre ou appareil a pu l’écrire.",
   "e2ee.security.lastPersonalNoRecovery": "Aucune sauvegarde configurée. Retirer cet appareil bloquera ce membre.",
   "e2ee.security.lastPersonalTitle": "Supprimer votre dernier appareil personnel ?",
   "e2ee.security.lastPersonalWarning": "C’est votre dernier appareil personnel. Une sauvegarde de récupération sera requise pour revenir.",

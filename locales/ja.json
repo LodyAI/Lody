@@ -55,6 +55,8 @@
   "e2ee.deviceIdentity.requestedAt": "リクエスト: {{time}}",
   "e2ee.deviceIdentity.approvedAt": "{{time}} に承認",
   "e2ee.deviceIdentity.note": "デバイスのメモ",
+  "e2ee.deviceIdentity.noteMarker": "メモ",
+  "e2ee.deviceIdentity.noteHelp": "このワークスペースのメモから読み取った名前です。他のメンバーやデバイスが書いた可能性があります。",
   "e2ee.security.lastPersonalNoRecovery": "リカバリバックアップが未設定です。削除するとこのメンバーはアクセスできなくなります。",
   "e2ee.security.lastPersonalTitle": "最後の個人用デバイスを削除しますか？",
   "e2ee.security.lastPersonalWarning": "これが最後の個人デバイスです。再アクセスにはリカバリバックアップが必要です。",

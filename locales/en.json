@@ -178,6 +178,8 @@
   "e2ee.deviceIdentity.requestedAt": "Requested {{time}}",
   "e2ee.deviceIdentity.approvedAt": "Approved {{time}}",
   "e2ee.deviceIdentity.note": "Device note",
+  "e2ee.deviceIdentity.noteMarker": "note",
+  "e2ee.deviceIdentity.noteHelp": "Read from a note in this workspace. Another member or device may have written it.",
   "e2ee.security.lastPersonalNoRecovery": "No recovery backup is set up. Removing this device will lock this member out.",
   "e2ee.security.lastPersonalTitle": "Remove your last personal device?",
   "e2ee.security.lastPersonalWarning": "This is your last personal device. You'll need a recovery backup to get back in.",

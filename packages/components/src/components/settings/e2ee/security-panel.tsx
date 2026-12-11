@@ -5,7 +5,11 @@ import {
   type E2eeDeviceNote,
   type E2eeDeviceNotes,
 } from '@lody/shared/e2ee-device-notes';
-import { E2eeDeviceNoteIdentity, formatE2eeApprovalTime } from '@/components/e2ee/e2ee-device-note';
+import {
+  E2eeDeviceNoteIdentity,
+  E2eeNoteMarker,
+  formatE2eeApprovalTime,
+} from '@/components/e2ee/e2ee-device-note';
 import {
   isLocalStorageFailure,
   managementFailureKind,
@@ -583,6 +587,7 @@ export function E2eeDevicesPanel({
                         <bdi>{owner ?? t('e2ee.deviceIdentity.ownerUnknown')}</bdi>
                         {' · '}
                         <bdi>{label ?? type}</bdi>
+                        {noteOf(device)?.label && <E2eeNoteMarker />}
                       </p>
                       {device.self && <Badge tone="success">{t('e2ee.security.thisDevice')}</Badge>}
                     </div>

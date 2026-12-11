@@ -55,6 +55,8 @@
   "e2ee.deviceIdentity.requestedAt": "Запрошено: {{time}}",
   "e2ee.deviceIdentity.approvedAt": "Одобрено: {{time}}",
   "e2ee.deviceIdentity.note": "Заметка об устройстве",
+  "e2ee.deviceIdentity.noteMarker": "заметка",
+  "e2ee.deviceIdentity.noteHelp": "Прочитано из заметки в этом рабочем пространстве. Её мог написать другой участник или устройство.",
   "e2ee.security.lastPersonalNoRecovery": "Резервная копия не настроена. Удаление этого устройства лишит участника доступа.",
   "e2ee.security.lastPersonalTitle": "Удалить последнее личное устройство?",
   "e2ee.security.lastPersonalWarning": "Это последнее личное устройство. Для возврата потребуется резервная копия восстановления.",
