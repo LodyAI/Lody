@@ -6,6 +6,7 @@ import {
 } from '@lody/shared/e2ee-device-notes';
 import type { E2eeManagementState } from '@lody/platform';
 import { z } from 'zod';
+import { markE2eeDeviceSelfApproved } from './e2ee-new-device-alert';
 
 /**
  * Approvals waiting to become device notes. One approval can cover workspaces that are not
@@ -43,7 +44,10 @@ export function rememberE2eeDeviceApproval(
     const label = cleanE2eeDeviceLabel(shownLabel);
     const draft = JSON.stringify({ ...(label ? { label } : {}), at });
     for (const { workspaceId, deviceId, admitted } of devices)
-      if (deviceId && !admitted) localStorage.setItem(draftKey(workspaceId, deviceId), draft);
+      if (deviceId && !admitted) {
+        localStorage.setItem(draftKey(workspaceId, deviceId), draft);
+        markE2eeDeviceSelfApproved(localStorage, workspaceId, deviceId);
+      }
     window.dispatchEvent(new Event(DRAFT_EVENT));
   } catch {
     // Full or unavailable storage: the device can still add its own name.
