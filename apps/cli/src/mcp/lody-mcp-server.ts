@@ -149,6 +149,7 @@ import {
   WorkspaceSyncUnavailableError,
   classifyLocalDaemonIpcError,
 } from '@/lib/command-runtime';
+import { resolveAppServerRoute, withAppServerPipeClient } from '@/lib/app-server-pipe-client';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
 import { openMachineAgentRows } from '@/lib/machine-agent-rows';
@@ -1770,6 +1771,38 @@ const readActiveInvocationContext = async (
 ): Promise<SessionActiveInvocationContextResult> => {
   const daemon = getDaemonWorkspace();
   if (daemon) return daemon.readInvocation(ctx.sessionId);
+  if (!ctx.localControlSocketPath) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      const response = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+        },
+        async (client) =>
+          await client.machineRpc(
+            {
+              machineId: ctx.machineId,
+              workspaceId: ctx.workspaceId,
+              sessionId: ctx.sessionId,
+              method: 'session/get-active-invocation-context',
+              params: { sessionId: ctx.sessionId },
+            },
+            { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+          )
+      );
+      if (!response.ok) {
+        throw new Error('machine/rpc session/get-active-invocation-context failed');
+      }
+      const invocation = SessionActiveInvocationContextResultSchema.parse(response.data);
+      if (invocation.sessionId !== ctx.sessionId) {
+        throw new Error(
+          `Active invocation context session mismatch: expected ${ctx.sessionId}, received ${invocation.sessionId}`
+        );
+      }
+      return invocation;
+    }
+  }
   const response = await Effect.runPromise(
     makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath })
       .machineRpc(
@@ -1824,12 +1857,45 @@ const pickResponse = <TType extends LocalSessionControlResponsePayload['type']>(
 const postPreviewCandidate = async (
   request: PreviewCandidateReportRequestPayload,
   localControlSocketPath?: string
-): Promise<PreviewCandidateReportResponsePayload> =>
-  pickResponse(
+): Promise<PreviewCandidateReportResponsePayload> => {
+  if (!localControlSocketPath) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      const result = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+        },
+        async (client) =>
+          await client.previewEndpointReport(
+            {
+              workspaceId: request.workspaceId,
+              sessionId: request.sessionId,
+              protocol: request.target.protocol,
+              host: request.target.host,
+              port: request.target.port,
+              ...(request.target.path !== undefined ? { path: request.target.path } : {}),
+              ...(request.source?.devServerType !== undefined
+                ? { devServerType: request.source.devServerType }
+                : {}),
+            },
+            { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+          )
+      );
+      return {
+        type: 'session/preview-candidate-report_response',
+        sessionId: request.sessionId,
+        success: result.accepted,
+        ...(!result.accepted ? { error: 'internal_error' as const, message: result.reason } : {}),
+      };
+    }
+  }
+  return pickResponse(
     await postSessionControl(request, localControlSocketPath),
     'session/preview-candidate-report_response',
     'a preview candidate response'
   );
+};
 
 const postImageUpload = async (
   request: SessionImageUploadRequestPayload,
@@ -6097,6 +6163,45 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       if (getDaemonWorkspace()) return execute();
       try {
         const ctx = getSessionContext();
+        const timeoutMs =
+          typeof args === 'object' && args !== null && 'wait' in args && args.wait === true
+            ? DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS
+            : DAEMON_SESSION_TOOL_TIMEOUT_MS;
+        if (!ctx.localControlSocketPath) {
+          const route = resolveAppServerRoute();
+          if (route.active) {
+            const parsedArgs = z.record(z.string(), z.json()).parse(args);
+            const result = await withAppServerPipeClient(
+              {
+                endpoint: route.discovery.parsedEndpoint.endpoint,
+                requestTimeoutMs: timeoutMs,
+              },
+              async (client) =>
+                await client.sessionCallTool(
+                  {
+                    workspaceId: ctx.workspaceId,
+                    sessionId: ctx.sessionId,
+                    toolName: name,
+                    arguments: parsedArgs,
+                  },
+                  { timeoutMs }
+                )
+            );
+            const output = result.output;
+            if (
+              output &&
+              typeof output === 'object' &&
+              'content' in output &&
+              Array.isArray(output.content)
+            ) {
+              return {
+                content: output.content as CallToolResult['content'],
+                isError: !result.ok || Boolean((output as { isError?: boolean }).isError),
+              };
+            }
+            return jsonTextResult(output ?? { ok: result.ok }, !result.ok);
+          }
+        }
         const outcome = await Effect.runPromise(
           makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath })
             .machineRpc(
@@ -6112,10 +6217,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
                 },
               },
               {
-                timeoutMs:
-                  typeof args === 'object' && args !== null && 'wait' in args && args.wait === true
-                    ? DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS
-                    : DAEMON_SESSION_TOOL_TIMEOUT_MS,
+                timeoutMs,
               }
             )
             .pipe(Effect.result)
@@ -6377,6 +6479,30 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
   registerSimulatorPreviewTool(toolServer, {
     ios: async (command) => {
       const ctx = getSessionContext();
+      if (!ctx.localControlSocketPath) {
+        const route = resolveAppServerRoute();
+        if (route.active) {
+          const response = await withAppServerPipeClient(
+            {
+              endpoint: route.discovery.parsedEndpoint.endpoint,
+              requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+            },
+            async (client) =>
+              await client.machineRpc(
+                {
+                  method: 'ios-simulator/agent-control',
+                  machineId: ctx.machineId,
+                  workspaceId: ctx.workspaceId,
+                  sessionId: ctx.sessionId,
+                  params: { sessionId: ctx.sessionId, command },
+                },
+                { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+              )
+          );
+          if (!response.ok) throw new Error('Simulator control unavailable.');
+          return response.data;
+        }
+      }
       const response = await Effect.runPromise(
         makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
           {
@@ -6393,6 +6519,30 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     },
     android: async (command) => {
       const ctx = getSessionContext();
+      if (!ctx.localControlSocketPath) {
+        const route = resolveAppServerRoute();
+        if (route.active) {
+          const response = await withAppServerPipeClient(
+            {
+              endpoint: route.discovery.parsedEndpoint.endpoint,
+              requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+            },
+            async (client) =>
+              await client.machineRpc(
+                {
+                  method: 'android-emulator/agent-control',
+                  machineId: ctx.machineId,
+                  workspaceId: ctx.workspaceId,
+                  sessionId: ctx.sessionId,
+                  params: { sessionId: ctx.sessionId, command },
+                },
+                { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+              )
+          );
+          if (!response.ok) throw new Error('Simulator control unavailable.');
+          return response.data;
+        }
+      }
       const response = await Effect.runPromise(
         makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
           {
