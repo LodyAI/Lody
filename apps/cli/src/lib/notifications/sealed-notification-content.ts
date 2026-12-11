@@ -9,17 +9,16 @@ import {
 
 /**
  * The single place that decides which text of an encrypted-workspace push is sealed
- * for the recipient's devices. Product decision D3 (title/status vs. reply preview) is
- * a change to this function only. Current default: conversation title + status/project/PR
- * context; the agent's reply preview and tool commands are never included.
+ * for the recipient's devices. Owner decision D3: the content equals an ordinary workspace
+ * push (conversation title, status/project/PR context and the reply preview), truncated to
+ * the sealed byte caps so the whole push stays under the 4 KB APNs limit.
  * Text is rendered in English because the sender does not know the recipient's language.
  */
 export function selectSealedNotificationContent(
   event: NotificationEvent,
   presentation: NotificationPresentation | undefined
 ): P.NotificationBody {
-  const withoutReply = presentation ? { ...presentation, replyPreview: undefined } : undefined;
-  const text = formatNotification(event, withoutReply, (key) => notificationMessages.en[key]);
+  const text = formatNotification(event, presentation, (key) => notificationMessages.en[key]);
   return {
     title: truncateUtf8(text.title, P.MAX_NOTIFICATION_TITLE_BYTES),
     body: truncateUtf8(text.body, P.MAX_NOTIFICATION_BODY_BYTES),
