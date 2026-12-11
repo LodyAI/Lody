@@ -211,7 +211,7 @@ patchedDependencies:
     hash: 8612b888268c5005fef076aaaf07e990520f59477a48a755d63a93eb4a58cda1
     path: patches/@lobehub__streamdown@1.4.0.patch
   '@pierre/diffs@1.6.1':
-    hash: 81fee0e6119069b9daedfafa8c01a42553aca722131eefa59e5c36ca54c360e0
+    hash: aab2e41d50fec44724aaa299eea55b766a4ee9e33c044424319b5cecb5e8e6eb
     path: patches/@pierre__diffs@1.6.1.patch
   '@shinyoshiaki/binary-data@0.6.1':
     hash: 1c1d112d98a3da61d22bd627c22eaedee72b642d3ccb9dd72edd67a522cf6088
@@ -1318,7 +1318,7 @@ importers:
         version: link:../shared
       '@pierre/diffs':
         specifier: 1.6.1
-        version: 1.6.1(patch_hash=81fee0e6119069b9daedfafa8c01a42553aca722131eefa59e5c36ca54c360e0)(@shikijs/themes@4.3.1)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+        version: 1.6.1(patch_hash=aab2e41d50fec44724aaa299eea55b766a4ee9e33c044424319b5cecb5e8e6eb)(@shikijs/themes@4.3.1)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
       '@pierre/highlights':
         specifier: 0.2.0
         version: 0.2.0
@@ -1523,7 +1523,7 @@ importers:
         version: 0.0.77(@types/react@19.2.17)(react@19.2.0)
       '@pierre/diffs':
         specifier: 1.6.1
-        version: 1.6.1(patch_hash=81fee0e6119069b9daedfafa8c01a42553aca722131eefa59e5c36ca54c360e0)(@shikijs/themes@4.3.1)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+        version: 1.6.1(patch_hash=aab2e41d50fec44724aaa299eea55b766a4ee9e33c044424319b5cecb5e8e6eb)(@shikijs/themes@4.3.1)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
       '@pierre/highlights':
         specifier: 0.2.0
         version: 0.2.0
@@ -18807,7 +18807,7 @@ snapshots:
       react-dom: 19.2.0(react@19.2.0)
       shiki: 3.22.0
 
-  '@pierre/diffs@1.6.1(patch_hash=81fee0e6119069b9daedfafa8c01a42553aca722131eefa59e5c36ca54c360e0)(@shikijs/themes@4.3.1)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)':
+  '@pierre/diffs@1.6.1(patch_hash=aab2e41d50fec44724aaa299eea55b766a4ee9e33c044424319b5cecb5e8e6eb)(@shikijs/themes@4.3.1)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)':
     dependencies:
       '@pierre/highlights': 0.2.0
       '@pierre/theme': 2.0.0

@@ -3,7 +3,9 @@ import { createPortal } from 'react-dom';
 import { FloatingFocusManager, useFloating } from '@floating-ui/react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { isDomElement, isHtmlElement } from '@lody/ui/dom-realm';
 import { Menu } from '@lody/ui/menu';
+import { useModalContainerElement } from '@lody/ui/popup-container';
 import { forcedThemeClassNames } from '@lody/ui/theme';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { ChevronLeft, ChevronRight, Pencil, X } from 'lucide-react';
@@ -114,6 +116,16 @@ export const resolveImagePreviewPortalContainer = (
   );
 };
 
+export function useImagePreviewPortalContainer(
+  portalAnchorRef?: ImagePreviewPortalAnchorRef
+): HTMLElement | null {
+  const modalContainer = useModalContainerElement();
+  if (typeof document === 'undefined') return null;
+  return (
+    resolveImagePreviewPortalContainer(portalAnchorRef?.current) ?? modalContainer ?? document.body
+  );
+}
+
 export type ZoomableImageViewerProps = {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -142,9 +154,9 @@ export function ZoomableImageViewer({
   portalAnchorRef,
   allowExport = true,
 }: ZoomableImageViewerProps) {
-  const portalContainer = resolveImagePreviewPortalContainer(portalAnchorRef?.current);
+  const portalTarget = useImagePreviewPortalContainer(portalAnchorRef);
 
-  if (!open || index < 0 || index >= images.length) {
+  if (!open || !portalTarget || index < 0 || index >= images.length) {
     return null;
   }
 
@@ -154,9 +166,9 @@ export function ZoomableImageViewer({
       onClose={onClose}
       images={images}
       index={index}
+      portalTarget={portalTarget}
       {...(onAnnotate ? { onAnnotate } : {})}
       {...(onIndexChange ? { onIndexChange } : {})}
-      {...(portalContainer ? { portalContainer } : {})}
     />
   );
 }
@@ -175,7 +187,11 @@ const PHOTO_SELECTOR = 'img.lody-photo-slider-image';
  * owns that element and re-creates it per slide, and while the viewer is open
  * it is the only thing on screen the selector can match.
  */
-function useImagePreviewContextMenu(images: ZoomableImageViewerItem[], allowExport: boolean) {
+function useImagePreviewContextMenu(
+  ownerDocument: Document,
+  images: ZoomableImageViewerItem[],
+  allowExport: boolean
+) {
   const { t } = useTranslation();
   // Sliding to another photo must not re-install the listener.
   const imagesRef = useRef(images);
@@ -213,7 +229,7 @@ function useImagePreviewContextMenu(images: ZoomableImageViewerItem[], allowExpo
 
     const handleContextMenu = (event: MouseEvent) => {
       const target = event.target;
-      if (!(target instanceof Element)) {
+      if (!isDomElement(target)) {
         return;
       }
       const photo = target.closest<HTMLImageElement>(PHOTO_SELECTOR);
@@ -232,14 +248,16 @@ function useImagePreviewContextMenu(images: ZoomableImageViewerItem[], allowExpo
           { action: 'copy', label: t('sessions.imagePreview.copy', 'Copy Image') },
           { action: 'save', label: t('sessions.imagePreview.save', 'Save Image As…') },
         ],
-      }).then(reportOutcome);
+      })
+        .then(reportOutcome)
+        .catch(console.error);
     };
 
-    document.addEventListener('contextmenu', handleContextMenu);
+    ownerDocument.addEventListener('contextmenu', handleContextMenu);
     return () => {
-      document.removeEventListener('contextmenu', handleContextMenu);
+      ownerDocument.removeEventListener('contextmenu', handleContextMenu);
     };
-  }, [t, allowExport]);
+  }, [ownerDocument, t, allowExport]);
 }
 
 type TouchImageMenuTarget = {
@@ -249,6 +267,7 @@ type TouchImageMenuTarget = {
 
 /** Observe touch without capturing it or cancelling PhotoSlider's pan/pinch events. */
 function useImagePreviewLongPress(
+  ownerDocument: Document,
   container: HTMLElement | null,
   item: ZoomableImageViewerItem | undefined
 ) {
@@ -258,13 +277,16 @@ function useImagePreviewLongPress(
   const fileName = item?.fileName;
   useEffect(() => {
     if (!container || !src || key === undefined) return undefined;
+    const ownerWindow = ownerDocument.defaultView ?? window;
+    const controller = new AbortController();
+    const { signal } = controller;
     let timer: number | undefined;
     let start: { id: number; x: number; y: number } | undefined;
     let fired = false;
     let touch = false;
     const pointers = new Set<number>();
     const cancel = () => {
-      window.clearTimeout(timer);
+      ownerWindow.clearTimeout(timer);
       timer = undefined;
       start = undefined;
     };
@@ -276,12 +298,12 @@ function useImagePreviewLongPress(
       pointers.add(event.pointerId);
       cancel();
       fired = false;
-      if (pointers.size !== 1 || !event.isPrimary || !(event.target instanceof Element)) return;
+      if (pointers.size !== 1 || !event.isPrimary || !isDomElement(event.target)) return;
       const photo = event.target.closest<HTMLImageElement>(PHOTO_SELECTOR);
       if (!photo || !container.contains(photo) || (photo.currentSrc || photo.src) !== src) return;
       start = { id: event.pointerId, x: event.clientX, y: event.clientY };
       const { x, y } = start;
-      timer = window.setTimeout(() => {
+      timer = ownerWindow.setTimeout(() => {
         timer = undefined;
         fired = true;
         setMenu({
@@ -304,14 +326,13 @@ function useImagePreviewLongPress(
       cancel();
     };
     const contextMenu = (event: MouseEvent) => {
-      if (touch && event.target instanceof Element && event.target.closest(PHOTO_SELECTOR)) {
+      if (touch && isDomElement(event.target) && event.target.closest(PHOTO_SELECTOR)) {
         event.preventDefault();
         event.stopPropagation();
       }
     };
     const click = (event: MouseEvent) => {
-      if (!fired || !(event.target instanceof Element) || !event.target.closest(PHOTO_SELECTOR))
-        return;
+      if (!fired || !isDomElement(event.target) || !event.target.closest(PHOTO_SELECTOR)) return;
       fired = false;
       event.preventDefault();
       event.stopPropagation();
@@ -320,26 +341,19 @@ function useImagePreviewLongPress(
       cancel();
       pointers.clear();
     };
-    document.addEventListener('pointerdown', down, true);
-    document.addEventListener('pointermove', move, true);
-    document.addEventListener('pointerup', up, true);
-    document.addEventListener('pointercancel', up, true);
-    container.addEventListener('contextmenu', contextMenu, true);
-    container.addEventListener('click', click, true);
-    window.addEventListener('blur', deactivate);
-    document.addEventListener('visibilitychange', deactivate);
+    ownerDocument.addEventListener('pointerdown', down, { capture: true, signal });
+    ownerDocument.addEventListener('pointermove', move, { capture: true, signal });
+    ownerDocument.addEventListener('pointerup', up, { capture: true, signal });
+    ownerDocument.addEventListener('pointercancel', up, { capture: true, signal });
+    container.addEventListener('contextmenu', contextMenu, { capture: true, signal });
+    container.addEventListener('click', click, { capture: true, signal });
+    ownerWindow.addEventListener('blur', deactivate, { signal });
+    ownerDocument.addEventListener('visibilitychange', deactivate, { signal });
     return () => {
       cancel();
-      document.removeEventListener('pointerdown', down, true);
-      document.removeEventListener('pointermove', move, true);
-      document.removeEventListener('pointerup', up, true);
-      document.removeEventListener('pointercancel', up, true);
-      container.removeEventListener('contextmenu', contextMenu, true);
-      container.removeEventListener('click', click, true);
-      window.removeEventListener('blur', deactivate);
-      document.removeEventListener('visibilitychange', deactivate);
+      controller.abort();
     };
-  }, [container, key, src, fileName]);
+  }, [ownerDocument, container, key, src, fileName]);
   // A replacement/removal/slide change must never retarget an already-open menu.
   const currentMenu = menu?.item.key === item?.key && menu?.item.src === item?.src ? menu : null;
   useEffect(() => setMenu(null), [item?.key, item?.src, item?.fileName]);
@@ -376,17 +390,19 @@ function TouchImageMenu({
     // Invoke before closing/awaiting so browser clipboard/share retain activation.
     const result = runTouchImagePreviewAction(action, target.item.src, file);
     close();
-    void result.then((outcome) => {
-      if (outcome.kind === 'copied') toast.success(t('sessions.imagePreview.copied'));
-      else if (outcome.kind === 'saved') toast.success(t('sessions.imagePreview.saved'));
-      else if (outcome.kind === 'download-started')
-        toast.success(t('sessions.imagePreview.downloadStarted'));
-      else if (outcome.kind.endsWith('-failed')) {
-        toast.error(t(`sessions.imagePreview.${action}Failed`), {
-          description: 'error' in outcome ? outcome.error : undefined,
-        });
-      }
-    });
+    void result
+      .then((outcome) => {
+        if (outcome.kind === 'copied') toast.success(t('sessions.imagePreview.copied'));
+        else if (outcome.kind === 'saved') toast.success(t('sessions.imagePreview.saved'));
+        else if (outcome.kind === 'download-started')
+          toast.success(t('sessions.imagePreview.downloadStarted'));
+        else if (outcome.kind.endsWith('-failed')) {
+          toast.error(t(`sessions.imagePreview.${action}Failed`), {
+            description: 'error' in outcome ? outcome.error : undefined,
+          });
+        }
+      })
+      .catch(console.error);
   };
   return (
     <div ref={setContainer} {...stylex.props(styles.menuLayer)}>
@@ -459,7 +475,7 @@ function OpenZoomableImageViewer({
   index,
   onIndexChange,
   onAnnotate,
-  portalContainer,
+  portalTarget,
   allowExport,
 }: {
   readonly onClose: () => void;
@@ -467,14 +483,14 @@ function OpenZoomableImageViewer({
   readonly index: number;
   readonly onIndexChange?: (index: number) => void;
   readonly onAnnotate?: (item: ZoomableImageViewerItem) => void;
-  readonly portalContainer?: HTMLElement;
+  readonly portalTarget: HTMLElement;
   readonly allowExport: boolean;
 }) {
   const { t } = useTranslation();
+  const ownerDocument = portalTarget.ownerDocument;
   const closeRef = useRef<HTMLElement | null>(null);
-  const openerRef = useRef<HTMLElement | null>(
-    document.activeElement instanceof HTMLElement ? document.activeElement : null
-  );
+  const activeElement = ownerDocument.activeElement;
+  const openerRef = useRef<HTMLElement | null>(isHtmlElement(activeElement) ? activeElement : null);
   const { context, refs, elements } = useFloating({ open: true });
   const loops = images.length > 3;
   // react-photo-view positions photos from its own internal offset, which only its
@@ -493,8 +509,12 @@ function OpenZoomableImageViewer({
   };
   const isMobile = useIsMobile();
   const isElectronFullscreen = useElectronFullscreen();
-  useImagePreviewContextMenu(images, allowExport);
-  const { menu, closeMenu } = useImagePreviewLongPress(elements.floating, images[index]);
+  useImagePreviewContextMenu(ownerDocument, images, allowExport);
+  const { menu, closeMenu } = useImagePreviewLongPress(
+    ownerDocument,
+    elements.floating,
+    images[index]
+  );
   useMobileBackHandler(
     () => {
       if (menu) closeMenu();
@@ -651,6 +671,6 @@ function OpenZoomableImageViewer({
         </div>
       </div>
     </FloatingFocusManager>,
-    portalContainer ?? document.body
+    portalTarget
   );
 }

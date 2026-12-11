@@ -12,6 +12,7 @@ import { Select } from '@lody/ui/select';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { useOwnerDocument } from '@/lib/popup-window-portal';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
 import { SessionFileNoticeCard } from './session-file-error-state';
 import { OfficeViewerFrame, officeFrameStyles } from './session-file-office-frame';
@@ -32,6 +33,31 @@ const styles = stylex.create({
 
 const ZOOM_LEVELS = ['fit-page', 'fit-width', 'automatic', 50, 75, 100, 125, 150, 200] as const;
 
+const PPTX_STYLE_ID = 'pptx-viewer';
+const pptxStyleRefs = new WeakMap<Document, { count: number; element: HTMLStyleElement }>();
+
+function acquirePptxStylesheet(ownerDocument: Document): () => void {
+  let entry = pptxStyleRefs.get(ownerDocument);
+  if (!entry || !entry.element.isConnected) {
+    const element = ownerDocument.createElement('style');
+    element.setAttribute('data-lody-style-id', PPTX_STYLE_ID);
+    element.textContent = pptxStylesText;
+    ownerDocument.head.append(element);
+    entry = { count: 0, element };
+    pptxStyleRefs.set(ownerDocument, entry);
+  }
+  entry.count += 1;
+  return () => {
+    const current = pptxStyleRefs.get(ownerDocument);
+    if (!current) return;
+    current.count -= 1;
+    if (current.count <= 0) {
+      current.element.remove();
+      pptxStyleRefs.delete(ownerDocument);
+    }
+  };
+}
+
 export function SessionFilePptxRenderer({
   buffer,
   fileActions,
@@ -41,6 +67,7 @@ export function SessionFilePptxRenderer({
   readonly fileActions?: SessionFileErrorActions;
 }) {
   const { t } = useTranslation();
+  const ownerDocument = useOwnerDocument();
   const [slide, setSlide] = useState(0);
   const [slideCount, setSlideCount] = useState(0);
   const [zoom, setZoom] = useState<ViewerZoomLevel>('fit-page');
@@ -48,14 +75,11 @@ export function SessionFilePptxRenderer({
   const [stylesReady, setStylesReady] = useState(false);
 
   useEffect(() => {
-    const stylesheet = document.createElement('style');
-    stylesheet.textContent = pptxStylesText;
-    document.head.append(stylesheet);
+    if (!ownerDocument) return undefined;
+    const release = acquirePptxStylesheet(ownerDocument);
     setStylesReady(true);
-    return () => {
-      stylesheet.remove();
-    };
-  }, []);
+    return release;
+  }, [ownerDocument]);
   if (failed) {
     return (
       <SessionFileNoticeCard
