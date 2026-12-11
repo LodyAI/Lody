@@ -16,6 +16,7 @@ import {
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { MachineExecutionApprovals } from './machine-execution-approvals';
 import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
 import {
   WorkspaceFeatureNotice,
@@ -1967,7 +1968,13 @@ function AvailableProviders({
 
 export function MachineProvidersSection(props: MachineProvidersSectionProps) {
   const reason = useAgentManagementReason(props.machine, props.ownerName);
-  if (!reason) return <SupportedMachineProvidersSection {...props} />;
+  if (!reason)
+    return (
+      <>
+        <SupportedMachineProvidersSection {...props} />
+        <MachineExecutionApprovals machineId={props.machine.id} />
+      </>
+    );
   return (
     <>
       <WorkspaceFeatureReasonNotice reason={reason} />
