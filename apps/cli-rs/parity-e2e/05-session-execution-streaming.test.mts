@@ -117,7 +117,6 @@ test('05.1 Meta-activated session dispatch, V2 streaming, set_config_option, war
     await dp.join(wsId, 'peer-sess', { scope: 'meta' });
     await dp.join(wsId, 'peer-sess', sessionRoom);
 
-    // Turn 1
     const doc = new LoroDoc();
     const turn1Id = 'turn-parity-1';
     writeUserTurnPlain(doc, sid, turn1Id, 'Hello Parity Turn 1', {
@@ -173,7 +172,6 @@ test('05.1 Meta-activated session dispatch, V2 streaming, set_config_option, war
       `unexpected Turn 1 reply: ${t1Text}`
     );
 
-    // Verify session/live-status RPC over /machine-rpc
     const liveStatus = await daemon.machineRpc({
       method: 'session/live-status',
       machineId: mid,
@@ -185,7 +183,6 @@ test('05.1 Meta-activated session dispatch, V2 streaming, set_config_option, war
     assert.equal(liveStatus.json?.result?.type, 'session/live-status_response');
     assert.equal(liveStatus.json?.result?.success, true);
 
-    // Turn 2 warm reuse on the same session
     const mergedBeforeT2 = mergeSessionDocFromMessages(dp.messages, roomId);
     const prevVv = mergedBeforeT2.oplogVersion();
     const turn2Id = 'turn-parity-2';
@@ -266,7 +263,6 @@ test('05.2 Interactive session/request_permission approval round-trip via Loro s
     });
     dp.sendUpdate(wsId, 'peer-perm', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
 
-    // Wait for pending permissionRequest in session doc history
     const permDoc = await waitUntil(
       () => {
         const merged = mergeSessionDocFromMessages(dp.messages, roomId);
@@ -280,7 +276,6 @@ test('05.2 Interactive session/request_permission approval round-trip via Loro s
       25_000
     );
 
-    // Write permission approval outcome into Loro session doc
     const prevVv = permDoc.merged.oplogVersion();
     const histList = permDoc.merged.getList('history');
     const asstMap = histList.get(permDoc.asstIdx) as any;
@@ -359,7 +354,6 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
     });
     dp.sendUpdate(wsId, 'peer-cancel', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
 
-    // Wait until mock ACP has entered HOLD_FOR_CANCEL turn and streamed HOLDING_TURN
     const activeAssistantTurnId = await waitUntil(
       () => {
         const merged = mergeSessionDocFromMessages(dp.messages, roomId);
@@ -372,7 +366,6 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
       20_000
     );
 
-    // Send session/cancel via /machine-rpc
     const cancelRes = await daemon.machineRpc({
       method: 'session/cancel',
       machineId: mid,
@@ -386,7 +379,6 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
     assert.equal(cancelRes.json?.ok, true, JSON.stringify(cancelRes.json));
     assert.equal(cancelRes.json?.result?.success, true, JSON.stringify(cancelRes.json));
 
-    // Wait until session settles back to idle/canceled
     await waitUntil(
       async () => {
         const ls = await daemon.machineRpc({
@@ -401,7 +393,6 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
       20_000
     );
 
-    // Push a queued item to mq and verify promotion + execution
     const mergedAfterCancel = mergeSessionDocFromMessages(dp.messages, roomId);
     const prevVv = mergedAfterCancel.oplogVersion();
     const mq = mergedAfterCancel.getMovableList('mq');
@@ -438,7 +429,6 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
     );
     assert.ok(extractTextFromItems(mqAssistant.items).includes('Queued MQ Prompt'));
 
-    // Archive session in meta Flock and verify daemon persists archive & releases runtime
     meta.set(['m', roomId, 'isArchived'], true);
     dp.sendUpdate(wsId, 'peer-cancel', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
 
@@ -487,7 +477,6 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     localProjectId = setup.localProjectId;
     repoDir = setup.repoDir;
 
-    // Part A: Roost-backed session history write / read / subscription
     const roostSid = crypto.randomUUID();
     const roostRoomId = `session-${roostSid}`;
     await dp.join(wsId, 'peer-roost', { scope: 'meta' });
@@ -575,7 +564,6 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     const subOpen = await subOpenPromise;
     assert.equal(subOpen.status, 200);
 
-    // Part B: Loro session Turn 1 -> Daemon Restart -> Turn 2 resumes via session/resume
     sid = crypto.randomUUID();
     roomId = `session-${sid}`;
     const sessionRoom = { scope: 'doc' as const, docId: roomId };
@@ -621,7 +609,6 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     dp.close();
     await daemon.stop({ preserveTmp: true });
 
-    // Restart daemon on the same tmpRoot
     daemon = await startDaemon({ tmpRoot, homeDir, dataDir });
     dp = await daemon.connectDataPlane();
     const wsId2 = daemon.workspaceId;

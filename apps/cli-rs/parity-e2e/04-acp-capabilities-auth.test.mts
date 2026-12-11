@@ -119,7 +119,6 @@ test('04.2 machine/acp-capabilities-refresh & machine/acp-authenticate (V2 elici
     assert.ok(refreshFinal.configOptions.some((o: any) => o.id === 'reasoning_effort'));
     assert.ok(refreshFinal.configOptions.some((o: any) => o.id === 'fast-mode'));
 
-    // Verify per-model capabilities persisted to machine flock
     await waitUntil(() => {
       const merged = new Flock('peer-verify-mf');
       for (const m of dp.messages) {
@@ -131,7 +130,6 @@ test('04.2 machine/acp-capabilities-refresh & machine/acp-authenticate (V2 elici
       return cap?.models?.some((m: any) => m.modelId === 'v2-pro');
     }, 'acpCapability written to machine flock');
 
-    // Interactive V2 auth/login + elicitation/create + submit-input
     let submitted = false;
     const progressFrames: any[] = [];
     const authRes = await daemon.sessionControl(

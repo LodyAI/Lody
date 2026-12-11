@@ -64,7 +64,6 @@ test('01.2 machineId and custom machine name in meta Flock are preserved across 
         kind: 'flock-json',
         bundle: meta.exportJson(),
       });
-      // Confirm another peer reads the renamed machine name before stopping
       const dpCheck = await d1.connectDataPlane();
       try {
         await waitUntil(async () => {

@@ -44,7 +44,6 @@ test('06.1 session/image-prepare-local, session/image-resolve-local, session/att
     const txtPath = path.join(daemon.tmpRoot, 'notes.txt');
     fs.writeFileSync(txtPath, 'Parity file attachment content\n', 'utf8');
 
-    // 1. session/image-prepare-local via base64
     const imageId1 = crypto.randomUUID();
     const prepB64 = await daemon.sessionControl({
       type: 'session/image-prepare-local',
@@ -64,7 +63,6 @@ test('06.1 session/image-prepare-local, session/image-resolve-local, session/att
     assert.equal(prepB64.final.image.transport, 'local');
     assert.equal(prepB64.final.image.sizeBytes, pngBytes.length);
 
-    // 2. session/image-resolve-local resolves exact bytes on disk
     const resolved = await daemon.sessionControl({
       type: 'session/image-resolve-local',
       machineId: mid,
@@ -79,7 +77,6 @@ test('06.1 session/image-prepare-local, session/image-resolve-local, session/att
     assert.ok(fs.existsSync(resolved.final.path), `resolved path missing: ${resolved.final.path}`);
     assert.deepEqual(fs.readFileSync(resolved.final.path), pngBytes);
 
-    // 3. session/image-prepare-local via file path
     const imageId2 = crypto.randomUUID();
     const prepPath = await daemon.sessionControl({
       type: 'session/image-prepare-local',
@@ -94,7 +91,6 @@ test('06.1 session/image-prepare-local, session/image-resolve-local, session/att
     assert.equal(prepPath.status, 200);
     assert.equal(prepPath.final.success, true, JSON.stringify(prepPath.final));
 
-    // 4. session/attachment-prepare (file & image)
     const attFile = await daemon.sessionControl({
       type: 'session/attachment-prepare',
       machineId: mid,
@@ -123,7 +119,6 @@ test('06.1 session/image-prepare-local, session/image-resolve-local, session/att
     assert.equal(attImg.status, 200);
     assert.equal(attImg.final.success, true, JSON.stringify(attImg.final));
 
-    // 5. session/file-send-local
     const fileSend = await daemon.sessionControl({
       type: 'session/file-send-local',
       machineId: mid,

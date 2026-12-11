@@ -74,7 +74,6 @@ test('07.1 Local Terminal PTY server supports list, open, attach, input/output, 
     assert.equal(addRes.status, 200);
     const localProjectId = addRes.json.result.localProjectId as string;
 
-    // Create a session owned by this machine so terminal open resolves its workdir
     const sid = crypto.randomUUID();
     const roomId = `session-${sid}`;
     await dp.join(wsId, 'peer-term', { scope: 'meta' });
@@ -99,7 +98,6 @@ test('07.1 Local Terminal PTY server supports list, open, attach, input/output, 
     await waitUntil(() => fs.existsSync(daemon.terminalSocketPath), 'terminal unix socket exists');
     await term.connect();
 
-    // Wait until daemon sees the session in meta flock
     await waitUntil(async () => {
       const reqId = `list-${crypto.randomUUID().slice(0, 8)}`;
       term.send({ type: 'list', requestId: reqId, sessionId: sid });
@@ -264,7 +262,6 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       if (text.trim().startsWith('{')) {
         parsed = JSON.parse(text);
       } else {
-        // Parse SSE `data: {...}` frame
         for (const line of text.split('\n')) {
           if (line.startsWith('data:')) {
             const payload = line.slice(5).trim();
@@ -324,7 +321,6 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
 test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/preview-* contracts', async () => {
   const daemon = await startDaemon();
   const dp = await daemon.connectDataPlane();
-  // Start a real loopback HTTP server as a preview target
   const previewServer = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<h1>Parity Preview OK</h1>');
@@ -336,7 +332,6 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     const mid = daemon.machineId;
     const wsId = daemon.workspaceId;
 
-    // 1. Create a session in meta flock first (needed for automation settings & preview)
     const sid = crypto.randomUUID();
     const roomId = `session-${sid}`;
     await dp.join(wsId, 'peer-prev', { scope: 'meta' });
@@ -353,7 +348,6 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     dp.sendUpdate(wsId, 'peer-prev', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
     await dp.join(wsId, 'peer-prev', { scope: 'doc', docId: roomId });
 
-    // 2. /schedule-control list
     const schedList = await daemon.controlPost('/schedule-control', {
       machineId: mid,
       workspaceId: wsId,
@@ -362,7 +356,6 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     assert.equal(schedList.status, 200, JSON.stringify(schedList.json));
     assert.equal(schedList.json?.ok, true, JSON.stringify(schedList.json));
 
-    // 3. /automation-control list & settings
     const autoList = await daemon.controlPost('/automation-control', {
       machineId: mid,
       workspaceId: wsId,
@@ -379,7 +372,6 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     assert.equal(autoSettings.status, 200, JSON.stringify(autoSettings.json));
     assert.equal(autoSettings.json?.ok, true, JSON.stringify(autoSettings.json));
 
-    // 4. /workspace-bundle export + dryRun import
     const bundlePath = path.join(daemon.tmpRoot, 'parity-export.lodybundle');
     const exported = await daemon.controlPost('/workspace-bundle', {
       operation: 'export',
@@ -400,8 +392,6 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     });
     assert.equal(dryImport.status, 200, JSON.stringify(dryImport.json));
     assert.equal(dryImport.json?.ok, true, JSON.stringify(dryImport.json));
-
-    // 5. session/preview-candidate-report, session/preview-status, session/preview-revoke
 
     const rep = await daemon.sessionControl({
       type: 'session/preview-candidate-report',
