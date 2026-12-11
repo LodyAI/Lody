@@ -89,6 +89,13 @@ import {
   nativeEngineSwitchView,
   setNativeEngineSetting
 } from '../../native-engine-switch'
+import {
+  appServerCutoverSwitchView,
+  setAppServerCloudKillSwitch,
+  setAppServerCutoverSetting,
+  type AppServerCloudKillSwitchState,
+  type AppServerCutoverModuleMap
+} from '../../app-server-cutover-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -98,6 +105,86 @@ import {
 } from '../../auto-launch-settings'
 
 const autoLaunchSupported = process.platform === 'darwin' || process.platform === 'win32'
+
+const CUTOVER_MODULE_KEYS = [
+  'workspaceMeta',
+  'roostSessions',
+  'todayBridge',
+  'e2eeRuntime'
+] as const
+
+function parseCutoverModuleMap(raw: unknown): Partial<AppServerCutoverModuleMap> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!CUTOVER_MODULE_KEYS.includes(key as (typeof CUTOVER_MODULE_KEYS)[number])) {
+      return undefined
+    }
+    if (record[key] !== undefined && typeof record[key] !== 'boolean') {
+      return undefined
+    }
+  }
+  return {
+    ...(typeof record.workspaceMeta === 'boolean' ? { workspaceMeta: record.workspaceMeta } : {}),
+    ...(typeof record.roostSessions === 'boolean' ? { roostSessions: record.roostSessions } : {}),
+    ...(typeof record.todayBridge === 'boolean' ? { todayBridge: record.todayBridge } : {}),
+    ...(typeof record.e2eeRuntime === 'boolean' ? { e2eeRuntime: record.e2eeRuntime } : {})
+  }
+}
+
+function parseSetCutoverInput(
+  raw: unknown
+): { enabled: boolean; modules?: Partial<AppServerCutoverModuleMap> } | null {
+  if (typeof raw === 'boolean') return { enabled: raw }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key !== 'enabled' && key !== 'modules') return null
+  }
+  if (typeof record.enabled !== 'boolean') return null
+  if (record.modules === undefined) return { enabled: record.enabled }
+  const modules = parseCutoverModuleMap(record.modules)
+  if (!modules) return null
+  return { enabled: record.enabled, modules }
+}
+
+function parseCloudKillSwitchInput(raw: unknown): AppServerCloudKillSwitchState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError('Expected cloud kill-switch object')
+  }
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!['disabled', 'disabledModules', 'reason', 'updatedAt'].includes(key)) {
+      throw new TypeError(`Unexpected kill-switch field: ${key}`)
+    }
+  }
+  if (typeof record.disabled !== 'boolean') {
+    throw new TypeError('Expected boolean kill-switch disabled flag')
+  }
+  let disabledModules: Partial<AppServerCutoverModuleMap> | undefined
+  if (record.disabledModules !== undefined) {
+    disabledModules = parseCutoverModuleMap(record.disabledModules)
+    if (!disabledModules) throw new TypeError('Invalid kill-switch disabledModules')
+  }
+  if (
+    record.reason !== undefined &&
+    (typeof record.reason !== 'string' || record.reason.length > 500)
+  ) {
+    throw new TypeError('Invalid kill-switch reason')
+  }
+  if (
+    record.updatedAt !== undefined &&
+    (typeof record.updatedAt !== 'number' || !Number.isFinite(record.updatedAt))
+  ) {
+    throw new TypeError('Invalid kill-switch updatedAt')
+  }
+  return {
+    disabled: record.disabled,
+    ...(disabledModules ? { disabledModules } : {}),
+    ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
+    ...(typeof record.updatedAt === 'number' ? { updatedAt: record.updatedAt } : {})
+  }
+}
 
 function getAutoLaunchStatus() {
   if (!autoLaunchSupported) {
@@ -808,6 +895,52 @@ export class AppIpc extends ProductWindowIpcService {
   /** Applies a changed native engine switch through the normal quit barrier. */
   @IpcMethod()
   async relaunchForNativeEngine(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
+  }
+
+  @IpcMethod()
+  async getAppServerCutoverSwitch() {
+    return appServerCutoverSwitchView()
+  }
+
+  /** Stores the D4-A cutover preference on Nightly/Canary; applies on restart. */
+  @IpcMethod()
+  async setAppServerCutoverEnabled(input: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    const parsed = parseSetCutoverInput(input)
+    if (!parsed) return appServerCutoverSwitchView()
+    return setAppServerCutoverSetting(parsed.enabled, parsed.modules)
+  }
+
+  /** Applies an emergency Cloud Kill-Switch fallback for `lody-app-server`. */
+  @IpcMethod()
+  async syncAppServerCloudKillSwitch(input: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    return setAppServerCloudKillSwitch(parseCloudKillSwitchInput(input))
+  }
+
+  @IpcMethod()
+  async getAppServerBridgeStatus() {
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (appServerRuntime) {
+      return appServerRuntime.getStatus()
+    }
+    const view = appServerCutoverSwitchView()
+    return {
+      cutoverEnabled: view.enabled,
+      active: false,
+      bridgeReady: false,
+      hostControlActive: false,
+      accountEpoch: 0,
+      workspaceEpoch: 0,
+      source: view.source,
+      modules: view.modules
+    }
+  }
+
+  @IpcMethod()
+  async relaunchForAppServerCutover(): Promise<RelaunchQuitOutcome> {
     assertProductWindowSender(getIpcContext().event)
     return quitAndRelaunch()
   }

@@ -13,6 +13,7 @@ export const IPC_INVOKE_SERVICE_GROUPS = [
   'publicBrowser',
   'sessionControl',
   'storageGuard',
+  'syncLogs',
   'terminal',
   'updater',
   'workspaceBundle'
