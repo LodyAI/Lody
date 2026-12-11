@@ -213,6 +213,7 @@ struct WorkspaceCrateSafety {
     manifest_has_forbid_unsafe: bool,
     root_source_has_forbid_unsafe: bool,
     requires_root_attribute: bool,
+    win_pipe_acl_narrow_ok: bool,
 }
 
 fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
@@ -223,6 +224,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     allowed_internal.insert("lody-telemetry", BTreeSet::new());
     allowed_internal.insert("lody-wire", BTreeSet::from(["lody-ports"]));
     allowed_internal.insert("lody-app-protocol", BTreeSet::from(["lody-ports"]));
+    allowed_internal.insert("lody-win-pipe-acl", BTreeSet::new());
     allowed_internal.insert(
         "lody-core",
         BTreeSet::from(["lody-ports", "lody-telemetry"]),
@@ -376,7 +378,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                 || DAEMON_CRATES.contains(&dep.as_str())
                 || matches!(
                     dep.as_str(),
-                    "portable-pty" | "rquickjs" | "axum" | "native-tls"
+                    "lody-win-pipe-acl" | "portable-pty" | "rquickjs" | "axum" | "native-tls"
                 );
             if forbidden {
                 violations.push(format!(
@@ -396,6 +398,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                         dep.as_str(),
                         "lody-agent"
                             | "lody-acp"
+                            | "lody-win-pipe-acl"
                             | "portable-pty"
                             | "rquickjs"
                             | "axum"
@@ -447,6 +450,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                         | "lody-worktree"
                         | "lody-acp"
                         | "lody-agent"
+                        | "lody-win-pipe-acl"
                 );
             if forbidden {
                 violations.push(format!(
@@ -480,6 +484,14 @@ fn validate_forbid_unsafe_code(crates: &[WorkspaceCrateSafety]) -> Vec<String> {
     let mut violations = Vec::new();
     for info in crates {
         if info.name == "lody-mobile-uniffi" {
+            continue;
+        }
+        if info.name == "lody-win-pipe-acl" {
+            if !info.win_pipe_acl_narrow_ok {
+                violations.push(
+                    "rule 5 violation: lody-win-pipe-acl narrow whitelist requires #![cfg_attr(not(windows), forbid(unsafe_code))], #![cfg_attr(windows, deny(unsafe_code))], and unsafe isolated solely to #[cfg(windows)] mod win32_acl".to_string(),
+                );
+            }
             continue;
         }
         if !info.manifest_has_forbid_unsafe {
@@ -533,21 +545,58 @@ fn collect_workspace_safety(metadata: &Metadata) -> Vec<WorkspaceCrateSafety> {
             None
         };
 
-        let root_source_has_forbid_unsafe = root_rs
+        let root_src = root_rs
             .as_ref()
             .and_then(|path| fs::read_to_string(path).ok())
-            .is_some_and(|src| src.contains("#![forbid(unsafe_code)]"));
+            .unwrap_or_default();
+
+        let root_source_has_forbid_unsafe = root_src.contains("#![forbid(unsafe_code)]");
 
         let requires_root_attribute = !matches!(
             pkg.name.as_str(),
-            "lody-conformance" | "lody-scripted-acp" | "lody-mobile-uniffi"
+            "lody-conformance" | "lody-scripted-acp" | "lody-mobile-uniffi" | "lody-win-pipe-acl"
         );
+
+        let win_pipe_acl_narrow_ok = if pkg.name == "lody-win-pipe-acl" {
+            let prod = strip_cfg_test_tail(&root_src);
+            let before_win_mod = prod.split("#[cfg(windows)]").next().unwrap_or(prod);
+            let after_not_win = prod.split("#[cfg(not(windows))]").nth(1).unwrap_or("");
+            let has_actual_unsafe = |snippet: &str| -> bool {
+                snippet
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.starts_with("//") && !l.starts_with("#![cfg_attr("))
+                    .any(|l| {
+                        l.contains("unsafe {")
+                            || l.contains("unsafe fn")
+                            || l.contains("unsafe impl")
+                            || l.contains("unsafe trait")
+                            || l.contains("allow(unsafe_code)")
+                    })
+            };
+            let manifest_unused_must_use_deny = manifest_text
+                .split("[lints.rust]")
+                .nth(1)
+                .is_some_and(|section| {
+                    let next_header = section.find("\n[").unwrap_or(section.len());
+                    section[..next_header].contains("unused_must_use = \"deny\"")
+                });
+            manifest_unused_must_use_deny
+                && root_src.contains("#![cfg_attr(not(windows), forbid(unsafe_code))]")
+                && root_src.contains("#![cfg_attr(windows, deny(unsafe_code))]")
+                && prod.contains("#[cfg(windows)]\n#[allow(unsafe_code)]\nmod win32_acl")
+                && !has_actual_unsafe(before_win_mod)
+                && !has_actual_unsafe(after_not_win)
+        } else {
+            false
+        };
 
         out.push(WorkspaceCrateSafety {
             name: pkg.name.to_string(),
             manifest_has_forbid_unsafe,
             root_source_has_forbid_unsafe,
             requires_root_attribute,
+            win_pipe_acl_narrow_ok,
         });
     }
 
@@ -699,6 +748,7 @@ fn negative_rule_2_rejects_client_and_mobile_uniffi_forbidden_transitive_deps() 
             "lody-daemon",
             "lody-agent",
             "lody-acp",
+            "lody-win-pipe-acl",
             "portable-pty",
             "rquickjs",
             "axum",
@@ -852,24 +902,38 @@ fn negative_rule_5_rejects_missing_forbid_unsafe_code_outside_mobile_uniffi() {
             manifest_has_forbid_unsafe: false,
             root_source_has_forbid_unsafe: false,
             requires_root_attribute: false,
+            win_pipe_acl_narrow_ok: false,
+        },
+        WorkspaceCrateSafety {
+            name: "lody-win-pipe-acl".to_string(),
+            manifest_has_forbid_unsafe: false,
+            root_source_has_forbid_unsafe: false,
+            requires_root_attribute: false,
+            win_pipe_acl_narrow_ok: false,
         },
         WorkspaceCrateSafety {
             name: "lody-client".to_string(),
             manifest_has_forbid_unsafe: true,
             root_source_has_forbid_unsafe: false,
             requires_root_attribute: true,
+            win_pipe_acl_narrow_ok: false,
         },
         WorkspaceCrateSafety {
             name: "lody-core".to_string(),
             manifest_has_forbid_unsafe: false,
             root_source_has_forbid_unsafe: true,
             requires_root_attribute: true,
+            win_pipe_acl_narrow_ok: false,
         },
     ]);
 
     assert!(
         !violations.iter().any(|v| v.contains("lody-mobile-uniffi")),
         "lody-mobile-uniffi must be exempted from forbid(unsafe_code)"
+    );
+    assert!(
+        violations.iter().any(|v| v.contains("lody-win-pipe-acl")),
+        "lody-win-pipe-acl missing narrow cfg(windows) safety must be rejected"
     );
     assert!(
         violations.iter().any(|v| v.contains("lody-client")),

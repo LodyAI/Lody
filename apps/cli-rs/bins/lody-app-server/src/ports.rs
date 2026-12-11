@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
+use zeroize::Zeroizing;
 
 /// Remote [`ClientHostBridge`], [`KekCustodyPort`], and [`PasskeyAssertionPort`]
 /// backed by reverse JSON-RPC requests to the active `DesktopHost` connection.
@@ -141,11 +142,12 @@ impl KekCustodyPort for RemoteDesktopHostBridge {
     }
 
     async fn store_kek(&self, namespace: &str, key_id: &str, wrapped_kek: &[u8]) -> PortResult<()> {
+        let encoded = Zeroizing::new(BASE64_STANDARD.encode(wrapped_kek));
         let _res = self
             .kek_wrap(HostKekWrapParams {
                 namespace: namespace.to_string(),
                 key_id: key_id.to_string(),
-                plaintext_kek_b64: BASE64_STANDARD.encode(wrapped_kek),
+                plaintext_kek_b64: encoded.as_str().to_string(),
             })
             .await?;
         Ok(())
@@ -153,6 +155,55 @@ impl KekCustodyPort for RemoteDesktopHostBridge {
 
     async fn delete_kek(&self, _namespace: &str, _key_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("host/kek-delete"))
+    }
+
+    async fn wrap_kek(
+        &self,
+        namespace: &str,
+        key_id: &str,
+        plaintext_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        let encoded = Zeroizing::new(BASE64_STANDARD.encode(plaintext_kek));
+        let res = self
+            .kek_wrap(HostKekWrapParams {
+                namespace: namespace.to_string(),
+                key_id: key_id.to_string(),
+                plaintext_kek_b64: encoded.as_str().to_string(),
+            })
+            .await?;
+        let bytes = BASE64_STANDARD
+            .decode(res.wrapped_kek_b64.as_bytes())
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("invalid base64 in host/kek-wrap response: {e}"),
+                )
+            })?;
+        Ok(Some(bytes))
+    }
+
+    async fn unwrap_kek(
+        &self,
+        namespace: &str,
+        key_id: &str,
+        wrapped_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        let res = self
+            .kek_unwrap(HostKekUnwrapParams {
+                namespace: namespace.to_string(),
+                key_id: key_id.to_string(),
+                wrapped_kek_b64: Some(BASE64_STANDARD.encode(wrapped_kek)),
+            })
+            .await?;
+        let bytes = BASE64_STANDARD
+            .decode(res.plaintext_kek_b64.as_bytes())
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("invalid base64 in host/kek-unwrap response: {e}"),
+                )
+            })?;
+        Ok(Some(bytes))
     }
 }
 
@@ -722,7 +773,7 @@ impl StubAgentRunnerPort {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let lower = host.trim().to_ascii_lowercase();
     if lower == "localhost" {
         return true;

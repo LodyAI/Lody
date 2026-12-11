@@ -2501,6 +2501,14 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
                         examined_bytes: 0,
                     },
                 },
+                ClientRequest::SyncNamespace { .. } | ClientRequest::SyncRooms { .. } => {
+                    RpcResult::SyncReport {
+                        tx_id: TxId(tx),
+                        pushed_frames: 0,
+                        pulled_frames: 0,
+                        blocked_rooms: 0,
+                    }
+                }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(1),
@@ -2699,6 +2707,1462 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
         }
     }
 
+    server.shutdown().await;
+    repo_task.abort();
+}
+
+#[tokio::test]
+async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e() {
+    use base64::Engine as _;
+    use lody_agent::{
+        SorbetAvailableModel, SorbetControlCommand, SorbetControlPort, SorbetControlResult,
+        SorbetCredentialSummary, SorbetCustomProvider, SorbetHostSettings, SorbetStoreMirror,
+        StoreMirrorSink, StoreMirrorSubscription,
+    };
+    use lody_app::RemoteE2eeRpcEnvelope;
+    use lody_app_protocol::ClientReplyDto;
+    use lody_app_server::{
+        AgentSubsystemStatusResult, AppServerAssemblyConfig, DaemonSubsystemConfig,
+        METHOD_AGENT_SUBSYSTEM_DISABLE, METHOD_AGENT_SUBSYSTEM_ENABLE,
+        METHOD_AGENT_SUBSYSTEM_STATUS, build_assembled_server_state,
+    };
+    use lody_core::{
+        ExecutionIntentSubject, IntentKind, RpcSecretRecipientV2, canonical_intent_digest,
+        encrypt_rpc_secret_v2,
+    };
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId,
+    };
+    use lody_runtime::{
+        E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
+        sorbet_rpc_secret_context,
+    };
+    use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee::loro_e2ee_core::pq_sig::{
+        derive_control_public_key, derive_device_id, derive_device_p384_key, ed25519_public_key,
+    };
+    use loro_e2ee::loro_e2ee_core::xwing_hpke::derive_public_key as xwing_derive_pk;
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, FlockReadPage, RpcResult, ServerMessage, TxId, WireValue,
+        decode_json_body, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::duplex;
+    use zeroize::Zeroizing;
+
+    #[derive(Default)]
+    struct TestSorbetControl {
+        commands: StdMutex<Vec<SorbetControlCommand>>,
+        mirror: StdMutex<Option<SorbetStoreMirror>>,
+        sinks: StdMutex<Vec<Arc<dyn StoreMirrorSink>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SorbetControlPort for TestSorbetControl {
+        async fn execute(&self, command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+            self.commands
+                .lock()
+                .expect("cmd lock")
+                .push(command.clone());
+            match command {
+                SorbetControlCommand::ProvidersCreate { provider } => {
+                    let created = SorbetCustomProvider {
+                        id: "custom-proxy-1".to_string(),
+                        name: provider.name,
+                        protocol: provider.protocol,
+                        base_url: provider.base_url,
+                        models: provider.models,
+                    };
+                    let snapshot = SorbetStoreMirror {
+                        credentials: vec![SorbetCredentialSummary {
+                            provider_id: "custom-proxy-1".to_string(),
+                            credential_type: "api_key".to_string(),
+                        }],
+                        providers: vec![created.clone()],
+                        models: vec![SorbetAvailableModel {
+                            selector: "custom-proxy-1/gpt-5".to_string(),
+                            provider_id: "custom-proxy-1".to_string(),
+                            model_id: "gpt-5".to_string(),
+                            display_name: "GPT-5".to_string(),
+                        }],
+                    };
+                    *self.mirror.lock().expect("mirror lock") = Some(snapshot.clone());
+                    let sinks = self.sinks.lock().expect("sinks lock").clone();
+                    for sink in sinks {
+                        sink.on_store_mirror_changed(snapshot.clone());
+                    }
+                    Ok(SorbetControlResult::ProvidersCreate { provider: created })
+                }
+                SorbetControlCommand::HostSettingsGet { .. } => {
+                    Ok(SorbetControlResult::HostSettingsGet {
+                        settings: SorbetHostSettings::default(),
+                    })
+                }
+                other => Ok(SorbetControlResult::ProvidersList {
+                    providers: vec![SorbetCustomProvider {
+                        id: format!("{other:?}"),
+                        name: "noop".to_string(),
+                        protocol: lody_agent::SorbetCustomProviderProtocol::OpenaiResponses,
+                        base_url: String::new(),
+                        models: Vec::new(),
+                    }],
+                }),
+            }
+        }
+
+        async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
+            Ok(self.mirror.lock().expect("mirror lock").clone())
+        }
+
+        async fn subscribe_store_mirror(
+            &self,
+            sink: Arc<dyn StoreMirrorSink>,
+        ) -> PortResult<StoreMirrorSubscription> {
+            self.sinks.lock().expect("sinks lock").push(sink);
+            Ok(StoreMirrorSubscription::noop())
+        }
+    }
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let repo_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        let mut tx = 1u64;
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            tx += 1;
+            let data = match env.request {
+                ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    bytes_b64: base64::engine::general_purpose::STANDARD.encode([0xAA, 0xBB, 0xCC]),
+                },
+                ClientRequest::FlockSubscribeChanges { .. }
+                | ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                    sub_id: tx,
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    snapshot: WireValue::default(),
+                },
+                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    entries: Vec::new(),
+                },
+                ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    page: FlockReadPage {
+                        entries: Vec::new(),
+                        cursor: None,
+                        eof: true,
+                        examined_rows: 0,
+                        examined_bytes: 0,
+                    },
+                },
+                ClientRequest::SyncNamespace { .. } | ClientRequest::SyncRooms { .. } => {
+                    RpcResult::SyncReport {
+                        tx_id: TxId(tx),
+                        pushed_frames: 0,
+                        pulled_frames: 0,
+                        blocked_rooms: 0,
+                    }
+                }
+                _ => RpcResult::Ack {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg)
+                && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+            {
+                break;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("notes.txt"), b"local note content").expect("write notes.txt");
+    let sock_path = dir.path().join("run").join("assembled.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+
+    let workspace_id = WorkspaceId("ws-m1b-t10".to_string());
+    let machine_id = MachineId("machine-m1b-1".to_string());
+    let hub = LoroEngineHub::in_memory(machine_id.clone());
+    let genesis = [0x11u8; 32];
+    hub.configure_workspace_e2ee(&workspace_id, genesis, [0x09u8; 32], &[])
+        .expect("configure workspace e2ee");
+
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    let profile = ProtocolProfile::lody_v1();
+    let owner_seed = [0x01u8; 32];
+    let enc_seed = [0x41u8; 32];
+    let tr_seed = [0x81u8; 32];
+    let ctrl_pk = derive_control_public_key(&owner_seed, &profile);
+    let dev_p384 = derive_device_p384_key(&owner_seed, &profile);
+    let enc_pk = xwing_derive_pk(&enc_seed).expect("xwing pk");
+    let tr_pk = ed25519_public_key(&tr_seed);
+    let owner_device_id =
+        derive_device_id(&profile, &ctrl_pk, dev_p384.public_key(), &enc_pk, &tr_pk);
+    let owner_membership_id = hex::encode([0x22u8; 16]);
+    let generation = hex::encode([0xAAu8; 32]);
+    let ledger_position = 7u64;
+    let ledger_head = [0x77u8; 32];
+
+    trust.set_workspace_trust(E2eeWorkspaceTrustState {
+        workspace_id: workspace_id.clone(),
+        genesis,
+        owner_membership_id: owner_membership_id.clone(),
+        generation: generation.clone(),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    trust.upsert_device(
+        workspace_id.clone(),
+        E2eeLedgerDeviceRecord {
+            device_id: owner_device_id,
+            membership_id: owner_membership_id,
+            user_id: UserId("u_owner".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: dev_p384.public_key().to_vec(),
+        },
+    );
+    trust.insert_ledger_head(workspace_id.clone(), ledger_position, ledger_head);
+    let recipient_seed = [0x55u8; 32];
+    let recipient =
+        RpcSecretRecipientV2::from_seed_and_key_id(recipient_seed, "rpc-key-v2-1".to_string())
+            .expect("create recipient");
+    trust.insert_rpc_secret_seed(
+        workspace_id.clone(),
+        recipient.public_key().key_id.clone(),
+        Zeroizing::new(recipient_seed),
+    );
+
+    let sorbet = Arc::new(TestSorbetControl::default());
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let mut daemon_cfg =
+        DaemonSubsystemConfig::new(dir.path().to_path_buf(), clock.clone(), ids.clone());
+    daemon_cfg.use_storage_lease = false;
+    daemon_cfg.in_memory_hub = Some(Arc::clone(&hub));
+    daemon_cfg.sorbet_control = Some(Arc::clone(&sorbet) as Arc<dyn SorbetControlPort>);
+    daemon_cfg.e2ee_trust =
+        Some(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+    daemon_cfg.mirror_workspaces = vec![workspace_id.clone()];
+
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.path().to_path_buf(),
+        "host-m1b-secret".to_string(),
+        None,
+        clock.clone(),
+        ids.clone(),
+    );
+    cfg.repo_client = Some(repo_client);
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.daemon_config = daemon_cfg;
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("build assembled server state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    // 1. DesktopHost connects and verifies initial agentSubsystem is disabled (`Run local agent` off).
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-m1b-secret",
+        None,
+        "electron-main",
+    )
+    .await;
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_AGENT_SUBSYSTEM_STATUS,
+        Some(json!({})),
+    ))
+    .await;
+    let init_sub_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("status resp");
+    let init_sub: AgentSubsystemStatusResult =
+        serde_json::from_value(init_sub_resp.result.expect("status result")).expect("decode");
+    assert!(!init_sub.enabled);
+    assert_eq!(init_sub.state, "stopped");
+    assert!(!init_sub.e2ee_gateway_active);
+
+    // Start client_port (`LodyClientRuntime`) and mint UiClient & AgentRunner tokens.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_DAEMON_START,
+        Some(
+            serde_json::to_value(DaemonStartParams {
+                workspace_id: None,
+                read_only_offline: true,
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let _ = host.recv_text_json().await;
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(3),
+        METHOD_UI_MINT_TOKEN,
+        Some(
+            serde_json::to_value(UiMintTokenParams {
+                window_label: Some("main".to_string()),
+                ttl_ms: Some(60_000),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let ui_mint: UiMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host.recv_text_json().await)
+            .expect("ui mint")
+            .result
+            .expect("ui mint result"),
+    )
+    .expect("decode ui mint");
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(4),
+        METHOD_RUNNER_MINT_TOKEN,
+        Some(
+            serde_json::to_value(RunnerMintTokenParams {
+                workspace_id: Some(workspace_id.0.clone()),
+                session_id: Some("sess-m1b".to_string()),
+                turn_id: Some("turn-m1b".to_string()),
+                ttl_ms: Some(60_000),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let runner_mint: RunnerMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host.recv_text_json().await)
+            .expect("runner mint")
+            .result
+            .expect("runner mint result"),
+    )
+    .expect("decode runner mint");
+
+    // 2. Connect UiClient & AgentRunner.
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &ui_mint.ui_token,
+        None,
+        "ui-1",
+    )
+    .await;
+
+    let mut runner = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut runner,
+        ClientRole::AgentRunner,
+        &runner_mint.runner_token,
+        runner_mint.invocation_token.as_deref(),
+        "runner-1",
+    )
+    .await;
+
+    // 3. UiClient and AgentRunner MUST get -32002 FORBIDDEN on agentSubsystem/enable|disable|status.
+    for method in [
+        METHOD_AGENT_SUBSYSTEM_ENABLE,
+        METHOD_AGENT_SUBSYSTEM_DISABLE,
+        METHOD_AGENT_SUBSYSTEM_STATUS,
+    ] {
+        ui.send_json(&JsonRpcRequest::new(
+            RequestId::Number(10),
+            method,
+            Some(json!({})),
+        ))
+        .await;
+        let ui_err: JsonRpcResponse =
+            serde_json::from_value(ui.recv_text_json().await).expect("ui err");
+        assert_eq!(
+            ui_err.error.as_ref().map(|e| e.code),
+            Some(error_codes::FORBIDDEN),
+            "UiClient calling {method} must return -32002 FORBIDDEN"
+        );
+
+        runner
+            .send_json(&JsonRpcRequest::new(
+                RequestId::Number(11),
+                method,
+                Some(json!({})),
+            ))
+            .await;
+        let run_err: JsonRpcResponse =
+            serde_json::from_value(runner.recv_text_json().await).expect("runner err");
+        assert_eq!(
+            run_err.error.as_ref().map(|e| e.code),
+            Some(error_codes::FORBIDDEN),
+            "AgentRunner calling {method} must return -32002 FORBIDDEN"
+        );
+    }
+
+    // 4. While agentSubsystem is disabled, ALL AgentRunner methods fail-closed with -32005 UNAVAILABLE.
+    for (idx, (method, params)) in [
+        ("mcp/initialize", json!({})),
+        (METHOD_MCP_LIST_TOOLS, json!({})),
+        (
+            METHOD_MACHINE_RPC,
+            json!({ "method": "machine/ping", "params": { "requestId": "p1" } }),
+        ),
+        (
+            METHOD_FILE_RESOLVE_LOCAL,
+            json!({ "workspaceId": workspace_id.0, "sessionId": "sess-m1b", "path": "notes.txt" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runner
+            .send_json(&JsonRpcRequest::new(
+                RequestId::Number(20 + idx as i64),
+                method,
+                Some(params),
+            ))
+            .await;
+        let resp: JsonRpcResponse =
+            serde_json::from_value(runner.recv_text_json().await).expect("unavail resp");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(error_codes::UNAVAILABLE),
+            "AgentRunner '{method}' must return -32005 UNAVAILABLE when disabled"
+        );
+    }
+
+    // 5. While agentSubsystem is disabled, UiClient TodayOutlineEngine & DocBridge work uninterrupted!
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(30),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Workspace {
+                    action: "pin_security_mode".to_string(),
+                    workspace_id: Some(workspace_id.clone()),
+                    payload: json!({ "mode": "plaintext" }),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let pin_resp: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("pin resp");
+    assert!(pin_resp.error.is_none());
+
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(301),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Workspace {
+                    action: "set_active".to_string(),
+                    workspace_id: Some(workspace_id.clone()),
+                    payload: json!({}),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let active_resp: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("active resp");
+    assert!(
+        active_resp.error.is_none(),
+        "active err: {:?}",
+        active_resp.error
+    );
+
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(31),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Extended {
+                    namespace: "today".to_string(),
+                    action: "open_page".to_string(),
+                    schema_version: 1,
+                    payload: json!({
+                        "workspaceId": workspace_id.0,
+                        "userId": "u1",
+                        "date": "2026-12-11",
+                    }),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let today_open: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("today open");
+    assert!(
+        today_open.error.is_none(),
+        "today open err: {:?}",
+        today_open.error
+    );
+
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(32),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Extended {
+                    namespace: "today".to_string(),
+                    action: "command".to_string(),
+                    schema_version: 1,
+                    payload: json!({
+                        "workspaceId": workspace_id.0,
+                        "userId": "u1",
+                        "date": "2026-12-11",
+                        "command": {
+                            "type": "insertFirst",
+                            "text": "Hello Today Outline",
+                        }
+                    }),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let today_cmd: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("today cmd");
+    assert!(
+        today_cmd.error.is_none(),
+        "today cmd err: {:?}",
+        today_cmd.error
+    );
+    let today_cmd_res: lody_app_protocol::ClientExecuteResult =
+        serde_json::from_value(today_cmd.result.expect("today cmd result")).expect("decode");
+    let ClientReplyDto::Json {
+        data: today_data, ..
+    } = today_cmd_res.reply
+    else {
+        panic!("expected json reply from today command");
+    };
+    assert_eq!(today_data["changed"], json!(true));
+    assert_eq!(
+        today_data["page"]["visible"][0]["text"],
+        json!("Hello Today Outline")
+    );
+
+    // 6. DesktopHost enables agentSubsystem -> starts DaemonRuntime + T10 gateway + Sorbet mirror.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(40),
+        METHOD_AGENT_SUBSYSTEM_ENABLE,
+        Some(json!({})),
+    ))
+    .await;
+    let enable_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("enable resp");
+    assert!(
+        enable_resp.error.is_none(),
+        "enable err: {:?}",
+        enable_resp.error
+    );
+    let enabled_st: AgentSubsystemStatusResult =
+        serde_json::from_value(enable_resp.result.expect("enable result")).expect("decode");
+    assert!(enabled_st.enabled);
+    assert_eq!(enabled_st.state, "running");
+    assert!(enabled_st.sorbet_mirror_active);
+    assert!(enabled_st.e2ee_gateway_active);
+
+    // 7. AgentRunner now succeeds on allowed runner/session/machine/MCP/preview calls!
+    runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(41),
+            METHOD_MACHINE_RPC,
+            Some(
+                serde_json::to_value(MachineRpcParams {
+                    machine_id: Some(machine_id.0.clone()),
+                    workspace_id: Some(workspace_id.0.clone()),
+                    session_id: Some("sess-m1b".to_string()),
+                    turn_id: Some("turn-m1b".to_string()),
+                    method: "machine/ping".to_string(),
+                    params: json!({ "requestId": "ping-m1b" }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let ping_resp: JsonRpcResponse =
+        serde_json::from_value(runner.recv_text_json().await).expect("ping resp");
+    assert!(ping_resp.error.is_none(), "ping err: {:?}", ping_resp.error);
+    assert_eq!(
+        ping_resp.result.as_ref().expect("res")["data"]["machineId"],
+        json!(machine_id.0)
+    );
+
+    runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(42),
+            METHOD_MCP_LIST_TOOLS,
+            Some(json!({ "workspaceId": workspace_id.0, "sessionId": "sess-m1b" })),
+        ))
+        .await;
+    let list_resp: JsonRpcResponse =
+        serde_json::from_value(runner.recv_text_json().await).expect("list resp");
+    assert!(list_resp.error.is_none());
+
+    runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(43),
+            METHOD_FILE_RESOLVE_LOCAL,
+            Some(
+                serde_json::to_value(FileResolveLocalParams {
+                    workspace_id: workspace_id.0.clone(),
+                    session_id: "sess-m1b".to_string(),
+                    path: "notes.txt".to_string(),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let file_resp: JsonRpcResponse =
+        serde_json::from_value(runner.recv_text_json().await).expect("file resp");
+    assert!(file_resp.error.is_none());
+    assert_eq!(file_resp.result.expect("res")["exists"], json!(true));
+
+    // 8. Verify live T10 E2eeRemoteRpcGateway + rpc-secret v2 unseal inside AppServerState!
+    // Seed cfg-sorbet-1 directly into Machine Flock via `state.agent_subsystem.active_runtime()`.
+    let mut seed_flock = flock::Flock::create_v2_native("seed-peer").expect("flock");
+    seed_flock
+        .put(
+            vec![json!("agentConfig"), json!("cfg-sorbet-1")],
+            json!({
+                "id": "cfg-sorbet-1",
+                "machineId": machine_id.0,
+                "cliType": "builtin",
+                "agentType": "sorbet",
+                "name": "Sorbet",
+            }),
+            None,
+        )
+        .expect("put");
+    let bundle_val = serde_json::to_value(seed_flock.export_json(None, None, None)).expect("val");
+    hub.import_room_delta(
+        &workspace_id,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
+        },
+        DataPlaneDelta::FlockJson { bundle: bundle_val },
+    )
+    .expect("seed cfg-sorbet-1");
+
+    let req_id = "req-m1b-sorbet-1";
+    let method = "sorbet/providers-create";
+    let secret_ctx =
+        sorbet_rpc_secret_context(&workspace_id.0, &machine_id.0, method, req_id).expect("ctx");
+    let api_key_env =
+        encrypt_rpc_secret_v2(recipient.public_key(), "sk-ant-m1b-secret-42", &secret_ctx)
+            .expect("encrypt secret");
+    let sorbet_params = json!({
+        "configId": "cfg-sorbet-1",
+        "provider": {
+            "name": "M1b Gateway",
+            "protocol": "openai-responses",
+            "baseUrl": "http://127.0.0.1:4000/v1",
+            "models": [{ "id": "gpt-5", "name": "GPT-5" }]
+        },
+        "apiKey": api_key_env,
+    });
+    let digest = canonical_intent_digest(&json!({
+        "v": 1,
+        "method": method,
+        "params": sorbet_params,
+    }))
+    .expect("digest");
+    let intent = ExecutionIntentSubject {
+        kind: IntentKind::MemberMessage,
+        genesis,
+        workspace_id: workspace_id.0.clone(),
+        target_machine_id: machine_id.0.clone(),
+        scope: machine_id.0.clone(),
+        message_id: req_id.to_string(),
+        content_digest: digest,
+        ledger_position,
+        ledger_head,
+    }
+    .sign_record_with_device_seed(&owner_seed, owner_device_id, &profile)
+    .expect("sign intent")
+    .encode_base64url()
+    .expect("encode intent");
+
+    let sorbet_out = state
+        .agent_subsystem
+        .execute_remote_e2ee_rpc(RemoteE2eeRpcEnvelope {
+            workspace_id: workspace_id.clone(),
+            machine_id: machine_id.clone(),
+            request_id: req_id.to_string(),
+            method: method.to_string(),
+            params: sorbet_params,
+            requester_device_id_hex: hex::encode(owner_device_id),
+            e2ee_intent: Some(intent),
+        })
+        .await
+        .expect("sorbet/providers-create via AppServerState DaemonRuntime");
+    assert_eq!(sorbet_out["type"], json!("sorbet/providers-create"));
+    assert_eq!(sorbet_out["provider"]["name"], json!("M1b Gateway"));
+    let recorded = sorbet.commands.lock().expect("cmd lock").clone();
+    assert!(matches!(
+        recorded.last(),
+        Some(SorbetControlCommand::ProvidersCreate { provider })
+            if provider.name == "M1b Gateway"
+    ));
+
+    // Verify DaemonStoreMirrorSink wrote sanitized sorbetStore without secrets to Machine Flock.
+    let exported = hub
+        .export_room_delta(
+            &workspace_id,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
+            },
+            None,
+        )
+        .expect("export mf");
+    let serialized_mf = serde_json::to_string(&exported).expect("ser mf");
+    assert!(!serialized_mf.contains("sk-ant-m1b-secret-42"));
+
+    // 9. DesktopHost disables agentSubsystem in-place -> AgentRunner fails closed (-32005), UiClient unaffected!
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(50),
+        METHOD_AGENT_SUBSYSTEM_DISABLE,
+        Some(json!({})),
+    ))
+    .await;
+    let disable_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("disable resp");
+    let disabled_st: AgentSubsystemStatusResult =
+        serde_json::from_value(disable_resp.result.expect("disable result")).expect("decode");
+    assert!(!disabled_st.enabled);
+    assert_eq!(disabled_st.state, "stopped");
+    assert!(!disabled_st.e2ee_gateway_active);
+
+    runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(51),
+            METHOD_MCP_LIST_TOOLS,
+            Some(json!({})),
+        ))
+        .await;
+    let runner_after_disable: JsonRpcResponse =
+        serde_json::from_value(runner.recv_text_json().await).expect("after disable");
+    assert_eq!(
+        runner_after_disable.error.as_ref().map(|e| e.code),
+        Some(error_codes::UNAVAILABLE)
+    );
+
+    // UiClient DocBridge & Today continue uninterrupted after agentSubsystem disable!
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(52),
+        METHOD_DOC_BRIDGE_OPEN,
+        Some(
+            serde_json::to_value(DocBridgeOpenParams {
+                doc_id: "today-u1-2026-12-11".to_string(),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let mut got_bin = false;
+    let mut got_ok = false;
+    while !got_bin || !got_ok {
+        let msg = ui.recv_message().await.expect("msg");
+        match msg.kind {
+            WireFrameKind::DocOpenSnapshot => {
+                assert_eq!(msg.payload, vec![0xAA, 0xBB, 0xCC]);
+                got_bin = true;
+            }
+            WireFrameKind::RpcJson => {
+                let r: JsonRpcResponse = serde_json::from_slice(&msg.payload).expect("json");
+                assert!(r.error.is_none());
+                got_ok = true;
+            }
+            _ => {}
+        }
+    }
+
+    server.shutdown().await;
+    state.agent_subsystem.shutdown().await;
+    repo_task.abort();
+}
+
+#[tokio::test]
+async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use lody_app_protocol::{ClientEventDto, ClientEventKindDto, ClientReplyDto, E2eeStateDto};
+    use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
+        LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        CapabilitySet, IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId,
+        PlatformCapability, PortResult, StreamsSyncToken, UserId,
+    };
+    use loro_e2ee::{MemE2eeStore, SimControlCloud};
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, FlockReadPage, KEYRING_SECRET_FRAME_TAG, RpcResult,
+        ServerMessage, TxId, WireValue, decode_json_body, decode_keyring_secret_frame,
+        encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::duplex;
+
+    struct E2eeTestAuth;
+    #[async_trait::async_trait]
+    impl AuthAndAccessPort for E2eeTestAuth {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId("user-e2ee-1".to_string())))
+        }
+    }
+
+    struct E2eeTestStreams;
+    #[async_trait::async_trait]
+    impl StreamsTokenPort for E2eeTestStreams {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: "streams-tok".to_string(),
+                sync_url: "https://streams.invalid".to_string(),
+                expires_at_epoch_ms: 1_760_000_060_000,
+            })
+        }
+    }
+
+    struct E2eeTestControl {
+        relays: IrohRelaySet,
+    }
+    #[async_trait::async_trait]
+    impl E2eeControlPort for E2eeTestControl {
+        async fn mint_encrypted_content_token(
+            &self,
+            workspace_id: &WorkspaceId,
+            credential: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: format!("enc-tok:{}:{credential}", workspace_id.0),
+                sync_url: "https://streams.invalid".to_string(),
+                expires_at_epoch_ms: 1_760_000_120_000,
+            })
+        }
+        fn iroh_relays(&self) -> Option<&IrohRelaySet> {
+            Some(&self.relays)
+        }
+    }
+
+    struct E2eeTestBackend {
+        profile: ServerProfile,
+        auth: E2eeTestAuth,
+        streams: E2eeTestStreams,
+        e2ee: E2eeTestControl,
+    }
+    impl LodyControlBackend for E2eeTestBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            &self.auth
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            &self.streams
+        }
+        fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
+            Some(&self.e2ee)
+        }
+    }
+
+    let (client_io, server_io) = duplex(256 * 1024);
+    let repo_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        let mut tx = 1u64;
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            if body.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                let Ok((k_env, _secret)) = decode_keyring_secret_frame(&body) else {
+                    continue;
+                };
+                tx += 1;
+                let reply = ServerMessage::Ok {
+                    req_id: k_env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(tx),
+                        room_tx_id: TxId(tx),
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&reply)
+                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+                {
+                    break;
+                }
+                continue;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            tx += 1;
+            let data = match env.request {
+                ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(tx),
+                    bytes_b64: BASE64_STANDARD.encode([0x11, 0x22, 0x33]),
+                },
+                ClientRequest::FlockSubscribeChanges { .. }
+                | ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                    sub_id: tx,
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    snapshot: WireValue::default(),
+                },
+                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    entries: Vec::new(),
+                },
+                ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    page: FlockReadPage {
+                        entries: Vec::new(),
+                        cursor: None,
+                        eof: true,
+                        examined_rows: 0,
+                        examined_bytes: 0,
+                    },
+                },
+                ClientRequest::SyncNamespace { .. } | ClientRequest::SyncRooms { .. } => {
+                    RpcResult::SyncReport {
+                        tx_id: TxId(tx),
+                        pushed_frames: 0,
+                        pulled_frames: 0,
+                        blocked_rooms: 0,
+                    }
+                }
+                _ => RpcResult::Ack {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(tx),
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg)
+                && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+            {
+                break;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("e2ee-real.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let cloud = Arc::new(SimControlCloud::new(
+        loro_e2ee::loro_e2ee_core::ProtocolProfile::lody_v1(),
+    ));
+    let mem_store = Arc::new(MemE2eeStore::new());
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let backend = Arc::new(E2eeTestBackend {
+        profile: ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-e2ee-m1b".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://lody.ai".to_string(),
+                site_origin: Some("https://lody.ai".to_string()),
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: Some(IrohRelaySet {
+                    urls: vec!["https://relay.lody.ai".to_string()],
+                    bearer_token: None,
+                }),
+                capabilities: BackendCapabilities {
+                    features: CapabilitySet::new([PlatformCapability::CloudSync]),
+                    rpc_secret_v2: false,
+                },
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        auth: E2eeTestAuth,
+        streams: E2eeTestStreams,
+        e2ee: E2eeTestControl {
+            relays: IrohRelaySet {
+                urls: vec!["https://relay.lody.ai".to_string()],
+                bearer_token: None,
+            },
+        },
+    });
+
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.path().to_path_buf(),
+        "host-e2ee-sec".to_string(),
+        None,
+        clock.clone(),
+        ids.clone(),
+    );
+    cfg.repo_client = Some(repo_client);
+    cfg.control_backend = Some(backend);
+    cfg.e2ee_store = Some(mem_store);
+    cfg.e2ee_blind_backend = Some(cloud);
+    cfg.initial_agent_subsystem_enabled = false;
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("build assembled server state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    // 1. DesktopHost connects, starts runtime, mints ui_token, then enters reverse-RPC custody loop.
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-e2ee-sec",
+        None,
+        "desktop-host-custody",
+    )
+    .await;
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_DAEMON_START,
+        Some(
+            serde_json::to_value(DaemonStartParams {
+                workspace_id: None,
+                read_only_offline: false,
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let _ = host.recv_text_json().await;
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_UI_MINT_TOKEN,
+        Some(
+            serde_json::to_value(UiMintTokenParams {
+                window_label: Some("e2ee-window".to_string()),
+                ttl_ms: Some(60_000),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let minted: UiMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host.recv_text_json().await)
+            .expect("mint")
+            .result
+            .expect("mint res"),
+    )
+    .expect("decode");
+
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let unwrap_calls = Arc::new(AtomicUsize::new(0));
+    let seen_plain_keks = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let wrap_calls_bg = Arc::clone(&wrap_calls);
+    let unwrap_calls_bg = Arc::clone(&unwrap_calls);
+    let seen_keks_bg = Arc::clone(&seen_plain_keks);
+
+    let host_responder = tokio::spawn(async move {
+        let mut stored_by_wrapped: BTreeMap<String, String> = BTreeMap::new();
+        while let Some(msg) = host.recv_message().await {
+            if msg.kind != WireFrameKind::RpcJson {
+                continue;
+            }
+            let Ok(req) = serde_json::from_slice::<JsonRpcRequest>(&msg.payload) else {
+                continue;
+            };
+            let resp = match req.method.as_str() {
+                METHOD_HOST_KEK_WRAP => {
+                    let params: HostKekWrapParams =
+                        serde_json::from_value(req.params.unwrap_or_default()).expect("wrap p");
+                    wrap_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    seen_keks_bg
+                        .lock()
+                        .expect("kek log")
+                        .push(params.plaintext_kek_b64.clone());
+                    let raw = BASE64_STANDARD
+                        .decode(params.plaintext_kek_b64.as_bytes())
+                        .expect("decode plain kek");
+                    let mut wrapped = vec![0x5Au8];
+                    wrapped.extend_from_slice(&raw);
+                    let wrapped_b64 = BASE64_STANDARD.encode(&wrapped);
+                    stored_by_wrapped.insert(wrapped_b64.clone(), params.plaintext_kek_b64);
+                    JsonRpcResponse::ok(
+                        req.id,
+                        json!({
+                            "keyId": params.key_id,
+                            "wrappedKekB64": wrapped_b64,
+                        }),
+                    )
+                }
+                METHOD_HOST_KEK_UNWRAP => {
+                    let params: HostKekUnwrapParams =
+                        serde_json::from_value(req.params.unwrap_or_default()).expect("unwrap p");
+                    unwrap_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    match params.wrapped_kek_b64 {
+                        Some(w) => match stored_by_wrapped.get(&w) {
+                            Some(plain_b64) => {
+                                JsonRpcResponse::ok(req.id, json!({ "plaintextKekB64": plain_b64 }))
+                            }
+                            None => JsonRpcResponse::err(
+                                req.id,
+                                error_codes::FORBIDDEN,
+                                "unknown wrapped kek",
+                                None,
+                            ),
+                        },
+                        None => JsonRpcResponse::err(
+                            req.id,
+                            error_codes::METHOD_NOT_FOUND,
+                            "not found",
+                            Some(json!({ "code": "not_found" })),
+                        ),
+                    }
+                }
+                METHOD_HOST_PASSKEY_ASSERT => {
+                    let params: HostPasskeyAssertParams =
+                        serde_json::from_value(req.params.unwrap_or_default()).expect("pk p");
+                    JsonRpcResponse::ok(req.id, json!({ "assertionB64": params.challenge_b64 }))
+                }
+                METHOD_HOST_AUTH_TOKEN => {
+                    let _params: HostAuthTokenParams =
+                        serde_json::from_value(req.params.unwrap_or_default()).expect("auth p");
+                    JsonRpcResponse::ok(req.id, json!({ "token": "desktop-bearer-tok" }))
+                }
+                other => panic!("unexpected DesktopHost reverse RPC: {other}"),
+            };
+            host.send_json(&resp).await;
+        }
+    });
+
+    // 2. UiClient connects over 18B pipe and subscribes to E2EE events.
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &minted.ui_token,
+        None,
+        "ui-e2ee",
+    )
+    .await;
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_CLIENT_SUBSCRIBE_EVENTS,
+        Some(json!({ "filterCategories": ["e2ee"] })),
+    ))
+    .await;
+    let _sub_ack = ui.recv_text_json().await;
+
+    let ws = WorkspaceId("ws-e2ee-real".to_string());
+
+    async fn ui_exec(
+        ui: &mut RawPipeClient,
+        id: i64,
+        command: ClientCommandDto,
+        seen_events: &mut Vec<ClientEventDto>,
+    ) -> JsonRpcResponse {
+        ui.send_json(&JsonRpcRequest::new(
+            RequestId::Number(id),
+            METHOD_CLIENT_EXECUTE,
+            Some(serde_json::to_value(ClientExecuteParams { command }).expect("ser")),
+        ))
+        .await;
+        loop {
+            let val = ui.recv_text_json().await;
+            if val.get("method").and_then(Value::as_str) == Some(METHOD_CLIENT_EVENT) {
+                let note: JsonRpcNotification = serde_json::from_value(val).expect("note");
+                let ev: ClientEventDto =
+                    serde_json::from_value(note.params.expect("ev params")).expect("ev");
+                seen_events.push(ev);
+                continue;
+            }
+            return serde_json::from_value(val).expect("resp");
+        }
+    }
+
+    let mut events = Vec::new();
+
+    // Step A: get_state -> uninitialized.
+    let st_resp = ui_exec(
+        &mut ui,
+        10,
+        ClientCommandDto::E2ee {
+            action: "get_state".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        st_resp.error.is_none(),
+        "get_state err: {:?}",
+        st_resp.error
+    );
+    let ClientReplyDto::Json { data: st_data, .. } = serde_json::from_value::<
+        lody_app_protocol::ClientExecuteResult,
+    >(st_resp.result.expect("st"))
+    .expect("dec")
+    .reply
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(st_data["e2eeMode"], json!("loro_e2ee"));
+    assert_eq!(st_data["phase"], json!("uninitialized"));
+
+    // Step B: create_group -> triggers reverse host/kek-wrap on DesktopHost, zero raw KEK returned to UiClient!
+    let create_resp = ui_exec(
+        &mut ui,
+        11,
+        ClientCommandDto::E2ee {
+            action: "create_group".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({ "userId": "user-e2ee-1" }),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        create_resp.error.is_none(),
+        "create_group err: {:?}",
+        create_resp.error
+    );
+    let create_raw_json = serde_json::to_string(&create_resp).expect("ser");
+    for plain_kek in seen_plain_keks.lock().expect("keks").iter() {
+        assert!(
+            !create_raw_json.contains(plain_kek),
+            "UiClient reply leaked raw KEK!"
+        );
+    }
+    let ClientReplyDto::Json {
+        data: create_data, ..
+    } = serde_json::from_value::<lody_app_protocol::ClientExecuteResult>(
+        create_resp.result.expect("create"),
+    )
+    .expect("dec")
+    .reply
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(create_data["state"]["phase"], json!("unlocked"));
+    assert_eq!(create_data["state"]["initialized"], json!(true));
+    assert!(wrap_calls.load(Ordering::SeqCst) >= 1);
+
+    // Step C: sync_ledger & sync_envelopes.
+    let sync_l = ui_exec(
+        &mut ui,
+        12,
+        ClientCommandDto::E2ee {
+            action: "sync_ledger".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        sync_l.error.is_none(),
+        "sync_ledger err: {:?}",
+        sync_l.error
+    );
+
+    let sync_e = ui_exec(
+        &mut ui,
+        13,
+        ClientCommandDto::E2ee {
+            action: "sync_envelopes".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        sync_e.error.is_none(),
+        "sync_envelopes err: {:?}",
+        sync_e.error
+    );
+
+    // Step D: lock -> workspace sync fails closed -> unlock via DesktopHost host/kek-unwrap reverse RPC!
+    let lock_resp = ui_exec(
+        &mut ui,
+        14,
+        ClientCommandDto::E2ee {
+            action: "lock".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(lock_resp.error.is_none(), "lock err: {:?}", lock_resp.error);
+
+    let locked_sync_err = ui_exec(
+        &mut ui,
+        15,
+        ClientCommandDto::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        locked_sync_err.error.is_some(),
+        "locked workspace sync must fail closed"
+    );
+
+    let unlock_resp = ui_exec(
+        &mut ui,
+        16,
+        ClientCommandDto::E2ee {
+            action: "unlock".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        unlock_resp.error.is_none(),
+        "unlock err: {:?}",
+        unlock_resp.error
+    );
+    let unlock_json = serde_json::to_string(&unlock_resp).expect("ser");
+    for plain_kek in seen_plain_keks.lock().expect("keks").iter() {
+        assert!(!unlock_json.contains(plain_kek), "unlock leaked raw KEK!");
+    }
+    assert!(unwrap_calls.load(Ordering::SeqCst) >= 1);
+
+    // Step E: rewrap_kek -> allowed for UiClient and triggers reverse host/kek-wrap + host/kek-unwrap!
+    let prev_wraps = wrap_calls.load(Ordering::SeqCst);
+    let rewrap_resp = ui_exec(
+        &mut ui,
+        17,
+        ClientCommandDto::E2ee {
+            action: "rewrap_kek".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({ "newKeyId": "e2ee-dek-v2" }),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        rewrap_resp.error.is_none(),
+        "rewrap_kek err: {:?}",
+        rewrap_resp.error
+    );
+    assert!(wrap_calls.load(Ordering::SeqCst) > prev_wraps);
+    let rewrap_json = serde_json::to_string(&rewrap_resp).expect("ser");
+    for plain_kek in seen_plain_keks.lock().expect("keks").iter() {
+        assert!(!rewrap_json.contains(plain_kek), "rewrap leaked raw KEK!");
+    }
+
+    // Step F: zero-key guard still rejects read_kek/unwrap_kek with -32002 FORBIDDEN.
+    let leak_resp = ui_exec(
+        &mut ui,
+        18,
+        ClientCommandDto::E2ee {
+            action: "read_kek".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert_eq!(
+        leak_resp.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN)
+    );
+
+    // Step G: unlocked workspace sync & DocBridge 18B binary frame work seamlessly!
+    let sync_ok = ui_exec(
+        &mut ui,
+        19,
+        ClientCommandDto::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
+    assert!(
+        sync_ok.error.is_none(),
+        "unlocked sync err: {:?}",
+        sync_ok.error
+    );
+
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        ClientEventKindDto::E2ee(E2eeStateDto::Locked { workspace_id }) if *workspace_id == ws
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        ClientEventKindDto::E2ee(E2eeStateDto::Unlocked { workspace_id, .. }) if *workspace_id == ws
+    )));
+
+    host_responder.abort();
     server.shutdown().await;
     repo_task.abort();
 }

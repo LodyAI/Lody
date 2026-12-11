@@ -6,7 +6,10 @@ use lody_app_server::cli::{AppServerCli, AppServerCommand};
 use lody_app_server::transport::{
     AppServerEndpointMetadata, ListenTarget, start_named_pipe_server, start_uds_server,
 };
-use lody_app_server::{build_default_server_state, run_generate_json_schema, run_generate_ts};
+use lody_app_server::{
+    AppServerAssemblyConfig, build_assembled_server_state, run_generate_json_schema,
+    run_generate_ts,
+};
 use lody_env::{AppServerEnv, HostEnv};
 use lody_ports::IdGeneratorPort;
 use lody_runtime::{SystemClock, SystemIdGenerator};
@@ -143,14 +146,15 @@ async fn main() -> ExitCode {
 
             let effective_runner = runner_token.or(app_env.runner_token);
             let descriptor_dir = effective_data_dir.clone();
-            let state = match build_default_server_state(
+            let mut assembly_cfg = AppServerAssemblyConfig::new(
                 effective_data_dir,
                 host_secret,
                 effective_runner,
                 clock,
                 ids,
-                Duration::from_secs(10),
-            ) {
+            );
+            assembly_cfg.reverse_rpc_timeout = Duration::from_secs(10);
+            let state = match build_assembled_server_state(assembly_cfg).await {
                 Ok(st) => st,
                 Err(err) => {
                     eprintln!("failed to initialize app-server state: {err}");
@@ -161,17 +165,20 @@ async fn main() -> ExitCode {
             let pid = std::process::id();
             match target {
                 ListenTarget::Stdio => {
-                    if let Err(err) = lody_app_server::transport::serve_stdio(state).await {
+                    let res = lody_app_server::transport::serve_stdio(Arc::clone(&state)).await;
+                    state.agent_subsystem.shutdown().await;
+                    if let Err(err) = res {
                         eprintln!("stdio transport failed: {err}");
                         return ExitCode::FAILURE;
                     }
                     ExitCode::SUCCESS
                 }
                 ListenTarget::UnixSocket(path) => {
-                    let server = match start_uds_server(&path, state) {
+                    let server = match start_uds_server(&path, Arc::clone(&state)) {
                         Ok(s) => s,
                         Err(err) => {
                             eprintln!("failed to start UDS raw pipe server: {err}");
+                            state.agent_subsystem.shutdown().await;
                             return ExitCode::FAILURE;
                         }
                     };
@@ -187,6 +194,7 @@ async fn main() -> ExitCode {
                     {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
+                        state.agent_subsystem.shutdown().await;
                         return ExitCode::FAILURE;
                     }
                     lody_telemetry::tracing::info!(
@@ -198,13 +206,15 @@ async fn main() -> ExitCode {
                     }
                     AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
                     server.shutdown().await;
+                    state.agent_subsystem.shutdown().await;
                     ExitCode::SUCCESS
                 }
                 ListenTarget::NamedPipe(pipe_name) => {
-                    let server = match start_named_pipe_server(&pipe_name, state) {
+                    let server = match start_named_pipe_server(&pipe_name, Arc::clone(&state)) {
                         Ok(s) => s,
                         Err(err) => {
                             eprintln!("failed to start Named Pipe raw server: {err}");
+                            state.agent_subsystem.shutdown().await;
                             return ExitCode::FAILURE;
                         }
                     };
@@ -220,6 +230,7 @@ async fn main() -> ExitCode {
                     {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
+                        state.agent_subsystem.shutdown().await;
                         return ExitCode::FAILURE;
                     }
                     lody_telemetry::tracing::info!(
@@ -231,6 +242,7 @@ async fn main() -> ExitCode {
                     }
                     AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
                     server.shutdown().await;
+                    state.agent_subsystem.shutdown().await;
                     ExitCode::SUCCESS
                 }
             }

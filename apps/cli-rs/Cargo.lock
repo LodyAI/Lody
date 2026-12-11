@@ -2421,14 +2421,23 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "fd-lock",
+ "flock-rs",
  "hex",
+ "lody-agent",
+ "lody-app",
  "lody-app-protocol",
  "lody-client",
  "lody-core",
+ "lody-engine",
  "lody-env",
  "lody-ports",
  "lody-runtime",
+ "lody-sandbox",
+ "lody-sqlite",
  "lody-telemetry",
+ "lody-win-pipe-acl",
+ "lody-worktree",
+ "loro-e2ee",
  "loro-repo-client",
  "parking_lot",
  "serde",
@@ -2438,6 +2447,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2729,6 +2739,14 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lody-win-pipe-acl"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

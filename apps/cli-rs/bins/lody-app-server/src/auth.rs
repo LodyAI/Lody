@@ -466,8 +466,16 @@ impl DesktopHostCoordinator {
         };
 
         if let Some(err) = response.error {
+            let data_not_found = err
+                .data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str)
+                == Some("not_found");
             let kind = match err.code {
                 lody_app_protocol::error_codes::INVALID_PARAMS => PortErrorKind::InvalidInput,
+                lody_app_protocol::error_codes::METHOD_NOT_FOUND => PortErrorKind::NotFound,
+                _ if data_not_found => PortErrorKind::NotFound,
                 lody_app_protocol::error_codes::UNAUTHORIZED => PortErrorKind::Unauthorized,
                 lody_app_protocol::error_codes::FORBIDDEN => PortErrorKind::Forbidden,
                 lody_app_protocol::error_codes::TIMEOUT => PortErrorKind::Timeout,

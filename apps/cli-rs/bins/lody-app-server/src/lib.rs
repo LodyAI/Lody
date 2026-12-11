@@ -3,6 +3,7 @@
 //! Desktop resident app-server transport, three-role isolation, bidirectional
 //! JSON-RPC 2.0 + binary frame router, and schema codegen CLI support.
 
+pub mod assembly;
 pub mod auth;
 pub mod cas;
 pub mod cli;
@@ -18,6 +19,14 @@ use crate::ports::{
 };
 use crate::queue::{OutboundQueueConfig, ReplayRegistry};
 use crate::router::AppServerState;
+pub use assembly::{
+    AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
+    AgentSubsystemStatusResult, AppServerAssemblyConfig, AssembledLodyClientPort,
+    DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
+    LocalAppServerControlBackend, LocalDaemonSubsystemFactory, METHOD_AGENT_SUBSYSTEM_DISABLE,
+    METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS, build_assembled_server_state,
+    build_client_runtime_with_e2ee,
+};
 use lody_app_protocol::{
     APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, CAS_BYPASS_THRESHOLD_BYTES, HandshakeState,
     InitializeParams, InitializeResult, ServerHandshakeInfo, generate_json_schema_bundle,
@@ -134,12 +143,14 @@ pub fn build_server_state_with_data_dir_and_ports(
     let coordinator = Arc::new(DesktopHostCoordinator::new(reverse_rpc_timeout));
     let cas = Arc::new(CasStore::new(data_dir.join("cas"))?);
     let replays = Arc::new(ReplayRegistry::default());
+    let agent_subsystem = Arc::new(AgentSubsystemController::stub(true));
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         tokens,
         coordinator,
         ports,
+        agent_subsystem,
         cas,
         replays,
         outbound_config: OutboundQueueConfig::default(),

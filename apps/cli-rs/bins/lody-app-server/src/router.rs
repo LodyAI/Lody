@@ -1,3 +1,8 @@
+use crate::assembly::{
+    AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
+    METHOD_AGENT_SUBSYSTEM_DISABLE, METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS,
+    is_desktop_host_agent_subsystem_method,
+};
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
 use crate::ports::{
@@ -46,6 +51,7 @@ pub struct AppServerState {
     pub tokens: Arc<TokenRegistry>,
     pub coordinator: Arc<DesktopHostCoordinator>,
     pub ports: Arc<AppServerPorts>,
+    pub agent_subsystem: Arc<AgentSubsystemController>,
     pub cas: Arc<CasStore>,
     pub replays: Arc<ReplayRegistry>,
     pub outbound_config: OutboundQueueConfig,
@@ -571,12 +577,26 @@ impl ConnectionSession {
                 return ConnectionDirective::Continue;
             };
 
-            if let Err(err) = authorize_role_method(role, &req.method) {
+            let method = normalize_method_name(req.method.trim()).to_string();
+            if is_desktop_host_agent_subsystem_method(&method) {
+                if role != ClientRole::DesktopHost {
+                    self.send_port_err(
+                        req.id,
+                        &PortError::new(
+                            PortErrorKind::Forbidden,
+                            format!(
+                                "role '{}' is forbidden from calling '{method}'",
+                                role.as_str()
+                            ),
+                        ),
+                    );
+                    return ConnectionDirective::Continue;
+                }
+            } else if let Err(err) = authorize_role_method(role, &req.method) {
                 self.send_port_err(req.id, &err);
                 return ConnectionDirective::Continue;
             }
 
-            let method = normalize_method_name(req.method.trim()).to_string();
             let params_val = req.params.unwrap_or_else(|| json!({}));
 
             match role {
@@ -626,12 +646,46 @@ impl ConnectionSession {
                     return;
                 };
                 match self.server.ports.host_control.stop_daemon(parsed).await {
-                    Ok(res) => self.send_ok_with_priority(WirePriority::P0, id, &res),
+                    Ok(res) => {
+                        drop(
+                            self.server
+                                .agent_subsystem
+                                .disable(AgentSubsystemDisableParams::default(), epoch)
+                                .await,
+                        );
+                        self.send_ok_with_priority(WirePriority::P0, id, &res);
+                    }
                     Err(err) => self.send_port_err_p0(id, &err),
                 }
             }
             METHOD_DAEMON_STATUS => {
                 match self.server.ports.host_control.daemon_status(epoch).await {
+                    Ok(res) => self.send_ok(id, &res),
+                    Err(err) => self.send_port_err(id, &err),
+                }
+            }
+            METHOD_AGENT_SUBSYSTEM_ENABLE => {
+                let Ok(parsed) = parse_params::<AgentSubsystemEnableParams>(&id, params, self)
+                else {
+                    return;
+                };
+                match self.server.agent_subsystem.enable(parsed, epoch).await {
+                    Ok(res) => self.send_ok(id, &res),
+                    Err(err) => self.send_port_err(id, &err),
+                }
+            }
+            METHOD_AGENT_SUBSYSTEM_DISABLE => {
+                let Ok(parsed) = parse_params::<AgentSubsystemDisableParams>(&id, params, self)
+                else {
+                    return;
+                };
+                match self.server.agent_subsystem.disable(parsed, epoch).await {
+                    Ok(res) => self.send_ok_with_priority(WirePriority::P0, id, &res),
+                    Err(err) => self.send_port_err_p0(id, &err),
+                }
+            }
+            METHOD_AGENT_SUBSYSTEM_STATUS => {
+                match self.server.agent_subsystem.status(epoch).await {
                     Ok(res) => self.send_ok(id, &res),
                     Err(err) => self.send_port_err(id, &err),
                 }
@@ -710,7 +764,7 @@ impl ConnectionSession {
                 let Ok(parsed) = parse_params::<ClientExecuteParams>(&id, params, self) else {
                     return;
                 };
-                if let Err(err) = authorize_ui_client_command(&parsed.command) {
+                if let Err(err) = authorize_app_server_ui_command(&parsed.command) {
                     self.send_port_err(id, &err);
                     return;
                 }
@@ -1076,6 +1130,16 @@ impl ConnectionSession {
     }
 
     async fn dispatch_agent_runner(&mut self, id: RequestId, method: &str, params: Value) {
+        if !self.server.agent_subsystem.is_enabled() {
+            self.send_port_err(
+                id,
+                &PortError::new(
+                    PortErrorKind::Unavailable,
+                    "agentSubsystem is disabled; AgentRunner access unavailable",
+                ),
+            );
+            return;
+        }
         match method {
             METHOD_MACHINE_RPC => {
                 let Ok(mut parsed) = parse_params::<MachineRpcParams>(&id, params, self) else {
@@ -1365,6 +1429,30 @@ impl ConnectionSession {
 
     fn send_response_with_priority(&self, priority: WirePriority, resp: JsonRpcResponse) {
         self.outbound.enqueue_json_response(priority, &resp);
+    }
+}
+
+fn authorize_app_server_ui_command(
+    command: &lody_app_protocol::ClientCommandDto,
+) -> PortResult<()> {
+    match command {
+        lody_app_protocol::ClientCommandDto::E2ee { action, .. }
+            if action.trim().eq_ignore_ascii_case("rewrap_kek") =>
+        {
+            Ok(())
+        }
+        lody_app_protocol::ClientCommandDto::Extended { namespace, .. }
+            if namespace
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("agentsubsystem") =>
+        {
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "UiClient is forbidden from invoking agentSubsystem via extended lane",
+            ))
+        }
+        _ => authorize_ui_client_command(command),
     }
 }
 
