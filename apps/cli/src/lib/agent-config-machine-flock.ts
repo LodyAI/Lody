@@ -179,6 +179,54 @@ export async function upsertMachineAgentConfig(
   await deleteLoroRepoMetaAgentConfigIfPresent(repo, config.id);
 }
 
+const isPiOn = (machineId: MachineId) => (config: AgentConfigMeta) =>
+  config.agentType === 'pi' && config.machineId === machineId;
+
+/** Extension paths the machine's Pi providers select, each once. */
+export async function readPiExtensionSelections(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId
+): Promise<string[]> {
+  const configs = await listMergedAgentConfigs(repo, workspaceId, [machineId]);
+  return [
+    ...new Set(
+      configs
+        .filter(isPiOn(machineId))
+        .flatMap((config) => config.runtimeOverrides?.piExtensions ?? [])
+    ),
+  ];
+}
+
+/** Drops these paths from every Pi provider on the machine; each keeps its other selections. */
+export async function unselectPiExtensions(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  paths: readonly string[],
+  options: { sync?: MachineFlockSyncScheduler; reason?: string } = {}
+): Promise<void> {
+  const dropped = new Set(paths);
+  const configs = await listMergedAgentConfigs(repo, workspaceId, [machineId]);
+  for (const config of configs.filter(isPiOn(machineId))) {
+    const selected = config.runtimeOverrides?.piExtensions ?? [];
+    const kept = selected.filter((path) => !dropped.has(path));
+    if (kept.length === selected.length) continue;
+    const runtimeOverrides = { ...config.runtimeOverrides };
+    if (kept.length) runtimeOverrides.piExtensions = kept;
+    else delete runtimeOverrides.piExtensions;
+    await upsertMachineAgentConfig(
+      repo,
+      workspaceId,
+      {
+        ...config,
+        runtimeOverrides: Object.keys(runtimeOverrides).length ? runtimeOverrides : undefined,
+      },
+      options
+    );
+  }
+}
+
 export async function deleteMachineAgentConfig(
   repo: LoroRepo,
   workspaceId: WorkspaceId,

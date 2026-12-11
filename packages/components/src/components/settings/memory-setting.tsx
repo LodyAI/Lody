@@ -38,6 +38,7 @@ import {
 } from '@lody/shared';
 import evermeLogo from '@/assets/everme.png';
 import nowledgeLogo from '@/assets/nowledge-mem.png';
+import powercontextLogo from '@/assets/powercontext.png';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
@@ -194,6 +195,7 @@ const styles = stylex.create({
 const PROVIDER_LOGOS: Record<string, { src: string; alt: string }> = {
   'nowledge-mem': { src: nowledgeLogo, alt: 'Nowledge Mem' },
   everme: { src: evermeLogo, alt: 'EverMe' },
+  powercontext: { src: powercontextLogo, alt: 'PowerContext' },
 };
 export function MemoryProviderLogo({
   providerId,

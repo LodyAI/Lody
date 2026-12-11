@@ -24,6 +24,7 @@ import {
   ProjectProbeLocalMemberResultSchema,
   isLocalOnlyMemoryProvider,
   machineSupportsAccountMemoryProviders,
+  machineSupportsFreshMemoryRead,
   machineSupportsMemoryProviderUninstall,
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
@@ -2491,6 +2492,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         !machineSupportsMemoryProviderUninstall({ protocolCapabilities: capabilities ?? undefined })
       )
         return fail('Update Lody on this machine to uninstall this memory provider.');
+      /** An older daemon rejects the field, so its refresh reads whatever it has. */
+      const request: MemoryProviderRequest =
+        params.action === 'list' &&
+        params.fresh &&
+        !machineSupportsFreshMemoryRead({ protocolCapabilities: capabilities ?? undefined })
+          ? { action: 'list', providerId: params.providerId }
+          : params;
       const plane = targetRouter.getPlaneForMachine(machineId);
       if (plane === null) return fail('Machine RPC routing is not available.');
       if (plane === 'local') {
@@ -2500,7 +2508,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           machineId,
           workspaceId,
           method: 'machine/memory',
-          params,
+          params: request,
           timeoutMs: 60_000,
         });
         return response.ok
@@ -2508,7 +2516,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           : fail(response.error);
       }
       return (
-        (await (await getMachineRpcClient(machineId)).requestMemoryProvider(params)) ??
+        (await (await getMachineRpcClient(machineId)).requestMemoryProvider(request)) ??
         fail('Memory request timed out.')
       );
     } catch (error) {
