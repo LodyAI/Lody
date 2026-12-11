@@ -1163,10 +1163,15 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
       )
       return exports
     }
+    const wire = await import('../../shared/app-server-wire.ts')
+    const preloadBridge = await load('../../preload/app-server-bridge.ts', {
+      '../shared/app-server-wire': wire
+    })
     const bridge = await load('../../preload/ipc-bridge.ts', {
       electron,
       '@lody/shared/electron-ipc': shared,
-      './ipc-invoke-policy': policy
+      './ipc-invoke-policy': policy,
+      './app-server-bridge': preloadBridge
     })
     await load('../../preload/index.ts', {
       electron,

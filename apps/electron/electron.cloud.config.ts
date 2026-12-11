@@ -189,9 +189,13 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
           entry: fs.existsSync(resolve(electronDir, 'src/main/native-storage-smoke.mts'))
             ? {
                 index: resolve(electronDir, 'src/main/index.ts'),
-                'native-storage-smoke': resolve(electronDir, 'src/main/native-storage-smoke.mts')
+                'native-storage-smoke': resolve(electronDir, 'src/main/native-storage-smoke.mts'),
+                'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts')
               }
-            : resolve(electronDir, 'src/main/index.ts'),
+            : {
+                index: resolve(electronDir, 'src/main/index.ts'),
+                'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts')
+              },
           formats: ['cjs']
         },
         externalizeDeps: {
