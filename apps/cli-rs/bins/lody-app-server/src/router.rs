@@ -1,29 +1,35 @@
-use crate::auth::{DesktopHostCoordinator, OutboundMessage, TokenRegistry};
+use crate::auth::{DesktopHostCoordinator, TokenRegistry};
+use crate::cas::CasStore;
 use crate::ports::{
     AppServerPorts, from_lody_client_event, from_lody_client_reply, to_lody_client_command,
 };
+use crate::queue::{
+    OutboundMessageSpec, OutboundQueue, OutboundQueueConfig, ReplayRegistry, RetainedReplaySession,
+};
 use lody_app_protocol::{
-    APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, BinaryFrame, BinaryFrameKind, ClientExecuteParams,
+    APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, BinaryFrameKind, ClientExecuteParams,
     ClientExecuteResult, ClientRole, ClientSubscribeEventsParams, ClientSubscribeEventsResult,
     ClientUnsubscribeEventsResult, DaemonStartParams, DaemonStopParams,
     DocBridgeApplyLocalUpdateParams, DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams,
     DocBridgeCloseResult, DocBridgeOpenParams, DocBridgeOpenResult, DocBridgeSubscribeParams,
     DocBridgeSubscribeResult, FileResolveLocalParams, HandshakePhase, HandshakeState,
-    InitializeParams, InitializedNotification, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, METHOD_CLIENT_EVENT, METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS,
-    METHOD_CLIENT_UNSUBSCRIBE_EVENTS, METHOD_DAEMON_START, METHOD_DAEMON_STATUS,
-    METHOD_DAEMON_STOP, METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE,
-    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL,
-    METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, METHOD_MACHINE_RPC,
-    METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS,
-    METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS,
-    METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SESSION_CALL_TOOL,
-    METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams, McpListToolsParams,
-    PreviewEndpointReportParams, PreviewEndpointRevokeParams, PreviewEndpointStatusParams,
-    ProfileSwitchParams, RequestId, RunnerInvocationScope, RunnerMintTokenParams,
+    HybridFrameHeader, InitializeParams, InitializedNotification, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES, METHOD_CLIENT_EVENT,
+    METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
+    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_OPEN,
+    METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL, METHOD_INITIALIZE,
+    METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
+    METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
+    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
+    McpCallToolParams, McpListToolsParams, PreviewEndpointReportParams,
+    PreviewEndpointRevokeParams, PreviewEndpointStatusParams, ProfileSwitchParams,
+    ReassembledWireMessage, RequestId, RunnerInvocationScope, RunnerMintTokenParams,
     RunnerMintTokenResult, ServerHandshakeInfo, SessionCallToolParams, UiMintTokenParams,
-    UiMintTokenResult, authorize_agent_runner_machine_rpc, authorize_binary_frame,
-    authorize_role_method, authorize_ui_client_command, error_codes, normalize_method_name,
+    UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrame, WireFrameKind, WirePriority,
+    authorize_agent_runner_machine_rpc, authorize_role_method, authorize_ui_client_command,
+    authorize_wire_frame, error_codes, normalize_method_name,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde::Serialize;
@@ -31,7 +37,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Shared server-wide state injected into every transport connection.
@@ -41,6 +46,10 @@ pub struct AppServerState {
     pub tokens: Arc<TokenRegistry>,
     pub coordinator: Arc<DesktopHostCoordinator>,
     pub ports: Arc<AppServerPorts>,
+    pub cas: Arc<CasStore>,
+    pub replays: Arc<ReplayRegistry>,
+    pub outbound_config: OutboundQueueConfig,
+    pub cas_bypass_threshold_bytes: usize,
 }
 
 /// Control directive returned to the transport loop after processing a frame.
@@ -49,6 +58,8 @@ pub enum ConnectionDirective {
     Continue,
     /// Disconnect immediately without echoing any role/token hint (anti-probing).
     CloseSilently,
+    /// Peer sent an explicit `WireFrameKind::Close` frame; flush/exit cleanly without retaining replay state.
+    CloseGracefully,
 }
 
 /// Per-connection protocol session enforcing the 3-step handshake and role binding.
@@ -57,9 +68,13 @@ pub struct ConnectionSession {
     connection_id: String,
     supports_binary: bool,
     handshake: HandshakeState,
+    client_instance_id: Option<String>,
     runner_scope: Option<RunnerInvocationScope>,
     desktop_epoch: Option<u64>,
-    outbound_tx: mpsc::UnboundedSender<OutboundMessage>,
+    cas_refs_enabled: bool,
+    graceful_closed: bool,
+    pending_replay: Vec<WireFrame>,
+    outbound: Arc<OutboundQueue>,
     client_event_sub: Option<JoinHandle<()>>,
     doc_subs: HashMap<String, JoinHandle<()>>,
 }
@@ -70,16 +85,20 @@ impl ConnectionSession {
         server: Arc<AppServerState>,
         connection_id: String,
         supports_binary: bool,
-        outbound_tx: mpsc::UnboundedSender<OutboundMessage>,
+        outbound: Arc<OutboundQueue>,
     ) -> Self {
         Self {
             server,
             connection_id,
             supports_binary,
             handshake: HandshakeState::new(),
+            client_instance_id: None,
             runner_scope: None,
             desktop_epoch: None,
-            outbound_tx,
+            cas_refs_enabled: false,
+            graceful_closed: false,
+            pending_replay: Vec::new(),
+            outbound,
             client_event_sub: None,
             doc_subs: HashMap::new(),
         }
@@ -95,6 +114,75 @@ impl ConnectionSession {
         }
         if let Some(epoch) = self.desktop_epoch.take() {
             self.server.coordinator.deactivate_host_if_epoch(epoch);
+        }
+    }
+
+    /// Saves unacknowledged replay state on abrupt transport drop (when not explicitly closed).
+    pub fn on_disconnect(&mut self) {
+        self.teardown();
+        if !self.graceful_closed
+            && self.supports_binary
+            && let (Some(role), Some(instance_id)) = (
+                self.handshake.bound_role(),
+                self.client_instance_id.as_ref(),
+            )
+        {
+            let (next_seq_id, replay) = self.outbound.snapshot_replay_state();
+            self.server.replays.retain(
+                self.connection_id.clone(),
+                RetainedReplaySession {
+                    role,
+                    client_instance_id: instance_id.clone(),
+                    runner_scope: self.runner_scope.clone(),
+                    next_seq_id,
+                    replay,
+                },
+            );
+        }
+        self.outbound.close_now();
+    }
+
+    /// Processes one reassembled 18-byte hybrid wire message.
+    pub async fn handle_wire_message(
+        &mut self,
+        msg: ReassembledWireMessage,
+    ) -> ConnectionDirective {
+        self.outbound.ack_peer_seq(msg.ack_id);
+        self.outbound.note_inbound_seq(msg.seq_id);
+
+        match msg.kind {
+            WireFrameKind::Ping => {
+                self.outbound.enqueue_control_p0(WireFrameKind::Pong, None);
+                ConnectionDirective::Continue
+            }
+            WireFrameKind::Pong | WireFrameKind::Ack => ConnectionDirective::Continue,
+            WireFrameKind::Close => {
+                self.graceful_closed = true;
+                self.server.replays.discard(&self.connection_id);
+                ConnectionDirective::CloseGracefully
+            }
+            WireFrameKind::RpcJson => {
+                let Ok(text) = std::str::from_utf8(&msg.payload) else {
+                    if !self.handshake.is_ready() {
+                        return ConnectionDirective::CloseSilently;
+                    }
+                    self.send_response_with_priority(
+                        WirePriority::P0,
+                        JsonRpcResponse::err(
+                            RequestId::Number(0),
+                            error_codes::PARSE_ERROR,
+                            "Invalid UTF-8 in RpcJson frame",
+                            None,
+                        ),
+                    );
+                    return ConnectionDirective::Continue;
+                };
+                self.handle_text(text).await
+            }
+            WireFrameKind::DocLocalUpdate
+            | WireFrameKind::EncryptedAttachmentChunk
+            | WireFrameKind::DocOpenSnapshot
+            | WireFrameKind::DocRemoteUpdate => self.handle_hybrid_binary(msg).await,
         }
     }
 
@@ -188,35 +276,30 @@ impl ConnectionSession {
         ConnectionDirective::Continue
     }
 
-    /// Processes one inbound WebSocket Binary frame (`ExternalDocBridgePort` / attachment chunks).
-    pub async fn handle_binary(&mut self, raw: &[u8]) -> ConnectionDirective {
+    /// Processes one inbound hybrid binary message (`ExternalDocBridgePort` / attachment chunks / CAS refs).
+    async fn handle_hybrid_binary(&mut self, msg: ReassembledWireMessage) -> ConnectionDirective {
         let Ok(role) = self.handshake.require_ready() else {
-            self.send_response(JsonRpcResponse::err(
-                RequestId::Number(0),
-                error_codes::NOT_INITIALIZED,
-                "connection handshake incomplete",
-                None,
-            ));
+            self.send_response_with_priority(
+                WirePriority::P0,
+                JsonRpcResponse::err(
+                    RequestId::Number(0),
+                    error_codes::NOT_INITIALIZED,
+                    "connection handshake incomplete",
+                    None,
+                ),
+            );
             return ConnectionDirective::Continue;
         };
 
-        let frame = match BinaryFrame::decode(raw) {
-            Ok(f) => f,
-            Err(err) => {
-                self.send_response(JsonRpcResponse::err(
-                    RequestId::Number(0),
-                    error_codes::INVALID_PARAMS,
-                    err.message,
-                    None,
-                ));
-                return ConnectionDirective::Continue;
-            }
-        };
+        let header = msg.header.unwrap_or_default();
+        let correlation_id = header.correlation_id.unwrap_or_default();
+        let stream_key = header.stream_key.unwrap_or_default();
+        let part_index = header.part_index.unwrap_or(0);
 
-        if let Err(err) = authorize_binary_frame(role, frame.kind) {
-            if !frame.correlation_id.is_empty() {
+        if let Err(err) = authorize_wire_frame(role, msg.kind) {
+            if !correlation_id.is_empty() {
                 self.send_response(JsonRpcResponse::err(
-                    RequestId::String(frame.correlation_id),
+                    RequestId::String(correlation_id),
                     error_codes::FORBIDDEN,
                     err.message,
                     None,
@@ -225,19 +308,55 @@ impl ConnectionSession {
             return ConnectionDirective::Continue;
         }
 
-        match frame.kind {
-            BinaryFrameKind::DocLocalUpdate => {
-                let len = frame.payload.len();
-                let doc_id = frame.stream_key.clone();
+        let payload = if (msg.flags & WIRE_FLAG_CAS_REF) != 0 {
+            let Some(cas_ref) = header.cas_ref else {
+                if !correlation_id.is_empty() {
+                    self.send_response(JsonRpcResponse::err(
+                        RequestId::String(correlation_id),
+                        error_codes::INVALID_PARAMS,
+                        "WIRE_FLAG_CAS_REF missing casRef header",
+                        None,
+                    ));
+                }
+                return ConnectionDirective::Continue;
+            };
+            if !msg.payload.is_empty() {
+                if !correlation_id.is_empty() {
+                    self.send_response(JsonRpcResponse::err(
+                        RequestId::String(correlation_id),
+                        error_codes::INVALID_PARAMS,
+                        "WIRE_FLAG_CAS_REF must not include inline payload",
+                        None,
+                    ));
+                }
+                return ConnectionDirective::Continue;
+            }
+            match self.server.cas.read_verified_blob(&cas_ref) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if !correlation_id.is_empty() {
+                        self.send_port_err(RequestId::String(correlation_id), &err);
+                    }
+                    return ConnectionDirective::Continue;
+                }
+            }
+        } else {
+            msg.payload
+        };
+
+        match msg.kind {
+            WireFrameKind::DocLocalUpdate => {
+                let len = payload.len();
+                let doc_id = stream_key;
                 let res = self
                     .server
                     .ports
                     .client_port
                     .doc_bridge()
-                    .apply_local_update(&doc_id, frame.payload)
+                    .apply_local_update(&doc_id, payload)
                     .await;
-                if !frame.correlation_id.is_empty() {
-                    let id = RequestId::String(frame.correlation_id);
+                if !correlation_id.is_empty() {
+                    let id = RequestId::String(correlation_id);
                     match res {
                         Ok(()) => self.send_ok(
                             id,
@@ -250,24 +369,29 @@ impl ConnectionSession {
                     }
                 }
             }
-            BinaryFrameKind::EncryptedAttachmentChunk => {
-                if !frame.correlation_id.is_empty() {
-                    let id = RequestId::String(frame.correlation_id);
+            WireFrameKind::EncryptedAttachmentChunk => {
+                if !correlation_id.is_empty() {
+                    let id = RequestId::String(correlation_id);
                     self.send_response(JsonRpcResponse::ok(
                         id,
                         json!({
-                            "resourceId": frame.stream_key,
-                            "partIndex": frame.part_index,
-                            "acceptedBytes": frame.payload.len(),
+                            "resourceId": stream_key,
+                            "partIndex": part_index,
+                            "acceptedBytes": payload.len(),
                         }),
                     ));
                 }
             }
-            BinaryFrameKind::DocOpenSnapshot | BinaryFrameKind::DocRemoteUpdate => {
-                // Server-outbound frame kinds cannot be pushed from client to server.
-                if !frame.correlation_id.is_empty() {
+            WireFrameKind::DocOpenSnapshot
+            | WireFrameKind::DocRemoteUpdate
+            | WireFrameKind::RpcJson
+            | WireFrameKind::Ack
+            | WireFrameKind::Ping
+            | WireFrameKind::Pong
+            | WireFrameKind::Close => {
+                if !correlation_id.is_empty() {
                     self.send_response(JsonRpcResponse::err(
-                        RequestId::String(frame.correlation_id),
+                        RequestId::String(correlation_id),
                         error_codes::FORBIDDEN,
                         "server-outbound binary frame kind rejected from client",
                         None,
@@ -298,8 +422,14 @@ impl ConnectionSession {
                 self.server.coordinator.activate_host(
                     epoch,
                     self.connection_id.clone(),
-                    self.outbound_tx.clone(),
+                    Arc::clone(&self.outbound),
                 );
+            }
+            if !self.pending_replay.is_empty() {
+                let frames = std::mem::take(&mut self.pending_replay);
+                if let Err(busy) = self.outbound.enqueue_replayed_frames(frames) {
+                    self.outbound.notify_stream_overload(&busy);
+                }
             }
             return ConnectionDirective::Continue;
         }
@@ -313,12 +443,15 @@ impl ConnectionSession {
     async fn handle_request(&mut self, req: JsonRpcRequest) -> ConnectionDirective {
         if req.method == METHOD_INITIALIZE {
             if !matches!(self.handshake.phase(), HandshakePhase::AwaitingInitialize) {
-                self.send_response(JsonRpcResponse::err(
-                    req.id,
-                    error_codes::CONFLICT,
-                    "initialize may only be sent once per connection",
-                    None,
-                ));
+                self.send_response_with_priority(
+                    WirePriority::P0,
+                    JsonRpcResponse::err(
+                        req.id,
+                        error_codes::CONFLICT,
+                        "initialize may only be sent once per connection",
+                        None,
+                    ),
+                );
                 return ConnectionDirective::Continue;
             }
 
@@ -338,10 +471,53 @@ impl ConnectionSession {
                 return ConnectionDirective::CloseSilently;
             };
 
+            let mut resumed = false;
+            let mut replayed_frames_count = 0u32;
+            let mut pending_replay = Vec::new();
+            let mut effective_conn_id = self.connection_id.clone();
+
+            if let Some(resume_id) = init_params.resume_connection_id.as_deref() {
+                if !self.supports_binary {
+                    self.send_port_err_p0(
+                        req.id,
+                        &PortError::capability_unavailable("raw-pipe-replay"),
+                    );
+                    return ConnectionDirective::Continue;
+                }
+                let mut retained = match self.server.replays.take_for_resume(
+                    resume_id,
+                    peer.role,
+                    init_params.client_instance_id.trim(),
+                    &peer.runner_scope,
+                ) {
+                    Ok(slot) => slot,
+                    Err(err) => {
+                        self.send_port_err_p0(req.id, &err);
+                        return ConnectionDirective::Continue;
+                    }
+                };
+                let ack = init_params.last_ack_id.unwrap_or(0);
+                let frames = match retained.replay.drain_since(ack) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        self.send_port_err_p0(req.id, &err);
+                        return ConnectionDirective::Continue;
+                    }
+                };
+                effective_conn_id = resume_id.to_string();
+                replayed_frames_count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+                self.outbound
+                    .restore_replay_state(retained.next_seq_id, retained.replay);
+                pending_replay = frames;
+                resumed = true;
+            }
+
             let epoch = self.server.coordinator.allocate_epoch();
             let mut caps = vec![APP_PROTOCOL_NAME.to_string()];
             if self.supports_binary {
+                caps.push("raw-pipe-v1".to_string());
                 caps.push("binary-frames".to_string());
+                caps.push("cas-refs".to_string());
             } else {
                 caps.push("stdio-ndjson".to_string());
             }
@@ -352,32 +528,46 @@ impl ConnectionSession {
                     server_name: self.server.server_name.clone(),
                     server_version: self.server.server_version.clone(),
                     connection_epoch: epoch,
-                    assigned_connection_id: self.connection_id.clone(),
+                    assigned_connection_id: effective_conn_id.clone(),
                     capabilities: caps,
                     bound_scope: peer.runner_scope.clone(),
                 },
             ) {
-                Ok(result) => {
+                Ok(mut result) => {
+                    result.resumed = resumed;
+                    result.replayed_frames = replayed_frames_count;
+                    self.connection_id = effective_conn_id;
+                    self.client_instance_id =
+                        Some(init_params.client_instance_id.trim().to_string());
+                    self.cas_refs_enabled =
+                        init_params.capabilities.iter().any(|c| c == "cas-refs");
                     self.runner_scope = peer.runner_scope;
+                    self.pending_replay = pending_replay;
                     if peer.role == ClientRole::DesktopHost {
                         self.desktop_epoch = Some(epoch);
                     }
-                    self.send_ok(req.id, &result);
+                    if let Ok(val) = serde_json::to_value(&result) {
+                        self.outbound
+                            .enqueue_emergency_p0_json_response(&JsonRpcResponse::ok(req.id, val));
+                    }
                     ConnectionDirective::Continue
                 }
                 Err(err) => {
-                    self.send_port_err(req.id, &err);
+                    self.send_port_err_p0(req.id, &err);
                     ConnectionDirective::Continue
                 }
             }
         } else {
             let Ok(role) = self.handshake.require_ready() else {
-                self.send_response(JsonRpcResponse::err(
-                    req.id,
-                    error_codes::NOT_INITIALIZED,
-                    "connection handshake incomplete; complete initialize -> initialized first",
-                    None,
-                ));
+                self.send_response_with_priority(
+                    WirePriority::P0,
+                    JsonRpcResponse::err(
+                        req.id,
+                        error_codes::NOT_INITIALIZED,
+                        "connection handshake incomplete; complete initialize -> initialized first",
+                        None,
+                    ),
+                );
                 return ConnectionDirective::Continue;
             };
 
@@ -436,8 +626,8 @@ impl ConnectionSession {
                     return;
                 };
                 match self.server.ports.host_control.stop_daemon(parsed).await {
-                    Ok(res) => self.send_ok(id, &res),
-                    Err(err) => self.send_port_err(id, &err),
+                    Ok(res) => self.send_ok_with_priority(WirePriority::P0, id, &res),
+                    Err(err) => self.send_port_err_p0(id, &err),
                 }
             }
             METHOD_DAEMON_STATUS => {
@@ -525,8 +715,14 @@ impl ConnectionSession {
                     return;
                 }
                 let cmd = to_lody_client_command(parsed.command);
+                let reply_prio = if is_priority_p0_command(&cmd) {
+                    WirePriority::P0
+                } else {
+                    WirePriority::P1
+                };
                 match self.server.ports.client_port.execute(cmd).await {
-                    Ok(reply) => self.send_ok(
+                    Ok(reply) => self.send_ok_with_priority(
+                        reply_prio,
                         id,
                         &ClientExecuteResult {
                             reply: from_lody_client_reply(reply),
@@ -550,7 +746,7 @@ impl ConnectionSession {
                 if let Some(prev) = self.client_event_sub.take() {
                     prev.abort();
                 }
-                let tx = self.outbound_tx.clone();
+                let outbound = Arc::clone(&self.outbound);
                 let since_seq = parsed.since_seq.unwrap_or(0);
                 let filters = parsed.filter_categories;
                 let handle = tokio::spawn(async move {
@@ -579,15 +775,23 @@ impl ConnectionSession {
                                     }
                                 }
                                 if let Ok(note_val) = serde_json::to_value(dto)
-                                    && let Ok(msg) = OutboundMessage::json_notification(
-                                        &JsonRpcNotification::new(
+                                    && let Ok(bytes) =
+                                        serde_json::to_vec(&JsonRpcNotification::new(
                                             METHOD_CLIENT_EVENT,
                                             Some(note_val),
-                                        ),
-                                    )
-                                    && tx.send(msg).is_err()
+                                        ))
+                                    && let Err(busy) =
+                                        outbound.try_enqueue_message(OutboundMessageSpec {
+                                            priority: WirePriority::P1,
+                                            kind: WireFrameKind::RpcJson,
+                                            base_flags: 0,
+                                            stream_id: None,
+                                            header: None,
+                                            payload: &bytes,
+                                            record_in_replay: true,
+                                        })
                                 {
-                                    break;
+                                    outbound.notify_stream_overload(&busy);
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -608,13 +812,17 @@ impl ConnectionSession {
                 if let Some(prev) = self.client_event_sub.take() {
                     prev.abort();
                 }
-                self.send_ok(id, &ClientUnsubscribeEventsResult { unsubscribed: true });
+                self.send_ok_with_priority(
+                    WirePriority::P0,
+                    id,
+                    &ClientUnsubscribeEventsResult { unsubscribed: true },
+                );
             }
             METHOD_DOC_BRIDGE_OPEN => {
                 if !self.supports_binary {
                     self.send_port_err(
                         id,
-                        &PortError::capability_unavailable("websocket-binary-frames"),
+                        &PortError::capability_unavailable("raw-pipe-binary-frames"),
                     );
                     return;
                 }
@@ -635,21 +843,54 @@ impl ConnectionSession {
                             RequestId::Number(n) => n.to_string(),
                             RequestId::String(s) => s.clone(),
                         };
-                        let bin_frame = BinaryFrame::new(
-                            BinaryFrameKind::DocOpenSnapshot,
-                            corr,
-                            &parsed.doc_id,
-                            snapshot,
-                        );
-                        match bin_frame.encode() {
-                            Ok(encoded) => {
-                                if self
-                                    .outbound_tx
-                                    .send(OutboundMessage::Binary(encoded))
-                                    .is_err()
-                                {
+                        let enqueue_res = if self.cas_refs_enabled
+                            && byte_len >= self.server.cas_bypass_threshold_bytes
+                        {
+                            match self.server.cas.write_blob(&snapshot) {
+                                Ok(cas_ref) => {
+                                    let hdr = HybridFrameHeader {
+                                        correlation_id: Some(corr),
+                                        stream_key: Some(parsed.doc_id.clone()),
+                                        total_bytes: Some(byte_len as u64),
+                                        priority: Some(WirePriority::P2),
+                                        cas_ref: Some(cas_ref),
+                                        ..HybridFrameHeader::default()
+                                    };
+                                    self.outbound.try_enqueue_message(OutboundMessageSpec {
+                                        priority: WirePriority::P2,
+                                        kind: WireFrameKind::DocOpenSnapshot,
+                                        base_flags: WIRE_FLAG_CAS_REF,
+                                        stream_id: None,
+                                        header: Some(hdr),
+                                        payload: &[],
+                                        record_in_replay: true,
+                                    })
+                                }
+                                Err(err) => {
+                                    self.send_port_err(id, &err);
                                     return;
                                 }
+                            }
+                        } else {
+                            let hdr = HybridFrameHeader {
+                                correlation_id: Some(corr),
+                                stream_key: Some(parsed.doc_id.clone()),
+                                total_bytes: Some(byte_len as u64),
+                                priority: Some(WirePriority::P2),
+                                ..HybridFrameHeader::default()
+                            };
+                            self.outbound.try_enqueue_message(OutboundMessageSpec {
+                                priority: WirePriority::P2,
+                                kind: WireFrameKind::DocOpenSnapshot,
+                                base_flags: 0,
+                                stream_id: None,
+                                header: Some(hdr),
+                                payload: &snapshot,
+                                record_in_replay: true,
+                            })
+                        };
+                        match enqueue_res {
+                            Ok(()) => {
                                 self.send_ok(
                                     id,
                                     &DocBridgeOpenResult {
@@ -659,7 +900,17 @@ impl ConnectionSession {
                                     },
                                 );
                             }
-                            Err(err) => self.send_port_err(id, &err),
+                            Err(busy) => {
+                                self.send_response_with_priority(
+                                    WirePriority::P0,
+                                    JsonRpcResponse::err(
+                                        id,
+                                        error_codes::BUSY,
+                                        busy.to_message(),
+                                        Some(json!({ "code": "busy" })),
+                                    ),
+                                );
+                            }
                         }
                     }
                     Err(err) => self.send_port_err(id, &err),
@@ -669,7 +920,7 @@ impl ConnectionSession {
                 if !self.supports_binary {
                     self.send_port_err(
                         id,
-                        &PortError::capability_unavailable("websocket-binary-frames"),
+                        &PortError::capability_unavailable("raw-pipe-binary-frames"),
                     );
                     return;
                 }
@@ -689,7 +940,7 @@ impl ConnectionSession {
                 if !self.supports_binary {
                     self.send_port_err(
                         id,
-                        &PortError::capability_unavailable("websocket-binary-frames"),
+                        &PortError::capability_unavailable("raw-pipe-binary-frames"),
                     );
                     return;
                 }
@@ -714,21 +965,63 @@ impl ConnectionSession {
                     prev.abort();
                 }
                 let doc_id = parsed.doc_id.clone();
-                let tx = self.outbound_tx.clone();
+                let outbound = Arc::clone(&self.outbound);
+                let cas = Arc::clone(&self.server.cas);
+                let cas_enabled = self.cas_refs_enabled;
+                let cas_threshold = self.server.cas_bypass_threshold_bytes;
                 let handle = tokio::spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(bytes) => {
-                                let frame = BinaryFrame::new(
-                                    BinaryFrameKind::DocRemoteUpdate,
-                                    "",
-                                    &doc_id,
-                                    bytes,
-                                );
-                                if let Ok(encoded) = frame.encode()
-                                    && tx.send(OutboundMessage::Binary(encoded)).is_err()
-                                {
-                                    break;
+                                let prio = if bytes.len() > MAX_WIRE_FRAME_PAYLOAD_BYTES {
+                                    WirePriority::P2
+                                } else {
+                                    WirePriority::P1
+                                };
+                                let res = if cas_enabled && bytes.len() >= cas_threshold {
+                                    match cas.write_blob(&bytes) {
+                                        Ok(cas_ref) => {
+                                            let hdr = HybridFrameHeader {
+                                                stream_key: Some(doc_id.clone()),
+                                                total_bytes: Some(bytes.len() as u64),
+                                                priority: Some(prio),
+                                                cas_ref: Some(cas_ref),
+                                                ..HybridFrameHeader::default()
+                                            };
+                                            outbound.try_enqueue_message(OutboundMessageSpec {
+                                                priority: prio,
+                                                kind: WireFrameKind::DocRemoteUpdate,
+                                                base_flags: WIRE_FLAG_CAS_REF,
+                                                stream_id: None,
+                                                header: Some(hdr),
+                                                payload: &[],
+                                                record_in_replay: true,
+                                            })
+                                        }
+                                        Err(err) => {
+                                            lody_telemetry::tracing::warn!(error = %err, "CAS write failed for DocRemoteUpdate");
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    let hdr = HybridFrameHeader {
+                                        stream_key: Some(doc_id.clone()),
+                                        total_bytes: Some(bytes.len() as u64),
+                                        priority: Some(prio),
+                                        ..HybridFrameHeader::default()
+                                    };
+                                    outbound.try_enqueue_message(OutboundMessageSpec {
+                                        priority: prio,
+                                        kind: WireFrameKind::DocRemoteUpdate,
+                                        base_flags: 0,
+                                        stream_id: None,
+                                        header: Some(hdr),
+                                        payload: &bytes,
+                                        record_in_replay: true,
+                                    })
+                                };
+                                if let Err(busy) = res {
+                                    outbound.notify_stream_overload(&busy);
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -760,7 +1053,8 @@ impl ConnectionSession {
                     .close_doc(&parsed.doc_id)
                     .await
                 {
-                    Ok(()) => self.send_ok(
+                    Ok(()) => self.send_ok_with_priority(
+                        WirePriority::P0,
                         id,
                         &DocBridgeCloseResult {
                             doc_id: parsed.doc_id,
@@ -1028,14 +1322,21 @@ impl ConnectionSession {
     }
 
     fn send_ok<T: Serialize>(&self, id: RequestId, value: &T) {
+        self.send_ok_with_priority(WirePriority::P1, id, value);
+    }
+
+    fn send_ok_with_priority<T: Serialize>(
+        &self,
+        priority: WirePriority,
+        id: RequestId,
+        value: &T,
+    ) {
         match serde_json::to_value(value) {
-            Ok(v) => self.send_response(JsonRpcResponse::ok(id, v)),
-            Err(err) => self.send_response(JsonRpcResponse::err(
-                id,
-                error_codes::INTERNAL_ERROR,
-                err.to_string(),
-                None,
-            )),
+            Ok(v) => self.send_response_with_priority(priority, JsonRpcResponse::ok(id, v)),
+            Err(err) => self.send_response_with_priority(
+                priority,
+                JsonRpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+            ),
         }
     }
 
@@ -1048,18 +1349,37 @@ impl ConnectionSession {
         ));
     }
 
-    fn send_response(&self, resp: JsonRpcResponse) {
-        match OutboundMessage::json_response(&resp) {
-            Ok(msg) => {
-                if self.outbound_tx.send(msg).is_err() {
-                    lody_telemetry::tracing::debug!("connection outbound channel closed");
-                }
-            }
-            Err(err) => {
-                lody_telemetry::tracing::warn!(error = %err, "failed to serialize JsonRpcResponse");
-            }
-        }
+    fn send_port_err_p0(&self, id: RequestId, err: &PortError) {
+        self.outbound
+            .enqueue_emergency_p0_json_response(&JsonRpcResponse::err(
+                id,
+                map_port_error_code(err.kind),
+                err.message.clone(),
+                Some(json!({ "code": err.code.as_str() })),
+            ));
     }
+
+    fn send_response(&self, resp: JsonRpcResponse) {
+        self.send_response_with_priority(WirePriority::P1, resp);
+    }
+
+    fn send_response_with_priority(&self, priority: WirePriority, resp: JsonRpcResponse) {
+        self.outbound.enqueue_json_response(priority, &resp);
+    }
+}
+
+fn is_priority_p0_command(cmd: &lody_client::ClientCommand) -> bool {
+    let action = match cmd {
+        lody_client::ClientCommand::Session { action, .. }
+        | lody_client::ClientCommand::Automation { action, .. }
+        | lody_client::ClientCommand::Extended { action, .. } => action.as_str(),
+        _ => return false,
+    };
+    let lower = action.trim().to_ascii_lowercase();
+    lower.contains("cancel")
+        || lower.contains("stop")
+        || lower.contains("abort")
+        || lower.contains("interrupt")
 }
 
 impl Drop for ConnectionSession {

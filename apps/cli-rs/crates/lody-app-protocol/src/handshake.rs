@@ -65,6 +65,12 @@ pub struct InitializeParams {
     pub client_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_version: Option<String>,
+    /// Optional previous `assigned_connection_id` for lossless `seq_id`/`ack_id` reconnect replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_connection_id: Option<String>,
+    /// Optional last processed `seq_id` acknowledged by the client upon reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_id: Option<u32>,
 }
 
 /// Backwards-compatible type alias for [`InitializeParams`].
@@ -85,6 +91,12 @@ pub struct InitializeResult {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_scope: Option<RunnerInvocationScope>,
+    /// `true` when this connection successfully resumed an existing replay slot.
+    #[serde(default)]
+    pub resumed: bool,
+    /// Number of unacknowledged frames queued for replay right after `initialized`.
+    #[serde(default)]
+    pub replayed_frames: u32,
 }
 
 /// Step 3 (client -> server notification): completes the mandatory 3-step handshake.
@@ -248,6 +260,8 @@ impl HandshakeState {
             assigned_connection_id: info.assigned_connection_id,
             capabilities: info.capabilities,
             bound_scope: info.bound_scope,
+            resumed: false,
+            replayed_frames: 0,
         })
     }
 

@@ -1,15 +1,17 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
+use lody_app_protocol::APP_PROTOCOL_VERSION;
 use lody_app_server::cli::{AppServerCli, AppServerCommand};
 use lody_app_server::transport::{
-    ListenTarget, start_named_pipe_websocket_server, start_uds_websocket_server,
+    AppServerEndpointMetadata, ListenTarget, start_named_pipe_server, start_uds_server,
 };
 use lody_app_server::{build_default_server_state, run_generate_json_schema, run_generate_ts};
 use lody_env::{AppServerEnv, HostEnv};
 use lody_ports::IdGeneratorPort;
 use lody_runtime::{SystemClock, SystemIdGenerator};
 use lody_telemetry::{TelemetryConfig, init_telemetry};
+use sha2::{Digest, Sha256};
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,7 +19,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn default_socket_path(data_dir: &std::path::Path) -> PathBuf {
-    data_dir.join("run").join("app-server.sock")
+    let candidate = data_dir.join("run").join("app-server.sock");
+    #[cfg(unix)]
+    {
+        if candidate.as_os_str().as_encoded_bytes().len()
+            < lody_app_server::transport::max_sun_path_bytes()
+        {
+            return candidate;
+        }
+        let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
+        let short_dir = std::env::temp_dir().join(format!("lody-{}", &digest[..12]));
+        short_dir.join("app.sock")
+    }
+    #[cfg(not(unix))]
+    candidate
 }
 
 fn read_host_secret_from_stdin() -> Result<String, String> {
@@ -127,6 +142,7 @@ async fn main() -> ExitCode {
             };
 
             let effective_runner = runner_token.or(app_env.runner_token);
+            let descriptor_dir = effective_data_dir.clone();
             let state = match build_default_server_state(
                 effective_data_dir,
                 host_secret,
@@ -142,6 +158,7 @@ async fn main() -> ExitCode {
                 }
             };
 
+            let pid = std::process::id();
             match target {
                 ListenTarget::Stdio => {
                     if let Err(err) = lody_app_server::transport::serve_stdio(state).await {
@@ -151,38 +168,68 @@ async fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 ListenTarget::UnixSocket(path) => {
-                    let server = match start_uds_websocket_server(&path, state) {
+                    let server = match start_uds_server(&path, state) {
                         Ok(s) => s,
                         Err(err) => {
-                            eprintln!("failed to start UDS WebSocket server: {err}");
+                            eprintln!("failed to start UDS raw pipe server: {err}");
                             return ExitCode::FAILURE;
                         }
                     };
+                    let meta = AppServerEndpointMetadata {
+                        pid,
+                        endpoint: server.endpoint.to_endpoint_uri(),
+                        protocol_version: APP_PROTOCOL_VERSION,
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        transport: "raw-pipe-v1".to_string(),
+                    };
+                    if let Err(err) =
+                        AppServerEndpointMetadata::write_atomic(&descriptor_dir, &meta)
+                    {
+                        eprintln!("failed to write app-server.json: {err}");
+                        server.shutdown().await;
+                        return ExitCode::FAILURE;
+                    }
                     lody_telemetry::tracing::info!(
                         socket = %path.display(),
-                        "lody-app-server listening over Unix Domain Socket WebSocket"
+                        "lody-app-server listening over raw Unix Domain Socket"
                     );
                     if let Err(err) = tokio::signal::ctrl_c().await {
                         lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
                     }
+                    AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
                     server.shutdown().await;
                     ExitCode::SUCCESS
                 }
                 ListenTarget::NamedPipe(pipe_name) => {
-                    let server = match start_named_pipe_websocket_server(&pipe_name, state) {
+                    let server = match start_named_pipe_server(&pipe_name, state) {
                         Ok(s) => s,
                         Err(err) => {
-                            eprintln!("failed to start Named Pipe WebSocket server: {err}");
+                            eprintln!("failed to start Named Pipe raw server: {err}");
                             return ExitCode::FAILURE;
                         }
                     };
+                    let meta = AppServerEndpointMetadata {
+                        pid,
+                        endpoint: server.endpoint.to_endpoint_uri(),
+                        protocol_version: APP_PROTOCOL_VERSION,
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        transport: "raw-pipe-v1".to_string(),
+                    };
+                    if let Err(err) =
+                        AppServerEndpointMetadata::write_atomic(&descriptor_dir, &meta)
+                    {
+                        eprintln!("failed to write app-server.json: {err}");
+                        server.shutdown().await;
+                        return ExitCode::FAILURE;
+                    }
                     lody_telemetry::tracing::info!(
                         pipe = %pipe_name,
-                        "lody-app-server listening over Windows Named Pipe WebSocket"
+                        "lody-app-server listening over raw Windows Named Pipe"
                     );
                     if let Err(err) = tokio::signal::ctrl_c().await {
                         lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
                     }
+                    AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
                     server.shutdown().await;
                     ExitCode::SUCCESS
                 }
