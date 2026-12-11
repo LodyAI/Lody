@@ -27,11 +27,12 @@ use lody_app_protocol::{
     METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
     METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
     METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
-    McpCallToolParams, McpListToolsParams, PreviewEndpointReportParams,
-    PreviewEndpointRevokeParams, PreviewEndpointStatusParams, ProfileSwitchParams,
-    ReassembledWireMessage, RequestId, RunnerInvocationScope, RunnerMintTokenParams,
-    RunnerMintTokenResult, ServerHandshakeInfo, SessionCallToolParams, UiMintTokenParams,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
+    METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams, McpListToolsParams,
+    PreviewEndpointReportParams, PreviewEndpointRevokeParams, PreviewEndpointStatusParams,
+    ProfileSwitchParams, ReassembledWireMessage, RequestId, RunnerInvocationScope,
+    RunnerMintTokenParams, RunnerMintTokenResult, ServerHandshakeInfo, ServerShutdownDisposition,
+    ServerShutdownParams, ServerShutdownResult, SessionCallToolParams, UiMintTokenParams,
     UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrame, WireFrameKind, WirePriority,
     authorize_agent_runner_machine_rpc, authorize_role_method, authorize_ui_client_command,
     authorize_wire_frame, error_codes, normalize_method_name,
@@ -42,7 +43,75 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+/// Level-triggered shutdown coordinator shared across `AppServerState`, listeners, and `main`.
+#[derive(Debug)]
+pub struct ShutdownCoordinator {
+    shutdown_started: AtomicBool,
+    accept_stop_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<Option<ServerShutdownParams>>,
+}
+
+impl Default for ShutdownCoordinator {
+    fn default() -> Self {
+        let (accept_stop_tx, _) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(None);
+        Self {
+            shutdown_started: AtomicBool::new(false),
+            accept_stop_tx,
+            shutdown_tx,
+        }
+    }
+}
+
+impl ShutdownCoordinator {
+    /// Claims the one-shot shutdown transition, returning `true` for the first caller.
+    pub fn begin_shutdown_once(&self) -> bool {
+        !self.shutdown_started.swap(true, Ordering::SeqCst)
+    }
+
+    /// Stops listener `accept()` loops immediately while active connections flush `Ack`.
+    pub fn stop_accepting(&self) {
+        if self.accept_stop_tx.send(true).is_err() {
+            lody_telemetry::tracing::debug!("accept_stop receiver already dropped");
+        }
+    }
+
+    /// Waits until `stop_accepting()` has been triggered.
+    pub async fn wait_stop_accepting(&self) {
+        let mut rx = self.accept_stop_tx.subscribe();
+        if rx.wait_for(|stopped| *stopped).await.is_err() {
+            lody_telemetry::tracing::debug!("accept_stop sender dropped");
+        }
+    }
+
+    /// Signals full server shutdown (socket cleanup, lock release, `serve` loop exit).
+    pub fn trigger_shutdown(&self, params: ServerShutdownParams) {
+        if self.accept_stop_tx.send(true).is_err() {
+            lody_telemetry::tracing::debug!("accept_stop receiver already dropped");
+        }
+        if self.shutdown_tx.send(Some(params)).is_err() {
+            lody_telemetry::tracing::debug!("shutdown receiver already dropped");
+        }
+    }
+
+    /// Returns the captured `server/shutdown` parameters once shutdown has been triggered.
+    pub fn shutdown_params(&self) -> Option<ServerShutdownParams> {
+        self.shutdown_tx.borrow().clone()
+    }
+
+    /// Waits until `trigger_shutdown()` has been called and returns the shutdown parameters.
+    pub async fn wait_for_shutdown(&self) -> Option<ServerShutdownParams> {
+        let mut rx = self.shutdown_tx.subscribe();
+        if let Ok(guard) = rx.wait_for(|v| v.is_some()).await {
+            return guard.clone();
+        }
+        None
+    }
+}
 
 /// Shared server-wide state injected into every transport connection.
 pub struct AppServerState {
@@ -56,6 +125,7 @@ pub struct AppServerState {
     pub replays: Arc<ReplayRegistry>,
     pub outbound_config: OutboundQueueConfig,
     pub cas_bypass_threshold_bytes: usize,
+    pub shutdown: ShutdownCoordinator,
 }
 
 /// Control directive returned to the transport loop after processing a frame.
@@ -637,7 +707,13 @@ impl ConnectionSession {
                     .start_daemon(parsed, epoch)
                     .await
                 {
-                    Ok(res) => self.send_ok(id, &res),
+                    Ok(mut res) => {
+                        res.active_agent_turns =
+                            self.server.agent_subsystem.active_agent_turns().await;
+                        res.server_version = self.server.server_version.clone();
+                        res.protocol_version = APP_PROTOCOL_VERSION;
+                        self.send_ok(id, &res);
+                    }
                     Err(err) => self.send_port_err(id, &err),
                 }
             }
@@ -660,8 +736,68 @@ impl ConnectionSession {
             }
             METHOD_DAEMON_STATUS => {
                 match self.server.ports.host_control.daemon_status(epoch).await {
-                    Ok(res) => self.send_ok(id, &res),
+                    Ok(mut res) => {
+                        res.active_agent_turns =
+                            self.server.agent_subsystem.active_agent_turns().await;
+                        res.server_version = self.server.server_version.clone();
+                        res.protocol_version = APP_PROTOCOL_VERSION;
+                        self.send_ok(id, &res);
+                    }
                     Err(err) => self.send_port_err(id, &err),
+                }
+            }
+            METHOD_SERVER_SHUTDOWN => {
+                let Ok(parsed) = parse_params::<ServerShutdownParams>(&id, params, self) else {
+                    return;
+                };
+                let active_turns = self.server.agent_subsystem.active_agent_turns().await;
+                if active_turns > 0 && !parsed.force {
+                    self.send_ok_with_priority(
+                        WirePriority::P0,
+                        id,
+                        &ServerShutdownResult {
+                            disposition: ServerShutdownDisposition::Busy,
+                            accepted: false,
+                            shutting_down: false,
+                            active_agent_turns: active_turns,
+                            reason: parsed.reason,
+                            message: Some(format!(
+                                "refusing server shutdown while {active_turns} agent turn(s) are active; pass force=true to override"
+                            )),
+                        },
+                    );
+                    return;
+                }
+
+                let ack = ServerShutdownResult {
+                    disposition: ServerShutdownDisposition::Ack,
+                    accepted: true,
+                    shutting_down: true,
+                    active_agent_turns: active_turns,
+                    reason: parsed.reason,
+                    message: Some("server shutdown acknowledged".to_string()),
+                };
+                self.graceful_closed = true;
+                self.server.replays.discard(&self.connection_id);
+                self.send_ok_with_priority(WirePriority::P0, id, &ack);
+
+                if self.server.shutdown.begin_shutdown_once() {
+                    self.server.shutdown.stop_accepting();
+                    let mut flush_rx = self
+                        .outbound
+                        .enqueue_close_with_flush_signal(Some("server_shutdown".to_string()));
+                    let server = Arc::clone(&self.server);
+                    tokio::spawn(async move {
+                        if flush_rx.wait_for(|flushed| *flushed).await.is_err() {
+                            lody_telemetry::tracing::debug!(
+                                "shutdown flush sender dropped; proceeding with shutdown"
+                            );
+                        }
+                        server.shutdown.trigger_shutdown(parsed);
+                    });
+                } else {
+                    self.outbound
+                        .enqueue_close(Some("server_shutdown".to_string()));
                 }
             }
             METHOD_AGENT_SUBSYSTEM_ENABLE => {

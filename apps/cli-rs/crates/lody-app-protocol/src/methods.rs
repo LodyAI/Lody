@@ -22,6 +22,9 @@ pub const METHOD_PROFILE_SWITCH: &str = "profile/switch";
 pub const METHOD_DAEMON_START: &str = "daemon/start";
 pub const METHOD_DAEMON_STOP: &str = "daemon/stop";
 pub const METHOD_DAEMON_STATUS: &str = "daemon/status";
+pub const METHOD_DAEMON_STATUS_ALIAS: &str = "daemon.status";
+pub const METHOD_SERVER_SHUTDOWN: &str = "server/shutdown";
+pub const METHOD_SERVER_SHUTDOWN_ALIAS: &str = "server.shutdown";
 pub const METHOD_UI_MINT_TOKEN: &str = "ui/mint-token";
 pub const METHOD_RUNNER_MINT_TOKEN: &str = "runner/mint-token";
 
@@ -146,6 +149,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "DaemonStatusParams",
         result_type: Some("DaemonStatusResult"),
         summary: "Query current server and daemon runtime status (DesktopHost only).",
+    },
+    MethodDescriptor {
+        method: METHOD_SERVER_SHUTDOWN,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "ServerShutdownParams",
+        result_type: Some("ServerShutdownResult"),
+        summary: "Gracefully drain and shut down the app-server process (DesktopHost only).",
     },
     MethodDescriptor {
         method: METHOD_UI_MINT_TOKEN,
@@ -490,6 +501,57 @@ pub struct DaemonStatusResult {
     pub active_workspace_id: Option<WorkspaceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub active_agent_turns: u32,
+    #[serde(default)]
+    pub server_version: String,
+    #[serde(default)]
+    pub protocol_version: u32,
+}
+
+/// Reason for a `server/shutdown` (`server.shutdown`) request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerShutdownReason {
+    UpgradeHandoff,
+    UserExit,
+    HostRestart,
+}
+
+/// `server/shutdown` (`server.shutdown`) request parameters (`DesktopHost` only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerShutdownParams {
+    pub reason: ServerShutdownReason,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(
+        default,
+        alias = "drain_timeout_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drain_timeout_ms: Option<u64>,
+}
+
+/// Disposition of a `server/shutdown` (`server.shutdown`) request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerShutdownDisposition {
+    Ack,
+    Busy,
+}
+
+/// `server/shutdown` (`server.shutdown`) structured response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerShutdownResult {
+    pub disposition: ServerShutdownDisposition,
+    pub accepted: bool,
+    pub shutting_down: bool,
+    pub active_agent_turns: u32,
+    pub reason: ServerShutdownReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// `ui/mint-token` request parameters.
@@ -1036,9 +1098,11 @@ pub fn is_e2ee_local_only_method(method: &str) -> bool {
         || lower.starts_with("recovery/")
 }
 
-/// Normalizes hyphenated preview endpoint aliases onto canonical slash names.
+/// Normalizes hyphenated/dotted protocol aliases onto canonical slash names.
 pub fn normalize_method_name(method: &str) -> &str {
     match method {
+        METHOD_DAEMON_STATUS_ALIAS => METHOD_DAEMON_STATUS,
+        METHOD_SERVER_SHUTDOWN_ALIAS => METHOD_SERVER_SHUTDOWN,
         METHOD_PREVIEW_ENDPOINT_REPORT_ALIAS => METHOD_PREVIEW_ENDPOINT_REPORT,
         METHOD_PREVIEW_ENDPOINT_STATUS_ALIAS => METHOD_PREVIEW_ENDPOINT_STATUS,
         METHOD_PREVIEW_ENDPOINT_REVOKE_ALIAS => METHOD_PREVIEW_ENDPOINT_REVOKE,
@@ -1072,6 +1136,7 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
                 | METHOD_DAEMON_START
                 | METHOD_DAEMON_STOP
                 | METHOD_DAEMON_STATUS
+                | METHOD_SERVER_SHUTDOWN
                 | METHOD_UI_MINT_TOKEN
                 | METHOD_RUNNER_MINT_TOKEN
         ),
@@ -1167,7 +1232,14 @@ pub fn authorize_ui_client_command(command: &ClientCommandDto) -> PortResult<()>
             let ns = namespace.trim().to_ascii_lowercase();
             if matches!(
                 ns.as_str(),
-                "e2ee_local_only" | "custody" | "host" | "mcp" | "runner" | "daemon" | "profile"
+                "e2ee_local_only"
+                    | "custody"
+                    | "host"
+                    | "mcp"
+                    | "runner"
+                    | "daemon"
+                    | "server"
+                    | "profile"
             ) {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
@@ -1207,6 +1279,9 @@ pub fn authorize_agent_runner_machine_rpc(sub_method: &str) -> PortResult<()> {
         || lower.starts_with("host/")
         || lower.starts_with("profile/")
         || lower.starts_with("daemon/")
+        || lower.starts_with("daemon.")
+        || lower.starts_with("server/")
+        || lower.starts_with("server.")
         || lower.starts_with("ui/")
         || lower.starts_with("client/")
         || lower.starts_with("doc-bridge/")

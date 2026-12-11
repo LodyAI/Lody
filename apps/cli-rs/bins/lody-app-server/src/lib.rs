@@ -8,10 +8,20 @@ pub mod assembly;
 pub mod auth;
 pub mod cas;
 pub mod cli;
+pub mod lock;
 pub mod ports;
 pub mod queue;
 pub mod router;
 pub mod transport;
+
+/// Compile-time server version string aligned with `CARGO_PKG_VERSION` or optional build env override.
+pub const APP_SERVER_VERSION: &str = match option_env!("LODY_APP_SERVER_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => match option_env!("LODY_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    },
+};
 
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
@@ -19,7 +29,7 @@ use crate::ports::{
     AppServerPorts, DefaultHostControlPort, StubAgentRunnerPort, StubLodyClientPort,
 };
 use crate::queue::{OutboundQueueConfig, ReplayRegistry};
-use crate::router::AppServerState;
+use crate::router::{AppServerState, ShutdownCoordinator};
 pub use assembly::{
     AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
     AgentSubsystemStatusResult, AppServerAssemblyConfig, AssembledLodyClientPort,
@@ -70,7 +80,7 @@ pub fn negotiate_handshake(
         request,
         ServerHandshakeInfo {
             server_name: "lody-app-server".to_string(),
-            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            server_version: APP_SERVER_VERSION.to_string(),
             connection_epoch,
             assigned_connection_id: connection_id.to_string(),
             capabilities: vec![APP_PROTOCOL_NAME.to_string()],
@@ -147,7 +157,7 @@ pub fn build_server_state_with_data_dir_and_ports(
     let agent_subsystem = Arc::new(AgentSubsystemController::stub(true));
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
-        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        server_version: APP_SERVER_VERSION.to_string(),
         tokens,
         coordinator,
         ports,
@@ -156,6 +166,7 @@ pub fn build_server_state_with_data_dir_and_ports(
         replays,
         outbound_config: OutboundQueueConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
+        shutdown: ShutdownCoordinator::default(),
     }))
 }
 

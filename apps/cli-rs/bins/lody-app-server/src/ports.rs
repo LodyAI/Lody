@@ -697,6 +697,9 @@ impl HostControlPort for DefaultHostControlPort {
             active_server_id: Some(active_server_id),
             active_workspace_id: params.workspace_id,
             pid: Some(std::process::id()),
+            active_agent_turns: 0,
+            server_version: crate::APP_SERVER_VERSION.to_string(),
+            protocol_version: lody_app_protocol::APP_PROTOCOL_VERSION,
         })
     }
 
@@ -722,6 +725,9 @@ impl HostControlPort for DefaultHostControlPort {
             active_server_id: Some(guard.active_server_id.clone()),
             active_workspace_id: guard.active_workspace_id.clone(),
             pid: Some(std::process::id()),
+            active_agent_turns: 0,
+            server_version: crate::APP_SERVER_VERSION.to_string(),
+            protocol_version: lody_app_protocol::APP_PROTOCOL_VERSION,
         })
     }
 }

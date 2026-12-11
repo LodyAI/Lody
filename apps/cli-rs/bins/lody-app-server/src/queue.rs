@@ -8,7 +8,8 @@ use lody_ports::{PortError, PortErrorKind, PortResult};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
-use tokio::sync::Notify;
+use std::sync::Arc;
+use tokio::sync::{Notify, watch};
 
 /// Maximum retained disconnect-replay sessions kept in memory per server instance.
 pub const MAX_RETAINED_REPLAY_SESSIONS: usize = 64;
@@ -63,15 +64,47 @@ impl OutboundBusyError {
     }
 }
 
+/// Level-triggered signal notified when an outbound `Close` frame is flushed or dropped.
+#[derive(Debug)]
+pub struct FlushSignal {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl FlushSignal {
+    /// Creates a new `(FlushSignal, watch::Receiver<bool>)` pair.
+    pub fn pair() -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx: Arc::new(tx) }, rx)
+    }
+
+    /// Marks the flush completed immediately.
+    pub fn mark_flushed(self) {
+        if self.tx.send(true).is_err() {
+            lody_telemetry::tracing::debug!("outbound flush receiver already dropped");
+        }
+    }
+}
+
+impl Drop for FlushSignal {
+    fn drop(&mut self) {
+        if self.tx.send(true).is_err() {
+            lody_telemetry::tracing::debug!("outbound flush receiver already dropped");
+        }
+    }
+}
+
 /// Action consumed by the raw-pipe or NDJSON writer loop.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum QueuedOutboundAction {
     /// One `<= 64 KiB` 18-byte hybrid wire frame (with its serialized JSON-RPC or raw binary payload).
     Wire(Box<WireFrame>),
     /// Graceful `DesktopHost` epoch preemption notification followed by explicit close.
     GracefulPreempt(HostPreemptedNotification),
     /// Explicit graceful close frame (for raw pipe transport).
-    Close(Option<String>),
+    Close {
+        reason: Option<String>,
+        flushed: Option<FlushSignal>,
+    },
 }
 
 /// Parameters for enqueuing a logical outbound message into [`OutboundQueue`].
@@ -653,15 +686,27 @@ impl OutboundQueue {
 
     /// Enqueues a `P0` explicit close action and marks the queue closed to new non-P0 writes.
     pub fn enqueue_close(&self, reason: Option<String>) {
+        self.enqueue_close_internal(reason, None);
+    }
+
+    /// Enqueues a `P0` explicit close action and returns a receiver triggered after flush/drop.
+    pub fn enqueue_close_with_flush_signal(&self, reason: Option<String>) -> watch::Receiver<bool> {
+        let (signal, rx) = FlushSignal::pair();
+        self.enqueue_close_internal(reason, Some(signal));
+        rx
+    }
+
+    fn enqueue_close_internal(&self, reason: Option<String>, flushed: Option<FlushSignal>) {
         let mut st = self.state.lock();
         if st.closed {
+            drop(flushed);
             return;
         }
         st.closed = true;
         st.push_entry(
             WirePriority::P0,
             QueueEntry {
-                action: QueuedOutboundAction::Close(reason),
+                action: QueuedOutboundAction::Close { reason, flushed },
                 wire_bytes: WIRE_FRAME_HEADER_BYTES,
             },
         );

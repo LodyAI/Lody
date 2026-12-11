@@ -119,6 +119,17 @@ impl LoroSessionRunner {
         *self.roost_mutated.write() = Some(cb);
     }
 
+    pub(crate) fn active_session_ids(&self) -> Vec<String> {
+        let map = self.slots.lock();
+        let mut active = Vec::new();
+        for ((_, sid), slot) in &*map {
+            if slot.lock().fsm.is_busy() {
+                active.push(sid.clone());
+            }
+        }
+        active
+    }
+
     fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
         self.rpc_pending_turns
             .lock()

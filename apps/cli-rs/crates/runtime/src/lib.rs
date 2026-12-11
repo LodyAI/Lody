@@ -2233,6 +2233,24 @@ impl DaemonRuntime {
         }
     }
 
+    /// Returns the number of currently active agent turns across SQLite actors and Loro runners.
+    pub async fn active_agent_turns(&self) -> u32 {
+        let mut active_sessions = std::collections::BTreeSet::new();
+        if let Some(runner) = &self.loro_runner {
+            active_sessions.extend(runner.active_session_ids());
+        }
+        let handles = self.workspaces.read().all_sessions();
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        for (sid, handle) in handles {
+            if let Ok((phase, live_out_of_turn)) = handle.inspect_status(now_ms).await
+                && (!matches!(phase, SessionPhase::Idle { .. }) || live_out_of_turn)
+            {
+                active_sessions.insert(sid.0);
+            }
+        }
+        u32::try_from(active_sessions.len()).unwrap_or(u32::MAX)
+    }
+
     fn query_sync(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
         enforce_query_policy(caller, &query)?;
 

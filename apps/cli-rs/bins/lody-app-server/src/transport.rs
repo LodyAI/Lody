@@ -1,3 +1,4 @@
+use crate::lock::{ExclusiveFileLock, ensure_private_dir, socket_lock_path};
 use crate::queue::{OutboundQueue, QueuedOutboundAction};
 use crate::router::{AppServerState, ConnectionDirective, ConnectionSession};
 use lody_app_protocol::{
@@ -105,6 +106,12 @@ impl AppServerEndpointMetadata {
     /// Returns `<data_dir>/run/app-server.json`.
     pub fn file_path(data_dir: &Path) -> PathBuf {
         data_dir.join("run").join("app-server.json")
+    }
+
+    /// Reads and parses `<data_dir>/run/app-server.json` if present and valid.
+    pub fn read(data_dir: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(Self::file_path(data_dir)).ok()?;
+        serde_json::from_str::<Self>(&raw).ok()
     }
 
     /// Atomically writes `app-server.json` with `0700` `run/` directory and `0600` file permissions.
@@ -215,28 +222,15 @@ impl RunningAppServer {
             lody_telemetry::tracing::debug!(error = %err, "app-server listener task join failed");
         }
     }
-}
 
-fn ensure_private_dir(dir: &Path) -> PortResult<()> {
-    fs::create_dir_all(dir).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("failed to create dir {}: {e}", dir.display()),
-            e,
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!("failed to chmod 0700 {}: {e}", dir.display()),
-                e,
-            )
-        })?;
+    /// Waits for the server listener to exit naturally (e.g. after `server/shutdown` RPC).
+    pub async fn wait_for_exit(self) {
+        let keep_tx = self.shutdown_tx;
+        if let Err(err) = self.join_handle.await {
+            lody_telemetry::tracing::debug!(error = %err, "app-server listener task join failed");
+        }
+        drop(keep_tx);
     }
-    Ok(())
 }
 
 /// Returns the maximum `sockaddr_un.sun_path` buffer size on the current Unix target.
@@ -252,108 +246,6 @@ pub const fn max_sun_path_bytes() -> usize {
         104
     } else {
         108
-    }
-}
-
-#[cfg(unix)]
-fn socket_lock_path(socket_path: &Path) -> PathBuf {
-    let mut os = socket_path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
-}
-
-#[cfg(unix)]
-struct HeldSocketLock {
-    release_tx: Option<std::sync::mpsc::Sender<()>>,
-    holder: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl HeldSocketLock {
-    fn try_acquire(lock_path: &Path) -> PortResult<Option<Self>> {
-        use std::io::ErrorKind;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::sync::mpsc;
-
-        let path_owned = lock_path.to_path_buf();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<bool, String>>(1);
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-
-        let holder = std::thread::spawn(move || {
-            let file = match OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&path_owned)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    if let Err(send_err) = ready_tx.send(Err(e.to_string())) {
-                        lody_telemetry::tracing::debug!(error = %send_err, "lock ready send failed");
-                    }
-                    return;
-                }
-            };
-            let mut lock = fd_lock::RwLock::new(file);
-            match lock.try_write() {
-                Ok(_guard) => {
-                    if ready_tx.send(Ok(true)).is_ok()
-                        && let Err(recv_err) = release_rx.recv()
-                    {
-                        lody_telemetry::tracing::debug!(error = %recv_err, "socket lock released");
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    if let Err(send_err) = ready_tx.send(Ok(false)) {
-                        lody_telemetry::tracing::debug!(error = %send_err, "lock busy send failed");
-                    }
-                }
-                Err(err) => {
-                    if let Err(send_err) = ready_tx.send(Err(err.to_string())) {
-                        lody_telemetry::tracing::debug!(error = %send_err, "lock err send failed");
-                    }
-                }
-            }
-        });
-
-        match ready_rx.recv() {
-            Ok(Ok(true)) => Ok(Some(Self {
-                release_tx: Some(release_tx),
-                holder: Some(holder),
-            })),
-            Ok(Ok(false)) => {
-                if holder.join().is_err() {
-                    lody_telemetry::tracing::warn!("socket lock holder thread panicked");
-                }
-                Ok(None)
-            }
-            Ok(Err(msg)) => {
-                if holder.join().is_err() {
-                    lody_telemetry::tracing::warn!("socket lock holder thread panicked");
-                }
-                Err(PortError::new(PortErrorKind::Internal, msg))
-            }
-            Err(err) => {
-                if holder.join().is_err() {
-                    lody_telemetry::tracing::warn!("socket lock holder thread panicked");
-                }
-                Err(PortError::new(PortErrorKind::Internal, err.to_string()))
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for HeldSocketLock {
-    fn drop(&mut self) {
-        drop(self.release_tx.take());
-        if let Some(handle) = self.holder.take()
-            && handle.join().is_err()
-        {
-            lody_telemetry::tracing::warn!("socket lock holder thread panicked during drop");
-        }
     }
 }
 
@@ -384,7 +276,7 @@ pub fn start_uds_server(
 
     // Lockfile-first takeover: never unlink an active instance's socket.
     let lock_path = socket_lock_path(socket_path);
-    let Some(socket_lock) = HeldSocketLock::try_acquire(&lock_path)? else {
+    let Some(socket_lock) = ExclusiveFileLock::try_acquire(&lock_path)? else {
         return Err(PortError::new(
             PortErrorKind::Conflict,
             format!(
@@ -436,14 +328,22 @@ pub fn start_uds_server(
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let owned_path = socket_path.to_path_buf();
+    let accept_state = Arc::clone(&state);
     let join_handle = tokio::spawn(async move {
         let _held_lock = socket_lock;
-        loop {
+        let mut listener = Some(listener);
+        let mut manual_shutdown = false;
+        while let Some(active_listener) = listener.as_ref() {
             tokio::select! {
                 _ = &mut shutdown_rx => {
+                    manual_shutdown = true;
                     break;
                 }
-                accepted = listener.accept() => {
+                _ = accept_state.shutdown.wait_stop_accepting() => {
+                    listener = None;
+                    break;
+                }
+                accepted = active_listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
                             match stream.peer_cred() {
@@ -480,6 +380,13 @@ pub fn start_uds_server(
                         }
                     }
                 }
+            }
+        }
+        drop(listener);
+        if !manual_shutdown {
+            tokio::select! {
+                _ = &mut shutdown_rx => {}
+                _ = accept_state.shutdown.wait_for_shutdown() => {}
             }
         }
         if fs::symlink_metadata(&owned_path).is_ok()
@@ -542,14 +449,21 @@ pub fn start_named_pipe_server(
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let pipe_owned = pipe_name.to_string();
+    let accept_state = Arc::clone(&state);
     let join_handle = tokio::spawn(async move {
-        let mut current = first_server;
-        loop {
+        let mut current = Some(first_server);
+        let mut manual_shutdown = false;
+        while let Some(active_pipe) = current.as_ref() {
             tokio::select! {
                 _ = &mut shutdown_rx => {
+                    manual_shutdown = true;
                     break;
                 }
-                res = current.connect() => {
+                _ = accept_state.shutdown.wait_stop_accepting() => {
+                    current = None;
+                    break;
+                }
+                res = active_pipe.connect() => {
                     if let Err(err) = res {
                         lody_telemetry::tracing::warn!(error = %err, "named pipe connect failed");
                         break;
@@ -568,15 +482,24 @@ pub fn start_named_pipe_server(
                             }
                         }
                     };
-                    let connected = std::mem::replace(&mut current, next);
-                    let st = Arc::clone(&state);
-                    let conn_id = st.ports.ids.next_prefixed("pipe");
-                    tokio::spawn(async move {
-                        if let Err(err) = serve_raw_pipe_stream(connected, st, conn_id).await {
-                            lody_telemetry::tracing::debug!(error = %err, "Named Pipe connection ended");
-                        }
-                    });
+                    if let Some(connected) = current.replace(next) {
+                        let st = Arc::clone(&state);
+                        let conn_id = st.ports.ids.next_prefixed("pipe");
+                        tokio::spawn(async move {
+                            if let Err(err) = serve_raw_pipe_stream(connected, st, conn_id).await {
+                                lody_telemetry::tracing::debug!(error = %err, "Named Pipe connection ended");
+                            }
+                        });
+                    }
                 }
+            }
+        }
+        drop(current);
+        drop(standby);
+        if !manual_shutdown {
+            tokio::select! {
+                _ = &mut shutdown_rx => {}
+                _ = accept_state.shutdown.wait_for_shutdown() => {}
             }
         }
     });
@@ -676,7 +599,7 @@ where
                     }
                     break;
                 }
-                QueuedOutboundAction::Close(reason) => {
+                QueuedOutboundAction::Close { reason, flushed } => {
                     if let Ok(close_frame) = WireFrame::control(
                         WireFrameKind::Close,
                         latest_ack_id,
@@ -687,10 +610,14 @@ where
                     ) && let Ok(encoded) = close_frame.encode()
                         && writer.write_all(&encoded).await.is_err()
                     {
+                        drop(flushed);
                         break;
                     }
                     if let Err(err) = writer.flush().await {
                         lody_telemetry::tracing::debug!(error = %err, "flush during explicit close");
+                    }
+                    if let Some(signal) = flushed {
+                        signal.mark_flushed();
                     }
                     break;
                 }
@@ -822,7 +749,10 @@ where
                         }
                         break;
                     }
-                    QueuedOutboundAction::Close(_) => {
+                    QueuedOutboundAction::Close { flushed, .. } => {
+                        if let Some(signal) = flushed {
+                            signal.mark_flushed();
+                        }
                         break;
                     }
                 }
