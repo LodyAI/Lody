@@ -1,10 +1,18 @@
 import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
-import { hasUnseenFailedLatestTurn, resolveSessionPrimaryPullRequest } from '@lody/shared';
-import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
+import {
+  getEffectiveSessionLastMessageAt,
+  sessionHasUnreadMessages,
+} from '@/lib/session-read-receipt';
+import {
+  getServerNow,
+  hasUnseenFailedLatestTurn,
+  resolveSessionPrimaryPullRequest,
+} from '@lody/shared';
 import type {
   LocalProjectHistoryProvider,
   MachineId,
   PrStatus,
+  SessionId,
   SessionPullRequestCiState,
   SessionPullRequestReadiness,
   SessionMeta,
@@ -205,8 +213,9 @@ export type EffectiveSessionActivitySummary = {
 
 export function getEffectiveSessionActivitySummary(
   session: SessionMeta,
-  childSessionsByParent?: Map<string, SessionMeta[]>,
-  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>
+  childSessionsByParent?: ReadonlyMap<string, readonly SessionMeta[]>,
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>,
+  nowMs: number = getServerNow()
 ): EffectiveSessionActivitySummary {
   const liveStatus = liveSessionStatuses?.get(session.id);
   // Sidebar working state is live presence only. A goal may remain active while
@@ -214,7 +223,7 @@ export function getEffectiveSessionActivitySummary(
   // a spinner from either shows sessions as working long after the prompt finished.
   let isWorking = liveStatus != null;
   let isWaitingPermission = liveStatus?.type === 'requestPermission';
-  let hasUnreadMessages = sessionHasUnreadMessages(session);
+  let hasUnreadMessages = sessionHasUnreadMessages(session, nowMs);
   let hasFailedTurn = hasUnseenFailedLatestTurn(session);
   let latestMessageAt =
     parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
@@ -229,7 +238,7 @@ export function getEffectiveSessionActivitySummary(
       if (!isWaitingPermission && childLiveStatus?.type === 'requestPermission') {
         isWaitingPermission = true;
       }
-      if (!hasUnreadMessages && sessionHasUnreadMessages(child)) {
+      if (!hasUnreadMessages && sessionHasUnreadMessages(child, nowMs)) {
         hasUnreadMessages = true;
       }
       if (!hasFailedTurn && hasUnseenFailedLatestTurn(child)) {
@@ -249,6 +258,83 @@ export function getEffectiveSessionActivitySummary(
     hasFailedTurn,
     latestMessageAt,
   };
+}
+
+export type SidebarMarkReadTarget = {
+  sessionId: SessionId;
+  lastMessageAt: number | null;
+};
+
+function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): number | null {
+  return getEffectiveSessionLastMessageAt(
+    {
+      lastMessageAt: parseTimestamp(session.lastMessageAt),
+      unreadMessageAt:
+        session.unreadMessageAt === null ? null : parseTimestamp(session.unreadMessageAt),
+      snoozedUntil: parseTimestamp(session.snoozedUntil),
+    },
+    nowMs
+  );
+}
+
+/**
+ * Builds per-row read-receipt chains for "Mark all as read" across every
+ * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * Projects, Pinned, Updated, and Status).
+ *
+ * Each returned chain belongs to one unread sidebar row, ordering any unread
+ * open child Tabs before the root Session so sequential execution within a
+ * chain clears child-Tab unread dots without racing parent `DocMeta` rollup.
+ */
+export function planSidebarMarkAllRead(
+  unreadItems: ReadonlyArray<{
+    id: string;
+    latestMessageAt?: number | string | Date | null;
+  }>,
+  sessionById: ReadonlyMap<string, SessionMeta>,
+  childSessionsByParent?: ReadonlyMap<string, readonly SessionMeta[]>,
+  nowMs: number = getServerNow()
+): SidebarMarkReadTarget[][] {
+  const seenRowIds = new Set<string>();
+  const chains: SidebarMarkReadTarget[][] = [];
+
+  for (const item of unreadItems) {
+    if (!item.id || seenRowIds.has(item.id)) continue;
+    seenRowIds.add(item.id);
+
+    const chain: SidebarMarkReadTarget[] = [];
+    const children = childSessionsByParent?.get(item.id);
+    if (children) {
+      for (const child of children) {
+        if (!sessionHasUnreadMessages(child, nowMs)) continue;
+        chain.push({
+          sessionId: child.id,
+          lastMessageAt: resolveSessionReadWatermark(child, nowMs),
+        });
+      }
+    }
+
+    const meta = sessionById.get(item.id);
+    if (meta) {
+      if (sessionHasUnreadMessages(meta, nowMs)) {
+        chain.push({
+          sessionId: meta.id,
+          lastMessageAt: resolveSessionReadWatermark(meta, nowMs),
+        });
+      }
+    } else if (chain.length === 0) {
+      chain.push({
+        sessionId: item.id as SessionId,
+        lastMessageAt: parseTimestamp(item.latestMessageAt),
+      });
+    }
+
+    if (chain.length > 0) {
+      chains.push(chain);
+    }
+  }
+
+  return chains;
 }
 
 export type LatestPullRequestInfo = {

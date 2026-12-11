@@ -28,6 +28,7 @@ import {
   TOUR_WORKSPACE_SLUG,
   buildTourStableSession,
   TOUR_AGENT_CONFIG_ID,
+  TOUR_LOCAL_PROJECT_ID,
   TOUR_MACHINE_ID,
   buildTourMachine,
   buildTourAgentConfig,
@@ -170,7 +171,11 @@ import { TodayConvertDialog } from '../src/components/today/today-convert-dialog
 import { TodayMobileContext } from '../src/components/today/outline.stylex';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
-import { chatScopeAtom, archiveScopeAtom } from '../src/atoms/sidebar-state';
+import {
+  archiveScopeAtom,
+  chatScopeAtom,
+  sidebarOrganizeModeAtom,
+} from '../src/atoms/sidebar-state';
 import {
   sessionLiveStatusesAtom,
   setLodyPresenceNowMsAtom,
@@ -531,6 +536,179 @@ it('desktop sidebar renders an expanded local-project section without initializa
     });
   }, 'sidebar');
   expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
+});
+
+it('desktop sidebar Mark all as read enables and clears unread local-project, woken-snooze, and open child-tab rows in Status view while preserving out-of-scope rows', async () => {
+  const repo = await LoroRepo.create({});
+  const nowMs = getServerNow();
+  const localUnread: SessionMeta = {
+    id: 'local-unread' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Local project unread',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 2_000,
+    lastReadAt: nowMs - 8_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const parentReadWithChildUnread: SessionMeta = {
+    id: 'local-parent-read' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Parent read with unread tab',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 3_000,
+    lastReadAt: nowMs - 3_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const openUnreadChildTab: SessionMeta = {
+    id: 'local-open-child-tab' as SessionId,
+    parentSessionId: parentReadWithChildUnread.id,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Unread child tab',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 3_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const wokenSnooze: SessionMeta = {
+    id: 'local-woken-snooze' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Woken snooze row',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 9_000,
+    lastReadAt: nowMs - 9_000,
+    snoozedUntil: nowMs - 1_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const teammateUnread: SessionMeta = {
+    id: 'teammate-local-unread' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: 'other-member',
+    title: 'Teammate unread',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 1_500,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const allMetas = [
+    localUnread,
+    parentReadWithChildUnread,
+    openUnreadChildTab,
+    wokenSnooze,
+    teammateUnread,
+  ];
+  for (const meta of allMetas) {
+    await repo.upsertDocMeta(getSessionRoomId(meta.id), meta);
+  }
+  const writer = createDirectWorkspaceWriter({ repo } as never);
+  const flushFrames = () =>
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+
+  try {
+    const { store } = await renderLanding((targetStore) => {
+      targetStore.set(chatScopeAtom, 'my');
+      targetStore.set(sidebarOrganizeModeAtom, 'status');
+      targetStore.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      targetStore.set(
+        sessionMetaCacheAtom,
+        Object.fromEntries(allMetas.map((meta) => [getSessionRoomId(meta.id), meta]))
+      );
+      targetStore.set(runtimeAtom, {
+        ...targetStore.get(runtimeAtom)!,
+        repo,
+        writer,
+        releaseSessionStore: async () => {},
+        readSessionOperationTargets: (target, kind) =>
+          readSessionOperationTargets(repo, target, kind),
+      });
+    }, 'sidebar');
+
+    for (const id of [localUnread.id, parentReadWithChildUnread.id, wokenSnooze.id]) {
+      const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
+      expect(row).not.toBeNull();
+      expect(row?.querySelector('[data-session-row-indicator]')).not.toBeNull();
+    }
+
+    const trigger = container.querySelector<HTMLElement>('button[aria-label="Filter sidebar"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      await flushFrames();
+    });
+
+    const markAllReadItem = document.body.querySelector<HTMLElement>(
+      '[data-sidebar-filter-mark-all-read]'
+    );
+    expect(markAllReadItem).not.toBeNull();
+    expect(markAllReadItem?.hasAttribute('data-disabled')).toBe(false);
+
+    await act(async () => {
+      markAllReadItem?.click();
+      await flushFrames();
+    });
+
+    await vi.waitFor(async () => {
+      expect((await repo.getDocMeta(getSessionRoomId(localUnread.id)))?.meta).toMatchObject({
+        lastReadAt: localUnread.lastMessageAt,
+      });
+      expect((await repo.getDocMeta(getSessionRoomId(openUnreadChildTab.id)))?.meta).toMatchObject({
+        lastReadAt: openUnreadChildTab.lastMessageAt,
+      });
+      expect((await repo.getDocMeta(getSessionRoomId(wokenSnooze.id)))?.meta).toMatchObject({
+        lastReadAt: wokenSnooze.snoozedUntil,
+      });
+    });
+    expect(
+      (await repo.getDocMeta(getSessionRoomId(teammateUnread.id)))?.meta.lastReadAt
+    ).toBeUndefined();
+
+    const updatedCache = Object.fromEntries(
+      await Promise.all(
+        allMetas.map(async (meta) => {
+          const roomId = getSessionRoomId(meta.id);
+          const entry = await repo.getDocMeta(roomId);
+          return [roomId, (entry?.meta as SessionMeta) ?? meta] as const;
+        })
+      )
+    );
+    await act(async () => {
+      store.set(sessionMetaCacheAtom, updatedCache);
+    });
+
+    for (const id of [localUnread.id, parentReadWithChildUnread.id, wokenSnooze.id]) {
+      const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
+      expect(row?.querySelector('[data-session-row-indicator]')).toBeNull();
+    }
+
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      await flushFrames();
+    });
+    const disabledItem = document.body.querySelector<HTMLElement>(
+      '[data-sidebar-filter-mark-all-read]'
+    );
+    expect(disabledItem?.hasAttribute('data-disabled')).toBe(true);
+  } finally {
+    await repo.destroy();
+  }
 });
 
 it('desktop sidebar does not re-render for presence heartbeats, only for a session status change', async () => {

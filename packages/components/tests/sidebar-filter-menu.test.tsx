@@ -4,6 +4,8 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { SidebarFilterMenu } from '../src/components/sidebar-filter-menu';
+import { LoroSidebar } from '../src/components/loro-sidebar';
+import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 
 describe('SidebarFilterMenu', () => {
@@ -260,5 +262,41 @@ describe('SidebarFilterMenu', () => {
       await flushFrame();
     });
     expect(onShowBranchNamesChange).toHaveBeenCalledWith(true);
+  });
+
+  it('forwards Mark all as read to the mobile LoroSidebar footer filter menu', async () => {
+    const onMarkAllRead = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <ForceMobileLayoutProvider force>
+          <LoroSidebar
+            workspaceName="Lody"
+            userEmail="user@lody.ai"
+            workspaces={[{ id: 'ws', name: 'Lody' }]}
+            currentWorkspaceId="ws"
+            repoSections={[]}
+            chats={[]}
+            hasUnreadItems
+            onMarkAllRead={onMarkAllRead}
+          />
+        </ForceMobileLayoutProvider>
+      );
+    });
+    const trigger = container.querySelector('button[aria-label="Filter sidebar"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      await flushFrame();
+    });
+    const row = document.body.querySelector<HTMLElement>('[data-sidebar-filter-mark-all-read]');
+    expect(row?.hasAttribute('data-disabled')).toBe(false);
+    await act(async () => {
+      row?.click();
+      await flushFrame();
+    });
+    expect(onMarkAllRead).toHaveBeenCalledTimes(1);
   });
 });
