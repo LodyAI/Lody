@@ -770,12 +770,9 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     await runtime.dispose();
   });
 
-  it.each([
-    { caps: { rpcSecretV2: 1 }, expected: 2 },
-    { caps: {}, expected: 1 },
-  ])(
-    'starts remote ACP authentication with rpc-secret v$expected for machine $caps',
-    async ({ caps, expected }) => {
+  it.each([{ caps: { rpcSecretV2: 1 } }])(
+    'starts remote ACP authentication for a machine with rpcSecretV2 ($caps)',
+    async ({ caps }) => {
       vi.useRealTimers();
       const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
       const repo = await RealRepo.create({});
@@ -808,11 +805,9 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           configId: 'config',
           requestId: '01234567-89ab-4cde-8fab-0123456789ab',
         } as never);
-        // The ordinary client receives the negotiated version and puts it on the wire only for 2.
         expect(await called.promise).toMatchObject({
           action: 'start',
           configId: 'config',
-          rpcSecretVersion: expected,
         });
       } finally {
         await runtime.dispose();

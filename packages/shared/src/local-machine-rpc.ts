@@ -44,8 +44,7 @@ import {
   MachineProviderRateLimitsRefreshResponseSchema,
 } from './message-schemas';
 import {
-  AnyRpcSecretPublicKeySchema,
-  createAnyRpcSecretEnvelopeSchema,
+  createRpcSecretEnvelopeV2Schema,
   RpcSecretEnvelopeV2Schema,
   RpcSecretPublicKeyV2Schema,
 } from './rpc-secret';
@@ -427,7 +426,7 @@ export const SorbetRemoteControlResultSchema = z.union([
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
 
-export const SorbetRemoteResultEnvelopeSchema = createAnyRpcSecretEnvelopeSchema(524_288);
+export const SorbetRemoteResultEnvelopeSchema = createRpcSecretEnvelopeV2Schema(524_288);
 
 function createSealedControlResponseSchema<TType extends string, TEnvelope extends z.ZodTypeAny>(
   type: TType,
@@ -442,7 +441,7 @@ function createSealedControlResponseSchema<TType extends string, TEnvelope exten
         action: z.literal('prepare'),
         requestId: z.string().uuid(),
         runtimeNonce: z.string().uuid(),
-        operationPublicKey: AnyRpcSecretPublicKeySchema,
+        operationPublicKey: RpcSecretPublicKeyV2Schema,
         expiresAt: z.number().int().nonnegative(),
       })
       .strict(),
