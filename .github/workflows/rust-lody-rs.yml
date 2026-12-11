@@ -1,0 +1,128 @@
+name: Rust CI (lody-rs)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/cli-rs/**'
+      - '.github/workflows/rust-lody-rs.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/cli-rs/**'
+      - '.github/workflows/rust-lody-rs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  rust-ci:
+    name: lody-rs check & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: vars.PRIVATE_SOURCE_APP_ID != '' && secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+
+      - name: Configure git credentials for loro-dev repositories
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        run: |
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust dependencies and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/cli-rs
+
+      # Pre-existing formatting drift exists in lody-ports, lody-wire, lody-kernel
+      # (including crates/kernel/src/loro_runner_fsm.rs), lody-entry, lody-sqlite,
+      # lody-sandbox, lody-worktree, and lody-engine; keep checking all clean crates
+      # until a dedicated formatting cleanup PR reconciles the remaining crates.
+      - name: Check formatting
+        run: |
+          cargo fmt --manifest-path apps/cli-rs/Cargo.toml --check \
+            -p lody \
+            -p lody-app-server \
+            -p lody-arch-check \
+            -p lody-env \
+            -p lody-telemetry \
+            -p lody-app \
+            -p lody-runtime \
+            -p lody-agent \
+            -p lody-backend \
+            -p lody-core \
+            -p lody-client \
+            -p lody-app-protocol \
+            -p lody-mobile-uniffi \
+            -p lody-sim \
+            -p lody-scripted-acp \
+            -p lody-conformance
+
+      - name: Verify zero forbidden dependencies in lody-client and lody-mobile-uniffi
+        run: |
+          set -euo pipefail
+          for crate in lody-client lody-mobile-uniffi; do
+            echo "Checking dependency tree for ${crate}..."
+            tree_out="$(cargo tree --manifest-path apps/cli-rs/Cargo.toml --locked -p "${crate}")"
+            if grep -E '(^|[[:space:]])(rusqlite|native-tls|openssl-sys)([[:space:]]|$)' <<<"$tree_out"; then
+              echo "::error::Forbidden transitive dependency found in ${crate}"
+              exit 1
+            fi
+          done
+
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust tests and architecture DAG gate
+        run: |
+          cargo test --manifest-path apps/cli-rs/Cargo.toml --locked \
+            -p lody-arch-check \
+            -p lody-core \
+            -p lody-agent \
+            -p lody-client \
+            -p lody-app-protocol \
+            -p lody-app-server \
+            -p lody-mobile-uniffi \
+            -p lody-kernel \
+            -p lody-app \
+            -p lody-runtime \
+            -p lody-entry \
+            -p lody-conformance
+
+      - name: Clean up git credential rewrite
+        if: always()
+        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true

@@ -35,6 +35,10 @@ export interface FakeCloudServer {
   close: () => Promise<void>;
 }
 
+/**
+ * Starts a local fake cloud server implementing Ephemeral SSE (`event: bootstrap`
+ * first with merged EphemeralStore state) and Convex WebSocket sync (`/api/<version>/sync`).
+ */
 export async function startFakeCloudServer(opts: {
   workspaceId: string;
   userId: string;
@@ -311,7 +315,6 @@ export async function startFakeCloudServer(opts: {
               'Stream-Content-Offset': formatOffset(startFrom),
             });
             if (isEphemeral) {
-              // Ephemeral SSE protocol: first event MUST be `event: bootstrap` with merged EphemeralStore state
               let initial: Buffer = Buffer.alloc(0);
               if (entry.bodies.length > 0) {
                 try {
@@ -394,7 +397,6 @@ export async function startFakeCloudServer(opts: {
     }
   });
 
-  // Convex WebSocket Sync protocol at /api/<version>/sync
   const wss = new WebSocketServer({ noServer: true });
   const wsSockets = new Set<any>();
 

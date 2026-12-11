@@ -288,7 +288,6 @@ async function runScenarioForTarget(
   };
 
   try {
-    // Step 1: /healthz & /state (unauthenticated + authenticated)
     await runStep("healthz-and-state", async () => {
       const unauthHealth = await activeDaemon.getHealthz(false);
       const unauthState = await activeDaemon.getState(false);
@@ -309,7 +308,6 @@ async function runScenarioForTarget(
       };
     });
 
-    // Step 2: Identity rename in meta Flock + daemon restart preservation
     await runStep("identity-rename-restart", async () => {
       const firstMachineId = activeDaemon.machineId;
       const wsId = activeDaemon.workspaceId;
@@ -369,7 +367,6 @@ async function runScenarioForTarget(
     const repoDir = createGitFixtureRepo(tmpRoot);
     let localProjectId = "";
 
-    // Step 3: /project-control lifecycle
     await runStep("project-control-lifecycle", async () => {
       const prep = await activeDaemon.projectControl({
         type: "local-project/prepare-add",
@@ -436,7 +433,6 @@ async function runScenarioForTarget(
       };
     });
 
-    // Shared session seeded into meta Flock for Steps 4, 5, 6
     const controlSid = crypto.randomUUID();
     ctx.replacements.push([controlSid, "<CONTROL_SESSION_ID>"]);
     const controlRoomId = `session-${controlSid}`;
@@ -462,7 +458,6 @@ async function runScenarioForTarget(
       );
       await dp.join(wsId, "peer-diff-main", { scope: "doc", docId: controlRoomId });
 
-      // Step 4: /machine-rpc session/live-status
       await runStep("machine-rpc-live-status", async () => {
         const res = await activeDaemon.machineRpc({
           method: "session/live-status",
@@ -484,7 +479,6 @@ async function runScenarioForTarget(
         };
       });
 
-      // Step 5: session/image-prepare-local, image-resolve-local, attachment-prepare, preview-*
       await runStep("session-control-attachments-preview", async () => {
         const pngBytes = createTinyPngBuffer();
         const txtPath = path.join(tmpRoot, "diff-notes.txt");
@@ -595,7 +589,6 @@ async function runScenarioForTarget(
         };
       });
 
-      // Step 6: /schedule-control, /automation-control, /workspace-bundle
       await runStep("controls-schedules-automations-bundle", async () => {
         const sched = await activeDaemon.controlPost("/schedule-control", {
           machineId: mid,
@@ -635,7 +628,6 @@ async function runScenarioForTarget(
         };
       });
 
-      // Step 7: Loro V2 meta-activated scripted ACP session turn
       await runStep("loro-v2-session-turn", async () => {
         const mockV2Path = createMockAcpV2Script(tmpRoot);
         const mfRoom = {
@@ -821,7 +813,6 @@ const nodeRun = await runScenarioForTarget("node");
 console.log("[diff-replay] Running 7-step scenario against Rust daemon (with LODY_TRACE_EVENTS_PATH)...");
 const rustRun = await runScenarioForTarget("rust");
 
-// Compare step by step
 const failures: Array<{ step: string; diffs: string[] }> = [];
 console.log("");
 console.log("| # | Step | Node (ms) | Rust (ms) | Parity |");
@@ -840,7 +831,6 @@ for (let i = 0; i < nodeRun.steps.length; i += 1) {
   }
 }
 
-// Assert structured Rust parity trace events
 const eventNames = new Set(
   rustRun.traceEvents
     .map((e) => (typeof e.event === "string" ? e.event : ""))

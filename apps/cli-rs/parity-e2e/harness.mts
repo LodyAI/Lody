@@ -595,12 +595,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
                   if (envelope?.kind === 'response' && envelope.response !== undefined) {
                     frames.push(envelope.response);
                     opts.onFrame?.(envelope.response);
-                  } else if (envelope?.kind === 'complete') {
-                    // end of NDJSON stream
                   } else if (envelope?.kind === 'error') {
                     frames.push(envelope);
                     opts.onFrame?.(envelope);
-                  } else {
+                  } else if (envelope?.kind !== 'complete') {
                     frames.push(envelope);
                     opts.onFrame?.(envelope);
                   }

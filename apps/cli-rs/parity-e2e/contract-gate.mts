@@ -817,7 +817,6 @@ function runWireContractValidate(payload: unknown): {
   }
 }
 
-// 1. Direction 1: Rust Serde -> TS Zod / Validators
 const exportedRaw = execFileSync(wireBin, ["export-fixtures"], {
   encoding: "utf8",
   stdio: ["ignore", "pipe", "pipe"],
@@ -828,7 +827,6 @@ const rustToTsCount = validateBundleWithTsSchemas(
   rustFixtures,
 );
 
-// 2. Direction 2: TS Validated Fixtures -> Rust Serde
 const tsFixtures = buildCanonicalTsFixtures();
 const tsSelfValidatedCount = validateBundleWithTsSchemas("TS-self", tsFixtures);
 const tsToRust = runWireContractValidate(tsFixtures);
@@ -843,10 +841,8 @@ if (tsToRust.parsed.validated !== tsSelfValidatedCount) {
   );
 }
 
-// 3. Negative Mutation Checks (Both Directions Must Reject!)
 let negativeChecksPassed = 0;
 
-// 3a. TS Zod & Validator negative mutations
 const tsNegativeCases: Array<{ name: string; check: () => boolean }> = [
   {
     name: "MachineMonitorSnapshot missing machineId",
@@ -910,7 +906,6 @@ for (const tc of tsNegativeCases) {
   negativeChecksPassed += 1;
 }
 
-// 3b. Rust Serde negative mutations
 const rustNegativeCases: Array<{
   name: string;
   mutate: (b: FixtureBundle) => void;

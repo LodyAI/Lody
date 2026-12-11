@@ -56,7 +56,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
   let daemon: Awaited<ReturnType<typeof startDaemon>> | null = null;
 
   try {
-    // Pre-seed remote cloud `meta` Flock with an existing custom machine name BEFORE the daemon boots!
     const remoteMetaFlock = new Flock('remote-peer-meta');
     remoteMetaCrdt = new streamsFlock.StreamsCrdt({
       streamUrl: metaStreamUrl,
@@ -71,7 +70,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     remoteMetaFlock.set(['m', machineRoomId, 'userId'], userId);
     await remoteMetaCrdt.syncBarrier?.();
 
-    // Remote peer joins presence stream
     const remotePresenceStore = new EphemeralStore(presenceShared.LODY_PRESENCE_TTL_MS);
     remotePresenceCrdt = new streamsLoro.EphemeralStreamCrdt({
       streamUrl: presenceStreamUrl,
@@ -80,7 +78,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     });
     remotePresenceSub = await remotePresenceCrdt.join();
 
-    // Remote peer joins machine-monitor stream
     const remoteMonitorStore = new EphemeralStore(machineMonitorShared.LODY_MACHINE_MONITOR_STATE_TTL_MS);
     remoteMonitorCrdt = new streamsLoro.EphemeralStreamCrdt({
       streamUrl: monitorStreamUrl,
@@ -98,7 +95,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
         LODY_LORO_STREAMS_WS_ENABLED: 'false',
       },
       beforeStart: ({ dataDir }) => {
-        // Seed machine-id + credentials.json ONLY (explicitly NO backend-profile.json!)
         fs.writeFileSync(path.join(dataDir, 'machine-id'), `${machineId}\n`, 'utf8');
         fs.writeFileSync(
           path.join(dataDir, 'credentials.json'),
@@ -120,15 +116,12 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
 
     assert.equal(daemon.machineId, machineId, 'daemon must honor persisted cloud machineId');
 
-    // Assertion 1 (Bug #1): Remote peer sees this machine ONLINE in remote Cloud Presence!
     await waitUntil(() => {
       const parsed = presenceShared.parseLodyPresenceStates(remotePresenceStore.getAllStates());
       const onlineIds = presenceShared.collectOnlineMachineIdsFromPresence(parsed, Date.now());
       return onlineIds.has(machineId);
     }, 'remote peer sees cloud daemon ONLINE in remote presence stream', 20_000);
 
-    // Assertion 2 (Bug #2): Remote peer renames machine in remote `meta` Flock -> syncs to daemon ->
-    // restart daemon -> renamed cloud machine name is PRESERVED (not overwritten with hostname/IP)!
     await waitUntil(
       () => remoteMetaFlock.get(['m', machineRoomId, 'id']) === machineId,
       'remote meta flock synced with daemon initial registration'
@@ -180,7 +173,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
       `cloud machine name was overwritten after restart! got: ${String(remoteMetaFlock.get(['m', machineRoomId, 'name']))}`
     );
 
-    // Assertion 3 (Bug #3): Remote peer publishes observer lease on remote machine-monitor stream -> receives live MachineMonitorSnapshot!
     const obsKey = machineMonitorShared.getMachineMonitorObserverKey(machineId, 'remote-obs-1');
     const nowMs = Date.now();
     remoteMonitorStore.set(obsKey, {
@@ -206,7 +198,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     assert.ok(snapshot.cpuLogicalCores >= 1, `expected cpuLogicalCores >= 1, got: ${JSON.stringify(snapshot)}`);
     assert.ok(snapshot.effectiveMemoryBytes > 0, `expected effectiveMemoryBytes > 0, got: ${JSON.stringify(snapshot)}`);
 
-    // Assertion 4: Remote peer dispatches a session turn purely over remote Loro Streams and receives the assistant reply!
     const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
     const repoDir = createGitFixtureRepo(daemon.tmpRoot);
     const addRes = await daemon.projectControl({
