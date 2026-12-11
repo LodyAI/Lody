@@ -10,7 +10,9 @@ license.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+fd-lock.workspace = true
 flock-rs.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 lody-agent.workspace = true
 lody-app.workspace = true
@@ -27,6 +29,7 @@ serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
@@ -34,6 +37,7 @@ zeroize.workspace = true
 lody-engine.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

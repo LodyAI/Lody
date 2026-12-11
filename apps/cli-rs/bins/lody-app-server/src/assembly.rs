@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
@@ -103,10 +103,17 @@ pub struct AgentSubsystemStatusResult {
     pub active_agent_turns: u32,
 }
 
-struct ActiveDaemonEntry {
+struct EnabledDaemon {
     runtime: Option<Arc<DaemonRuntime>>,
     sorbet_mirror_active: bool,
     machine_id: Option<String>,
+    mcp_dispatcher: Option<Arc<lody_entry::McpDispatcher>>,
+}
+
+enum SubsystemState {
+    Disabled,
+    Enabled(EnabledDaemon),
+    Draining,
 }
 
 /// Asynchronous factory building and starting a live [`DaemonRuntime`] instance when
@@ -201,7 +208,10 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         let sorbet_mirror_active = match runtime.start_sorbet_store_mirror().await {
             Ok(()) => true,
             Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => false,
-            Err(err) => return Err(err),
+            Err(err) => {
+                runtime.shutdown().await;
+                return Err(err);
+            }
         };
 
         Ok((runtime, sorbet_mirror_active))
@@ -211,8 +221,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
 /// Manages in-place enable/disable/status transitions of the `lody-daemon` subsystem
 /// (`Run local agent` switch) without interrupting `UiClient` sync or browsing.
 pub struct AgentSubsystemController {
-    enabled: AtomicBool,
-    active_slot: RwLock<Option<ActiveDaemonEntry>>,
+    state: RwLock<SubsystemState>,
     factory: Option<Arc<dyn DaemonSubsystemFactory>>,
     transition_lock: AsyncMutex<()>,
     test_active_turns: AtomicU32,
@@ -221,18 +230,18 @@ pub struct AgentSubsystemController {
 impl AgentSubsystemController {
     /// Creates a stub controller for lightweight port-injected servers without a full `DaemonRuntime`.
     pub fn stub(initial_enabled: bool) -> Self {
-        let entry = if initial_enabled {
-            Some(ActiveDaemonEntry {
+        let initial_state = if initial_enabled {
+            SubsystemState::Enabled(EnabledDaemon {
                 runtime: None,
                 sorbet_mirror_active: false,
                 machine_id: None,
+                mcp_dispatcher: None,
             })
         } else {
-            None
+            SubsystemState::Disabled
         };
         Self {
-            enabled: AtomicBool::new(initial_enabled),
-            active_slot: RwLock::new(entry),
+            state: RwLock::new(initial_state),
             factory: None,
             transition_lock: AsyncMutex::new(()),
             test_active_turns: AtomicU32::new(0),
@@ -242,8 +251,7 @@ impl AgentSubsystemController {
     /// Creates a controller backed by `factory` in disabled state until `enable` is invoked.
     pub fn with_factory(factory: Arc<dyn DaemonSubsystemFactory>) -> Self {
         Self {
-            enabled: AtomicBool::new(false),
-            active_slot: RwLock::new(None),
+            state: RwLock::new(SubsystemState::Disabled),
             factory: Some(factory),
             transition_lock: AsyncMutex::new(()),
             test_active_turns: AtomicU32::new(0),
@@ -267,18 +275,30 @@ impl AgentSubsystemController {
 
     /// Returns `true` when `agentSubsystem` is currently enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        matches!(&*self.state.read(), SubsystemState::Enabled(_))
     }
 
     /// Returns the active [`DaemonRuntime`] if enabled and backed by a live daemon factory.
     pub fn active_runtime(&self) -> Option<Arc<DaemonRuntime>> {
-        if !self.is_enabled() {
-            return None;
+        match &*self.state.read() {
+            SubsystemState::Enabled(entry) => entry.runtime.as_ref().map(Arc::clone),
+            SubsystemState::Disabled | SubsystemState::Draining => None,
         }
-        self.active_slot
-            .read()
-            .as_ref()
-            .and_then(|entry| entry.runtime.as_ref().map(Arc::clone))
+    }
+
+    fn active_mcp_dispatcher(&self) -> Option<(Arc<lody_entry::McpDispatcher>, String)> {
+        match &*self.state.read() {
+            SubsystemState::Enabled(entry) => entry.mcp_dispatcher.as_ref().map(|d| {
+                (
+                    Arc::clone(d),
+                    entry
+                        .machine_id
+                        .clone()
+                        .unwrap_or_else(|| "local".to_string()),
+                )
+            }),
+            SubsystemState::Disabled | SubsystemState::Draining => None,
+        }
     }
 
     /// Enables the local `lody-daemon` subsystem in-place (idempotent if already enabled).
@@ -288,7 +308,7 @@ impl AgentSubsystemController {
         epoch: u64,
     ) -> PortResult<AgentSubsystemStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        if self.enabled.load(Ordering::SeqCst) {
+        if self.is_enabled() {
             let active_turns = self.active_agent_turns().await;
             return self.status_snapshot(epoch, active_turns);
         }
@@ -310,21 +330,26 @@ impl AgentSubsystemController {
                         AppResponse::DaemonStatus(view) => Some(view.machine_id.0),
                         _ => None,
                     });
-                ActiveDaemonEntry {
+                let mcp_dispatcher = Some(Arc::new(lody_entry::McpDispatcher::new(
+                    Arc::clone(&runtime) as Arc<dyn ApplicationService>,
+                    crate::APP_SERVER_VERSION,
+                )));
+                EnabledDaemon {
                     runtime: Some(runtime),
                     sorbet_mirror_active,
                     machine_id,
+                    mcp_dispatcher,
                 }
             }
-            None => ActiveDaemonEntry {
+            None => EnabledDaemon {
                 runtime: None,
                 sorbet_mirror_active: false,
                 machine_id: None,
+                mcp_dispatcher: None,
             },
         };
 
-        *self.active_slot.write() = Some(entry);
-        self.enabled.store(true, Ordering::SeqCst);
+        *self.state.write() = SubsystemState::Enabled(entry);
         let active_turns = self.active_agent_turns().await;
         self.status_snapshot(epoch, active_turns)
     }
@@ -336,13 +361,19 @@ impl AgentSubsystemController {
         epoch: u64,
     ) -> PortResult<AgentSubsystemStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        self.enabled.store(false, Ordering::SeqCst);
-        let old = self.active_slot.write().take();
-        if let Some(entry) = old
+        let previous = {
+            let mut state_guard = self.state.write();
+            match std::mem::replace(&mut *state_guard, SubsystemState::Draining) {
+                SubsystemState::Enabled(entry) => Some(entry),
+                SubsystemState::Disabled | SubsystemState::Draining => None,
+            }
+        };
+        if let Some(entry) = previous
             && let Some(runtime) = entry.runtime
         {
             runtime.shutdown().await;
         }
+        *self.state.write() = SubsystemState::Disabled;
         let active_turns = self.active_agent_turns().await;
         self.status_snapshot(epoch, active_turns)
     }
@@ -381,23 +412,22 @@ impl AgentSubsystemController {
         epoch: u64,
         active_agent_turns: u32,
     ) -> PortResult<AgentSubsystemStatusResult> {
-        let enabled = self.enabled.load(Ordering::SeqCst);
-        let guard = self.active_slot.read();
-        let (machine_id, sorbet_mirror_active, e2ee_gateway_active) = match guard.as_ref() {
-            Some(entry) if enabled => (
+        let guard = self.state.read();
+        let (enabled, state, machine_id, sorbet_mirror_active, e2ee_gateway_active) = match &*guard
+        {
+            SubsystemState::Enabled(entry) => (
+                true,
+                "running".to_string(),
                 entry.machine_id.clone(),
                 entry.sorbet_mirror_active,
                 entry.runtime.is_some(),
             ),
-            _ => (None, false, false),
+            SubsystemState::Draining => (false, "draining".to_string(), None, false, false),
+            SubsystemState::Disabled => (false, "stopped".to_string(), None, false, false),
         };
         Ok(AgentSubsystemStatusResult {
             enabled,
-            state: if enabled {
-                "running".to_string()
-            } else {
-                "stopped".to_string()
-            },
+            state,
             connection_epoch: epoch,
             machine_id,
             sorbet_mirror_active,
@@ -430,6 +460,15 @@ impl DaemonAgentRunnerPort {
 
     fn require_runtime(&self) -> PortResult<Arc<DaemonRuntime>> {
         self.controller.active_runtime().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "agentSubsystem is disabled; AgentRunner access unavailable",
+            )
+        })
+    }
+
+    fn require_mcp_dispatcher(&self) -> PortResult<(Arc<lody_entry::McpDispatcher>, String)> {
+        self.controller.active_mcp_dispatcher().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unavailable,
                 "agentSubsystem is disabled; AgentRunner access unavailable",
@@ -498,53 +537,57 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
     }
 
     async fn mcp_list_tools(&self, _params: McpListToolsParams) -> PortResult<McpListToolsResult> {
-        let _runtime = self.require_runtime()?;
-        Ok(McpListToolsResult {
-            tools: vec![
-                McpToolDescriptor {
-                    name: "lody_today".to_string(),
-                    description: "Read or search workspace Today notes".to_string(),
-                    input_schema: json!({ "type": "object" }),
-                },
-                McpToolDescriptor {
-                    name: "lody_catalog".to_string(),
-                    description:
-                        "Inspect workspace catalog entries (projects, machines, schedules)"
-                            .to_string(),
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["projects", "machines", "schedules"] }
-                        },
-                        "required": ["action"]
-                    }),
-                },
-                McpToolDescriptor {
-                    name: "lody_session_status_many".to_string(),
-                    description: "Inspect live execution state for one or more sessions"
-                        .to_string(),
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": {
-                            "sessionIds": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["sessionIds"]
-                    }),
-                },
-                McpToolDescriptor {
-                    name: "lody_session_history".to_string(),
-                    description: "Read visible turns from a session".to_string(),
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": { "sessionId": { "type": "string" } }
-                    }),
-                },
-            ],
-        })
+        let (dispatcher, machine_id) = self.require_mcp_dispatcher()?;
+        let ctx = lody_entry::McpRequestContext {
+            session_id: SessionId("mcp-list".to_string()),
+            workspace_id: WorkspaceId("local".to_string()),
+            machine_id,
+            workdir: self.workspace_root.to_string_lossy().into_owned(),
+        };
+        let resp = dispatcher
+            .dispatch_jsonrpc(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": {},
+                }),
+            )
+            .await
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "empty tools/list reply"))?;
+        let tools_arr = resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::Internal, "invalid tools/list reply payload")
+            })?;
+        let tools = tools_arr
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(Value::as_str)?.to_string();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let input_schema = item
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                Some(McpToolDescriptor {
+                    name,
+                    description,
+                    input_schema,
+                })
+            })
+            .collect();
+        Ok(McpListToolsResult { tools })
     }
 
     async fn mcp_call_tool(&self, params: McpCallToolParams) -> PortResult<McpCallToolResult> {
-        let runtime = self.require_runtime()?;
+        let (dispatcher, machine_id) = self.require_mcp_dispatcher()?;
         let ws_id = WorkspaceId(
             params
                 .workspace_id
@@ -563,125 +606,40 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
                 .unwrap_or("unknown")
                 .to_string(),
         );
-        let caller = Self::local_caller();
-
-        let (is_error, content) = match params.tool_name.as_str() {
-            "lody_catalog" => {
-                let action = params
-                    .arguments
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("machines");
-                match action {
-                    "machines" => {
-                        let status = runtime.query_async(&caller, AppQuery::DaemonStatus).await?;
-                        let mid = match status {
-                            AppResponse::DaemonStatus(v) => v.machine_id.0,
-                            _ => "local".to_string(),
-                        };
-                        (
-                            false,
-                            json!({ "machines": [{ "machineId": mid, "state": "online" }] }),
-                        )
-                    }
-                    "schedules" => {
-                        match runtime
-                            .query_async(
-                                &caller,
-                                AppQuery::ListSchedules {
-                                    workspace_id: ws_id,
-                                    invoking_session_id: Some(session_id),
-                                    filter_query: None,
-                                    limit: 30,
-                                    offset: 0,
-                                },
-                            )
-                            .await
-                        {
-                            Ok(AppResponse::SchedulesListed { schedules }) => {
-                                (false, json!({ "schedules": schedules }))
-                            }
-                            Ok(_) => (true, json!({ "error": "unexpected query response" })),
-                            Err(err) => (true, json!({ "error": err.message })),
-                        }
-                    }
-                    _ => match runtime.query_async(&caller, AppQuery::ListProjects).await {
-                        Ok(AppResponse::ProjectsListed { projects }) => {
-                            (false, json!({ "projects": projects }))
-                        }
-                        Ok(_) => (true, json!({ "error": "unexpected query response" })),
-                        Err(err) => (true, json!({ "error": err.message })),
-                    },
-                }
-            }
-            "lody_session_status_many" => {
-                let ids: Vec<SessionId> = params
-                    .arguments
-                    .get("sessionIds")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(|s| SessionId(s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| vec![session_id]);
-                match runtime
-                    .query_async(
-                        &caller,
-                        AppQuery::GetSessionStatuses {
-                            workspace_id: ws_id,
-                            session_ids: ids,
-                        },
-                    )
-                    .await
-                {
-                    Ok(AppResponse::SessionStatuses { statuses }) => {
-                        (false, json!({ "items": statuses }))
-                    }
-                    Ok(_) => (true, json!({ "error": "unexpected query response" })),
-                    Err(err) => (true, json!({ "error": err.message })),
-                }
-            }
-            "lody_session_history" => {
-                let target_sid = params
-                    .arguments
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| SessionId(s.to_string()))
-                    .unwrap_or(session_id);
-                match runtime
-                    .query_async(
-                        &caller,
-                        AppQuery::GetSessionHistory {
-                            workspace_id: ws_id,
-                            session_id: target_sid.clone(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(AppResponse::SessionHistory { turns }) => {
-                        (false, json!({ "sessionId": target_sid.0, "turns": turns }))
-                    }
-                    Ok(_) => (true, json!({ "error": "unexpected query response" })),
-                    Err(err) => (true, json!({ "error": err.message })),
-                }
-            }
-            "lody_today" => (
-                false,
-                json!({
-                    "workspaceId": ws_id.0,
-                    "sessionId": session_id.0,
-                    "arguments": params.arguments,
-                }),
-            ),
-            other => (
-                true,
-                json!({ "error": format!("unknown MCP tool '{other}'") }),
-            ),
+        let ctx = lody_entry::McpRequestContext {
+            session_id,
+            workspace_id: ws_id,
+            machine_id,
+            workdir: self.workspace_root.to_string_lossy().into_owned(),
         };
+        let resp = dispatcher
+            .dispatch_jsonrpc(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": params.tool_name,
+                        "arguments": params.arguments,
+                    },
+                }),
+            )
+            .await
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "empty tools/call reply"))?;
 
+        if let Some(err_val) = resp.get("error") {
+            return Ok(McpCallToolResult {
+                is_error: true,
+                content: err_val.clone(),
+            });
+        }
+        let result = resp.get("result").cloned().unwrap_or(Value::Null);
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let content = result.get("content").cloned().unwrap_or(result);
         Ok(McpCallToolResult { is_error, content })
     }
 

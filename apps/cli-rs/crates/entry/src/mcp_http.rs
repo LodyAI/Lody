@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 pub const MCP_HTTP_SESSION_ID_HEADER: &str = "x-lody-mcp-session-id";
 pub const MCP_HTTP_WORKSPACE_ID_HEADER: &str = "x-lody-mcp-workspace-id";
@@ -1739,7 +1739,7 @@ pub async fn start_mcp_http_server(
     service: Arc<dyn ApplicationService>,
     machine_id: &str,
     version: &str,
-    shutdown: Arc<Notify>,
+    shutdown: CancellationToken,
 ) -> PortResult<(McpHttpEndpointConfig, tokio::task::JoinHandle<()>)> {
     #[cfg(target_os = "linux")]
     if std::fs::File::open("/proc/net/tcp").is_err() {
@@ -1782,7 +1782,7 @@ pub async fn start_mcp_http_server(
         lody_telemetry::ResultObserveExt::log_warn_if_err(
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    shutdown.notified().await;
+                    shutdown.cancelled().await;
                 })
                 .await,
             "mcp_http.serve",

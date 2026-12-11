@@ -10,11 +10,12 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
-use tokio::task::AbortHandle;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 const MAX_TERMINAL_LINE_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
@@ -694,7 +695,7 @@ pub async fn start_local_terminal_server(
     data_dir: &Path,
     namespace: &str,
     service: Arc<dyn ApplicationService>,
-    shutdown: Arc<Notify>,
+    shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
@@ -714,42 +715,28 @@ pub async fn start_local_terminal_server(
 
     let sock_for_cleanup = socket_path.clone();
     let task = tokio::spawn(async move {
-        let active_clients: Arc<Mutex<HashMap<u64, AbortHandle>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let mut conn_seq = 0u64;
+        let tracker = TaskTracker::new();
 
         loop {
             tokio::select! {
-                _ = shutdown.notified() => {
+                _ = shutdown.cancelled() => {
                     break;
                 }
                 accept_res = listener.accept() => {
                     let Ok((stream, _)) = accept_res else { continue };
-                    conn_seq += 1;
-                    let cid = conn_seq;
                     let svc = Arc::clone(&service);
-                    let clients_map = Arc::clone(&active_clients);
-                    let join = tokio::spawn(async move {
-                        run_single_terminal_connection(stream, svc).await;
-                        clients_map.lock().expect("clients lock").remove(&cid);
-                    });
-                    active_clients
-                        .lock()
-                        .expect("clients lock")
-                        .insert(cid, join.abort_handle());
+                    let conn_cancel = shutdown.clone();
+                    drop(tracker.spawn(async move {
+                        conn_cancel
+                            .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                            .await;
+                    }));
                 }
             }
         }
 
-        let handles: Vec<AbortHandle> = active_clients
-            .lock()
-            .expect("clients lock")
-            .drain()
-            .map(|(_, h)| h)
-            .collect();
-        for h in handles {
-            h.abort();
-        }
+        tracker.close();
+        drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
         lody_telemetry::ResultObserveExt::log_trace_if_err(
             fs::remove_file(&sock_for_cleanup),
             "terminal.remove_socket_on_shutdown",

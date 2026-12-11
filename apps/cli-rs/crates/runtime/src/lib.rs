@@ -8,6 +8,7 @@ pub mod automation_runner;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+pub mod lock;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_runner;
@@ -21,6 +22,7 @@ pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
 pub mod system_effects;
+pub mod task_scope;
 pub mod workspace;
 mod workspace_bundle;
 
@@ -56,10 +58,7 @@ use lody_app::{
     VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
     enforce_query_policy,
 };
-use lody_kernel::{
-    ChildRejectReason, FrozenTurnInvocation, SessionPhase, TurnSourceKind,
-    next_supervisor_wake_deadline_ms,
-};
+use lody_kernel::{ChildRejectReason, FrozenTurnInvocation, SessionPhase, TurnSourceKind};
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
@@ -86,8 +85,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+pub use task_scope::{ShutdownReport, TaskScope, TaskSpawner};
 use tokio::sync::{Notify, Semaphore};
-pub use workspace::{DetachDisposition, DrainedSupervisor, FleetWorkspaceTable, WorkspaceMount};
+use tokio_util::sync::CancellationToken;
+use workspace::{DetachCompletionGuard, shutdown_drained_workspaces, spawn_workspace_supervisor};
+pub use workspace::{
+    DetachDisposition, DrainedWorkspace, FleetWorkspaceTable, SupervisorResources, WorkspaceMount,
+};
 
 const DEFAULT_SETTLING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -137,7 +141,7 @@ pub struct DaemonDependencies {
 
 #[derive(Clone)]
 pub struct DaemonRuntime {
-    deps: Arc<DaemonDependencies>,
+    pub(crate) deps: Arc<DaemonDependencies>,
     machine_monitor: Arc<dyn MachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
@@ -152,6 +156,8 @@ pub struct DaemonRuntime {
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
+    root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
+    root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
@@ -199,6 +205,8 @@ impl DaemonRuntime {
             deps.machine_id.0.clone(),
             Arc::clone(&deps.clock),
         ));
+        let root_scope = TaskScope::root("daemon_runtime");
+        let root_cancel = root_scope.token().clone();
         let deps = Arc::new(deps);
         let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
         let data_plane_slot = Arc::new(RwLock::new(None));
@@ -235,6 +243,8 @@ impl DaemonRuntime {
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
+            root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
+            root_cancel,
             workspaces,
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
@@ -368,11 +378,36 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> Option<SessionHandle> {
-        let guard = self.workspaces.read();
-        if workspace_id.0.is_empty() || workspace_id.0 == "*" {
-            return guard.find_session_by_id(session_id).map(|(_, h)| h);
+        let stale_ws: WorkspaceId = {
+            let guard = self.workspaces.read();
+            if workspace_id.0.is_empty() || workspace_id.0 == "*" {
+                match guard.find_session_by_id(session_id) {
+                    Some((ws_id, handle)) if handle.is_closed() => ws_id,
+                    Some((_, handle)) => return Some(handle),
+                    None => return None,
+                }
+            } else {
+                match guard.get_session(workspace_id, session_id) {
+                    Some(handle) if handle.is_closed() => workspace_id.clone(),
+                    Some(handle) => return Some(handle),
+                    None => return None,
+                }
+            }
+        };
+        self.workspaces
+            .write()
+            .remove_session(&stale_ws, session_id);
+        None
+    }
+
+    fn ensure_not_shutting_down(&self) -> PortResult<()> {
+        if self.root_cancel.is_cancelled() || self.root_scope.lock().is_none() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "runtime is shutting down",
+            ));
         }
-        guard.get_session(workspace_id, session_id)
+        Ok(())
     }
 
     pub async fn is_session_gc_protected(
@@ -511,10 +546,11 @@ impl DaemonRuntime {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
+        self.ensure_not_shutting_down()?;
         let view = self
             .workspaces
             .write()
-            .attach_or_update(workspace_id, mode)?;
+            .attach(workspace_id, mode, &self.root_cancel)?;
         self.ensure_workspace_supervisor(workspace_id);
         Ok(view)
     }
@@ -522,128 +558,34 @@ impl DaemonRuntime {
     fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
         if self.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
             || tokio::runtime::Handle::try_current().is_err()
+            || self.root_cancel.is_cancelled()
         {
             return;
         }
         let mut guard = self.workspaces.write();
-        let Some(mount) = guard.get_mount_mut(workspace_id) else {
+        let Some(mount) = guard.get_mut(workspace_id) else {
             return;
         };
-        if mount.supervisor_task.is_some() {
+        if mount.supervisor_is_alive() {
             return;
         }
-        let wake_notify = Arc::clone(&mount.supervisor_wake);
-        let mut shutdown_rx = mount.supervisor_shutdown_rx.clone();
-        let managed_runs = Arc::clone(&mount.managed_runs);
-        let active_checks = Arc::clone(&mount.active_automation_checks);
-        let remote_sync_state = Arc::clone(&mount.remote_sync_state);
-        let rt_clone = self.clone();
-        let ws_clone = workspace_id.clone();
-
-        let task = tokio::spawn(async move {
-            let mut startup_reconciled = false;
-            loop {
-                if *shutdown_rx.borrow_and_update() {
-                    break;
-                }
-                let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                let remote_next =
-                    tick_workspace_remote_sync(&rt_clone, &ws_clone, &remote_sync_state, now_ms)
-                        .await;
-                if *shutdown_rx.borrow_and_update() {
-                    break;
-                }
-                let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
-                    .await
-                    .ok()
-                    .flatten();
-                if *shutdown_rx.borrow_and_update() {
-                    break;
-                }
-                let auto_next = tick_workspace_automations(
-                    &rt_clone,
-                    &ws_clone,
-                    &managed_runs,
-                    &active_checks,
-                    &wake_notify,
-                    &mut startup_reconciled,
-                    now_ms,
-                )
-                .await
-                .ok()
-                .flatten();
-                if *shutdown_rx.borrow_and_update() {
-                    break;
-                }
-                let pr_targets: Vec<PrPollTargetSpec> = rt_clone
-                    .deps
-                    .engine
-                    .list_session_metas(&ws_clone)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|m| !m.deleted && m.status != lody_ports::SessionRunStatus::Archived)
-                    .flat_map(|m| {
-                        let ws_id = ws_clone.clone();
-                        let sid = m.session_id.clone();
-                        let scope_key = format!("{}:{}", ws_clone.0, m.owner_user_id.0);
-                        m.linked_pull_requests
-                            .into_iter()
-                            .filter(|pr| !pr.url.trim().is_empty())
-                            .map(move |pr| PrPollTargetSpec {
-                                workspace_id: ws_id.clone(),
-                                session_id: sid.clone(),
-                                pr_url: pr.url,
-                                scope_key: scope_key.clone(),
-                                interval_ms: 60_000,
-                                token: None,
-                            })
-                    })
-                    .collect();
-                let pr_next = if pr_targets.is_empty() {
-                    None
-                } else {
-                    poll_github_targets(&rt_clone, &pr_targets, now_ms)
-                        .await
-                        .ok()
-                        .and_then(|s| s.next_due_at_ms)
-                };
-                if *shutdown_rx.borrow_and_update() {
-                    break;
-                }
-                let combined = [remote_next, sched_next, auto_next, pr_next]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
-                let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
-
-                tokio::select! {
-                    biased;
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow_and_update() {
-                            break;
-                        }
-                    }
-                    _ = wake_notify.notified() => {}
-                    _ = tokio::time::sleep(sleep_dur) => {}
-                }
-            }
-        });
-        mount.supervisor_task = Some(task);
+        let Some(resources) = mount.supervisor_resources() else {
+            return;
+        };
+        let abort = spawn_workspace_supervisor(self.clone(), workspace_id.clone(), resources);
+        mount.set_supervisor_abort(abort);
     }
 
     fn wake_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
-        if let Ok(mode) = self.resolve_workspace_mode(workspace_id) {
-            let mut guard = self.workspaces.write();
-            drop(guard.get_or_insert_mount(workspace_id, mode));
+        if self.workspaces.read().get(workspace_id).is_none() {
+            return;
         }
         self.ensure_workspace_supervisor(workspace_id);
         let wake_opt = self
             .workspaces
             .read()
-            .get_mount(workspace_id)
-            .map(|m| Arc::clone(&m.supervisor_wake));
+            .get(workspace_id)
+            .and_then(|m| m.supervisor_wake().cloned());
         if let Some(wake) = wake_opt {
             wake.notify_one();
         }
@@ -654,20 +596,18 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Option<(
+        TaskSpawner,
         Arc<ManagedRunRegistry>,
         Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
         Arc<Notify>,
     )> {
-        if let Ok(mode) = self.resolve_workspace_mode(workspace_id) {
-            let mut guard = self.workspaces.write();
-            drop(guard.get_or_insert_mount(workspace_id, mode));
-        }
-        self.workspaces.read().get_mount(workspace_id).map(|m| {
-            (
-                Arc::clone(&m.managed_runs),
-                Arc::clone(&m.active_automation_checks),
-                Arc::clone(&m.supervisor_wake),
-            )
+        self.workspaces.read().get(workspace_id).and_then(|m| {
+            Some((
+                m.spawner()?,
+                Arc::clone(m.managed_runs()?),
+                Arc::clone(m.active_automation_checks()?),
+                Arc::clone(m.supervisor_wake()?),
+            ))
         })
     }
 
@@ -714,31 +654,35 @@ impl DaemonRuntime {
                 }
                 Ok(0)
             }
-            DetachDisposition::JoinedInFlight(notify) => {
-                notify.notified().await;
+            DetachDisposition::JoinedInFlight(mut done) => {
+                if done.wait_for(|v| *v).await.is_err() {
+                    lody_telemetry::tracing::debug!("runtime.detach_joined_sender_dropped");
+                }
                 Ok(0)
             }
             DetachDisposition::Started {
                 session_ids,
                 sessions,
-                supervisor,
-                notify,
+                scope,
+                managed_runs,
+                done_tx,
             } => {
+                let _completion_guard = DetachCompletionGuard {
+                    workspaces: &self.workspaces,
+                    workspace_id,
+                    done_tx: Some(done_tx),
+                };
                 let drained = sessions.len();
-                supervisor.managed_runs.stop_all();
-                supervisor
-                    .shutdown_tx
-                    .send(true)
-                    .log_trace_if_err("runtime.supervisor_shutdown_send");
-                if let Some(task) = supervisor.task {
-                    task.await.log_debug_if_err("runtime.supervisor_join");
-                }
+                managed_runs.stop_all();
                 for sid in &session_ids {
                     self.deps.pty.close_session_terminals(sid);
                 }
                 for handle in sessions {
                     handle.shutdown().await;
                 }
+                scope
+                    .shutdown(self.settling_timeout.max(self.cancel_drain_timeout))
+                    .await;
 
                 let erase_res = if erase_local_state {
                     self.erase_local_workspace_stores(workspace_id)
@@ -746,9 +690,7 @@ impl DaemonRuntime {
                     Ok(())
                 };
 
-                self.workspaces.write().finish_detach(workspace_id);
-                notify.notify_waiters();
-
+                drop(_completion_guard);
                 erase_res?;
                 Ok(drained)
             }
@@ -802,20 +744,58 @@ impl DaemonRuntime {
                     .and_then(|m| m.base_branch)
             });
 
+        let initial_inbox_paused = if self.deps.engine.is_connected() {
+            self.deps
+                .engine
+                .read_session_meta(workspace_id, session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.queue_paused)
+        } else {
+            false
+        };
+
         let mut guard = self.workspaces.write();
-        let mount = guard.get_or_insert_mount(workspace_id, engine_mode)?;
-        if let Some(existing) = mount.sessions.get(session_id) {
-            return Ok(existing.clone());
+        if guard.get_mut(workspace_id).is_none() {
+            if guard.is_detaching(workspace_id) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "workspace is currently detaching",
+                ));
+            }
+            self.ensure_not_shutting_down()?;
+            drop(guard.attach(workspace_id, engine_mode, &self.root_cancel)?);
+        }
+        let mount = guard.get_mut(workspace_id).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "workspace is currently detaching",
+            )
+        })?;
+        if let Some(existing) = mount.session(session_id) {
+            if !existing.is_closed() {
+                return Ok(existing.clone());
+            }
+            mount.remove_session(session_id);
         }
 
-        let workspace_encrypted =
-            matches!(mount.security_mode, WorkspaceSecurityMode::Encrypted { .. });
-        let supervisor_wake = Some(Arc::clone(&mount.supervisor_wake));
+        let spawner = mount.spawner().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "workspace is currently detaching",
+            )
+        })?;
+        let workspace_encrypted = matches!(
+            mount.security_mode(),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
+        let supervisor_wake = mount.supervisor_wake().cloned();
         let handle = spawn_session_actor(
             SessionSpawnOptions {
                 workspace_id: workspace_id.clone(),
                 session_id: session_id.clone(),
                 workspace_encrypted,
+                initial_inbox_paused,
                 depth,
                 local_project_id,
                 project_root,
@@ -829,11 +809,12 @@ impl DaemonRuntime {
                 supervisor_wake,
             },
             Arc::clone(&self.deps),
+            &spawner,
             Arc::clone(&self.mcp_endpoint),
             self.mcp_stdio_mount_builder.clone(),
             Arc::clone(&self.acp_start_semaphore),
         );
-        mount.sessions.insert(session_id.clone(), handle.clone());
+        mount.insert_session(session_id.clone(), handle.clone());
         drop(guard);
         self.ensure_workspace_supervisor(workspace_id);
         Ok(handle)
@@ -1452,10 +1433,10 @@ impl DaemonRuntime {
                         .inbox
                         .set_inbox_paused(&workspace_id, &session_id, pause_inbox)?;
                 }
-                if pause_inbox && self.deps.engine.is_connected() {
+                if self.deps.engine.is_connected() {
                     self.deps
                         .engine
-                        .set_message_queue_paused(&workspace_id, &session_id, true)
+                        .set_message_queue_paused(&workspace_id, &session_id, pause_inbox)
                         .log_warn_if_err("runtime.pause_mq_on_cancel");
                 }
                 Ok(AppResponse::SessionCancelled { session_id })
@@ -1825,7 +1806,8 @@ impl DaemonRuntime {
                             .cancel_item(&scope, &wait.id, now_ms)?,
                     );
                     if wait.run.is_some()
-                        && let Some((runs, _, _)) = self.managed_runs_for_workspace(&workspace_id)
+                        && let Some((_, runs, _, _)) =
+                            self.managed_runs_for_workspace(&workspace_id)
                     {
                         runs.stop(&wait.id);
                     }
@@ -1864,13 +1846,28 @@ impl DaemonRuntime {
                     now_ms.unwrap_or_else(|| self.deps.clock.now_epoch_ms().as_i64());
                 let sched_next =
                     tick_workspace_schedules(self, &workspace_id, effective_now).await?;
-                let auto_next = if let Some((runs, active_checks, wake)) =
-                    self.managed_runs_for_workspace(&workspace_id)
-                {
+                let auto_resources = match self.managed_runs_for_workspace(&workspace_id) {
+                    Some(res) => Some(res),
+                    None if !self.workspaces.read().is_detaching(&workspace_id) => {
+                        if let Ok(mode) = self.resolve_workspace_mode(&workspace_id)
+                            && self.ensure_not_shutting_down().is_ok()
+                        {
+                            drop(self.workspaces.write().attach(
+                                &workspace_id,
+                                mode,
+                                &self.root_cancel,
+                            ));
+                        }
+                        self.managed_runs_for_workspace(&workspace_id)
+                    }
+                    None => None,
+                };
+                let auto_next = if let Some((spawner, runs, active_checks, wake)) = auto_resources {
                     let mut reconciled = false;
                     tick_workspace_automations(
                         self,
                         &workspace_id,
+                        &spawner,
                         &runs,
                         &active_checks,
                         &wake,
@@ -2243,25 +2240,23 @@ impl DaemonRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_with_budget(self.settling_timeout.max(self.cancel_drain_timeout))
+            .await;
+    }
+
+    pub async fn shutdown_with_budget(&self, budget: Duration) {
+        self.root_cancel.cancel();
         *self.store_mirror_sub.lock() = None;
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
             runner.shutdown();
         }
         self.deps.pty.close_all_terminals();
-        let (handles, supervisors) = self.workspaces.write().drain_all();
-        for sup in supervisors {
-            sup.managed_runs.stop_all();
-            sup.shutdown_tx
-                .send(true)
-                .log_trace_if_err("runtime.shutdown_supervisor_send");
-            if let Some(task) = sup.task {
-                task.await
-                    .log_debug_if_err("runtime.shutdown_supervisor_join");
-            }
-        }
-        for handle in handles {
-            handle.shutdown().await;
+        let (drained, in_flight) = self.workspaces.write().drain_all();
+        shutdown_drained_workspaces(&self.deps, drained, in_flight, budget).await;
+        let root_scope = self.root_scope.lock().take();
+        if let Some(scope) = root_scope {
+            scope.shutdown(budget).await;
         }
     }
 
@@ -2748,7 +2743,16 @@ impl DaemonRuntime {
 impl ApplicationService for DaemonRuntime {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| handle.block_on(self.execute_async(caller, cmd)))
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(self.execute_async(caller, cmd)))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(self.execute_async(caller, cmd))
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
         } else if let Some(rt) = &self.owned_tokio {
             rt.block_on(self.execute_async(caller, cmd))
         } else {
@@ -2761,7 +2765,13 @@ impl ApplicationService for DaemonRuntime {
 
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| handle.block_on(self.query_async(caller, query)))
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(self.query_async(caller, query)))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(self.query_async(caller, query))
+            } else {
+                self.query_sync(caller, query)
+            }
         } else if let Some(rt) = &self.owned_tokio {
             rt.block_on(self.query_async(caller, query))
         } else {
@@ -2783,7 +2793,15 @@ impl ApplicationService for DaemonRuntime {
 
     fn drain_for_shutdown(&self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| handle.block_on(self.shutdown()));
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(self.shutdown()));
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(self.shutdown());
+            } else {
+                lody_telemetry::tracing::warn!(
+                    "single-threaded tokio runtime skipped sync drain_for_shutdown"
+                );
+            }
         } else if let Some(rt) = &self.owned_tokio {
             rt.block_on(self.shutdown());
         }

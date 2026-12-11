@@ -57,24 +57,56 @@ fn read_host_secret_from_stdin() -> Result<String, String> {
     Ok(trimmed)
 }
 
-async fn shutdown_agent_subsystem_with_timeout(state: &lody_app_server::router::AppServerState) {
-    let drain_timeout_ms = state
-        .shutdown
-        .shutdown_params()
-        .and_then(|p| p.drain_timeout_ms)
-        .unwrap_or(3_000);
-    if tokio::time::timeout(
-        Duration::from_millis(drain_timeout_ms),
-        state.agent_subsystem.shutdown(),
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            ctrl = tokio::signal::ctrl_c() => {
+                if let Err(err) = ctrl {
+                    lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+                }
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+        }
+    }
+}
+
+fn configured_drain_timeout(state: &lody_app_server::router::AppServerState) -> Duration {
+    Duration::from_millis(
+        state
+            .shutdown
+            .shutdown_params()
+            .and_then(|p| p.drain_timeout_ms)
+            .unwrap_or(3_000),
     )
-    .await
-    .is_err()
+}
+
+async fn shutdown_agent_subsystem_with_timeout(state: &lody_app_server::router::AppServerState) {
+    let drain_timeout = configured_drain_timeout(state);
+    if tokio::time::timeout(drain_timeout, state.agent_subsystem.shutdown())
+        .await
+        .is_err()
     {
         lody_telemetry::tracing::warn!(
-            drain_timeout_ms,
+            drain_timeout_ms = drain_timeout.as_millis() as u64,
             "agent_subsystem shutdown exceeded drain_timeout_ms; exiting"
         );
     }
+    state.shutdown.shutdown_scope(drain_timeout).await;
 }
 
 async fn run_server_until_exit(
@@ -87,16 +119,22 @@ async fn run_server_until_exit(
     let mut rpc_shutdown = false;
     let mut fatal_failure = false;
     tokio::select! {
-        ctrl = tokio::signal::ctrl_c() => {
-            if let Err(err) = ctrl {
-                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
-            }
+        _ = wait_for_termination_signal() => {
+            state.shutdown.advance_to_stopped();
         }
-        _ = state.shutdown.wait_for_shutdown() => {
+        _ = async {
+            if state.shutdown.wait_draining().await.is_some() {
+                state
+                    .shutdown
+                    .drive_drain_to_stopped(&state.diagnostics, state.ports.clock.as_ref())
+                    .await;
+            }
+        } => {
             rpc_shutdown = true;
         }
         fatal = server.wait_fatal() => {
             fatal_failure = true;
+            state.shutdown.advance_to_stopped();
             match fatal {
                 Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
                 None => eprintln!("app-server listener task stopped unexpectedly"),
@@ -250,7 +288,34 @@ async fn main() -> ExitCode {
             let pid = std::process::id();
             match target {
                 ListenTarget::Stdio => {
-                    let res = lody_app_server::transport::serve_stdio(Arc::clone(&state)).await;
+                    let stdio_state = Arc::clone(&state);
+                    let stdio_fut = async move {
+                        let out =
+                            lody_app_server::transport::serve_stdio(Arc::clone(&stdio_state)).await;
+                        stdio_state.shutdown.advance_to_stopped();
+                        out
+                    };
+                    let driver_state = Arc::clone(&state);
+                    let driver_fut = async move {
+                        tokio::select! {
+                            _ = wait_for_termination_signal() => {
+                                driver_state.shutdown.advance_to_stopped();
+                            }
+                            _ = async {
+                                if driver_state.shutdown.wait_draining().await.is_some() {
+                                    driver_state
+                                        .shutdown
+                                        .drive_drain_to_stopped(
+                                            &driver_state.diagnostics,
+                                            driver_state.ports.clock.as_ref(),
+                                        )
+                                        .await;
+                                }
+                            } => {}
+                            _ = driver_state.shutdown.wait_stopped() => {}
+                        }
+                    };
+                    let (res, ()) = tokio::join!(stdio_fut, driver_fut);
                     shutdown_agent_subsystem_with_timeout(&state).await;
                     drop(data_dir_lock);
                     if let Err(err) = res {

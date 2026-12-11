@@ -318,12 +318,87 @@ final class SmokeListener: MobileEventListener, @unchecked Sendable {
     func onExternalDocUpdate(update: MobileExternalDocUpdate) {}
 }
 
+func expectUpstreamUnavailable(_ op: () throws -> Void, label: String) {
+    do {
+        try op()
+        fatalError("expected upstream_unavailable for \(label), but call succeeded")
+    } catch let err as MobileClientError {
+        switch err {
+        case let .Failed(code, _):
+            precondition(
+                code == "upstream_unavailable",
+                "expected upstream_unavailable for \(label), got \(code)"
+            )
+        }
+    } catch {
+        fatalError("unexpected error type for \(label): \(error)")
+    }
+}
+
 @main
 struct SmokeRunner {
     static func main() throws {
-        let listener = SmokeListener()
-        let client = try createMobileLodyClient(
+        // 1. Bare V1 createMobileLodyClient without host bridges / storage must fail closed.
+        let bareListener = SmokeListener()
+        let bareClient = try createMobileLodyClient(
             config: MobileClientConfig(serverId: "", baseDataDir: "/tmp/lody-mobile-smoke")
+        )
+        try bareClient.start(
+            authBridge: SmokeAuth(),
+            kekCustody: SmokeKek(),
+            passkeyBridge: nil,
+            eventListener: bareListener
+        )
+        expectUpstreamUnavailable(
+            { try bareClient.verifyPlaintextWorkspace(workspaceId: "ws-smoke") },
+            label: "verifyPlaintextWorkspace"
+        )
+        expectUpstreamUnavailable(
+            {
+                _ = try bareClient.executeJson(
+                    commandJson: "{\"schemaVersion\":1,\"command\":{\"domain\":\"auth\",\"action\":\"current_token_status\",\"payload\":{}}}"
+                )
+            },
+            label: "executeJson"
+        )
+        expectUpstreamUnavailable(
+            {
+                _ = try bareClient.openExternalDoc(
+                    workspaceId: "ws-smoke",
+                    docId: "today-u1-2026-12-11"
+                )
+            },
+            label: "openExternalDoc"
+        )
+        expectUpstreamUnavailable(
+            { try bareClient.suspend(drainTimeoutMs: 100) },
+            label: "suspend"
+        )
+        expectUpstreamUnavailable(
+            { try bareClient.trimMemory() },
+            label: "trimMemory"
+        )
+        try bareClient.stop()
+
+        // 2. Real production factory openMobileLodyClientProduction exercises full SQLite + RepoEngine FFI flow.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lody-mobile-smoke-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let listener = SmokeListener()
+        let client = try openMobileLodyClientProduction(
+            config: MobileProductionConfig(
+                serverId: "",
+                baseDataDir: tempDir.path,
+                initialWorkspaceId: "ws-smoke",
+                readOnlyOffline: false,
+                instanceId: "inst-swift-smoke",
+                controlApiUrl: "https://api.lody.ai/api",
+                authIssuerUrl: "https://lody.ai",
+                streamsSyncUrl: nil,
+                userId: "u-swift-smoke"
+            )
         )
         try client.start(
             authBridge: SmokeAuth(),
@@ -338,7 +413,7 @@ struct SmokeRunner {
         )
         try client.applyExternalDocUpdate(
             handleId: doc.handleId,
-            updateBytes: Data([0x00, 0xFF, 0x13, 0x37])
+            updateBytes: doc.snapshotBytes
         )
         try client.closeExternalDoc(handleId: doc.handleId)
         let reply = try client.executeJson(
@@ -349,7 +424,11 @@ struct SmokeRunner {
         try client.resume()
         try client.trimMemory()
         try client.stop()
-        precondition(listener.seqs == [1, 2, 3, 4], "expected monotonic seqs [1, 2, 3, 4], got \(listener.seqs)")
+        precondition(
+            listener.seqs.count == 4
+                && zip(listener.seqs, listener.seqs.dropFirst()).allSatisfy(<),
+            "expected 4 strictly increasing seqs, got \(listener.seqs)"
+        )
         print("Swift FFI smoke test passed (seqs=\(listener.seqs))")
     }
 }

@@ -34,81 +34,255 @@ use lody_app_protocol::{
     UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
     authorize_role_method, authorize_ui_client_command, authorize_wire_frame, error_codes,
 };
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_runtime::{TaskScope, TaskSpawner};
 use lody_telemetry::ErrorClass;
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// Level-triggered shutdown coordinator shared across `AppServerState`, listeners, and `main`.
-#[derive(Debug)]
+/// Explicit lifecycle phase for `lody-app-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerPhase {
+    Serving,
+    Draining {
+        drain_budget: Duration,
+        params: ServerShutdownParams,
+    },
+    Stopped,
+}
+
+enum DrainDriveState {
+    Idle,
+    PendingWithFlush {
+        flush_rx: watch::Receiver<bool>,
+        outbound: Arc<OutboundQueue>,
+        conn_id: String,
+        drain_budget: Duration,
+    },
+    PendingTimer {
+        drain_budget: Duration,
+    },
+    Claimed,
+}
+
+/// Level-triggered phase and task-scope coordinator shared across `AppServerState`, listeners, and `main`.
 pub struct ShutdownCoordinator {
-    shutdown_started: AtomicBool,
-    accept_stop_tx: watch::Sender<bool>,
-    shutdown_tx: watch::Sender<Option<ServerShutdownParams>>,
+    phase_tx: watch::Sender<ServerPhase>,
+    params_slot: Mutex<Option<ServerShutdownParams>>,
+    drain_state: Mutex<DrainDriveState>,
+    scope: Mutex<Option<TaskScope>>,
+    spawner: TaskSpawner,
+}
+
+impl std::fmt::Debug for ShutdownCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShutdownCoordinator")
+            .field("phase", &*self.phase_tx.borrow())
+            .finish()
+    }
 }
 
 impl Default for ShutdownCoordinator {
     fn default() -> Self {
-        let (accept_stop_tx, _) = watch::channel(false);
-        let (shutdown_tx, _) = watch::channel(None);
+        let (phase_tx, _) = watch::channel(ServerPhase::Serving);
+        let scope = TaskScope::root("app_server");
+        let spawner = scope.spawner();
         Self {
-            shutdown_started: AtomicBool::new(false),
-            accept_stop_tx,
-            shutdown_tx,
+            phase_tx,
+            params_slot: Mutex::new(None),
+            drain_state: Mutex::new(DrainDriveState::Idle),
+            scope: Mutex::new(Some(scope)),
+            spawner,
         }
     }
 }
 
 impl ShutdownCoordinator {
-    /// Claims the one-shot shutdown transition, returning `true` for the first caller.
-    pub fn begin_shutdown_once(&self) -> bool {
-        !self.shutdown_started.swap(true, Ordering::SeqCst)
+    /// Returns the background task spawner scoped to the server's lifetime.
+    pub fn spawner(&self) -> &TaskSpawner {
+        &self.spawner
     }
 
-    /// Stops listener `accept()` loops immediately while active connections flush `Ack`.
-    pub fn stop_accepting(&self) {
-        if self.accept_stop_tx.send(true).is_err() {
-            lody_telemetry::tracing::debug!("accept_stop receiver already dropped");
+    /// Returns the current server lifecycle phase.
+    pub fn phase(&self) -> ServerPhase {
+        self.phase_tx.borrow().clone()
+    }
+
+    /// Transitions `Serving -> Draining` atomically, returning `true` for the first caller.
+    pub fn begin_draining(
+        &self,
+        drain_budget: Duration,
+        params: ServerShutdownParams,
+        flush_gate: Option<(watch::Receiver<bool>, Arc<OutboundQueue>, String)>,
+    ) -> bool {
+        let claimed = self.phase_tx.send_if_modified(|phase| {
+            if matches!(phase, ServerPhase::Serving) {
+                *phase = ServerPhase::Draining {
+                    drain_budget,
+                    params: params.clone(),
+                };
+                true
+            } else {
+                false
+            }
+        });
+        if claimed {
+            *self.params_slot.lock() = Some(params);
+            let next_drain = match flush_gate {
+                Some((flush_rx, outbound, conn_id)) => DrainDriveState::PendingWithFlush {
+                    flush_rx,
+                    outbound,
+                    conn_id,
+                    drain_budget,
+                },
+                None => DrainDriveState::PendingTimer { drain_budget },
+            };
+            *self.drain_state.lock() = next_drain;
+        }
+        claimed
+    }
+
+    /// Transitions `Serving | Draining -> Stopped` immediately.
+    pub fn advance_to_stopped(&self) {
+        *self.drain_state.lock() = DrainDriveState::Claimed;
+        self.phase_tx.send_if_modified(|phase| {
+            if !matches!(phase, ServerPhase::Stopped) {
+                *phase = ServerPhase::Stopped;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Drives an active `Draining` phase through its flush/timer budget and transitions to `Stopped`.
+    pub async fn drive_drain_to_stopped(
+        &self,
+        diagnostics: &DiagnosticTracker,
+        clock: &dyn ClockPort,
+    ) {
+        let state = {
+            let mut guard = self.drain_state.lock();
+            std::mem::replace(&mut *guard, DrainDriveState::Claimed)
+        };
+        match state {
+            DrainDriveState::PendingWithFlush {
+                mut flush_rx,
+                outbound,
+                conn_id,
+                drain_budget,
+            } => {
+                match tokio::time::timeout(drain_budget, flush_rx.wait_for(|flushed| *flushed))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => {
+                        lody_telemetry::tracing::debug!(
+                            conn_id = %conn_id,
+                            "shutdown flush sender dropped; proceeding with shutdown"
+                        );
+                    }
+                    Err(_) => {
+                        lody_telemetry::tracing::warn!(
+                            conn_id = %conn_id,
+                            error_class = ErrorClass::Retryable.as_str(),
+                            error_code = error_codes::TIMEOUT,
+                            drain_timeout_ms = drain_budget.as_millis() as u64,
+                            "server/shutdown drain budget expired; forcing connection close"
+                        );
+                        diagnostics.record_event(
+                            clock.now_epoch_ms().as_i64(),
+                            "shutdown",
+                            "shutdown_drain_timeout",
+                            None,
+                            Some(&conn_id),
+                            Some(ErrorClass::Retryable),
+                            Some(error_codes::TIMEOUT),
+                            "server/shutdown drain budget expired",
+                        );
+                        outbound.close_now();
+                    }
+                }
+                self.advance_to_stopped();
+            }
+            DrainDriveState::PendingTimer { drain_budget } => {
+                tokio::time::sleep(drain_budget).await;
+                self.advance_to_stopped();
+            }
+            DrainDriveState::Idle | DrainDriveState::Claimed => {
+                self.wait_stopped().await;
+            }
         }
     }
 
-    /// Waits until `stop_accepting()` has been triggered.
-    pub async fn wait_stop_accepting(&self) {
-        let mut rx = self.accept_stop_tx.subscribe();
-        if rx.wait_for(|stopped| *stopped).await.is_err() {
-            lody_telemetry::tracing::debug!("accept_stop sender dropped");
+    /// Waits until the server enters `Draining` or `Stopped`.
+    pub async fn wait_draining_or_stopped(&self) -> ServerPhase {
+        let mut rx = self.phase_tx.subscribe();
+        match rx
+            .wait_for(|phase| !matches!(phase, ServerPhase::Serving))
+            .await
+        {
+            Ok(guard) => guard.clone(),
+            Err(_) => ServerPhase::Stopped,
         }
     }
 
-    /// Signals full server shutdown (socket cleanup, lock release, `serve` loop exit).
+    /// Waits until the server enters `Draining` (returning budget and params) or `Stopped`.
+    pub async fn wait_draining(&self) -> Option<(Duration, ServerShutdownParams)> {
+        let mut rx = self.phase_tx.subscribe();
+        let Ok(guard) = rx
+            .wait_for(|phase| !matches!(phase, ServerPhase::Serving))
+            .await
+        else {
+            return None;
+        };
+        match &*guard {
+            ServerPhase::Draining {
+                drain_budget,
+                params,
+            } => Some((*drain_budget, params.clone())),
+            ServerPhase::Serving | ServerPhase::Stopped => None,
+        }
+    }
+
+    /// Signals full server shutdown (`Stopped`), preserving compatibility for direct callers.
     pub fn trigger_shutdown(&self, params: ServerShutdownParams) {
-        if self.accept_stop_tx.send(true).is_err() {
-            lody_telemetry::tracing::debug!("accept_stop receiver already dropped");
-        }
-        if self.shutdown_tx.send(Some(params)).is_err() {
-            lody_telemetry::tracing::debug!("shutdown receiver already dropped");
-        }
+        *self.params_slot.lock() = Some(params);
+        self.advance_to_stopped();
     }
 
     /// Returns the captured `server/shutdown` parameters once shutdown has been triggered.
     pub fn shutdown_params(&self) -> Option<ServerShutdownParams> {
-        self.shutdown_tx.borrow().clone()
+        self.params_slot.lock().clone()
     }
 
-    /// Waits until `trigger_shutdown()` has been called and returns the shutdown parameters.
-    pub async fn wait_for_shutdown(&self) -> Option<ServerShutdownParams> {
-        let mut rx = self.shutdown_tx.subscribe();
-        if let Ok(guard) = rx.wait_for(|v| v.is_some()).await {
-            return guard.clone();
+    /// Waits until `Stopped` has been reached and returns the captured shutdown parameters.
+    pub async fn wait_stopped(&self) -> Option<ServerShutdownParams> {
+        let mut rx = self.phase_tx.subscribe();
+        if rx
+            .wait_for(|phase| matches!(phase, ServerPhase::Stopped))
+            .await
+            .is_ok()
+        {
+            return self.shutdown_params();
         }
         None
+    }
+
+    /// Shuts down all tracked connection and forwarder background tasks within `budget`.
+    pub async fn shutdown_scope(&self, budget: Duration) {
+        let scope = self.scope.lock().take();
+        if let Some(scope) = scope {
+            scope.shutdown(budget).await;
+        }
     }
 }
 
@@ -1340,56 +1514,22 @@ impl ConnectionSession {
                 self.server.replays.discard(&self.connection_id);
                 self.send_ok_with_priority(WirePriority::P0, id, &ack);
 
-                if self.server.shutdown.begin_shutdown_once() {
-                    self.server.shutdown.stop_accepting();
-                    let drain_budget = parsed
-                        .drain_timeout_ms
-                        .map(std::time::Duration::from_millis)
-                        .unwrap_or_else(|| std::time::Duration::from_secs(3));
-                    let mut flush_rx = self
-                        .outbound
-                        .enqueue_close_with_flush_signal(Some("server_shutdown".to_string()));
-                    let outbound = Arc::clone(&self.outbound);
-                    let server = Arc::clone(&self.server);
-                    let conn_id = self.connection_id.clone();
-                    tokio::spawn(async move {
-                        match tokio::time::timeout(
-                            drain_budget,
-                            flush_rx.wait_for(|flushed| *flushed),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(_)) => {
-                                lody_telemetry::tracing::debug!(
-                                    conn_id = %conn_id,
-                                    "shutdown flush sender dropped; proceeding with shutdown"
-                                );
-                            }
-                            Err(_) => {
-                                lody_telemetry::tracing::warn!(
-                                    conn_id = %conn_id,
-                                    error_class = ErrorClass::Retryable.as_str(),
-                                    error_code = error_codes::TIMEOUT,
-                                    drain_timeout_ms = drain_budget.as_millis() as u64,
-                                    "server/shutdown drain budget expired; forcing connection close"
-                                );
-                                server.diagnostics.record_event(
-                                    server.ports.clock.now_epoch_ms().as_i64(),
-                                    "shutdown",
-                                    "shutdown_drain_timeout",
-                                    None,
-                                    Some(&conn_id),
-                                    Some(ErrorClass::Retryable),
-                                    Some(error_codes::TIMEOUT),
-                                    "server/shutdown drain budget expired",
-                                );
-                                outbound.close_now();
-                            }
-                        }
-                        server.shutdown.trigger_shutdown(parsed);
-                    });
-                } else {
+                let drain_budget = parsed
+                    .drain_timeout_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or_else(|| std::time::Duration::from_secs(3));
+                let flush_rx = self
+                    .outbound
+                    .enqueue_close_with_flush_signal(Some("server_shutdown".to_string()));
+                if !self.server.shutdown.begin_draining(
+                    drain_budget,
+                    parsed,
+                    Some((
+                        flush_rx,
+                        Arc::clone(&self.outbound),
+                        self.connection_id.clone(),
+                    )),
+                ) {
                     self.outbound
                         .enqueue_close(Some("server_shutdown".to_string()));
                 }
@@ -2147,7 +2287,7 @@ impl ConnectionSession {
         let clock = Arc::clone(&self.server.ports.clock);
         let diagnostics = Arc::clone(&self.server.diagnostics);
         let conn_id = self.connection_id.clone();
-        tokio::spawn(async move {
+        self.server.shutdown.spawner().spawn_tracked(async move {
             let mut last_seq = since_seq;
             loop {
                 match rx.recv().await {
@@ -2244,7 +2384,7 @@ impl ConnectionSession {
         let conn_id = self.connection_id.clone();
         let cas_enabled = self.cas_refs_enabled;
         let cas_threshold = self.server.cas_bypass_threshold_bytes;
-        tokio::spawn(async move {
+        self.server.shutdown.spawner().spawn_tracked(async move {
             loop {
                 match rx.recv().await {
                     Ok(bytes) => {
@@ -2812,5 +2952,49 @@ fn map_port_error_code(kind: PortErrorKind) -> i64 {
         }
         PortErrorKind::Timeout => error_codes::TIMEOUT,
         PortErrorKind::Internal => error_codes::INTERNAL_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::OutboundQueueConfig;
+    use lody_app_protocol::ServerShutdownReason;
+    use lody_runtime::SystemClock;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn shutdown_coordinator_advances_serving_draining_stopped_within_paused_budget() {
+        let coord = Arc::new(ShutdownCoordinator::default());
+        assert_eq!(coord.phase(), ServerPhase::Serving);
+
+        let outbound = Arc::new(OutboundQueue::new(OutboundQueueConfig::default()));
+        let flush_rx = outbound.enqueue_close_with_flush_signal(Some("upgrade".to_string()));
+        let params = ServerShutdownParams {
+            reason: ServerShutdownReason::UserExit,
+            force: false,
+            drain_timeout_ms: Some(250),
+        };
+        let budget = Duration::from_millis(250);
+        assert!(coord.begin_draining(
+            budget,
+            params.clone(),
+            Some((flush_rx, Arc::clone(&outbound), "conn-1".to_string())),
+        ));
+        assert!(!coord.begin_draining(budget, params, None));
+        assert!(matches!(coord.phase(), ServerPhase::Draining { .. }));
+
+        let diagnostics = DiagnosticTracker::new(0);
+        let clock = SystemClock::new();
+        let driver = Arc::clone(&coord);
+        let drv_handle = tokio::spawn(async move {
+            driver.drive_drain_to_stopped(&diagnostics, &clock).await;
+        });
+
+        let stopped_params = tokio::time::timeout(Duration::from_millis(400), coord.wait_stopped())
+            .await
+            .expect("Draining must transition to Stopped when paused budget elapses");
+        assert!(stopped_params.is_some());
+        assert_eq!(coord.phase(), ServerPhase::Stopped);
+        drv_handle.await.expect("driver join");
     }
 }

@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 pub const LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION: u64 = 7;
 pub const LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -94,7 +96,8 @@ impl DataPlaneHub {
     fn new(
         sync_port: Arc<dyn DataPlaneSyncPort>,
         local_machine: Option<LocalMachineDataPlaneConfig>,
-        shutdown: Arc<Notify>,
+        shutdown: CancellationToken,
+        tracker: &TaskTracker,
     ) -> Arc<Self> {
         let clock: Arc<dyn ClockPort> = local_machine
             .as_ref()
@@ -142,7 +145,15 @@ impl DataPlaneHub {
                     hub.broadcast_raw(&line);
                 }
             });
-            let plane = MachineMonitorPlane::new(machine_id, sampler, clock, shutdown, broadcast);
+            let monitor_shutdown = Arc::new(Notify::new());
+            let cancel_bridge = shutdown.clone();
+            let monitor_notify = Arc::clone(&monitor_shutdown);
+            drop(tracker.spawn(async move {
+                cancel_bridge.cancelled().await;
+                monitor_notify.notify_one();
+            }));
+            let plane =
+                MachineMonitorPlane::new(machine_id, sampler, clock, monitor_shutdown, broadcast);
             *hub.machine_monitor.lock() = Some(plane);
         }
         hub
@@ -1349,7 +1360,7 @@ pub async fn start_local_loro_data_plane_server(
     namespace: &str,
     token: String,
     sync_port: Arc<dyn DataPlaneSyncPort>,
-    shutdown: Arc<Notify>,
+    shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     start_local_loro_data_plane_server_with_machine(
         data_dir, namespace, token, sync_port, None, shutdown,
@@ -1364,7 +1375,7 @@ pub async fn start_local_loro_data_plane_server_with_machine(
     token: String,
     sync_port: Arc<dyn DataPlaneSyncPort>,
     local_machine: Option<LocalMachineDataPlaneConfig>,
-    shutdown: Arc<Notify>,
+    shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     let (path, _broadcaster, handle) = start_local_loro_data_plane_server_with_broadcaster(
         data_dir,
@@ -1385,7 +1396,7 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     token: String,
     sync_port: Arc<dyn DataPlaneSyncPort>,
     local_machine: Option<LocalMachineDataPlaneConfig>,
-    shutdown: Arc<Notify>,
+    shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
@@ -1405,7 +1416,8 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
         .as_ref()
         .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
         .unwrap_or_default();
-    let hub = DataPlaneHub::new(sync_port, local_machine, Arc::clone(&shutdown));
+    let conn_tracker = TaskTracker::new();
+    let hub = DataPlaneHub::new(sync_port, local_machine, shutdown.clone(), &conn_tracker);
     let broadcaster = DataPlaneBroadcaster {
         hub: Arc::clone(&hub),
     };
@@ -1419,13 +1431,13 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     let sock_for_cleanup = socket_path.clone();
 
     let heartbeat_hub = Arc::clone(&hub);
-    let heartbeat_shutdown = Arc::clone(&shutdown);
-    let heartbeat_task = tokio::spawn(async move {
+    let heartbeat_shutdown = shutdown.clone();
+    let heartbeat_task = conn_tracker.spawn(async move {
         let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = heartbeat_shutdown.notified() => break,
+                _ = heartbeat_shutdown.cancelled() => break,
                 _ = ticker.tick() => {
                     heartbeat_hub.broadcast_presence_heartbeat();
                 }
@@ -1436,14 +1448,15 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown.notified() => break,
+                _ = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break; };
                     let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
                     let hub = Arc::clone(&hub);
                     let expected_token = token.clone();
-                    let conn_shutdown = Arc::clone(&shutdown);
-                    tokio::spawn(async move {
+                    let conn_shutdown = shutdown.clone();
+                    let writer_tracker = conn_tracker.clone();
+                    drop(conn_tracker.spawn(async move {
                         let (read_half, mut write_half) = stream.into_split();
                         let mut reader = BufReader::new(read_half);
 
@@ -1480,8 +1493,11 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
                         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
                         hub.register_connection(conn_id, tx.clone());
 
-                        let writer_task = tokio::spawn(async move {
-                            while let Some(line) = rx.recv().await {
+                        let writer_cancel = conn_shutdown.clone();
+                        let writer_task = writer_tracker.spawn(async move {
+                            while let Some(Some(line)) =
+                                writer_cancel.run_until_cancelled(rx.recv()).await
+                            {
                                 if write_half.write_all(line.as_bytes()).await.is_err() {
                                     break;
                                 }
@@ -1491,7 +1507,7 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
                         let mut assemblies = BTreeMap::new();
                         loop {
                             let next = tokio::select! {
-                                _ = conn_shutdown.notified() => None,
+                                _ = conn_shutdown.cancelled() => None,
                                 res = tokio::time::timeout(
                                     IDLE_TIMEOUT,
                                     read_bounded_line(&mut reader, LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES),
@@ -1527,13 +1543,15 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
                         writer_task
                             .await
                             .log_debug_if_err("data_plane.writer_task_join");
-                    });
+                    }));
                 }
             }
         }
         heartbeat_task
             .await
             .log_debug_if_err("data_plane.heartbeat_task_join");
+        conn_tracker.close();
+        drop(tokio::time::timeout(Duration::from_secs(2), conn_tracker.wait()).await);
         fs::remove_file(&sock_for_cleanup).log_trace_if_err("data_plane.rm_socket_on_shutdown");
     });
 
@@ -1546,7 +1564,7 @@ pub async fn start_local_loro_data_plane_server(
     _namespace: &str,
     _token: String,
     _sync_port: Arc<dyn DataPlaneSyncPort>,
-    _shutdown: Arc<Notify>,
+    _shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     Err(PortError::new(
         PortErrorKind::Unavailable,
@@ -1561,7 +1579,7 @@ pub async fn start_local_loro_data_plane_server_with_machine(
     _token: String,
     _sync_port: Arc<dyn DataPlaneSyncPort>,
     _local_machine: Option<LocalMachineDataPlaneConfig>,
-    _shutdown: Arc<Notify>,
+    _shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     Err(PortError::new(
         PortErrorKind::Unavailable,
@@ -1576,7 +1594,7 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     _token: String,
     _sync_port: Arc<dyn DataPlaneSyncPort>,
     _local_machine: Option<LocalMachineDataPlaneConfig>,
-    _shutdown: Arc<Notify>,
+    _shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
     Err(PortError::new(
         PortErrorKind::Unavailable,
