@@ -120,20 +120,7 @@ jobs:
         run: cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       - name: Run Rust tests and architecture DAG gate
-        run: |
-          cargo test --manifest-path apps/cli-rs/Cargo.toml --locked \
-            -p lody-arch-check \
-            -p lody-core \
-            -p lody-agent \
-            -p lody-client \
-            -p lody-app-protocol \
-            -p lody-app-server \
-            -p lody-mobile-uniffi \
-            -p lody-kernel \
-            -p lody-app \
-            -p lody-runtime \
-            -p lody-entry \
-            -p lody-conformance
+        run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked --workspace
 
       - name: Clean up git credential rewrite
         if: always()

@@ -96,6 +96,8 @@ struct RecordingAcpState {
     cancel_notify: WatchSignal,
     sink_notify: WatchSignal,
     prompt_notify: WatchSignal,
+    steer_entered: WatchSignal,
+    steer_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     sinks: Mutex<VecDeque<Arc<dyn AcpEventSink>>>,
 }
 
@@ -107,6 +109,8 @@ impl Default for RecordingAcpState {
             cancel_notify: WatchSignal::default(),
             sink_notify: WatchSignal::default(),
             prompt_notify: WatchSignal::default(),
+            steer_entered: WatchSignal::default(),
+            steer_gate: Mutex::new(None),
             sinks: Mutex::new(VecDeque::new()),
         }
     }
@@ -133,6 +137,11 @@ impl AcpSessionPort for RecordingAcpSession {
     }
 
     fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        let rx = self.state.steer_gate.lock().expect("steer_gate").take();
+        if let Some(rx) = rx {
+            self.state.steer_entered.signal();
+            rx.recv().expect("steer gate released");
+        }
         Ok(SteerVerdict::Applied)
     }
 
@@ -1417,6 +1426,96 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         .expect("cancel_turn called");
     assert!(perm_pos < cancel_pos);
     assert_eq!(actions.iter().filter(|a| *a == "cancel_turn").count(), 1);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let (steer_release_tx, steer_release_rx) = std::sync::mpsc::channel();
+    *acp_state.steer_gate.lock().expect("steer_gate") = Some(steer_release_rx);
+    let history = Arc::new(MemoryHistory::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        Vec::new(),
+        Duration::from_secs(60),
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let ws = WorkspaceId("ws_steer_nonblock".to_string());
+    let sid = SessionId("s_steer_nonblock".to_string());
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_base_1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "initial turn".to_string(),
+            },
+        )
+        .await
+        .expect("create session");
+
+    let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
+    wait_for_running_or_idle(&handle, true).await;
+    let _acp_sink = wait_for_acp_sink(&acp_state).await;
+
+    let steer_entered = acp_state.steer_entered.subscribe_next();
+    let rt_steer = runtime.clone();
+    let caller_steer = caller.clone();
+    let ws_steer = ws.clone();
+    let sid_steer = sid.clone();
+    let steer_task = tokio::spawn(async move {
+        rt_steer
+            .execute_async(
+                &caller_steer,
+                AppCommand::SteerTurn {
+                    workspace_id: ws_steer,
+                    session_id: sid_steer,
+                    turn_id: TurnId("t_steer_1".to_string()),
+                    prompt: "redirect".to_string(),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), steer_entered)
+        .await
+        .expect("port.steer entered on blocking pool");
+
+    // CancelSession must proceed without waiting for the blocked steer() call to return.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                pause_inbox: false,
+            },
+        ),
+    )
+    .await
+    .expect("cancel must not block behind synchronous steer")
+    .expect("cancel session");
+
+    steer_release_tx.send(()).expect("release steer gate");
+    let steer_res = tokio::time::timeout(Duration::from_secs(2), steer_task)
+        .await
+        .expect("steer task finishes once unblocked")
+        .expect("steer task join");
+    assert!(steer_res.is_ok());
 
     runtime.shutdown().await;
 }

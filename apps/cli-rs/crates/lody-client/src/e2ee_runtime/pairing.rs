@@ -143,10 +143,7 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_runtime_for_command(workspace_id, Some(pending.genesis))
             .await?;
-        match rt
-            .complete_pairing(&pending.session, user_id, member_id)
-            .await
-        {
+        match Box::pin(rt.complete_pairing(&pending.session, user_id, member_id)).await {
             Ok(snap) => {
                 let genesis_hash = hex::encode(snap.genesis);
                 self.verify_and_pin_mode(

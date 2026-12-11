@@ -259,23 +259,23 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     ) -> PortResult<ClientReply> {
         let data = match action {
             "status" | "get_state" => self.refresh_and_emit_status(workspace_id).await?,
-            "create_group" => self.handle_create_group(workspace_id, &payload).await?,
+            "create_group" => Box::pin(self.handle_create_group(workspace_id, &payload)).await?,
             "sync_ledger" => self.handle_sync_ledger(workspace_id, &payload).await?,
             "sync_envelopes" => self.handle_sync_envelopes(workspace_id).await?,
             "pair_initiate" => self.handle_pair_initiate(workspace_id, &payload).await?,
             "pair_approve" => self.handle_pair_approve(workspace_id, &payload).await?,
-            "pair_complete" => self.handle_pair_complete(workspace_id, &payload).await?,
+            "pair_complete" => Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?,
             "pair_list_pending" => self.handle_pair_list_pending(workspace_id).await?,
             "pair_withdraw" => self.handle_pair_withdraw(workspace_id, &payload).await?,
             "pair_decline" => self.handle_pair_decline(workspace_id, &payload).await?,
             "invite_member" => self.handle_invite_member(workspace_id, &payload).await?,
             "admit_member" => self.handle_admit_member(workspace_id, &payload).await?,
-            "rotate_epoch" => self.handle_rotate_epoch(workspace_id, &payload).await?,
+            "rotate_epoch" => Box::pin(self.handle_rotate_epoch(workspace_id, &payload)).await?,
             "resume_pending_rotations" => {
                 self.handle_resume_pending_rotations(workspace_id).await?
             }
-            "revoke_device" => self.handle_revoke_device(workspace_id, &payload).await?,
-            "remove_member" => self.handle_remove_member(workspace_id, &payload).await?,
+            "revoke_device" => Box::pin(self.handle_revoke_device(workspace_id, &payload)).await?,
+            "remove_member" => Box::pin(self.handle_remove_member(workspace_id, &payload)).await?,
             "list_devices" => self.handle_list_devices(workspace_id).await?,
             "write_device_note" => {
                 self.handle_write_device_note(workspace_id, &payload)

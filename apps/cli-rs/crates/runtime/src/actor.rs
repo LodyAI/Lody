@@ -117,6 +117,12 @@ enum ActorEvent {
         active_generation: Arc<AtomicU64>,
         result: PortResult<Box<dyn AcpSessionPort>>,
     },
+    SteerCompleted {
+        generation: Generation,
+        outcome: SteerOutcome,
+        verdict: SteerVerdict,
+        reply: Option<oneshot::Sender<PortResult<SteerVerdict>>>,
+    },
 }
 
 #[derive(Clone)]
@@ -490,7 +496,7 @@ struct LiveAgentSlot {
     instance_id: String,
     active_generation: Arc<AtomicU64>,
     prompt_in_flight: Arc<AtomicBool>,
-    port: Box<dyn AcpSessionPort>,
+    port: Arc<dyn AcpSessionPort>,
 }
 
 struct PendingNativeWork {
@@ -839,7 +845,7 @@ impl SessionActor {
                             instance_id,
                             active_generation,
                             prompt_in_flight: Arc::new(AtomicBool::new(false)),
-                            port,
+                            port: Arc::from(port),
                         });
                         self.process_event_loop(KernelEvent::AgentPrepared {
                             generation,
@@ -856,6 +862,23 @@ impl SessionActor {
                     }
                 }
                 self.maybe_claim_from_durable_inbox().await;
+            }
+            ActorEvent::SteerCompleted {
+                generation,
+                outcome,
+                verdict,
+                reply,
+            } => {
+                self.process_event_loop(KernelEvent::SteerVerdictReceived {
+                    generation,
+                    outcome,
+                })
+                .await;
+                self.maybe_claim_from_durable_inbox().await;
+                if let Some(tx) = reply {
+                    tx.send(Ok(verdict))
+                        .log_trace_opaque("actor.steer_reply_send");
+                }
             }
         }
     }
@@ -1019,8 +1042,7 @@ impl SessionActor {
                 false
             }
             ControlCommand::Steer { invocation, reply } => {
-                let res = self.execute_steer(invocation).await;
-                reply.send(res).log_trace_opaque("actor.steer_reply_send");
+                self.execute_steer(invocation, reply).await;
                 false
             }
             ControlCommand::AdmitChildDelegation {
@@ -1170,13 +1192,15 @@ impl SessionActor {
     async fn execute_steer(
         &mut self,
         invocation: FrozenTurnInvocation,
-    ) -> PortResult<SteerVerdict> {
+        reply: oneshot::Sender<PortResult<SteerVerdict>>,
+    ) {
         let (next_state, actions) =
             self.step_with_trace(KernelEvent::RequestSteer { invocation }, "request_steer");
         self.state = next_state;
 
         let mut verdict = SteerVerdict::NotApplied;
         let mut follow_ups = VecDeque::new();
+        let mut pending_reply = Some(reply);
         for action in actions {
             match action {
                 KernelAction::SendAgentSteer {
@@ -1184,24 +1208,66 @@ impl SessionActor {
                     prompt_text,
                     ..
                 } => {
-                    let res = match &self.live_agent {
-                        Some(slot) => slot.port.steer(&prompt_text),
-                        None => Ok(SteerVerdict::NotApplied),
-                    };
-                    let (v, outcome) = match res {
-                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
-                        Ok(SteerVerdict::NotApplied) => {
-                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
-                        }
-                        Ok(SteerVerdict::Unknown) | Err(_) => {
-                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
-                        }
-                    };
-                    verdict = v;
-                    follow_ups.push_back(KernelEvent::SteerVerdictReceived {
-                        generation,
-                        outcome,
-                    });
+                    if let Some(slot) = &self.live_agent {
+                        let port = Arc::clone(&slot.port);
+                        let event_tx = self.event_tx.clone();
+                        let reply_tx = pending_reply.take();
+                        let session_id = self.opts.session_id.0.clone();
+                        drop(self.spawner.spawn_cooperative(move |cancel| async move {
+                            let steer_task =
+                                tokio::task::spawn_blocking(move || port.steer(&prompt_text));
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => Ok(SteerVerdict::Unknown),
+                                join_res = steer_task => match join_res {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        lody_telemetry::tracing::warn!(
+                                            session_id = %session_id,
+                                            error = %err,
+                                            "actor.steer_join_failed"
+                                        );
+                                        Ok(SteerVerdict::Unknown)
+                                    }
+                                }
+                            };
+                            let (v, outcome) = match res {
+                                Ok(SteerVerdict::Applied) => {
+                                    (SteerVerdict::Applied, SteerOutcome::Applied)
+                                }
+                                Ok(SteerVerdict::NotApplied) => {
+                                    (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
+                                }
+                                Ok(SteerVerdict::Unknown) | Err(_) => {
+                                    (SteerVerdict::Unknown, SteerOutcome::Unknown)
+                                }
+                            };
+                            if let Err(tokio::sync::mpsc::error::SendError(
+                                ActorEvent::SteerCompleted {
+                                    verdict,
+                                    reply: Some(tx),
+                                    ..
+                                },
+                            )) = event_tx
+                                .send(ActorEvent::SteerCompleted {
+                                    generation,
+                                    outcome,
+                                    verdict: v,
+                                    reply: reply_tx,
+                                })
+                                .await
+                            {
+                                tx.send(Ok(verdict))
+                                    .log_trace_opaque("actor.steer_reply_send");
+                            }
+                        }));
+                    } else {
+                        verdict = SteerVerdict::NotApplied;
+                        follow_ups.push_back(KernelEvent::SteerVerdictReceived {
+                            generation,
+                            outcome: SteerOutcome::NotApplied,
+                        });
+                    }
                 }
                 KernelAction::SteerRejected {
                     steer_turn_id,
@@ -1213,7 +1279,11 @@ impl SessionActor {
                         reason = reason,
                         "steer rejected"
                     );
-                    return Err(PortError::new(PortErrorKind::Conflict, reason));
+                    if let Some(tx) = pending_reply.take() {
+                        tx.send(Err(PortError::new(PortErrorKind::Conflict, reason)))
+                            .log_trace_opaque("actor.steer_reply_send");
+                    }
+                    return;
                 }
                 other => {
                     self.execute_single_action(other, &mut follow_ups).await;
@@ -1223,7 +1293,10 @@ impl SessionActor {
         while let Some(ev) = follow_ups.pop_front() {
             self.process_event_loop(ev).await;
         }
-        Ok(verdict)
+        if let Some(tx) = pending_reply {
+            tx.send(Ok(verdict))
+                .log_trace_opaque("actor.steer_reply_send");
+        }
     }
 
     async fn process_event_loop(&mut self, initial: KernelEvent) {

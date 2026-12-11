@@ -25,18 +25,24 @@ fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
         .join("../..")
         .canonicalize()
         .expect("workspace root");
+    let profile_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| workspace_dir.join("target").join("debug"));
     let bin_name = if cfg!(windows) {
         format!("{bin_stem}.exe")
     } else {
         bin_stem.to_string()
     };
-    let bin_path = workspace_dir.join("target").join("debug").join(bin_name);
-    let status = Command::new(env!("CARGO"))
-        .current_dir(&workspace_dir)
-        .args(["build", "-p", pkg])
-        .status()
-        .expect("cargo build");
+    let bin_path = profile_dir.join(bin_name);
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&workspace_dir).args(["build", "-p", pkg]);
+    if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
+        cmd.arg("--release");
+    }
+    let status = cmd.status().expect("cargo build");
     assert!(status.success());
+    assert!(bin_path.exists(), "expected binary at {:?}", bin_path);
     guard.insert(key, bin_path.clone());
     bin_path
 }

@@ -67,8 +67,9 @@ async fn terminate_process_group(pgid: Option<u32>) {
         return;
     };
     let neg = format!("-{pid}");
+    // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
     Command::new("/bin/kill")
-        .args(["-TERM", &neg])
+        .args(["-TERM", "--", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -77,7 +78,7 @@ async fn terminate_process_group(pgid: Option<u32>) {
         .log_trace_if_err("automation.kill_pgid_term");
     tokio::time::sleep(Duration::from_millis(50)).await;
     Command::new("/bin/kill")
-        .args(["-KILL", &neg])
+        .args(["-KILL", "--", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -144,7 +145,7 @@ impl ManagedRunRegistry {
 
         let registry = Arc::clone(self);
         let spawner_inner = spawner.clone();
-        spawner.spawn(async move {
+        drop(spawner.spawn_cooperative(move |scope_cancel| async move {
             let wait_id = spec.wait_id.clone();
             let scope = spec.scope.clone();
             let now_start = deps.clock.now_epoch_ms().as_i64();
@@ -159,7 +160,7 @@ impl ManagedRunRegistry {
                 .open(&spec.log_path)
                 .ok();
 
-            if *cancel_rx.borrow_and_update() {
+            if *cancel_rx.borrow_and_update() || scope_cancel.is_cancelled() {
                 registry.remove_if_gen(&wait_id, run_gen);
                 return;
             }
@@ -249,11 +250,12 @@ impl ManagedRunRegistry {
                 }
             });
 
-            let wait_outcome = if *cancel_rx.borrow_and_update() {
+            let wait_outcome = if *cancel_rx.borrow_and_update() || scope_cancel.is_cancelled() {
                 None
             } else {
                 tokio::select! {
                     biased;
+                    _ = scope_cancel.cancelled() => None,
                     changed = cancel_rx.changed() => {
                         if changed.is_ok() && *cancel_rx.borrow_and_update() {
                             None
@@ -328,7 +330,7 @@ impl ManagedRunRegistry {
                     registry.remove_if_gen(&wait_id, run_gen);
                 }
             }
-        });
+        }));
     }
 }
 

@@ -1504,6 +1504,74 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         .unwrap();
     assert!(detach_res.is_ok());
 
+    let detach_pid_file = workdir_root.join("detach_child.pid");
+    auto_store
+        .register_run(
+            &scope,
+            &sid_enc,
+            &uid,
+            &AutomationRunInput {
+                command: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("sleep 30 & echo $! > '{}'; wait", detach_pid_file.display()),
+                ],
+                cwd: None,
+                env: None,
+                reason: Some("workspace detach pgid cleanup test".to_string()),
+            },
+            next_slot_ms + 5_000,
+        )
+        .unwrap();
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws_enc.clone(),
+                now_ms: Some(next_slot_ms + 5_000),
+            },
+        )
+        .await
+        .unwrap();
+    let detach_spawn_started = poll_clock.now_monotonic_ms();
+    let mut detach_sub_pid: Option<u32> = None;
+    while poll_clock
+        .now_monotonic_ms()
+        .elapsed_since(detach_spawn_started)
+        < 3_000
+    {
+        if let Ok(raw) = std::fs::read_to_string(&detach_pid_file)
+            && let Ok(parsed) = raw.trim().parse::<u32>()
+        {
+            detach_sub_pid = Some(parsed);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let detach_descendant_pid = detach_sub_pid.expect("detach test descendant spawned");
+    runtime.detach_workspace(&ws_enc, false).await.unwrap();
+    let detach_kill_started = poll_clock.now_monotonic_ms();
+    let mut detach_descendant_gone = false;
+    while poll_clock
+        .now_monotonic_ms()
+        .elapsed_since(detach_kill_started)
+        < 3_000
+    {
+        let probe = std::process::Command::new("/bin/kill")
+            .args(["-0", &detach_descendant_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status();
+        if probe.is_ok_and(|st| !st.success()) {
+            detach_descendant_gone = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        detach_descendant_gone,
+        "detaching workspace must cooperatively terminate managed run descendant process group"
+    );
+
     runtime.shutdown().await;
 }
 
