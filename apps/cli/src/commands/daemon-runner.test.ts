@@ -178,7 +178,6 @@ describe('daemon-runner lifecycle', () => {
     });
 
     expect(seenWorkerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
-    // `lody daemon restart` reuses these when it is given no flags.
     expect(readPidFileRecord(pidFilePath)?.startArgs).toEqual([
       '--paired-workspace',
       'acct-1/ws-1',

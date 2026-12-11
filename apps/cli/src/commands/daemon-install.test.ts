@@ -226,7 +226,6 @@ it.skipIf(process.platform === 'win32')(
 
     await installManagedDaemon({ start: true });
     expect(ports.preflight).not.toHaveBeenCalled();
-    // The runner resolves the recorded workspace itself, so no mode flag is needed here.
     expect(await fs.readFile(f.events, 'utf8')).toBe('started:daemon start --skip-auth-check\n');
     await expect(fs.access(mode)).resolves.toBeUndefined();
 

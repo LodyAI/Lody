@@ -137,7 +137,6 @@ describe('daemon start --paired-workspace', () => {
     expect(state.preflightCalls).toBe(0);
     expect(state.startedWithArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
     expect(state.exitCodes).toEqual([0]);
-    // Later flag-less starts and login/boot launches keep this workspace.
     expect(JSON.parse(fs.readFileSync(serviceModeFile(), 'utf8'))).toEqual({
       version: 1,
       pairedWorkspace: 'acct-1/ws-1',

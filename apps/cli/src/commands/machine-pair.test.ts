@@ -42,7 +42,6 @@ vi.mock('@/lib/e2ee/remote-pairing', () => ({
     };
   },
 }));
-// Process and service-manager boundaries; the service mode record is real.
 vi.mock('./daemon-shared', () => ({
   readPidFileRecord: () =>
     state.ownDaemon ? { version: 1, controlToken: 't', startedAtMs: 1, ...state.ownDaemon } : null,

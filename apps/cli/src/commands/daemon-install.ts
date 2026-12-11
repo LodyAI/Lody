@@ -189,8 +189,6 @@ export async function installManagedDaemon(
     throw new Error('--auth is unavailable in the local product');
   if (options.auth !== undefined && !options.auth.trim())
     throw new Error('Missing --auth credential');
-  // A paired encrypted machine has no account sign-in: reinstalling keeps its
-  // recorded workspace, while `--auth` connects the account daemon instead.
   let pairedService: ReturnType<typeof readDaemonServiceMode> = null;
   try {
     if (options.auth === undefined) pairedService = readDaemonServiceMode();

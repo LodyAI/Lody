@@ -445,8 +445,6 @@ export async function runDaemonRunner(
   let recordedStartArgs: string[];
   let pidRecord: DaemonPidRecord;
   try {
-    // A service manager launches this runner without arguments at login/boot;
-    // a paired encrypted machine must come back in its paired-workspace mode.
     recordedStartArgs = applyDaemonServiceMode(
       buildDaemonStartPassthroughArgs({}, rawArgs),
       readDaemonServiceMode(deps.serviceModePath)
