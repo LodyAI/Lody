@@ -1,7 +1,6 @@
 'use client';
 
 import { useId, useState } from 'react';
-import { SiteAnchor } from '@site/components/site-anchor';
 import type { ShowcaseLocale } from '@site/lib/landing-showcase';
 import { LandingAgentBanner } from './landing-agent-banner';
 import {
@@ -11,18 +10,13 @@ import {
   type BuiltinHarnessKind,
 } from './landing-agents-data';
 import { LANDING_AGENTS } from './landing-agents.generated';
-import { LandingSectionHead } from './landing-section-head';
+import { LandingScene } from './landing-scene';
 
 export type AgentsSectionCopy = {
-  eyebrow: string;
   title: string;
-  body: string;
-  footnote: string;
   docsLink: { href: string; label: string };
-  migrateLink: { href: string; label: string };
   wall: {
     title: string;
-    body: string;
     label: string;
   };
 };
@@ -47,12 +41,6 @@ function BuiltinHarnessInspector({ locale }: { locale: ShowcaseLocale }) {
 
   return (
     <figure className="home-panel" data-inview="">
-      <div className="home-panel__bar">
-        <span className="ui-traffic" aria-hidden="true" />
-        <span className="home-panel__title">{data.chromeTitle}</span>
-        <span className="ui-pill ui-pill--subtle ui-panel__status">{data.countBadge}</span>
-      </div>
-
       <div className="ui-harness">
         <div className="ui-harness__picker" role="tablist" aria-label={data.chromeTitle}>
           {data.harnesses.map((harness) => {
@@ -152,37 +140,21 @@ export function LandingAgentsSection({
   copy: AgentsSectionCopy;
 }) {
   return (
-    <section className="home-section home-subs" aria-labelledby="home-agents-title">
-      <div className="home-shell">
-        <div className="home-split">
-          <div>
-            <LandingSectionHead
-              eyebrow={copy.eyebrow}
-              title={copy.title}
-              titleId="home-agents-title"
-              body={copy.body}
-              docsLink={copy.docsLink}
-            >
-              <p className="home-docs-link home-docs-link--secondary">
-                <SiteAnchor href={copy.migrateLink.href}>{copy.migrateLink.label}</SiteAnchor>
-                <span aria-hidden="true">→</span>
-              </p>
-              <p className="home-footnote">{copy.footnote}</p>
-            </LandingSectionHead>
-          </div>
-
-          <BuiltinHarnessInspector locale={locale} />
-        </div>
-
+    <LandingScene
+      name="agents"
+      className="home-subs"
+      title={copy.title}
+      titleId="home-agents-title"
+      docsLink={copy.docsLink}
+      after={
         <div className="home-subs__wall">
-          <div className="home-subs__wall-head">
-            <h3 className="home-h3">{copy.wall.title}</h3>
-            <p className="home-body home-body--sm">{copy.wall.body}</p>
-          </div>
+          <h3 className="home-h3">{copy.wall.title}</h3>
           <LandingAgentBanner label={copy.wall.label} excludeIds={BUILTIN_HARNESS_IDS} />
         </div>
-      </div>
-    </section>
+      }
+    >
+      <BuiltinHarnessInspector locale={locale} />
+    </LandingScene>
   );
 }
 

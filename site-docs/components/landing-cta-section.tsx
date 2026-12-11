@@ -19,8 +19,6 @@ import {
 
 export type LandingCtaCopy = {
   slogan: string;
-  /** Shown under the slogan, one short line. */
-  lead: string;
   allPlatforms: string;
   allPlatformsHref: string;
   github: string;
@@ -57,7 +55,6 @@ export function LandingCtaSection({ copy }: { copy: LandingCtaCopy }) {
         <h2 className="home-cta__slogan" id="home-cta-slogan">
           {copy.slogan}
         </h2>
-        <p className="home-body home-cta__lead">{copy.lead}</p>
 
         <div className="home-actions home-cta__actions">
           <SiteAnchor

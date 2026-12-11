@@ -62,9 +62,10 @@ been measured on real integrated GPUs.
   same file.
 - **Restrained motion.** CSS motion (session-tree traveller, terminal cursor)
   runs only while its element carries `data-inview="true"` and motion is allowed.
-  There is no auto-advancing carousel, marquee, or scroll-driven scrubbing.
+  There is no auto-advancing carousel or marquee. Scroll-driven motion was also
+  excluded here; see the 2026-12-11 update.
 - **Stage as a captured screenshot.** The story `Product/Landing Showcase ›
-  Workspace` (`packages/components/src/stories/LandingShowcase.stories.tsx`)
+Workspace` (`packages/components/src/stories/LandingShowcase.stories.tsx`)
   composes production components: the Status + team sidebar with a parent
   conversation and its child sessions and Later / Settled folded, Today pinned
   beside it with teammate and conversation mentions, and a conversation whose
@@ -140,6 +141,26 @@ been measured on real integrated GPUs.
 - After an app UI change the screenshots are stale until someone runs
   `pnpm --filter @lody/site-docs capture:showcase` against a running Storybook and
   commits the output; nothing checks freshness.
+
+## Update 2026-12-11: scenes, scroll-linked motion and minimal copy
+
+Requested by a workspace member on the landing redesign branch (PR #4070); it
+reverses three points above and has not been separately confirmed by the owner.
+
+- **Scroll-linked motion is allowed again**, within the effects budget: only
+  transforms, opacity and clip paths, arrived state as the stylesheet default,
+  no pin without script, none under reduced motion or on small screens. The
+  earlier ban existed because the scripted demos scrubbed content and patched
+  scrolling page-wide; these scenes change no content and never move the
+  document except on a legend click.
+- **The hero and the stage are one scene.** The headline sits above the
+  screenshot, and three copies of the ASCII mark share one canvas behind the
+  window. Scrolling grows the window to the screen and pans a camera across the
+  same screenshot. The stage is still a captured picture, never a replica.
+- **Sections carry a title and at most one docs link.** Eyebrows, the hero
+  badge and lead, body paragraphs, feature bullet lists, the team tier buttons
+  and the traffic-light dots on panels were removed, along with their copy in
+  all eight locales. The marquee of phones became a row that fans out on scroll.
 
 ## Verification
 

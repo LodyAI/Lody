@@ -1,15 +1,12 @@
 'use client';
 
 import { useId, useState } from 'react';
-import { SiteAnchor } from '@site/components/site-anchor';
 import { LandingSectionHead } from './landing-section-head';
 
 export type SyncDeviceId = 'macbook' | 'studio' | 'iphone' | 'linux' | 'android' | 'cloud';
 
 export type RemoteSectionCopy = {
-  eyebrow: string;
   title: string;
-  body: string;
   docsLink: { href: string; label: string };
   diagram: {
     barTitle: string;
@@ -23,11 +20,6 @@ export type RemoteSectionCopy = {
     devices: Record<SyncDeviceId, { name: string; meta: string }>;
   };
   cliCommand: string;
-  pillars: readonly [
-    { title: string; body: string },
-    { title: string; body: string },
-    { title: string; body: string },
-  ];
 };
 
 type HeroDeviceSpec = {
@@ -320,21 +312,22 @@ export function LandingRemoteSection({ copy }: { copy: RemoteSectionCopy }) {
   const [activeDeviceId, setActiveDeviceId] = useState<SyncDeviceId>('macbook');
 
   return (
-    <section className="home-section home-remote home-cli" aria-labelledby="home-remote-title">
+    <section
+      className="home-section home-scene home-scene--remote home-remote home-cli"
+      aria-labelledby="home-remote-title"
+      data-scene=""
+    >
       <div className="home-shell">
         <div className="home-sync__layout">
           <div className="home-sync__head">
             <LandingSectionHead
-              align="center"
-              eyebrow={copy.eyebrow}
               title={copy.title}
               titleId="home-remote-title"
-              body={copy.body}
               docsLink={copy.docsLink}
             />
           </div>
 
-          <figure className="home-sync__panel" data-inview="">
+          <figure className="home-sync__panel" data-inview="" data-scene-anchor="">
             <div className="home-sync__stage">
               <SyncConstellationSvg
                 diagram={copy.diagram}
@@ -387,15 +380,6 @@ export function LandingRemoteSection({ copy }: { copy: RemoteSectionCopy }) {
               </code>
             </figcaption>
           </figure>
-
-          <ul className="home-sync__pillars">
-            {copy.pillars.map((pillar) => (
-              <li className="home-sync__pillar" key={pillar.title}>
-                <h3 className="home-sync__pillar-title">{pillar.title}</h3>
-                <p className="home-sync__pillar-body">{pillar.body}</p>
-              </li>
-            ))}
-          </ul>
         </div>
       </div>
     </section>

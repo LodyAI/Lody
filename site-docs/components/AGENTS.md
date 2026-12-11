@@ -25,39 +25,40 @@ and the product replica's recorded shape are in
   React may enhance dismissal and scroll locking, not own basic disclosure.
 - The landing (`/`, `/home`, `/<locale>/`, `/<locale>/home`) is `landing.tsx` (copy,
   nav, promo strip, 4-column sitemap footer) around `home-experience.tsx`. Page order:
-  hero (individual-first value prop + download & GitHub actions) → product stage (the
-  only desktop screenshot, with a 3-item legend) → native iOS & Android
-  (interactive iOS App Store / Android Google Play QR dock + pauseable scrolling
-  banner of localized light/dark native Simulator captures for Dynamic Island,
-  Live Activity, Chats, Conversation, and Daily Notes framed in
-  `iphone-17-pro-silver.webp`) → community voices wall (3-column
-  counter-drifting vertical slow-scroll X/Discord/GitHub wall in
-  `landing-community-section.tsx` + `landing-community-data.ts`, with hover/focus
-  pause, global pause toggle, reduced-motion static grid, and mobile swipe strip)
-  → full native multi-agent harnesses + open ACP
-  matrix (interactive 10-harness built-in inspector backed by
-  `landing-agents-data.ts` + deduplicated open ACP `landing-agent-banner.tsx`) →
-  local-first real-time sync engine (`landing-remote-section.tsx` with an
-  interactive multi-device encrypted sync constellation SVG showing unlimited
-  device reach, E2EE in transit, and a `.home-cli` daemon command for
-  `landing_cli` copy attribution) → Daily Notes / Today (interactive Today outliner replica in
-  `landing-today-replica.tsx` with fold, zoom breadcrumbs, live `@session`
-  status menus, teammate streams, and `@` picker) → Agent Team (interactive
-  single-pane `@Role` chat replica in `landing-roles-replica.tsx` with
-  inspectable `@Role` popover cards, collapsible child sessions, scenario
-  switch, and `@` follow-up composer) → human teammate collaboration
-  (interactive workspace sharing panel in `landing-team-replica.tsx` with
-  locale-matched portrait avatars under `public/landing/avatars/`, live chat
-  access controls, machine/project sharing toggles, and member directory +
-  Today `@teammate` mentions, synced with 3 clickable tiers) → End-to-End
-  Encryption (Keychain & signed ledger UI slice) → closing CTA with the real
-  macOS app icon (`/icon-mac.png`). Sections share
-  `landing-section-head.tsx`; styles live in `app/home.css`. The page is ordinary
-  document flow with free scroll: no hero spring, scroll-snap, or scroll-driven
-  scrubbing.
-- The hero art is `ascii-jellyfish.tsx` inside `OptionalEnhancement`. It starts
-  after load + idle, so the hero H1 stays the LCP element, and its static fallback
-  is the CSS dot silhouette `.ascii-jellyfish__dots`. Both draw the logo's shape
+  hero scene (`landing-hero-scene.tsx`: headline, download and GitHub actions, the
+  only desktop screenshot in a plain window, three legend labels) → native iOS and
+  Android (`landing-mobile-section.tsx`: five localized light/dark Simulator
+  captures framed in `iphone-17-pro-silver.webp` plus the App Store / Google Play
+  QR dock) → community voices wall (`landing-community-section.tsx` +
+  `landing-community-data.ts`, with hover/focus pause, a pause toggle, a
+  reduced-motion static grid and a mobile swipe strip) → built-in harness
+  inspector and open ACP matrix (`landing-agents-section.tsx`,
+  `landing-agent-banner.tsx`) → sync constellation with the `.home-cli` daemon
+  command for `landing_cli` copy attribution (`landing-remote-section.tsx`) →
+  Daily Notes replica (`landing-today-replica.tsx`) → Agent Role chat replica
+  (`landing-roles-replica.tsx`) → teammate sharing replica
+  (`landing-team-replica.tsx`, portraits under `public/landing/avatars/`) →
+  end-to-end encryption slice → closing CTA with the real macOS app icon
+  (`/icon-mac.png`). Styles live in `app/home.css`.
+- Every section is a scene: one title, at most one docs link, and one visual.
+  Do not add eyebrows, badges, body paragraphs or feature bullet lists back, and
+  do not draw window chrome such as traffic-light dots on a visual. Sections use
+  `LandingScene` and `LandingSectionHead` (`landing-scene.tsx`,
+  `landing-section-head.tsx`).
+- Scroll drives the scenes. `useScrollScenes` writes `--enter` and `--pass` on
+  each on-screen `[data-scene]`, and the hero scene writes its own `--stage-*`
+  values: the window grows from its resting size to the screen while the
+  jellyfish sinks behind it, then the pinned window pans a camera across the
+  three legend areas and pulls back. The stylesheet defaults are the arrived
+  state, so no-script visitors, small screens and reduced motion get the same
+  content in ordinary flow. Keep these effects on transforms, opacity and clip
+  paths, and never add scroll-snap or change the document's scroll position
+  except from a visitor's click on a legend label.
+- The hero art is `ascii-jellyfish.tsx` inside `OptionalEnhancement`: one canvas
+  holding three placed copies of the mark, a bell above the window's top edge and
+  tentacles out of both sides, with every glyph behind the opaque window skipped.
+  It starts after load + idle, and its static fallback is the CSS dot silhouettes
+  `.ascii-jellyfish__dots`. Both draw the logo's shape
   from `public/landing/lody-mark-mask.png`, the transparent colour logo (alpha =
   shape, luminance = glyph density). The mark rests dimmed and the pointer
   brightens nearby glyphs into the baked glow row; it stays monochrome, never the
@@ -73,14 +74,17 @@ and the product replica's recorded shape are in
 
 ## Product stage
 
-- The stage is a screenshot, not a replica: `home-experience.tsx` renders one
+- The stage is a screenshot, not a replica: `landing-hero-scene.tsx` renders one
   `<picture>` per theme from `lib/landing-showcase.ts` (AVIF with WebP fallback,
   1200 and 2400 px wide) for the page locale only. Both images are
   `loading="lazy"`, and CSS hides the other theme's picture, so a visitor fetches
   one image for their locale and theme. The hiding rule is repeated in
   `app/landing-first-paint.css`: the shared sheet is deferred on the landing, and
-  without the inlined rule the browser fetches both themes. Never add a
-  hand-written product UI here again; it drifted from the app.
+  without the inlined rule the browser fetches both themes. The stage now sits in
+  the first screen, so the hero and stage rules in `app/home.css` and
+  `app/landing-first-paint.css` must stay identical. Never add a
+  hand-written product UI here again; it drifted from the app. The immersive
+  scene moves a camera over the same screenshot instead.
 - The images in `public/landing/showcase/` are generated, not drawn: they come
   from the app Storybook story `Product/Landing Showcase › Workspace`
   (`packages/components/src/stories/LandingShowcase.stories.tsx`, production

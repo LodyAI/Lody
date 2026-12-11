@@ -252,84 +252,37 @@ html.dark .home {
   color: hsl(var(--landing-ink));
 }
 
-/* ---- Hero ------------------------------------------------------------------------------ */
+/* ---- Hero: copy above the workspace window, the ASCII jellyfish behind it ------ */
+
+.home {
+  --home-nav: 64px;
+}
+
+.home:has(.landing-promo-banner) {
+  --home-nav: 98px;
+}
 
 .home-hero {
   position: relative;
-  padding: calc(64px + clamp(3.5rem, 9vh, 6.5rem)) 0 clamp(3rem, 8vh, 5.5rem);
-}
-
-.home:has(.landing-promo-banner) .home-hero {
-  padding-top: calc(98px + clamp(3.5rem, 9vh, 6.5rem));
-}
-
-.home-hero__field {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  background-image:
-    radial-gradient(
-      closest-side,
-      hsl(var(--landing-glow) / calc(var(--landing-glow-strength) * 0.8)),
-      transparent
-    ),
-    radial-gradient(
-      circle,
-      hsl(var(--landing-dot) / var(--landing-dot-alpha)) 0.9px,
-      transparent 1.25px
-    );
-  background-position:
-    right 4% top 42%,
-    0 0;
-  background-repeat: no-repeat, repeat;
-  background-size:
-    min(70vw, 820px) min(70vw, 820px),
-    18px 18px;
-  mask-image: radial-gradient(ellipse 70% 75% at 70% 42%, black 10%, transparent 72%);
-}
-
-.home-hero__inner {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
-  align-items: center;
-  gap: clamp(2rem, 5vw, 4.5rem);
+  padding-top: calc(var(--home-nav) + clamp(2.25rem, 6.5vh, 4.5rem));
 }
 
 .home-hero__copy {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-}
-
-.home-hero__eyebrow {
-  display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  margin: 0 0 1.5rem;
-  padding: 0.32rem 0.78rem;
-  border: 1px solid hsl(var(--landing-border));
-  border-radius: 999px;
-  background: hsl(var(--landing-surface-1));
-  color: hsl(var(--landing-ink-muted));
-  font-family: var(--site-sans);
-  font-size: 0.8rem;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  box-shadow: var(--landing-shadow-button);
+  text-align: center;
 }
 
 .home-hero__title {
-  max-width: 17ch;
+  max-width: 20ch;
   margin: 0;
   color: hsl(var(--landing-ink));
   font-family: var(--site-sans);
-  font-size: clamp(2.5rem, 5vw, 4.15rem);
+  font-size: clamp(2.3rem, 4.6vw, 3.7rem);
   font-weight: 620;
   letter-spacing: -0.038em;
-  line-height: 1.05;
+  line-height: 1.06;
   text-wrap: balance;
 }
 
@@ -337,24 +290,135 @@ html.dark .home {
   color: hsl(var(--landing-ink-muted));
 }
 
-.home-hero__lead {
-  max-width: 34rem;
-  margin: 1.4rem 0 2.1rem;
-  color: hsl(var(--landing-ink-muted));
-  font-size: clamp(1rem, 1.35vw, 1.15rem);
-  line-height: 1.64;
-  text-wrap: pretty;
+.home-hero__cta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: clamp(1.4rem, 3.2vh, 2rem);
 }
 
-.home-hero__art {
+.home-hero__cta .home-actions,
+.home-hero__cta .home-links {
+  justify-content: center;
+}
+
+.home-hero__cta .home-links {
+  margin-top: 0.8rem;
+}
+
+/* The stage: one screenshot of the app in a plain window. At rest the window
+   sits under the copy with the jellyfish behind it. On wide screens with motion
+   allowed, scrolling grows the window until it fills the screen, then pans a
+   camera across it (`landing-hero-scene.tsx` writes the `--stage-*` values).
+   Without script the stage stays at rest in ordinary flow. */
+
+.home-stage {
+  --stage-top: 5.25rem;
+  --stage-legend: 4rem;
+  --stage-rest-w: min(var(--site-content-width), 1080px);
+  --stage-reach: clamp(1rem, 4vw, 3rem);
   position: relative;
-  justify-self: end;
-  width: 100%;
-  max-width: 500px;
-  aspect-ratio: 1 / 1.04;
+  margin-top: clamp(1rem, 3vh, 2rem);
 }
 
-/* ASCII mark: CSS dot silhouette first, canvas fades in over it. */
+.home-stage__pin {
+  position: relative;
+  padding: var(--stage-top) 0 clamp(3rem, 8vh, 5rem);
+}
+
+.home-stage__plate {
+  display: none;
+}
+
+.home-stage__sea {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 1;
+  width: min(100vw, calc(var(--stage-rest-w) + 2 * var(--stage-reach)));
+  height: calc(var(--stage-top) + var(--stage-rest-w) * 0.5);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.home-stage__window {
+  position: relative;
+  z-index: 2;
+  width: var(--stage-rest-w);
+  margin: 0 auto;
+}
+
+.home-stage__frame {
+  position: relative;
+  padding: 6px;
+  border: 1px solid hsl(var(--landing-border-strong));
+  border-radius: 20px;
+  background: hsl(var(--landing-surface-1));
+  box-shadow: var(--landing-shadow);
+}
+
+html.dark .home-stage__frame {
+  box-shadow:
+    inset 0 1px 0 hsl(0 0% 100% / 0.06),
+    var(--landing-shadow);
+}
+
+.home-stage__viewport {
+  position: relative;
+  aspect-ratio: 1440 / 900;
+  overflow: hidden;
+  border: 1px solid hsl(var(--landing-border));
+  border-radius: 14px;
+  background: hsl(var(--landing-surface-1));
+}
+
+.home-stage__camera {
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
+}
+
+.home-stage__shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.dark .home-stage__shot--light,
+html:not(.dark) .home-stage__shot--dark {
+  display: none;
+}
+
+.home-stage__legend {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  margin: 1.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.home-stage__stop {
+  display: inline-flex;
+  align-items: center;
+  height: 2.1rem;
+  padding: 0 0.95rem;
+  border: 1px solid hsl(var(--landing-border));
+  border-radius: 999px;
+  background: hsl(var(--landing-surface-1));
+  color: hsl(var(--landing-ink-muted));
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+/* ASCII mark: CSS dot silhouettes first, the canvas fades in over them. */
 .ascii-jellyfish {
   position: absolute;
   inset: 0;
@@ -363,13 +427,18 @@ html.dark .home {
 
 .ascii-jellyfish__dots {
   position: absolute;
-  inset: 4%;
+  inset: 0;
   display: block;
   opacity: 0.45;
+  transition: opacity 0.8s ease;
+}
+
+.ascii-jellyfish__dot-mark {
+  position: absolute;
+  aspect-ratio: 127 / 140;
   background-image: radial-gradient(circle, hsl(var(--landing-ink) / 0.7) 1.1px, transparent 1.6px);
   background-size: 7px 7px;
   mask: url('/landing/lody-mark-mask.png') center / contain no-repeat;
-  transition: opacity 0.8s ease;
 }
 
 .ascii-jellyfish__canvas {
@@ -381,6 +450,12 @@ html.dark .home {
   transition: opacity 0.8s ease;
 }
 
+.ascii-jellyfish__occluder {
+  position: absolute;
+  display: none;
+  visibility: hidden;
+}
+
 .ascii-jellyfish[data-ready='true'] .ascii-jellyfish__canvas {
   opacity: 1;
 }
@@ -389,22 +464,127 @@ html.dark .home {
   opacity: 0;
 }
 
-@media (max-width: 900px) {
-  .home-hero__inner {
-    grid-template-columns: minmax(0, 1fr);
+/* The window is opaque, so the canvas skips every glyph behind it. */
+.home-stage__sea .ascii-jellyfish__occluder {
+  top: calc(var(--stage-top) + 24px);
+  bottom: 0;
+  left: calc(50% - var(--stage-rest-w) / 2 + 24px);
+  display: block;
+  width: calc(var(--stage-rest-w) - 48px);
+}
+
+@media (min-width: 900px) and (min-height: 560px) and (prefers-reduced-motion: no-preference) {
+  .home-stage {
+    --stage-top: calc(var(--home-nav) + 1.25rem);
+    --stage-rest: 0.76;
+    --stage-w: min(
+      100vw - 2.5rem,
+      (100svh - var(--stage-top) - var(--stage-legend) - 0.75rem) * 1.6,
+      1720px
+    );
+    --stage-rest-w: calc(var(--stage-w) * var(--stage-rest));
+    --stage-reach: clamp(4rem, 10vw, 10.5rem);
   }
 
-  .home-hero__art {
-    order: -1;
-    justify-self: center;
-    max-width: min(240px, 60vw);
+  .home-stage__pin {
+    height: calc(var(--stage-top) + var(--stage-rest-w) / 1.6 + var(--stage-legend) + 3rem);
+    padding: 0;
   }
 
-  .home-hero__field {
-    mask-image: radial-gradient(ellipse 80% 45% at 50% 22%, black 10%, transparent 72%);
-    background-position:
-      center top 5%,
-      0 0;
+  .home-stage__sea {
+    opacity: calc(1 - var(--stage-rise, 0) * 1.3);
+    transform: translate(-50%, calc(var(--stage-rise, 0) * 9rem));
+  }
+
+  .home-stage__window {
+    position: absolute;
+    top: var(--stage-top);
+    left: 50%;
+    width: var(--stage-w);
+    margin: 0 0 0 calc(var(--stage-w) / -2);
+    transform: scale(var(--stage-scale, var(--stage-rest)));
+    transform-origin: 50% 0;
+  }
+
+  .home-stage__legend {
+    position: absolute;
+    right: 0;
+    bottom: 3rem;
+    left: 0;
+    height: var(--stage-legend);
+    margin: 0;
+  }
+
+  .home-stage[data-immersive='true'] {
+    height: calc(100svh + 250vh);
+  }
+
+  .home-stage[data-immersive='true'] .home-stage__pin {
+    position: sticky;
+    top: 0;
+    height: 100svh;
+  }
+
+  .home-stage[data-immersive='true'] .home-stage__window {
+    will-change: transform;
+  }
+
+  .home-stage[data-immersive='true'] .home-stage__camera {
+    transform: translate(calc(var(--stage-cam-x, 0) * 1%), calc(var(--stage-cam-y, 0) * 1%))
+      scale(var(--stage-cam-z, 1));
+    will-change: transform;
+  }
+
+  .home-stage[data-immersive='true'] .home-stage__legend {
+    bottom: 0;
+    opacity: var(--stage-rise, 0);
+  }
+
+  /* The desk behind the window: a band at first, the whole screen once immersed. */
+  .home-stage[data-immersive='true'] .home-stage__plate {
+    position: absolute;
+    inset: var(--home-nav) 0 0;
+    z-index: 0;
+    display: block;
+    background-color: hsl(var(--landing-surface-2));
+    background-image: radial-gradient(
+      circle,
+      hsl(var(--landing-dot) / var(--landing-dot-alpha)) 0.9px,
+      transparent 1.25px
+    );
+    background-size: 18px 18px;
+    clip-path: inset(
+      calc((1 - var(--stage-plate, 0)) * 22%) calc((1 - var(--stage-plate, 0)) * 24%) 0 round
+        calc((1 - var(--stage-plate, 0)) * 2.5rem)
+    );
+    opacity: var(--stage-plate, 0);
+  }
+
+  .home-stage__stop {
+    transition:
+      background-color 0.25s ease,
+      border-color 0.25s ease,
+      color 0.25s ease;
+  }
+
+  button.home-stage__stop {
+    cursor: pointer;
+  }
+
+  button.home-stage__stop:hover {
+    border-color: hsl(var(--landing-ink) / 0.3);
+    color: hsl(var(--landing-ink));
+  }
+
+  button.home-stage__stop:focus-visible {
+    outline: 2px solid hsl(var(--landing-ink) / 0.6);
+    outline-offset: 2px;
+  }
+
+  .home-stage__stop[aria-current='true'] {
+    border-color: transparent;
+    background: hsl(var(--landing-primary));
+    color: hsl(var(--landing-primary-contrast));
   }
 }
 
@@ -641,8 +821,6 @@ html.dark .home {
 
 /* Product & mobile screenshots' inactive themes must be hidden before the deferred
    bundle arrives, or the browser fetches both lazy images. Mirrors home.css. */
-.dark .home-stage__shot--light,
-html:not(.dark) .home-stage__shot--dark,
 .dark .home-mobile__shot--light,
 html:not(.dark) .home-mobile__shot--dark {
   display: none;

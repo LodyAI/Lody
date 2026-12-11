@@ -32,10 +32,12 @@ tuning shortcut are in [`README.md`](README.md).
   only animated canvas is the hero's Canvas2D ASCII mark, which runs only while
   on screen in a visible tab and draws one still frame under reduced motion.
   Decorative CSS motion runs only under `[data-inview='true']` and
-  `prefers-reduced-motion: no-preference`. The mobile showcase banner and the
-  community voices wall may glide under those gates when hover/focus pause and
-  manual pause/control buttons are present; avoid unpausable marquees or
-  scroll-scrubbed content.
+  `prefers-reduced-motion: no-preference`. The community voices wall may glide
+  under those gates when hover/focus pause and a manual pause control are
+  present; avoid unpausable marquees. Scroll-linked scenes may change only
+  transforms, opacity and clip paths, must rest in their arrived state without
+  script and under reduced motion, and must never make content reachable only
+  at one scroll position.
 - Pricing / download / changelog use `marketing-shell` (`app/marketing-shell.css`):
   solid `--mkt-panel-*` surfaces on `--landing-bg` with a static dot field under
   the header. Nightly tints the same tokens slate-lavender in `app/download.css`.

@@ -29,6 +29,23 @@ const POINTER_RADIUS_PX = 96;
 const TENTACLE_START = 0.36;
 const MARK_MASK_URL = '/landing/lody-mark-mask.png';
 
+/**
+ * One copy of the mark inside the canvas. `x` / `y` place its centre as fractions
+ * of the host box, `height` is its height as a fraction of the host height
+ * (omitted: fit the host), `rotate` is clockwise degrees, `flip` mirrors it.
+ */
+export type AsciiMarkPlacement = {
+  x: number;
+  y: number;
+  height?: number;
+  rotate?: number;
+  flip?: boolean;
+};
+
+const DEFAULT_PLACEMENTS: readonly AsciiMarkPlacement[] = [{ x: 0.5, y: 0.5 }];
+
+type Rect = { x0: number; y0: number; x1: number; y1: number };
+
 type Grid = {
   cols: number;
   rows: number;
@@ -36,8 +53,13 @@ type Grid = {
   mask: Float32Array;
   /** Per-cell random phase for shimmer and scatter. */
   phase: Float32Array;
-  markTop: number;
-  markRows: number;
+  /** Position along the owning mark, 0 at the bell and 1 at the tentacle tips. */
+  along: Float32Array;
+  /** Tentacle sway per cell, in cells, across the owning mark's own axis. */
+  swayX: Float32Array;
+  swayY: Float32Array;
+  /** Cells behind an opaque element in front of the canvas are never drawn. */
+  hidden: Uint8Array;
   bounds: { x0: number; x1: number; y0: number; y1: number };
 };
 
@@ -45,77 +67,123 @@ type Particle = { x: number; y: number; speed: number; phase: number };
 
 function buildGrid(
   mark: HTMLImageElement,
+  placements: readonly AsciiMarkPlacement[],
   cols: number,
   rows: number,
   cssW: number,
-  cssH: number
+  cssH: number,
+  occluder: Rect | null
 ): Grid {
   const supersample = 2;
   const canvas = document.createElement('canvas');
   canvas.width = cols * supersample;
   canvas.height = rows * supersample;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const mask = new Float32Array(cols * rows);
-  const phase = new Float32Array(cols * rows);
-  for (let i = 0; i < phase.length; i++) phase[i] = Math.random() * Math.PI * 2;
+  const size = cols * rows;
+  const mask = new Float32Array(size);
+  const phase = new Float32Array(size);
+  const along = new Float32Array(size);
+  const swayX = new Float32Array(size);
+  const swayY = new Float32Array(size);
+  const hidden = new Uint8Array(size);
+  for (let i = 0; i < size; i++) phase[i] = Math.random() * Math.PI * 2;
+  const grid: Grid = {
+    cols,
+    rows,
+    mask,
+    phase,
+    along,
+    swayX,
+    swayY,
+    hidden,
+    bounds: { x0: 0, x1: cols - 1, y0: 0, y1: rows - 1 },
+  };
+  if (!ctx) return grid;
 
-  const aspect = mark.naturalWidth / mark.naturalHeight;
-  const heightPx = Math.min(cssH * 0.92, (cssW * 0.92) / aspect);
-  const markCols = (heightPx * aspect) / CELL_W;
-  const markRows = heightPx / CELL_H;
-  const left = (cols - markCols) / 2;
-  const top = (rows - markRows) / 2;
-  if (!ctx) {
-    return {
-      cols,
-      rows,
-      mask,
-      phase,
-      markTop: top,
-      markRows,
-      bounds: { x0: 0, x1: cols, y0: 0, y1: rows },
-    };
+  if (occluder) {
+    for (let y = 0; y < rows; y++) {
+      const top = y * CELL_H;
+      if (top < occluder.y0 || top + CELL_H > occluder.y1) continue;
+      for (let x = 0; x < cols; x++) {
+        const left = x * CELL_W;
+        if (left >= occluder.x0 && left + CELL_W <= occluder.x1) hidden[y * cols + x] = 1;
+      }
+    }
   }
 
-  ctx.drawImage(
-    mark,
-    left * supersample,
-    top * supersample,
-    markCols * supersample,
-    markRows * supersample
-  );
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-
-  const alpha = new Float32Array(cols * rows);
-  const luma = new Float32Array(cols * rows);
+  const aspect = mark.naturalWidth / mark.naturalHeight;
+  const alpha = new Float32Array(size);
+  const luma = new Float32Array(size);
+  const owned = new Uint8Array(size);
   let lumaLo = 1;
   let lumaHi = 0;
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      let a = 0;
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let sy = 0; sy < supersample; sy++) {
-        for (let sx = 0; sx < supersample; sx++) {
-          const px = ((y * supersample + sy) * canvas.width + (x * supersample + sx)) * 4;
-          const pa = data[px + 3] ?? 0;
-          a += pa;
-          r += (data[px] ?? 0) * pa;
-          g += (data[px + 1] ?? 0) * pa;
-          b += (data[px + 2] ?? 0) * pa;
+
+  for (const placement of placements) {
+    const heightPx =
+      placement.height === undefined
+        ? Math.min(cssH * 0.92, (cssW * 0.92) / aspect)
+        : placement.height * cssH;
+    const widthPx = heightPx * aspect;
+    const cx = placement.x * cssW;
+    const cy = placement.y * cssH;
+    const angle = ((placement.rotate ?? 0) * Math.PI) / 180;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const flip = placement.flip ? -1 : 1;
+
+    // Draw in CSS px; the grid's cells are not square, so the scale is not either.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(supersample / CELL_W, 0, 0, supersample / CELL_H, 0, 0);
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    ctx.scale(flip, 1);
+    ctx.drawImage(mark, -widthPx / 2, -heightPx / 2, widthPx, heightPx);
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const cell = y * cols + x;
+        if (hidden[cell]) continue;
+        // The cell centre in the mark's own frame decides how far down the mark it is.
+        const px = (x + 0.5) * CELL_W - cx;
+        const py = (y + 0.5) * CELL_H - cy;
+        const v = (-px * sin + py * cos) / heightPx + 0.5;
+        const u = ((px * cos + py * sin) * flip) / widthPx + 0.5;
+        const inside = u > -0.15 && u < 1.15 && v > -0.1 && v < 1.15;
+
+        let a = 0;
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        if (inside) {
+          for (let sy = 0; sy < supersample; sy++) {
+            for (let sx = 0; sx < supersample; sx++) {
+              const at = ((y * supersample + sy) * canvas.width + (x * supersample + sx)) * 4;
+              const pa = data[at + 3] ?? 0;
+              a += pa;
+              r += (data[at] ?? 0) * pa;
+              g += (data[at + 1] ?? 0) * pa;
+              b += (data[at + 2] ?? 0) * pa;
+            }
+          }
         }
-      }
-      const cell = y * cols + x;
-      alpha[cell] = a / (255 * supersample * supersample);
-      if (a === 0) continue;
-      r /= a;
-      g /= a;
-      b /= a;
-      luma[cell] = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-      if (alpha[cell]! > 0.6) {
-        lumaLo = Math.min(lumaLo, luma[cell]!);
-        lumaHi = Math.max(lumaHi, luma[cell]!);
+        const cellAlpha = a / (255 * supersample * supersample);
+        if (inside && (!owned[cell] || cellAlpha > alpha[cell]!)) {
+          const tentacle = v > TENTACLE_START ? (v - TENTACLE_START) / (1 - TENTACLE_START) : 0;
+          const weight = Math.min(1, tentacle) ** 2;
+          owned[cell] = 1;
+          along[cell] = v;
+          swayX[cell] = weight * cos;
+          swayY[cell] = (weight * sin * CELL_W) / CELL_H;
+        }
+        if (a === 0 || cellAlpha <= alpha[cell]!) continue;
+        alpha[cell] = cellAlpha;
+        luma[cell] = (0.2126 * r + 0.7152 * g + 0.0722 * b) / a / 255;
+        if (cellAlpha > 0.6) {
+          lumaLo = Math.min(lumaLo, luma[cell]!);
+          lumaHi = Math.max(lumaHi, luma[cell]!);
+        }
       }
     }
   }
@@ -141,20 +209,13 @@ function buildGrid(
     }
   }
   const pad = 4;
-  return {
-    cols,
-    rows,
-    mask,
-    phase,
-    markTop: top,
-    markRows,
-    bounds: {
-      x0: Math.max(0, x0 - pad),
-      x1: Math.min(cols - 1, x1 + pad),
-      y0: Math.max(0, y0 - 1),
-      y1: Math.min(rows - 1, y1 + 1),
-    },
+  grid.bounds = {
+    x0: Math.max(0, x0 - pad),
+    x1: Math.min(cols - 1, x1 + pad),
+    y0: Math.max(0, y0 - 1),
+    y1: Math.min(rows - 1, y1 + 1),
   };
+  return grid;
 }
 
 function sampleMask(grid: Grid, x: number, y: number): number {
@@ -199,10 +260,41 @@ function buildAtlas(color: string, dpr: number, glowAlpha: number) {
   return { canvas: atlas, cw, ch };
 }
 
+/** The static dot silhouette: what the prerendered HTML, no-JS and a failed canvas show. */
+export function AsciiJellyfishDots({
+  placements = DEFAULT_PLACEMENTS,
+}: {
+  placements?: readonly AsciiMarkPlacement[];
+}) {
+  return (
+    <span className="ascii-jellyfish__dots">
+      {placements.map((placement, index) => (
+        <span
+          key={index}
+          className="ascii-jellyfish__dot-mark"
+          style={{
+            left: `${placement.x * 100}%`,
+            top: `${placement.y * 100}%`,
+            height: placement.height === undefined ? '92%' : `${placement.height * 100}%`,
+            transform: `translate(-50%, -50%) rotate(${placement.rotate ?? 0}deg) scaleX(${placement.flip ? -1 : 1})`,
+          }}
+        />
+      ))}
+    </span>
+  );
+}
 
-export function AsciiJellyfish({ className }: { className?: string }) {
+export function AsciiJellyfish({
+  className,
+  placements = DEFAULT_PLACEMENTS,
+}: {
+  className?: string;
+  /** Copies of the mark sharing the one canvas. Pass a stable array. */
+  placements?: readonly AsciiMarkPlacement[];
+}) {
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const occluderRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -235,14 +327,34 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       };
 
       const layout = () => {
-        const rect = host.getBoundingClientRect();
-        if (rect.width < 40 || rect.height < 40) return;
+        const width = host.offsetWidth;
+        const height = host.offsetHeight;
+        if (width < 40 || height < 40) return;
         dpr = Math.min(2, window.devicePixelRatio || 1);
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
-        const cols = Math.floor(rect.width / CELL_W);
-        const rows = Math.floor(rect.height / CELL_H);
-        grid = buildGrid(mark, cols, rows, rect.width, rect.height);
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        const cols = Math.floor(width / CELL_W);
+        const rows = Math.floor(height / CELL_H);
+        // Layout offsets ignore scroll-linked transforms on the host's ancestors.
+        const cover = occluderRef.current;
+        const occluder =
+          cover && cover.offsetWidth > 0
+            ? {
+                x0: cover.offsetLeft,
+                y0: cover.offsetTop,
+                x1: cover.offsetLeft + cover.offsetWidth,
+                y1: cover.offsetTop + cover.offsetHeight,
+              }
+            : null;
+        grid = buildGrid(
+          mark,
+          placements,
+          cols,
+          rows,
+          host.offsetWidth,
+          host.offsetHeight,
+          occluder
+        );
         const count = Math.round((cols * rows) / 180);
         particles = Array.from({ length: count }, () => ({
           x: Math.random() * cols,
@@ -291,12 +403,17 @@ export function AsciiJellyfish({ className }: { className?: string }) {
         const bob = Math.sin(t * 0.55) * 0.35;
 
         for (let y = bounds.y0; y <= bounds.y1; y++) {
-          const v = (y - grid.markTop) / grid.markRows;
-          const tentacle = v > TENTACLE_START ? (v - TENTACLE_START) / (1 - TENTACLE_START) : 0;
-          const sway = Math.sin(t * 0.9 - v * 5.2) * tentacle * tentacle * 1.4;
-          const shade = 1 - 0.18 * Math.min(1, Math.max(0, v));
           for (let x = bounds.x0; x <= bounds.x1; x++) {
-            const coverage = sampleMask(grid, x - sway, y - bob);
+            const cell = y * cols + x;
+            if (grid.hidden[cell]) continue;
+            const v = grid.along[cell]!;
+            const sway = Math.sin(t * 0.9 - v * 5.2) * 1.4;
+            const shade = 1 - 0.18 * Math.min(1, Math.max(0, v));
+            const coverage = sampleMask(
+              grid,
+              x - sway * grid.swayX[cell]!,
+              y - bob - sway * grid.swayY[cell]!
+            );
             const boost = pointerBoost(x, y);
             if (coverage < 0.04) {
               if (boost > 0.18) {
@@ -305,7 +422,6 @@ export function AsciiJellyfish({ className }: { className?: string }) {
               }
               continue;
             }
-            const cell = y * cols + x;
             const shimmer = 0.86 + 0.14 * Math.sin(t * 1.4 + grid.phase[cell]!);
             let intensity = Math.min(1, Math.sqrt(coverage) * shade * shimmer + boost * 0.55);
             let glyph = RAMP[Math.min(RAMP.length - 1, Math.max(1, Math.round(intensity * 10)))]!;
@@ -323,7 +439,7 @@ export function AsciiJellyfish({ className }: { className?: string }) {
           const px = Math.floor(particle.x + Math.sin(t * 0.4 + particle.phase) * 0.6);
           const py = Math.floor(particle.y);
           if (px < 0 || px >= cols || py < 0 || py >= rows) continue;
-          if (sampleMask(grid, px, py) > 0.04) continue;
+          if (grid.hidden[py * cols + px] || sampleMask(grid, px, py) > 0.04) continue;
           blit(twinkle > 0.85 ? '+' : '·', twinkle > 0.92, px, py, 0.1 + twinkle * 0.28);
         }
         ctx.globalAlpha = 1;
@@ -365,11 +481,15 @@ export function AsciiJellyfish({ className }: { className?: string }) {
         }
       };
 
+      // Content may sit in front of the canvas, so the pointer is read from the scene around it.
+      const pointerRoot = host.closest<HTMLElement>('[data-ascii-pointer-root]') ?? host;
       const onPointerMove = (event: PointerEvent) => {
-        if (!finePointer.matches) return;
+        if (!finePointer.matches || !visible) return;
         const rect = host.getBoundingClientRect();
-        pointer.x = event.clientX - rect.left;
-        pointer.y = event.clientY - rect.top;
+        // The host may be scaled by a scroll-linked transform; map back to layout px.
+        const scale = rect.width > 0 ? host.offsetWidth / rect.width : 1;
+        pointer.x = (event.clientX - rect.left) * scale;
+        pointer.y = (event.clientY - rect.top) * scale;
         pointer.active = true;
       };
       const onPointerLeave = () => {
@@ -393,8 +513,8 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       });
       document.addEventListener('visibilitychange', sync);
       reducedMotion.addEventListener('change', sync);
-      host.addEventListener('pointermove', onPointerMove, { passive: true });
-      host.addEventListener('pointerleave', onPointerLeave);
+      pointerRoot.addEventListener('pointermove', onPointerMove, { passive: true });
+      pointerRoot.addEventListener('pointerleave', onPointerLeave);
 
       layout();
       host.dataset.ready = 'true';
@@ -406,8 +526,8 @@ export function AsciiJellyfish({ className }: { className?: string }) {
         themeObserver.disconnect();
         document.removeEventListener('visibilitychange', sync);
         reducedMotion.removeEventListener('change', sync);
-        host.removeEventListener('pointermove', onPointerMove);
-        host.removeEventListener('pointerleave', onPointerLeave);
+        pointerRoot.removeEventListener('pointermove', onPointerMove);
+        pointerRoot.removeEventListener('pointerleave', onPointerLeave);
       };
     };
 
@@ -425,12 +545,13 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       cancelStart();
       teardown?.();
     };
-  }, []);
+  }, [placements]);
 
   return (
     <div ref={hostRef} className={cn('ascii-jellyfish', className)} aria-hidden="true">
-      <span className="ascii-jellyfish__dots" />
+      <AsciiJellyfishDots placements={placements} />
       <canvas ref={canvasRef} className="ascii-jellyfish__canvas" />
+      <span ref={occluderRef} className="ascii-jellyfish__occluder" />
     </div>
   );
 }

@@ -10,7 +10,7 @@ import {
   type MobileShowcaseScreen,
 } from '@site/lib/landing-mobile-showcase';
 import type { ShowcaseLocale } from '@site/lib/landing-showcase';
-import { LandingSectionHead } from './landing-section-head';
+import { LandingScene } from './landing-scene';
 
 const APP_STORE_URL = 'https://apps.apple.com/app/id6761373528';
 const GOOGLE_PLAY_URL = 'https://play.google.com/store/apps/details?id=ai.lody.android';
@@ -22,23 +22,18 @@ export type MobileShowcaseSlideCopy = {
 };
 
 export type MobileSectionCopy = {
-  eyebrow: string;
   title: string;
-  body: string;
   docsLink: { href: string; label: string };
   downloadLink: { href: string; label: string };
-  banner: {
-    ariaLabel: string;
-    pauseLabel: string;
-    playLabel: string;
-    slides: readonly [
-      MobileShowcaseSlideCopy,
-      MobileShowcaseSlideCopy,
-      MobileShowcaseSlideCopy,
-      MobileShowcaseSlideCopy,
-      MobileShowcaseSlideCopy,
-    ];
-  };
+  /** Names the row of phones for assistive technology. */
+  slidesLabel: string;
+  slides: readonly [
+    MobileShowcaseSlideCopy,
+    MobileShowcaseSlideCopy,
+    MobileShowcaseSlideCopy,
+    MobileShowcaseSlideCopy,
+    MobileShowcaseSlideCopy,
+  ];
   qr: {
     iosTab: string;
     androidTab: string;
@@ -49,11 +44,6 @@ export type MobileSectionCopy = {
     appStoreLabel: string;
     googlePlayLabel: string;
   };
-  pillars: readonly [
-    { title: string; body: string },
-    { title: string; body: string },
-    { title: string; body: string },
-  ];
 };
 
 function AppleGlyph() {
@@ -152,182 +142,63 @@ function MobileQrDock({
   );
 }
 
-function PhoneSlide({
+function Phone({
   locale,
   slide,
-  focused,
-  dimmed,
-  decorative,
-  onSelect,
+  offset,
 }: {
   locale: ShowcaseLocale;
   slide: MobileShowcaseSlideCopy;
-  focused: boolean;
-  dimmed: boolean;
-  decorative?: boolean;
-  onSelect: () => void;
+  /** Places from the middle phone, negative to its left. */
+  offset: number;
 }) {
   return (
-    <button
-      type="button"
-      className="home-mobile__slide"
-      data-focused={focused ? 'true' : 'false'}
-      data-dimmed={dimmed ? 'true' : 'false'}
-      aria-hidden={decorative || undefined}
-      tabIndex={decorative ? -1 : 0}
-      aria-label={decorative ? undefined : slide.label}
-      onClick={onSelect}
+    <li
+      className="home-phones__item"
+      style={{ '--phone-offset': offset, '--phone-distance': Math.abs(offset) } as CSSProperties}
     >
-      <span className="home-mobile__device">
-        <span className="home-mobile__screen">
-          {MOBILE_SHOWCASE_THEMES.map((theme) => (
-            <picture key={theme} className={`home-mobile__shot home-mobile__shot--${theme}`}>
-              <source
-                type="image/avif"
-                srcSet={mobileShowcaseSrc(locale, theme, slide.id, 'avif')}
-              />
-              <img
-                src={mobileShowcaseSrc(locale, theme, slide.id, 'webp')}
-                width={MOBILE_SHOWCASE_ASPECT.width}
-                height={MOBILE_SHOWCASE_ASPECT.height}
-                alt={decorative ? '' : slide.alt}
-                loading="lazy"
-                decoding="async"
-              />
-            </picture>
-          ))}
-        </span>
-        <img
-          className="home-mobile__bezel"
-          src="/landing/iphone-17-pro-silver.webp"
-          width={1350}
-          height={2760}
-          alt=""
-          aria-hidden="true"
-          loading="lazy"
-          decoding="async"
-        />
-      </span>
-      <span className="home-mobile__slide-label">{slide.label}</span>
-    </button>
-  );
-}
-
-function MobileShowcaseBanner({
-  locale,
-  copy,
-}: {
-  locale: ShowcaseLocale;
-  copy: MobileSectionCopy;
-}) {
-  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
-  const isMarquee = focusedIndex === null;
-
-  const toggleSlide = (index: number) => {
-    setFocusedIndex((prev) => (prev === index ? null : index));
-  };
-
-  const trackStyle =
-    focusedIndex !== null
-      ? ({ '--focus-index': String(focusedIndex) } as CSSProperties)
-      : undefined;
-
-  return (
-    <div className="home-mobile__media">
-      <div
-        className="home-showcase-surface home-mobile__banner"
-        data-inview=""
-        data-mode={isMarquee ? 'marquee' : 'focus'}
-        role="region"
-        aria-label={copy.banner.ariaLabel}
-      >
-        <div className="home-mobile__banner-bar">
-          <div
-            className="home-mobile__banner-pills"
-            role="group"
-            aria-label={copy.banner.ariaLabel}
-          >
-            {copy.banner.slides.map((slide, index) => (
-              <button
-                key={slide.id}
-                type="button"
-                className="home-mobile__banner-pill"
-                aria-pressed={focusedIndex === index}
-                onClick={() => toggleSlide(index)}
-              >
-                {slide.label}
-              </button>
+      <figure className="home-phones__figure">
+        <span className="home-mobile__device">
+          <span className="home-mobile__screen">
+            {MOBILE_SHOWCASE_THEMES.map((theme) => (
+              <picture key={theme} className={`home-mobile__shot home-mobile__shot--${theme}`}>
+                <source
+                  type="image/avif"
+                  srcSet={mobileShowcaseSrc(locale, theme, slide.id, 'avif')}
+                />
+                <img
+                  src={mobileShowcaseSrc(locale, theme, slide.id, 'webp')}
+                  width={MOBILE_SHOWCASE_ASPECT.width}
+                  height={MOBILE_SHOWCASE_ASPECT.height}
+                  alt={slide.alt}
+                  loading="lazy"
+                  decoding="async"
+                />
+              </picture>
             ))}
-          </div>
-
-          <button
-            type="button"
-            className="home-mobile__banner-toggle"
-            aria-pressed={isMarquee}
-            aria-label={isMarquee ? copy.banner.pauseLabel : copy.banner.playLabel}
-            title={isMarquee ? copy.banner.pauseLabel : copy.banner.playLabel}
-            onClick={() => setFocusedIndex(isMarquee ? 0 : null)}
-          >
-            {isMarquee ? (
-              <svg
-                width="12"
-                height="12"
-                viewBox="0 0 12 12"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <rect x="2.2" y="1.8" width="2.5" height="8.4" rx="0.8" />
-                <rect x="7.3" y="1.8" width="2.5" height="8.4" rx="0.8" />
-              </svg>
-            ) : (
-              <svg
-                width="12"
-                height="12"
-                viewBox="0 0 12 12"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <path d="M3.1 1.9a.7.7 0 0 1 1.05-.6l6.1 3.7a.7.7 0 0 1 0 1.2l-6.1 3.7A.7.7 0 0 1 3.1 9.3V1.9Z" />
-              </svg>
-            )}
-          </button>
-        </div>
-
-        <div className="home-mobile__viewport">
-          <div className="home-mobile__track" style={trackStyle}>
-            <div className="home-mobile__group">
-              {copy.banner.slides.map((slide, index) => (
-                <PhoneSlide
-                  key={slide.id}
-                  locale={locale}
-                  slide={slide}
-                  focused={focusedIndex === index}
-                  dimmed={focusedIndex !== null && focusedIndex !== index}
-                  onSelect={() => toggleSlide(index)}
-                />
-              ))}
-            </div>
-
-            <div className="home-mobile__group home-mobile__group--dup" aria-hidden="true">
-              {copy.banner.slides.map((slide, index) => (
-                <PhoneSlide
-                  key={`${slide.id}-dup`}
-                  locale={locale}
-                  slide={slide}
-                  focused={false}
-                  dimmed={false}
-                  decorative
-                  onSelect={() => toggleSlide(index)}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
+          </span>
+          <img
+            className="home-mobile__bezel"
+            src="/landing/iphone-17-pro-silver.webp"
+            width={1350}
+            height={2760}
+            alt=""
+            aria-hidden="true"
+            loading="lazy"
+            decoding="async"
+          />
+        </span>
+        <figcaption className="home-phones__label">{slide.label}</figcaption>
+      </figure>
+    </li>
   );
 }
 
+/**
+ * Five native captures as a deck that fans out into a row as the scene arrives
+ * (`--enter`), with the store QR dock beneath. On small screens the row is a
+ * swipeable strip.
+ */
 export function LandingMobileSection({
   locale,
   copy,
@@ -337,34 +208,23 @@ export function LandingMobileSection({
 }) {
   // Keep screen order statically asserted against the generator contract.
   void MOBILE_SHOWCASE_SCREENS;
+  const middle = (copy.slides.length - 1) / 2;
 
   return (
-    <section className="home-section home-mobile" aria-labelledby="home-mobile-title">
-      <div className="home-shell">
-        <div className="home-split">
-          <div className="home-mobile__copy">
-            <LandingSectionHead
-              eyebrow={copy.eyebrow}
-              title={copy.title}
-              titleId="home-mobile-title"
-              body={copy.body}
-              docsLink={copy.docsLink}
-            />
-            <MobileQrDock qr={copy.qr} downloadLink={copy.downloadLink} />
-            <ul className="home-list">
-              {copy.pillars.map((pillar) => (
-                <li className="home-list__item" key={pillar.title}>
-                  <span className="home-list__title">{pillar.title}</span>
-                  <span className="home-list__body">{pillar.body}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <MobileShowcaseBanner locale={locale} copy={copy} />
-        </div>
-      </div>
-    </section>
+    <LandingScene
+      name="mobile"
+      className="home-mobile"
+      title={copy.title}
+      titleId="home-mobile-title"
+      docsLink={copy.docsLink}
+      after={<MobileQrDock qr={copy.qr} downloadLink={copy.downloadLink} />}
+    >
+      <ul className="home-phones" aria-label={copy.slidesLabel}>
+        {copy.slides.map((slide, index) => (
+          <Phone key={slide.id} locale={locale} slide={slide} offset={index - middle} />
+        ))}
+      </ul>
+    </LandingScene>
   );
 }
 
