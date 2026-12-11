@@ -52,7 +52,7 @@ pub use methods::{
     HostKekUnwrapResult, HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams,
     HostPasskeyAssertResult, HostPreemptedNotification, METHOD_CATALOG, METHOD_CLIENT_EVENT,
     METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STATUS_ALIAS, METHOD_DAEMON_STOP,
     METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_OPEN,
     METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
     METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
@@ -61,12 +61,14 @@ pub use methods::{
     METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REPORT_ALIAS,
     METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_REVOKE_ALIAS,
     METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PREVIEW_ENDPOINT_STATUS_ALIAS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
-    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SERVER_SHUTDOWN_ALIAS,
+    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult,
+    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, MethodDescriptor, MethodDirection, PreviewEndpointInfo,
     PreviewEndpointReportParams, PreviewEndpointReportResult, PreviewEndpointRevokeParams,
     PreviewEndpointRevokeResult, PreviewEndpointStatusParams, PreviewEndpointStatusResult,
     ProfileSwitchParams, ProfileSwitchResult, RunnerMintTokenParams, RunnerMintTokenResult,
+    ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason, ServerShutdownResult,
     SessionCallToolParams, SessionCallToolResult, SessionEventDto, UiMintTokenParams,
     UiMintTokenResult, authorize_agent_runner_machine_rpc, authorize_binary_frame,
     authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
@@ -215,6 +217,12 @@ mod tests {
         // DesktopHost allowed vs forbidden
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_PROFILE_SWITCH).is_ok());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_UI_MINT_TOKEN).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_STATUS).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_STATUS_ALIAS).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_SERVER_SHUTDOWN).is_ok());
+        assert!(
+            authorize_role_method(ClientRole::DesktopHost, METHOD_SERVER_SHUTDOWN_ALIAS).is_ok()
+        );
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_CLIENT_EXECUTE).is_err());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_MCP_CALL_TOOL).is_err());
 
@@ -223,6 +231,8 @@ mod tests {
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_DOC_BRIDGE_OPEN).is_ok());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_PROFILE_SWITCH).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_STOP).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN_ALIAS).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_MCP_LIST_TOOLS).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_SESSION_CALL_TOOL).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_HOST_KEK_UNWRAP).is_err());
@@ -270,7 +280,13 @@ mod tests {
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_CLIENT_EXECUTE).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_DOC_BRIDGE_OPEN).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_UI_MINT_TOKEN).is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_SERVER_SHUTDOWN).is_err());
+        assert!(
+            authorize_role_method(ClientRole::AgentRunner, METHOD_SERVER_SHUTDOWN_ALIAS).is_err()
+        );
         assert!(authorize_agent_runner_machine_rpc("session/live-status").is_ok());
+        assert!(authorize_agent_runner_machine_rpc("server/shutdown").is_err());
+        assert!(authorize_agent_runner_machine_rpc("server.shutdown").is_err());
         assert!(authorize_agent_runner_machine_rpc("e2ee/pair").is_err());
         assert!(authorize_agent_runner_machine_rpc("permission/approve").is_err());
         assert!(authorize_agent_runner_machine_rpc("host/kek-unwrap").is_err());
@@ -324,6 +340,11 @@ mod tests {
             "InitializeParams",
             "InitializeResult",
             "HostKekWrapParams",
+            "DaemonStatusResult",
+            "ServerShutdownReason",
+            "ServerShutdownParams",
+            "ServerShutdownDisposition",
+            "ServerShutdownResult",
             "ClientExecuteParams",
             "DocBridgeOpenParams",
             "MachineRpcParams",

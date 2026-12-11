@@ -8,21 +8,23 @@ use lody_app_protocol::{
     InitializeParams, InitializeResult, InitializedNotification, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES, METHOD_CLIENT_EVENT,
     METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_DAEMON_START,
-    METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DOC_BRIDGE_OPEN,
+    METHOD_DAEMON_STATUS, METHOD_DAEMON_STATUS_ALIAS, METHOD_DAEMON_STOP, METHOD_DOC_BRIDGE_OPEN,
     METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
     METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
     METHOD_HOST_PREEMPTED, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_MACHINE_RPC,
     METHOD_MCP_CALL_TOOL, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
     METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
-    McpCallToolParams, McpListToolsParams, OUTBOUND_BYTE_BUDGET_BYTES, PreviewEndpointReportParams,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SERVER_SHUTDOWN_ALIAS,
+    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams,
+    McpListToolsParams, OUTBOUND_BYTE_BUDGET_BYTES, PreviewEndpointReportParams,
     PreviewEndpointRevokeParams, PreviewEndpointStatusParams, ProfileSwitchParams,
     ReassembledWireMessage, RequestId, RunnerMintTokenParams, RunnerMintTokenResult,
+    ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason, ServerShutdownResult,
     SessionCallToolParams, UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WIRE_FLAG_FIN,
     WireFrame, WireFrameKind, WireFrameReassembler, WirePriority, error_codes,
     split_into_wire_chunks,
 };
-use lody_app_server::build_default_server_state;
+use lody_app_server::lock::ERROR_CODE_LOCKED_SAME_OR_NEWER;
 use lody_app_server::ports::{
     AppServerPorts, DefaultHostControlPort, RemoteDesktopHostBridge, StubAgentRunnerPort,
     StubLodyClientPort,
@@ -32,6 +34,7 @@ use lody_app_server::router::AppServerState;
 use lody_app_server::transport::{
     AppServerEndpointMetadata, serve_ndjson_stream, start_uds_server,
 };
+use lody_app_server::{APP_SERVER_VERSION, build_default_server_state};
 use lody_client::LodyClientPort;
 use lody_ports::{PortErrorKind, SequentialIdGenerator, VirtualClock, WorkspaceId};
 use serde_json::{Value, json};
@@ -4165,4 +4168,383 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
     host_responder.abort();
     server.shutdown().await;
     repo_task.abort();
+}
+
+#[test]
+fn cli_version_and_short_v_exit_zero_without_side_effects() {
+    let bin = env!("CARGO_BIN_EXE_lody-app-server");
+    let root = tempfile::tempdir().expect("tempdir");
+    let unused_data_dir = root.path().join("never-created-data-dir");
+
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .env("HOME", root.path())
+            .env("LODY_DATA_DIR", &unused_data_dir)
+            .output()
+            .expect("spawn lody-app-server --version");
+        assert!(
+            out.status.success(),
+            "{flag} exited with {:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        assert!(
+            stdout.contains("lody-app-server") && stdout.contains(APP_SERVER_VERSION),
+            "unexpected {flag} output: {stdout:?}"
+        );
+        assert!(
+            !unused_data_dir.exists(),
+            "{flag} must have zero startup side effects"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("shutdown-e2e.sock");
+    let (state, _clock) = test_server_state(dir.path(), "host-sec-shutdown", Some("runner-tok"));
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-sec-shutdown",
+        None,
+        "desktop-host-1",
+    )
+    .await;
+
+    // 1. Verify daemon.status alias & canonical daemon/status return active_agent_turns, server_version, protocol_version.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(10),
+        METHOD_DAEMON_STATUS_ALIAS,
+        Some(json!({})),
+    ))
+    .await;
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("daemon.status resp");
+    let status: DaemonStatusResult =
+        serde_json::from_value(status_resp.result.expect("status result")).expect("decode status");
+    assert_eq!(status.active_agent_turns, 0);
+    assert_eq!(status.server_version, APP_SERVER_VERSION);
+    assert_eq!(status.protocol_version, APP_PROTOCOL_VERSION);
+
+    // Mint ui_token so UiClient can connect.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(11),
+        METHOD_UI_MINT_TOKEN,
+        Some(serde_json::to_value(UiMintTokenParams::default()).expect("ser")),
+    ))
+    .await;
+    let minted_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("mint resp");
+    let minted: UiMintTokenResult =
+        serde_json::from_value(minted_resp.result.expect("mint result")).expect("decode mint");
+
+    // 2. UiClient and AgentRunner MUST fail closed with FORBIDDEN on server.shutdown / server/shutdown.
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &minted.ui_token,
+        None,
+        "ui-1",
+    )
+    .await;
+    for method in [METHOD_SERVER_SHUTDOWN_ALIAS, METHOD_SERVER_SHUTDOWN] {
+        ui.send_json(&JsonRpcRequest::new(
+            RequestId::Number(101),
+            method,
+            Some(
+                serde_json::to_value(ServerShutdownParams {
+                    reason: ServerShutdownReason::UserExit,
+                    force: true,
+                    drain_timeout_ms: None,
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+        let resp: JsonRpcResponse =
+            serde_json::from_value(ui.recv_text_json().await).expect("ui reject");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(error_codes::FORBIDDEN),
+            "UiClient calling {method} must be rejected"
+        );
+    }
+
+    let mut runner = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut runner,
+        ClientRole::AgentRunner,
+        "runner-tok",
+        None,
+        "runner-1",
+    )
+    .await;
+    for method in [METHOD_SERVER_SHUTDOWN_ALIAS, METHOD_SERVER_SHUTDOWN] {
+        runner
+            .send_json(&JsonRpcRequest::new(
+                RequestId::Number(201),
+                method,
+                Some(
+                    serde_json::to_value(ServerShutdownParams {
+                        reason: ServerShutdownReason::HostRestart,
+                        force: true,
+                        drain_timeout_ms: None,
+                    })
+                    .expect("ser"),
+                ),
+            ))
+            .await;
+        let resp: JsonRpcResponse =
+            serde_json::from_value(runner.recv_text_json().await).expect("runner reject");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(error_codes::FORBIDDEN),
+            "AgentRunner calling {method} must be rejected"
+        );
+    }
+
+    // 3. When active_agent_turns > 0 and force != true, server.shutdown returns structured Busy without killing agents.
+    state.agent_subsystem.set_test_active_agent_turns(2);
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(12),
+        METHOD_SERVER_SHUTDOWN_ALIAS,
+        Some(json!({ "reason": "upgrade_handoff" })),
+    ))
+    .await;
+    let busy_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("busy resp");
+    let busy: ServerShutdownResult =
+        serde_json::from_value(busy_resp.result.expect("busy result")).expect("decode busy");
+    assert_eq!(busy.disposition, ServerShutdownDisposition::Busy);
+    assert!(!busy.accepted);
+    assert!(!busy.shutting_down);
+    assert_eq!(busy.active_agent_turns, 2);
+    assert!(
+        state.agent_subsystem.is_enabled(),
+        "busy rejection must not disable or kill running agents"
+    );
+
+    // Server still responds normally after busy rejection.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(13),
+        METHOD_DAEMON_STATUS_ALIAS,
+        Some(json!({})),
+    ))
+    .await;
+    let still_alive: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("still alive");
+    let alive_status: DaemonStatusResult =
+        serde_json::from_value(still_alive.result.expect("status")).expect("decode");
+    assert_eq!(alive_status.active_agent_turns, 2);
+
+    // 4. Clear active turns to 0 and call server.shutdown -> Ack received, listener stops accepting, socket removed.
+    state.agent_subsystem.set_test_active_agent_turns(0);
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(14),
+        METHOD_SERVER_SHUTDOWN_ALIAS,
+        Some(json!({ "reason": "upgrade_handoff", "drain_timeout_ms": 2000 })),
+    ))
+    .await;
+    let ack_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("ack resp");
+    let ack: ServerShutdownResult =
+        serde_json::from_value(ack_resp.result.expect("ack result")).expect("decode ack");
+    assert_eq!(ack.disposition, ServerShutdownDisposition::Ack);
+    assert!(ack.accepted);
+    assert!(ack.shutting_down);
+    assert_eq!(ack.active_agent_turns, 0);
+    assert_eq!(ack.reason, ServerShutdownReason::UpgradeHandoff);
+
+    server.wait_for_exit().await;
+    assert!(
+        !sock_path.exists(),
+        "socket file must be removed on shutdown"
+    );
+    assert!(
+        UnixStream::connect(&sock_path).await.is_err(),
+        "new connections must be refused after shutdown"
+    );
+
+    // Lock was released cleanly -> a new instance can bind immediately.
+    let restarted = start_uds_server(&sock_path, Arc::clone(&state))
+        .expect("restarted server immediately takes over socket");
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_subprocesses_enforce_data_dir_write_lock_and_handoff_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock1 = dir.path().join("run").join("instance-1.sock");
+    let sock2 = dir.path().join("run").join("instance-2.sock");
+    let bin = env!("CARGO_BIN_EXE_lody-app-server");
+
+    let spawn_with_secret = |sock: &std::path::Path, secret: &str| {
+        let mut child = Command::new(bin)
+            .args([
+                "serve",
+                "--listen",
+                &format!("unix://{}", sock.display()),
+                "--data-dir",
+            ])
+            .arg(dir.path())
+            .arg("--host-secret-stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lody-app-server");
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{secret}").expect("write secret");
+        stdin.flush().expect("flush");
+        drop(stdin);
+        child
+    };
+
+    let mut child1 = spawn_with_secret(&sock1, "handoff-sec-1");
+    let meta_path = AppServerEndpointMetadata::file_path(dir.path());
+    let mut stream1 = None;
+    for _ in 0..250 {
+        if let Ok(Some(exit)) = child1.try_wait() {
+            panic!("first instance exited prematurely: {exit}");
+        }
+        if sock1.exists()
+            && meta_path.exists()
+            && let Ok(s) = UnixStream::connect(&sock1).await
+        {
+            stream1 = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client1 = RawPipeClient {
+        stream: stream1.expect("connect to instance 1"),
+        buf: Vec::with_capacity(8192),
+        reassembler: WireFrameReassembler::new(),
+        next_seq: 0,
+        last_ack: 0,
+    };
+
+    // Second instance with a DIFFERENT --listen socket on the SAME data_dir MUST fail immediately
+    // with structured lock conflict diagnostics and MUST NOT overwrite app-server.json.
+    let child2_out = spawn_with_secret(&sock2, "handoff-sec-2")
+        .wait_with_output()
+        .expect("wait conflicting instance 2");
+    assert!(
+        !child2_out.status.success(),
+        "second concurrent instance must exit non-zero on data_dir write lock conflict"
+    );
+    let stderr2 = String::from_utf8_lossy(&child2_out.stderr);
+    assert!(
+        stderr2.contains(ERROR_CODE_LOCKED_SAME_OR_NEWER) && stderr2.contains(APP_SERVER_VERSION),
+        "expected structured conflict error with version metadata, got: {stderr2}"
+    );
+    assert!(!sock2.exists(), "conflicting instance must not bind sock2");
+    let meta_after_conflict =
+        AppServerEndpointMetadata::read(dir.path()).expect("app-server.json preserved");
+    assert_eq!(
+        meta_after_conflict.endpoint,
+        format!("unix://{}", sock1.display())
+    );
+
+    // Gracefully shut down instance 1 via DesktopHost server.shutdown.
+    pipe_handshake(
+        &mut client1,
+        ClientRole::DesktopHost,
+        "handoff-sec-1",
+        None,
+        "desktop-handoff-1",
+    )
+    .await;
+    client1
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_SERVER_SHUTDOWN_ALIAS,
+            Some(json!({ "reason": "upgrade_handoff" })),
+        ))
+        .await;
+    let ack_resp: JsonRpcResponse =
+        serde_json::from_value(client1.recv_text_json().await).expect("ack from instance 1");
+    let ack: ServerShutdownResult =
+        serde_json::from_value(ack_resp.result.expect("ack result")).expect("decode ack");
+    assert_eq!(ack.disposition, ServerShutdownDisposition::Ack);
+    assert!(ack.accepted);
+
+    let exit1 = child1.wait().expect("wait instance 1 exit");
+    assert!(
+        exit1.success(),
+        "instance 1 must exit 0 on server.shutdown, got {exit1}"
+    );
+    assert!(
+        !sock1.exists() && !meta_path.exists(),
+        "instance 1 must clean up socket and app-server.json"
+    );
+
+    // Instance 2 immediately takes over the same data_dir cleanly!
+    let mut child2 = spawn_with_secret(&sock2, "handoff-sec-2");
+    let mut stream2 = None;
+    for _ in 0..250 {
+        if let Ok(Some(exit)) = child2.try_wait() {
+            panic!("takeover instance 2 exited prematurely: {exit}");
+        }
+        if sock2.exists()
+            && meta_path.exists()
+            && let Ok(s) = UnixStream::connect(&sock2).await
+        {
+            stream2 = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client2 = RawPipeClient {
+        stream: stream2.expect("connect to takeover instance 2"),
+        buf: Vec::with_capacity(8192),
+        reassembler: WireFrameReassembler::new(),
+        next_seq: 0,
+        last_ack: 0,
+    };
+    pipe_handshake(
+        &mut client2,
+        ClientRole::DesktopHost,
+        "handoff-sec-2",
+        None,
+        "desktop-handoff-2",
+    )
+    .await;
+    client2
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(2),
+            METHOD_DAEMON_STATUS_ALIAS,
+            Some(json!({})),
+        ))
+        .await;
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(client2.recv_text_json().await).expect("status from instance 2");
+    let status2: DaemonStatusResult =
+        serde_json::from_value(status_resp.result.expect("status2")).expect("decode status2");
+    assert_eq!(status2.server_version, APP_SERVER_VERSION);
+    assert_eq!(status2.protocol_version, APP_PROTOCOL_VERSION);
+
+    // Cleanly shut down instance 2 via force=true as well.
+    client2
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(3),
+            METHOD_SERVER_SHUTDOWN_ALIAS,
+            Some(json!({ "reason": "user_exit", "force": true })),
+        ))
+        .await;
+    let ack2_resp: JsonRpcResponse =
+        serde_json::from_value(client2.recv_text_json().await).expect("ack2");
+    let ack2: ServerShutdownResult =
+        serde_json::from_value(ack2_resp.result.expect("ack2")).expect("decode ack2");
+    assert_eq!(ack2.disposition, ServerShutdownDisposition::Ack);
+    let exit2 = child2.wait().expect("wait instance 2 exit");
+    assert!(exit2.success(), "instance 2 must exit 0, got {exit2}");
 }

@@ -3,12 +3,13 @@
 use clap::Parser;
 use lody_app_protocol::APP_PROTOCOL_VERSION;
 use lody_app_server::cli::{AppServerCli, AppServerCommand};
+use lody_app_server::lock::DataDirLock;
 use lody_app_server::transport::{
     AppServerEndpointMetadata, ListenTarget, start_named_pipe_server, start_uds_server,
 };
 use lody_app_server::{
-    AppServerAssemblyConfig, build_assembled_server_state, run_generate_json_schema,
-    run_generate_ts,
+    APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state,
+    run_generate_json_schema, run_generate_ts,
 };
 use lody_env::{AppServerEnv, HostEnv};
 use lody_ports::IdGeneratorPort;
@@ -55,6 +56,29 @@ fn read_host_secret_from_stdin() -> Result<String, String> {
     Ok(trimmed)
 }
 
+async fn shutdown_agent_subsystem_with_timeout(state: &lody_app_server::router::AppServerState) {
+    let drain_timeout_ms = state
+        .shutdown
+        .shutdown_params()
+        .and_then(|p| p.drain_timeout_ms);
+    match drain_timeout_ms {
+        Some(ms) => {
+            if tokio::time::timeout(Duration::from_millis(ms), state.agent_subsystem.shutdown())
+                .await
+                .is_err()
+            {
+                lody_telemetry::tracing::warn!(
+                    drain_timeout_ms = ms,
+                    "agent_subsystem shutdown exceeded drain_timeout_ms; exiting"
+                );
+            }
+        }
+        None => {
+            state.agent_subsystem.shutdown().await;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = AppServerCli::parse();
@@ -96,7 +120,8 @@ async fn main() -> ExitCode {
                 }
             };
             let app_env = AppServerEnv::from_process();
-            let effective_data_dir = data_dir.unwrap_or(host_env.data_dir);
+            let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
+            let locks_dir = host_env.locks_dir(&effective_data_dir);
 
             let telemetry_cfg = TelemetryConfig {
                 level: host_env.log_level.clone(),
@@ -107,9 +132,6 @@ async fn main() -> ExitCode {
                 ..TelemetryConfig::default()
             };
             let _telemetry_guard = init_telemetry(telemetry_cfg);
-
-            let clock = Arc::new(SystemClock::new());
-            let ids = Arc::new(SystemIdGenerator::new());
 
             let listen_str = listen.or(app_env.listen_endpoint).unwrap_or_else(|| {
                 format!(
@@ -124,6 +146,26 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            let data_dir_lock = match DataDirLock::try_acquire_with_locks_dir(
+                &effective_data_dir,
+                &locks_dir,
+                APP_SERVER_VERSION,
+                APP_PROTOCOL_VERSION,
+            ) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    if let Some(conflict) = err.as_conflict() {
+                        eprintln!("{}", conflict.to_diagnostic_json());
+                    } else {
+                        eprintln!("{err}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let clock = Arc::new(SystemClock::new());
+            let ids = Arc::new(SystemIdGenerator::new());
 
             let host_secret = if host_secret_stdin {
                 if matches!(target, ListenTarget::Stdio) {
@@ -166,7 +208,8 @@ async fn main() -> ExitCode {
             match target {
                 ListenTarget::Stdio => {
                     let res = lody_app_server::transport::serve_stdio(Arc::clone(&state)).await;
-                    state.agent_subsystem.shutdown().await;
+                    shutdown_agent_subsystem_with_timeout(&state).await;
+                    drop(data_dir_lock);
                     if let Err(err) = res {
                         eprintln!("stdio transport failed: {err}");
                         return ExitCode::FAILURE;
@@ -179,6 +222,7 @@ async fn main() -> ExitCode {
                         Err(err) => {
                             eprintln!("failed to start UDS raw pipe server: {err}");
                             state.agent_subsystem.shutdown().await;
+                            drop(data_dir_lock);
                             return ExitCode::FAILURE;
                         }
                     };
@@ -186,7 +230,7 @@ async fn main() -> ExitCode {
                         pid,
                         endpoint: server.endpoint.to_endpoint_uri(),
                         protocol_version: APP_PROTOCOL_VERSION,
-                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        version: APP_SERVER_VERSION.to_string(),
                         transport: "raw-pipe-v1".to_string(),
                     };
                     if let Err(err) =
@@ -195,18 +239,32 @@ async fn main() -> ExitCode {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
                         state.agent_subsystem.shutdown().await;
+                        drop(data_dir_lock);
                         return ExitCode::FAILURE;
                     }
                     lody_telemetry::tracing::info!(
                         socket = %path.display(),
                         "lody-app-server listening over raw Unix Domain Socket"
                     );
-                    if let Err(err) = tokio::signal::ctrl_c().await {
-                        lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+                    let mut rpc_shutdown = false;
+                    tokio::select! {
+                        ctrl = tokio::signal::ctrl_c() => {
+                            if let Err(err) = ctrl {
+                                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+                            }
+                        }
+                        _ = state.shutdown.wait_for_shutdown() => {
+                            rpc_shutdown = true;
+                        }
                     }
                     AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
-                    server.shutdown().await;
-                    state.agent_subsystem.shutdown().await;
+                    if rpc_shutdown {
+                        server.wait_for_exit().await;
+                    } else {
+                        server.shutdown().await;
+                    }
+                    shutdown_agent_subsystem_with_timeout(&state).await;
+                    drop(data_dir_lock);
                     ExitCode::SUCCESS
                 }
                 ListenTarget::NamedPipe(pipe_name) => {
@@ -215,6 +273,7 @@ async fn main() -> ExitCode {
                         Err(err) => {
                             eprintln!("failed to start Named Pipe raw server: {err}");
                             state.agent_subsystem.shutdown().await;
+                            drop(data_dir_lock);
                             return ExitCode::FAILURE;
                         }
                     };
@@ -222,7 +281,7 @@ async fn main() -> ExitCode {
                         pid,
                         endpoint: server.endpoint.to_endpoint_uri(),
                         protocol_version: APP_PROTOCOL_VERSION,
-                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        version: APP_SERVER_VERSION.to_string(),
                         transport: "raw-pipe-v1".to_string(),
                     };
                     if let Err(err) =
@@ -231,18 +290,32 @@ async fn main() -> ExitCode {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
                         state.agent_subsystem.shutdown().await;
+                        drop(data_dir_lock);
                         return ExitCode::FAILURE;
                     }
                     lody_telemetry::tracing::info!(
                         pipe = %pipe_name,
                         "lody-app-server listening over raw Windows Named Pipe"
                     );
-                    if let Err(err) = tokio::signal::ctrl_c().await {
-                        lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+                    let mut rpc_shutdown = false;
+                    tokio::select! {
+                        ctrl = tokio::signal::ctrl_c() => {
+                            if let Err(err) = ctrl {
+                                lody_telemetry::tracing::warn!(error = %err, "ctrl_c listener failed");
+                            }
+                        }
+                        _ = state.shutdown.wait_for_shutdown() => {
+                            rpc_shutdown = true;
+                        }
                     }
                     AppServerEndpointMetadata::remove_if_pid(&descriptor_dir, pid);
-                    server.shutdown().await;
-                    state.agent_subsystem.shutdown().await;
+                    if rpc_shutdown {
+                        server.wait_for_exit().await;
+                    } else {
+                        server.shutdown().await;
+                    }
+                    shutdown_agent_subsystem_with_timeout(&state).await;
+                    drop(data_dir_lock);
                     ExitCode::SUCCESS
                 }
             }

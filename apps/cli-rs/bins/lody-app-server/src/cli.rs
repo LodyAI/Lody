@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(
     name = "lody-app-server",
+    version = crate::APP_SERVER_VERSION,
     about = "Lody desktop app-server transport, role-isolation, and protocol schema generator"
 )]
 pub struct AppServerCli {

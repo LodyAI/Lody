@@ -208,6 +208,19 @@ impl FleetWorkspaceTable {
         out
     }
 
+    pub fn all_sessions(&self) -> Vec<(SessionId, SessionHandle)> {
+        let mut out = Vec::new();
+        for mount in self.mounts.values() {
+            if mount.is_draining() {
+                continue;
+            }
+            for (sid, handle) in &mount.sessions {
+                out.push((sid.clone(), handle.clone()));
+            }
+        }
+        out
+    }
+
     pub fn get_or_insert_mount(
         &mut self,
         workspace_id: &WorkspaceId,

@@ -780,6 +780,28 @@ export interface DaemonStatusResult {{
   activeServerId?: string;
   activeWorkspaceId?: string;
   pid?: number;
+  activeAgentTurns: number;
+  serverVersion: string;
+  protocolVersion: number;
+}}
+
+export type ServerShutdownReason = "upgrade_handoff" | "user_exit" | "host_restart";
+
+export interface ServerShutdownParams {{
+  reason: ServerShutdownReason;
+  force?: boolean;
+  drainTimeoutMs?: number;
+}}
+
+export type ServerShutdownDisposition = "ack" | "busy";
+
+export interface ServerShutdownResult {{
+  disposition: ServerShutdownDisposition;
+  accepted: boolean;
+  shuttingDown: boolean;
+  activeAgentTurns: number;
+  reason: ServerShutdownReason;
+  message?: string;
 }}
 
 export interface UiMintTokenParams {{
@@ -1063,7 +1085,8 @@ import type {{
   HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult,
   HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
   HostPreemptedNotification, ProfileSwitchParams, ProfileSwitchResult,
-  RunnerMintTokenParams, RunnerMintTokenResult, UiMintTokenParams, UiMintTokenResult,
+  RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownParams, ServerShutdownResult,
+  UiMintTokenParams, UiMintTokenResult,
 }} from "./host.js";
 import type {{
   ClientEventDto, ClientExecuteParams, ClientExecuteResult,
@@ -1726,8 +1749,63 @@ fn host_defs() -> Map<String, Value> {
                 ("activeServerId", str_schema()),
                 ("activeWorkspaceId", str_schema()),
                 ("pid", int_schema()),
+                ("activeAgentTurns", int_schema()),
+                ("serverVersion", str_schema()),
+                ("protocolVersion", int_schema()),
             ],
-            vec!["running", "state", "connectionEpoch"],
+            vec![
+                "running",
+                "state",
+                "connectionEpoch",
+                "activeAgentTurns",
+                "serverVersion",
+                "protocolVersion",
+            ],
+        ),
+    );
+    m.insert(
+        "ServerShutdownReason".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["upgrade_handoff", "user_exit", "host_restart"],
+        }),
+    );
+    m.insert(
+        "ServerShutdownParams".to_string(),
+        obj_schema(
+            vec![
+                ("reason", ref_schema("ServerShutdownReason")),
+                ("force", bool_schema()),
+                ("drainTimeoutMs", int_schema()),
+            ],
+            vec!["reason"],
+        ),
+    );
+    m.insert(
+        "ServerShutdownDisposition".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["ack", "busy"],
+        }),
+    );
+    m.insert(
+        "ServerShutdownResult".to_string(),
+        obj_schema(
+            vec![
+                ("disposition", ref_schema("ServerShutdownDisposition")),
+                ("accepted", bool_schema()),
+                ("shuttingDown", bool_schema()),
+                ("activeAgentTurns", int_schema()),
+                ("reason", ref_schema("ServerShutdownReason")),
+                ("message", str_schema()),
+            ],
+            vec![
+                "disposition",
+                "accepted",
+                "shuttingDown",
+                "activeAgentTurns",
+                "reason",
+            ],
         ),
     );
     m.insert(

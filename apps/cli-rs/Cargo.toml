@@ -116,3 +116,16 @@ loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550
 loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }
 loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }
 loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Retain line tables and symbols so iOS dSYM generation (dsymutil), Android
+# unstripped .so crash symbolication, and desktop symbol extraction work.
+# Desktop packagers strip shipped binaries externally after symbol capture.
+debug = "line-tables-only"
+strip = "none"
+# Keep unwind semantics so UniFFI FFI boundaries can catch panics via catch_unwind
+# instead of aborting the host mobile process.
+panic = "unwind"

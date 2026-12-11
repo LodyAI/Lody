@@ -5,7 +5,7 @@ use crate::ports::{
     is_loopback_host,
 };
 use crate::queue::{OutboundQueueConfig, ReplayRegistry};
-use crate::router::AppServerState;
+use crate::router::{AppServerState, ShutdownCoordinator};
 use async_trait::async_trait;
 use lody_agent::{
     ManagedArtifactInstaller, SorbetControlPort, StdioAcpLauncher, UnavailableSorbetControl,
@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
@@ -110,6 +110,8 @@ pub struct AgentSubsystemStatusResult {
     pub machine_id: Option<String>,
     pub sorbet_mirror_active: bool,
     pub e2ee_gateway_active: bool,
+    #[serde(default)]
+    pub active_agent_turns: u32,
 }
 
 struct ActiveDaemonEntry {
@@ -345,6 +347,7 @@ pub struct AgentSubsystemController {
     active_slot: RwLock<Option<ActiveDaemonEntry>>,
     factory: Option<Arc<dyn DaemonSubsystemFactory>>,
     transition_lock: AsyncMutex<()>,
+    test_active_turns: AtomicU32,
 }
 
 impl AgentSubsystemController {
@@ -364,6 +367,7 @@ impl AgentSubsystemController {
             active_slot: RwLock::new(entry),
             factory: None,
             transition_lock: AsyncMutex::new(()),
+            test_active_turns: AtomicU32::new(0),
         }
     }
 
@@ -374,7 +378,23 @@ impl AgentSubsystemController {
             active_slot: RwLock::new(None),
             factory: Some(factory),
             transition_lock: AsyncMutex::new(()),
+            test_active_turns: AtomicU32::new(0),
         }
+    }
+
+    /// Sets an explicit active-turn count for deterministic shutdown/busy E2E verification.
+    #[doc(hidden)]
+    pub fn set_test_active_agent_turns(&self, count: u32) {
+        self.test_active_turns.store(count, Ordering::SeqCst);
+    }
+
+    /// Returns the live number of running agent turns across `DaemonRuntime` and any test override.
+    pub async fn active_agent_turns(&self) -> u32 {
+        let runtime_turns = match self.active_runtime() {
+            Some(runtime) => runtime.active_agent_turns().await,
+            None => 0,
+        };
+        runtime_turns.saturating_add(self.test_active_turns.load(Ordering::SeqCst))
     }
 
     /// Returns `true` when `agentSubsystem` is currently enabled.
@@ -401,7 +421,8 @@ impl AgentSubsystemController {
     ) -> PortResult<AgentSubsystemStatusResult> {
         let _guard = self.transition_lock.lock().await;
         if self.enabled.load(Ordering::SeqCst) {
-            return self.status_snapshot(epoch);
+            let active_turns = self.active_agent_turns().await;
+            return self.status_snapshot(epoch, active_turns);
         }
 
         let entry = match &self.factory {
@@ -436,7 +457,8 @@ impl AgentSubsystemController {
 
         *self.active_slot.write() = Some(entry);
         self.enabled.store(true, Ordering::SeqCst);
-        self.status_snapshot(epoch)
+        let active_turns = self.active_agent_turns().await;
+        self.status_snapshot(epoch, active_turns)
     }
 
     /// Disables and drains the local `lody-daemon` subsystem in-place without affecting `UiClient`.
@@ -453,12 +475,14 @@ impl AgentSubsystemController {
         {
             runtime.shutdown().await;
         }
-        self.status_snapshot(epoch)
+        let active_turns = self.active_agent_turns().await;
+        self.status_snapshot(epoch, active_turns)
     }
 
     /// Queries the current `agentSubsystem` status.
     pub async fn status(&self, epoch: u64) -> PortResult<AgentSubsystemStatusResult> {
-        self.status_snapshot(epoch)
+        let active_turns = self.active_agent_turns().await;
+        self.status_snapshot(epoch, active_turns)
     }
 
     /// Executes a signed T10 `RemoteE2eeRpcEnvelope` (`sorbet/*` + `rpc-secret v2`) through the
@@ -484,7 +508,11 @@ impl AgentSubsystemController {
         );
     }
 
-    fn status_snapshot(&self, epoch: u64) -> PortResult<AgentSubsystemStatusResult> {
+    fn status_snapshot(
+        &self,
+        epoch: u64,
+        active_agent_turns: u32,
+    ) -> PortResult<AgentSubsystemStatusResult> {
         let enabled = self.enabled.load(Ordering::SeqCst);
         let guard = self.active_slot.read();
         let (machine_id, sorbet_mirror_active, e2ee_gateway_active) = match guard.as_ref() {
@@ -506,6 +534,7 @@ impl AgentSubsystemController {
             machine_id,
             sorbet_mirror_active,
             e2ee_gateway_active,
+            active_agent_turns,
         })
     }
 }
@@ -1675,7 +1704,7 @@ pub async fn build_assembled_server_state(
 
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
-        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        server_version: crate::APP_SERVER_VERSION.to_string(),
         tokens,
         coordinator,
         ports,
@@ -1684,5 +1713,6 @@ pub async fn build_assembled_server_state(
         replays,
         outbound_config: OutboundQueueConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
+        shutdown: ShutdownCoordinator::default(),
     }))
 }
