@@ -149,12 +149,18 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       resolve: {
         alias:
           releaseProfile.channel === 'nightly'
-            ? ['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
-                (find) => ({
-                  find,
-                  replacement: `${resolve(electronDir, 'resources/icon-nightly.png')}?asset`
-                })
-              )
+            ? [
+                ...['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
+                  (find) => ({
+                    find,
+                    replacement: `${resolve(electronDir, 'resources/icon-nightly.png')}?asset`
+                  })
+                ),
+                {
+                  find: '../../build/icon-win-transparent.png?asset',
+                  replacement: `${resolve(electronDir, 'resources/icon-nightly-tray.png')}?asset`
+                }
+              ]
             : []
       },
       envDir,
