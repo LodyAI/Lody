@@ -1,4 +1,3 @@
-use crate::binary::BinaryFrameKind;
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -80,27 +79,6 @@ impl WireFrameKind {
     /// always `P0`, never fragmented, and never stored in the replay buffer.
     pub fn is_control(self) -> bool {
         matches!(self, Self::Ack | Self::Ping | Self::Pong | Self::Close)
-    }
-
-    /// Converts a legacy `LBF1` [`BinaryFrameKind`] into its corresponding [`WireFrameKind`].
-    pub fn from_binary_kind(kind: BinaryFrameKind) -> Self {
-        match kind {
-            BinaryFrameKind::DocOpenSnapshot => Self::DocOpenSnapshot,
-            BinaryFrameKind::DocLocalUpdate => Self::DocLocalUpdate,
-            BinaryFrameKind::DocRemoteUpdate => Self::DocRemoteUpdate,
-            BinaryFrameKind::EncryptedAttachmentChunk => Self::EncryptedAttachmentChunk,
-        }
-    }
-
-    /// Converts a binary data [`WireFrameKind`] into [`BinaryFrameKind`] if applicable.
-    pub fn to_binary_kind(self) -> Option<BinaryFrameKind> {
-        match self {
-            Self::DocOpenSnapshot => Some(BinaryFrameKind::DocOpenSnapshot),
-            Self::DocLocalUpdate => Some(BinaryFrameKind::DocLocalUpdate),
-            Self::DocRemoteUpdate => Some(BinaryFrameKind::DocRemoteUpdate),
-            Self::EncryptedAttachmentChunk => Some(BinaryFrameKind::EncryptedAttachmentChunk),
-            Self::RpcJson | Self::Ack | Self::Ping | Self::Pong | Self::Close => None,
-        }
     }
 }
 

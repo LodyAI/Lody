@@ -1,13 +1,14 @@
+use crate::cas::CasLease;
 use lody_app_protocol::{
     ClientRole, HostPreemptedNotification, HybridFrameHeader, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, OUTBOUND_BYTE_BUDGET_BYTES, OUTBOUND_MESSAGE_BUDGET, RunnerInvocationScope,
-    WIRE_FLAG_FIN, WIRE_FRAME_HEADER_BYTES, WireFrame, WireFrameKind, WirePriority, error_codes,
-    split_into_wire_chunks,
+    JsonRpcResponse, MAX_REASSEMBLED_MESSAGE_BYTES, OUTBOUND_BYTE_BUDGET_BYTES,
+    OUTBOUND_MESSAGE_BUDGET, RunnerInvocationScope, WIRE_FLAG_FIN, WIRE_FRAME_HEADER_BYTES,
+    WireFrame, WireFrameKind, WirePriority, error_codes, split_into_wire_chunks,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use parking_lot::Mutex;
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{Notify, watch};
 
@@ -64,6 +65,98 @@ impl OutboundBusyError {
     }
 }
 
+/// Error returned when a single logical message exceeds the non-retryable 16 MiB budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundPayloadTooLargeError {
+    pub payload_bytes: usize,
+    pub requested_wire_bytes: usize,
+    pub max_bytes: usize,
+}
+
+impl OutboundPayloadTooLargeError {
+    /// Human-readable error message for `-32007 PAYLOAD_TOO_LARGE`.
+    pub fn to_message(&self) -> String {
+        format!(
+            "outbound logical message exceeds non-retryable 16 MiB wire budget (payload={}B, wire={}B > max={}B)",
+            self.payload_bytes, self.requested_wire_bytes, self.max_bytes
+        )
+    }
+}
+
+/// Error returned when an outbound enqueue fails due to transient backpressure (`BUSY`) or
+/// an oversized single message (`PAYLOAD_TOO_LARGE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundEnqueueError {
+    Busy(OutboundBusyError),
+    PayloadTooLarge(OutboundPayloadTooLargeError),
+}
+
+impl OutboundEnqueueError {
+    /// Returns the JSON-RPC error code (`-32001` for `Busy`, `-32007` for `PayloadTooLarge`).
+    pub fn error_code(&self) -> i64 {
+        match self {
+            Self::Busy(_) => error_codes::BUSY,
+            Self::PayloadTooLarge(_) => error_codes::PAYLOAD_TOO_LARGE,
+        }
+    }
+
+    /// Formats a human-readable message describing the enqueue failure.
+    pub fn to_message(&self) -> String {
+        match self {
+            Self::Busy(b) => b.to_message(),
+            Self::PayloadTooLarge(p) => p.to_message(),
+        }
+    }
+}
+
+/// Tracks sequence numbers and advances the cumulative ack frontier strictly contiguously
+/// (`1..=contiguous_seq`), never skipping over unreceived gaps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContiguousAckTracker {
+    contiguous_seq: u32,
+    out_of_order: BTreeSet<u32>,
+}
+
+const MAX_OUT_OF_ORDER_TRACKED: usize = 8192;
+
+impl ContiguousAckTracker {
+    /// Returns the highest contiguous sequence number observed/acknowledged so far.
+    pub fn contiguous_seq(&self) -> u32 {
+        self.contiguous_seq
+    }
+
+    /// Records an observed sequence number and advances `contiguous_seq` across any
+    /// contiguous run without skipping gaps.
+    pub fn observe(&mut self, seq: u32) -> u32 {
+        if seq == 0 || seq <= self.contiguous_seq {
+            return self.contiguous_seq;
+        }
+        if seq == self.contiguous_seq.saturating_add(1) {
+            self.contiguous_seq = seq;
+            while self
+                .out_of_order
+                .remove(&self.contiguous_seq.saturating_add(1))
+            {
+                self.contiguous_seq = self.contiguous_seq.saturating_add(1);
+            }
+            return self.contiguous_seq;
+        }
+        if self.out_of_order.len() < MAX_OUT_OF_ORDER_TRACKED {
+            self.out_of_order.insert(seq);
+        }
+        self.contiguous_seq
+    }
+
+    /// Advances the contiguous frontier up to a peer-reported cumulative `ack_id`.
+    pub fn advance_cumulative(&mut self, ack_id: u32) -> u32 {
+        if ack_id > self.contiguous_seq {
+            self.contiguous_seq = ack_id;
+            self.out_of_order.retain(|&s| s > self.contiguous_seq);
+        }
+        self.contiguous_seq
+    }
+}
+
 /// Level-triggered signal notified when an outbound `Close` frame is flushed or dropped.
 #[derive(Debug)]
 pub struct FlushSignal {
@@ -117,76 +210,156 @@ pub struct OutboundMessageSpec<'a> {
     pub header: Option<HybridFrameHeader>,
     pub payload: &'a [u8],
     pub record_in_replay: bool,
+    pub cas_lease: Option<Arc<CasLease>>,
+}
+
+/// Re-queueable logical message extracted from [`ReplayBuffer::drain_since`].
+#[derive(Debug, Clone)]
+pub struct ReplayedLogicalMessage {
+    pub logical_id: u64,
+    pub priority: WirePriority,
+    pub frames: Vec<WireFrame>,
 }
 
 #[derive(Debug, Clone)]
-struct ReplayEntry {
-    frame: WireFrame,
+struct LogicalReplayEntry {
+    logical_id: u64,
+    priority: WirePriority,
+    frames: Vec<WireFrame>,
     wire_bytes: usize,
+    dispatched_chunks: usize,
+    min_seq: Option<u32>,
+    max_seq: Option<u32>,
+    _cas_lease: Option<Arc<CasLease>>,
 }
 
-/// Bounded per-connection unacknowledged frame replay buffer (`seq_id`/`ack_id`).
+impl LogicalReplayEntry {
+    fn is_complete(&self) -> bool {
+        self.dispatched_chunks >= self.frames.len()
+    }
+
+    fn is_acknowledged_at(&self, contiguous_ack: u32) -> bool {
+        self.is_complete() && self.max_seq.is_some_and(|max| max <= contiguous_ack)
+    }
+}
+
+/// Bounded per-connection unacknowledged logical-message replay buffer (`seq_id`/`ack_id`).
+///
+/// Retains complete logical messages (all chunks from `!CONTINUATION` through `FIN`) until
+/// every chunk of the logical message has been written to the socket AND acknowledged by the
+/// peer's contiguous ack frontier, preventing mid-stream continuation corruption and preventing
+/// P0/P1 preemption from prematurely freeing queued P2 snapshots.
 #[derive(Debug, Clone)]
 pub struct ReplayBuffer {
-    entries: VecDeque<ReplayEntry>,
+    entries: VecDeque<LogicalReplayEntry>,
+    next_logical_id: u64,
+    total_frames: usize,
     total_bytes: usize,
     max_bytes: usize,
     max_frames: usize,
-    /// Lowest `seq_id` still contiguous from the last purge; if frames were evicted past capacity,
-    /// tracks the highest evicted `seq_id` so stale reconnects fail closed.
+    acked_tracker: ContiguousAckTracker,
+    /// Highest `seq_id` of an evicted complete logical message; stale reconnects fail closed.
     evicted_up_to_seq: u32,
+    /// Set if an incomplete/undispatched logical message was evicted due to capacity pressure.
+    evicted_unsequenced: bool,
 }
 
 impl ReplayBuffer {
-    /// Creates an empty bounded replay buffer.
+    /// Creates an empty bounded logical-message replay buffer.
     pub fn new(max_bytes: usize, max_frames: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            next_logical_id: 1,
+            total_frames: 0,
             total_bytes: 0,
             max_bytes,
             max_frames,
+            acked_tracker: ContiguousAckTracker::default(),
             evicted_up_to_seq: 0,
+            evicted_unsequenced: false,
         }
     }
 
-    /// Records a newly sequenced reliable outbound frame, evicting oldest entries if cap is reached.
-    pub fn record(&mut self, frame: WireFrame) {
-        if frame.seq_id == 0 || frame.kind.is_control() {
-            return;
-        }
-        let wire_bytes = estimate_wire_frame_bytes(&frame);
-        self.entries.push_back(ReplayEntry { frame, wire_bytes });
+    /// Records a newly enqueued logical message (all chunks) and returns its `logical_id`.
+    pub fn record_logical(
+        &mut self,
+        priority: WirePriority,
+        frames: Vec<WireFrame>,
+        cas_lease: Option<Arc<CasLease>>,
+    ) -> u64 {
+        let logical_id = self.next_logical_id;
+        self.next_logical_id = self.next_logical_id.saturating_add(1);
+        let wire_bytes: usize = frames.iter().map(estimate_wire_frame_bytes).sum();
+        let frame_count = frames.len();
+        self.entries.push_back(LogicalReplayEntry {
+            logical_id,
+            priority,
+            frames,
+            wire_bytes,
+            dispatched_chunks: 0,
+            min_seq: None,
+            max_seq: None,
+            _cas_lease: cas_lease,
+        });
+        self.total_frames = self.total_frames.saturating_add(frame_count);
         self.total_bytes = self.total_bytes.saturating_add(wire_bytes);
-        while self.entries.len() > self.max_frames || self.total_bytes > self.max_bytes {
+
+        while self.total_frames > self.max_frames || self.total_bytes > self.max_bytes {
             let Some(evicted) = self.entries.pop_front() else {
                 break;
             };
+            self.total_frames = self.total_frames.saturating_sub(evicted.frames.len());
             self.total_bytes = self.total_bytes.saturating_sub(evicted.wire_bytes);
-            self.evicted_up_to_seq = self.evicted_up_to_seq.max(evicted.frame.seq_id);
+            if evicted.is_complete()
+                && let Some(max_seq) = evicted.max_seq
+            {
+                self.evicted_up_to_seq = self.evicted_up_to_seq.max(max_seq);
+            } else {
+                self.evicted_unsequenced = true;
+            }
+        }
+        logical_id
+    }
+
+    /// Records that one chunk of `logical_id` was assigned write-side `seq_id` and written to socket.
+    pub fn note_chunk_dispatched(&mut self, logical_id: u64, seq_id: u32) {
+        if seq_id == 0 {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.logical_id == logical_id) {
+            entry.dispatched_chunks = entry.dispatched_chunks.saturating_add(1);
+            entry.min_seq = Some(entry.min_seq.map_or(seq_id, |m| m.min(seq_id)));
+            entry.max_seq = Some(entry.max_seq.map_or(seq_id, |m| m.max(seq_id)));
         }
     }
 
-    /// Acknowledges and discards all frames with `seq_id <= ack_id`.
+    /// Advances the contiguous ack frontier to `ack_id` and frees only complete logical messages
+    /// whose every chunk has `seq_id <= contiguous_ack`.
     pub fn ack_up_to(&mut self, ack_id: u32) {
         if ack_id == 0 {
             return;
         }
-        while let Some(front) = self.entries.front() {
-            if front.frame.seq_id <= ack_id {
-                let Some(removed) = self.entries.pop_front() else {
-                    break;
-                };
-                self.total_bytes = self.total_bytes.saturating_sub(removed.wire_bytes);
-            } else {
-                break;
+        let frontier = self.acked_tracker.advance_cumulative(ack_id);
+        let mut retained = VecDeque::with_capacity(self.entries.len());
+        let mut total_frames = 0usize;
+        let mut total_bytes = 0usize;
+        for entry in self.entries.drain(..) {
+            if entry.is_acknowledged_at(frontier) {
+                continue;
             }
+            total_frames = total_frames.saturating_add(entry.frames.len());
+            total_bytes = total_bytes.saturating_add(entry.wire_bytes);
+            retained.push_back(entry);
         }
+        self.entries = retained;
+        self.total_frames = total_frames;
+        self.total_bytes = total_bytes;
     }
 
-    /// Returns all retained frames strictly after `last_ack_id`, failing closed if the replay
-    /// window rolled past `last_ack_id`.
-    pub fn drain_since(&mut self, last_ack_id: u32) -> PortResult<Vec<WireFrame>> {
-        if last_ack_id < self.evicted_up_to_seq {
+    /// Returns all unacknowledged/incomplete logical messages strictly from chunk 0, failing
+    /// closed if the replay window rolled past `last_ack_id` or evicted an incomplete message.
+    pub fn drain_since(&mut self, last_ack_id: u32) -> PortResult<Vec<ReplayedLogicalMessage>> {
+        if self.evicted_unsequenced || last_ack_id < self.evicted_up_to_seq {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
                 format!(
@@ -196,15 +369,38 @@ impl ReplayBuffer {
             ));
         }
         self.ack_up_to(last_ack_id);
-        Ok(self.entries.iter().map(|e| e.frame.clone()).collect())
+        let mut out = Vec::with_capacity(self.entries.len());
+        for entry in &mut self.entries {
+            entry.dispatched_chunks = 0;
+            entry.min_seq = None;
+            entry.max_seq = None;
+            out.push(ReplayedLogicalMessage {
+                logical_id: entry.logical_id,
+                priority: entry.priority,
+                frames: entry.frames.clone(),
+            });
+        }
+        Ok(out)
     }
 
-    /// Number of unacknowledged frames currently retained.
+    /// Clears all retained logical messages and drops any owned [`CasLease`]s.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_frames = 0;
+        self.total_bytes = 0;
+    }
+
+    /// Total number of chunks across all currently retained logical messages.
     pub fn len(&self) -> usize {
+        self.total_frames
+    }
+
+    /// Number of logical messages currently retained.
+    pub fn logical_len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` when no unacknowledged frames are retained.
+    /// Returns `true` when no unacknowledged logical messages are retained.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -219,6 +415,7 @@ impl ReplayBuffer {
 struct QueueEntry {
     action: QueuedOutboundAction,
     wire_bytes: usize,
+    replay_logical_id: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -230,7 +427,7 @@ struct OutboundQueueState {
     queued_messages: usize,
     next_seq_id: u32,
     next_stream_id: u16,
-    latest_peer_ack_id: u32,
+    inbound_ack_tracker: ContiguousAckTracker,
     closed: bool,
     overload_notified: bool,
     replay: ReplayBuffer,
@@ -295,7 +492,7 @@ impl OutboundQueue {
                 queued_messages: 0,
                 next_seq_id: 1,
                 next_stream_id: 1,
-                latest_peer_ack_id: 0,
+                inbound_ack_tracker: ContiguousAckTracker::default(),
                 closed: false,
                 overload_notified: false,
                 replay: ReplayBuffer::new(config.max_replay_bytes, config.max_replay_frames),
@@ -319,20 +516,31 @@ impl OutboundQueue {
         self.config
     }
 
-    /// Restores `next_seq_id` and `ReplayBuffer` after a successful reconnect handshake.
-    pub fn restore_replay_state(&self, next_seq_id: u32, replay: ReplayBuffer) {
+    /// Restores `next_seq_id`, `next_stream_id`, and `ReplayBuffer` after a successful reconnect handshake.
+    pub fn restore_replay_state(
+        &self,
+        next_seq_id: u32,
+        next_stream_id: u16,
+        replay: ReplayBuffer,
+    ) {
         let mut st = self.state.lock();
         st.next_seq_id = next_seq_id.max(1);
+        st.next_stream_id = next_stream_id.max(1);
         st.replay = replay;
     }
 
-    /// Extracts `(next_seq_id, replay)` when saving an ungracefully disconnected session.
-    pub fn snapshot_replay_state(&self) -> (u32, ReplayBuffer) {
+    /// Extracts `(next_seq_id, next_stream_id, replay)` when saving an ungracefully disconnected session.
+    pub fn snapshot_replay_state(&self) -> (u32, u16, ReplayBuffer) {
         let st = self.state.lock();
-        (st.next_seq_id, st.replay.clone())
+        (st.next_seq_id, st.next_stream_id, st.replay.clone())
     }
 
-    /// Advances the cumulative `ack_id` received from the peer and purges acknowledged frames.
+    /// Clears all retained replay state (and drops any associated CAS leases).
+    pub fn clear_replay(&self) {
+        self.state.lock().replay.clear();
+    }
+
+    /// Advances the cumulative `ack_id` received from the peer and purges acknowledged logical messages.
     pub fn ack_peer_seq(&self, ack_id: u32) {
         if ack_id == 0 {
             return;
@@ -341,28 +549,30 @@ impl OutboundQueue {
         st.replay.ack_up_to(ack_id);
     }
 
-    /// Updates the highest peer `seq_id` processed locally so outbound frames carry `ack_id`.
+    /// Updates the contiguous peer `seq_id` frontier processed locally so outbound frames carry `ack_id`.
     pub fn note_inbound_seq(&self, peer_seq_id: u32) {
         if peer_seq_id == 0 {
             return;
         }
         let mut st = self.state.lock();
-        if peer_seq_id > st.latest_peer_ack_id {
-            st.latest_peer_ack_id = peer_seq_id;
-        }
+        st.inbound_ack_tracker.observe(peer_seq_id);
     }
 
-    /// Returns the latest peer sequence number acknowledged by this server session.
+    /// Returns the latest contiguous peer sequence number acknowledged by this server session.
     pub fn latest_peer_ack_id(&self) -> u32 {
-        self.state.lock().latest_peer_ack_id
+        self.state.lock().inbound_ack_tracker.contiguous_seq()
     }
 
     /// Enqueues a logical message, automatically splitting payloads `> 64 KiB` into `WireFrame`
-    /// chunks under `stream_id` and enforcing the dual byte + message budget (`-32001 Busy`).
+    /// chunks under `stream_id` and enforcing the single-message 16 MiB ceiling (`-32007`) and
+    /// aggregate connection budget (`-32001 Busy`).
+    ///
+    /// Wire `seq_id`s are NOT assigned at enqueue time; they are assigned strictly monotonically
+    /// at the write-side (`pop_next_action`) immediately before writing onto the socket.
     pub fn try_enqueue_message(
         &self,
         spec: OutboundMessageSpec<'_>,
-    ) -> Result<(), OutboundBusyError> {
+    ) -> Result<(), OutboundEnqueueError> {
         let header_json_len = spec
             .header
             .as_ref()
@@ -382,27 +592,40 @@ impl OutboundQueue {
             .saturating_add(header_json_len)
             .saturating_add(spec.payload.len());
 
+        if spec.payload.len() > MAX_REASSEMBLED_MESSAGE_BYTES
+            || total_wire_bytes > self.config.max_bytes
+            || chunk_count > self.config.max_messages
+        {
+            return Err(OutboundEnqueueError::PayloadTooLarge(
+                OutboundPayloadTooLargeError {
+                    payload_bytes: spec.payload.len(),
+                    requested_wire_bytes: total_wire_bytes,
+                    max_bytes: self.config.max_bytes,
+                },
+            ));
+        }
+
         let mut st = self.state.lock();
         if st.closed {
-            return Err(OutboundBusyError {
+            return Err(OutboundEnqueueError::Busy(OutboundBusyError {
                 queued_bytes: st.queued_bytes,
                 max_bytes: self.config.max_bytes,
                 queued_messages: st.queued_messages,
                 max_messages: self.config.max_messages,
                 requested_bytes: total_wire_bytes,
-            });
+            }));
         }
 
         if st.queued_bytes.saturating_add(total_wire_bytes) > self.config.max_bytes
             || st.queued_messages.saturating_add(chunk_count) > self.config.max_messages
         {
-            return Err(OutboundBusyError {
+            return Err(OutboundEnqueueError::Busy(OutboundBusyError {
                 queued_bytes: st.queued_bytes,
                 max_bytes: self.config.max_bytes,
                 queued_messages: st.queued_messages,
                 max_messages: self.config.max_messages,
                 requested_bytes: total_wire_bytes,
-            });
+            }));
         }
 
         let eff_stream_id = match spec.stream_id {
@@ -411,44 +634,44 @@ impl OutboundQueue {
             Some(id) => id,
             None => 0,
         };
-        let ack_id = st.latest_peer_ack_id;
         let chunks = match split_into_wire_chunks(
             spec.kind,
             spec.base_flags,
             eff_stream_id,
-            ack_id,
+            0,
             spec.header,
             spec.payload,
-            || {
-                if spec.record_in_replay {
-                    st.alloc_seq_id()
-                } else {
-                    0
-                }
-            },
+            || 0,
         ) {
             Ok(c) => c,
             Err(_) => {
-                return Err(OutboundBusyError {
-                    queued_bytes: st.queued_bytes,
-                    max_bytes: self.config.max_bytes,
-                    queued_messages: st.queued_messages,
-                    max_messages: self.config.max_messages,
-                    requested_bytes: total_wire_bytes,
-                });
+                return Err(OutboundEnqueueError::PayloadTooLarge(
+                    OutboundPayloadTooLargeError {
+                        payload_bytes: spec.payload.len(),
+                        requested_wire_bytes: total_wire_bytes,
+                        max_bytes: self.config.max_bytes,
+                    },
+                ));
             }
+        };
+
+        let replay_logical_id = if spec.record_in_replay && !spec.kind.is_control() {
+            Some(
+                st.replay
+                    .record_logical(spec.priority, chunks.clone(), spec.cas_lease),
+            )
+        } else {
+            None
         };
 
         for frame in chunks {
             let wire_bytes = estimate_wire_frame_bytes(&frame);
-            if spec.record_in_replay {
-                st.replay.record(frame.clone());
-            }
             st.push_entry(
                 spec.priority,
                 QueueEntry {
                     action: QueuedOutboundAction::Wire(Box::new(frame)),
                     wire_bytes,
+                    replay_logical_id,
                 },
             );
         }
@@ -474,17 +697,25 @@ impl OutboundQueue {
             header: None,
             payload: &bytes,
             record_in_replay,
+            cas_lease: None,
         })
-        .map_err(|busy| PortError::new(PortErrorKind::Unavailable, busy.to_message()))
+        .map_err(|err| match err {
+            OutboundEnqueueError::Busy(b) => {
+                PortError::new(PortErrorKind::Unavailable, b.to_message())
+            }
+            OutboundEnqueueError::PayloadTooLarge(p) => {
+                PortError::new(PortErrorKind::InvalidInput, p.to_message())
+            }
+        })
     }
 
-    /// Enqueues a JSON-RPC response frame, falling back to a `P0` `-32001 Busy` error response
-    /// in the emergency reserve if the primary outbound budget is saturated.
+    /// Enqueues a JSON-RPC response frame, falling back to a `P0` `-32001 Busy` or `-32007` error
+    /// response in the emergency reserve if the budget is saturated or message is oversized.
     pub fn enqueue_json_response(&self, priority: WirePriority, resp: &JsonRpcResponse) {
         let Ok(bytes) = serde_json::to_vec(resp) else {
             return;
         };
-        if let Err(busy) = self.try_enqueue_message(OutboundMessageSpec {
+        if let Err(err) = self.try_enqueue_message(OutboundMessageSpec {
             priority,
             kind: WireFrameKind::RpcJson,
             base_flags: 0,
@@ -492,18 +723,32 @@ impl OutboundQueue {
             header: None,
             payload: &bytes,
             record_in_replay: true,
+            cas_lease: None,
         }) {
-            let busy_resp = JsonRpcResponse::err(
-                resp.id.clone(),
-                error_codes::BUSY,
-                busy.to_message(),
-                Some(json!({
-                    "code": "busy",
-                    "queuedBytes": busy.queued_bytes,
-                    "maxBytes": busy.max_bytes,
-                })),
-            );
-            self.enqueue_emergency_p0_json_response(&busy_resp);
+            let err_resp = match err {
+                OutboundEnqueueError::Busy(busy) => JsonRpcResponse::err(
+                    resp.id.clone(),
+                    error_codes::BUSY,
+                    busy.to_message(),
+                    Some(json!({
+                        "code": "busy",
+                        "queuedBytes": busy.queued_bytes,
+                        "maxBytes": busy.max_bytes,
+                    })),
+                ),
+                OutboundEnqueueError::PayloadTooLarge(too_large) => JsonRpcResponse::err(
+                    resp.id.clone(),
+                    error_codes::PAYLOAD_TOO_LARGE,
+                    too_large.to_message(),
+                    Some(json!({
+                        "code": "payload_too_large",
+                        "retryable": false,
+                        "payloadBytes": too_large.payload_bytes,
+                        "maxBytes": too_large.max_bytes,
+                    })),
+                ),
+            };
+            self.enqueue_emergency_p0_json_response(&err_resp);
         }
     }
 
@@ -529,7 +774,7 @@ impl OutboundQueue {
         {
             return;
         }
-        let ack_id = st.latest_peer_ack_id;
+        let ack_id = st.inbound_ack_tracker.contiguous_seq();
         let frame = WireFrame {
             kind: WireFrameKind::RpcJson,
             flags: WIRE_FLAG_FIN,
@@ -544,6 +789,7 @@ impl OutboundQueue {
             QueueEntry {
                 action: QueuedOutboundAction::Wire(Box::new(frame)),
                 wire_bytes,
+                replay_logical_id: None,
             },
         );
         drop(st);
@@ -579,7 +825,7 @@ impl OutboundQueue {
             return;
         }
         st.overload_notified = true;
-        let ack_id = st.latest_peer_ack_id;
+        let ack_id = st.inbound_ack_tracker.contiguous_seq();
         let frame = WireFrame {
             kind: WireFrameKind::RpcJson,
             flags: WIRE_FLAG_FIN,
@@ -594,6 +840,57 @@ impl OutboundQueue {
             QueueEntry {
                 action: QueuedOutboundAction::Wire(Box::new(frame)),
                 wire_bytes,
+                replay_logical_id: None,
+            },
+        );
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    /// Emits a `P0` notification when a streaming outbound payload exceeds the non-retryable 16 MiB cap.
+    pub fn notify_payload_too_large(&self, err: &OutboundPayloadTooLargeError) {
+        let note = JsonRpcNotification::new(
+            "server/payload-too-large",
+            Some(json!({
+                "code": error_codes::PAYLOAD_TOO_LARGE,
+                "retryable": false,
+                "message": err.to_message(),
+                "payloadBytes": err.payload_bytes,
+                "maxBytes": err.max_bytes,
+            })),
+        );
+        let Ok(bytes) = serde_json::to_vec(&note) else {
+            return;
+        };
+        let mut st = self.state.lock();
+        if st.closed {
+            return;
+        }
+        let wire_bytes = WIRE_FRAME_HEADER_BYTES + bytes.len();
+        if st.queued_bytes.saturating_add(wire_bytes)
+            > self
+                .config
+                .max_bytes
+                .saturating_add(self.config.emergency_p0_reserve_bytes)
+        {
+            return;
+        }
+        let ack_id = st.inbound_ack_tracker.contiguous_seq();
+        let frame = WireFrame {
+            kind: WireFrameKind::RpcJson,
+            flags: WIRE_FLAG_FIN,
+            seq_id: 0,
+            ack_id,
+            stream_id: 0,
+            header: None,
+            payload: bytes,
+        };
+        st.push_entry(
+            WirePriority::P0,
+            QueueEntry {
+                action: QueuedOutboundAction::Wire(Box::new(frame)),
+                wire_bytes,
+                replay_logical_id: None,
             },
         );
         drop(st);
@@ -606,7 +903,7 @@ impl OutboundQueue {
         if st.closed {
             return;
         }
-        let ack_id = st.latest_peer_ack_id;
+        let ack_id = st.inbound_ack_tracker.contiguous_seq();
         let Ok(frame) = WireFrame::control(kind, ack_id, header) else {
             return;
         };
@@ -624,42 +921,96 @@ impl OutboundQueue {
             QueueEntry {
                 action: QueuedOutboundAction::Wire(Box::new(frame)),
                 wire_bytes,
+                replay_logical_id: None,
             },
         );
         drop(st);
         self.notify.notify_one();
     }
 
-    /// Re-enqueues unacknowledged frames upon reconnect replay without duplicating them in `ReplayBuffer`.
-    pub fn enqueue_replayed_frames(&self, frames: Vec<WireFrame>) -> Result<(), OutboundBusyError> {
-        if frames.is_empty() {
+    /// Enqueues a `P0` JSON-RPC notification using the emergency headroom when normal queue budget is tight.
+    pub fn enqueue_p0_notification(&self, note: &JsonRpcNotification) {
+        let Ok(bytes) = serde_json::to_vec(note) else {
+            return;
+        };
+        if bytes.len() > lody_app_protocol::MAX_WIRE_FRAME_PAYLOAD_BYTES {
+            return;
+        }
+        let mut st = self.state.lock();
+        if st.closed {
+            return;
+        }
+        let wire_bytes = WIRE_FRAME_HEADER_BYTES + bytes.len();
+        if st.queued_bytes.saturating_add(wire_bytes)
+            > self
+                .config
+                .max_bytes
+                .saturating_add(self.config.emergency_p0_reserve_bytes)
+        {
+            return;
+        }
+        let ack_id = st.inbound_ack_tracker.contiguous_seq();
+        let frame = WireFrame {
+            kind: WireFrameKind::RpcJson,
+            flags: WIRE_FLAG_FIN,
+            seq_id: 0,
+            ack_id,
+            stream_id: 0,
+            header: None,
+            payload: bytes,
+        };
+        st.push_entry(
+            WirePriority::P0,
+            QueueEntry {
+                action: QueuedOutboundAction::Wire(Box::new(frame)),
+                wire_bytes,
+                replay_logical_id: None,
+            },
+        );
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    /// Re-enqueues unacknowledged logical messages from chunk 0 upon reconnect replay.
+    pub fn enqueue_replayed_messages(
+        &self,
+        messages: Vec<ReplayedLogicalMessage>,
+    ) -> Result<(), OutboundEnqueueError> {
+        if messages.is_empty() {
             return Ok(());
         }
         let mut total_bytes = 0usize;
-        for f in &frames {
-            total_bytes = total_bytes.saturating_add(estimate_wire_frame_bytes(f));
+        let mut total_frames = 0usize;
+        for msg in &messages {
+            total_frames = total_frames.saturating_add(msg.frames.len());
+            for f in &msg.frames {
+                total_bytes = total_bytes.saturating_add(estimate_wire_frame_bytes(f));
+            }
         }
         let mut st = self.state.lock();
         if st.queued_bytes.saturating_add(total_bytes) > self.config.max_bytes
-            || st.queued_messages.saturating_add(frames.len()) > self.config.max_messages
+            || st.queued_messages.saturating_add(total_frames) > self.config.max_messages
         {
-            return Err(OutboundBusyError {
+            return Err(OutboundEnqueueError::Busy(OutboundBusyError {
                 queued_bytes: st.queued_bytes,
                 max_bytes: self.config.max_bytes,
                 queued_messages: st.queued_messages,
                 max_messages: self.config.max_messages,
                 requested_bytes: total_bytes,
-            });
+            }));
         }
-        for frame in frames {
-            let wire_bytes = estimate_wire_frame_bytes(&frame);
-            st.push_entry(
-                WirePriority::P1,
-                QueueEntry {
-                    action: QueuedOutboundAction::Wire(Box::new(frame)),
-                    wire_bytes,
-                },
-            );
+        for msg in messages {
+            for frame in msg.frames {
+                let wire_bytes = estimate_wire_frame_bytes(&frame);
+                st.push_entry(
+                    msg.priority,
+                    QueueEntry {
+                        action: QueuedOutboundAction::Wire(Box::new(frame)),
+                        wire_bytes,
+                        replay_logical_id: Some(msg.logical_id),
+                    },
+                );
+            }
         }
         drop(st);
         self.notify.notify_one();
@@ -677,6 +1028,7 @@ impl OutboundQueue {
             QueueEntry {
                 action: QueuedOutboundAction::GracefulPreempt(notice),
                 wire_bytes: 256,
+                replay_logical_id: None,
             },
         );
         drop(st);
@@ -708,6 +1060,7 @@ impl OutboundQueue {
             QueueEntry {
                 action: QueuedOutboundAction::Close { reason, flushed },
                 wire_bytes: WIRE_FRAME_HEADER_BYTES,
+                replay_logical_id: None,
             },
         );
         drop(st);
@@ -720,11 +1073,11 @@ impl OutboundQueue {
         self.notify.notify_waiters();
     }
 
-    /// Pops the next highest-priority action (`P0` > `P1` > single `P2` chunk) along with the
-    /// freshest `latest_peer_ack_id` to stamp onto the frame.
+    /// Pops the next highest-priority action (`P0` > `P1` > single `P2` chunk), assigns a strictly
+    /// monotonic write-side `seq_id` to non-control frames, and stamps the latest contiguous `ack_id`.
     pub fn pop_next_action(&self) -> Option<(QueuedOutboundAction, u32, bool)> {
         let mut st = self.state.lock();
-        let entry = st
+        let mut entry = st
             .p0
             .pop_front()
             .or_else(|| st.p1.pop_front())
@@ -734,8 +1087,18 @@ impl OutboundQueue {
         if st.queued_bytes <= self.config.max_bytes / 2 {
             st.overload_notified = false;
         }
+        if let QueuedOutboundAction::Wire(ref mut frame) = entry.action
+            && !frame.kind.is_control()
+        {
+            let seq = st.alloc_seq_id();
+            frame.seq_id = seq;
+            if let Some(logical_id) = entry.replay_logical_id {
+                st.replay.note_chunk_dispatched(logical_id, seq);
+            }
+        }
+        let ack_id = st.inbound_ack_tracker.contiguous_seq();
         let has_more = !st.p0.is_empty() || !st.p1.is_empty() || !st.p2.is_empty();
-        Some((entry.action, st.latest_peer_ack_id, has_more))
+        Some((entry.action, ack_id, has_more))
     }
 
     /// Waits until either an outbound action is queued or the queue is closed.
@@ -760,6 +1123,7 @@ pub struct RetainedReplaySession {
     pub client_instance_id: String,
     pub runner_scope: Option<RunnerInvocationScope>,
     pub next_seq_id: u32,
+    pub next_stream_id: u16,
     pub replay: ReplayBuffer,
 }
 

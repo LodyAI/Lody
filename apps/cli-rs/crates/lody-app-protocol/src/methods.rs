@@ -1,4 +1,3 @@
-use crate::binary::BinaryFrameKind;
 use crate::frame::WireFrameKind;
 use crate::handshake::{
     ClientRole, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY,
@@ -22,9 +21,7 @@ pub const METHOD_PROFILE_SWITCH: &str = "profile/switch";
 pub const METHOD_DAEMON_START: &str = "daemon/start";
 pub const METHOD_DAEMON_STOP: &str = "daemon/stop";
 pub const METHOD_DAEMON_STATUS: &str = "daemon/status";
-pub const METHOD_DAEMON_STATUS_ALIAS: &str = "daemon.status";
 pub const METHOD_SERVER_SHUTDOWN: &str = "server/shutdown";
-pub const METHOD_SERVER_SHUTDOWN_ALIAS: &str = "server.shutdown";
 pub const METHOD_UI_MINT_TOKEN: &str = "ui/mint-token";
 pub const METHOD_RUNNER_MINT_TOKEN: &str = "runner/mint-token";
 
@@ -37,26 +34,22 @@ pub const METHOD_DOC_BRIDGE_OPEN: &str = "doc-bridge/open";
 pub const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE: &str = "doc-bridge/apply-local-update";
 pub const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES: &str = "doc-bridge/subscribe-updates";
 pub const METHOD_DOC_BRIDGE_CLOSE: &str = "doc-bridge/close";
+pub const METHOD_DOC_BRIDGE_NEEDS_RESYNC: &str = "doc-bridge/needs-resync";
 
 /// `AgentRunner` methods.
 pub const METHOD_MACHINE_RPC: &str = "machine/rpc";
 pub const METHOD_MCP_INITIALIZE: &str = "mcp/initialize";
 pub const METHOD_MCP_LIST_TOOLS: &str = "mcp/list-tools";
 pub const METHOD_MCP_CALL_TOOL: &str = "mcp/call-tool";
-pub const METHOD_MCP_TOOLS_LIST_ALIAS: &str = "mcp/tools/list";
-pub const METHOD_MCP_TOOLS_CALL_ALIAS: &str = "mcp/tools/call";
 pub const METHOD_SESSION_CALL_TOOL: &str = "session/call-tool";
 pub const METHOD_FILE_RESOLVE_LOCAL: &str = "file/resolve-local";
 pub const METHOD_PREVIEW_ENDPOINT_REPORT: &str = "preview-endpoint/report";
 pub const METHOD_PREVIEW_ENDPOINT_STATUS: &str = "preview-endpoint/status";
 pub const METHOD_PREVIEW_ENDPOINT_REVOKE: &str = "preview-endpoint/revoke";
-pub const METHOD_PREVIEW_ENDPOINT_REPORT_ALIAS: &str = "preview-endpoint-report";
-pub const METHOD_PREVIEW_ENDPOINT_STATUS_ALIAS: &str = "preview-endpoint-status";
-pub const METHOD_PREVIEW_ENDPOINT_REVOKE_ALIAS: &str = "preview-endpoint-revoke";
 
-/// Methods strictly reserved for local host/E2EE custody (`E2eeLocalOnlyMethod`) that
-/// `UiClient` (Electron Renderer) and `AgentRunner` must never invoke.
-pub const E2EE_LOCAL_ONLY_METHODS: &[&str] = &[
+/// Methods strictly forbidden on the `lody-app-server` `UiClient` / `AgentRunner` surfaces
+/// (host custody, KEK wrap/unwrap, passkey assertion, device pairing/recovery).
+pub const APP_SERVER_UI_FORBIDDEN_METHODS: &[&str] = &[
     METHOD_HOST_KEK_WRAP,
     METHOD_HOST_KEK_UNWRAP,
     METHOD_HOST_PASSKEY_ASSERT,
@@ -212,7 +205,7 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         allowed_roles: &[ClientRole::UiClient],
         params_type: "DocBridgeApplyLocalUpdateParams",
         result_type: Some("DocBridgeApplyLocalUpdateResult"),
-        summary: "Acknowledge/register local document update metadata (raw bytes use BinaryFrameKind::DocLocalUpdate).",
+        summary: "Acknowledge/register local document update metadata (raw bytes use WireFrameKind::DocLocalUpdate).",
     },
     MethodDescriptor {
         method: METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
@@ -341,6 +334,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "ClientEventDto",
         result_type: None,
         summary: "Server->UiClient ordered ClientEvent push notification.",
+    },
+    MethodDescriptor {
+        method: METHOD_DOC_BRIDGE_NEEDS_RESYNC,
+        direction: MethodDirection::ServerToClientNotification,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DocBridgeNeedsResyncNotification",
+        result_type: None,
+        summary: "Server->UiClient notice that a doc-bridge subscription lagged and must reopen snapshot.",
     },
 ];
 
@@ -509,7 +510,7 @@ pub struct DaemonStatusResult {
     pub protocol_version: u32,
 }
 
-/// Reason for a `server/shutdown` (`server.shutdown`) request.
+/// Reason for a `server/shutdown` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerShutdownReason {
@@ -518,7 +519,7 @@ pub enum ServerShutdownReason {
     HostRestart,
 }
 
-/// `server/shutdown` (`server.shutdown`) request parameters (`DesktopHost` only).
+/// `server/shutdown` request parameters (`DesktopHost` only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerShutdownParams {
@@ -533,7 +534,7 @@ pub struct ServerShutdownParams {
     pub drain_timeout_ms: Option<u64>,
 }
 
-/// Disposition of a `server/shutdown` (`server.shutdown`) request.
+/// Disposition of a `server/shutdown` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerShutdownDisposition {
@@ -541,7 +542,7 @@ pub enum ServerShutdownDisposition {
     Busy,
 }
 
-/// `server/shutdown` (`server.shutdown`) structured response.
+/// `server/shutdown` structured response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerShutdownResult {
@@ -808,6 +809,10 @@ pub enum ClientEventKindDto {
     Session(SessionEventDto),
     E2ee(E2eeStateDto),
     Status(ClientStatusDto),
+    NeedsResync {
+        skipped_messages: u64,
+        reason: String,
+    },
 }
 
 /// Ordered event envelope pushed over `client/event` notifications.
@@ -823,30 +828,34 @@ pub struct ClientEventDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeOpenParams {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
 }
 
-/// `doc-bridge/open` result; raw bytes follow on WebSocket Binary frame (`DocOpenSnapshot`).
+/// `doc-bridge/open` result; raw bytes follow on 18-byte wire frame (`DocOpenSnapshot`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeOpenResult {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
     pub snapshot_bytes: usize,
-    pub binary_frame_kind: BinaryFrameKind,
+    pub wire_frame_kind: WireFrameKind,
 }
 
-/// `doc-bridge/apply-local-update` metadata parameters (raw bytes travel on Binary frame `DocLocalUpdate`).
+/// `doc-bridge/apply-local-update` metadata parameters (raw bytes travel on 18-byte wire frame `DocLocalUpdate`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeApplyLocalUpdateParams {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
     pub expected_bytes: usize,
 }
 
-/// `doc-bridge/apply-local-update` / Binary `DocLocalUpdate` acknowledgement result.
+/// `doc-bridge/apply-local-update` / `DocLocalUpdate` acknowledgement result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeApplyLocalUpdateResult {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
     pub applied_bytes: usize,
 }
@@ -855,6 +864,7 @@ pub struct DocBridgeApplyLocalUpdateResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeSubscribeParams {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
 }
 
@@ -862,6 +872,7 @@ pub struct DocBridgeSubscribeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeSubscribeResult {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
     pub subscribed: bool,
 }
@@ -870,6 +881,7 @@ pub struct DocBridgeSubscribeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeCloseParams {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
 }
 
@@ -877,8 +889,19 @@ pub struct DocBridgeCloseParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocBridgeCloseResult {
+    pub workspace_id: WorkspaceId,
     pub doc_id: String,
     pub closed: bool,
+}
+
+/// `doc-bridge/needs-resync` notification pushed when a doc update subscription lags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocBridgeNeedsResyncNotification {
+    pub workspace_id: WorkspaceId,
+    pub doc_id: String,
+    pub skipped_messages: u64,
+    pub reason: String,
 }
 
 // ============================================================================
@@ -1087,43 +1110,29 @@ pub fn is_handshake_method(method: &str) -> bool {
     )
 }
 
-/// Returns `true` when `method` is classified as an `E2eeLocalOnlyMethod`
+/// Returns `true` when `method` is forbidden on `UiClient` / `AgentRunner` app-server surfaces
 /// (key custody, KEK wrap/unwrap, passkey assertion, device pairing/recovery).
-pub fn is_e2ee_local_only_method(method: &str) -> bool {
+pub fn is_app_server_ui_forbidden_method(method: &str) -> bool {
     let lower = method.trim().to_ascii_lowercase();
-    E2EE_LOCAL_ONLY_METHODS.contains(&lower.as_str())
+    APP_SERVER_UI_FORBIDDEN_METHODS.contains(&lower.as_str())
         || lower.starts_with("host/")
         || lower.starts_with("e2ee/")
         || lower.starts_with("pairing/")
         || lower.starts_with("recovery/")
 }
 
-/// Normalizes hyphenated/dotted protocol aliases onto canonical slash names.
-pub fn normalize_method_name(method: &str) -> &str {
-    match method {
-        METHOD_DAEMON_STATUS_ALIAS => METHOD_DAEMON_STATUS,
-        METHOD_SERVER_SHUTDOWN_ALIAS => METHOD_SERVER_SHUTDOWN,
-        METHOD_PREVIEW_ENDPOINT_REPORT_ALIAS => METHOD_PREVIEW_ENDPOINT_REPORT,
-        METHOD_PREVIEW_ENDPOINT_STATUS_ALIAS => METHOD_PREVIEW_ENDPOINT_STATUS,
-        METHOD_PREVIEW_ENDPOINT_REVOKE_ALIAS => METHOD_PREVIEW_ENDPOINT_REVOKE,
-        METHOD_MCP_TOOLS_LIST_ALIAS => METHOD_MCP_LIST_TOOLS,
-        METHOD_MCP_TOOLS_CALL_ALIAS => METHOD_MCP_CALL_TOOL,
-        other => other,
-    }
-}
-
 /// Enforces strict three-role isolation for inbound Client->Server JSON-RPC methods
 /// after the 3-step handshake has reached `Ready`.
 pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<()> {
-    let method = normalize_method_name(raw_method.trim());
+    let method = raw_method.trim();
     if method.is_empty() {
         return Err(PortError::new(PortErrorKind::InvalidInput, "empty method"));
     }
-    if is_e2ee_local_only_method(method) {
+    if is_app_server_ui_forbidden_method(method) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             format!(
-                "method '{method}' is E2eeLocalOnlyMethod and cannot be invoked by {}",
+                "method '{method}' is forbidden for app-server role '{}'",
                 role.as_str()
             ),
         ));
@@ -1150,22 +1159,18 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
                 | METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
                 | METHOD_DOC_BRIDGE_CLOSE
         ),
-        ClientRole::AgentRunner => {
-            matches!(
-                method,
-                METHOD_MACHINE_RPC
-                    | METHOD_MCP_INITIALIZE
-                    | METHOD_MCP_LIST_TOOLS
-                    | METHOD_MCP_CALL_TOOL
-                    | METHOD_SESSION_CALL_TOOL
-                    | METHOD_FILE_RESOLVE_LOCAL
-                    | METHOD_PREVIEW_ENDPOINT_REPORT
-                    | METHOD_PREVIEW_ENDPOINT_STATUS
-                    | METHOD_PREVIEW_ENDPOINT_REVOKE
-            ) || method.starts_with("mcp/")
-                || method.starts_with("preview-endpoint/")
-                || method.starts_with("preview-endpoint-")
-        }
+        ClientRole::AgentRunner => matches!(
+            method,
+            METHOD_MACHINE_RPC
+                | METHOD_MCP_INITIALIZE
+                | METHOD_MCP_LIST_TOOLS
+                | METHOD_MCP_CALL_TOOL
+                | METHOD_SESSION_CALL_TOOL
+                | METHOD_FILE_RESOLVE_LOCAL
+                | METHOD_PREVIEW_ENDPOINT_REPORT
+                | METHOD_PREVIEW_ENDPOINT_STATUS
+                | METHOD_PREVIEW_ENDPOINT_REVOKE
+        ),
     };
 
     if !allowed {
@@ -1305,32 +1310,6 @@ pub fn authorize_agent_runner_machine_rpc(sub_method: &str) -> PortResult<()> {
         ));
     }
     Ok(())
-}
-
-/// Enforces role authorization on WebSocket Binary frames (`ExternalDocBridgePort` and
-/// encrypted attachment chunks).
-pub fn authorize_binary_frame(role: ClientRole, kind: BinaryFrameKind) -> PortResult<()> {
-    match (role, kind) {
-        (ClientRole::UiClient, BinaryFrameKind::DocLocalUpdate) => Ok(()),
-        (
-            ClientRole::UiClient | ClientRole::DesktopHost,
-            BinaryFrameKind::EncryptedAttachmentChunk,
-        ) => Ok(()),
-        (
-            _,
-            BinaryFrameKind::DocOpenSnapshot
-            | BinaryFrameKind::DocRemoteUpdate
-            | BinaryFrameKind::DocLocalUpdate
-            | BinaryFrameKind::EncryptedAttachmentChunk,
-        ) => Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!(
-                "role '{}' is forbidden from sending binary frame {:?}",
-                role.as_str(),
-                kind
-            ),
-        )),
-    }
 }
 
 /// Enforces role authorization on 18-byte hybrid wire frames (`DocLocalUpdate`,

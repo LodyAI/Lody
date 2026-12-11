@@ -6,6 +6,7 @@ mod controls_ipc;
 pub mod data_plane;
 pub mod error_map;
 mod history_ipc;
+pub mod host;
 pub mod ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
@@ -22,6 +23,10 @@ pub use data_plane::{
     resolve_data_plane_socket_path, start_local_loro_data_plane_server,
     start_local_loro_data_plane_server_with_broadcaster,
     start_local_loro_data_plane_server_with_machine,
+};
+pub use host::{
+    DaemonHost, DaemonHostConfig, DaemonHostContext, PUBLIC_RUNTIME_ARTIFACTS_URL,
+    dispatch_machine_rpc_value, prepare_daemon_host_context,
 };
 pub use ipc::{
     DaemonRunMetadata, format_history_json, probe_live_daemon, query_live_daemon_machine_id,

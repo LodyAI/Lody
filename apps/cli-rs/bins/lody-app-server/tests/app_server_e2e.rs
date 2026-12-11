@@ -2,19 +2,19 @@
 
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, CasBlobRef, ClientCommandDto, ClientExecuteParams, ClientRole,
-    DaemonStartParams, DaemonStatusResult, DocBridgeOpenParams, DocBridgeOpenResult,
-    DocBridgeSubscribeParams, FileResolveLocalParams, HostAuthTokenParams, HostKekUnwrapParams,
-    HostKekWrapParams, HostPasskeyAssertParams, HostPreemptedNotification, HybridFrameHeader,
-    InitializeParams, InitializeResult, InitializedNotification, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES, METHOD_CLIENT_EVENT,
-    METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_DAEMON_START,
-    METHOD_DAEMON_STATUS, METHOD_DAEMON_STATUS_ALIAS, METHOD_DAEMON_STOP, METHOD_DOC_BRIDGE_OPEN,
-    METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
-    METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
-    METHOD_HOST_PREEMPTED, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_MACHINE_RPC,
-    METHOD_MCP_CALL_TOOL, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
-    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SERVER_SHUTDOWN_ALIAS,
+    DaemonStartParams, DaemonStatusResult, DocBridgeNeedsResyncNotification, DocBridgeOpenParams,
+    DocBridgeOpenResult, DocBridgeSubscribeParams, FileResolveLocalParams, HostAuthTokenParams,
+    HostKekUnwrapParams, HostKekWrapParams, HostPasskeyAssertParams, HostPreemptedNotification,
+    HybridFrameHeader, InitializeParams, InitializeResult, InitializedNotification,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES,
+    METHOD_CLIENT_EVENT, METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS,
+    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
+    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL,
+    METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP,
+    METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED, METHOD_INITIALIZE, METHOD_INITIALIZED,
+    METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_LIST_TOOLS,
+    METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS,
+    METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN,
     METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams,
     McpListToolsParams, OUTBOUND_BYTE_BUDGET_BYTES, PreviewEndpointReportParams,
     PreviewEndpointRevokeParams, PreviewEndpointStatusParams, ProfileSwitchParams,
@@ -29,7 +29,9 @@ use lody_app_server::ports::{
     AppServerPorts, DefaultHostControlPort, RemoteDesktopHostBridge, StubAgentRunnerPort,
     StubLodyClientPort,
 };
-use lody_app_server::queue::{OutboundMessageSpec, OutboundQueue, OutboundQueueConfig};
+use lody_app_server::queue::{
+    OutboundEnqueueError, OutboundMessageSpec, OutboundQueue, OutboundQueueConfig,
+};
 use lody_app_server::router::AppServerState;
 use lody_app_server::transport::{
     AppServerEndpointMetadata, serve_ndjson_stream, start_uds_server,
@@ -792,6 +794,7 @@ async fn ui_client_text_events_binary_doc_bridge_and_privilege_isolation() {
         METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
         Some(
             serde_json::to_value(DocBridgeSubscribeParams {
+                workspace_id: WorkspaceId("ws-e2e".to_string()),
                 doc_id: "doc-live-1".to_string(),
             })
             .expect("serialize"),
@@ -810,6 +813,7 @@ async fn ui_client_text_events_binary_doc_bridge_and_privilege_isolation() {
         2,
         Some(HybridFrameHeader {
             correlation_id: Some("upd-1".to_string()),
+            workspace_id: Some("ws-e2e".to_string()),
             stream_key: Some("doc-live-1".to_string()),
             ..HybridFrameHeader::default()
         }),
@@ -841,6 +845,13 @@ async fn ui_client_text_events_binary_doc_bridge_and_privilege_isolation() {
         remote_bin
             .header
             .as_ref()
+            .and_then(|h| h.workspace_id.as_deref()),
+        Some("ws-e2e")
+    );
+    assert_eq!(
+        remote_bin
+            .header
+            .as_ref()
             .and_then(|h| h.stream_key.as_deref()),
         Some("doc-live-1")
     );
@@ -854,6 +865,7 @@ async fn ui_client_text_events_binary_doc_bridge_and_privilege_isolation() {
         METHOD_DOC_BRIDGE_OPEN,
         Some(
             serde_json::to_value(DocBridgeOpenParams {
+                workspace_id: WorkspaceId("ws-e2e".to_string()),
                 doc_id: "doc-live-1".to_string(),
             })
             .expect("serialize"),
@@ -1395,7 +1407,7 @@ fn cli_generate_ts_and_generate_json_schema_are_deterministic_snapshots() {
     let ts_text = String::from_utf8(ts_stdout.stdout).expect("utf8 ts");
     assert!(ts_text.contains("export type ClientRole"));
     assert!(ts_text.contains("export interface HostKekWrapParams"));
-    assert!(ts_text.contains("export const E2EE_LOCAL_ONLY_METHODS"));
+    assert!(ts_text.contains("export const APP_SERVER_UI_FORBIDDEN_METHODS"));
     assert!(ts_text.contains("export function encodeWireFrame"));
     assert!(ts_text.contains("export class WireFrameReassembler"));
 
@@ -1422,7 +1434,6 @@ fn cli_generate_ts_and_generate_json_schema_are_deterministic_snapshots() {
         "index.ts",
         "jsonrpc.ts",
         "handshake.ts",
-        "binary.ts",
         "wire.ts",
         "host.ts",
         "client.ts",
@@ -1468,7 +1479,7 @@ fn cli_generate_ts_and_generate_json_schema_are_deterministic_snapshots() {
         "protocol.schema.json",
         "handshake.schema.json",
         "jsonrpc.schema.json",
-        "binary.schema.json",
+        "wire.schema.json",
         "host.schema.json",
         "client.schema.json",
         "agent.schema.json",
@@ -1627,6 +1638,7 @@ async fn anti_hol_p0_preempts_p2_chunked_snapshot_stream() {
             }),
             payload: &big_snapshot,
             record_in_replay: true,
+            cas_lease: None,
         })
         .expect("enqueue P2 chunks");
     assert_eq!(queue.queued_messages(), 8);
@@ -1673,9 +1685,11 @@ async fn anti_hol_p0_preempts_p2_chunked_snapshot_stream() {
     let ids = Arc::new(SequentialIdGenerator::new(1));
     let stub_client = Arc::new(StubLodyClientPort::new(clock.clone()));
     let large_doc = vec![0xABu8; MAX_WIRE_FRAME_PAYLOAD_BYTES * 6 + 500]; // ~384 KiB -> 7 chunks
-    stub_client
-        .stub_doc_bridge()
-        .seed_doc("doc-hol", large_doc.clone());
+    stub_client.stub_doc_bridge().seed_doc_in_workspace(
+        &WorkspaceId("ws-hol".to_string()),
+        "doc-hol",
+        large_doc.clone(),
+    );
 
     let client_port: Arc<dyn LodyClientPort> = stub_client;
     let ports = Arc::new(AppServerPorts {
@@ -1731,7 +1745,7 @@ async fn anti_hol_p0_preempts_p2_chunked_snapshot_stream() {
     ui.send_json(&JsonRpcRequest::new(
         RequestId::Number(10),
         METHOD_DOC_BRIDGE_OPEN,
-        Some(json!({ "docId": "doc-hol" })),
+        Some(json!({ "workspaceId": "ws-hol", "docId": "doc-hol" })),
     ))
     .await;
     let ping = WireFrame::control(WireFrameKind::Ping, ui.last_ack, None).expect("ping");
@@ -1788,11 +1802,15 @@ async fn outbound_16mib_budget_triggers_busy_32001_without_oom() {
             header: None,
             payload: &chunk_1m,
             record_in_replay: false,
+            cas_lease: None,
         }) {
             Ok(()) => accepted += 1,
-            Err(busy) => {
+            Err(OutboundEnqueueError::Busy(busy)) => {
                 saw_busy = Some(busy);
                 break;
+            }
+            Err(OutboundEnqueueError::PayloadTooLarge(other)) => {
+                panic!("1 MiB message should not exceed 16 MiB single-message ceiling: {other:?}")
             }
         }
     }
@@ -1809,9 +1827,11 @@ async fn outbound_16mib_budget_triggers_busy_32001_without_oom() {
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let ids = Arc::new(SequentialIdGenerator::new(1));
     let stub_client = Arc::new(StubLodyClientPort::new(clock.clone()));
-    stub_client
-        .stub_doc_bridge()
-        .seed_doc("doc-budget", payload_1m.clone());
+    stub_client.stub_doc_bridge().seed_doc_in_workspace(
+        &WorkspaceId("ws-budget".to_string()),
+        "doc-budget",
+        payload_1m.clone(),
+    );
     let client_port: Arc<dyn LodyClientPort> = Arc::clone(&stub_client) as Arc<dyn LodyClientPort>;
     let ports = Arc::new(AppServerPorts {
         client_port: Arc::clone(&client_port),
@@ -1874,7 +1894,7 @@ async fn outbound_16mib_budget_triggers_busy_32001_without_oom() {
     ui.send_json(&JsonRpcRequest::new(
         RequestId::Number(3),
         METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
-        Some(json!({ "docId": "doc-budget" })),
+        Some(json!({ "workspaceId": "ws-budget", "docId": "doc-budget" })),
     ))
     .await;
     let sub_ack: JsonRpcResponse =
@@ -1885,14 +1905,18 @@ async fn outbound_16mib_budget_triggers_busy_32001_without_oom() {
     for _ in 0..18 {
         stub_client
             .stub_doc_bridge()
-            .emit_remote_update("doc-budget", payload_1m.clone());
+            .emit_remote_update_in_workspace(
+                &WorkspaceId("ws-budget".to_string()),
+                "doc-budget",
+                payload_1m.clone(),
+            );
         tokio::task::yield_now().await;
     }
     // Also send a doc-bridge/open request while the server's outbound queue is saturated.
     ui.send_json(&JsonRpcRequest::new(
         RequestId::Number(42),
         METHOD_DOC_BRIDGE_OPEN,
-        Some(json!({ "docId": "doc-budget" })),
+        Some(json!({ "workspaceId": "ws-budget", "docId": "doc-budget" })),
     ))
     .await;
 
@@ -1994,7 +2018,7 @@ async fn disconnect_and_reconnect_replay_replays_unacked_frames_losslessly() {
     ui1.send_json(&JsonRpcRequest::new(
         RequestId::Number(10),
         METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
-        Some(json!({ "docId": "doc-replay" })),
+        Some(json!({ "workspaceId": "ws-replay", "docId": "doc-replay" })),
     ))
     .await;
     let sub_resp: JsonRpcResponse =
@@ -2004,10 +2028,18 @@ async fn disconnect_and_reconnect_replay_replays_unacked_frames_losslessly() {
     // Emit updates #1 and #2 -> receive and ack them.
     stub_client
         .stub_doc_bridge()
-        .emit_remote_update("doc-replay", b"update-1".to_vec());
+        .emit_remote_update_in_workspace(
+            &WorkspaceId("ws-replay".to_string()),
+            "doc-replay",
+            b"update-1".to_vec(),
+        );
     stub_client
         .stub_doc_bridge()
-        .emit_remote_update("doc-replay", b"update-2".to_vec());
+        .emit_remote_update_in_workspace(
+            &WorkspaceId("ws-replay".to_string()),
+            "doc-replay",
+            b"update-2".to_vec(),
+        );
     let m1 = ui1.recv_binary_message().await;
     let m2 = ui1.recv_binary_message().await;
     assert_eq!(m1.payload, b"update-1");
@@ -2024,13 +2056,25 @@ async fn disconnect_and_reconnect_replay_replays_unacked_frames_losslessly() {
     // Emit updates #3, #4, #5; read #3 on client to prove server emitted them, DO NOT ACK, and drop!
     stub_client
         .stub_doc_bridge()
-        .emit_remote_update("doc-replay", b"update-3".to_vec());
+        .emit_remote_update_in_workspace(
+            &WorkspaceId("ws-replay".to_string()),
+            "doc-replay",
+            b"update-3".to_vec(),
+        );
     stub_client
         .stub_doc_bridge()
-        .emit_remote_update("doc-replay", b"update-4".to_vec());
+        .emit_remote_update_in_workspace(
+            &WorkspaceId("ws-replay".to_string()),
+            "doc-replay",
+            b"update-4".to_vec(),
+        );
     stub_client
         .stub_doc_bridge()
-        .emit_remote_update("doc-replay", b"update-5".to_vec());
+        .emit_remote_update_in_workspace(
+            &WorkspaceId("ws-replay".to_string()),
+            "doc-replay",
+            b"update-5".to_vec(),
+        );
     let m3 = ui1.recv_binary_message().await;
     assert_eq!(m3.payload, b"update-3");
     drop(ui1); // Abrupt UDS disconnect without WireFrameKind::Close!
@@ -2206,6 +2250,7 @@ async fn cas_0600_blob_ref_verifies_sha256_and_rejects_tampering_and_traversal()
         stream_id: 1,
         header: Some(HybridFrameHeader {
             correlation_id: Some("cas-upd-1".to_string()),
+            workspace_id: Some("ws-cas".to_string()),
             stream_key: Some("doc-cas-1".to_string()),
             cas_ref: Some(cas_ref.clone()),
             ..HybridFrameHeader::default()
@@ -2225,7 +2270,7 @@ async fn cas_0600_blob_ref_verifies_sha256_and_rejects_tampering_and_traversal()
     ui.send_json(&JsonRpcRequest::new(
         RequestId::Number(20),
         METHOD_DOC_BRIDGE_OPEN,
-        Some(json!({ "docId": "doc-cas-1" })),
+        Some(json!({ "workspaceId": "ws-cas", "docId": "doc-cas-1" })),
     ))
     .await;
     let mut got_cas_snap: Option<CasBlobRef> = None;
@@ -2274,6 +2319,7 @@ async fn cas_0600_blob_ref_verifies_sha256_and_rejects_tampering_and_traversal()
         stream_id: 1,
         header: Some(HybridFrameHeader {
             correlation_id: Some("cas-trav".to_string()),
+            workspace_id: Some("ws-cas".to_string()),
             stream_key: Some("doc-cas-1".to_string()),
             cas_ref: Some(CasBlobRef {
                 path: format!("{}/../../etc/passwd", state.cas.canonical_root().display()),
@@ -2356,6 +2402,7 @@ async fn cas_0600_blob_ref_verifies_sha256_and_rejects_tampering_and_traversal()
         stream_id: 1,
         header: Some(HybridFrameHeader {
             correlation_id: Some("cas-tamper".to_string()),
+            workspace_id: Some("ws-cas".to_string()),
             stream_key: Some("doc-cas-1".to_string()),
             cas_ref: Some(tamper_ref),
             ..HybridFrameHeader::default()
@@ -2685,6 +2732,7 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
         METHOD_DOC_BRIDGE_OPEN,
         Some(
             serde_json::to_value(DocBridgeOpenParams {
+                workspace_id: WorkspaceId("ws-desktop".to_string()),
                 doc_id: "today-u1-2026-12-11".to_string(),
             })
             .expect("serialize"),
@@ -3316,10 +3364,10 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
     let ping_resp: JsonRpcResponse =
         serde_json::from_value(runner.recv_text_json().await).expect("ping resp");
     assert!(ping_resp.error.is_none(), "ping err: {:?}", ping_resp.error);
-    assert_eq!(
-        ping_resp.result.as_ref().expect("res")["data"]["machineId"],
-        json!(machine_id.0)
-    );
+    let ping_res = ping_resp.result.as_ref().expect("res");
+    assert_eq!(ping_res["data"]["machineId"], json!(machine_id.0));
+    assert_eq!(ping_res["data"]["type"], json!("machine/ping_response"));
+    assert_eq!(ping_res["data"]["success"], json!(true));
 
     runner
         .send_json(&JsonRpcRequest::new(
@@ -3486,6 +3534,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
         METHOD_DOC_BRIDGE_OPEN,
         Some(
             serde_json::to_value(DocBridgeOpenParams {
+                workspace_id: workspace_id.clone(),
                 doc_id: "today-u1-2026-12-11".to_string(),
             })
             .expect("ser"),
@@ -4218,20 +4267,34 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
     )
     .await;
 
-    // 1. Verify daemon.status alias & canonical daemon/status return active_agent_turns, server_version, protocol_version.
+    // 1. Verify canonical daemon/status returns active_agent_turns, server_version, protocol_version.
     host.send_json(&JsonRpcRequest::new(
         RequestId::Number(10),
-        METHOD_DAEMON_STATUS_ALIAS,
+        METHOD_DAEMON_STATUS,
         Some(json!({})),
     ))
     .await;
     let status_resp: JsonRpcResponse =
-        serde_json::from_value(host.recv_text_json().await).expect("daemon.status resp");
+        serde_json::from_value(host.recv_text_json().await).expect("daemon/status resp");
     let status: DaemonStatusResult =
         serde_json::from_value(status_resp.result.expect("status result")).expect("decode status");
     assert_eq!(status.active_agent_turns, 0);
     assert_eq!(status.server_version, APP_SERVER_VERSION);
     assert_eq!(status.protocol_version, APP_PROTOCOL_VERSION);
+
+    // Deleted aliases (`daemon.status`, `server.shutdown`) are rejected fail-closed by allowlist.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1001),
+        "daemon.status",
+        Some(json!({})),
+    ))
+    .await;
+    let alias_reject: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("alias reject");
+    assert_eq!(
+        alias_reject.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN)
+    );
 
     // Mint ui_token so UiClient can connect.
     host.send_json(&JsonRpcRequest::new(
@@ -4245,7 +4308,7 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
     let minted: UiMintTokenResult =
         serde_json::from_value(minted_resp.result.expect("mint result")).expect("decode mint");
 
-    // 2. UiClient and AgentRunner MUST fail closed with FORBIDDEN on server.shutdown / server/shutdown.
+    // 2. UiClient and AgentRunner MUST fail closed with FORBIDDEN on server/shutdown.
     let mut ui = RawPipeClient::connect(&sock_path).await;
     pipe_handshake(
         &mut ui,
@@ -4255,7 +4318,7 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
         "ui-1",
     )
     .await;
-    for method in [METHOD_SERVER_SHUTDOWN_ALIAS, METHOD_SERVER_SHUTDOWN] {
+    for method in [METHOD_SERVER_SHUTDOWN] {
         ui.send_json(&JsonRpcRequest::new(
             RequestId::Number(101),
             method,
@@ -4287,7 +4350,7 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
         "runner-1",
     )
     .await;
-    for method in [METHOD_SERVER_SHUTDOWN_ALIAS, METHOD_SERVER_SHUTDOWN] {
+    for method in [METHOD_SERVER_SHUTDOWN] {
         runner
             .send_json(&JsonRpcRequest::new(
                 RequestId::Number(201),
@@ -4311,11 +4374,11 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
         );
     }
 
-    // 3. When active_agent_turns > 0 and force != true, server.shutdown returns structured Busy without killing agents.
+    // 3. When active_agent_turns > 0 and force != true, server/shutdown returns structured Busy without killing agents.
     state.agent_subsystem.set_test_active_agent_turns(2);
     host.send_json(&JsonRpcRequest::new(
         RequestId::Number(12),
-        METHOD_SERVER_SHUTDOWN_ALIAS,
+        METHOD_SERVER_SHUTDOWN,
         Some(json!({ "reason": "upgrade_handoff" })),
     ))
     .await;
@@ -4335,7 +4398,7 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
     // Server still responds normally after busy rejection.
     host.send_json(&JsonRpcRequest::new(
         RequestId::Number(13),
-        METHOD_DAEMON_STATUS_ALIAS,
+        METHOD_DAEMON_STATUS,
         Some(json!({})),
     ))
     .await;
@@ -4345,11 +4408,11 @@ async fn server_shutdown_role_isolation_busy_reject_force_and_clean_exit_e2e() {
         serde_json::from_value(still_alive.result.expect("status")).expect("decode");
     assert_eq!(alive_status.active_agent_turns, 2);
 
-    // 4. Clear active turns to 0 and call server.shutdown -> Ack received, listener stops accepting, socket removed.
+    // 4. Clear active turns to 0 and call server/shutdown -> Ack received, listener stops accepting, socket removed.
     state.agent_subsystem.set_test_active_agent_turns(0);
     host.send_json(&JsonRpcRequest::new(
         RequestId::Number(14),
-        METHOD_SERVER_SHUTDOWN_ALIAS,
+        METHOD_SERVER_SHUTDOWN,
         Some(json!({ "reason": "upgrade_handoff", "drain_timeout_ms": 2000 })),
     ))
     .await;
@@ -4466,7 +4529,7 @@ async fn concurrent_subprocesses_enforce_data_dir_write_lock_and_handoff_cleanly
     client1
         .send_json(&JsonRpcRequest::new(
             RequestId::Number(1),
-            METHOD_SERVER_SHUTDOWN_ALIAS,
+            METHOD_SERVER_SHUTDOWN,
             Some(json!({ "reason": "upgrade_handoff" })),
         ))
         .await;
@@ -4521,7 +4584,7 @@ async fn concurrent_subprocesses_enforce_data_dir_write_lock_and_handoff_cleanly
     client2
         .send_json(&JsonRpcRequest::new(
             RequestId::Number(2),
-            METHOD_DAEMON_STATUS_ALIAS,
+            METHOD_DAEMON_STATUS,
             Some(json!({})),
         ))
         .await;
@@ -4536,7 +4599,7 @@ async fn concurrent_subprocesses_enforce_data_dir_write_lock_and_handoff_cleanly
     client2
         .send_json(&JsonRpcRequest::new(
             RequestId::Number(3),
-            METHOD_SERVER_SHUTDOWN_ALIAS,
+            METHOD_SERVER_SHUTDOWN,
             Some(json!({ "reason": "user_exit", "force": true })),
         ))
         .await;
@@ -4547,4 +4610,974 @@ async fn concurrent_subprocesses_enforce_data_dir_write_lock_and_handoff_cleanly
     assert_eq!(ack2.disposition, ServerShutdownDisposition::Ack);
     let exit2 = child2.wait().expect("wait instance 2 exit");
     assert!(exit2.success(), "instance 2 must exit 0, got {exit2}");
+}
+
+#[tokio::test]
+async fn wave_h2a_production_connect_in_process_e2e_and_fail_fast() {
+    use lody_app_protocol::{ClientCommandDto, ClientExecuteParams};
+    use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+
+    // 1. Fail-fast when LoroEngineHub cannot open data_dir (e.g., regular file instead of dir).
+    let file_dir = tempfile::tempdir().expect("tempdir");
+    let not_a_dir = file_dir.path().join("blocked-file");
+    fs::write(&not_a_dir, b"not a directory").expect("write blocker file");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let mut bad_cfg = AppServerAssemblyConfig::new(
+        not_a_dir,
+        "host-fail".to_string(),
+        None,
+        clock.clone(),
+        ids.clone(),
+    );
+    bad_cfg.initial_agent_subsystem_enabled = false;
+    bad_cfg.daemon_config.use_storage_lease = false;
+    let err = build_assembled_server_state(bad_cfg)
+        .await
+        .err()
+        .expect("missing/invalid engine dir must fail fast");
+    assert_eq!(err.kind, PortErrorKind::Internal);
+
+    // 2. Production assembly with `repo_client: None` wires real `RepoEngine::connect_in_process`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("prod-inproc.sock");
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.path().to_path_buf(),
+        "host-inproc-secret".to_string(),
+        None,
+        clock,
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.daemon_config.use_storage_lease = false;
+    assert!(cfg.repo_client.is_none());
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("production assembly must connect in-process RepoClient");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-inproc-secret",
+        None,
+        "desktop-inproc",
+    )
+    .await;
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_DAEMON_START,
+        Some(
+            serde_json::to_value(DaemonStartParams {
+                workspace_id: None,
+                read_only_offline: true,
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let start_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("daemon/start resp");
+    assert!(
+        start_resp.error.is_none(),
+        "daemon/start error: {:?}",
+        start_resp.error
+    );
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_UI_MINT_TOKEN,
+        Some(json!({})),
+    ))
+    .await;
+    let mint_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("mint resp");
+    let minted: UiMintTokenResult =
+        serde_json::from_value(mint_resp.result.expect("mint result")).expect("decode mint");
+
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &minted.ui_token,
+        None,
+        "ui-inproc",
+    )
+    .await;
+
+    let ws_id = WorkspaceId("ws-inproc".to_string());
+    for (req_id, action, payload) in [
+        (10, "pin_security_mode", json!({ "mode": "plaintext" })),
+        (11, "set_active", json!({})),
+    ] {
+        ui.send_json(&JsonRpcRequest::new(
+            RequestId::Number(req_id),
+            METHOD_CLIENT_EXECUTE,
+            Some(
+                serde_json::to_value(ClientExecuteParams {
+                    command: ClientCommandDto::Workspace {
+                        action: action.to_string(),
+                        workspace_id: Some(ws_id.clone()),
+                        payload,
+                    },
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+        let resp: JsonRpcResponse =
+            serde_json::from_value(ui.recv_text_json().await).expect("ws cmd resp");
+        assert!(resp.error.is_none(), "{action} err: {:?}", resp.error);
+    }
+
+    // E2EE status query exercises real LoroE2eeRuntimeEngine on connected in-process RepoClient.
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(12),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::E2ee {
+                    action: "status".to_string(),
+                    workspace_id: ws_id.clone(),
+                    payload: json!({}),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let e2ee_resp: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("e2ee status resp");
+    assert!(
+        e2ee_resp.error.is_none(),
+        "e2ee status err: {:?}",
+        e2ee_resp.error
+    );
+
+    // Real ExternalDocBridgePort open -> DocLocalUpdate -> re-open roundtrip via RepoEngine::connect_in_process!
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(13),
+        METHOD_DOC_BRIDGE_OPEN,
+        Some(json!({ "workspaceId": ws_id.0, "docId": "today-2026-12-12" })),
+    ))
+    .await;
+    let mut initial_snap = None;
+    let mut initial_resp = None;
+    while initial_snap.is_none() || initial_resp.is_none() {
+        let msg = ui.recv_message().await.expect("msg");
+        match msg.kind {
+            WireFrameKind::DocOpenSnapshot => initial_snap = Some(msg.payload),
+            WireFrameKind::RpcJson => {
+                let r: JsonRpcResponse = serde_json::from_slice(&msg.payload).expect("open json");
+                if r.id == RequestId::Number(13) {
+                    initial_resp = Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    let snapshot_bytes = initial_snap.expect("initial Loro snapshot from in-process RepoEngine");
+    assert!(!snapshot_bytes.is_empty());
+    assert!(initial_resp.expect("initial open resp").error.is_none());
+
+    // Apply those valid Loro bytes back through 18B DocLocalUpdate -> real RepoEngine in-process!
+    let upd_seq = ui.alloc_seq();
+    let local_upd_frame = WireFrame::new(
+        WireFrameKind::DocLocalUpdate,
+        upd_seq,
+        ui.last_ack,
+        1,
+        Some(HybridFrameHeader {
+            correlation_id: Some("inproc-upd".to_string()),
+            workspace_id: Some(ws_id.0.clone()),
+            stream_key: Some("today-2026-12-12".to_string()),
+            ..HybridFrameHeader::default()
+        }),
+        snapshot_bytes.clone(),
+    );
+    ui.send_frame(&local_upd_frame).await;
+    let upd_ack: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("upd ack");
+    assert!(
+        upd_ack.error.is_none(),
+        "in-process DocLocalUpdate failed: {:?}",
+        upd_ack.error
+    );
+
+    // Invalid non-Loro bytes sent to DocLocalUpdate are rejected by real RepoEngine (not stubbed!).
+    let bad_seq = ui.alloc_seq();
+    let bad_frame = WireFrame::new(
+        WireFrameKind::DocLocalUpdate,
+        bad_seq,
+        ui.last_ack,
+        1,
+        Some(HybridFrameHeader {
+            correlation_id: Some("inproc-bad".to_string()),
+            workspace_id: Some(ws_id.0.clone()),
+            stream_key: Some("today-2026-12-12".to_string()),
+            ..HybridFrameHeader::default()
+        }),
+        b"not-valid-loro".to_vec(),
+    );
+    ui.send_frame(&bad_frame).await;
+    let bad_ack: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("bad ack");
+    assert_eq!(
+        bad_ack.error.as_ref().map(|e| e.code),
+        Some(error_codes::INVALID_PARAMS),
+        "real RepoEngine in-process rejects invalid Loro update bytes"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave_h2a_write_side_seq_preemption_zero_p2_loss_and_mid_stream_replay() {
+    use lody_app_server::queue::{ContiguousAckTracker, QueuedOutboundAction};
+
+    // 1. ContiguousAckTracker only advances cumulative ack on gapless prefixes.
+    let mut tracker = ContiguousAckTracker::default();
+    assert_eq!(tracker.observe(1), 1);
+    assert_eq!(tracker.observe(3), 1);
+    assert_eq!(tracker.observe(4), 1);
+    assert_eq!(tracker.observe(2), 4);
+
+    // 2. Write-side seq assignment under P0/P1 preemption never drops incomplete P2 snapshots!
+    let queue = OutboundQueue::new(OutboundQueueConfig::default());
+    let snap_a = vec![0xAAu8; MAX_WIRE_FRAME_PAYLOAD_BYTES * 8]; // 8 chunks
+    let snap_b = vec![0xBBu8; MAX_WIRE_FRAME_PAYLOAD_BYTES * 4]; // 4 chunks
+    queue
+        .try_enqueue_message(OutboundMessageSpec {
+            priority: WirePriority::P2,
+            kind: WireFrameKind::DocOpenSnapshot,
+            base_flags: 0,
+            stream_id: Some(1),
+            header: Some(HybridFrameHeader {
+                workspace_id: Some("ws-1".to_string()),
+                stream_key: Some("snap-a".to_string()),
+                ..HybridFrameHeader::default()
+            }),
+            payload: &snap_a,
+            record_in_replay: true,
+            cas_lease: None,
+        })
+        .expect("enqueue snap_a");
+    queue
+        .try_enqueue_message(OutboundMessageSpec {
+            priority: WirePriority::P2,
+            kind: WireFrameKind::DocOpenSnapshot,
+            base_flags: 0,
+            stream_id: Some(2),
+            header: Some(HybridFrameHeader {
+                workspace_id: Some("ws-1".to_string()),
+                stream_key: Some("snap-b".to_string()),
+                ..HybridFrameHeader::default()
+            }),
+            payload: &snap_b,
+            record_in_replay: true,
+            cas_lease: None,
+        })
+        .expect("enqueue snap_b");
+
+    let mut popped_seqs = Vec::new();
+    // Pop 2 chunks of snap_a (write-side seqs 1, 2) while leaving 6 chunks queued.
+    for expected_seq in 1..=2 {
+        let (act, _, _) = queue.pop_next_action().expect("pop p2 chunk");
+        match act {
+            QueuedOutboundAction::Wire(f) => {
+                assert_eq!(f.seq_id, expected_seq);
+                popped_seqs.push(f.seq_id);
+            }
+            other => panic!("expected Wire, got {other:?}"),
+        }
+    }
+
+    // Interleave P0 RpcJson (e.g. CancelSession response) + P1 RpcJson while snap_a (mid-stream) and snap_b (unsent) sit in queue.
+    queue.enqueue_json_response(
+        WirePriority::P0,
+        &JsonRpcResponse::ok(RequestId::Number(76), json!({ "cancelled": true })),
+    );
+    queue.enqueue_json_response(
+        WirePriority::P1,
+        &JsonRpcResponse::ok(RequestId::Number(77), json!({ "ok": true })),
+    );
+    let mut preempt_max_seq = 0u32;
+    for expected_seq in 3..=4 {
+        let (act, _, _) = queue.pop_next_action().expect("pop preempt");
+        match act {
+            QueuedOutboundAction::Wire(f) => {
+                assert_eq!(f.seq_id, expected_seq);
+                popped_seqs.push(f.seq_id);
+                preempt_max_seq = f.seq_id;
+            }
+            other => panic!("expected Wire, got {other:?}"),
+        }
+    }
+
+    // Peer cumulative Ack(4) MUST keep BOTH snap_a (incomplete!) and snap_b (unsent!) in ReplayBuffer!
+    queue.ack_peer_seq(preempt_max_seq);
+
+    // Pop remaining 6 chunks of snap_a + 4 chunks of snap_b; verify strictly monotonic seqs.
+    let mut snap_a_tail = 0usize;
+    let mut snap_b_chunks = 0usize;
+    while let Some((act, _, _)) = queue.pop_next_action() {
+        match act {
+            QueuedOutboundAction::Wire(f) => {
+                assert_eq!(f.seq_id, popped_seqs.last().copied().unwrap_or(0) + 1);
+                popped_seqs.push(f.seq_id);
+                if f.stream_id == 1 {
+                    snap_a_tail += 1;
+                } else if f.stream_id == 2 {
+                    snap_b_chunks += 1;
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(snap_a_tail, 6);
+    assert_eq!(snap_b_chunks, 4);
+    assert_eq!(popped_seqs, (1..=14).collect::<Vec<_>>());
+
+    // 3. Simulate mid-stream abrupt drop at `ack_id = preempt_max_seq` (4) after partial send:
+    // ReplayBuffer must replay complete logical `snap_a` (8 chunks, chunk 0 header intact) & `snap_b` (4 chunks)!
+    let (_next_seq, _next_stream, mut replay) = queue.snapshot_replay_state();
+    let drained = replay
+        .drain_since(preempt_max_seq)
+        .expect("drain_since mid-stream");
+    assert_eq!(drained.len(), 2, "must retain both P2 logical snapshots");
+    assert_eq!(drained[0].frames.len(), 8);
+    assert_eq!(drained[1].frames.len(), 4);
+
+    let replay_queue = OutboundQueue::new(OutboundQueueConfig::default());
+    replay_queue.restore_replay_state(15, 3, replay);
+    replay_queue
+        .enqueue_replayed_messages(drained)
+        .expect("re-enqueue full logical snapshots");
+
+    let mut reassembler = WireFrameReassembler::new();
+    let mut recovered_docs = Vec::new();
+    let mut replay_seqs = Vec::new();
+    while let Some((act, _, _)) = replay_queue.pop_next_action() {
+        if let QueuedOutboundAction::Wire(f) = act {
+            replay_seqs.push(f.seq_id);
+            if let Some(msg) = reassembler
+                .push(*f)
+                .expect("reassemble replayed chunked P2")
+            {
+                recovered_docs.push(msg.payload);
+            }
+        }
+    }
+    assert_eq!(replay_seqs, (15..=26).collect::<Vec<_>>());
+    assert_eq!(recovered_docs.len(), 2);
+    assert_eq!(recovered_docs[0], snap_a);
+    assert_eq!(recovered_docs[1], snap_b);
+
+    // 4. High-concurrency multi-task P0/P1/P2 stress: 0 lost P2 snapshots and strict write-side seq monotonicity.
+    let stress_queue = Arc::new(OutboundQueue::new(OutboundQueueConfig {
+        max_bytes: 32 * 1024 * 1024,
+        ..OutboundQueueConfig::default()
+    }));
+    let stress_payload = Arc::new(vec![0xCDu8; MAX_WIRE_FRAME_PAYLOAD_BYTES * 3]); // 192 KiB (3 chunks each)
+    let p2_total_msgs = 16usize;
+    let p0_total_msgs = 40usize;
+    let p1_total_msgs = 40usize;
+
+    let q_p2 = Arc::clone(&stress_queue);
+    let payload_p2 = Arc::clone(&stress_payload);
+    let p2_prod = tokio::spawn(async move {
+        for i in 0..p2_total_msgs {
+            q_p2.try_enqueue_message(OutboundMessageSpec {
+                priority: WirePriority::P2,
+                kind: WireFrameKind::DocOpenSnapshot,
+                base_flags: 0,
+                stream_id: Some((100 + i) as u16),
+                header: Some(HybridFrameHeader {
+                    workspace_id: Some("ws-stress".to_string()),
+                    stream_key: Some(format!("doc-{i}")),
+                    ..HybridFrameHeader::default()
+                }),
+                payload: &payload_p2,
+                record_in_replay: true,
+                cas_lease: None,
+            })
+            .expect("enqueue P2 snapshot");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let q_p0 = Arc::clone(&stress_queue);
+    let p0_prod = tokio::spawn(async move {
+        for i in 0..p0_total_msgs {
+            q_p0.enqueue_json_response(
+                WirePriority::P0,
+                &JsonRpcResponse::ok(
+                    RequestId::String(format!("p0-{i}")),
+                    json!({ "cancelled": true }),
+                ),
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let q_p1 = Arc::clone(&stress_queue);
+    let p1_prod = tokio::spawn(async move {
+        for i in 0..p1_total_msgs {
+            q_p1.enqueue_json_response(
+                WirePriority::P1,
+                &JsonRpcResponse::ok(RequestId::Number(i as i64), json!({ "ok": true })),
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let (r_p2, r_p0, r_p1) = tokio::join!(p2_prod, p0_prod, p1_prod);
+    r_p2.expect("p2 producer");
+    r_p0.expect("p0 producer");
+    r_p1.expect("p1 producer");
+
+    let mut last_seq = 0u32;
+    let mut p2_reasm = WireFrameReassembler::new();
+    let mut completed_p2 = 0usize;
+    let mut observed_p0 = 0usize;
+    let mut observed_p1 = 0usize;
+    while let Some((act, _, _)) = stress_queue.pop_next_action() {
+        if let QueuedOutboundAction::Wire(f) = act {
+            assert!(
+                f.seq_id > last_seq,
+                "write-side seq_id must strictly increase: {} <= {}",
+                f.seq_id,
+                last_seq
+            );
+            last_seq = f.seq_id;
+            if let Some(msg) = p2_reasm.push(*f).expect("reassemble stress frame") {
+                match msg.kind {
+                    WireFrameKind::DocOpenSnapshot => {
+                        assert_eq!(msg.payload, *stress_payload);
+                        completed_p2 += 1;
+                    }
+                    WireFrameKind::RpcJson => {
+                        let resp: JsonRpcResponse =
+                            serde_json::from_slice(&msg.payload).expect("parse rpc");
+                        match resp.id {
+                            RequestId::String(_) => observed_p0 += 1,
+                            RequestId::Number(_) => observed_p1 += 1,
+                        }
+                    }
+                    other => panic!("unexpected stress kind: {other:?}"),
+                }
+            }
+        }
+    }
+    assert_eq!(completed_p2, p2_total_msgs);
+    assert_eq!(observed_p0, p0_total_msgs);
+    assert_eq!(observed_p1, p1_total_msgs);
+}
+
+#[tokio::test]
+async fn wave_h2a_accept_classification_bounded_shutdown_cas_leases_and_routing_hardening() {
+    use lody_app_server::cas::CasStore;
+    use lody_app_server::transport::is_transient_accept_error;
+    use std::io::{Error, ErrorKind};
+
+    // 1. Transient vs fatal accept error classification.
+    assert!(is_transient_accept_error(&Error::from(
+        ErrorKind::ConnectionAborted
+    )));
+    assert!(is_transient_accept_error(&Error::from(
+        ErrorKind::WouldBlock
+    )));
+    #[cfg(unix)]
+    {
+        assert!(is_transient_accept_error(&Error::from_raw_os_error(24))); // EMFILE
+        assert!(is_transient_accept_error(&Error::from_raw_os_error(23))); // ENFILE
+    }
+    assert!(!is_transient_accept_error(&Error::from(
+        ErrorKind::PermissionDenied
+    )));
+
+    // 2. CasStore sweeps leftover orphan files on startup while deleting leased blobs on ACK.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas_dir = dir.path().join("cas");
+    fs::create_dir_all(&cas_dir).expect("mkdir cas");
+    let orphan_blob = cas_dir.join("deadbeef-999-0.blob");
+    let keep_subdir = cas_dir.join("nested-dir");
+    fs::create_dir_all(&keep_subdir).expect("mkdir subdir");
+    fs::write(&orphan_blob, b"stale-temp").expect("write orphan blob");
+    let cas = Arc::new(CasStore::new(cas_dir).expect("init cas sweeps orphans"));
+    assert!(
+        !orphan_blob.exists(),
+        "CasStore::new must sweep orphan files on startup"
+    );
+    assert!(
+        keep_subdir.exists(),
+        "CasStore::new must not remove subdirectories"
+    );
+    let (blob_ref, lease) = cas
+        .write_blob_leased_async(b"leased-cas-content".to_vec())
+        .await
+        .expect("write leased blob");
+    let leased_path = std::path::PathBuf::from(&blob_ref.path);
+    assert!(leased_path.exists());
+    // Queue + replay ownership retains CasLease until acked!
+    let cas_queue = OutboundQueue::new(OutboundQueueConfig::default());
+    cas_queue
+        .try_enqueue_message(OutboundMessageSpec {
+            priority: WirePriority::P2,
+            kind: WireFrameKind::DocOpenSnapshot,
+            base_flags: WIRE_FLAG_CAS_REF,
+            stream_id: None,
+            header: Some(HybridFrameHeader {
+                workspace_id: Some("ws-cas".to_string()),
+                stream_key: Some("doc-lease".to_string()),
+                cas_ref: Some(blob_ref.clone()),
+                ..HybridFrameHeader::default()
+            }),
+            payload: &[],
+            record_in_replay: true,
+            cas_lease: Some(lease),
+        })
+        .expect("enqueue cas leased frame");
+    let (popped, _, _) = cas_queue.pop_next_action().expect("pop cas frame");
+    let popped_seq = match popped {
+        lody_app_server::queue::QueuedOutboundAction::Wire(f) => f.seq_id,
+        other => panic!("expected Wire, got {other:?}"),
+    };
+    assert!(
+        leased_path.exists(),
+        "CAS blob must remain alive in ReplayBuffer until peer ACK"
+    );
+    cas_queue.ack_peer_seq(popped_seq);
+    assert!(
+        !leased_path.exists(),
+        "CAS blob must be deleted once peer ACKs its logical message"
+    );
+
+    // 3. Spin up server for:
+    // - preempted old DesktopHost rejected on server/shutdown & DesktopHost resume rejected;
+    // - DocLocalUpdate missing workspaceId rejected & multi-workspace isolation;
+    // - RecvError::Lagged -> NeedsResync on both client/subscribe-events & doc-bridge/subscribe-updates;
+    // - >16 MiB non-CAS snapshot returning -32007 PAYLOAD_TOO_LARGE;
+    // - slow client bounded server/shutdown within drain_timeout_ms.
+    let sock_path = dir.path().join("run").join("h2a.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let stub_client = Arc::new(StubLodyClientPort::new(clock.clone()));
+    let huge_doc = vec![0x44u8; 16 * 1024 * 1024 + 4096];
+    stub_client.stub_doc_bridge().seed_doc_in_workspace(
+        &WorkspaceId("ws-huge".to_string()),
+        "doc-huge",
+        huge_doc,
+    );
+    let client_port: Arc<dyn LodyClientPort> = Arc::clone(&stub_client) as Arc<dyn LodyClientPort>;
+    let ports = Arc::new(AppServerPorts {
+        client_port: Arc::clone(&client_port),
+        host_control: Arc::new(DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            client_port,
+        )),
+        agent_port: Arc::new(StubAgentRunnerPort::new(dir.path().to_path_buf())),
+        clock,
+        ids,
+    });
+    let state = lody_app_server::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "host-h2a".to_string(),
+        None,
+        ports,
+        Duration::from_millis(500),
+    )
+    .expect("build state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    // Host 1 connects, then abruptly drops -> verify DesktopHost resume is forbidden!
+    let mut host1 = RawPipeClient::connect(&sock_path).await;
+    let init_host1 = pipe_handshake(
+        &mut host1,
+        ClientRole::DesktopHost,
+        "host-h2a",
+        None,
+        "desktop-1",
+    )
+    .await;
+    let host1_conn_id = init_host1.assigned_connection_id.clone();
+
+    // Host 2 connects and preempts Host 1! Send a barrier RPC on Host 2 so `initialized`
+    // (`activate_host`) has definitely settled on the server before asserting lease preemption.
+    let mut host2 = RawPipeClient::connect(&sock_path).await;
+    let init_host2 = pipe_handshake(
+        &mut host2,
+        ClientRole::DesktopHost,
+        "host-h2a",
+        None,
+        "desktop-2",
+    )
+    .await;
+    host2
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_DAEMON_STATUS,
+            Some(json!({})),
+        ))
+        .await;
+    let host2_status: JsonRpcResponse =
+        serde_json::from_value(host2.recv_text_json().await).expect("host2 status barrier");
+    assert!(host2_status.error.is_none());
+
+    // HostLease check rejects preempted Host 1's (epoch, connection_id) with Conflict, while Host 2 passes.
+    let stale_lease_err = state
+        .coordinator
+        .require_active_host(init_host1.connection_epoch, &host1_conn_id)
+        .expect_err("stale DesktopHost lease must be rejected");
+    assert_eq!(stale_lease_err.kind, PortErrorKind::Conflict);
+    state
+        .coordinator
+        .require_active_host(
+            init_host2.connection_epoch,
+            &init_host2.assigned_connection_id,
+        )
+        .expect("active Host 2 lease must succeed");
+
+    // Preempted Host 1 cannot trigger server/shutdown either (closed on preempt or rejected with CONFLICT).
+    let shutdown_frame = WireFrame::new(
+        WireFrameKind::RpcJson,
+        host1.alloc_seq(),
+        host1.last_ack,
+        0,
+        None,
+        serde_json::to_vec(&JsonRpcRequest::new(
+            RequestId::Number(901),
+            METHOD_SERVER_SHUTDOWN,
+            Some(json!({ "force": true })),
+        ))
+        .expect("encode shutdown"),
+    )
+    .encode()
+    .expect("encode wire frame");
+    if let Err(err) = host1.stream.write_all(&shutdown_frame).await {
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    let mut saw_host_preempted = false;
+    while let Some(msg) = host1.recv_message().await {
+        if msg.kind == WireFrameKind::RpcJson {
+            if let Ok(note) = serde_json::from_slice::<JsonRpcNotification>(&msg.payload)
+                && note.method == METHOD_HOST_PREEMPTED
+            {
+                saw_host_preempted = true;
+            }
+            if let Ok(resp) = serde_json::from_slice::<JsonRpcResponse>(&msg.payload)
+                && resp.id == RequestId::Number(901)
+            {
+                assert_eq!(
+                    resp.error.as_ref().map(|e| e.code),
+                    Some(error_codes::CONFLICT),
+                    "preempted DesktopHost must get CONFLICT on server/shutdown"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_host_preempted,
+        "preempted Host 1 must see host/preempted"
+    );
+    assert!(
+        state.shutdown.shutdown_params().is_none(),
+        "stale Host 1 must never trigger server shutdown"
+    );
+    drop(host1);
+
+    // DesktopHost cannot resume after disconnect (resume disabled).
+    let mut host_resume = RawPipeClient::connect(&sock_path).await;
+    host_resume
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_INITIALIZE,
+            Some(
+                serde_json::to_value(InitializeParams {
+                    protocol_version: APP_PROTOCOL_VERSION,
+                    role: ClientRole::DesktopHost,
+                    token: "host-h2a".to_string(),
+                    client_instance_id: "desktop-1".to_string(),
+                    invocation_token: None,
+                    capabilities: vec!["raw-pipe-v1".to_string()],
+                    client_name: None,
+                    client_version: None,
+                    resume_connection_id: Some(host1_conn_id),
+                    last_ack_id: Some(0),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let resume_resp: JsonRpcResponse =
+        serde_json::from_value(host_resume.recv_text_json().await).expect("resume reject");
+    assert_eq!(
+        resume_resp.error.as_ref().map(|e| e.code),
+        Some(error_codes::CONFLICT)
+    );
+    drop(host_resume);
+
+    // Mint UiClient tokens for multi-workspace & NeedsResync & >16 MiB tests.
+    host2
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(2),
+            METHOD_UI_MINT_TOKEN,
+            Some(json!({})),
+        ))
+        .await;
+    let mint: UiMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host2.recv_text_json().await)
+            .expect("mint")
+            .result
+            .expect("res"),
+    )
+    .expect("decode");
+
+    let mut ui_alpha = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake_with_opts(
+        &mut ui_alpha,
+        ClientRole::UiClient,
+        &mint.ui_token,
+        None,
+        "ui-alpha",
+        vec!["raw-pipe-v1".to_string()], // no cas-refs so >16 MiB inline ceiling triggers -32007
+        None,
+        None,
+    )
+    .await;
+
+    let mut ui_beta = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui_beta,
+        ClientRole::UiClient,
+        &mint.ui_token,
+        None,
+        "ui-beta",
+    )
+    .await;
+
+    // 3a. DocLocalUpdate without workspaceId rejected with INVALID_PARAMS (-32602).
+    let missing_ws_seq = ui_alpha.alloc_seq();
+    let missing_ws_frame = WireFrame::new(
+        WireFrameKind::DocLocalUpdate,
+        missing_ws_seq,
+        ui_alpha.last_ack,
+        1,
+        Some(HybridFrameHeader {
+            correlation_id: Some("missing-ws".to_string()),
+            workspace_id: None,
+            stream_key: Some("shared-doc".to_string()),
+            ..HybridFrameHeader::default()
+        }),
+        b"bad".to_vec(),
+    );
+    ui_alpha.send_frame(&missing_ws_frame).await;
+    let missing_ws_resp: JsonRpcResponse =
+        serde_json::from_value(ui_alpha.recv_text_json().await).expect("missing ws resp");
+    assert_eq!(
+        missing_ws_resp.error.as_ref().map(|e| e.code),
+        Some(error_codes::INVALID_PARAMS)
+    );
+
+    // 3b. Multi-workspace isolation for identical `docId = "shared-doc"`.
+    ui_alpha
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(10),
+            METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+            Some(json!({ "workspaceId": "ws-alpha", "docId": "shared-doc" })),
+        ))
+        .await;
+    assert!(
+        serde_json::from_value::<JsonRpcResponse>(ui_alpha.recv_text_json().await)
+            .expect("sub alpha")
+            .error
+            .is_none()
+    );
+    ui_beta
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(11),
+            METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+            Some(json!({ "workspaceId": "ws-beta", "docId": "shared-doc" })),
+        ))
+        .await;
+    assert!(
+        serde_json::from_value::<JsonRpcResponse>(ui_beta.recv_text_json().await)
+            .expect("sub beta")
+            .error
+            .is_none()
+    );
+
+    let alpha_upd_seq = ui_alpha.alloc_seq();
+    let alpha_upd_frame = WireFrame::new(
+        WireFrameKind::DocLocalUpdate,
+        alpha_upd_seq,
+        ui_alpha.last_ack,
+        2,
+        Some(HybridFrameHeader {
+            correlation_id: Some("alpha-upd".to_string()),
+            workspace_id: Some("ws-alpha".to_string()),
+            stream_key: Some("shared-doc".to_string()),
+            ..HybridFrameHeader::default()
+        }),
+        b"alpha-only-bytes".to_vec(),
+    );
+    ui_alpha.send_frame(&alpha_upd_frame).await;
+    let mut got_alpha_remote = false;
+    let mut got_alpha_ack = false;
+    while !got_alpha_remote || !got_alpha_ack {
+        let msg = ui_alpha.recv_message().await.expect("alpha msg");
+        match msg.kind {
+            WireFrameKind::DocRemoteUpdate => {
+                assert_eq!(
+                    msg.header.as_ref().and_then(|h| h.workspace_id.as_deref()),
+                    Some("ws-alpha")
+                );
+                assert_eq!(msg.payload, b"alpha-only-bytes");
+                got_alpha_remote = true;
+            }
+            WireFrameKind::RpcJson => {
+                let r: JsonRpcResponse = serde_json::from_slice(&msg.payload).expect("ack");
+                assert!(r.error.is_none());
+                got_alpha_ack = true;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // Emit update for ws-beta -> ui_beta receives it, proving channels are separated by workspaceId!
+    stub_client
+        .stub_doc_bridge()
+        .emit_remote_update_in_workspace(
+            &WorkspaceId("ws-beta".to_string()),
+            "shared-doc",
+            b"beta-only-bytes".to_vec(),
+        );
+    let beta_msg = ui_beta.recv_binary_message().await;
+    assert_eq!(
+        beta_msg
+            .header
+            .as_ref()
+            .and_then(|h| h.workspace_id.as_deref()),
+        Some("ws-beta")
+    );
+    assert_eq!(beta_msg.payload, b"beta-only-bytes");
+
+    // 3c. >16 MiB message returns non-retryable PAYLOAD_TOO_LARGE (-32007), NOT -32001 BUSY.
+    ui_alpha
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(12),
+            METHOD_DOC_BRIDGE_OPEN,
+            Some(json!({ "workspaceId": "ws-huge", "docId": "doc-huge" })),
+        ))
+        .await;
+    let huge_resp: JsonRpcResponse =
+        serde_json::from_value(ui_alpha.recv_text_json().await).expect("huge open resp");
+    let huge_err = huge_resp.error.expect("16MiB+ must fail");
+    assert_eq!(huge_err.code, error_codes::PAYLOAD_TOO_LARGE);
+
+    // 3d. Broadcast Lagged -> NeedsResync on both `client/subscribe-events` and `doc-bridge/subscribe-updates`.
+    ui_beta
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(20),
+            METHOD_CLIENT_SUBSCRIBE_EVENTS,
+            Some(json!({})),
+        ))
+        .await;
+    assert!(
+        serde_json::from_value::<JsonRpcResponse>(ui_beta.recv_text_json().await)
+            .expect("client sub")
+            .error
+            .is_none()
+    );
+    for idx in 0..140 {
+        stub_client.push_event(lody_client::ClientEventKind::Status(
+            lody_client::ClientStatus::Ready {
+                active_workspace: Some(WorkspaceId(format!("ws-{idx}"))),
+            },
+        ));
+    }
+    let mut saw_client_needs_resync = false;
+    for _ in 0..145 {
+        let msg = ui_beta.recv_message().await.expect("client event");
+        if msg.kind == WireFrameKind::RpcJson
+            && let Ok(note) = serde_json::from_slice::<JsonRpcNotification>(&msg.payload)
+            && note.method == METHOD_CLIENT_EVENT
+            && let Some(params) = note.params
+            && let Ok(dto) = serde_json::from_value::<lody_app_protocol::ClientEventDto>(params)
+            && let lody_app_protocol::ClientEventKindDto::NeedsResync {
+                skipped_messages, ..
+            } = dto.kind
+        {
+            assert!(skipped_messages > 0);
+            saw_client_needs_resync = true;
+            break;
+        }
+    }
+    assert!(
+        saw_client_needs_resync,
+        "client/subscribe-events Lagged must emit NeedsResync"
+    );
+
+    // DocBridge Lagged -> `doc-bridge/needs-resync`.
+    ui_alpha
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(21),
+            METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+            Some(json!({ "workspaceId": "ws-lag", "docId": "doc-lag" })),
+        ))
+        .await;
+    assert!(
+        serde_json::from_value::<JsonRpcResponse>(ui_alpha.recv_text_json().await)
+            .expect("doc-lag sub")
+            .error
+            .is_none()
+    );
+    for seq in 0..72u8 {
+        stub_client
+            .stub_doc_bridge()
+            .emit_remote_update_in_workspace(
+                &WorkspaceId("ws-lag".to_string()),
+                "doc-lag",
+                vec![seq; 4],
+            );
+    }
+    let mut saw_doc_needs_resync = false;
+    for _ in 0..80 {
+        let msg = ui_alpha.recv_message().await.expect("doc-lag msg");
+        if msg.kind == WireFrameKind::RpcJson
+            && let Ok(note) = serde_json::from_slice::<JsonRpcNotification>(&msg.payload)
+            && note.method == METHOD_DOC_BRIDGE_NEEDS_RESYNC
+            && let Some(params) = note.params
+        {
+            let parsed: DocBridgeNeedsResyncNotification =
+                serde_json::from_value(params).expect("decode NeedsResync");
+            assert_eq!(parsed.workspace_id.0, "ws-lag");
+            assert_eq!(parsed.doc_id, "doc-lag");
+            assert!(parsed.skipped_messages > 0);
+            saw_doc_needs_resync = true;
+            break;
+        }
+    }
+    assert!(
+        saw_doc_needs_resync,
+        "doc-bridge/subscribe-updates Lagged must emit doc-bridge/needs-resync"
+    );
+
+    // 4. Slow/idle clients still connected do NOT prevent bounded server/shutdown within drain_budget.
+    host2
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(99),
+            METHOD_SERVER_SHUTDOWN,
+            Some(json!({ "reason": "user_exit", "force": true, "drainTimeoutMs": 150 })),
+        ))
+        .await;
+    let ack_resp: JsonRpcResponse =
+        serde_json::from_value(host2.recv_text_json().await).expect("shutdown ack");
+    assert!(ack_resp.error.is_none());
+    tokio::time::timeout(Duration::from_secs(2), server.wait_for_exit())
+        .await
+        .expect("server must exit within bounded drain_budget despite idle clients");
+    assert!(!sock_path.exists());
 }

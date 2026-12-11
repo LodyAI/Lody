@@ -1,0 +1,714 @@
+use crate::acp_ipc::format_acp_binary_status_response;
+use lody_app::{
+    AppCommand, ApplicationService, LoroPendingUserTurn, PortError, PortErrorKind, PortResult,
+    SessionId, VerifiedPrincipal, WorkspaceId,
+};
+use lody_env::HostEnv;
+use lody_ports::{
+    BackendPort, ClockPort, IdGeneratorPort, MachineId, ManagedArtifactSource, McpEnvVar,
+    McpServerMount, McpServerTransport, StorageLeaseMode,
+};
+use lody_wire::{
+    MachineAcpBinaryStatusResponse, MachinePingResponse, MachineStatusResponse,
+    SessionCancelResponse, SessionDispatchTurnResponse, SessionLiveActivityWire,
+    SessionLiveStateWire, SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Default public base URL for managed runtime binary downloads when no mirror override is active.
+pub const PUBLIC_RUNTIME_ARTIFACTS_URL: &str = "https://api.lody.ai";
+
+pub type HostAgentEnvBuilder = Arc<dyn Fn(&Path) -> BTreeMap<String, String> + Send + Sync>;
+pub type HostTerminalEnvBuilder = Arc<dyn Fn(&str) -> BTreeMap<String, String> + Send + Sync>;
+pub type HostMcpStdioMountBuilder = Arc<
+    dyn Fn(&SessionId, &WorkspaceId, &MachineId, &Path) -> Option<McpServerMount> + Send + Sync,
+>;
+
+/// Shared configuration inputs for [`DaemonHost::open`].
+#[derive(Clone)]
+pub struct DaemonHostConfig {
+    pub effective_data_dir: PathBuf,
+    pub host_env: Option<HostEnv>,
+    pub has_isolated_backend_profile: bool,
+    pub backend: Option<Arc<dyn BackendPort>>,
+    pub storage_lease_mode: StorageLeaseMode,
+    pub use_storage_lease: bool,
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdGeneratorPort>,
+    pub default_cwd: Option<PathBuf>,
+    pub enable_mcp_stdio_mount: bool,
+}
+
+impl DaemonHostConfig {
+    /// Creates a [`DaemonHostConfig`] rooted at `effective_data_dir` with online storage leasing.
+    pub fn new(
+        effective_data_dir: PathBuf,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdGeneratorPort>,
+    ) -> Self {
+        Self {
+            effective_data_dir,
+            host_env: None,
+            has_isolated_backend_profile: false,
+            backend: None,
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            use_storage_lease: true,
+            clock,
+            ids,
+            default_cwd: None,
+            enable_mcp_stdio_mount: false,
+        }
+    }
+}
+
+/// Prepared platform paths, identity parameters, and environment builders passed into [`DaemonHost::open`].
+pub struct DaemonHostContext {
+    pub host_env: HostEnv,
+    pub effective_data_dir: PathBuf,
+    pub locks_dir: PathBuf,
+    pub lease_mode: StorageLeaseMode,
+    pub lease_wait_timeout: Duration,
+    pub use_storage_lease: bool,
+    pub is_default_data_dir: bool,
+    pub artifact_source: ManagedArtifactSource,
+    pub repos_root: PathBuf,
+    pub runtimes_root: PathBuf,
+    pub default_cwd: PathBuf,
+    pub shell_command: (String, Vec<String>),
+    pub max_concurrent_acp_starts: usize,
+    pub https_proxy: Option<String>,
+    pub backend: Option<Arc<dyn BackendPort>>,
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdGeneratorPort>,
+    pub agent_env_builder: HostAgentEnvBuilder,
+    pub terminal_env_builder: HostTerminalEnvBuilder,
+    pub mcp_stdio_mount_builder: Option<HostMcpStdioMountBuilder>,
+}
+
+/// Unified composition root wrapper shared by the `lody` daemon CLI and `lody-app-server`.
+pub struct DaemonHost<R, E = ()> {
+    machine_id: String,
+    runtime: R,
+    service: Arc<dyn ApplicationService>,
+    extra: E,
+}
+
+impl<R, E> DaemonHost<R, E> {
+    /// Resolves host environment, paths, storage lease timeouts, and env builders via
+    /// [`prepare_daemon_host_context`] and runs `opener` to instantiate the concrete daemon runtime.
+    pub fn open<F>(config: DaemonHostConfig, opener: F) -> PortResult<Self>
+    where
+        F: FnOnce(DaemonHostContext) -> PortResult<(String, R, Arc<dyn ApplicationService>, E)>,
+    {
+        let ctx = prepare_daemon_host_context(config)?;
+        let (machine_id, runtime, service, extra) = opener(ctx)?;
+        Ok(Self {
+            machine_id,
+            runtime,
+            service,
+            extra,
+        })
+    }
+
+    /// Stable local machine identifier owning this daemon host.
+    pub fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    /// Reference to the opened runtime handle (e.g. `Arc<DaemonRuntime>`).
+    pub fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
+    /// Type-erased [`ApplicationService`] handle.
+    pub fn service(&self) -> &Arc<dyn ApplicationService> {
+        &self.service
+    }
+
+    /// Caller-supplied extra handle returned by `opener` (e.g. shared `Arc<LoroEngineHub>`).
+    pub fn extra(&self) -> &E {
+        &self.extra
+    }
+
+    /// Consumes the host into `(machine_id, runtime, service, extra)`.
+    pub fn into_parts(self) -> (String, R, Arc<dyn ApplicationService>, E) {
+        (self.machine_id, self.runtime, self.service, self.extra)
+    }
+
+    /// Dispatches a canonical `machine/*` or `session/*` RPC against this host.
+    pub async fn dispatch_machine_rpc(
+        &self,
+        caller: VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        method: &str,
+        session_id_hint: Option<&str>,
+        params: &Value,
+    ) -> PortResult<Value> {
+        dispatch_machine_rpc_value(
+            Arc::clone(&self.service),
+            &self.machine_id,
+            caller,
+            workspace_id,
+            method,
+            session_id_hint,
+            params,
+        )
+        .await
+    }
+}
+
+/// Resolves [`HostEnv`], falls back cleanly to a synthetic directory-scoped env when unset,
+/// and derives storage/runtime paths and spawn env builders for [`DaemonHost::open`].
+pub fn prepare_daemon_host_context(config: DaemonHostConfig) -> PortResult<DaemonHostContext> {
+    std::fs::create_dir_all(&config.effective_data_dir).map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Internal,
+            format!(
+                "failed to create daemon data dir {}: {e}",
+                config.effective_data_dir.display()
+            ),
+            e,
+        )
+    })?;
+
+    let host_env = match config.host_env {
+        Some(env) => env,
+        None => HostEnv::from_process()
+            .or_else(|_| {
+                let data_str = config.effective_data_dir.to_string_lossy().into_owned();
+                HostEnv::from_lookup(|key| match key {
+                    lody_env::keys::LODY_DATA_DIR | lody_env::keys::HOME => Some(data_str.clone()),
+                    lody_env::keys::USER => Some("lody".to_string()),
+                    _ => None,
+                })
+            })
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e))?,
+    };
+
+    let locks_dir = host_env.locks_dir(&config.effective_data_dir);
+    let lease_wait_timeout = match config.storage_lease_mode {
+        StorageLeaseMode::OnlineHost => Duration::from_secs(10),
+        StorageLeaseMode::StorageOnly => Duration::from_secs(5),
+    };
+    let is_default_data_dir = host_env.is_default_data_dir && !config.has_isolated_backend_profile;
+
+    let artifact_source = if let Some(override_url) = &host_env.runtime_base_url_override {
+        ManagedArtifactSource::Mirror {
+            base_url: override_url.clone(),
+        }
+    } else if let Some(b) = config.backend.as_ref()
+        && let Some(mirror) = &b.profile().discovery.artifact_mirror_url
+    {
+        ManagedArtifactSource::Mirror {
+            base_url: mirror.clone(),
+        }
+    } else {
+        ManagedArtifactSource::PublicDefault {
+            base_url: PUBLIC_RUNTIME_ARTIFACTS_URL.to_string(),
+        }
+    };
+
+    let repos_root = config.effective_data_dir.join("repos");
+    let runtimes_root = config.effective_data_dir.join("agent-binaries");
+    let default_cwd = config.default_cwd.unwrap_or_else(|| {
+        host_env
+            .home_dir
+            .clone()
+            .unwrap_or_else(|| config.effective_data_dir.clone())
+    });
+    let shell_command = host_env.shell_command();
+    let current_exe = std::env::current_exe().ok();
+    let exe_for_mcp = config
+        .enable_mcp_stdio_mount
+        .then_some(current_exe.clone())
+        .flatten();
+    let env_for_agents = host_env.clone();
+    let env_for_terminals = host_env.clone();
+    let env_for_mcp_stdio = host_env.clone();
+    let data_dir_for_mcp = config.effective_data_dir.clone();
+
+    let agent_env_builder: HostAgentEnvBuilder =
+        Arc::new(move |cmd| env_for_agents.agent_spawn_env(cmd, current_exe.as_deref()));
+    let terminal_env_builder: HostTerminalEnvBuilder =
+        Arc::new(move |sid| env_for_terminals.sanitized_terminal_env(sid));
+    let mcp_stdio_mount_builder: Option<HostMcpStdioMountBuilder> = exe_for_mcp.map(|exe| {
+        let builder: HostMcpStdioMountBuilder = Arc::new(move |sid, ws, mid, cwd| {
+            let env_map = env_for_mcp_stdio.mcp_stdio_spawn_env(
+                &data_dir_for_mcp,
+                &sid.0,
+                &ws.0,
+                &mid.0,
+                cwd,
+                None,
+            );
+            let env_vec: Vec<McpEnvVar> = env_map
+                .into_iter()
+                .map(|(name, value)| McpEnvVar { name, value })
+                .collect();
+            Some(McpServerMount {
+                name: "lody".to_string(),
+                transport: McpServerTransport::Stdio {
+                    command: exe.clone(),
+                    args: vec!["mcp-stdio".to_string()],
+                    env: env_vec,
+                },
+            })
+        });
+        builder
+    });
+
+    Ok(DaemonHostContext {
+        max_concurrent_acp_starts: host_env.max_concurrent_acp_starts,
+        https_proxy: host_env.https_proxy.clone(),
+        host_env,
+        effective_data_dir: config.effective_data_dir,
+        locks_dir,
+        lease_mode: config.storage_lease_mode,
+        lease_wait_timeout,
+        use_storage_lease: config.use_storage_lease,
+        is_default_data_dir,
+        artifact_source,
+        repos_root,
+        runtimes_root,
+        default_cwd,
+        shell_command,
+        backend: config.backend,
+        clock: config.clock,
+        ids: config.ids,
+        agent_env_builder,
+        terminal_env_builder,
+        mcp_stdio_mount_builder,
+    })
+}
+
+/// Shared assembly macro eliminating duplicated `DaemonDependencies` wiring across
+/// `bins/lody` and `bins/lody-app-server` while keeping crate dependency boundaries strict.
+#[macro_export]
+macro_rules! open_standard_daemon_host {
+    (
+        config: $config:expr,
+        in_memory_hub: $in_memory_hub:expr,
+        sorbet_control: $sorbet_control:expr,
+        e2ee_trust: $e2ee_trust:expr,
+        e2ee_remote_control_enabled: $e2ee_remote_control_enabled:expr $(,)?
+    ) => {{
+        $crate::DaemonHost::open($config, |ctx| {
+            let in_memory_hub: ::std::option::Option<::std::sync::Arc<lody_engine::LoroEngineHub>> =
+                $in_memory_hub;
+            let sorbet_control: ::std::option::Option<
+                ::std::sync::Arc<dyn lody_agent::SorbetControlPort>,
+            > = $sorbet_control;
+            let e2ee_trust: ::std::option::Option<
+                ::std::sync::Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>,
+            > = $e2ee_trust;
+
+            let storage_lease = if ctx.use_storage_lease {
+                ::std::option::Option::Some(::std::sync::Arc::new(
+                    lody_sqlite::FileStorageLease::acquire(
+                        &ctx.locks_dir,
+                        ctx.lease_mode,
+                        ctx.lease_wait_timeout,
+                        ctx.clock.as_ref(),
+                    )?,
+                )
+                    as ::std::sync::Arc<dyn lody_ports::StorageLeasePort>)
+            } else {
+                ::std::option::Option::None
+            };
+
+            let identity_store = ::std::sync::Arc::new(
+                lody_sqlite::LocalMachineIdentityStore::new(lody_sqlite::MachineIdentityConfig {
+                    data_dir: ctx.effective_data_dir.clone(),
+                    is_default_data_dir: ctx.is_default_data_dir,
+                    namespace: ctx.host_env.platform.namespace().to_string(),
+                    user_identity: ctx.host_env.user_identity.clone(),
+                    state_anchor_dir: ctx.host_env.state_anchor_dir.clone(),
+                    platform: lody_env::HostEnv::os_platform_tag(),
+                })
+                .with_clock(::std::sync::Arc::clone(&ctx.clock)),
+            );
+
+            let machine_id = match &in_memory_hub {
+                ::std::option::Option::Some(hub) => hub.machine_id().clone(),
+                ::std::option::Option::None => identity_store.get_or_create_machine_id()?,
+            };
+            let machine_id_str = machine_id.0.clone();
+
+            let diff_store = ::std::sync::Arc::new(lody_worktree::LocalTurnDiffStore::new(
+                &ctx.effective_data_dir,
+            ));
+            let layout = lody_sqlite::SqliteDataLayout::with_machine_id(
+                &ctx.effective_data_dir,
+                machine_id.0.clone(),
+            );
+            let schedule_ledger = ::std::sync::Arc::new(
+                lody_sqlite::SqliteScheduleLedgerStore::open(&layout.schedules_db())?,
+            )
+                as ::std::sync::Arc<dyn lody_ports::ScheduleLedgerPort>;
+            let automation_store =
+                ::std::sync::Arc::new(lody_sqlite::SqliteAutomationStore::new(layout.clone()))
+                    as ::std::sync::Arc<dyn lody_ports::AutomationStorePort>;
+            let automation_sandbox = ::std::sync::Arc::new(
+                lody_sandbox::QuickJsAutomationSandbox::default()
+                    .with_clock(::std::sync::Arc::clone(&ctx.clock)),
+            )
+                as ::std::sync::Arc<dyn lody_ports::AutomationSandboxPort>;
+            let pr_poller_store = ::std::sync::Arc::new(lody_sqlite::SqlitePrPollerStore::open(
+                layout.pr_poller_db(),
+            )?)
+                as ::std::sync::Arc<dyn lody_ports::PrPollerStorePort>;
+            let sqlite = ::std::sync::Arc::new(lody_sqlite::SqliteStore::open(layout)?);
+            let engine_hub = match in_memory_hub {
+                ::std::option::Option::Some(hub) => hub,
+                ::std::option::Option::None => lody_engine::LoroEngineHub::open_dir(
+                    &ctx.effective_data_dir,
+                    machine_id.clone(),
+                )?,
+            };
+
+            let mut runtime = lody_runtime::DaemonRuntime::new(lody_runtime::DaemonDependencies {
+                machine_id,
+                identity: identity_store as ::std::sync::Arc<dyn lody_ports::MachineIdentityPort>,
+                default_cwd: ctx.default_cwd,
+                shell_command: ctx.shell_command,
+                agent_env_builder: ctx.agent_env_builder,
+                terminal_env_builder: ctx.terminal_env_builder,
+                storage_lease_mode: ctx.lease_mode,
+                storage_lease,
+                engine: ::std::sync::Arc::new(lody_engine::RepoEngineClient::new(
+                    ::std::sync::Arc::clone(&engine_hub),
+                )),
+                history: ::std::sync::Arc::new(lody_engine::RoostHistoryStore::new(
+                    ::std::sync::Arc::clone(&engine_hub),
+                )),
+                inbox: sqlite as ::std::sync::Arc<dyn lody_ports::InboxStorePort>,
+                projects: ::std::sync::Arc::new(lody_engine::FlockProjectStore::local(
+                    ::std::sync::Arc::clone(&engine_hub),
+                )),
+                schedule_repo: ::std::sync::Arc::new(lody_engine::EngineScheduleRepo::new(
+                    ::std::sync::Arc::clone(&engine_hub),
+                ))
+                    as ::std::sync::Arc<dyn lody_ports::ScheduleRepoPort>,
+                schedule_ledger,
+                automation_store,
+                automation_sandbox,
+                pr_poller_store,
+                github_poller: ::std::sync::Arc::new(
+                    lody_runtime::HttpGithubPollerClient::default()
+                        .with_proxy_url(ctx.https_proxy.clone())
+                        .with_clock(::std::sync::Arc::clone(&ctx.clock)),
+                )
+                    as ::std::sync::Arc<dyn lody_ports::GithubPollerClientPort>,
+                diff_store,
+                artifacts: ::std::sync::Arc::new(
+                    lody_agent::ManagedArtifactInstaller::with_install_root(
+                        ctx.artifact_source,
+                        ctx.runtimes_root,
+                    )
+                    .with_proxy_url(ctx.https_proxy)
+                    .with_effects(
+                        ::std::sync::Arc::clone(&ctx.clock),
+                        ::std::sync::Arc::clone(&ctx.ids),
+                    ),
+                ),
+                acp: ::std::sync::Arc::new(lody_agent::StdioAcpLauncher::new(
+                    ctx.max_concurrent_acp_starts,
+                )),
+                pty: ::std::sync::Arc::new(lody_runtime::PortablePtyManager::new()),
+                worktree: ::std::sync::Arc::new(lody_worktree::GitWorktreeManager::new(
+                    ctx.repos_root,
+                )),
+                backend: ctx.backend,
+                clock: ctx.clock,
+                ids: ctx.ids,
+            })
+            .with_data_dir(ctx.effective_data_dir)
+            .with_data_plane(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
+            .with_sorbet_control(
+                sorbet_control
+                    .unwrap_or_else(|| ::std::sync::Arc::new(lody_agent::UnavailableSorbetControl)),
+            )
+            .with_e2ee_remote_control($e2ee_remote_control_enabled);
+
+            if let ::std::option::Option::Some(trust) = e2ee_trust {
+                runtime = runtime.with_e2ee_trust(trust);
+            }
+            if let ::std::option::Option::Some(builder) = ctx.mcp_stdio_mount_builder {
+                runtime = runtime.with_mcp_stdio_mount_builder(builder);
+            }
+
+            let runtime = ::std::sync::Arc::new(runtime);
+            let service = ::std::sync::Arc::clone(&runtime)
+                as ::std::sync::Arc<dyn lody_app::ApplicationService>;
+            ::std::result::Result::Ok((machine_id_str, runtime, service, engine_hub))
+        })
+    }};
+}
+
+fn serialize_wire<T: Serialize>(value: T) -> PortResult<Value> {
+    serde_json::to_value(value).map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+}
+
+fn extract_session_id(params: &Value, hint: Option<&str>) -> Option<String> {
+    params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| hint.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
+}
+
+/// Parses a `session/dispatch-turn` params JSON object into `(session_id, LoroPendingUserTurn)`.
+pub fn parse_dispatch_turn_payload(
+    payload: &Value,
+) -> Result<(String, LoroPendingUserTurn), (String, String, String)> {
+    parse_dispatch_turn_payload_with_hint(payload, None)
+}
+
+/// Parses a `session/dispatch-turn` params JSON object using an optional outer `sessionId` hint.
+pub fn parse_dispatch_turn_payload_with_hint(
+    payload: &Value,
+    session_id_hint: Option<&str>,
+) -> Result<(String, LoroPendingUserTurn), (String, String, String)> {
+    let sid_str = extract_session_id(payload, session_id_hint).unwrap_or_default();
+    let user_turn_id = payload
+        .get("userTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if sid_str.is_empty() || user_turn_id.is_empty() {
+        return Err((
+            sid_str,
+            user_turn_id,
+            "missing sessionId or userTurnId".to_string(),
+        ));
+    }
+    let Some(input_cfg) = payload.get("inputConfig").and_then(Value::as_object) else {
+        return Err((
+            sid_str,
+            user_turn_id,
+            "Dispatch turn input config could not be parsed.".to_string(),
+        ));
+    };
+    let prompt_from_cfg = input_cfg
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input_blocks = input_cfg
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prompt = if !prompt_from_cfg.is_empty() {
+        prompt_from_cfg
+    } else {
+        input_blocks
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|i| i.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut config_option_values = BTreeMap::new();
+    if let Some(obj) = input_cfg
+        .get("configOptionValues")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if !v.is_null() {
+                config_option_values.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let turn = LoroPendingUserTurn {
+        turn_id: user_turn_id,
+        user_id: payload
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        prompt,
+        input_blocks,
+        cli_type: input_cfg
+            .get("cliType")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        agent_type: input_cfg
+            .get("agentType")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        mode_id: input_cfg
+            .get("modeId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        model_id: input_cfg
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        config_option_values,
+        status: "pending".to_string(),
+    };
+    Ok((sid_str, turn))
+}
+
+/// Dispatches unified core `machine/*` and `session/*` control RPCs across `lody` HTTP IPC
+/// and `lody-app-server` `machine/rpc`, producing canonical `lody-wire` payloads (`"type"`, `"success"`).
+pub async fn dispatch_machine_rpc_value(
+    service: Arc<dyn ApplicationService>,
+    machine_id: &str,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    method: &str,
+    session_id_hint: Option<&str>,
+    params: &Value,
+) -> PortResult<Value> {
+    match method.trim() {
+        "machine/ping" => {
+            let request_id = params
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("ping")
+                .to_string();
+            serialize_wire(MachinePingResponse::pong(
+                machine_id.to_string(),
+                request_id,
+            ))
+        }
+        "machine/status" => serialize_wire(MachineStatusResponse::ok(
+            machine_id.to_string(),
+            None,
+            None,
+        )),
+        "machine/acp-binary-status" => {
+            let agent_type = params
+                .get("agentType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if agent_type.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.agentType",
+                ));
+            }
+            let agent_owned = agent_type.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                service.acp_binary_status(&caller, &agent_owned)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            match res {
+                Ok(status) => Ok(format_acp_binary_status_response(machine_id, &status)),
+                Err(err) => serialize_wire(MachineAcpBinaryStatusResponse {
+                    kind: "machine/acp-binary-status_response".to_string(),
+                    machine_id: machine_id.to_string(),
+                    agent_type,
+                    success: false,
+                    status: "not-installed".to_string(),
+                    command: None,
+                    platform_arch: None,
+                    install_path: None,
+                    version: None,
+                    current: None,
+                    required: None,
+                    error: Some(err.to_string()),
+                }),
+            }
+        }
+        "session/live-status" => {
+            let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            let include_activity = params
+                .get("includeActivity")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let session_id = SessionId(sid_str.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                service.session_live_status(&caller, &workspace_id, &session_id, include_activity)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            match res {
+                Ok(live) => serialize_wire(SessionLiveStatusOkResponse::new(
+                    machine_id.to_string(),
+                    sid_str,
+                    SessionLiveStateWire::from_status_str(&live.state),
+                    live.observed_at_ms,
+                    live.reason,
+                    live.activity.map(SessionLiveActivityWire::from),
+                )),
+                Err(err) => serialize_wire(SessionLiveStatusErrResponse::new(
+                    machine_id.to_string(),
+                    sid_str,
+                    err.to_string(),
+                )),
+            }
+        }
+        "session/dispatch-turn" => {
+            let (sid_str, turn) =
+                match parse_dispatch_turn_payload_with_hint(params, session_id_hint) {
+                    Ok(parsed) => parsed,
+                    Err((sid, tid, err)) => {
+                        return serialize_wire(SessionDispatchTurnResponse::err(sid, tid, err));
+                    }
+                };
+            let user_turn_id = turn.turn_id.clone();
+            let session_id = SessionId(sid_str.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                service.dispatch_session_turn(&caller, &workspace_id, &session_id, turn)
+            })
+            .await;
+            let resp = match res {
+                Ok(Ok(disposition)) => SessionDispatchTurnResponse::with_disposition(
+                    sid_str,
+                    user_turn_id,
+                    disposition,
+                ),
+                Ok(Err(err)) => {
+                    SessionDispatchTurnResponse::err(sid_str, user_turn_id, err.to_string())
+                }
+                Err(err) => {
+                    SessionDispatchTurnResponse::err(sid_str, user_turn_id, err.to_string())
+                }
+            };
+            serialize_wire(resp)
+        }
+        "session/cancel" => {
+            let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            let pause_inbox = params
+                .get("pauseInbox")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cmd = AppCommand::CancelSession {
+                workspace_id,
+                session_id: SessionId(sid_str.clone()),
+                pause_inbox,
+            };
+            let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            match res {
+                Ok(_) => serialize_wire(SessionCancelResponse::ok(sid_str)),
+                Err(err) => serialize_wire(SessionCancelResponse::err(sid_str, err.to_string())),
+            }
+        }
+        other => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("unsupported machine-rpc method '{other}'"),
+        )),
+    }
+}

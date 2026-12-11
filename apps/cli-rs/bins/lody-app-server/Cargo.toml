@@ -22,6 +22,7 @@ lody-app-protocol.workspace = true
 lody-client = { workspace = true, features = ["sqlite-store"] }
 lody-core.workspace = true
 lody-engine.workspace = true
+lody-entry.workspace = true
 lody-env.workspace = true
 lody-ports.workspace = true
 lody-runtime.workspace = true

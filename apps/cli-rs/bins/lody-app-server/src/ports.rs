@@ -288,9 +288,37 @@ impl StubExternalDocBridge {
         }
     }
 
+    /// Formats the canonical workspace-scoped document key `"ws::<workspace_id>::<doc_id>"`.
+    pub fn scoped_doc_key(workspace_id: &WorkspaceId, doc_id: &str) -> String {
+        format!("ws::{}::{}", workspace_id.0.trim(), doc_id.trim())
+    }
+
+    /// Seeds an initial opaque snapshot for `(workspace_id, doc_id)`.
+    pub fn seed_doc_in_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        snapshot: Vec<u8>,
+    ) {
+        self.docs
+            .lock()
+            .insert(Self::scoped_doc_key(workspace_id, doc_id), snapshot);
+    }
+
     /// Seeds an initial opaque snapshot for `doc_id`.
     pub fn seed_doc(&self, doc_id: impl Into<String>, snapshot: Vec<u8>) {
         self.docs.lock().insert(doc_id.into(), snapshot);
+    }
+
+    /// Pushes a remote update frame to all subscribed listeners for `(workspace_id, doc_id)`.
+    pub fn emit_remote_update_in_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        update: Vec<u8>,
+    ) {
+        let key = Self::scoped_doc_key(workspace_id, doc_id);
+        self.emit_remote_update(&key, update);
     }
 
     /// Pushes a remote update frame to all subscribed listeners for `doc_id`.

@@ -6,18 +6,11 @@
 //!
 //! This crate intentionally performs zero I/O and imports no async runtime.
 
-pub mod binary;
 pub mod codegen;
 pub mod frame;
 pub mod handshake;
 pub mod jsonrpc;
 pub mod methods;
-
-pub use binary::{
-    BINARY_FLAG_END_OF_STREAM, BINARY_FRAME_HEADER_PREFIX_BYTES, BINARY_FRAME_MAGIC, BinaryFrame,
-    BinaryFrameKind, MAX_BINARY_CORRELATION_ID_BYTES, MAX_BINARY_FRAME_PAYLOAD_BYTES,
-    MAX_BINARY_STREAM_KEY_BYTES, MAX_BINARY_WORKSPACE_ID_BYTES,
-};
 pub use codegen::{
     generate_json_schema_bundle, generate_json_schema_document, generate_typescript_bundle,
     generate_typescript_single_file,
@@ -41,38 +34,36 @@ pub use jsonrpc::{
     JsonRpcResponse, RequestId, error_codes,
 };
 pub use methods::{
-    CatalogEventDto, ClientCommandDto, ClientEventDto, ClientEventKindDto, ClientExecuteParams,
-    ClientExecuteResult, ClientReplyDto, ClientStatusDto, ClientSubscribeEventsParams,
-    ClientSubscribeEventsResult, ClientUnsubscribeEventsParams, ClientUnsubscribeEventsResult,
-    DaemonStartParams, DaemonStatusParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
-    DocBridgeApplyLocalUpdateParams, DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams,
-    DocBridgeCloseResult, DocBridgeOpenParams, DocBridgeOpenResult, DocBridgeSubscribeParams,
-    DocBridgeSubscribeResult, E2EE_LOCAL_ONLY_METHODS, E2eeStateDto, FileResolveLocalParams,
+    APP_SERVER_UI_FORBIDDEN_METHODS, CatalogEventDto, ClientCommandDto, ClientEventDto,
+    ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto, ClientStatusDto,
+    ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsParams,
+    ClientUnsubscribeEventsResult, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
+    DaemonStopParams, DaemonStopResult, DocBridgeApplyLocalUpdateParams,
+    DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
+    DocBridgeNeedsResyncNotification, DocBridgeOpenParams, DocBridgeOpenResult,
+    DocBridgeSubscribeParams, DocBridgeSubscribeResult, E2eeStateDto, FileResolveLocalParams,
     FileResolveLocalResult, HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams,
     HostKekUnwrapResult, HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams,
     HostPasskeyAssertResult, HostPreemptedNotification, METHOD_CATALOG, METHOD_CLIENT_EVENT,
     METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STATUS_ALIAS, METHOD_DAEMON_STOP,
-    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_OPEN,
-    METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
-    METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
-    METHOD_HOST_PREEMPTED, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE,
-    METHOD_MCP_LIST_TOOLS, METHOD_MCP_TOOLS_CALL_ALIAS, METHOD_MCP_TOOLS_LIST_ALIAS,
-    METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REPORT_ALIAS,
-    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_REVOKE_ALIAS,
-    METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PREVIEW_ENDPOINT_STATUS_ALIAS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SERVER_SHUTDOWN_ALIAS,
-    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult,
-    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
-    McpToolDescriptor, MethodDescriptor, MethodDirection, PreviewEndpointInfo,
-    PreviewEndpointReportParams, PreviewEndpointReportResult, PreviewEndpointRevokeParams,
-    PreviewEndpointRevokeResult, PreviewEndpointStatusParams, PreviewEndpointStatusResult,
-    ProfileSwitchParams, ProfileSwitchResult, RunnerMintTokenParams, RunnerMintTokenResult,
-    ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason, ServerShutdownResult,
-    SessionCallToolParams, SessionCallToolResult, SessionEventDto, UiMintTokenParams,
-    UiMintTokenResult, authorize_agent_runner_machine_rpc, authorize_binary_frame,
+    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
+    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL,
+    METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP,
+    METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
+    METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
+    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
+    METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult, McpCallToolParams, McpCallToolResult,
+    McpListToolsParams, McpListToolsResult, McpToolDescriptor, MethodDescriptor, MethodDirection,
+    PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
+    PreviewEndpointRevokeParams, PreviewEndpointRevokeResult, PreviewEndpointStatusParams,
+    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RunnerMintTokenParams,
+    RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason,
+    ServerShutdownResult, SessionCallToolParams, SessionCallToolResult, SessionEventDto,
+    UiMintTokenParams, UiMintTokenResult, authorize_agent_runner_machine_rpc,
     authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
-    is_e2ee_local_only_method, is_handshake_method, normalize_method_name,
+    is_app_server_ui_forbidden_method, is_handshake_method,
 };
 
 #[cfg(test)]
@@ -183,46 +174,14 @@ mod tests {
     }
 
     #[test]
-    fn binary_frame_roundtrips_raw_bytes_and_rejects_corruption() {
-        let payload = vec![0x00, 0xFF, 0x13, 0x37, 0xDE, 0xAD, 0xBE, 0xEF];
-        let frame = BinaryFrame::new(
-            BinaryFrameKind::DocOpenSnapshot,
-            "req-42",
-            "doc:session-1",
-            payload.clone(),
-        )
-        .with_workspace_id("ws-1")
-        .with_part(3, true);
-
-        let encoded = frame.encode().expect("encode binary frame");
-        assert_eq!(&encoded[0..4], &BINARY_FRAME_MAGIC);
-        let decoded = BinaryFrame::decode(&encoded).expect("decode binary frame");
-        assert_eq!(decoded, frame);
-        assert_eq!(decoded.payload, payload);
-
-        // Truncated frame is rejected.
-        assert!(BinaryFrame::decode(&encoded[..encoded.len() - 1]).is_err());
-        // Bad magic is rejected.
-        let mut bad_magic = encoded.clone();
-        bad_magic[0] = b'X';
-        assert!(BinaryFrame::decode(&bad_magic).is_err());
-        // Trailing bytes are rejected.
-        let mut trailing = encoded;
-        trailing.push(0xAA);
-        assert!(BinaryFrame::decode(&trailing).is_err());
-    }
-
-    #[test]
-    fn role_isolation_matrix_rejects_cross_role_and_e2ee_local_only_calls() {
-        // DesktopHost allowed vs forbidden
+    fn role_isolation_matrix_rejects_cross_role_and_ui_forbidden_calls_and_removed_aliases() {
+        // DesktopHost allowed vs forbidden (and removed aliases rejected)
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_PROFILE_SWITCH).is_ok());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_UI_MINT_TOKEN).is_ok());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_STATUS).is_ok());
-        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_STATUS_ALIAS).is_ok());
+        assert!(authorize_role_method(ClientRole::DesktopHost, "daemon.status").is_err());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_SERVER_SHUTDOWN).is_ok());
-        assert!(
-            authorize_role_method(ClientRole::DesktopHost, METHOD_SERVER_SHUTDOWN_ALIAS).is_ok()
-        );
+        assert!(authorize_role_method(ClientRole::DesktopHost, "server.shutdown").is_err());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_CLIENT_EXECUTE).is_err());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_MCP_CALL_TOOL).is_err());
 
@@ -232,7 +191,6 @@ mod tests {
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_PROFILE_SWITCH).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_STOP).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN).is_err());
-        assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN_ALIAS).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_MCP_LIST_TOOLS).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_SESSION_CALL_TOOL).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_HOST_KEK_UNWRAP).is_err());
@@ -269,7 +227,7 @@ mod tests {
             PortErrorKind::Forbidden
         );
 
-        // AgentRunner allowed vs forbidden
+        // AgentRunner allowed vs forbidden (no aliases or wildcard prefixes)
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_MACHINE_RPC).is_ok());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_MCP_CALL_TOOL).is_ok());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_SESSION_CALL_TOOL).is_ok());
@@ -277,13 +235,14 @@ mod tests {
         assert!(
             authorize_role_method(ClientRole::AgentRunner, METHOD_PREVIEW_ENDPOINT_REPORT).is_ok()
         );
+        assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/tools/list").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/tools/call").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/unknown").is_err());
+        assert!(authorize_role_method(ClientRole::AgentRunner, "preview-endpoint-report").is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_CLIENT_EXECUTE).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_DOC_BRIDGE_OPEN).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_UI_MINT_TOKEN).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_SERVER_SHUTDOWN).is_err());
-        assert!(
-            authorize_role_method(ClientRole::AgentRunner, METHOD_SERVER_SHUTDOWN_ALIAS).is_err()
-        );
         assert!(authorize_agent_runner_machine_rpc("session/live-status").is_ok());
         assert!(authorize_agent_runner_machine_rpc("server/shutdown").is_err());
         assert!(authorize_agent_runner_machine_rpc("server.shutdown").is_err());
@@ -291,13 +250,10 @@ mod tests {
         assert!(authorize_agent_runner_machine_rpc("permission/approve").is_err());
         assert!(authorize_agent_runner_machine_rpc("host/kek-unwrap").is_err());
 
-        // Binary frame authorization
+        // 18B wire frame authorization
+        assert!(authorize_wire_frame(ClientRole::UiClient, WireFrameKind::DocLocalUpdate).is_ok());
         assert!(
-            authorize_binary_frame(ClientRole::UiClient, BinaryFrameKind::DocLocalUpdate).is_ok()
-        );
-        assert!(
-            authorize_binary_frame(ClientRole::AgentRunner, BinaryFrameKind::DocLocalUpdate)
-                .is_err()
+            authorize_wire_frame(ClientRole::AgentRunner, WireFrameKind::DocLocalUpdate).is_err()
         );
     }
 
@@ -347,9 +303,9 @@ mod tests {
             "ServerShutdownResult",
             "ClientExecuteParams",
             "DocBridgeOpenParams",
+            "DocBridgeNeedsResyncNotification",
             "MachineRpcParams",
             "PreviewEndpointReportParams",
-            "BinaryFrameHeader",
             "WireFrameKind",
             "WirePriority",
             "CasBlobRef",
@@ -396,11 +352,16 @@ mod tests {
             );
         }
         assert!(ts_a.contains_key("wire.ts"));
+        assert!(!ts_a.contains_key("binary.ts"));
+        assert!(js_a.contains_key("wire.schema.json"));
+        assert!(!js_a.contains_key("binary.schema.json"));
         let wire_ts = ts_a.get("wire.ts").expect("wire.ts");
+        assert!(wire_ts.contains("WIRE_FRAME_HEADER_BYTES = 18"));
         assert!(wire_ts.contains("encodeWireFrame"));
         assert!(wire_ts.contains("decodeWireFrame"));
         assert!(wire_ts.contains("WireFrameReassembler"));
-        assert!(wire_ts.contains("BUSY: -32001") || ts_a["jsonrpc.ts"].contains("BUSY: -32001"));
+        assert!(ts_a["jsonrpc.ts"].contains("BUSY: -32001"));
+        assert!(ts_a["jsonrpc.ts"].contains("PAYLOAD_TOO_LARGE: -32007"));
     }
 
     #[test]

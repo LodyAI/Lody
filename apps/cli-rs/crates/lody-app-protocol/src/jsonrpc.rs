@@ -26,6 +26,8 @@ pub mod error_codes {
     pub const UNAVAILABLE: i64 = -32005;
     /// Authentication failure (must remain opaque during handshake).
     pub const UNAUTHORIZED: i64 = -32006;
+    /// Single logical message exceeds the non-retryable 16 MiB wire budget.
+    pub const PAYLOAD_TOO_LARGE: i64 = -32007;
 }
 
 /// JSON-RPC 2.0 request correlation identifier.

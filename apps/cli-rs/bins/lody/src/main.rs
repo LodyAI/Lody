@@ -1,12 +1,8 @@
 #![forbid(unsafe_code)]
 
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
 use lody_app::ApplicationService;
-use lody_engine::{
-    EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
-};
 use lody_entry::{
-    DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
+    DaemonHostConfig, DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
     format_restore_machine_id_error, format_restore_machine_id_output, parse_cli_args,
     probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge,
     serve_local_daemon_with_remote_sync, start_daemon_detached, stop_running_daemon,
@@ -14,28 +10,14 @@ use lody_entry::{
 };
 use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::{
-    AutomationSandboxPort, AutomationStorePort, BackendPort, ClockPort, DataPlaneSyncPort,
-    GithubPollerClientPort, IdGeneratorPort, MachineIdentityPort, ManagedArtifactSource, McpEnvVar,
-    McpServerMount, McpServerTransport, PortErrorKind, PortResult, PrPollerStorePort,
-    RemoteSyncBridge, ScheduleLedgerPort, ScheduleRepoPort, SessionId, StorageLeaseMode,
-    StorageLeasePort, WorkspaceId,
+    BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineIdentityPort, PortErrorKind,
+    PortResult, RemoteSyncBridge, SessionId, StorageLeaseMode, WorkspaceId,
 };
-use lody_runtime::{
-    DaemonDependencies, DaemonRuntime, HttpGithubPollerClient, PortablePtyManager, SystemClock,
-    SystemIdGenerator,
-};
-use lody_sandbox::QuickJsAutomationSandbox;
-use lody_sqlite::{
-    FileStorageLease, LocalMachineIdentityStore, MachineIdentityConfig, SqliteAutomationStore,
-    SqliteDataLayout, SqlitePrPollerStore, SqliteScheduleLedgerStore, SqliteStore,
-};
-use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
+use lody_runtime::{DaemonRuntime, SystemClock, SystemIdGenerator};
+use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
-
-const PUBLIC_RUNTIME_ARTIFACTS_URL: &str = "https://api.lody.ai";
 
 #[cfg(feature = "connected")]
 fn load_backend_profile(base_data_dir: &std::path::Path) -> Option<Arc<dyn BackendPort>> {
@@ -100,27 +82,6 @@ fn resolve_effective_data_dir(host_env: &HostEnv) -> (PathBuf, Option<Arc<dyn Ba
     (effective, backend)
 }
 
-fn resolve_artifact_source(
-    host_env: &HostEnv,
-    backend: Option<&Arc<dyn BackendPort>>,
-) -> ManagedArtifactSource {
-    if let Some(override_url) = &host_env.runtime_base_url_override {
-        return ManagedArtifactSource::Mirror {
-            base_url: override_url.clone(),
-        };
-    }
-    if let Some(b) = backend
-        && let Some(mirror) = &b.profile().discovery.artifact_mirror_url
-    {
-        return ManagedArtifactSource::Mirror {
-            base_url: mirror.clone(),
-        };
-    }
-    ManagedArtifactSource::PublicDefault {
-        base_url: PUBLIC_RUNTIME_ARTIFACTS_URL.to_string(),
-    }
-}
-
 fn build_identity_store(
     host_env: &HostEnv,
     effective_data_dir: &std::path::Path,
@@ -148,124 +109,22 @@ fn compose_runtime(
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
 ) -> PortResult<(DaemonRuntime, Arc<dyn DataPlaneSyncPort>)> {
-    let locks_dir = host_env.locks_dir(&effective_data_dir);
-    let wait_timeout = match lease_mode {
-        StorageLeaseMode::OnlineHost => Duration::from_secs(10),
-        StorageLeaseMode::StorageOnly => Duration::from_secs(5),
-    };
-    let storage_lease = Arc::new(FileStorageLease::acquire(
-        &locks_dir,
-        lease_mode,
-        wait_timeout,
-        clock.as_ref(),
-    )?) as Arc<dyn StorageLeasePort>;
+    let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
+    cfg.has_isolated_backend_profile = backend.is_some();
+    cfg.host_env = Some(host_env.clone());
+    cfg.backend = backend;
+    cfg.storage_lease_mode = lease_mode;
+    cfg.enable_mcp_stdio_mount = true;
 
-    let identity_store = build_identity_store(
-        host_env,
-        &effective_data_dir,
-        backend.is_some(),
-        Arc::clone(&clock),
-    );
-    let machine_id = identity_store.get_or_create_machine_id()?;
-
-    let artifact_source = resolve_artifact_source(host_env, backend.as_ref());
-    let repos_root = effective_data_dir.join("repos");
-    let runtimes_root = effective_data_dir.join("agent-binaries");
-    let default_cwd = host_env
-        .home_dir
-        .clone()
-        .unwrap_or_else(|| effective_data_dir.clone());
-    let shell_command = host_env.shell_command();
-    let current_exe = std::env::current_exe().ok();
-    let exe_for_mcp = current_exe.clone();
-    let env_for_agents = host_env.clone();
-    let env_for_terminals = host_env.clone();
-    let env_for_mcp_stdio = host_env.clone();
-    let data_dir_for_mcp = effective_data_dir.clone();
-
-    let diff_store = Arc::new(LocalTurnDiffStore::new(&effective_data_dir));
-    let layout = SqliteDataLayout::with_machine_id(&effective_data_dir, machine_id.0.clone());
-    let schedule_ledger = Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db())?)
-        as Arc<dyn ScheduleLedgerPort>;
-    let automation_store =
-        Arc::new(SqliteAutomationStore::new(layout.clone())) as Arc<dyn AutomationStorePort>;
-    let automation_sandbox =
-        Arc::new(QuickJsAutomationSandbox::default().with_clock(Arc::clone(&clock)))
-            as Arc<dyn AutomationSandboxPort>;
-    let pr_poller_store =
-        Arc::new(SqlitePrPollerStore::open(layout.pr_poller_db())?) as Arc<dyn PrPollerStorePort>;
-    let sqlite = Arc::new(SqliteStore::open(layout)?);
-    let engine_hub = LoroEngineHub::open_dir(&effective_data_dir, machine_id.clone())?;
-
-    let mut runtime = DaemonRuntime::new(DaemonDependencies {
-        machine_id,
-        identity: identity_store as Arc<dyn MachineIdentityPort>,
-        default_cwd,
-        shell_command,
-        agent_env_builder: Arc::new(move |cmd| {
-            env_for_agents.agent_spawn_env(cmd, current_exe.as_deref())
-        }),
-        terminal_env_builder: Arc::new(move |sid| env_for_terminals.sanitized_terminal_env(sid)),
-        storage_lease_mode: lease_mode,
-        storage_lease: Some(storage_lease),
-        engine: Arc::new(RepoEngineClient::new(Arc::clone(&engine_hub))),
-        history: Arc::new(RoostHistoryStore::new(Arc::clone(&engine_hub))),
-        inbox: sqlite as Arc<dyn lody_ports::InboxStorePort>,
-        projects: Arc::new(FlockProjectStore::local(Arc::clone(&engine_hub))),
-        schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&engine_hub)))
-            as Arc<dyn ScheduleRepoPort>,
-        schedule_ledger,
-        automation_store,
-        automation_sandbox,
-        pr_poller_store,
-        github_poller: Arc::new(
-            HttpGithubPollerClient::default()
-                .with_proxy_url(host_env.https_proxy.clone())
-                .with_clock(Arc::clone(&clock)),
-        ) as Arc<dyn GithubPollerClientPort>,
-        diff_store,
-        artifacts: Arc::new(
-            ManagedArtifactInstaller::with_install_root(artifact_source, runtimes_root)
-                .with_proxy_url(host_env.https_proxy.clone())
-                .with_effects(Arc::clone(&clock), Arc::clone(&ids)),
-        ),
-        acp: Arc::new(StdioAcpLauncher::new(host_env.max_concurrent_acp_starts)),
-        pty: Arc::new(PortablePtyManager::new()),
-        worktree: Arc::new(GitWorktreeManager::new(repos_root)),
-        backend,
-        clock,
-        ids,
-    })
-    .with_data_dir(effective_data_dir.clone())
-    .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>)
-    .with_sorbet_control(Arc::new(lody_agent::UnavailableSorbetControl));
-
-    if let Some(exe) = exe_for_mcp {
-        runtime = runtime.with_mcp_stdio_mount_builder(Arc::new(move |sid, ws, mid, cwd| {
-            let env_map = env_for_mcp_stdio.mcp_stdio_spawn_env(
-                &data_dir_for_mcp,
-                &sid.0,
-                &ws.0,
-                &mid.0,
-                cwd,
-                None,
-            );
-            let env_vec: Vec<McpEnvVar> = env_map
-                .into_iter()
-                .map(|(name, value)| McpEnvVar { name, value })
-                .collect();
-            Some(McpServerMount {
-                name: "lody".to_string(),
-                transport: McpServerTransport::Stdio {
-                    command: exe.clone(),
-                    args: vec!["mcp-stdio".to_string()],
-                    env: env_vec,
-                },
-            })
-        }));
-    }
-
-    Ok((runtime, engine_hub as Arc<dyn DataPlaneSyncPort>))
+    let host = lody_entry::open_standard_daemon_host!(
+        config: cfg,
+        in_memory_hub: None,
+        sorbet_control: None,
+        e2ee_trust: None,
+        e2ee_remote_control_enabled: false,
+    )?;
+    let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
+    Ok(((*runtime).clone(), engine_hub as Arc<dyn DataPlaneSyncPort>))
 }
 
 fn main() -> ExitCode {

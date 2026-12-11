@@ -1,7 +1,7 @@
 use crate::acp_ipc::{
     format_acp_authenticate_response, format_acp_authentication_progress,
     format_acp_binary_install_response, format_acp_binary_progress_response,
-    format_acp_binary_status_response, format_acp_capabilities_refresh_response,
+    format_acp_capabilities_refresh_response,
 };
 use axum::body::Body;
 use axum::extract::State;
@@ -675,27 +675,21 @@ async fn handle_session_control(
         "session/preview-revoke" => {
             crate::preview_ipc::handle_preview_revoke(&headers, session_id).await
         }
-        "machine/ping" => {
-            let request_id = payload
-                .get("requestId")
-                .and_then(Value::as_str)
-                .unwrap_or("ping")
-                .to_string();
-            let resp = serde_json::to_value(lody_wire::MachinePingResponse::pong(
-                st.machine_id.clone(),
-                request_id,
-            ))
-            .unwrap_or(Value::Null);
-            session_control_ok(&headers, &[resp])
-        }
-        "machine/status" => {
-            let resp = serde_json::to_value(lody_wire::MachineStatusResponse::ok(
-                st.machine_id.clone(),
+        "machine/ping" | "machine/status" | "machine/acp-binary-status" => {
+            match crate::host::dispatch_machine_rpc_value(
+                Arc::clone(&st.service),
+                &st.machine_id,
+                caller,
+                workspace_id,
+                &req_type,
                 None,
-                None,
-            ))
-            .unwrap_or(Value::Null);
-            session_control_ok(&headers, &[resp])
+                &payload,
+            )
+            .await
+            {
+                Ok(val) => session_control_ok(&headers, &[val]),
+                Err(err) => session_control_err(&headers, &err.to_string()),
+            }
         }
         "machine/dsh-providers" => {
             let resp = serde_json::to_value(lody_wire::MachineDshProvidersResponse {
@@ -720,47 +714,6 @@ async fn handle_session_control(
                     "success": true,
                 })],
             )
-        }
-        "machine/acp-binary-status" => {
-            let agent_type = payload
-                .get("agentType")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if agent_type.is_empty() {
-                return session_control_err(&headers, "missing agentType");
-            }
-            let agent_for_task = agent_type.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                service.acp_binary_status(&caller, &agent_for_task)
-            })
-            .await;
-            match res {
-                Ok(Ok(status)) => session_control_ok(
-                    &headers,
-                    &[format_acp_binary_status_response(&st.machine_id, &status)],
-                ),
-                Ok(Err(e)) => {
-                    let resp = serde_json::to_value(lody_wire::MachineAcpBinaryStatusResponse {
-                        kind: "machine/acp-binary-status_response".to_string(),
-                        machine_id: st.machine_id.clone(),
-                        agent_type,
-                        success: false,
-                        status: "not-installed".to_string(),
-                        command: None,
-                        platform_arch: None,
-                        install_path: None,
-                        version: None,
-                        current: None,
-                        required: None,
-                        error: Some(e.to_string()),
-                    })
-                    .unwrap_or(Value::Null);
-                    session_control_ok(&headers, &[resp])
-                }
-                Err(e) => session_control_err(&headers, &e.to_string()),
-            }
         }
         "machine/acp-binary-install" => {
             let agent_type = payload
