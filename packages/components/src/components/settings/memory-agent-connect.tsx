@@ -5,12 +5,14 @@ import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import {
   isMemoryAgentReminder,
   providerConfirmsEveryChange,
   type MachineId,
   type MemoryAgent,
 } from '@lody/shared';
+import { AgentIcon } from '@/components/icons/agent-icon';
 import { buildMemoryAgentRows, type MemoryAgentConfigSummary } from '@/lib/memory-agent-rows';
 import type { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -41,6 +43,29 @@ const styles = stylex.create({
   // section title; the facts drop a step so the gap is a size, not just a grey.
   rowName: { fontWeight: type.headingWeight },
   rowFacts: { fontSize: text.captionSize, lineHeight: text.captionLeading },
+  agentIconBox: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '24px',
+    height: '24px',
+    color: colors.label,
+  },
+  agentGlyph: { width: '16px', height: '16px' },
+  embeddedBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  embeddedBarActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    marginInlineStart: 'auto',
+  },
 });
 
 /** Each tick reads a flag on the machine, so it can be asked after often. */
@@ -67,6 +92,7 @@ export function MemoryAgentConnectList({
   disabled,
   notice,
   secondaryAction,
+  embedded = false,
 }: {
   /** Passed in rather than resolved here, so this file stays a leaf module. */
   logo?: ReactNode;
@@ -83,6 +109,8 @@ export function MemoryAgentConnectList({
   notice?: ReactNode;
   /** Sits beside the heading's own action, e.g. uninstalling the provider. */
   secondaryAction?: ReactNode;
+  /** Omits the standalone provider heading when hosted inside the provider dialog. */
+  embedded?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const { openSettings } = useOpenSettings();
@@ -161,34 +189,44 @@ export function MemoryAgentConnectList({
       )
     : '';
   const account = state.result?.account;
+  const connectAllAction = missing.length ? (
+    <Button
+      type="button"
+      size="small"
+      variant="secondary"
+      disabled={disabled || busy}
+      onClick={() =>
+        ask(
+          'connect',
+          missing.map((row) => row.agentType)
+        )
+      }
+    >
+      {t('settings.memory.everme.connectAll', { count: missing.length })}
+    </Button>
+  ) : null;
+  const connectedCount = adapted.filter((row) => row.everme?.connected).length;
   return (
     <div {...stylex.props(styles.stack)}>
-      <MemoryProviderHeading
-        logo={logo}
-        name={name}
-        providerKey={providerKey}
-        secondaryAction={secondaryAction}
-        action={
-          // Gone rather than disabled once everything is connected: a button
-          // with nothing left to do is furniture, and the dots already say so.
-          missing.length ? (
-            <Button
-              type="button"
-              size="small"
-              variant="secondary"
-              disabled={disabled || busy}
-              onClick={() =>
-                ask(
-                  'connect',
-                  missing.map((row) => row.agentType)
-                )
-              }
-            >
-              {t('settings.memory.everme.connectAll', { count: missing.length })}
-            </Button>
-          ) : null
-        }
-      />
+      {embedded ? (
+        connectAllAction || secondaryAction || account || connectedCount > 0 ? (
+          <div {...stylex.props(styles.embeddedBar)}>
+            {account ? <span {...stylex.props(catalog.meta)}>{account}</span> : null}
+            <div {...stylex.props(styles.embeddedBarActions)}>
+              {connectAllAction}
+              {secondaryAction}
+            </div>
+          </div>
+        ) : null
+      ) : (
+        <MemoryProviderHeading
+          logo={logo}
+          name={name}
+          providerKey={providerKey}
+          secondaryAction={secondaryAction}
+          action={connectAllAction}
+        />
+      )}
       {notice}
       {rows.length === 0 ? (
         // Only an answered, readable inventory can claim the machine is empty.
@@ -249,6 +287,15 @@ export function MemoryAgentConnectList({
                 )}
               >
                 <div {...stylex.props(styles.rowBody)}>
+                  <span {...stylex.props(styles.agentIconBox)} aria-hidden="true">
+                    <AgentIcon
+                      cliType={row.cliType}
+                      agentType={row.agentType}
+                      brandId={row.brandId}
+                      env={row.env}
+                      className={stylex.props(styles.agentGlyph).className}
+                    />
+                  </span>
                   <div {...stylex.props(catalog.body)}>
                     <div {...stylex.props(catalog.titleLine)}>
                       {/* The dot is the row's glanceable state, so it may not
