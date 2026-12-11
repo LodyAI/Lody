@@ -602,10 +602,8 @@ impl MobileLodyClient {
                             }
                             lody_client::ClientEventKind::Catalog(
                                 lody_client::CatalogEvent::WorkspaceDetached { workspace_id },
-                            ) => {
-                                if active_workspace.as_ref() == Some(workspace_id) {
-                                    active_workspace = None;
-                                }
+                            ) if active_workspace.as_ref() == Some(workspace_id) => {
+                                active_workspace = None;
                             }
                             lody_client::ClientEventKind::Status(
                                 lody_client::ClientStatus::Ready {
