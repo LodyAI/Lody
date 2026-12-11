@@ -1,0 +1,132 @@
+//! E2EE core security and wire-format primitives shared across Lody client and host layers:
+//! - [`execution_intent`][] — `ExecutionIntentV2` (ECDSA-P384 + 170B / 227-char canonical encoding + ECMA canonical JSON)
+//! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
+//! - [`rpc_secret`][] — `rpc-secret` v2 X-Wing HPKE Sealed Box + `E2EE_RPC_POLICIES` & 10-method `E2eeLocalOnlyMethod` remote denial table
+//! - [`encrypted_attachment`][] — 4 MiB AES-GCM chunked attachment streaming codec
+
+pub mod encrypted_attachment;
+pub mod execution_intent;
+pub mod machine_sharing;
+pub mod rpc_secret;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_ports::{PortError, PortErrorKind, PortResult};
+use loro_e2ee_core::{CborError, HpkeError, PqSigError};
+
+pub use encrypted_attachment::{
+    AttachmentContext, ENCRYPTED_ATTACHMENT_AAD_DOMAIN, ENCRYPTED_ATTACHMENT_CHUNK_BYTES,
+    ENCRYPTED_ATTACHMENT_IMAGE_ALLOWED_MIME_TYPES, ENCRYPTED_ATTACHMENT_IMAGE_MAX_BYTES,
+    ENCRYPTED_ATTACHMENT_MAX_BYTES, ENCRYPTED_ATTACHMENT_MAX_PARTS, ENCRYPTED_ATTACHMENT_TAG_BYTES,
+    ENCRYPTED_ATTACHMENT_VERSION, EncryptedAttachmentChunk, EncryptedAttachmentDecryptor,
+    EncryptedAttachmentEncryptor, EncryptedAttachmentKind, EncryptedAttachmentManifest,
+    attachment_chunk_aad, attachment_chunk_iv, strip_encrypted_attachment_metadata,
+};
+pub use execution_intent::{
+    EXECUTION_INTENT_MAX_FIELD_BYTES, EXECUTION_INTENT_MAX_LEDGER_POSITION,
+    EXECUTION_INTENT_V2_BASE64URL_LEN, EXECUTION_INTENT_V2_BYTES, EXECUTION_INTENT_V2_DOMAIN,
+    EXECUTION_INTENT_V2_VERSION, ExecutionIntentSubject, ExecutionIntentV2, IntentKind,
+    canonical_intent_digest, canonical_intent_json, format_ecma_number,
+};
+pub use machine_sharing::{
+    MACHINE_SHARING_DENIAL_COOLDOWN_MS, MACHINE_SHARING_FRESHNESS_TTL_MS,
+    MACHINE_SHARING_MAX_ID_BYTES, MACHINE_SHARING_MAX_LIST_LEN, MACHINE_SHARING_MAX_SAFE_INT,
+    MACHINE_SHARING_OUTER_CBOR_MAX_BYTES, MACHINE_SHARING_POLICY_CBOR_MAX_BYTES,
+    MACHINE_SHARING_POLICY_PURPOSE, MACHINE_SHARING_V4_DOMAIN, MACHINE_SHARING_V4_VERSION,
+    MachineExecutionAllowReason, MachineExecutionDecision, MachineExecutionDenialReason,
+    MachineSharingAudience, MachineSharingCacheStats, MachineSharingChange,
+    MachineSharingClockStamp, MachineSharingHead, MachineSharingHeadStatus,
+    MachineSharingHostState, MachineSharingOuterEnvelope, MachineSharingPendingRequest,
+    MachineSharingPin, MachineSharingPolicyBody, MachineSharingReadHeadReply, MachineSharingScope,
+    MachineSharingSessionGrant, MachineSharingSessionLevel, MachineSharingState, MachineSharingV4,
+    OriginalFetchPlan, PendingRequestState, ReadFence, VerifiedCachedPolicy,
+    extract_head_without_inline, select_original_source, update_machine_sharing_state,
+};
+pub use rpc_secret::{
+    E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, E2eeFeatureTarget, E2eeLocalOnlyMethod,
+    E2eeRpcLane, E2eeRpcPolicy, E2eeRpcScope, RPC_SECRET_ENVELOPE_V2_TYPE,
+    RPC_SECRET_KEY_ID_MAX_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM,
+    RPC_SECRET_V2_INFO, RPC_SECRET_V2_MAX_SEALED_CHARS, RPC_SECRET_V2_MIN_SEALED_CHARS,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, RpcSecretV2,
+    XWING_PUBLIC_KEY_BASE64URL_LENGTH, XWING_SEALED_BOX_OVERHEAD_BYTES,
+    android_emulator_viewer_secret_context, authorize_remote_e2ee_rpc,
+    automation_response_secret_context, build_rpc_secret_v2_aad,
+    e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context, e2ee_feature_target,
+    e2ee_rpc_policy, encrypt_rpc_secret_v2, encrypt_rpc_secret_v2_with_entropy,
+    ios_simulator_viewer_secret_context, is_e2ee_feature_method, is_e2ee_local_only_method,
+    is_e2ee_project_scoped_method, is_e2ee_read_query, is_e2ee_remote_control_method,
+    machine_acp_authentication_input_secret_context, machine_acp_authorization_code_secret_context,
+    open_xwing_sealed_box, seal_xwing_sealed_box, seal_xwing_sealed_box_with_entropy,
+};
+
+pub(crate) fn decode_hex_array<const N: usize>(value: &str) -> PortResult<[u8; N]> {
+    if value.len() != N * 2
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("expected {} lowercase hex characters", N * 2),
+        ));
+    }
+    let decoded = hex::decode(value).map_err(|err| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid hex string: {err}"),
+        )
+    })?;
+    decoded.try_into().map_err(|_| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("decoded hex length mismatch for {N} bytes"),
+        )
+    })
+}
+
+pub(crate) fn decode_base64url_unpadded(text: &str, field: &str) -> PortResult<Vec<u8>> {
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("{field} must be non-empty unpadded base64url"),
+        ));
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(text.as_bytes()).map_err(|err| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid {field} base64url: {err}"),
+        )
+    })?;
+    if URL_SAFE_NO_PAD.encode(&bytes) != text {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("non-canonical trailing bits in {field} base64url"),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn map_pq_sig_err(err: PqSigError) -> PortError {
+    let kind = match err {
+        PqSigError::VerificationFailed | PqSigError::HighSSignature => PortErrorKind::Unauthorized,
+        _ => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, err.to_string())
+}
+
+pub(crate) fn map_hpke_err(err: HpkeError) -> PortError {
+    let kind = match err {
+        HpkeError::DecryptionFailed => PortErrorKind::Unauthorized,
+        HpkeError::RngFailed => PortErrorKind::Unavailable,
+        _ => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, err.to_string())
+}
+
+pub(crate) fn map_cbor_err(err: CborError) -> PortError {
+    PortError::new(PortErrorKind::InvalidInput, err.to_string())
+}
