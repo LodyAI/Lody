@@ -7,9 +7,9 @@ use lody_app::{
 };
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -69,7 +69,9 @@ fn decode_observers(store: &EphemeralStore) -> Vec<MachineMonitorObserverState> 
     store
         .get_all_states()
         .values()
-        .filter_map(|val| serde_json::from_value::<MachineMonitorObserverState>(loro_to_json(val)).ok())
+        .filter_map(|val| {
+            serde_json::from_value::<MachineMonitorObserverState>(loro_to_json(val)).ok()
+        })
         .collect()
 }
 
@@ -126,9 +128,9 @@ impl MachineMonitorPlane {
         let sample_interval_ms = platform_machine_monitor_sample_ms();
         let (should_spawn, force_notify) = {
             let mut map = self.workspaces.lock();
-            let state = map
-                .entry(workspace_id.to_string())
-                .or_insert_with(|| WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms));
+            let state = map.entry(workspace_id.to_string()).or_insert_with(|| {
+                WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms)
+            });
             if state.store.apply(&bytes).is_err() {
                 return;
             }
@@ -188,8 +190,7 @@ impl MachineMonitorPlane {
         if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || sampler.sample()).await
             && let Ok(val) = serde_json::to_value(&snapshot)
         {
-            let key =
-                get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
+            let key = get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
             if let Some(data_b64) = self.store_snapshot_and_encode(workspace_id, &key, &val) {
                 (self.broadcast)(workspace_id, &data_b64);
                 lody_telemetry::emit_parity_event(

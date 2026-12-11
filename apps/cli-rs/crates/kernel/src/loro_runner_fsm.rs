@@ -244,51 +244,57 @@ impl LoroRunnerMachine {
                 LoroRunnerPhase::Archived => Err(KernelError::SessionArchived {
                     session_id: self.session_id.clone(),
                 }),
-                LoroRunnerPhase::SpawningAcp { turn_id: active, .. }
-                | LoroRunnerPhase::RunningTurn { turn_id: active, .. }
-                | LoroRunnerPhase::WaitingPermission { turn_id: active, .. } => {
-                    Err(KernelError::TurnAlreadyActive {
-                        turn_id: active.clone(),
-                    })
+                LoroRunnerPhase::SpawningAcp {
+                    turn_id: active, ..
                 }
+                | LoroRunnerPhase::RunningTurn {
+                    turn_id: active, ..
+                }
+                | LoroRunnerPhase::WaitingPermission {
+                    turn_id: active, ..
+                } => Err(KernelError::TurnAlreadyActive {
+                    turn_id: active.clone(),
+                }),
                 LoroRunnerPhase::Idle { .. } => Err(KernelError::InvalidTransition {
                     from: self.phase.name().to_string(),
                     event: "turn_dequeued".to_string(),
                 }),
             },
-            LoroRunnerEvent::AcpReady => match std::mem::replace(&mut self.phase, LoroRunnerPhase::Draining) {
-                LoroRunnerPhase::SpawningAcp {
-                    turn_id,
-                    assistant_id,
-                    started_at_ms,
-                } => {
-                    self.last_output_at_ms = Some(now_ms);
-                    self.phase = LoroRunnerPhase::RunningTurn {
+            LoroRunnerEvent::AcpReady => {
+                match std::mem::replace(&mut self.phase, LoroRunnerPhase::Draining) {
+                    LoroRunnerPhase::SpawningAcp {
                         turn_id,
                         assistant_id,
                         started_at_ms,
-                        last_output_at_ms: now_ms,
-                        current_action: Some("running".to_string()),
-                        pending_permissions: BTreeMap::new(),
-                        cancelling: self.cancel_requested_during_spawn,
-                    };
-                    Ok(vec![LoroRunnerEffect::PublishRunningMeta])
-                }
-                other => {
-                    let from = other.name().to_string();
-                    self.phase = other;
-                    if matches!(self.phase, LoroRunnerPhase::Archived) {
-                        Err(KernelError::SessionArchived {
-                            session_id: self.session_id.clone(),
-                        })
-                    } else {
-                        Err(KernelError::InvalidTransition {
-                            from,
-                            event: "acp_ready".to_string(),
-                        })
+                    } => {
+                        self.last_output_at_ms = Some(now_ms);
+                        self.phase = LoroRunnerPhase::RunningTurn {
+                            turn_id,
+                            assistant_id,
+                            started_at_ms,
+                            last_output_at_ms: now_ms,
+                            current_action: Some("running".to_string()),
+                            pending_permissions: BTreeMap::new(),
+                            cancelling: self.cancel_requested_during_spawn,
+                        };
+                        Ok(vec![LoroRunnerEffect::PublishRunningMeta])
+                    }
+                    other => {
+                        let from = other.name().to_string();
+                        self.phase = other;
+                        if matches!(self.phase, LoroRunnerPhase::Archived) {
+                            Err(KernelError::SessionArchived {
+                                session_id: self.session_id.clone(),
+                            })
+                        } else {
+                            Err(KernelError::InvalidTransition {
+                                from,
+                                event: "acp_ready".to_string(),
+                            })
+                        }
                     }
                 }
-            },
+            }
             LoroRunnerEvent::OutputObserved => {
                 match &mut self.phase {
                     LoroRunnerPhase::RunningTurn {
@@ -514,7 +520,9 @@ mod tests {
         let mut fsm = LoroRunnerMachine::new("sess-1");
         assert_eq!(fsm.live_snapshot().state, "idle");
 
-        let fx = fsm.step(LoroRunnerEvent::ScheduleDrain, 100).expect("drain");
+        let fx = fsm
+            .step(LoroRunnerEvent::ScheduleDrain, 100)
+            .expect("drain");
         assert_eq!(fx, vec![LoroRunnerEffect::StartDrainLoop]);
         assert!(fsm.is_busy());
 
@@ -532,7 +540,9 @@ mod tests {
         assert_eq!(fx, vec![LoroRunnerEffect::PublishRunningMeta]);
         assert_eq!(fsm.live_snapshot().state, "running");
 
-        let fx = fsm.step(LoroRunnerEvent::ScheduleDrain, 125).expect("dirty");
+        let fx = fsm
+            .step(LoroRunnerEvent::ScheduleDrain, 125)
+            .expect("dirty");
         assert!(fx.is_empty());
 
         fsm.step(LoroRunnerEvent::OutputObserved, 130).expect("out");
@@ -542,11 +552,15 @@ mod tests {
             .expect("complete");
         assert!(!fsm.last_turn_was_cancelled());
 
-        let fx = fsm.step(LoroRunnerEvent::DrainExhausted, 150).expect("redrain");
+        let fx = fsm
+            .step(LoroRunnerEvent::DrainExhausted, 150)
+            .expect("redrain");
         assert_eq!(fx, vec![LoroRunnerEffect::ContinueDrainLoop]);
         assert!(fsm.is_busy());
 
-        let fx = fsm.step(LoroRunnerEvent::DrainExhausted, 160).expect("idle");
+        let fx = fsm
+            .step(LoroRunnerEvent::DrainExhausted, 160)
+            .expect("idle");
         assert!(fx.is_empty());
         assert!(!fsm.is_busy());
         assert_eq!(fsm.live_snapshot().state, "idle");

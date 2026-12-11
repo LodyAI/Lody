@@ -8,35 +8,34 @@ use lody_ports::{
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
-use loro_repo_crypto::LodyKeyringProtector;
 use loro_repo_engine::{
-    ClientRequest, DocRootContainerKind, EncryptionPolicy, KeyEpoch, RemoteConfig, RoomKey,
-    RoomKind, RpcResult, V2ContentProtector, V2Engine, V2Error,
+    ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
+    LodyKeyringProtector, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind, RpcResult,
 };
 use loro_repo_types::{FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, WireValue};
+use parking_lot::RwLock;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use parking_lot::RwLock;
 use std::sync::Arc;
 
-pub(crate) fn map_v2_err(err: V2Error) -> PortError {
+pub(crate) fn map_v2_err(err: RepoError) -> PortError {
     match err {
-        V2Error::RoomNotFound(r) => PortError::new(
+        RepoError::RoomNotFound(r) => PortError::new(
             PortErrorKind::NotFound,
             format!("loro room not found: {:?}:{}", r.kind, r.id),
         ),
-        V2Error::EncryptionPolicyMismatch(msg) => PortError::new(PortErrorKind::Forbidden, msg),
-        V2Error::ProtectionBlocked { kind, message } => PortError::new(
+        RepoError::EncryptionPolicyMismatch(msg) => PortError::new(PortErrorKind::Forbidden, msg),
+        RepoError::ProtectionBlocked { kind, message } => PortError::new(
             PortErrorKind::Forbidden,
             format!("protection blocked ({kind:?}): {message}"),
         ),
-        V2Error::CryptoAuthFailed(msg) => PortError::new(PortErrorKind::Forbidden, msg),
-        V2Error::InvalidPatch(msg) | V2Error::InvalidQuery(msg) => {
+        RepoError::CryptoAuthFailed(msg) => PortError::new(PortErrorKind::Forbidden, msg),
+        RepoError::InvalidPatch(msg) | RepoError::InvalidQuery(msg) => {
             PortError::new(PortErrorKind::InvalidInput, msg)
         }
-        V2Error::PreconditionFailed { expected, actual } => PortError::new(
+        RepoError::PreconditionFailed { expected, actual } => PortError::new(
             PortErrorKind::Conflict,
             format!(
                 "precondition failed: expected tx {}, actual tx {}",
@@ -84,7 +83,7 @@ pub struct WorkspaceE2eeState {
 }
 
 pub struct LoroEngineHub {
-    engine: Arc<V2Engine>,
+    engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
     data_dir: Option<PathBuf>,
     machine_id: MachineId,
@@ -106,8 +105,8 @@ impl LoroEngineHub {
         let root = data_dir.as_ref().join("loro");
         crate::flock_repair::repair_oversized_flock_oplogs(&root, &machine_id.0);
         let keyring = Arc::new(LodyKeyringProtector::new());
-        let protector: Arc<dyn V2ContentProtector> = keyring.clone();
-        let engine = V2Engine::open_dir_with_protector(&root, protector).map_err(map_v2_err)?;
+        let protector: Arc<dyn ContentProtector> = keyring.clone();
+        let engine = RepoEngine::open_dir_with_protector(&root, protector).map_err(map_v2_err)?;
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
             engine,
@@ -122,8 +121,8 @@ impl LoroEngineHub {
 
     pub fn in_memory(machine_id: MachineId) -> Arc<Self> {
         let keyring = Arc::new(LodyKeyringProtector::new());
-        let protector: Arc<dyn V2ContentProtector> = keyring.clone();
-        let engine = V2Engine::new_in_memory_with_protector(Some(protector));
+        let protector: Arc<dyn ContentProtector> = keyring.clone();
+        let engine = RepoEngine::new_in_memory_with_protector(Some(protector));
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Arc::new(Self {
             engine,
@@ -148,7 +147,7 @@ impl LoroEngineHub {
         &self.roost_writer_seed_b64
     }
 
-    pub fn engine(&self) -> &Arc<V2Engine> {
+    pub fn engine(&self) -> &Arc<RepoEngine> {
         &self.engine
     }
 
@@ -161,11 +160,7 @@ impl LoroEngineHub {
     }
 
     pub fn encryption_policy(&self, workspace_id: &WorkspaceId) -> EncryptionPolicy {
-        if self
-            .workspace_e2ee
-            .read()
-            .contains_key(workspace_id)
-        {
+        if self.workspace_e2ee.read().contains_key(workspace_id) {
             EncryptionPolicy::Encrypted
         } else {
             EncryptionPolicy::Plaintext
@@ -173,11 +168,7 @@ impl LoroEngineHub {
     }
 
     pub fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
-        if let Some(st) = self
-            .workspace_e2ee
-            .read()
-            .get(workspace_id)
-        {
+        if let Some(st) = self.workspace_e2ee.read().get(workspace_id) {
             return WorkspaceSecurityMode::Encrypted {
                 genesis_hash: st.genesis_hash_hex.clone(),
             };
@@ -283,10 +274,7 @@ impl LoroEngineHub {
     }
 
     pub fn workspace_e2ee_state(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceE2eeState> {
-        self.workspace_e2ee
-            .read()
-            .get(workspace_id)
-            .cloned()
+        self.workspace_e2ee.read().get(workspace_id).cloned()
     }
 
     pub fn workspace_signing_key(
@@ -406,11 +394,7 @@ impl LoroEngineHub {
         root_containers: BTreeMap<String, DocRootContainerKind>,
     ) -> PortResult<()> {
         let cache_key = (workspace_id.0.clone(), room.kind, room.id.clone());
-        if self
-            .created_rooms
-            .read()
-            .contains(&cache_key)
-        {
+        if self.created_rooms.read().contains(&cache_key) {
             return Ok(());
         }
         let encryption = self.encryption_policy(workspace_id);
@@ -423,15 +407,11 @@ impl LoroEngineHub {
         });
         match res {
             Ok(_) => {
-                self.created_rooms
-                    .write()
-                    .insert(cache_key);
+                self.created_rooms.write().insert(cache_key);
                 Ok(())
             }
-            Err(V2Error::EncryptionPolicyMismatch(_)) => {
-                self.created_rooms
-                    .write()
-                    .insert(cache_key);
+            Err(RepoError::EncryptionPolicyMismatch(_)) => {
+                self.created_rooms.write().insert(cache_key);
                 Ok(())
             }
             Err(err) => Err(map_v2_err(err)),
@@ -460,7 +440,7 @@ impl LoroEngineHub {
                 PortErrorKind::Internal,
                 "unexpected rpc result for flock_get",
             )),
-            Err(V2Error::RoomNotFound(_)) => Ok(None),
+            Err(RepoError::RoomNotFound(_)) => Ok(None),
             Err(err) => Err(map_v2_err(err)),
         }
     }
@@ -492,7 +472,7 @@ impl LoroEngineHub {
                 PortErrorKind::Internal,
                 "unexpected rpc result for flock_scan",
             )),
-            Err(V2Error::RoomNotFound(_)) => Ok(Vec::new()),
+            Err(RepoError::RoomNotFound(_)) => Ok(Vec::new()),
             Err(err) => Err(map_v2_err(err)),
         }
     }
@@ -542,9 +522,7 @@ impl LoroEngineHub {
         self.created_rooms
             .write()
             .retain(|(ns, _, _)| ns != &workspace_id.0);
-        self.workspace_e2ee
-            .write()
-            .remove(workspace_id);
+        self.workspace_e2ee.write().remove(workspace_id);
         self.keyring.clear_namespace(&workspace_id.0);
         lody_telemetry::ResultObserveExt::log_warn_if_err(
             self.engine.execute(ClientRequest::DropNamespace {

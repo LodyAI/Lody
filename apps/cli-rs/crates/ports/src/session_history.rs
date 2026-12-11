@@ -78,9 +78,6 @@ pub trait SessionHistoryRpcPort: Send + Sync {
         sink: SessionHistorySubscriptionSink,
     ) -> PortResult<()>;
 
-    fn close_subscription(
-        &self,
-        session_id: &SessionId,
-        subscription_id: &str,
-    ) -> PortResult<bool>;
+    fn close_subscription(&self, session_id: &SessionId, subscription_id: &str)
+    -> PortResult<bool>;
 }

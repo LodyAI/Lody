@@ -3,11 +3,11 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, ScheduleCursorRecord, ScheduleLedgerPort,
     ScheduleLedgerRunRecord, ScheduleRunState, WorkspaceId,
 };
+use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use parking_lot::Mutex;
 
 const SCHEDULE_LEDGER_USER_VERSION: i64 = 1;
 

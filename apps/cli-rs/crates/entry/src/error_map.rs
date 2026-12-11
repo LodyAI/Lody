@@ -54,7 +54,10 @@ pub fn ok_false_envelope(err: &PortError) -> Response {
     log_if_server_error(err);
     (
         StatusCode::OK,
-        Json(lody_wire::ControlErrResponse::new(err.message.clone(), None)),
+        Json(lody_wire::ControlErrResponse::new(
+            err.message.clone(),
+            None,
+        )),
     )
         .into_response()
 }

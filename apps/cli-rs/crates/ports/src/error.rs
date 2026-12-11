@@ -75,10 +75,9 @@ impl ErrorCode {
 
     pub fn default_disposition(self) -> ErrorDisposition {
         match self {
-            Self::InvalidInput
-            | Self::NotFound
-            | Self::Forbidden
-            | Self::EntitlementReadOnly => ErrorDisposition::ClientInvalid,
+            Self::InvalidInput | Self::NotFound | Self::Forbidden | Self::EntitlementReadOnly => {
+                ErrorDisposition::ClientInvalid
+            }
             Self::Unauthorized => ErrorDisposition::AuthRevoked,
             Self::MachineIdMismatch | Self::Conflict | Self::SessionArchived => {
                 ErrorDisposition::Conflict

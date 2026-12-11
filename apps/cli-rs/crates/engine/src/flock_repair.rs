@@ -214,7 +214,10 @@ mod tests {
             source
                 .put(
                     vec![json!("s"), json!(format!("sess-{i}")), json!("title")],
-                    json!(format!("Session title {i} with payload {}", "x".repeat(512))),
+                    json!(format!(
+                        "Session title {i} with payload {}",
+                        "x".repeat(512)
+                    )),
                     None,
                 )
                 .expect("put");
@@ -223,8 +226,12 @@ mod tests {
 
         {
             let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
-            hub.import_room_delta(&ws, &DataPlaneRoom::Meta, DataPlaneDelta::FlockJson { bundle })
-                .expect("import large flock");
+            hub.import_room_delta(
+                &ws,
+                &DataPlaneRoom::Meta,
+                DataPlaneDelta::FlockJson { bundle },
+            )
+            .expect("import large flock");
         }
 
         let ns_dir = temp.path().join("loro").join("namespaces");
@@ -251,7 +258,10 @@ mod tests {
             )
             .expect("count snap");
         assert_eq!(oplog_count, 0, "large flock import must compact oplog to 0");
-        assert_eq!(snap_count, 1, "large flock import must persist native v2 snapshot");
+        assert_eq!(
+            snap_count, 1,
+            "large flock import must persist native v2 snapshot"
+        );
         drop(conn);
 
         let reopened = LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");

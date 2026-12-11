@@ -6,6 +6,7 @@ use lody_ports::{
     PortErrorKind, PortResult, VirtualClock,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -16,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 

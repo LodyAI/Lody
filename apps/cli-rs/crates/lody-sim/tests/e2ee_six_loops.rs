@@ -5,28 +5,31 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use common::{SharedBlindRepo, SimClientNode, render_today_outline};
 use lody_client::today::{TodayCommand, TodayOutline, TodayPasteKind, parse_today_date};
 use lody_client::{
-    ClientCommand, ClientE2eeEngine, ClientEventKind, E2EE_REASON_PENDING_WIPE,
-    E2EE_REASON_SEALING_HELD, E2EE_REASON_UPGRADE_REQUIRED, E2eeState, LodyClientPort,
-    PlaintextStubE2eeEngine, encode_key_bundle_cbor,
+    ClientCommand, ClientE2eeEngine, ClientEventKind, ClientHostBridge, E2EE_REASON_PENDING_WIPE,
+    E2EE_REASON_SEALING_HELD, E2EE_REASON_UPGRADE_REQUIRED, E2eeState, HostBridgeKekAdapter,
+    LodyClientPort, PlaintextStubE2eeEngine, encode_key_bundle_cbor,
 };
 use lody_ports::{ClockPort, PortErrorKind, WorkspaceId, WorkspaceSecurityMode};
 use lody_sim::SimClock;
 use loro::{ExportMode, LoroDoc};
+use loro_e2ee::clock::OsCryptoRng;
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use loro_e2ee::loro_e2ee_core::cbor::{CborValue, decode_cbor, encode_cbor};
 use loro_e2ee::loro_e2ee_core::content::{ContentPurpose, inspect_content_frame};
 use loro_e2ee::loro_e2ee_core::kdf::Argon2idParams;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, sign_member_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::records::hash_record_bytes;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::records::{
+    Operation, hash_record_bytes, sign_ordinary_record_with_rng,
+};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::replay::LedgerView;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::encode_snapshot_v7;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, LedgerTip};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{MemberOfferBodyV2, verify_member_offer_v2};
 use loro_e2ee::{
-    CrashPoint, CustodyScope, E2eeBackend, E2eeStore, SignedSnapshotRecord, SimControlCloud,
+    CrashPoint, CustodyContainer, CustodyScope, E2eeBackend, E2eeStore, KekCustody,
+    SignedSnapshotRecord, SimControlCloud,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -740,6 +743,10 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     assert_eq!(b_sync["epoch"], 1);
     assert_eq!(b_sync["state"]["awaitingKeys"], true);
     assert_eq!(b_sync["state"]["inWriteGrace"], true);
+    assert!(
+        b_sync["state"]["writeGraceDeadlineMs"].as_u64().is_some(),
+        "RT-7: writeGraceDeadlineMs must be exposed while in write grace"
+    );
 
     peer_b
         .runtime
@@ -814,6 +821,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
         .expect("B sync_envelopes");
     assert_eq!(env_res["state"]["phase"], "unlocked");
     assert_eq!(env_res["state"]["sealingHeld"], false);
+    assert!(env_res["state"]["writeGraceDeadlineMs"].is_null());
     peer_b
         .runtime
         .doc_bridge()
@@ -1452,7 +1460,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     assert!(wiped_b_row.ledger_checkpoint_cbor.is_empty());
     assert!(wiped_b_row.safety_flags.pending_wipe.is_none());
 
-    // 2. Red Line 3: Inject future capability SnapshotV7 at exact (pos, head) -> physical upgrade_required halt!
+    // 2. Red Line 3: Append signed DeclareCapabilities([1, 2, 99]) record at exact (pos, head) -> physical upgrade_required halt!
     let page = cloud
         .fetch_ledger_events(&genesis, 0, 100)
         .await
@@ -1474,46 +1482,66 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         &ProtocolProfile::LODY_V1,
     )
     .expect("verify");
-    let mut tables = view.tables().expect("tables");
+    let tables = view.tables().expect("tables");
     let next_pos = refs.len() as u64;
-    let fake_rec = encode_cbor(&CborValue::Array(vec![
-        CborValue::Bytes(tip_hash.to_vec()),
-        CborValue::Bytes(vec![0u8; 32]),
-        CborValue::Array(vec![
-            CborValue::Unsigned(9),
-            CborValue::Array(vec![
-                CborValue::Unsigned(1),
-                CborValue::Unsigned(2),
-                CborValue::Unsigned(99),
-            ]),
-        ]),
-    ]))
-    .expect("cbor");
-    let next_head = hash_record_bytes(
-        &encode_cbor(&CborValue::Array(vec![
-            decode_cbor(&fake_rec).expect("dec"),
-            CborValue::Bytes(vec![0u8; 3405]),
-        ]))
-        .expect("outer"),
-        &ProtocolProfile::LODY_V1,
-    )
-    .expect("hash");
-    tables.position = next_pos;
-    tables.head = next_head;
-    tables.capabilities = vec![1, 2, 99];
-    let exact_snap_cbor =
-        encode_snapshot_v7(&tables, None, &ProtocolProfile::LODY_V1).expect("snap");
 
-    cloud
-        .publish_snapshot(
-            &genesis,
-            SignedSnapshotRecord {
-                seq: next_pos + 1,
-                snapshot_cbor: exact_snap_cbor.clone(),
-            },
+    let admin_scope = CustodyScope {
+        server_id: lody_core::ServerId::official_cloud().as_str().to_string(),
+        group_id: genesis,
+    };
+    let admin_stored = admin
+        .store
+        .load(&admin_scope)
+        .await
+        .expect("load admin store")
+        .expect("admin custody state");
+    let admin_container =
+        CustodyContainer::decode(&admin_stored.custody_blob).expect("decode admin custody");
+    let admin_kek_adapter = HostBridgeKekAdapter::new(
+        Arc::new(common::SimHostBridge {
+            token: None,
+            kek: Arc::clone(&admin.kek),
+            passkey: common::MockPasskeyPort,
+        }) as Arc<dyn ClientHostBridge>,
+        ws.0.clone(),
+        "lody-host-kek",
+    );
+    let admin_aad =
+        loro_e2ee::custody_kek_aad(&admin_scope, &admin_container.device_id).expect("aad");
+    let admin_dek = admin_kek_adapter
+        .unwrap_kek(
+            &admin_container.key_id,
+            &admin_aad,
+            &admin_container.wrapped_dek,
         )
         .await
-        .expect("publish future snapshot");
+        .expect("unwrap admin dek");
+    let (admin_secrets, _) = loro_e2ee::custody::open_device_secrets(
+        &admin_dek,
+        &genesis,
+        loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind::Personal,
+        &ProtocolProfile::LODY_V1,
+        &admin_container.encrypted_device_blob,
+    )
+    .expect("open admin device secrets");
+
+    let mut rng = OsCryptoRng;
+    let (cap_rec_cbor, _cap_rec_hash) = sign_ordinary_record_with_rng(
+        &admin_secrets.signature_seed,
+        &admin_container.device_id,
+        &tip_hash,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2, 99],
+        },
+        &mut rng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .expect("sign DeclareCapabilities");
+
+    cloud
+        .append_ledger_event(&genesis, next_pos, cap_rec_cbor)
+        .await
+        .expect("append future capability record");
 
     let upg_err = admin
         .exec_e2ee(&ws, "sync_ledger", json!({}))
@@ -1547,7 +1575,21 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .expect_err("sealing_held blocks doc_bridge apply_local_update");
     assert_eq!(write_blocked.kind, PortErrorKind::Forbidden);
 
-    // Restart with old client -> remains physically halted!
+    // Restart with old client + decoy snapshot at DIFFERENT (pos, head) -> remains physically halted!
+    let mut wrong_tables = tables.clone();
+    wrong_tables.position = next_pos + 5;
+    wrong_tables.head = [0x99u8; 32];
+    wrong_tables.capabilities = vec![1, 2, 99];
+    let wrong_snap =
+        encode_snapshot_v7(&wrong_tables, None, &ProtocolProfile::LODY_V1).expect("wrong snap");
+    cloud.inject_raw_snapshot(
+        &genesis,
+        SignedSnapshotRecord {
+            seq: next_pos + 6,
+            snapshot_cbor: wrong_snap,
+        },
+    );
+
     let admin_still_old = admin.restart(&repo, None).await;
     let old_unlock_err = admin_still_old
         .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
@@ -1559,48 +1601,28 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
             .starts_with(E2EE_REASON_UPGRADE_REQUIRED)
     );
     assert!(admin_still_old.is_receiving_held(&ws));
-
-    // Upgrade client to support capability 99, first test decoy snapshot at DIFFERENT (pos, head) does NOT clear!
-    let mut wrong_tables = tables.clone();
-    wrong_tables.position = next_pos + 5;
-    wrong_tables.head = [0x99u8; 32];
-    let wrong_snap =
-        encode_snapshot_v7(&wrong_tables, None, &ProtocolProfile::LODY_V1).expect("wrong snap");
-    cloud.inject_raw_snapshot(
-        &genesis,
-        SignedSnapshotRecord {
-            seq: next_pos + 6,
-            snapshot_cbor: wrong_snap,
-        },
-    );
-
-    let admin_upgraded = admin_still_old.restart(&repo, Some(vec![1, 2, 99])).await;
-    let _ = admin_upgraded
-        .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
-        .await
-        .expect_err("decoy snapshot must not clear halt");
-    let still_halted = admin_upgraded
+    let still_halted_unupgraded = admin_still_old
         .exec_e2ee(&ws, "sync_ledger", json!({}))
         .await
-        .expect_err("different (pos, head) must not clear exact halt");
+        .expect_err("un-upgraded client must remain halted even with decoy snapshot");
     assert!(
-        still_halted
+        still_halted_unupgraded
             .message
             .starts_with(E2EE_REASON_UPGRADE_REQUIRED)
     );
 
-    // Restore exact (next_pos, next_head) snapshot -> sync_ledger verifies & clears exact halt!
-    cloud.inject_raw_snapshot(
-        &genesis,
-        SignedSnapshotRecord {
-            seq: next_pos + 1,
-            snapshot_cbor: exact_snap_cbor,
-        },
+    // Upgrade client to support capability 99 -> unlock remains halted until ledger replay verifies exact (next_pos, cap_rec_hash)!
+    let admin_upgraded = admin_still_old.restart(&repo, Some(vec![1, 2, 99])).await;
+    drop(
+        admin_upgraded
+            .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
+            .await
+            .expect_err("unlock alone must not clear persisted upgrade halt"),
     );
     let recovered = admin_upgraded
         .exec_e2ee(&ws, "sync_ledger", json!({}))
         .await
-        .expect("exact (position, head) recovery clears halt");
+        .expect("exact (position, head) ledger replay clears halt");
     assert_eq!(recovered["state"]["phase"], "unlocked");
     assert_eq!(recovered["state"]["upgradeRequired"], false);
     assert_eq!(recovered["state"]["receivingHeld"], false);

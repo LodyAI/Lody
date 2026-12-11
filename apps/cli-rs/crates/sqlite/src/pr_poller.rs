@@ -6,10 +6,10 @@ use lody_ports::{
     PrPollerStorePort, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
-use parking_lot::Mutex;
 
 const PR_POLLER_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS scopes (

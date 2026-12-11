@@ -68,8 +68,7 @@ impl MonitorLeaseMachine {
                 continue;
             }
             max_expires_at_ms = Some(
-                max_expires_at_ms
-                    .map_or(obs.expires_at_ms, |prev| prev.max(obs.expires_at_ms)),
+                max_expires_at_ms.map_or(obs.expires_at_ms, |prev| prev.max(obs.expires_at_ms)),
             );
             if let Some(force_at) = obs.force_sample_at_ms {
                 newest_force_at_ms = newest_force_at_ms.max(force_at);
@@ -219,7 +218,13 @@ mod tests {
         let clock = VirtualClock::new(10_000);
         let mut fsm = MonitorLeaseMachine::new("m-local", 2_000);
 
-        let obs1 = vec![make_observer("m-local", 1, "observer", 15_000, Some(10_000))];
+        let obs1 = vec![make_observer(
+            "m-local",
+            1,
+            "observer",
+            15_000,
+            Some(10_000),
+        )];
         let fx = fsm.on_observers_updated(&obs1, clock.now_epoch_ms());
         assert_eq!(
             fx,
@@ -234,7 +239,13 @@ mod tests {
         assert!(fx_dup.is_empty());
 
         clock.advance_ms(500);
-        let obs_force = vec![make_observer("m-local", 1, "observer", 15_000, Some(10_500))];
+        let obs_force = vec![make_observer(
+            "m-local",
+            1,
+            "observer",
+            15_000,
+            Some(10_500),
+        )];
         let fx_force = fsm.on_observers_updated(&obs_force, clock.now_epoch_ms());
         assert_eq!(fx_force, vec![MonitorLeaseEffect::SampleNow]);
 

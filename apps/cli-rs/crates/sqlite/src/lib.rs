@@ -22,6 +22,7 @@ use lody_ports::{
     InboxStorePort, PortError, PortErrorKind, PortResult, SessionId, SubmissionStage, TurnId,
     UserId, WorkspaceId,
 };
+use parking_lot::Mutex;
 pub use pr_poller::SqlitePrPollerStore;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use schedule::SqliteScheduleLedgerStore;
@@ -29,7 +30,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use parking_lot::Mutex;
 
 pub fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))

@@ -30,9 +30,10 @@ pub(crate) async fn execute_history_read_value(
         let ws_rpc = workspace_id.clone();
         let sid_rpc = session_id.clone();
         let query_rpc = query_obj.clone();
-        let res = tokio::task::spawn_blocking(move || rpc.read_history(&ws_rpc, &sid_rpc, &query_rpc))
-            .await
-            .map_err(|e| e.to_string())?;
+        let res =
+            tokio::task::spawn_blocking(move || rpc.read_history(&ws_rpc, &sid_rpc, &query_rpc))
+                .await
+                .map_err(|e| e.to_string())?;
         match res {
             Ok(out) => {
                 return Ok(wire_value(&SessionHistoryReadResponse {

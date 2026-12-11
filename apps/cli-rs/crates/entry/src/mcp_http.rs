@@ -1665,7 +1665,10 @@ async fn process_single_jsonrpc(
         }
         _ => Some(crate::error_map::mcp_jsonrpc_error(
             id,
-            &PortError::new(PortErrorKind::NotFound, format!("Method not found: {method}")),
+            &PortError::new(
+                PortErrorKind::NotFound,
+                format!("Method not found: {method}"),
+            ),
         )),
     }
 }

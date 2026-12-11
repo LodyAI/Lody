@@ -12,7 +12,7 @@ use lody_ports::{
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{
-    ClientRequest, DocRootContainerKind, RemoteConfig, RoomKey, RpcResult, V2Error,
+    ClientRequest, DocRootContainerKind, RemoteConfig, RepoError, RoomKey, RpcResult,
 };
 use loro_repo_types::{WirePatch, WirePath};
 use serde_json::{Value, json};
@@ -212,7 +212,7 @@ impl RepoEngineClient {
                 }
             }
             Ok(_) => Ok(Vec::new()),
-            Err(V2Error::RoomNotFound(_)) => Ok(Vec::new()),
+            Err(RepoError::RoomNotFound(_)) => Ok(Vec::new()),
             Err(err) => Err(map_v2_err(err)),
         }
     }
@@ -408,7 +408,7 @@ impl EnginePort for RepoEngineClient {
             )])),
         }) {
             Ok(RpcResult::DocSnapshot { value, .. }) => wire_to_value(&value)?,
-            Ok(_) | Err(V2Error::RoomNotFound(_)) => return Ok(false),
+            Ok(_) | Err(RepoError::RoomNotFound(_)) => return Ok(false),
             Err(err) => return Err(map_v2_err(err)),
         };
         let Some(obj) = snap

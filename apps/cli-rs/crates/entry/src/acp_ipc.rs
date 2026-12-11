@@ -120,7 +120,8 @@ pub(crate) fn format_acp_capabilities_refresh_response(
     } else {
         None
     };
-    let available_commands = (!out.available_commands.is_empty()).then(|| out.available_commands.clone());
+    let available_commands =
+        (!out.available_commands.is_empty()).then(|| out.available_commands.clone());
     let auth_methods = (!out.auth_methods.is_empty())
         .then(|| out.auth_methods.iter().map(normalize_auth_method).collect());
 
