@@ -2130,12 +2130,27 @@ dependencies = [
 name = "lody-app-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "clap",
+ "futures-util",
+ "hex",
  "lody-app-protocol",
  "lody-client",
  "lody-core",
+ "lody-env",
  "lody-ports",
+ "lody-runtime",
  "lody-telemetry",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
  "tokio",
+ "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]

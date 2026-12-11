@@ -1,0 +1,518 @@
+use lody_app_protocol::{
+    ClientRole, HostPreemptedNotification, InitializeParams, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, RequestId, RunnerInvocationScope,
+};
+use lody_ports::{ClockPort, ErrorCode, IdGeneratorPort, PortError, PortErrorKind, PortResult};
+use lody_telemetry::Redacted;
+use parking_lot::Mutex;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, oneshot};
+
+/// Constant-time SHA-256 token equality check resistant to timing side channels.
+pub fn timing_safe_token_equal(provided: &str, expected: &str) -> bool {
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    bool::from(a.ct_eq(&b))
+}
+
+fn sha256_bytes(input: &str) -> [u8; 32] {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[derive(Debug, Clone)]
+struct MintedUiToken {
+    raw_token: Redacted<String>,
+    window_label: Option<String>,
+    expires_at_epoch_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct MintedRunnerToken {
+    raw_token: Redacted<String>,
+    bound_scope: Option<RunnerInvocationScope>,
+    expires_at_epoch_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct MintedInvocationToken {
+    raw_token: Redacted<String>,
+    scope: RunnerInvocationScope,
+    expires_at_epoch_ms: Option<u64>,
+}
+
+/// Authenticated peer identity resolved during step 1 (`initialize`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPeer {
+    pub role: ClientRole,
+    pub runner_scope: Option<RunnerInvocationScope>,
+}
+
+/// In-memory credential & minted-token registry for the three client roles.
+///
+/// `host_secret` is kept solely in memory (never written to `daemon.json` or logs).
+pub struct TokenRegistry {
+    host_secret: Redacted<String>,
+    startup_runner_token: Option<Redacted<String>>,
+    ui_tokens: Mutex<HashMap<[u8; 32], MintedUiToken>>,
+    runner_tokens: Mutex<HashMap<[u8; 32], MintedRunnerToken>>,
+    invocation_tokens: Mutex<HashMap<[u8; 32], MintedInvocationToken>>,
+}
+
+impl TokenRegistry {
+    /// Creates a registry backed by an in-memory `host_secret` and optional startup `runner_token`.
+    pub fn new(host_secret: String, startup_runner_token: Option<String>) -> PortResult<Self> {
+        let trimmed_host = host_secret.trim().to_string();
+        if trimmed_host.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "host_secret must not be empty",
+            ));
+        }
+        let startup_runner = startup_runner_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Redacted::new);
+        Ok(Self {
+            host_secret: Redacted::new(trimmed_host),
+            startup_runner_token: startup_runner,
+            ui_tokens: Mutex::new(HashMap::new()),
+            runner_tokens: Mutex::new(HashMap::new()),
+            invocation_tokens: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Mints an opaque `ui_token` for an Electron Renderer `UiClient`.
+    pub fn mint_ui_token(
+        &self,
+        ids: &dyn IdGeneratorPort,
+        clock: &dyn ClockPort,
+        window_label: Option<String>,
+        ttl_ms: Option<u64>,
+    ) -> (String, Option<u64>) {
+        let raw = format!("ui_{}", ids.next_secret_hex());
+        let key = sha256_bytes(&raw);
+        let expires_at_epoch_ms = ttl_ms.map(|ttl| clock.now_epoch_ms().0.saturating_add(ttl));
+        self.ui_tokens.lock().insert(
+            key,
+            MintedUiToken {
+                raw_token: Redacted::new(raw.clone()),
+                window_label,
+                expires_at_epoch_ms,
+            },
+        );
+        (raw, expires_at_epoch_ms)
+    }
+
+    /// Mints an opaque `runner_token` and optional session/turn-bound `invocation_token`.
+    pub fn mint_runner_token(
+        &self,
+        ids: &dyn IdGeneratorPort,
+        clock: &dyn ClockPort,
+        scope: Option<RunnerInvocationScope>,
+        ttl_ms: Option<u64>,
+    ) -> (String, Option<String>, Option<u64>) {
+        let runner_raw = format!("run_{}", ids.next_secret_hex());
+        let runner_key = sha256_bytes(&runner_raw);
+        let expires_at_epoch_ms = ttl_ms.map(|ttl| clock.now_epoch_ms().0.saturating_add(ttl));
+        self.runner_tokens.lock().insert(
+            runner_key,
+            MintedRunnerToken {
+                raw_token: Redacted::new(runner_raw.clone()),
+                bound_scope: scope.clone(),
+                expires_at_epoch_ms,
+            },
+        );
+
+        let inv_raw = scope.map(|sc| {
+            let token = format!("inv_{}", ids.next_secret_hex());
+            let key = sha256_bytes(&token);
+            self.invocation_tokens.lock().insert(
+                key,
+                MintedInvocationToken {
+                    raw_token: Redacted::new(token.clone()),
+                    scope: sc,
+                    expires_at_epoch_ms,
+                },
+            );
+            token
+        });
+
+        (runner_raw, inv_raw, expires_at_epoch_ms)
+    }
+
+    /// Returns the count of active (non-expired) minted `ui_token`s (diagnostic helper).
+    pub fn ui_token_count(&self) -> usize {
+        self.ui_tokens.lock().len()
+    }
+
+    /// Returns window label for a minted `ui_token` if present.
+    pub fn ui_token_window_label(&self, token: &str) -> Option<String> {
+        let key = sha256_bytes(token);
+        self.ui_tokens
+            .lock()
+            .get(&key)
+            .and_then(|rec| rec.window_label.clone())
+    }
+
+    /// Authenticates `initialize` credentials strictly without returning any role/token hint on failure.
+    pub fn authenticate_initialize(
+        &self,
+        req: &InitializeParams,
+        clock: &dyn ClockPort,
+    ) -> Option<AuthenticatedPeer> {
+        let now_ms = clock.now_epoch_ms().0;
+        let presented = req.token.trim();
+        if presented.is_empty() {
+            return None;
+        }
+
+        match req.role {
+            ClientRole::DesktopHost => {
+                if req.invocation_token.is_some() {
+                    return None;
+                }
+                if timing_safe_token_equal(presented, self.host_secret.expose()) {
+                    Some(AuthenticatedPeer {
+                        role: ClientRole::DesktopHost,
+                        runner_scope: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            ClientRole::UiClient => {
+                if req.invocation_token.is_some() {
+                    return None;
+                }
+                let key = sha256_bytes(presented);
+                let mut guard = self.ui_tokens.lock();
+                let record = guard.get(&key)?;
+                if !timing_safe_token_equal(presented, record.raw_token.expose()) {
+                    return None;
+                }
+                if let Some(exp) = record.expires_at_epoch_ms
+                    && now_ms >= exp
+                {
+                    guard.remove(&key);
+                    return None;
+                }
+                Some(AuthenticatedPeer {
+                    role: ClientRole::UiClient,
+                    runner_scope: None,
+                })
+            }
+            ClientRole::AgentRunner => {
+                let mut token_scope: Option<RunnerInvocationScope> = None;
+                let mut token_valid = false;
+
+                if let Some(startup) = &self.startup_runner_token
+                    && timing_safe_token_equal(presented, startup.expose())
+                {
+                    token_valid = true;
+                }
+
+                if !token_valid {
+                    let key = sha256_bytes(presented);
+                    let mut guard = self.runner_tokens.lock();
+                    if let Some(record) = guard.get(&key)
+                        && timing_safe_token_equal(presented, record.raw_token.expose())
+                    {
+                        if let Some(exp) = record.expires_at_epoch_ms
+                            && now_ms >= exp
+                        {
+                            guard.remove(&key);
+                            return None;
+                        }
+                        token_scope = record.bound_scope.clone();
+                        token_valid = true;
+                    }
+                }
+
+                if !token_valid {
+                    return None;
+                }
+
+                let inv_scope = if let Some(inv_token) = req.invocation_token.as_deref() {
+                    let inv_trimmed = inv_token.trim();
+                    if inv_trimmed.is_empty() {
+                        return None;
+                    }
+                    let key = sha256_bytes(inv_trimmed);
+                    let mut guard = self.invocation_tokens.lock();
+                    let record = guard.get(&key)?;
+                    if !timing_safe_token_equal(inv_trimmed, record.raw_token.expose()) {
+                        return None;
+                    }
+                    if let Some(exp) = record.expires_at_epoch_ms
+                        && now_ms >= exp
+                    {
+                        guard.remove(&key);
+                        return None;
+                    }
+                    Some(record.scope.clone())
+                } else {
+                    None
+                };
+
+                let resolved_scope = match (token_scope, inv_scope) {
+                    (Some(ts), Some(is)) => {
+                        if ts != is {
+                            return None;
+                        }
+                        Some(ts)
+                    }
+                    (Some(ts), None) => Some(ts),
+                    (None, Some(is)) => Some(is),
+                    (None, None) => None,
+                };
+
+                Some(AuthenticatedPeer {
+                    role: ClientRole::AgentRunner,
+                    runner_scope: resolved_scope,
+                })
+            }
+        }
+    }
+}
+
+/// Outbound frame queued for an active connection transport writer.
+#[derive(Debug, Clone)]
+pub enum OutboundMessage {
+    JsonText(String),
+    Binary(Vec<u8>),
+    GracefulPreempt(HostPreemptedNotification),
+}
+
+impl OutboundMessage {
+    /// Serializes a JSON-RPC request frame as a queued outbound message.
+    pub fn json_request(req: &JsonRpcRequest) -> PortResult<Self> {
+        let text = serde_json::to_string(req)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        Ok(Self::JsonText(text))
+    }
+
+    /// Serializes a JSON-RPC response frame as a queued outbound message.
+    pub fn json_response(resp: &JsonRpcResponse) -> PortResult<Self> {
+        let text = serde_json::to_string(resp)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        Ok(Self::JsonText(text))
+    }
+
+    /// Serializes a JSON-RPC notification frame as a queued outbound message.
+    pub fn json_notification(note: &JsonRpcNotification) -> PortResult<Self> {
+        let text = serde_json::to_string(note)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        Ok(Self::JsonText(text))
+    }
+}
+
+/// Active `DesktopHost` connection slot supporting reverse Server->Client RPCs.
+pub struct ActiveDesktopHost {
+    pub epoch: u64,
+    pub connection_id: String,
+    pub outbound_tx: mpsc::UnboundedSender<OutboundMessage>,
+    pub pending_reverse_rpcs: Arc<Mutex<HashMap<RequestId, oneshot::Sender<JsonRpcResponse>>>>,
+    pub next_reverse_seq: Arc<AtomicU64>,
+}
+
+/// Coordinates monotonic connection epochs, single-owner `DesktopHost` preemption,
+/// and bidirectional Server->Client reverse RPC correlation.
+pub struct DesktopHostCoordinator {
+    next_epoch: AtomicU64,
+    active_host: Mutex<Option<Arc<ActiveDesktopHost>>>,
+    reverse_rpc_timeout: Duration,
+}
+
+impl Default for DesktopHostCoordinator {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(10))
+    }
+}
+
+impl DesktopHostCoordinator {
+    /// Creates a new coordinator with the given reverse-RPC timeout.
+    pub fn new(reverse_rpc_timeout: Duration) -> Self {
+        Self {
+            next_epoch: AtomicU64::new(1),
+            active_host: Mutex::new(None),
+            reverse_rpc_timeout,
+        }
+    }
+
+    /// Allocates a strictly monotonically increasing connection epoch.
+    pub fn allocate_epoch(&self) -> u64 {
+        self.next_epoch.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Returns the currently active `DesktopHost` epoch, if any.
+    pub fn active_epoch(&self) -> Option<u64> {
+        self.active_host.lock().as_ref().map(|h| h.epoch)
+    }
+
+    /// Installs a newly `Ready` `DesktopHost` and gracefully preempts any older connection.
+    pub fn activate_host(
+        &self,
+        epoch: u64,
+        connection_id: String,
+        outbound_tx: mpsc::UnboundedSender<OutboundMessage>,
+    ) -> Arc<ActiveDesktopHost> {
+        let handle = Arc::new(ActiveDesktopHost {
+            epoch,
+            connection_id,
+            outbound_tx,
+            pending_reverse_rpcs: Arc::new(Mutex::new(HashMap::new())),
+            next_reverse_seq: Arc::new(AtomicU64::new(1)),
+        });
+
+        let previous = {
+            let mut guard = self.active_host.lock();
+            if let Some(current) = guard.as_ref()
+                && current.epoch > epoch
+            {
+                // A newer epoch already took ownership; preempt this stale slot immediately.
+                if let Err(err) = handle.outbound_tx.send(OutboundMessage::GracefulPreempt(
+                    HostPreemptedNotification {
+                        old_epoch: epoch,
+                        new_epoch: current.epoch,
+                        reason: "superseded by newer DesktopHost epoch".to_string(),
+                    },
+                )) {
+                    lody_telemetry::tracing::debug!(
+                        epoch,
+                        error = %err,
+                        "stale DesktopHost disconnected before receiving preemption notice"
+                    );
+                }
+                return handle;
+            }
+            guard.replace(Arc::clone(&handle))
+        };
+
+        if let Some(old) = previous {
+            let mut pending = old.pending_reverse_rpcs.lock();
+            pending.clear();
+            let notice = HostPreemptedNotification {
+                old_epoch: old.epoch,
+                new_epoch: epoch,
+                reason: "preempted by newer DesktopHost connection".to_string(),
+            };
+            if let Err(err) = old
+                .outbound_tx
+                .send(OutboundMessage::GracefulPreempt(notice))
+            {
+                lody_telemetry::tracing::debug!(
+                    old_epoch = old.epoch,
+                    new_epoch = epoch,
+                    error = %err,
+                    "previous DesktopHost already disconnected before preemption notice"
+                );
+            }
+        }
+
+        handle
+    }
+
+    /// Clears the active host slot only if it still matches `epoch`.
+    pub fn deactivate_host_if_epoch(&self, epoch: u64) {
+        let mut guard = self.active_host.lock();
+        if let Some(current) = guard.as_ref()
+            && current.epoch == epoch
+        {
+            let old = guard.take();
+            if let Some(host) = old {
+                host.pending_reverse_rpcs.lock().clear();
+            }
+        }
+    }
+
+    /// Delivers a `JsonRpcResponse` received from `DesktopHost` to its waiting reverse-RPC caller.
+    pub fn resolve_reverse_response(&self, host_epoch: u64, resp: JsonRpcResponse) -> bool {
+        let active = {
+            let guard = self.active_host.lock();
+            guard
+                .as_ref()
+                .filter(|h| h.epoch == host_epoch)
+                .map(Arc::clone)
+        };
+        let Some(host) = active else {
+            return false;
+        };
+        let waiter = host.pending_reverse_rpcs.lock().remove(&resp.id);
+        match waiter {
+            Some(tx) => tx.send(resp).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Dispatches a Server->Client request to the currently active `DesktopHost` and awaits its correlated response.
+    pub async fn send_reverse_request(&self, method: &str, params: Value) -> PortResult<Value> {
+        let host = {
+            let guard = self.active_host.lock();
+            guard.as_ref().map(Arc::clone)
+        }
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "no active DesktopHost connected to handle host reverse request",
+            )
+        })?;
+
+        let seq = host.next_reverse_seq.fetch_add(1, Ordering::SeqCst);
+        let req_id = RequestId::String(format!("srv-{}-{seq}", host.epoch));
+        let req = JsonRpcRequest::new(req_id.clone(), method, Some(params));
+        let outbound = OutboundMessage::json_request(&req)?;
+
+        let (tx, rx) = oneshot::channel();
+        host.pending_reverse_rpcs.lock().insert(req_id.clone(), tx);
+
+        if host.outbound_tx.send(outbound).is_err() {
+            host.pending_reverse_rpcs.lock().remove(&req_id);
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "active DesktopHost outbound channel closed",
+            ));
+        }
+
+        let response = match tokio::time::timeout(self.reverse_rpc_timeout, rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => {
+                host.pending_reverse_rpcs.lock().remove(&req_id);
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "active DesktopHost disconnected before replying to reverse request",
+                ));
+            }
+            Err(_) => {
+                host.pending_reverse_rpcs.lock().remove(&req_id);
+                return Err(PortError::new(
+                    PortErrorKind::Timeout,
+                    format!("DesktopHost reverse request '{method}' timed out"),
+                ));
+            }
+        };
+
+        if let Some(err) = response.error {
+            let kind = match err.code {
+                lody_app_protocol::error_codes::INVALID_PARAMS => PortErrorKind::InvalidInput,
+                lody_app_protocol::error_codes::UNAUTHORIZED => PortErrorKind::Unauthorized,
+                lody_app_protocol::error_codes::FORBIDDEN => PortErrorKind::Forbidden,
+                lody_app_protocol::error_codes::TIMEOUT => PortErrorKind::Timeout,
+                lody_app_protocol::error_codes::CONFLICT => PortErrorKind::Conflict,
+                lody_app_protocol::error_codes::UNAVAILABLE => PortErrorKind::Unavailable,
+                _ => PortErrorKind::Internal,
+            };
+            return Err(PortError::with_code(ErrorCode::from(kind), err.message));
+        }
+
+        Ok(response.result.unwrap_or(Value::Null))
+    }
+}
